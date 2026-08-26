@@ -1,0 +1,4 @@
+# Build output and test artifacts stay local. Test evidence lives in the workspace
+# `tests/` directory, never in this public repository.
+/target/
+*.profraw

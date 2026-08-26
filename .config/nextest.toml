@@ -1,0 +1,11 @@
+# Nextest profiles for the looptier core workspace.
+# The `evidence` profile writes a JUnit report to target/nextest/evidence/junit.xml.
+# The workspace script tools/testing/run-core-tests.sh copies that report into the
+# private test-evidence tree. The report never enters this repository.
+
+[profile.evidence]
+fail-fast = false
+failure-output = "immediate-final"
+
+[profile.evidence.junit]
+path = "junit.xml"
