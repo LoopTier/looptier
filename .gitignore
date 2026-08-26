@@ -1,4 +1,22 @@
-# Build output and test artifacts stay local. Test evidence lives in the workspace
-# `tests/` directory, never in this public repository.
+# === Rust build ===
 /target/
+**/*.rs.bk
 *.profraw
+*.profdata
+
+# === OS ===
+.DS_Store
+._*
+Thumbs.db
+*~
+
+# === Editors ===
+*.swp
+*.swo
+.idea/
+.vscode/
+
+# === Secrets ===
+.env
+*.pem
+*.key
