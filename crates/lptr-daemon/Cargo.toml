@@ -1,0 +1,15 @@
+[package]
+name = "lptr-daemon"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier service daemon: startup, IPC server, request routing."
+
+[lints]
+workspace = true
+
+[dependencies]
+lptr-identity = { path = "../lptr-identity" }
+lptr-ipc = { path = "../lptr-ipc" }
+thiserror = { workspace = true }

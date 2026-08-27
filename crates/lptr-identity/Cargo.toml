@@ -1,0 +1,27 @@
+[package]
+name = "lptr-identity"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Device identity, key storage, and Device ID derivation for LoopTier."
+
+[lints]
+workspace = true
+
+[dependencies]
+data-encoding = "2.11.1"
+hostname = "0.4.2"
+getrandom = "0.4"
+serde = { workspace = true }
+sha2 = "0.11.0"
+thiserror = { workspace = true }
+toml = "1.1.4"
+x25519-dalek = { version = "3.0.0", features = ["static_secrets", "zeroize"] }
+zeroize = "1.9.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+xattr = "1.6.1"
+
+[dev-dependencies]
+tempfile = "3"
