@@ -138,7 +138,7 @@ impl ManagedDNSServiceRef {
             "DNSServiceResolve() reported error",
         )?;
 
-        unsafe { self.process_result() }
+        unsafe { self.timed_process_result() }
     }
 
     /// Delegate function for [`DNSServiceGetAddrInfo`].
@@ -173,7 +173,37 @@ impl ManagedDNSServiceRef {
             "DNSServiceGetAddrInfo() reported error",
         )?;
 
-        unsafe { self.process_result() }
+        unsafe { self.timed_process_result() }
+    }
+
+    /// Like [`process_result`](Self::process_result), but waits at most 5
+    /// seconds for data to appear on the socket before calling
+    /// `DNSServiceProcessResult`.
+    ///
+    /// The upstream code calls `DNSServiceProcessResult` unconditionally
+    /// after `DNSServiceResolve` / `DNSServiceGetAddrInfo`. When the
+    /// daemon is slow to respond (for example, on a loopback interface
+    /// where multicast mDNS has no real network), the call blocks for the
+    /// full system mDNS timeout (minutes). This variant bounds the wait
+    /// with a `select()` so the caller returns in bounded time.
+    ///
+    /// # Safety
+    /// Same requirements as [`process_result`](Self::process_result).
+    pub unsafe fn timed_process_result(&self) -> Result<()> {
+        let fd = unsafe { self.sock_fd() };
+        // DNSServiceRefSockFD returns -1 when the ref is invalid or
+        // deallocated. Passing -1 to FD_SET writes outside the fd_set
+        // buffer, so return an error early.
+        if fd == -1 {
+            return Err("DNSServiceRefSockFD returned -1 (invalid service ref)".into());
+        }
+        let timeout = std::time::Duration::from_secs(5);
+        let ready = unsafe { crate::ffi::bonjour::read_select(fd, timeout)? };
+        if ready > 0 {
+            unsafe { self.process_result() }
+        } else {
+            Err("resolve timed out waiting for daemon response".into())
+        }
     }
 
     /// Delegate function for [`DNSServiceProcessResult`].

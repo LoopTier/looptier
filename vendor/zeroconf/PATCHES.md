@@ -39,3 +39,59 @@ The following files use the patched `raw_to_str`, `copy_raw`, or `to_str`:
 - src/bonjour/browser.rs
 - src/bonjour/service.rs
 - src/bonjour/txt_record.rs
+
+## src/bonjour/browser.rs: remove ForceMulticast from resolve and address lookup
+
+Changed the `flags` argument in `handle_browse_add` (resolve) and
+`handle_resolve` (get_address_info) from `kDNSServiceFlagsForceMulticast`
+to `0`. The upstream flag forced the query exclusively over multicast
+DNS, bypassing local and loopback answer paths. For a `.local` name both
+settings use mDNS, but the removed flag skipped cached and loopback
+results. On macOS, this caused `DNSServiceProcessResult` to block for
+seconds (sometimes over two minutes) on interfaces where the peer does
+not respond quickly (loopback, inactive Wi-Fi). With flags `0` the daemon
+uses cached data first and falls back to multicast only when needed.
+
+A resolve timeout surfaces to the browse callback as an error, and the
+peer is skipped for that browse window.
+
+## src/bonjour/browser.rs: address-family check in get_address_info callback
+
+The `handle_get_address_info` callback cast every `sockaddr` to
+`sockaddr_in` without checking the address family. When an IPv6 answer
+arrived before the IPv4 answer, the cast read `sin6_flowinfo` as
+`sin_addr`, producing address `0.0.0.0`. The callback then consumed
+`resolved_name` via `.take()`, so the later IPv4 answer was silently
+discarded. The fix checks `sa_family` and skips non-IPv4 answers
+without consuming `resolved_name`.
+
+## src/bonjour/service_ref.rs and event_loop.rs: guard DNSServiceRefSockFD returning -1
+
+`timed_process_result` and `BonjourEventLoop::poll` now check for -1
+from `DNSServiceRefSockFD` before passing the descriptor to `FD_SET`.
+A -1 descriptor writes outside the `fd_set` buffer.
+
+## src/bonjour/service_ref.rs: timed process_result for resolve and address lookup
+
+Added `timed_process_result` to `ManagedDNSServiceRef`. It calls
+`select()` with a 5-second timeout before `DNSServiceProcessResult`.
+When the daemon does not respond within 5 seconds, it returns an error
+instead of blocking indefinitely. `resolve_service` and
+`get_address_info` now use this method instead of `process_result`.
+
+## src/bonjour/browser.rs: request IPv4 addresses only in get_address_info
+
+Changed the `protocol` argument in `handle_resolve` (get_address_info)
+from `0` (both IPv4 and IPv6) to `kDNSServiceProtocol_IPv4`. With
+protocol `0` the daemon sends one callback per address family. The
+callback consumes `resolved_name` on the first reply and skips
+subsequent ones. When an AAAA reply arrived before the A reply, the
+IPv6 address was silently dropped by the `sa_family` guard and the
+later IPv4 callback found `resolved_name` already consumed. The peer
+was lost for that browse window. Requesting IPv4 only eliminates the
+race. The `sa_family` check stays as defence in depth.
+
+## src/ffi/mod.rs: read_select EINTR retry
+
+`read_select` now retries when `select()` returns -1 with `EINTR`
+instead of treating a signal interruption as a hard failure.

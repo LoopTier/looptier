@@ -12,9 +12,9 @@ use crate::{EventLoop, NetworkInterface, Result, ServiceType, TxtRecord};
 #[cfg(target_vendor = "pc")]
 use bonjour_sys::sockaddr_in;
 use bonjour_sys::{DNSServiceErrorType, DNSServiceFlags, DNSServiceRef};
-#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-use libc::sockaddr_in;
 use libc::{c_char, c_uchar, c_void};
+#[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+use libc::{sockaddr, sockaddr_in};
 use std::any::Any;
 use std::ffi::CString;
 use std::fmt::{self, Formatter};
@@ -162,10 +162,15 @@ unsafe fn handle_browse_add(
     ctx.resolved_kind = Some(unsafe { c_str::copy_raw(regtype) });
     ctx.resolved_domain = Some(unsafe { c_str::copy_raw(domain) });
 
+    // Flags: 0 lets the daemon use cached data first and fall back to a
+    // multicast query only when needed. The upstream kDNSServiceFlagsForceMulticast
+    // forced a fresh multicast query for every resolve, which stalls
+    // DNSServiceProcessResult for seconds on interfaces where the peer
+    // does not respond quickly (e.g. loopback, inactive Wi-Fi).
     unsafe {
         ManagedDNSServiceRef::default().resolve_service(
             ServiceResolveParams::builder()
-                .flags(bonjour_sys::kDNSServiceFlagsForceMulticast)
+                .flags(0)
                 .interface_index(interface_index)
                 .name(name)
                 .regtype(regtype)
@@ -255,12 +260,13 @@ unsafe fn handle_resolve(
         None
     };
 
+    // Same rationale as the resolve flags above: allow cached data.
     unsafe {
         ManagedDNSServiceRef::default().get_address_info(
             GetAddressInfoParams::builder()
-                .flags(bonjour_sys::kDNSServiceFlagsForceMulticast)
+                .flags(0)
                 .interface_index(interface_index)
-                .protocol(0)
+                .protocol(bonjour_sys::kDNSServiceProtocol_IPv4)
                 .hostname(host_target)
                 .callback(Some(get_address_info_callback))
                 .context(ctx.as_raw())
@@ -291,7 +297,9 @@ unsafe fn handle_get_address_info(
     address: *const bonjour_sys::sockaddr,
     hostname: *const c_char,
 ) -> Result<()> {
-    // this callback runs multiple times for some reason
+    // This callback runs once per address family (IPv4, IPv6). When
+    // resolved_name is already consumed by a previous call, this entry has
+    // already been dispatched.
     if ctx.resolved_name.is_none() {
         return Ok(());
     }
@@ -304,6 +312,30 @@ unsafe fn handle_get_address_info(
         .into());
     }
 
+    // Check the address family before casting to sockaddr_in. An IPv6
+    // sockaddr_in6 cast to sockaddr_in reads sin6_flowinfo as sin_addr,
+    // which produces 0.0.0.0. Skip non-IPv4 answers WITHOUT consuming
+    // resolved_name so the later IPv4 callback can still produce a
+    // correct result.
+    assert_not_null!(address);
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    {
+        // BSD sockaddr: sa_len (u8) then sa_family (u8).
+        let family = unsafe { (*(address as *const sockaddr)).sa_family };
+        if family as i32 != libc::AF_INET {
+            return Ok(());
+        }
+    }
+    #[cfg(target_vendor = "pc")]
+    {
+        // Windows sockaddr_in: sin_family at offset 0 shares the same
+        // position as sa_family in sockaddr / sockaddr_in6.
+        let family = unsafe { (*(address as *const sockaddr_in)).sin_family };
+        if family != 2 {
+            return Ok(());
+        }
+    }
+
     // on macOS the bytes are swapped for the port
     let port: u16 = ctx.resolved_port.to_be();
 
@@ -311,7 +343,6 @@ unsafe fn handle_get_address_info(
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     let ip = {
         let address = address as *const sockaddr_in;
-        assert_not_null!(address);
         let s_addr = unsafe { (*address).sin_addr.s_addr.to_le_bytes() };
         IpAddr::from(s_addr).to_string()
     };
@@ -319,7 +350,6 @@ unsafe fn handle_get_address_info(
     #[cfg(target_vendor = "pc")]
     let ip = {
         let address = address as *const sockaddr_in;
-        assert_not_null!(address);
         let s_un = unsafe { (*address).sin_addr.S_un.S_un_b };
         let s_addr = [s_un.s_b1, s_un.s_b2, s_un.s_b3, s_un.s_b4];
         IpAddr::from(s_addr).to_string()

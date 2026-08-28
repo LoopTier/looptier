@@ -147,6 +147,10 @@ impl Default for DiscoveryCache {
 ///
 /// Validates the TXT pairs through the advert module. Returns `None` when the
 /// record is malformed or belongs to the own device.
+///
+/// On macOS the Bonjour backend parses inside its callback chain, so this
+/// shared helper has no caller in the macOS library target.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn parse_resolved(
     own_full_id: &str,
     address: &str,
@@ -174,7 +178,9 @@ pub(crate) fn parse_resolved(
 // ---- Registration handle ----------------------------------------------------
 
 /// A handle to a running DNS-SD registration. The registration stays active
-/// as long as this handle is alive. Drop it to unregister.
+/// as long as this handle is alive. Drop it to unregister. Drop signals the
+/// registration thread, waits at most 2 seconds for it to finish, and does
+/// not guarantee the daemon has removed the record when it returns.
 pub struct RegistrationHandle {
     /// The inner platform-specific handle.
     inner: RegistrationInner,
@@ -203,7 +209,11 @@ impl RegistrationHandle {
         }
     }
 
-    /// Stop the registration and wait for the thread to finish.
+    /// Signal the registration thread to stop.
+    ///
+    /// Sets the stop flag. The thread checks the flag on each poll cycle
+    /// and exits. This method does not wait for the thread to finish; the
+    /// `Drop` implementation performs a bounded join.
     pub fn stop(&self) {
         match &self.inner {
             RegistrationInner::Thread { stop, .. } => {
@@ -221,7 +231,22 @@ impl Drop for RegistrationHandle {
         match &mut self.inner {
             RegistrationInner::Thread { _thread, .. } => {
                 if let Some(handle) = _thread.take() {
-                    let _ = handle.join();
+                    // Use a bounded join so that a blocked event-loop poll
+                    // (observed on macOS when DNSServiceProcessResult stalls)
+                    // cannot hang the caller. A helper thread runs the join;
+                    // the caller waits at most 2 seconds for it. When the
+                    // timeout fires, the helper thread and the registration
+                    // thread are detached (they exit when the process exits
+                    // or when the daemon connection closes).
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::Builder::new()
+                        .name("lptr-dnssd-join".to_string())
+                        .spawn(move || {
+                            let _ = handle.join();
+                            let _ = tx.send(());
+                        })
+                        .ok();
+                    let _ = rx.recv_timeout(Duration::from_secs(2));
                 }
             }
         }
@@ -523,5 +548,69 @@ mod tests {
         let own_id = make_device_id(0);
         let result = parse_resolved(&own_id.full(), "not-an-ip", 47100, &pairs);
         assert!(result.is_none(), "bad address must be discarded");
+    }
+
+    /// Non-UTF-8 values in TXT pairs do not panic and are discarded.
+    ///
+    /// On macOS the Bonjour backend converts C strings with lossy UTF-8.
+    /// The replacement character makes a TXT value invalid for decode
+    /// (wrong length, bad base32). This test verifies that the shared
+    /// decode path handles the replacement-character output cleanly.
+    #[test]
+    fn non_utf8_txt_value_discarded() {
+        // Simulate what the lossy conversion produces: the replacement
+        // character U+FFFD replaces each invalid byte.
+        let lossy_id = "\u{FFFD}\u{FFFD}\u{FFFD}".to_string();
+        let pairs = vec![
+            ("v".to_string(), "1".to_string()),
+            ("id".to_string(), lossy_id),
+            ("tgt".to_string(), "1".to_string()),
+        ];
+        // Must not panic. The decode must fail because the id is not a
+        // valid 52-character base32 string.
+        assert!(
+            advert::decode_txt(&pairs).is_err(),
+            "non-UTF-8 lossy id must be rejected"
+        );
+    }
+
+    /// Non-UTF-8 address in parse_resolved does not panic.
+    ///
+    /// The address is parsed with `str::parse::<IpAddr>()`. A
+    /// lossy-converted address with replacement characters is invalid
+    /// and must be discarded without a panic.
+    #[test]
+    fn non_utf8_address_discarded() {
+        let id = make_device_id(1);
+        let pairs = advert::encode_txt(&id, true);
+        let own_id = make_device_id(0);
+        // A lossy-converted address with replacement characters.
+        let bad_addr = "\u{FFFD}.0.0.1";
+        let result = parse_resolved(&own_id.full(), bad_addr, 47100, &pairs);
+        assert!(
+            result.is_none(),
+            "non-UTF-8 lossy address must be discarded"
+        );
+    }
+
+    /// Non-UTF-8 bytes in TXT key names do not panic and are discarded.
+    ///
+    /// When the Bonjour backend performs lossy conversion on TXT keys,
+    /// the replacement characters cause key lookup to miss, and decode
+    /// fails cleanly with a missing-key error.
+    #[test]
+    fn non_utf8_txt_key_discarded() {
+        let id = make_device_id(1);
+        let pairs = vec![
+            ("\u{FFFD}".to_string(), "1".to_string()),
+            ("id".to_string(), id.full()),
+            ("tgt".to_string(), "1".to_string()),
+        ];
+        // The "v" key is missing (replaced by the lossy key). Decode
+        // must fail without a panic.
+        assert!(
+            advert::decode_txt(&pairs).is_err(),
+            "non-UTF-8 lossy key must cause decode failure"
+        );
     }
 }

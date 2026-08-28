@@ -94,4 +94,17 @@ mod tests {
     fn copy_raw_expects_non_null() {
         unsafe { copy_raw(ptr::null() as *const c_char) };
     }
+
+    /// `copy_raw` replaces non-UTF-8 bytes with the Unicode replacement
+    /// character instead of panicking.
+    #[test]
+    fn copy_raw_non_utf8_lossy() {
+        // Build a null-terminated C string with bytes 0x80 0x81 that are
+        // not valid UTF-8.
+        let bytes: &[u8] = &[0x80, 0x81, 0x00];
+        let ptr = bytes.as_ptr() as *const c_char;
+        let result = unsafe { copy_raw(ptr) };
+        // Each invalid byte becomes U+FFFD (replacement character).
+        assert_eq!(result, "\u{FFFD}\u{FFFD}");
+    }
 }

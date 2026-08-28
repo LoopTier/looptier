@@ -119,29 +119,56 @@ pub(super) fn browse_once(
     });
 
     // Collect results from the channel until the thread finishes.
+    //
+    // The channel is a sync_channel(256). The browse thread's send()
+    // blocks when the channel is full. If the main thread stops receiving
+    // and then join()s, the browse thread cannot finish — deadlock.
+    // Alternate between receiving events and checking whether the thread
+    // has finished to prevent that.
     let mut cache = DiscoveryCache::new();
     let deadline = Instant::now() + duration + Duration::from_millis(500);
+
+    let drain_event = |cache: &mut DiscoveryCache, event: BrowseEvent| match event {
+        BrowseEvent::Found(point) => {
+            cache.insert(point);
+        }
+        BrowseEvent::Removed(short_id) => {
+            cache.remove_by_short_id(&short_id);
+        }
+        BrowseEvent::Error(_) => {}
+    };
+
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
+        let step = remaining
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(5));
+
+        if remaining.is_zero() && browse_thread.is_finished() {
             break;
         }
-        match rx.recv_timeout(remaining) {
-            Ok(BrowseEvent::Found(point)) => {
-                cache.insert(point);
+
+        match rx.recv_timeout(step) {
+            Ok(event) => drain_event(&mut cache, event),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Past the deadline and the thread is done: stop.
+                // Past the deadline but the thread is still running: keep
+                // draining so the thread can make progress on send().
+                if remaining.is_zero() && browse_thread.is_finished() {
+                    break;
+                }
             }
-            Ok(BrowseEvent::Removed(short_id)) => {
-                cache.remove_by_short_id(&short_id);
-            }
-            Ok(BrowseEvent::Error(_)) => {
-                // Logged at the source; continue collecting.
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
     let _ = browse_thread.join();
+
+    // Final drain for events that arrived between the last recv and the
+    // join completion.
+    while let Ok(event) = rx.try_recv() {
+        drain_event(&mut cache, event);
+    }
 
     Ok(cache.all())
 }
@@ -251,7 +278,11 @@ fn registration_loop(
     txt_pairs: &[(String, String)],
     port: u16,
 ) {
-    let poll_duration = Duration::from_millis(250);
+    // Use a short poll timeout so the stop-flag check runs often. The
+    // Bonjour event loop's poll calls select() with this timeout, then
+    // DNSServiceProcessResult if data is ready. A shorter timeout means
+    // the loop detects the stop flag within ~100 ms in the normal case.
+    let poll_duration = Duration::from_millis(100);
     let mut retry_secs = REGISTRATION_RETRY_BASE_SECS;
 
     loop {
@@ -276,6 +307,16 @@ fn registration_loop(
 
                     match build_and_register(service_type, instance_name, txt_pairs, port) {
                         Ok((new_svc, new_el)) => {
+                            // Check the stop flag before re-entering the
+                            // poll loop. The build call registers with the
+                            // daemon (create group, AddService, Commit)
+                            // without checking the flag. Drop the new
+                            // registration and exit when stop is set.
+                            if should_stop(stop) {
+                                drop(new_el);
+                                drop(new_svc);
+                                return;
+                            }
                             service = new_svc;
                             event_loop = new_el;
                             retry_secs = REGISTRATION_RETRY_BASE_SECS;

@@ -15,7 +15,7 @@ use crate::{
     CONNECT_TIMEOUT_SECS, Connection, DiscoveredPoint, PRE_HANDSHAKE_CAP, PRE_HANDSHAKE_IDLE_SECS,
     Transport, TransportError,
 };
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::{Duration, timeout};
@@ -119,6 +119,42 @@ pub struct LocalListener {
     pre_handshake: Arc<tokio::sync::Semaphore>,
 }
 
+/// Return true when no live listener holds the port on IPv4 wildcard.
+///
+/// Creates a TCP socket with `SO_REUSEADDR`, binds, and calls `listen()`.
+/// `SO_REUSEADDR` lets the bind succeed when TIME_WAIT remnants exist on the
+/// port (common after dropping pre-handshake connections). `listen()` then
+/// fails when another socket is actively listening, which is the condition
+/// the caller must detect. On both Linux and macOS the kernel refuses a
+/// second `listen()` on an address already held by a listener.
+fn port_is_available(port: u16) -> bool {
+    let socket = match socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    ) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+
+    // SO_REUSEADDR allows the bind to succeed even when TIME_WAIT entries
+    // exist on this port. Without it, a service restart after dropping
+    // pre-handshake connections would fall back to an ephemeral port.
+    if socket.set_reuse_address(true).is_err() {
+        return false;
+    }
+
+    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+    if socket.bind(&addr.into()).is_err() {
+        return false;
+    }
+
+    // listen() fails when a live listener already holds this address. A
+    // TIME_WAIT remnant does not block listen(). Drop the probe socket
+    // before the caller binds the real listener.
+    socket.listen(1).is_ok()
+}
+
 /// Bind a `TcpListener` via `socket2` with `IPV6_V6ONLY=true` on the given
 /// port, then convert to a tokio `TcpListener`.
 fn bind_v6_only(port: u16) -> Result<TcpListener, std::io::Error> {
@@ -144,15 +180,27 @@ impl LocalListener {
     /// with `IPV6_V6ONLY=true`. A failed IPv6 bind is not fatal (the host may
     /// lack IPv6 support).
     pub async fn bind(port: u16) -> Result<Self, TransportError> {
-        let listener_v4 = match TcpListener::bind(("0.0.0.0", port)).await {
-            Ok(l) => l,
-            Err(_) if port != 0 => {
-                // Port taken: fall back to ephemeral.
-                TcpListener::bind(("0.0.0.0", 0u16))
-                    .await
-                    .map_err(|e| TransportError::BindFailed { port: 0, source: e })?
+        // Probe whether a live listener holds the preferred port. The probe
+        // binds with SO_REUSEADDR (so TIME_WAIT remnants do not block it)
+        // and calls listen(). A live listener causes listen() to fail.
+        let available = port == 0 || port_is_available(port);
+
+        let listener_v4 = if available {
+            match TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => l,
+                Err(_) if port != 0 => {
+                    // Port taken (race between probe and bind): fall back.
+                    TcpListener::bind(("0.0.0.0", 0u16))
+                        .await
+                        .map_err(|e| TransportError::BindFailed { port: 0, source: e })?
+                }
+                Err(e) => return Err(TransportError::BindFailed { port, source: e }),
             }
-            Err(e) => return Err(TransportError::BindFailed { port, source: e }),
+        } else {
+            // Port is taken: fall back to ephemeral.
+            TcpListener::bind(("0.0.0.0", 0u16))
+                .await
+                .map_err(|e| TransportError::BindFailed { port: 0, source: e })?
         };
 
         let actual_port = listener_v4
@@ -313,10 +361,10 @@ mod tests {
     /// ephemeral port.
     #[tokio::test]
     async fn port_fallback_when_taken() {
-        // Bind the default port first.
-        let blocker = TcpListener::bind(("127.0.0.1", 0))
-            .await
-            .expect("blocker bind must succeed");
+        // Bind the wildcard address first. Using 0.0.0.0 instead of 127.0.0.1
+        // so the blocker covers the same address the listener uses.
+        let blocker =
+            std::net::TcpListener::bind(("0.0.0.0", 0)).expect("blocker bind must succeed");
         let taken_port = blocker.local_addr().unwrap().port();
 
         // The listener should fall back to an ephemeral port.
@@ -324,6 +372,43 @@ mod tests {
             .await
             .expect("fallback bind must succeed");
         assert_ne!(listener.port(), taken_port, "must not bind the taken port");
+    }
+
+    /// Port fallback: when a live listener holds the port, the service
+    /// binds an ephemeral port instead. This is the primary purpose of the
+    /// probe and must work on every platform.
+    #[tokio::test]
+    async fn port_fallback_when_listener_present() {
+        // Bind AND listen on the wildcard address so the blocker is a real
+        // listener, not just a bound socket. The probe detects live
+        // listeners through listen(), so the blocker must call listen().
+        let blocker = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .expect("blocker socket");
+        blocker
+            .set_reuse_address(true)
+            .expect("blocker set_reuse_address");
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
+        blocker.bind(&addr.into()).expect("blocker bind");
+        blocker.listen(128).expect("blocker listen");
+        let taken_port = blocker
+            .local_addr()
+            .expect("blocker local_addr")
+            .as_socket()
+            .expect("blocker as_socket")
+            .port();
+
+        let listener = LocalListener::bind(taken_port)
+            .await
+            .expect("fallback bind must succeed");
+        assert_ne!(
+            listener.port(),
+            taken_port,
+            "the listener must fall back when a live listener holds the port"
+        );
     }
 
     /// Connect to a vanished peer fails in bounded time.
@@ -374,6 +459,38 @@ mod tests {
 
         let result = connect_to_peer(&peer).await;
         assert!(result.is_ok(), "IPv4 connect must succeed");
+    }
+
+    /// The listener binds a port that has a TIME_WAIT entry from a prior
+    /// connection. This is a regression test: SO_REUSEADDR in the bind path
+    /// must let the listener reclaim the port.
+    #[tokio::test]
+    async fn bind_succeeds_despite_time_wait() {
+        // 1. Bind a std listener on an ephemeral port.
+        let std_listener =
+            std::net::TcpListener::bind("0.0.0.0:0").expect("std listener bind must succeed");
+        let port = std_listener.local_addr().unwrap().port();
+
+        // 2. Connect a client and accept the connection.
+        let client =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("client connect must succeed");
+        let (accepted, _) = std_listener.accept().expect("accept must succeed");
+
+        // 3. Drop the ACCEPTED stream first so the listener side enters
+        //    TIME_WAIT on that port.
+        drop(accepted);
+        drop(client);
+        drop(std_listener);
+
+        // 4. Assert that LocalListener::bind can reclaim the port.
+        let listener = LocalListener::bind(port)
+            .await
+            .expect("bind must succeed despite TIME_WAIT");
+        assert_eq!(
+            listener.port(),
+            port,
+            "the listener must bind the same port that has a TIME_WAIT entry"
+        );
     }
 
     /// IPv6-only connect succeeds (loopback).

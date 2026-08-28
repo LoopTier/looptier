@@ -23,7 +23,15 @@ impl TEventLoop for BonjourEventLoop {
             .lock()
             .expect("should have been able to obtain lock on service ref");
 
-        let select = unsafe { ffi::bonjour::read_select(service.sock_fd(), timeout)? };
+        let fd = unsafe { service.sock_fd() };
+        // DNSServiceRefSockFD returns -1 when the ref is invalid or
+        // deallocated. Passing -1 to FD_SET writes outside the fd_set
+        // buffer, so return an error early.
+        if fd == -1 {
+            return Err("DNSServiceRefSockFD returned -1 (invalid service ref)".into());
+        }
+
+        let select = unsafe { ffi::bonjour::read_select(fd, timeout)? };
 
         if select > 0 {
             unsafe { service.process_result() }

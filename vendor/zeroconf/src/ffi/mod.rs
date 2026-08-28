@@ -55,38 +55,63 @@ impl<T> UnwrapMutOrNull<T> for Option<*mut T> {
 pub(crate) mod bonjour {
     use crate::Result;
     use libc::{fd_set, suseconds_t, time_t, timeval};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use std::{mem, ptr};
 
     /// Performs a unix `select()` on the specified `sock_fd` and `timeout`. Returns the select result
     /// or `Err` if the result is negative.
     ///
+    /// Retries automatically when `select()` returns `EINTR` (interrupted by
+    /// a signal). Each retry recomputes the remaining time from the original
+    /// deadline so that signal storms cannot extend the wait. Any other
+    /// negative result is returned as an error.
+    ///
     /// # Safety
     /// This function is unsafe because it directly interfaces with C-library system calls.
     pub unsafe fn read_select(sock_fd: i32, timeout: Duration) -> Result<u32> {
-        let mut read_flags: fd_set = unsafe { mem::zeroed() };
+        if sock_fd < 0 || sock_fd as usize >= libc::FD_SETSIZE {
+            return Err("select(): file descriptor outside fd_set range".into());
+        }
 
-        unsafe { libc::FD_ZERO(&mut read_flags) };
-        unsafe { libc::FD_SET(sock_fd, &mut read_flags) };
+        let deadline = Instant::now() + timeout;
 
-        let tv_sec = timeout.as_secs() as time_t;
-        let tv_usec = timeout.subsec_micros() as suseconds_t;
-        let mut timeout = timeval { tv_sec, tv_usec };
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(0);
+            }
 
-        let result = unsafe {
-            libc::select(
-                sock_fd + 1,
-                &mut read_flags,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut timeout,
-            )
-        };
+            let tv_sec = remaining.as_secs() as time_t;
+            let tv_usec = remaining.subsec_micros() as suseconds_t;
 
-        if result < 0 {
-            Err("select(): returned error status".into())
-        } else {
-            Ok(result as u32)
+            let mut read_flags: fd_set = unsafe { mem::zeroed() };
+            unsafe { libc::FD_ZERO(&mut read_flags) };
+            unsafe { libc::FD_SET(sock_fd, &mut read_flags) };
+
+            let mut tv = timeval { tv_sec, tv_usec };
+
+            let result = unsafe {
+                libc::select(
+                    sock_fd + 1,
+                    &mut read_flags,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut tv,
+                )
+            };
+
+            if result >= 0 {
+                return Ok(result as u32);
+            }
+
+            // EINTR: a signal interrupted select(). Retry with the
+            // remaining time until the original deadline.
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+
+            return Err("select(): returned error status".into());
         }
     }
 }
