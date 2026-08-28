@@ -1,6 +1,8 @@
 //! CLI tests for `lptr point self`.
 
-use assert_cmd::Command;
+mod common;
+
+use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr::i18n;
 use sha2::{Digest, Sha256};
@@ -8,19 +10,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
-/// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
-fn lptr_cmd(data_dir: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
-    cmd.env("LPTR_DATA_DIR", data_dir);
-    cmd
-}
-
-/// Create a fresh identity by running `lptr service run` once.
+/// Create an identity by starting the service briefly and then stopping it.
 fn create_identity(data_dir: &std::path::Path) {
-    lptr_cmd(data_dir)
-        .args(["service", "run"])
-        .assert()
-        .success();
+    let _svc = ServiceProcess::start(data_dir);
 }
 
 /// Read the private key bytes from identity.toml in the given data directory.
@@ -254,31 +246,29 @@ fn no_private_key_in_output() {
         "output must not contain secret key in uppercase hex"
     );
 
-    // Check `service run` output.
-    let output2 = lptr_cmd(tmp.path())
-        .args(["service", "run"])
-        .assert()
-        .success();
-
-    let stdout2 = String::from_utf8_lossy(&output2.get_output().stdout);
-    let stderr2 = String::from_utf8_lossy(&output2.get_output().stderr);
-    let all2 = format!("{stdout2}{stderr2}").to_ascii_lowercase();
+    // Check `service run` output (both stdout and stderr).
+    let svc = ServiceProcess::start(tmp.path());
+    let stdout_lines = svc.captured_stdout();
+    let stderr_lines = svc.captured_stderr();
+    let svc_output =
+        format!("{}\n{}", stdout_lines.join("\n"), stderr_lines.join("\n"),).to_ascii_lowercase();
+    drop(svc);
 
     assert!(
-        !all2.contains(&b64.to_ascii_lowercase()),
-        "service run output must not contain secret key in base64"
+        !svc_output.contains(&b64.to_ascii_lowercase()),
+        "service output must not contain secret key in base64"
     );
     assert!(
-        !all2.contains(&b32.to_ascii_lowercase()),
-        "service run output must not contain secret key in base32"
+        !svc_output.contains(&b32.to_ascii_lowercase()),
+        "service output must not contain secret key in base32"
     );
     assert!(
-        !all2.contains(&hex_lower),
-        "service run output must not contain secret key in lowercase hex"
+        !svc_output.contains(&hex_lower),
+        "service output must not contain secret key in lowercase hex"
     );
     assert!(
-        !all2.contains(&hex_upper.to_ascii_lowercase()),
-        "service run output must not contain secret key in uppercase hex"
+        !svc_output.contains(&hex_upper.to_ascii_lowercase()),
+        "service output must not contain secret key in uppercase hex"
     );
 }
 

@@ -63,6 +63,10 @@ pub fn error_prefix() -> &'static str {
 pub fn render_daemon_error(err: &DaemonError) -> String {
     match err {
         DaemonError::KeyStore(ks) => render_keystore_error(ks),
+        DaemonError::Transport(te) => {
+            let info = lptr_daemon::transport_error_to_info(te);
+            render_transport_error_info(&info)
+        }
     }
 }
 
@@ -116,9 +120,16 @@ pub fn error_no_identity() -> &'static str {
 // Informational messages
 // ---------------------------------------------------------------------------
 
-/// The "service started" status line.
+/// The "service started" status line (stderr, informational).
 pub fn msg_service_started(short_id: &str, name: &str) -> String {
     format!("service started: {short_id} ({name})")
+}
+
+/// The ready line printed to stdout when the service is fully up.
+///
+/// This format is stable. Tests parse the port from it.
+pub fn service_ready(short_id: &str, port: u16) -> String {
+    format!("service ready: {short_id} port {port}")
 }
 
 /// Error text when the platform data directory cannot be determined.
@@ -129,4 +140,85 @@ pub fn error_no_data_dir() -> &'static str {
 /// Wrap a raw daemon/IPC error detail in a catalog template.
 pub fn error_service(detail: &str) -> String {
     format!("service error: {detail}")
+}
+
+/// Error text when the IPC reply has an unexpected type.
+pub fn error_unexpected_reply() -> &'static str {
+    "unexpected reply"
+}
+
+/// Error text when the async runtime cannot be created.
+pub fn error_create_runtime(err: &std::io::Error) -> String {
+    format!("create async runtime: {err}")
+}
+
+/// Error text when the signal handler fails to install.
+pub fn error_signal_handler(err: &std::io::Error) -> String {
+    format!("signal handler: {err}")
+}
+
+/// Error text when the accept loop encounters an error.
+pub fn error_accept(err: &dyn std::fmt::Display) -> String {
+    format!("accept error: {err}")
+}
+
+// ---------------------------------------------------------------------------
+// Discovery output (point discover)
+// ---------------------------------------------------------------------------
+
+/// Column header: the short Point ID.
+pub fn header_point() -> &'static str {
+    "POINT"
+}
+
+/// Column header: the address.
+pub fn header_address() -> &'static str {
+    "ADDRESS"
+}
+
+/// Column header: the port.
+pub fn header_port() -> &'static str {
+    "PORT"
+}
+
+/// Message when `point discover` finds no peers.
+pub fn msg_no_points_found() -> &'static str {
+    "no points found"
+}
+
+/// Render a structured transport error from the IPC layer.
+///
+/// This is the single render path for all transport errors. Both the
+/// service-run path (via `render_daemon_error`) and the discover path
+/// route through this function.
+pub fn render_transport_error_info(err: &lptr_ipc::TransportErrorInfo) -> String {
+    use lptr_ipc::TransportErrorKind;
+    match &err.kind {
+        TransportErrorKind::DaemonUnavailable => {
+            format!("the DNS-SD daemon is not available: {}", err.detail)
+        }
+        TransportErrorKind::RegistrationFailed => {
+            format!("DNS-SD registration failed: {}", err.detail)
+        }
+        TransportErrorKind::BrowseFailed => {
+            format!("DNS-SD browse failed: {}", err.detail)
+        }
+        TransportErrorKind::AllAddressesUnreachable => {
+            "all addresses for the peer are unreachable".to_string()
+        }
+        TransportErrorKind::BindFailed => {
+            if let Some(port) = err.port {
+                format!("bind failed on port {port}: {}", err.detail)
+            } else {
+                format!("bind failed: {}", err.detail)
+            }
+        }
+        TransportErrorKind::Io => err.detail.clone(),
+        TransportErrorKind::UnknownNetwork => {
+            format!(
+                "unknown network \"{}\"; only \"local\" is available",
+                err.detail
+            )
+        }
+    }
 }

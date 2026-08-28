@@ -51,6 +51,29 @@ impl DeviceId {
         self.full()[..SHORT_LEN].to_string()
     }
 
+    /// Parse a full 52-character Device ID string.
+    ///
+    /// The string must be exactly 52 lowercase base32 characters (RFC 4648,
+    /// no padding). Returns an error when the format is invalid.
+    pub fn parse(s: &str) -> Result<Self, ParseIdError> {
+        if s.len() != FULL_LEN {
+            return Err(ParseIdError::WrongLength { len: s.len() });
+        }
+        // base32 alphabet check: decode the uppercase form. An invalid
+        // character or wrong length produces a decode error.
+        let upper = s.to_ascii_uppercase();
+        let bytes = BASE32_NOPAD
+            .decode(upper.as_bytes())
+            .map_err(|_| ParseIdError::InvalidBase32)?;
+        // The lowercase check happens after decode so we reject mixed-case
+        // strings that would otherwise decode correctly.
+        if s.as_bytes().iter().any(|&b| b.is_ascii_uppercase()) {
+            return Err(ParseIdError::InvalidBase32);
+        }
+        let arr: [u8; 32] = bytes.try_into().map_err(|_| ParseIdError::InvalidBase32)?;
+        Ok(Self(arr))
+    }
+
     /// Return the raw SHA-256 hash bytes.
     pub fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -102,6 +125,21 @@ impl fmt::Debug for DeviceId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "DeviceId({})", self.short())
     }
+}
+
+/// Errors from [`DeviceId::parse`].
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum ParseIdError {
+    /// The string length is not 52 characters.
+    #[error("Device ID must be {FULL_LEN} characters, got {len}")]
+    WrongLength {
+        /// The actual length.
+        len: usize,
+    },
+
+    /// The string contains characters outside the lowercase base32 alphabet.
+    #[error("Device ID contains invalid base32 characters")]
+    InvalidBase32,
 }
 
 /// Errors from [`DeviceId::resolve_prefix`].

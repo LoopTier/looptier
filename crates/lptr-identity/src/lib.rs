@@ -6,5 +6,5 @@
 pub mod device_id;
 pub mod keystore;
 
-pub use device_id::DeviceId;
+pub use device_id::{DeviceId, ParseIdError};
 pub use keystore::{DeviceIdentity, FileKeyStore, KeyStore, KeyStoreError};

@@ -1,8 +1,8 @@
 //! IPC message types between the `lptr` client and the daemon.
 //!
-//! This is a walking skeleton. Only the `get-self` request exists. The full
-//! IPC contract (framing, error envelope, Unix socket transport) comes with
-//! a later feature.
+//! This is a walking skeleton. The `get-self` and `discover` requests exist.
+//! The full IPC contract (framing, error envelope, Unix socket transport)
+//! comes with a later feature.
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,11 @@ use serde::{Deserialize, Serialize};
 pub enum IpcRequest {
     /// Request the local device identity.
     GetSelf,
+    /// Discover peers on a named network (e.g. "local").
+    Discover {
+        /// The network to browse. Only "local" is supported.
+        network: String,
+    },
 }
 
 /// A reply from the daemon to the client.
@@ -19,8 +24,76 @@ pub enum IpcReply {
     /// The local device identity.
     SelfInfo(SelfInfo),
 
+    /// Discovered peers on a network.
+    DiscoverResult(DiscoverResult),
+
+    /// A transport or discovery error, structured for i18n rendering.
+    TransportError(TransportErrorInfo),
+
     /// An error from the daemon.
     Error(String),
+}
+
+/// A structured transport error passed through the IPC reply.
+///
+/// This carries the variant kind and a detail string so the CLI can render
+/// the error through the message catalog instead of passing a pre-formatted
+/// string. The full IPC error envelope (stable codes, message keys) comes
+/// with a later feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportErrorInfo {
+    /// The error variant kind.
+    pub kind: TransportErrorKind,
+    /// A human-readable detail string.
+    pub detail: String,
+    /// The port number, when the error is port-specific (e.g. `BindFailed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// The transport error variant kind.
+///
+/// Mirrors the variant names in `lptr_transport::TransportError` without
+/// pulling in the transport crate as a dependency. The CLI uses this enum
+/// to route to the correct catalog entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TransportErrorKind {
+    /// The DNS-SD daemon is not available.
+    DaemonUnavailable,
+    /// DNS-SD registration failed.
+    RegistrationFailed,
+    /// DNS-SD browse failed.
+    BrowseFailed,
+    /// All resolved addresses were unreachable.
+    AllAddressesUnreachable,
+    /// TCP bind failed.
+    BindFailed,
+    /// A general I/O error.
+    Io,
+    /// Unknown network name.
+    UnknownNetwork,
+}
+
+/// The result of a `Discover` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoverResult {
+    /// The discovered peers.
+    pub points: Vec<DiscoveredPointInfo>,
+}
+
+/// One discovered peer, as returned by the Discover IPC reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredPointInfo {
+    /// The full 52-character Device ID.
+    pub device_id: String,
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The resolved network addresses.
+    pub addrs: Vec<String>,
+    /// The service port.
+    pub port: u16,
+    /// Whether this Point can be controlled.
+    pub target_capable: bool,
 }
 
 /// The fields returned by `point self`.

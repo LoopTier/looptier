@@ -1,18 +1,13 @@
 //! CLI tests for `lptr service run`.
 
-use assert_cmd::Command;
+mod common;
+
+use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
-
-/// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
-fn lptr_cmd(data_dir: &std::path::Path) -> Command {
-    let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
-    cmd.env("LPTR_DATA_DIR", data_dir);
-    cmd
-}
 
 /// Read the identity file and return the full Device ID derived from the
 /// stored private key.
@@ -35,15 +30,26 @@ fn read_device_id(data_dir: &std::path::Path) -> String {
     BASE32_NOPAD.encode(&hash).to_ascii_lowercase()
 }
 
+/// Read the private key bytes from identity.toml.
+fn read_private_key(data_dir: &std::path::Path) -> Vec<u8> {
+    let path = data_dir.join("identity").join("identity.toml");
+    let content = fs::read_to_string(&path).expect("identity file must exist");
+    let table: toml::Table = content.parse().expect("identity file must be valid TOML");
+    let b64 = table["private_key"]
+        .as_str()
+        .expect("private_key must be a string");
+    BASE64
+        .decode(b64.as_bytes())
+        .expect("private_key base64 must decode")
+}
+
 /// First start creates the identity file. The display name equals the hostname.
 #[test]
 fn creates_identity_on_first_start() {
     let tmp = TempDir::new().unwrap();
 
-    lptr_cmd(tmp.path())
-        .args(["service", "run"])
-        .assert()
-        .success();
+    // Start the long-running service and wait for the ready line.
+    let svc = ServiceProcess::start(tmp.path());
 
     // The identity file must exist.
     let id_file = tmp.path().join("identity").join("identity.toml");
@@ -74,6 +80,11 @@ fn creates_identity_on_first_start() {
         name, expected_hostname,
         "display name must equal the hostname"
     );
+
+    // The service must have bound a valid port.
+    assert_ne!(svc.port, 0, "bound port must not be 0");
+
+    drop(svc); // kills the service
 }
 
 /// Restart keeps the same Device ID.
@@ -82,18 +93,16 @@ fn restart_keeps_device_id() {
     let tmp = TempDir::new().unwrap();
 
     // First start.
-    lptr_cmd(tmp.path())
-        .args(["service", "run"])
-        .assert()
-        .success();
+    {
+        let _svc = ServiceProcess::start(tmp.path());
+    } // kills the service
 
     let id_first = read_device_id(tmp.path());
 
     // Second start.
-    lptr_cmd(tmp.path())
-        .args(["service", "run"])
-        .assert()
-        .success();
+    {
+        let _svc = ServiceProcess::start(tmp.path());
+    } // kills the service
 
     let id_second = read_device_id(tmp.path());
 
@@ -113,6 +122,7 @@ fn refuses_missing_key_with_trust() {
 
     let output = lptr_cmd(tmp.path())
         .args(["service", "run"])
+        .timeout(std::time::Duration::from_secs(10))
         .assert()
         .failure();
 
@@ -148,6 +158,7 @@ fn refuses_corrupt_key() {
 
     let output = lptr_cmd(tmp.path())
         .args(["service", "run"])
+        .timeout(std::time::Duration::from_secs(10))
         .assert()
         .failure();
 
@@ -171,10 +182,9 @@ fn refuses_loose_permissions() {
     let tmp = TempDir::new().unwrap();
 
     // Create a valid identity first.
-    lptr_cmd(tmp.path())
-        .args(["service", "run"])
-        .assert()
-        .success();
+    {
+        let _svc = ServiceProcess::start(tmp.path());
+    }
 
     // Loosen the file permissions.
     let id_file = tmp.path().join("identity").join("identity.toml");
@@ -182,6 +192,7 @@ fn refuses_loose_permissions() {
 
     let output = lptr_cmd(tmp.path())
         .args(["service", "run"])
+        .timeout(std::time::Duration::from_secs(10))
         .assert()
         .failure();
 
@@ -190,4 +201,89 @@ fn refuses_loose_permissions() {
         stderr.contains("chmod") && stderr.contains("0644"),
         "error must name the mode and the fix, got: {stderr}"
     );
+}
+
+/// Port fallback: when the default port is taken, the service falls back to
+/// an ephemeral port. The advertised port matches the bound port.
+#[test]
+fn port_fallback_when_taken() {
+    // Bind a blocker on the default port. This must succeed for the test to
+    // be meaningful.
+    let blocker = std::net::TcpListener::bind(("0.0.0.0", lptr_transport::DEFAULT_PORT))
+        .expect("blocker must bind the default port");
+    let blocked_port = blocker.local_addr().unwrap().port();
+    assert_eq!(blocked_port, lptr_transport::DEFAULT_PORT);
+
+    let tmp = TempDir::new().unwrap();
+    let svc = ServiceProcess::start(tmp.path());
+
+    // The service must have fallen back to an ephemeral port.
+    assert_ne!(
+        svc.port,
+        lptr_transport::DEFAULT_PORT,
+        "service must fall back to an ephemeral port"
+    );
+    assert_ne!(svc.port, 0, "bound port must not be 0");
+
+    // Browse DNS-SD to verify the advertised port equals the bound port.
+    let browser_id = lptr_identity::DeviceId::from_public_key(&[99u8; 32]);
+    let found = lptr_transport::dnssd::browse_once(
+        &browser_id,
+        std::time::Duration::from_secs(lptr_transport::BROWSE_WINDOW_SECS),
+    )
+    .expect("DNS-SD browse must succeed");
+
+    let service_id = read_device_id(tmp.path());
+    let peer = found
+        .iter()
+        .find(|p| p.device_id.full() == service_id)
+        .expect("the service must appear in the browse results");
+    assert_eq!(
+        peer.port, svc.port,
+        "advertised port must equal the bound port"
+    );
+
+    drop(blocker);
+    drop(svc);
+}
+
+/// No secret bytes appear in the service run output (stdout or stderr).
+/// Checks base64, base32, lowercase hex, and uppercase hex encodings.
+#[test]
+fn no_private_key_in_service_output() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ServiceProcess::start(tmp.path());
+
+    let secret_bytes = read_private_key(tmp.path());
+
+    // Encode the secret in every format that might leak.
+    let b64 = BASE64.encode(&secret_bytes);
+    let b32 = BASE32_NOPAD.encode(&secret_bytes);
+    let hex_lower: String = secret_bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let hex_upper: String = secret_bytes.iter().map(|b| format!("{b:02X}")).collect();
+
+    // Capture both stdout and stderr from the running service.
+    let stderr_lines = svc.captured_stderr();
+    let stdout_lines = svc.captured_stdout();
+    let combined =
+        format!("{}\n{}", stdout_lines.join("\n"), stderr_lines.join("\n"),).to_ascii_lowercase();
+
+    assert!(
+        !combined.contains(&b64.to_ascii_lowercase()),
+        "service output must not contain secret key in base64"
+    );
+    assert!(
+        !combined.contains(&b32.to_ascii_lowercase()),
+        "service output must not contain secret key in base32"
+    );
+    assert!(
+        !combined.contains(&hex_lower),
+        "service output must not contain secret key in lowercase hex"
+    );
+    assert!(
+        !combined.contains(&hex_upper.to_ascii_lowercase()),
+        "service output must not contain secret key in uppercase hex"
+    );
+
+    drop(svc);
 }

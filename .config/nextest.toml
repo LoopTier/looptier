@@ -1,8 +1,21 @@
 # Nextest profiles for the looptier core workspace.
 
+# The port_fallback_when_taken test binds the default port (47100) and
+# starts a service that falls back to an ephemeral port. It needs
+# exclusive access to the test runner so no other test grabs port 47100
+# concurrently. Setting threads-required to num-test-threads reserves
+# all test slots for this test while it runs.
+[[profile.default.overrides]]
+filter = "test(=port_fallback_when_taken)"
+threads-required = "num-test-threads"
+
 [profile.evidence]
 fail-fast = false
 failure-output = "immediate-final"
+
+[[profile.evidence.overrides]]
+filter = "test(=port_fallback_when_taken)"
+threads-required = "num-test-threads"
 
 [profile.evidence.junit]
 path = "junit.xml"

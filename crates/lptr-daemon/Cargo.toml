@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+lptr-transport = { path = "../lptr-transport" }
 thiserror = { workspace = true }

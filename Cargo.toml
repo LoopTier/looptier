@@ -5,7 +5,9 @@ members = [
     "crates/lptr-daemon",
     "crates/lptr-identity",
     "crates/lptr-ipc",
+    "crates/lptr-transport",
 ]
+exclude = ["vendor/zeroconf"]
 
 [workspace.package]
 edition = "2024"
