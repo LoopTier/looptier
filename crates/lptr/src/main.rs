@@ -113,10 +113,12 @@ fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
 
 /// `lptr service run`: start the daemon and keep it running.
 ///
-/// The startup order is: identity, TCP listener, DNS-SD advertisement. The
-/// service prints a ready line to stdout when all components are up, then
-/// blocks until SIGINT or SIGTERM. On shutdown it drops the DNS-SD
-/// registration handle, which unregisters the advertisement.
+/// The startup order is: identity, TCP listener, ready line, DNS-SD
+/// advertisement. The ready line prints when the listener is bound and the
+/// port is known. A DNS-SD registration failure at startup is not fatal:
+/// the service logs the error and the background thread retries. On
+/// shutdown the service drops the DNS-SD registration handle, which
+/// unregisters the advertisement.
 fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
     let daemon = Daemon::start(data_dir.to_path_buf()).map_err(CliError::Daemon)?;
 
@@ -138,17 +140,41 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
             .map_err(|e| CliError::Daemon(DaemonError::from(e)))?;
         let port = listener.port();
 
-        // Register the DNS-SD advertisement with the bound port.
-        let _registration = lptr_transport::dnssd::register(&device_id, port, true)
-            .map_err(|e| CliError::Daemon(DaemonError::from(e)))?;
-
-        // Print the ready line to stdout (stable format, parsed by tests).
-        println!("{}", i18n::service_ready(&short_id, port));
-
-        // Signal handlers.
+        // Install signal handlers before the ready line so the whole
+        // post-ready lifetime has handlers active. A SIGTERM that arrives
+        // between the ready line and the end of register() (which can
+        // block up to 15 s) must trigger a clean exit, not the default
+        // disposition (rc 143).
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate())
             .map_err(|e| CliError::Ipc(i18n::error_signal_handler(&e)))?;
+        let ctrl_c = tokio::signal::ctrl_c();
+        tokio::pin!(ctrl_c);
+
+        // Print the ready line to stdout (stable format, parsed by tests).
+        // The service is ready when the listener is bound and the port is
+        // known. Registration state does not affect readiness.
+        println!("{}", i18n::service_ready(&short_id, port));
+
+        // Register the DNS-SD advertisement with the bound port.
+        // A first-attempt failure is not fatal. The background thread
+        // keeps retrying and the advertisement appears when the daemon
+        // becomes available.
+        let _registration = match lptr_transport::dnssd::register(&device_id, port, true) {
+            Ok((handle, None)) => Some(handle),
+            Ok((handle, Some(err))) => {
+                let info = lptr_daemon::transport_error_to_info(&err);
+                let rendered = i18n::render_transport_error_info(&info);
+                eprintln!("{}", i18n::warn_registration_unavailable(&rendered));
+                Some(handle)
+            }
+            Err(err) => {
+                let info = lptr_daemon::transport_error_to_info(&err);
+                let rendered = i18n::render_transport_error_info(&info);
+                eprintln!("{}", i18n::warn_discovery_unavailable(&rendered));
+                None
+            }
+        };
 
         // Run the accept loop until a shutdown signal arrives. Each accepted
         // connection takes a PreHandshakeGuard. When the pre-handshake cap is
@@ -173,7 +199,7 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
                         }
                     }
                 }
-                _ = tokio::signal::ctrl_c() => break,
+                _ = &mut ctrl_c => break,
                 _ = sigterm.recv() => break,
             }
         }

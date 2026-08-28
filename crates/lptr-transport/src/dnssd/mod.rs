@@ -287,17 +287,19 @@ pub fn browse_once(
 /// Register a DNS-SD service with the system daemon.
 ///
 /// Runs the registration on a background thread. Returns a
-/// `RegistrationHandle` that keeps the registration alive. Drop the handle
-/// to unregister.
+/// `RegistrationHandle` that keeps the registration alive and an optional
+/// error from the first registration attempt. When the error is `Some`,
+/// the background thread is still running and will keep retrying with
+/// exponential backoff. Drop the handle to unregister.
 ///
-/// When the backend fails (for example, the daemon restarts), the thread
-/// rebuilds the registration with exponential backoff starting at
-/// `REGISTRATION_RETRY_BASE_SECS`.
+/// Only hard failures (thread spawn, missing platform backend) return
+/// `Err`. A daemon that is temporarily unreachable produces
+/// `Ok((handle, Some(error)))`.
 pub fn register(
     device_id: &DeviceId,
     port: u16,
     target_capable: bool,
-) -> Result<RegistrationHandle, TransportError> {
+) -> Result<(RegistrationHandle, Option<TransportError>), TransportError> {
     #[cfg(target_os = "linux")]
     {
         avahi::register(device_id, port, target_capable)

@@ -24,7 +24,37 @@ pub struct ServiceProcess {
     stdout_lines: Arc<Mutex<Vec<String>>>,
 }
 
+/// Builder for a `ServiceProcess` with extra configuration.
+#[allow(dead_code)]
+pub struct ServiceProcessBuilder {
+    data_dir: std::path::PathBuf,
+    env_vars: Vec<(String, String)>,
+}
+
+#[allow(dead_code)]
+impl ServiceProcessBuilder {
+    /// Add an environment variable to the child process.
+    pub fn env(mut self, key: &str, value: &str) -> Self {
+        self.env_vars.push((key.to_string(), value.to_string()));
+        self
+    }
+
+    /// Spawn the service and wait for the ready line.
+    pub fn start(self) -> ServiceProcess {
+        ServiceProcess::start_inner(&self.data_dir, &self.env_vars)
+    }
+}
+
 impl ServiceProcess {
+    /// Create a builder with extra configuration for the child process.
+    #[allow(dead_code)]
+    pub fn builder(data_dir: &std::path::Path) -> ServiceProcessBuilder {
+        ServiceProcessBuilder {
+            data_dir: data_dir.to_path_buf(),
+            env_vars: Vec::new(),
+        }
+    }
+
     /// Spawn `lptr service run` and wait for the ready line on stdout.
     ///
     /// Returns the running process with the bound port. Panics when the
@@ -32,14 +62,21 @@ impl ServiceProcess {
     /// and stderr are captured in background threads and available via
     /// `captured_stdout` and `captured_stderr`.
     pub fn start(data_dir: &std::path::Path) -> Self {
+        Self::start_inner(data_dir, &[])
+    }
+
+    /// Internal constructor shared by `start` and the builder.
+    fn start_inner(data_dir: &std::path::Path, extra_env: &[(String, String)]) -> Self {
         let bin = assert_cmd::cargo::cargo_bin("lptr");
-        let mut child = std::process::Command::new(bin)
-            .env("LPTR_DATA_DIR", data_dir)
+        let mut cmd = std::process::Command::new(bin);
+        cmd.env("LPTR_DATA_DIR", data_dir)
             .args(["service", "run"])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn must succeed");
+            .stderr(Stdio::piped());
+        for (key, value) in extra_env {
+            cmd.env(key, value);
+        }
+        let mut child = cmd.spawn().expect("spawn must succeed");
 
         let stdout = child.stdout.take().expect("stdout must be piped");
         let stderr = child.stderr.take().expect("stderr must be piped");
@@ -122,6 +159,12 @@ impl ServiceProcess {
             stderr_lines,
             stdout_lines,
         }
+    }
+
+    /// Return true when the child process is still running.
+    #[allow(dead_code)]
+    pub fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
     }
 
     /// Return a snapshot of the captured stderr lines.

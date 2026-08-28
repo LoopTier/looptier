@@ -162,6 +162,21 @@ pub fn error_accept(err: &dyn std::fmt::Display) -> String {
     format!("accept error: {err}")
 }
 
+/// Warning text when DNS-SD registration cannot start but the background
+/// thread is retrying.
+pub fn warn_registration_unavailable(rendered_error: &str) -> String {
+    format!("{rendered_error}; the service will retry in the background")
+}
+
+/// Warning text when DNS-SD registration fails with no retry thread.
+/// Discovery is unavailable for this run. The service continues without it.
+pub fn warn_discovery_unavailable(rendered_error: &str) -> String {
+    format!(
+        "{rendered_error}; discovery is unavailable for this run, \
+         the service continues without it"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Discovery output (point discover)
 // ---------------------------------------------------------------------------

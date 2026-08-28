@@ -40,6 +40,14 @@ fn service_type() -> Result<ServiceType, TransportError> {
     })
 }
 
+/// Format a detail string for `DaemonUnavailable` with the daemon name.
+///
+/// Every `DaemonUnavailable` error from this module names `mDNSResponder`
+/// so the user-visible message identifies the daemon.
+fn daemon_detail(msg: &str) -> String {
+    format!("mDNSResponder: {msg}")
+}
+
 // ---- Browse -----------------------------------------------------------------
 
 /// Internal event type for the browse channel.
@@ -101,7 +109,7 @@ pub(super) fn browse_once(
     let event_loop = browser
         .browse_services()
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: e.to_string(),
+            detail: daemon_detail(&e.to_string()),
         })?;
 
     // Run the event loop on a dedicated thread.
@@ -228,20 +236,28 @@ fn build_and_register(
 }
 
 /// Register a DNS-SD service with the system daemon.
+///
+/// Returns a `RegistrationHandle` and an optional error from the first
+/// registration attempt. When the error is `Some`, the background thread
+/// is still running and will keep retrying with backoff.
 pub(super) fn register(
     device_id: &DeviceId,
     port: u16,
     target_capable: bool,
-) -> Result<RegistrationHandle, TransportError> {
+) -> Result<(RegistrationHandle, Option<TransportError>), TransportError> {
     let svc_type = service_type()?;
 
     let instance_name = advert::instance_name(device_id);
     let txt_pairs = advert::encode_txt(device_id, target_capable);
 
-    let (service, event_loop) = build_and_register(&svc_type, &instance_name, &txt_pairs, port)
-        .map_err(|e| TransportError::DaemonUnavailable {
-            detail: e.to_string(),
-        })?;
+    let first_attempt = build_and_register(&svc_type, &instance_name, &txt_pairs, port);
+    let init_error = first_attempt
+        .as_ref()
+        .err()
+        .map(|e| TransportError::DaemonUnavailable {
+            detail: daemon_detail(&e.to_string()),
+        });
+    let first_success = first_attempt.ok();
 
     let stop = Arc::new(Mutex::new(false));
     let stop_clone = Arc::clone(&stop);
@@ -249,22 +265,70 @@ pub(super) fn register(
     let thread = std::thread::Builder::new()
         .name("lptr-dnssd-register".to_string())
         .spawn(move || {
-            registration_loop(
-                service,
-                event_loop,
-                &stop_clone,
-                &svc_type,
-                &instance_name,
-                &txt_pairs,
-                port,
-            );
+            if let Some((service, event_loop)) = first_success {
+                registration_loop(
+                    service,
+                    event_loop,
+                    &stop_clone,
+                    &svc_type,
+                    &instance_name,
+                    &txt_pairs,
+                    port,
+                );
+            } else {
+                retry_then_loop(&stop_clone, &svc_type, &instance_name, &txt_pairs, port);
+            }
         })
         .map_err(|e| TransportError::Io {
             context: "spawn registration thread".to_string(),
             source: e,
         })?;
 
-    Ok(RegistrationHandle::from_thread(thread, stop))
+    Ok((RegistrationHandle::from_thread(thread, stop), init_error))
+}
+
+/// Retry `build_and_register` with exponential backoff until it succeeds
+/// or the stop flag is set, then enter the normal `registration_loop`.
+///
+/// Used when the first registration attempt fails at startup.
+fn retry_then_loop(
+    stop: &Mutex<bool>,
+    service_type: &ServiceType,
+    instance_name: &str,
+    txt_pairs: &[(String, String)],
+    port: u16,
+) {
+    let mut retry_secs = REGISTRATION_RETRY_BASE_SECS;
+    loop {
+        if should_stop(stop) {
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_secs(retry_secs);
+        if sleep_until_or_stop(deadline, stop) {
+            return;
+        }
+        match build_and_register(service_type, instance_name, txt_pairs, port) {
+            Ok((service, event_loop)) => {
+                if should_stop(stop) {
+                    return;
+                }
+                registration_loop(
+                    service,
+                    event_loop,
+                    stop,
+                    service_type,
+                    instance_name,
+                    txt_pairs,
+                    port,
+                );
+                return;
+            }
+            Err(e) => {
+                eprintln!("DNS-SD registration rebuild failed: {e}; retrying in {retry_secs}s");
+                retry_secs = (retry_secs * 2).min(REGISTRATION_RETRY_MAX_SECS);
+            }
+        }
+    }
 }
 
 /// The supervised registration event loop. On poll failure, rebuild with

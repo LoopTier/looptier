@@ -256,7 +256,7 @@ pub(super) fn browse_once(
         .enable_all()
         .build()
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("create async runtime: {e}"),
+            detail: daemon_detail(&format!("create async runtime: {e}")),
         })?;
 
     rt.block_on(browse_once_async(&own_full, duration))
@@ -287,22 +287,22 @@ async fn browse_once_async(
 
     let builder = zbus::connection::Builder::system()
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("D-Bus system bus address: {e}"),
+            detail: daemon_detail(&format!("D-Bus system bus address: {e}")),
         })?
         .method_timeout(CONNECT_TIMEOUT);
 
     let connection = tokio::time::timeout(CONNECT_TIMEOUT, builder.build())
         .await
         .map_err(|_| TransportError::DaemonUnavailable {
-            detail: "D-Bus system bus connect timed out".to_string(),
+            detail: daemon_detail("D-Bus system bus connect timed out"),
         })?
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("D-Bus system bus: {e}"),
+            detail: daemon_detail(&format!("D-Bus system bus: {e}")),
         })?;
 
     let server2 = AvahiServer2Proxy::new(&connection).await.map_err(|e| {
         TransportError::DaemonUnavailable {
-            detail: format!("Avahi Server2 proxy: {e}"),
+            detail: daemon_detail(&format!("Server2 proxy: {e}")),
         }
     })?;
 
@@ -317,7 +317,7 @@ async fn browse_once_async(
         )
         .await
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("prepare service browser: {e}"),
+            detail: daemon_detail(&format!("prepare service browser: {e}")),
         })?;
 
     let browser = AvahiServiceBrowserProxy::builder(&connection)
@@ -540,12 +540,14 @@ async fn browse_once_async(
 /// connection and the entry group. The initial daemon verification runs on
 /// that thread; the caller waits for the result through a channel.
 ///
-/// Returns a `RegistrationHandle`; drop it to unregister.
+/// Returns a `RegistrationHandle` and an optional error from the first
+/// verification attempt. When the error is `Some`, the background thread
+/// is still running and will keep retrying with backoff.
 pub(super) fn register(
     device_id: &DeviceId,
     port: u16,
     target_capable: bool,
-) -> Result<RegistrationHandle, TransportError> {
+) -> Result<(RegistrationHandle, Option<TransportError>), TransportError> {
     let instance_name = advert::instance_name(device_id);
     let txt_pairs = advert::encode_txt(device_id, target_capable);
 
@@ -553,8 +555,8 @@ pub(super) fn register(
     let stop_clone = Arc::clone(&stop);
 
     // The spawned thread verifies the daemon first, then enters the
-    // registration loop. The result channel tells the caller whether the
-    // initial verification succeeded.
+    // registration loop regardless of the verification result. The result
+    // channel tells the caller whether the initial verification succeeded.
     let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), TransportError>>(1);
 
     let thread = std::thread::Builder::new()
@@ -572,37 +574,37 @@ pub(super) fn register(
     // so the total wait is CONNECT_TIMEOUT plus a 5-second buffer for the
     // verification call and channel overhead.
     let init_timeout = CONNECT_TIMEOUT + Duration::from_secs(5);
-    let init_result =
-        init_rx
-            .recv_timeout(init_timeout)
-            .map_err(|_| TransportError::DaemonUnavailable {
-                detail: "registration thread did not respond in time".to_string(),
-            })?;
-    init_result?;
+    let init_error = match init_rx.recv_timeout(init_timeout) {
+        Ok(Ok(())) => None,
+        Ok(Err(e)) => Some(e),
+        Err(_) => Some(TransportError::DaemonUnavailable {
+            detail: daemon_detail("registration thread did not respond in time"),
+        }),
+    };
 
-    Ok(RegistrationHandle::from_thread(thread, stop))
+    Ok((RegistrationHandle::from_thread(thread, stop), init_error))
 }
 
 /// Verify that the Avahi daemon is reachable on D-Bus.
 async fn verify_daemon() -> Result<(), TransportError> {
     let builder = zbus::connection::Builder::system()
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("D-Bus system bus address: {e}"),
+            detail: daemon_detail(&format!("D-Bus system bus address: {e}")),
         })?
         .method_timeout(CONNECT_TIMEOUT);
 
     let connection = tokio::time::timeout(CONNECT_TIMEOUT, builder.build())
         .await
         .map_err(|_| TransportError::DaemonUnavailable {
-            detail: "D-Bus system bus connect timed out".to_string(),
+            detail: daemon_detail("D-Bus system bus connect timed out"),
         })?
         .map_err(|e| TransportError::DaemonUnavailable {
-            detail: format!("D-Bus system bus: {e}"),
+            detail: daemon_detail(&format!("D-Bus system bus: {e}")),
         })?;
 
     let server = AvahiServerProxy::new(&connection).await.map_err(|e| {
         TransportError::DaemonUnavailable {
-            detail: format!("Avahi server proxy: {e}"),
+            detail: daemon_detail(&format!("server proxy: {e}")),
         }
     })?;
 
@@ -612,15 +614,28 @@ async fn verify_daemon() -> Result<(), TransportError> {
             .get_version_string()
             .await
             .map_err(|e| TransportError::DaemonUnavailable {
-                detail: format!("Avahi daemon not responding: {e}"),
+                detail: daemon_detail(&format!("not responding: {e}")),
             })?;
 
     Ok(())
 }
 
+/// Format a detail string for `DaemonUnavailable` with the daemon name.
+///
+/// Every `DaemonUnavailable` error from this module names `avahi-daemon`
+/// so the user-visible message identifies the daemon.
+fn daemon_detail(msg: &str) -> String {
+    format!("avahi-daemon: {msg}")
+}
+
 /// The registration thread entry point. Creates a tokio runtime, verifies
 /// the daemon, sends the result through `init_tx`, then enters the
 /// supervised registration loop.
+///
+/// The thread always enters the registration loop, even when the initial
+/// verification fails. The loop handles D-Bus connection failures with
+/// exponential backoff, so the advertisement appears when the daemon
+/// becomes available.
 fn registration_thread_with_init(
     instance_name: &str,
     txt_pairs: &[(String, String)],
@@ -635,24 +650,20 @@ fn registration_thread_with_init(
         Ok(r) => r,
         Err(e) => {
             let _ = init_tx.send(Err(TransportError::DaemonUnavailable {
-                detail: format!("create async runtime: {e}"),
+                detail: daemon_detail(&format!("create async runtime: {e}")),
             }));
             return;
         }
     };
 
-    // Verify the daemon inside this thread's runtime.
+    // Verify the daemon inside this thread's runtime. Send the result
+    // to the caller so it can log a first-attempt failure. The original
+    // error is sent as-is to avoid double-wrapping the detail.
     let verify_result = rt.block_on(verify_daemon());
-    let _ = init_tx.send(verify_result.as_ref().map(|_| ()).map_err(|e| {
-        TransportError::DaemonUnavailable {
-            detail: e.to_string(),
-        }
-    }));
+    let _ = init_tx.send(verify_result);
 
-    if verify_result.is_err() {
-        return;
-    }
-
+    // Always enter the registration loop. When the daemon is not
+    // reachable, the loop retries with exponential backoff.
     rt.block_on(registration_loop(instance_name, txt_pairs, port, stop));
 }
 

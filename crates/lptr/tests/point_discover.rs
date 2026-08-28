@@ -160,9 +160,14 @@ fn spoofed_advert_no_trust() {
     let forged_id = lptr_identity::DeviceId::from_public_key(&[0xAA; 32]);
 
     // Register a fake advertisement with the forged ID. Use an ephemeral port
-    // since no real service is listening. The registration must succeed.
-    let _fake_reg = lptr_transport::dnssd::register(&forged_id, 19999, true)
+    // since no real service is listening. The registration must succeed with
+    // no initial error.
+    let (_fake_reg, init_err) = lptr_transport::dnssd::register(&forged_id, 19999, true)
         .expect("forged registration must succeed");
+    assert!(
+        init_err.is_none(),
+        "forged registration must succeed: {init_err:?}"
+    );
 
     // Run discover.
     let output = lptr_cmd(tmp.path())
@@ -270,32 +275,61 @@ fn peer_appears_within_window() {
     );
 }
 
-/// When the DNS-SD daemon is absent, the command fails and names the daemon.
+/// When the DNS-SD daemon is unreachable, the service stays alive, logs the
+/// error naming avahi-daemon, and `point discover` fails naming avahi-daemon.
 ///
-/// This test requires stopping avahi-daemon, which needs root privileges.
-/// It is marked `#[ignore]` and runs only in the VM acceptance run where the
-/// daemon can be stopped.
+/// Uses a nonexistent D-Bus address to simulate an absent daemon. The test
+/// does not stop the host daemon and does not need root privileges.
+#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires avahi-daemon to be stopped; included in the VM acceptance run"]
 fn names_missing_daemon() {
-    // This test runs only on Linux where avahi-daemon is used.
-    if !cfg!(target_os = "linux") {
-        panic!("this test is Linux-only");
-    }
-
     let tmp = TempDir::new().unwrap();
+    // Create the identity with the real D-Bus address.
     create_identity(tmp.path());
 
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+
+    // Start the service with a nonexistent D-Bus address.
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start();
+
+    // Give the service a moment to log the registration failure.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    // The service must still be alive (listener bound, accept loop running).
+    assert!(
+        svc.is_alive(),
+        "the service must stay alive when the daemon is unreachable"
+    );
+
+    // The service stderr must contain the error naming avahi-daemon.
+    let stderr_lines = svc.captured_stderr();
+    let stderr_text = stderr_lines.join("\n");
+    assert!(
+        stderr_text.contains("avahi-daemon"),
+        "service stderr must name avahi-daemon, got: {stderr_text}"
+    );
+
+    // `point discover` with the same nonexistent D-Bus must fail and name
+    // avahi-daemon in the error output.
     let output = lptr_cmd(tmp.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
         .args(["point", "discover"])
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(30))
         .assert()
         .failure();
 
-    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let stderr_discover = String::from_utf8_lossy(&output.get_output().stderr);
     assert!(
-        stderr.contains("avahi") || stderr.contains("daemon") || stderr.contains("DNS-SD"),
-        "error must name the DNS-SD daemon, got: {stderr}"
+        stderr_discover.contains("avahi-daemon"),
+        "discover error must name avahi-daemon, got: {stderr_discover}"
+    );
+
+    // The service must still be alive after the discover call.
+    assert!(
+        svc.is_alive(),
+        "the service must remain alive after discover completes"
     );
 }
 
