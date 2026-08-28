@@ -16,6 +16,16 @@ pub enum IpcRequest {
         /// The network to browse. Only "local" is supported.
         network: String,
     },
+    /// Send ping probes to a peer inside the secure channel.
+    Ping {
+        /// A prefix or full Device ID of the target Point.
+        point: String,
+    },
+    /// List the known connection paths for a peer.
+    Paths {
+        /// A prefix or full Device ID of the target Point.
+        point: String,
+    },
 }
 
 /// A reply from the daemon to the client.
@@ -30,8 +40,46 @@ pub enum IpcReply {
     /// A transport or discovery error, structured for i18n rendering.
     TransportError(TransportErrorInfo),
 
-    /// An error from the daemon.
+    /// The combined ping result: all probes and the summary.
+    PingResult(PingResultReply),
+
+    /// The connection paths for a peer.
+    PathsResult(PathsResult),
+
+    /// A structured error from the daemon, routed through the catalog.
+    IpcError(IpcErrorKind),
+
+    /// An error from the daemon (legacy, unstructured).
     Error(String),
+}
+
+/// Structured error kinds carried through the IPC layer.
+///
+/// The CLI renders each variant through the message catalog. No user-facing
+/// text is produced by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcErrorKind {
+    /// The target Point is not paired.
+    NotPaired,
+    /// The point prefix argument is empty.
+    PrefixEmpty,
+    /// The point prefix argument is too long.
+    PrefixTooLong {
+        /// The actual length in characters.
+        len: usize,
+        /// The maximum allowed length.
+        max: usize,
+    },
+    /// The point prefix argument is too short.
+    PrefixTooShort {
+        /// The actual length in characters.
+        len: usize,
+        /// The minimum required length.
+        min: usize,
+    },
+    /// The point prefix argument contains characters outside the base32
+    /// alphabet.
+    PrefixNotBase32,
 }
 
 /// A structured transport error passed through the IPC reply.
@@ -94,6 +142,77 @@ pub struct DiscoveredPointInfo {
     pub port: u16,
     /// Whether this Point can be controlled.
     pub target_capable: bool,
+}
+
+/// The combined ping result: all probes and the summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingResultReply {
+    /// One entry per probe, in send order.
+    pub probes: Vec<PingProbeResult>,
+    /// The summary after all probes complete.
+    pub summary: PingSummary,
+}
+
+/// One ping probe result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingProbeResult {
+    /// The probe sequence number (1-based).
+    pub seq: u32,
+    /// The round-trip time in microseconds, or `None` on timeout/error.
+    pub rtt_us: Option<u64>,
+    /// A typed error when the probe failed. The CLI renders each variant
+    /// through the message catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PingProbeError>,
+}
+
+/// Typed errors for a single ping probe.
+///
+/// The CLI renders each variant through the message catalog. No user-facing
+/// text is produced by the daemon.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PingProbeError {
+    /// The probe timed out without a reply.
+    Timeout,
+    /// The connection to the peer failed.
+    ConnectionFailed,
+}
+
+/// Summary after all ping probes complete.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PingSummary {
+    /// Number of probes sent.
+    pub sent: u32,
+    /// Number of probes that received a reply.
+    pub received: u32,
+    /// Minimum round-trip time in microseconds.
+    pub min_us: Option<u64>,
+    /// Average round-trip time in microseconds.
+    pub avg_us: Option<u64>,
+    /// Maximum round-trip time in microseconds.
+    pub max_us: Option<u64>,
+}
+
+/// The result of a `Paths` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathsResult {
+    /// The known connection paths for the peer.
+    pub paths: Vec<PathInfo>,
+}
+
+/// One connection path to a peer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathInfo {
+    /// The network name (e.g. "local").
+    pub network: String,
+    /// The resolved address.
+    pub address: String,
+    /// The port.
+    pub port: u16,
+    /// The last measured latency in microseconds, if known.
+    pub latency_us: Option<u64>,
+    /// Whether this is the currently active path.
+    pub active: bool,
 }
 
 /// The fields returned by `point self`.

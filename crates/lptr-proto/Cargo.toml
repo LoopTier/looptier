@@ -1,0 +1,13 @@
+[package]
+name = "lptr-proto"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Wire protocol types: preamble, frame codec, inner header, type registry, and stream ID allocation."
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

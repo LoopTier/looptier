@@ -6,12 +6,13 @@
 //! with a later feature.
 
 use lptr_identity::DeviceId;
+use lptr_identity::device_id::MIN_PREFIX_LEN;
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
 };
 use lptr_ipc::{
-    DiscoverResult, DiscoveredPointInfo, IpcReply, IpcRequest, SelfInfo, TransportErrorInfo,
-    TransportErrorKind,
+    DiscoverResult, DiscoveredPointInfo, IpcErrorKind, IpcReply, IpcRequest, SelfInfo,
+    TransportErrorInfo, TransportErrorKind,
 };
 use lptr_transport::TransportError;
 use std::collections::HashSet;
@@ -82,6 +83,8 @@ impl Daemon {
         match request {
             IpcRequest::GetSelf => IpcReply::SelfInfo(self.self_info()),
             IpcRequest::Discover { network } => self.handle_discover(network),
+            IpcRequest::Ping { point } => self.handle_ping(point),
+            IpcRequest::Paths { point } => self.handle_paths(point),
         }
     }
 
@@ -127,6 +130,32 @@ impl Daemon {
         }
     }
 
+    /// Handle a ping request.
+    ///
+    /// Validates the prefix argument. Returns an error when the target is not
+    /// paired (the pairing feature has not landed yet).
+    fn handle_ping(&self, point: &str) -> IpcReply {
+        if let Some(err_kind) = validate_point_prefix(point) {
+            return IpcReply::IpcError(err_kind);
+        }
+
+        // The pairing feature is not implemented yet. No peers are paired.
+        IpcReply::IpcError(IpcErrorKind::NotPaired)
+    }
+
+    /// Handle a paths request.
+    ///
+    /// Validates the prefix argument. Returns an error when the target is not
+    /// paired.
+    fn handle_paths(&self, point: &str) -> IpcReply {
+        if let Some(err_kind) = validate_point_prefix(point) {
+            return IpcReply::IpcError(err_kind);
+        }
+
+        // The pairing feature is not implemented yet. No peers are paired.
+        IpcReply::IpcError(IpcErrorKind::NotPaired)
+    }
+
     /// Return the set of paired Device IDs. An empty set means "no pairing
     /// filter; show all discovered peers."
     ///
@@ -164,6 +193,37 @@ fn filter_paired(device_id: &DeviceId, paired: &HashSet<String>) -> bool {
         return true;
     }
     paired.contains(&device_id.full())
+}
+
+/// Validate a point prefix argument.
+///
+/// Returns `None` on success, or `Some(IpcErrorKind)` with the structured
+/// error. Checks empty, too short, too long, and non-base32 inputs.
+fn validate_point_prefix(prefix: &str) -> Option<IpcErrorKind> {
+    if prefix.is_empty() {
+        return Some(IpcErrorKind::PrefixEmpty);
+    }
+    let char_count = prefix.chars().count();
+    if char_count > lptr_identity::device_id::FULL_LEN {
+        return Some(IpcErrorKind::PrefixTooLong {
+            len: char_count,
+            max: lptr_identity::device_id::FULL_LEN,
+        });
+    }
+    if char_count < MIN_PREFIX_LEN {
+        return Some(IpcErrorKind::PrefixTooShort {
+            len: char_count,
+            min: MIN_PREFIX_LEN,
+        });
+    }
+    // Base32 alphabet: RFC 4648, characters a-z and 2-7 (case-insensitive).
+    let valid_base32 = prefix
+        .bytes()
+        .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7'));
+    if !valid_base32 {
+        return Some(IpcErrorKind::PrefixNotBase32);
+    }
+    None
 }
 
 /// Map a transport error to the serializable IPC representation.

@@ -5,6 +5,8 @@ members = [
     "crates/lptr-daemon",
     "crates/lptr-identity",
     "crates/lptr-ipc",
+    "crates/lptr-proto",
+    "crates/lptr-secure",
     "crates/lptr-transport",
 ]
 exclude = ["vendor/zeroconf"]

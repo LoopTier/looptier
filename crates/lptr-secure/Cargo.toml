@@ -1,0 +1,23 @@
+[package]
+name = "lptr-secure"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Noise-based secure channel: handshake drivers, session lifecycle, and multiplexer."
+
+[lints]
+workspace = true
+
+[dependencies]
+ciborium = "0.2.2"
+lptr-identity = { path = "../lptr-identity" }
+lptr-proto = { path = "../lptr-proto" }
+serde = { workspace = true }
+snow = { version = "0.10.0", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["full", "test-util"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }

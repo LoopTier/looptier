@@ -6,8 +6,12 @@ use clap::{Parser, Subcommand};
 use lptr::i18n;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::IpcRequest;
+use lptr_secure::{KnownKeys, XxGate};
 use std::path::{Path, PathBuf};
 use std::process;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
 /// LoopTier: device connection and remote control.
 #[derive(Parser)]
@@ -52,6 +56,16 @@ enum PointAction {
         #[arg(long, default_value = "local")]
         network: String,
     },
+    /// Send ping probes to a Point through the secure channel.
+    Ping {
+        /// The target Point (prefix or full Device ID).
+        point: String,
+    },
+    /// List the connection paths to a Point.
+    Paths {
+        /// The target Point (prefix or full Device ID).
+        point: String,
+    },
 }
 
 /// Errors from CLI command handlers.
@@ -62,6 +76,8 @@ enum CliError {
     NoIdentity,
     /// A typed transport or discovery error from the daemon.
     Transport(lptr_ipc::TransportErrorInfo),
+    /// A structured IPC error from the daemon.
+    IpcError(lptr_ipc::IpcErrorKind),
     /// An IPC error from the daemon.
     Ipc(String),
 }
@@ -77,6 +93,8 @@ fn main() {
         Command::Point { action } => match action {
             PointAction::SelfCmd => cmd_point_self(&data_dir),
             PointAction::Discover { network } => cmd_point_discover(&data_dir, &network),
+            PointAction::Ping { point } => cmd_point_ping(&data_dir, &point),
+            PointAction::Paths { point } => cmd_point_paths(&data_dir, &point),
         },
     };
 
@@ -85,6 +103,7 @@ fn main() {
             CliError::Daemon(de) => i18n::render_daemon_error(de),
             CliError::NoIdentity => i18n::error_no_identity().to_string(),
             CliError::Transport(te) => i18n::render_transport_error_info(te),
+            CliError::IpcError(kind) => i18n::render_ipc_error(kind),
             CliError::Ipc(detail) => i18n::error_service(detail),
         };
         eprintln!("{}: {msg}", i18n::error_prefix());
@@ -111,6 +130,30 @@ fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Deny-all trust layer (no pairing yet)
+// ---------------------------------------------------------------------------
+
+/// An XX gate that denies all first-contact handshakes. No pairing flow is
+/// active until the pairing feature lands.
+struct DenyAllXxGate;
+
+impl XxGate for DenyAllXxGate {
+    fn may_accept_xx(&self) -> bool {
+        false
+    }
+}
+
+/// An empty known-keys store. No peers are paired yet, so every IK initiator
+/// is unknown.
+struct EmptyKnownKeys;
+
+impl KnownKeys for EmptyKnownKeys {
+    fn is_known(&self, _static_key: &[u8; 32]) -> bool {
+        false
+    }
+}
+
 /// `lptr service run`: start the daemon and keep it running.
 ///
 /// The startup order is: identity, TCP listener, ready line, DNS-SD
@@ -125,6 +168,14 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
     let device_id = daemon.identity().device_id().clone();
     let short_id = device_id.short();
     let display_name = daemon.identity().display_name().to_string();
+
+    // Extract the key material for the handshake responder path.
+    // The secret is held in Arc<Zeroizing<...>> so the plain bytes are
+    // zeroized on drop and only the Arc reference is cloned into tasks.
+    let local_secret: Arc<Zeroizing<[u8; 32]>> =
+        Arc::new(Zeroizing::new(*daemon.identity().secret_key_bytes()));
+    let gate: Arc<dyn XxGate> = Arc::new(DenyAllXxGate);
+    let known_keys: Arc<dyn KnownKeys> = Arc::new(EmptyKnownKeys);
 
     // Log the started message to stderr (informational).
     eprintln!("{}", i18n::msg_service_started(&short_id, &display_name));
@@ -180,23 +231,55 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
         // connection takes a PreHandshakeGuard. When the pre-handshake cap is
         // reached, the listener drops the over-cap connection immediately.
         //
-        // Today there is no handshake. An accepted
-        // connection sits idle until the pre-handshake timeout fires and
-        // the guard drops (closing the socket). A future feature will take
-        // the stream and run the Noise handshake.
+        // Each connection runs handle_inbound under a 10 s handshake
+        // timeout. The guard is released after the handshake completes or
+        // fails.
+        //
+        // Rejected handshakes increment a shared counter. A 1-second
+        // interval emits one summary line (not one line per connection)
+        // to prevent unauthenticated log-flood amplification.
+        let reject_count = Arc::new(AtomicU64::new(0));
+        let mut reject_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
+        reject_interval.tick().await; // consume the immediate first tick
+
         loop {
             tokio::select! {
                 result = listener.accept() => {
                     match result {
-                        Ok((stream, _addr, guard)) => {
-                            // The idle drop task owns the stream and the guard.
-                            // When the timeout fires, both are dropped, which
-                            // closes the socket and frees the slot.
-                            lptr_transport::local::spawn_idle_drop(stream, guard);
+                        Ok((mut stream, _addr, guard)) => {
+                            let gate = Arc::clone(&gate);
+                            let known = Arc::clone(&known_keys);
+                            let secret = Arc::clone(&local_secret);
+                            let counter = Arc::clone(&reject_count);
+                            tokio::spawn(async move {
+                                let result = lptr_secure::session::handle_inbound(
+                                    &mut stream,
+                                    &secret,
+                                    gate.as_ref(),
+                                    known.as_ref(),
+                                ).await;
+
+                                // Count the rejection. The summary line is
+                                // emitted by the interval branch below.
+                                if result.is_err() {
+                                    counter.fetch_add(1, Ordering::Relaxed);
+                                }
+
+                                // Drop the guard and stream: frees the
+                                // pre-handshake slot and closes the socket.
+                                drop(guard);
+                                drop(stream);
+                            });
                         }
                         Err(e) => {
                             eprintln!("{}", i18n::error_accept(&e));
                         }
+                    }
+                }
+                _ = reject_interval.tick() => {
+                    let n = reject_count.swap(0, Ordering::Relaxed);
+                    if n > 0 {
+                        eprintln!("{}", i18n::msg_handshake_rejections(n));
                     }
                 }
                 _ = &mut ctrl_c => break,
@@ -226,6 +309,47 @@ fn cmd_point_self(data_dir: &Path) -> Result<(), CliError> {
             commands::point_self::print_self_info(&info);
             Ok(())
         }
+        lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
+        _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
+    }
+}
+
+/// `lptr point ping <point>`: send ping probes through the secure channel.
+///
+/// Validates the prefix, then delegates to the daemon. An unpaired target
+/// returns a clear error naming pairing.
+fn cmd_point_ping(data_dir: &Path, point: &str) -> Result<(), CliError> {
+    let daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    let reply = daemon.handle(&IpcRequest::Ping {
+        point: point.to_string(),
+    });
+    match reply {
+        lptr_ipc::IpcReply::PingResult(result) => {
+            commands::point_ping::print_ping_result(&result);
+            Ok(())
+        }
+        lptr_ipc::IpcReply::IpcError(kind) => Err(CliError::IpcError(kind)),
+        lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
+        _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
+    }
+}
+
+/// `lptr point paths <point>`: list the connection paths to a Point.
+fn cmd_point_paths(data_dir: &Path, point: &str) -> Result<(), CliError> {
+    let daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    let reply = daemon.handle(&IpcRequest::Paths {
+        point: point.to_string(),
+    });
+    match reply {
+        lptr_ipc::IpcReply::PathsResult(result) => {
+            commands::point_paths::print_paths(&result);
+            Ok(())
+        }
+        lptr_ipc::IpcReply::IpcError(kind) => Err(CliError::IpcError(kind)),
         lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
         _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
     }

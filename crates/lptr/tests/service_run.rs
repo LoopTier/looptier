@@ -287,3 +287,128 @@ fn no_private_key_in_service_output() {
 
     drop(svc);
 }
+
+/// The service rejects a raw preamble probe (invalid handshake kind) and
+/// stays up. This exercises the wired reject path: handle_inbound runs on
+/// each accepted connection and returns an error without crashing the
+/// service.
+#[test]
+fn rejects_bad_preamble_and_stays_up() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ServiceProcess::start(tmp.path());
+
+    // Connect and send a preamble with an invalid handshake kind byte.
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    // Valid magic + version + bad kind (0xFF) + reserved zeros.
+    let bad_preamble: [u8; 8] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0xFF, 0x00, 0x00];
+    use std::io::Write;
+    probe.write_all(&bad_preamble).unwrap();
+    drop(probe);
+
+    // Wait for the 1-second rejection summary interval to fire.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    // The service must still be alive after the rejection.
+    let mut svc = svc;
+    assert!(
+        svc.is_alive(),
+        "the service must stay up after rejecting a bad preamble"
+    );
+
+    // The stderr must contain the rate-limited rejection summary.
+    let stderr = svc.captured_stderr();
+    let joined = stderr.join("\n");
+    assert!(
+        joined.contains("rejected in the last second"),
+        "stderr must log the rejection summary, got: {joined}"
+    );
+
+    drop(svc);
+}
+
+/// Read the public key bytes from the identity file.
+fn read_public_key_bytes(data_dir: &std::path::Path) -> [u8; 32] {
+    use x25519_dalek::{PublicKey, StaticSecret};
+    let path = data_dir.join("identity").join("identity.toml");
+    let content = fs::read_to_string(&path).expect("identity file must exist");
+    let table: toml::Table = content.parse().expect("identity file must be valid TOML");
+    let b64 = table["private_key"]
+        .as_str()
+        .expect("private_key must be a string");
+    let secret_bytes = BASE64
+        .decode(b64.as_bytes())
+        .expect("private_key base64 must decode");
+    let mut arr = [0u8; 32];
+    arr.copy_from_slice(&secret_bytes);
+    let secret = StaticSecret::from(arr);
+    let public = PublicKey::from(&secret);
+    public.to_bytes()
+}
+
+/// The service rejects an IK handshake from an unknown static key and
+/// stays up. Drives a real IK message 1 so that the responder reaches
+/// the known-keys check (EmptyKnownKeys::is_known) and rejects the
+/// probe with "unknown static key".
+#[test]
+fn rejects_unknown_ik_probe_stays_up() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ServiceProcess::start(tmp.path());
+
+    // Read the service's public key so the IK initiator can target it.
+    let service_pub = read_public_key_bytes(tmp.path());
+
+    // Generate a throwaway key pair for the probe. This key is not in
+    // the service's known-keys store (EmptyKnownKeys).
+    let probe_secret = [42u8; 32];
+
+    // Build the IK preamble.
+    let preamble = lptr_proto::build_preamble(lptr_proto::HANDSHAKE_IK);
+
+    // Build the Noise IK initiator and produce message 1.
+    let params: snow::params::NoiseParams = lptr_secure::NOISE_IK_PATTERN.parse().unwrap();
+    let mut hs = snow::Builder::new(params)
+        .local_private_key(&probe_secret)
+        .unwrap()
+        .remote_public_key(&service_pub)
+        .unwrap()
+        .prologue(&preamble)
+        .unwrap()
+        .build_initiator()
+        .unwrap();
+
+    let mut msg1_buf = vec![0u8; 4096];
+    let msg1_len = hs.write_message(&[], &mut msg1_buf).unwrap();
+    msg1_buf.truncate(msg1_len);
+
+    // Connect and send the preamble + length-prefixed IK message 1.
+    let mut probe_stream =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    use std::io::Write;
+    probe_stream.write_all(&preamble).unwrap();
+    probe_stream
+        .write_all(&(msg1_len as u16).to_be_bytes())
+        .unwrap();
+    probe_stream.write_all(&msg1_buf).unwrap();
+    drop(probe_stream);
+
+    // Wait for the 1-second rejection summary interval to fire.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    // The service must still be alive.
+    let mut svc = svc;
+    assert!(
+        svc.is_alive(),
+        "the service must stay up after an unknown-key IK probe"
+    );
+
+    // The stderr must show the rejection was counted.
+    let stderr = svc.captured_stderr();
+    let joined = stderr.join("\n");
+    assert!(
+        joined.contains("rejected in the last second"),
+        "stderr must log the rejection summary, got: {joined}"
+    );
+
+    drop(svc);
+}

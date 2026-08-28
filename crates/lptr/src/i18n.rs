@@ -201,6 +201,108 @@ pub fn msg_no_points_found() -> &'static str {
     "no points found"
 }
 
+// ---------------------------------------------------------------------------
+// Ping output (point ping)
+// ---------------------------------------------------------------------------
+
+/// Text for a successful ping reply line.
+pub fn msg_ping_reply() -> &'static str {
+    "reply"
+}
+
+/// Text for a timed-out or failed ping probe.
+pub fn msg_ping_timeout() -> &'static str {
+    "timeout"
+}
+
+/// Header for the ping summary line.
+pub fn msg_ping_summary_header(sent: u32, received: u32) -> String {
+    format!("{sent} probes sent, {received} received")
+}
+
+/// Label for the round-trip time line in the ping summary.
+pub fn msg_ping_rtt_label() -> &'static str {
+    "rtt"
+}
+
+// ---------------------------------------------------------------------------
+// Paths output (point paths)
+// ---------------------------------------------------------------------------
+
+/// Column header: the network name.
+pub fn header_network() -> &'static str {
+    "NETWORK"
+}
+
+/// Column header: the latency.
+pub fn header_latency() -> &'static str {
+    "LATENCY"
+}
+
+/// Message when `point paths` finds no paths.
+pub fn msg_no_paths() -> &'static str {
+    "no paths"
+}
+
+// ---------------------------------------------------------------------------
+// IPC error rendering
+// ---------------------------------------------------------------------------
+
+/// Render a structured IPC error from the daemon.
+///
+/// Every `IpcErrorKind` variant maps to a catalog entry. No user-facing
+/// text is produced by the daemon.
+pub fn render_ipc_error(kind: &lptr_ipc::IpcErrorKind) -> String {
+    use lptr_ipc::IpcErrorKind;
+    match kind {
+        IpcErrorKind::NotPaired => {
+            "the target point is not paired. Run `lptr pair request <point>` first.".to_string()
+        }
+        IpcErrorKind::PrefixEmpty => "the point argument is empty".to_string(),
+        IpcErrorKind::PrefixTooLong { len, max } => {
+            format!("the point argument is too long ({len} characters, maximum {max})")
+        }
+        IpcErrorKind::PrefixTooShort { len, min } => {
+            format!("the point prefix is too short ({len} characters, minimum {min})")
+        }
+        IpcErrorKind::PrefixNotBase32 => {
+            "the point argument contains characters outside the base32 alphabet".to_string()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handshake reject messages (service stderr, informational)
+// ---------------------------------------------------------------------------
+
+/// Summary line when handshakes were rejected in the last interval.
+///
+/// One line per second replaces the former per-connection log. The caller
+/// emits this only when `count > 0`.
+pub fn msg_handshake_rejections(count: u64) -> String {
+    if count == 1 {
+        "1 handshake rejected in the last second".to_string()
+    } else {
+        format!("{count} handshakes rejected in the last second")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ping probe error rendering
+// ---------------------------------------------------------------------------
+
+/// Render a typed ping probe error through the catalog.
+pub fn render_ping_probe_error(err: &lptr_ipc::PingProbeError) -> String {
+    match err {
+        lptr_ipc::PingProbeError::Timeout => msg_ping_timeout().to_string(),
+        lptr_ipc::PingProbeError::ConnectionFailed => "connection to the peer failed".to_string(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Transport error rendering
+// ---------------------------------------------------------------------------
+
 /// Render a structured transport error from the IPC layer.
 ///
 /// This is the single render path for all transport errors. Both the
