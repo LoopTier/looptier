@@ -630,6 +630,24 @@ mod tests {
         );
     }
 
+    /// A received PING frame on a pairing-only session is a protocol
+    /// violation. This covers the receive-side guard in process_frame,
+    /// while ping_denied_on_pairing_only covers the send side
+    /// (build_ping).
+    #[test]
+    fn pairing_only_ping_violation() {
+        let mut mux = Mux::new(false, true);
+        // build_ping needs a non-pairing helper because build_ping
+        // itself rejects pairing-only sessions.
+        let mut helper = Mux::new(true, false);
+        let ping_frame = helper.build_ping(1).unwrap();
+        let result = mux.process_frame(&ping_frame);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "received PING on pairing-only must be a violation: {result:?}"
+        );
+    }
+
     /// PING/PONG frame on a pairing-only session is a violation.
     #[test]
     fn pong_denied_on_pairing_only() {
@@ -837,6 +855,59 @@ mod tests {
             matches!(result, Err(SecureError::ProtocolViolation { .. })),
             "CLOSE_STREAM for unopened stream must be a violation in pairing-only: {result:?}"
         );
+    }
+
+    /// The CBOR recursion limit rejects deeply nested input and accepts
+    /// input within the limit. Uses a nestable target type so the
+    /// deserializer actually descends into the nesting.
+    #[test]
+    fn cbor_recursion_limit_enforced() {
+        #[derive(Debug, serde::Deserialize)]
+        struct Nested {
+            #[allow(dead_code)]
+            inner: Option<Box<Nested>>,
+        }
+
+        // Build CBOR for a Nested struct at a given depth.
+        // Each level is: A1 (map of 1) + 65 696E6E6572 (text "inner").
+        // The innermost value is F6 (null).
+        fn make_nested_cbor(depth: usize) -> Vec<u8> {
+            let key_bytes: &[u8] = b"inner";
+            let mut buf = Vec::new();
+            for _ in 0..depth {
+                buf.push(0xA1); // map(1)
+                buf.push(0x65); // text(5)
+                buf.extend_from_slice(key_bytes);
+            }
+            buf.push(0xF6); // null
+            buf
+        }
+
+        // Depth 16 is exactly at the limit (CBOR_RECURSION_LIMIT = 16).
+        let shallow = make_nested_cbor(16);
+        let result: Result<Nested, _> = decode_cbor(&shallow);
+        assert!(
+            result.is_ok(),
+            "depth 16 must succeed at the exact recursion limit: {result:?}"
+        );
+
+        // Depth 17 exceeds the limit.
+        let deep = make_nested_cbor(17);
+        let result: Result<Nested, _> = decode_cbor(&deep);
+        assert!(
+            result.is_err(),
+            "depth 17 must fail against the recursion limit"
+        );
+        // Verify the error is a recursion limit error, not a different
+        // parse failure.
+        if let Err(SecureError::ProtocolViolation { detail }) = &result {
+            assert!(
+                detail.contains("RecursionLimit"),
+                "error must mention the recursion limit: {detail}"
+            );
+        } else {
+            panic!("expected ProtocolViolation, got {result:?}");
+        }
     }
 
     /// build_data_frame rejects oversize payloads.

@@ -503,4 +503,110 @@ mod tests {
     fn max_plaintext_value() {
         assert_eq!(MAX_PLAINTEXT, 65519);
     }
+
+    // -- Boundary round-trip and chunking content tests --
+
+    /// A 1-byte payload round-trips through the inner header codec
+    /// with the exact content preserved.
+    #[test]
+    fn one_byte_payload_roundtrip() {
+        let payload = [0x42u8];
+        let header = encode_inner_header(MessageType::Data, 1);
+        let mut frame = Vec::with_capacity(INNER_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&payload);
+
+        let (msg_type, stream_id, decoded) = decode_inner_header(&frame).unwrap();
+        assert_eq!(msg_type, MessageType::Data);
+        assert_eq!(stream_id, 1);
+        assert_eq!(
+            decoded, &payload,
+            "1-byte payload must round-trip byte-identical"
+        );
+    }
+
+    /// A MAX_PLAINTEXT-sized payload (65519 bytes) round-trips through
+    /// the inner header codec with the exact content preserved. This is
+    /// the largest plaintext that fits in one Noise message (including
+    /// the inner header). The largest user payload per frame is
+    /// MAX_FRAME_PAYLOAD (65514), which is MAX_PLAINTEXT minus the
+    /// inner header.
+    #[test]
+    fn max_plaintext_payload_roundtrip() {
+        // Fill with a recognizable pattern (not all zeros).
+        let payload: Vec<u8> = (0..MAX_PLAINTEXT).map(|i| (i % 251) as u8).collect();
+        assert_eq!(payload.len(), 65519);
+
+        let header = encode_inner_header(MessageType::Data, 5);
+        let mut frame = Vec::with_capacity(INNER_HEADER_LEN + payload.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&payload);
+
+        let (msg_type, stream_id, decoded) = decode_inner_header(&frame).unwrap();
+        assert_eq!(msg_type, MessageType::Data);
+        assert_eq!(stream_id, 5);
+        assert_eq!(
+            decoded,
+            &payload[..],
+            "65519-byte payload must round-trip byte-identical"
+        );
+    }
+
+    /// A payload larger than MAX_FRAME_PAYLOAD splits into chunks that
+    /// reassemble to the original bytes.
+    #[test]
+    fn oversize_payload_chunks_reassemble() {
+        // Use a payload that spans three chunks: 2 * MAX_FRAME_PAYLOAD + 100.
+        let total = MAX_FRAME_PAYLOAD * 2 + 100;
+        let data: Vec<u8> = (0..total).map(|i| (i % 199) as u8).collect();
+
+        let chunks = chunk_payload(&data, MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks.len(), 3, "must split into 3 chunks");
+        assert_eq!(chunks[0].len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks[1].len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks[2].len(), 100);
+
+        // Reassemble and verify byte-identical content.
+        let mut reassembled = Vec::with_capacity(total);
+        for chunk in &chunks {
+            reassembled.extend_from_slice(chunk);
+        }
+        assert_eq!(
+            reassembled, data,
+            "reassembled chunks must be byte-identical to the original"
+        );
+    }
+
+    /// A MAX_FRAME_PAYLOAD-sized payload fits exactly in one chunk.
+    #[test]
+    fn exact_boundary_payload_one_chunk() {
+        let data: Vec<u8> = (0..MAX_FRAME_PAYLOAD).map(|i| (i % 173) as u8).collect();
+        let chunks = chunk_payload(&data, MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks.len(), 1, "exact boundary must be one chunk");
+        assert_eq!(
+            chunks[0],
+            &data[..],
+            "exact boundary chunk must be byte-identical"
+        );
+    }
+
+    /// A payload one byte over MAX_FRAME_PAYLOAD splits into two chunks
+    /// that reassemble correctly.
+    #[test]
+    fn boundary_plus_one_splits_into_two() {
+        let total = MAX_FRAME_PAYLOAD + 1;
+        let data: Vec<u8> = (0..total).map(|i| (i % 137) as u8).collect();
+        let chunks = chunk_payload(&data, MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks.len(), 2, "boundary+1 must split into 2 chunks");
+        assert_eq!(chunks[0].len(), MAX_FRAME_PAYLOAD);
+        assert_eq!(chunks[1].len(), 1);
+
+        let mut reassembled = Vec::with_capacity(total);
+        reassembled.extend_from_slice(chunks[0]);
+        reassembled.extend_from_slice(chunks[1]);
+        assert_eq!(
+            reassembled, data,
+            "boundary+1 chunks must reassemble byte-identical"
+        );
+    }
 }

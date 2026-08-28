@@ -651,7 +651,7 @@ mod tests {
             xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
         });
 
-        // MITM: forward preamble.
+        // Man-in-the-middle: forward preamble.
         let mut preamble = [0u8; PREAMBLE_LEN];
         mitm_client.read_exact(&mut preamble).await.unwrap();
         mitm_server.write_all(&preamble).await.unwrap();

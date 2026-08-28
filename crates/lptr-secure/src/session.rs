@@ -10,6 +10,7 @@ use crate::{HANDSHAKE_TIMEOUT_SECS, KnownKeys, SecureError, XxGate};
 use lptr_identity::DeviceId;
 use lptr_proto::{HANDSHAKE_IK, HANDSHAKE_XX};
 use snow::TransportState;
+use std::collections::HashMap;
 use std::time::Instant;
 use tokio::time::{Duration, timeout};
 
@@ -17,13 +18,15 @@ use tokio::time::{Duration, timeout};
 ///
 /// Holds the encrypted transport state, the multiplexer, and metadata.
 /// Once a decryption failure occurs, the session is permanently closed:
-/// both [`encrypt`](Session::encrypt) and [`decrypt`](Session::decrypt)
-/// refuse further operations.
+/// the transport state is dropped so that the session can no longer
+/// encrypt or decrypt. Both [`encrypt`](Session::encrypt) and
+/// [`decrypt`](Session::decrypt) refuse further operations.
 pub struct Session {
     /// The remote peer's Device ID.
     peer: DeviceId,
-    /// The Noise transport state.
-    transport: TransportState,
+    /// The Noise transport state. Set to `None` after a decryption failure
+    /// so that the Noise key material is dropped immediately.
+    transport: Option<TransportState>,
     /// Whether this end was the handshake initiator.
     is_initiator: bool,
     /// When this session was established.
@@ -41,7 +44,7 @@ impl Session {
         Self {
             peer,
             mux: Mux::new(is_initiator, false),
-            transport,
+            transport: Some(transport),
             is_initiator,
             established_at: Instant::now(),
             failed: false,
@@ -51,6 +54,15 @@ impl Session {
     /// Return `true` when the session is permanently closed.
     pub fn is_failed(&self) -> bool {
         self.failed
+    }
+
+    /// Return `true` when the session still holds transport key material.
+    ///
+    /// After a decryption failure, the transport state is dropped so that
+    /// the session can no longer encrypt or decrypt. This predicate lets
+    /// callers verify the cleanup.
+    pub fn has_transport(&self) -> bool {
+        self.transport.is_some()
     }
 
     /// The remote peer's Device ID.
@@ -93,35 +105,42 @@ impl Session {
                 max: lptr_proto::MAX_PLAINTEXT,
             });
         }
+        let transport = self.transport.as_mut().ok_or(SecureError::SessionFailed)?;
         let mut out = vec![0u8; plaintext.len() + lptr_proto::NOISE_TAG_LEN];
-        let len = self
-            .transport
-            .write_message(plaintext, &mut out)
-            .map_err(|e| SecureError::EncryptionFailed {
+        let len = transport.write_message(plaintext, &mut out).map_err(|e| {
+            SecureError::EncryptionFailed {
                 detail: format!("{e}"),
-            })?;
+            }
+        })?;
         out.truncate(len);
         Ok(out)
     }
 
     /// Decrypt a ciphertext frame and return the plaintext.
     ///
-    /// A decryption failure permanently closes the session. All subsequent
-    /// calls to encrypt or decrypt return [`SecureError::SessionFailed`].
+    /// A decryption failure permanently closes the session: the transport
+    /// state is dropped so that the session can no longer encrypt or decrypt.
+    /// All subsequent calls return [`SecureError::SessionFailed`].
     pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, SecureError> {
         if self.failed {
             return Err(SecureError::SessionFailed);
         }
         let mut out = vec![0u8; ciphertext.len()];
-        let len = self
-            .transport
-            .read_message(ciphertext, &mut out)
-            .map_err(|_| {
+        let result = {
+            let transport = self.transport.as_mut().ok_or(SecureError::SessionFailed)?;
+            transport.read_message(ciphertext, &mut out)
+        };
+        match result {
+            Ok(len) => {
+                out.truncate(len);
+                Ok(out)
+            }
+            Err(_) => {
                 self.failed = true;
-                SecureError::DecryptionFailed
-            })?;
-        out.truncate(len);
-        Ok(out)
+                self.transport.take();
+                Err(SecureError::DecryptionFailed)
+            }
+        }
     }
 }
 
@@ -151,6 +170,105 @@ pub fn tiebreak_keep_initiator(local: &DeviceId, remote: &DeviceId) -> bool {
     // If we are the responder: keep iff remote ID < our ID.
     // The caller decides based on this function's return.
     local.as_bytes() < remote.as_bytes()
+}
+
+// ---------------------------------------------------------------------------
+// Session table: one session per peer
+// ---------------------------------------------------------------------------
+
+/// A table that holds at most one session per remote peer.
+///
+/// When a simultaneous connect produces two sessions for the same peer,
+/// [`insert`](SessionTable::insert) resolves the tie: it keeps the session
+/// whose initiator has the smaller Device ID and drops the other. Both ends
+/// compute the same winner, so exactly one session survives across the pair.
+pub struct SessionTable {
+    /// Active sessions indexed by remote peer.
+    sessions: HashMap<DeviceId, Session>,
+    /// This device's own Device ID, used for tie-break comparisons.
+    local_id: DeviceId,
+}
+
+impl SessionTable {
+    /// Create an empty session table for the given local identity.
+    pub fn new(local_id: DeviceId) -> Self {
+        Self {
+            sessions: HashMap::new(),
+            local_id,
+        }
+    }
+
+    /// Insert a session into the table.
+    ///
+    /// When no session exists for this peer, the session is stored and
+    /// `None` is returned. When a session already exists, the tie-break
+    /// rule is applied: the session whose initiator has the smaller Device
+    /// ID is kept, and the other is returned to the caller for cleanup.
+    pub fn insert(&mut self, session: Session) -> Option<Session> {
+        use std::collections::hash_map::Entry;
+        let peer = session.peer().clone();
+        match self.sessions.entry(peer) {
+            Entry::Vacant(e) => {
+                e.insert(session);
+                None
+            }
+            Entry::Occupied(mut e) => {
+                let existing = e.get();
+                if session.is_initiator() == existing.is_initiator() {
+                    // Same direction (a reconnect): the newer session wins.
+                    Some(e.insert(session))
+                } else {
+                    // Opposite directions (a simultaneous connect). Apply the
+                    // tie-break: keep the session whose initiator has the
+                    // smaller Device ID.
+                    let keep_local_initiated =
+                        tiebreak_keep_initiator(&self.local_id, existing.peer());
+
+                    if session.is_initiator() == keep_local_initiated {
+                        // The new session is the one to keep.
+                        Some(e.insert(session))
+                    } else {
+                        // The existing session is the one to keep.
+                        Some(session)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove the session for a peer, if one exists.
+    pub fn remove(&mut self, peer: &DeviceId) -> Option<Session> {
+        self.sessions.remove(peer)
+    }
+
+    /// Return a reference to the session for a peer, if one exists.
+    pub fn get(&self, peer: &DeviceId) -> Option<&Session> {
+        self.sessions.get(peer)
+    }
+
+    /// Return a mutable reference to the session for a peer, if one exists.
+    pub fn get_mut(&mut self, peer: &DeviceId) -> Option<&mut Session> {
+        self.sessions.get_mut(peer)
+    }
+
+    /// The number of active sessions.
+    pub fn len(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Return `true` when the table holds no sessions.
+    pub fn is_empty(&self) -> bool {
+        self.sessions.is_empty()
+    }
+}
+
+impl std::fmt::Debug for SessionTable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionTable")
+            .field("local_id", &self.local_id)
+            .field("session_count", &self.sessions.len())
+            .finish_non_exhaustive()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +368,50 @@ impl std::fmt::Debug for InboundResult {
 mod tests {
     use super::*;
 
+    /// Run a synchronous IK handshake and return the initiator transport.
+    fn make_transport(
+        init_secret: &[u8; 32],
+        resp_secret: &[u8; 32],
+        resp_pub: &[u8; 32],
+    ) -> TransportState {
+        let pattern = crate::NOISE_IK_PATTERN;
+
+        let init_static = x25519_dalek::StaticSecret::from(*init_secret);
+        let init_pub = x25519_dalek::PublicKey::from(&init_static).to_bytes();
+
+        let mut initiator = snow::Builder::new(pattern.parse().unwrap())
+            .local_private_key(init_secret)
+            .unwrap()
+            .remote_public_key(resp_pub)
+            .unwrap()
+            .build_initiator()
+            .unwrap();
+
+        let mut responder = snow::Builder::new(pattern.parse().unwrap())
+            .local_private_key(resp_secret)
+            .unwrap()
+            .build_responder()
+            .unwrap();
+
+        let mut buf = vec![0u8; 65535];
+
+        // Message 1: initiator -> responder.
+        let len = initiator.write_message(&[], &mut buf).unwrap();
+        let msg1 = buf[..len].to_vec();
+
+        // Message 2: responder -> initiator.
+        let mut payload = vec![0u8; 65535];
+        let _ = responder.read_message(&msg1, &mut payload).unwrap();
+        let len = responder.write_message(&[], &mut buf).unwrap();
+        let msg2 = buf[..len].to_vec();
+
+        // Message 3: (none needed for IK -- two messages only).
+        let _ = initiator.read_message(&msg2, &mut payload).unwrap();
+
+        let _ = init_pub; // suppress unused warning
+        initiator.into_transport_mode().unwrap()
+    }
+
     /// The tie-break is deterministic: smaller ID wins.
     #[test]
     fn tiebreak_deterministic() {
@@ -273,5 +435,119 @@ mod tests {
         assert_debug::<Session>();
         assert_debug::<crate::HandshakeOutcome>();
         assert_debug::<InboundResult>();
+    }
+
+    /// A same-direction reconnect replaces the older session with the
+    /// newer one. The older session is returned for cleanup.
+    #[test]
+    fn same_direction_reconnect_replaces_session() {
+        let local_secret = [1u8; 32];
+        let remote_secret = [2u8; 32];
+        let remote_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(remote_secret))
+                .to_bytes();
+        let local_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(local_secret))
+                .to_bytes();
+        let local_id = DeviceId::from_public_key(&local_pub);
+        let remote_id = DeviceId::from_public_key(&remote_pub);
+
+        // --- initiator + initiator ---
+        let t1 = make_transport(&local_secret, &remote_secret, &remote_pub);
+        let s1 = Session::new(remote_id.clone(), t1, true);
+        let t1_time = s1.established_at();
+
+        let t2 = make_transport(&local_secret, &remote_secret, &remote_pub);
+        let s2 = Session::new(remote_id.clone(), t2, true);
+
+        let mut table = SessionTable::new(local_id.clone());
+        assert!(table.insert(s1).is_none(), "first insert must succeed");
+
+        let evicted = table.insert(s2);
+        assert!(
+            evicted.is_some(),
+            "same-direction reconnect must return the older session"
+        );
+        let evicted = evicted.unwrap();
+        assert_eq!(
+            evicted.established_at(),
+            t1_time,
+            "the returned session must be the older one"
+        );
+        assert!(
+            evicted.is_initiator(),
+            "the returned session must be an initiator"
+        );
+        // The table keeps the newer session.
+        let surviving = table.get(&remote_id).unwrap();
+        assert!(surviving.is_initiator());
+        assert_eq!(table.len(), 1);
+
+        // --- responder + responder ---
+        // Build responder-side transports. We swap roles: the "remote"
+        // secret acts as initiator in the handshake so our local side
+        // gets the responder transport.
+        let t3 = make_transport(&remote_secret, &local_secret, &local_pub);
+        // We need the responder transport, not the initiator. Run a
+        // second handshake and take the responder side.
+        let make_responder_transport =
+            |init_s: &[u8; 32], resp_s: &[u8; 32], init_pub: &[u8; 32]| {
+                let pattern = crate::NOISE_IK_PATTERN;
+                let resp_pub_key =
+                    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*resp_s))
+                        .to_bytes();
+                let mut initiator = snow::Builder::new(pattern.parse().unwrap())
+                    .local_private_key(init_s)
+                    .unwrap()
+                    .remote_public_key(&resp_pub_key)
+                    .unwrap()
+                    .build_initiator()
+                    .unwrap();
+                let mut responder = snow::Builder::new(pattern.parse().unwrap())
+                    .local_private_key(resp_s)
+                    .unwrap()
+                    .build_responder()
+                    .unwrap();
+                let mut buf = vec![0u8; 65535];
+                let mut payload = vec![0u8; 65535];
+                let len = initiator.write_message(&[], &mut buf).unwrap();
+                let msg1 = buf[..len].to_vec();
+                let _ = responder.read_message(&msg1, &mut payload).unwrap();
+                let len = responder.write_message(&[], &mut buf).unwrap();
+                let msg2 = buf[..len].to_vec();
+                let _ = initiator.read_message(&msg2, &mut payload).unwrap();
+                let _ = init_pub; // suppress unused
+                responder.into_transport_mode().unwrap()
+            };
+
+        let t_resp1 = make_responder_transport(&remote_secret, &local_secret, &remote_pub);
+        let s_resp1 = Session::new(remote_id.clone(), t_resp1, false);
+        let t_resp1_time = s_resp1.established_at();
+
+        let t_resp2 = make_responder_transport(&remote_secret, &local_secret, &remote_pub);
+        let s_resp2 = Session::new(remote_id.clone(), t_resp2, false);
+
+        let mut table2 = SessionTable::new(local_id.clone());
+        assert!(table2.insert(s_resp1).is_none());
+
+        let evicted2 = table2.insert(s_resp2);
+        assert!(
+            evicted2.is_some(),
+            "same-direction responder reconnect must return the older session"
+        );
+        let evicted2 = evicted2.unwrap();
+        assert_eq!(
+            evicted2.established_at(),
+            t_resp1_time,
+            "the returned responder session must be the older one"
+        );
+        assert!(
+            !evicted2.is_initiator(),
+            "the returned session must be a responder"
+        );
+        assert_eq!(table2.len(), 1);
+
+        // Cleanup: drop the unused initiator transport.
+        drop(t3);
     }
 }
