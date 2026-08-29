@@ -13,4 +13,5 @@ workspace = true
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
 lptr-transport = { path = "../lptr-transport" }
+lptr-trust = { path = "../lptr-trust" }
 thiserror = { workspace = true }

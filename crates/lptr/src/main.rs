@@ -6,7 +6,6 @@ use clap::{Parser, Subcommand};
 use lptr::i18n;
 use lptr_daemon::{Daemon, DaemonError};
 use lptr_ipc::IpcRequest;
-use lptr_secure::{KnownKeys, XxGate};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
@@ -37,6 +36,16 @@ enum Command {
         #[command(subcommand)]
         action: PointAction,
     },
+    /// Pairing operations.
+    Pair {
+        #[command(subcommand)]
+        action: PairAction,
+    },
+    /// Access control operations.
+    Access {
+        #[command(subcommand)]
+        action: AccessAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -65,6 +74,48 @@ enum PointAction {
     Paths {
         /// The target Point (prefix or full Device ID).
         point: String,
+    },
+    /// List all paired Points.
+    List,
+    /// Remove a paired Point.
+    Remove {
+        /// The target Point (prefix or full Device ID).
+        point: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum PairAction {
+    /// Send a pairing request to a target Point.
+    Request {
+        /// The target Point (prefix or full Device ID).
+        point: String,
+    },
+    /// Show the status of a pairing request.
+    Status {
+        /// The request ID (8 hex characters). Omit for the current request.
+        id: Option<String>,
+    },
+    /// Cancel a pending pairing request.
+    Cancel {
+        /// The request ID (8 hex characters).
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AccessAction {
+    /// List inbound pairing requests.
+    Requests,
+    /// Allow a pairing request and start verification.
+    Allow {
+        /// The request ID (8 hex characters).
+        id: String,
+    },
+    /// Deny a pairing request.
+    Deny {
+        /// The request ID (8 hex characters).
+        id: String,
     },
 }
 
@@ -95,6 +146,18 @@ fn main() {
             PointAction::Discover { network } => cmd_point_discover(&data_dir, &network),
             PointAction::Ping { point } => cmd_point_ping(&data_dir, &point),
             PointAction::Paths { point } => cmd_point_paths(&data_dir, &point),
+            PointAction::List => cmd_point_list(&data_dir),
+            PointAction::Remove { point } => cmd_point_remove(&data_dir, &point),
+        },
+        Command::Pair { action } => match action {
+            PairAction::Request { point } => cmd_pair_request(&data_dir, &point),
+            PairAction::Status { id } => cmd_pair_status(&data_dir, id.as_deref()),
+            PairAction::Cancel { id } => cmd_pair_cancel(&data_dir, &id),
+        },
+        Command::Access { action } => match action {
+            AccessAction::Requests => cmd_access_requests(&data_dir),
+            AccessAction::Allow { id } => cmd_access_allow(&data_dir, &id),
+            AccessAction::Deny { id } => cmd_access_deny(&data_dir, &id),
         },
     };
 
@@ -130,30 +193,6 @@ fn resolve_data_dir(override_dir: Option<PathBuf>) -> PathBuf {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Deny-all trust layer (no pairing yet)
-// ---------------------------------------------------------------------------
-
-/// An XX gate that denies all first-contact handshakes. No pairing flow is
-/// active until the pairing feature lands.
-struct DenyAllXxGate;
-
-impl XxGate for DenyAllXxGate {
-    fn may_accept_xx(&self) -> bool {
-        false
-    }
-}
-
-/// An empty known-keys store. No peers are paired yet, so every IK initiator
-/// is unknown.
-struct EmptyKnownKeys;
-
-impl KnownKeys for EmptyKnownKeys {
-    fn is_known(&self, _static_key: &[u8; 32]) -> bool {
-        false
-    }
-}
-
 /// `lptr service run`: start the daemon and keep it running.
 ///
 /// The startup order is: identity, TCP listener, ready line, DNS-SD
@@ -169,23 +208,25 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
     let short_id = device_id.short();
     let display_name = daemon.identity().display_name().to_string();
 
-    // Extract the key material for the handshake responder path.
     // The secret is held in Arc<Zeroizing<...>> so the plain bytes are
     // zeroized on drop and only the Arc reference is cloned into tasks.
     let local_secret: Arc<Zeroizing<[u8; 32]>> =
         Arc::new(Zeroizing::new(*daemon.identity().secret_key_bytes()));
-    let gate: Arc<dyn XxGate> = Arc::new(DenyAllXxGate);
-    let known_keys: Arc<dyn KnownKeys> = Arc::new(EmptyKnownKeys);
 
-    // Log the started message to stderr (informational).
+    // Wire the trust layer: real XxGate and KnownKeys.
+    let gate: Arc<dyn lptr_secure::XxGate> = Arc::new(lptr_daemon::TrustXxGate::new(Arc::clone(
+        daemon.pairing_manager(),
+    )));
+    let known_keys: Arc<dyn lptr_secure::KnownKeys> = Arc::new(lptr_daemon::TrustKnownKeys::new(
+        Arc::clone(daemon.trust_store()),
+    ));
+
     eprintln!("{}", i18n::msg_service_started(&short_id, &display_name));
 
-    // Build a tokio runtime for the listener and signal handling.
     let rt = tokio::runtime::Runtime::new()
         .map_err(|e| CliError::Ipc(i18n::error_create_runtime(&e)))?;
 
     rt.block_on(async {
-        // Bind the TCP listener (default port, ephemeral fallback).
         let listener = lptr_transport::local::LocalListener::bind(lptr_transport::DEFAULT_PORT)
             .await
             .map_err(|e| CliError::Daemon(DaemonError::from(e)))?;
@@ -193,24 +234,16 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
 
         // Install signal handlers before the ready line so the whole
         // post-ready lifetime has handlers active. A SIGTERM that arrives
-        // between the ready line and the end of register() (which can
-        // block up to 15 s) must trigger a clean exit, not the default
-        // disposition (rc 143).
+        // between the ready line and the end of register() must trigger a
+        // clean exit, not the default disposition (rc 143).
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm = signal(SignalKind::terminate())
             .map_err(|e| CliError::Ipc(i18n::error_signal_handler(&e)))?;
         let ctrl_c = tokio::signal::ctrl_c();
         tokio::pin!(ctrl_c);
 
-        // Print the ready line to stdout (stable format, parsed by tests).
-        // The service is ready when the listener is bound and the port is
-        // known. Registration state does not affect readiness.
         println!("{}", i18n::service_ready(&short_id, port));
 
-        // Register the DNS-SD advertisement with the bound port.
-        // A first-attempt failure is not fatal. The background thread
-        // keeps retrying and the advertisement appears when the daemon
-        // becomes available.
         let _registration = match lptr_transport::dnssd::register(&device_id, port, true) {
             Ok((handle, None)) => Some(handle),
             Ok((handle, Some(err))) => {
@@ -227,14 +260,6 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
             }
         };
 
-        // Run the accept loop until a shutdown signal arrives. Each accepted
-        // connection takes a PreHandshakeGuard. When the pre-handshake cap is
-        // reached, the listener drops the over-cap connection immediately.
-        //
-        // Each connection runs handle_inbound under a 10 s handshake
-        // timeout. The guard is released after the handshake completes or
-        // fails.
-        //
         // Rejected handshakes increment a shared counter. A 1-second
         // interval emits one summary line (not one line per connection)
         // to prevent unauthenticated log-flood amplification.
@@ -251,6 +276,9 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
                             let known = Arc::clone(&known_keys);
                             let secret = Arc::clone(&local_secret);
                             let counter = Arc::clone(&reject_count);
+                            let mgr = Arc::clone(daemon.pairing_manager());
+                            let svc_name = display_name.clone();
+                            let svc_pub = *daemon.identity().public_key_bytes();
                             tokio::spawn(async move {
                                 let result = lptr_secure::session::handle_inbound(
                                     &mut stream,
@@ -259,10 +287,45 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
                                     known.as_ref(),
                                 ).await;
 
-                                // Count the rejection. The summary line is
-                                // emitted by the interval branch below.
-                                if result.is_err() {
-                                    counter.fetch_add(1, Ordering::Relaxed);
+                                match result {
+                                    Ok(lptr_secure::session::InboundResult::Xx(boxed_xx)) => {
+                                        let xx = *boxed_xx;
+                                        // Run the responder side of the
+                                        // pairing flow under the pending
+                                        // window timeout so a silent peer
+                                        // cannot hold the permit forever.
+                                        let timeout_dur = tokio::time::Duration::from_secs(
+                                            lptr_trust::pairing::PENDING_WINDOW_SECS,
+                                        );
+                                        match tokio::time::timeout(
+                                            timeout_dur,
+                                            lptr_trust::wire::run_responder(
+                                                &mut stream,
+                                                xx,
+                                                &svc_name,
+                                                &svc_pub,
+                                                &mgr,
+                                                false,
+                                                |_id, _cards, _true_idx| async { None },
+                                            ),
+                                        ).await {
+                                            Ok(Ok(_res)) => {}
+                                            Ok(Err(e)) => {
+                                                eprintln!("pairing responder: {e}");
+                                            }
+                                            Err(_) => {
+                                                eprintln!("pairing responder: timed out");
+                                            }
+                                        }
+                                    }
+                                    Ok(lptr_secure::session::InboundResult::Ik(_session)) => {
+                                        // An IK session was established. The
+                                        // session management infrastructure
+                                        // belongs to a later feature.
+                                    }
+                                    Err(_) => {
+                                        counter.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
 
                                 // Drop the guard and stream: frees the
@@ -287,9 +350,6 @@ fn cmd_service_run(data_dir: &Path) -> Result<(), CliError> {
             }
         }
 
-        // `_registration` is dropped here: the DNS-SD thread stops and the
-        // advertisement is unregistered. `listener` is dropped here: the TCP
-        // socket is closed.
         drop(listener);
         Ok::<(), CliError>(())
     })
@@ -356,10 +416,6 @@ fn cmd_point_paths(data_dir: &Path, point: &str) -> Result<(), CliError> {
 }
 
 /// `lptr point discover`: browse the network and list reachable Points.
-///
-/// The daemon browses for 3 seconds, then the CLI prints the results. An
-/// empty result is exit code 0 (no error). An unknown network name is an
-/// error.
 fn cmd_point_discover(data_dir: &Path, network: &str) -> Result<(), CliError> {
     let daemon = Daemon::load(data_dir.to_path_buf())
         .map_err(CliError::Daemon)?
@@ -376,4 +432,198 @@ fn cmd_point_discover(data_dir: &Path, network: &str) -> Result<(), CliError> {
         lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
         _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
     }
+}
+
+/// `lptr point list`.
+fn cmd_point_list(data_dir: &Path) -> Result<(), CliError> {
+    let daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    let reply = daemon.handle(&IpcRequest::PointList);
+    match reply {
+        lptr_ipc::IpcReply::PointListResult(result) => {
+            commands::point_list::print_point_list(&result);
+            Ok(())
+        }
+        lptr_ipc::IpcReply::IpcError(kind) => Err(CliError::IpcError(kind)),
+        lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
+        _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
+    }
+}
+
+/// `lptr point remove <point>`.
+fn cmd_point_remove(data_dir: &Path, point: &str) -> Result<(), CliError> {
+    let daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    let reply = daemon.handle(&IpcRequest::PointRemove {
+        point: point.to_string(),
+    });
+    match reply {
+        lptr_ipc::IpcReply::PointRemoved => {
+            commands::point_remove::print_point_removed();
+            Ok(())
+        }
+        lptr_ipc::IpcReply::IpcError(kind) => Err(CliError::IpcError(kind)),
+        lptr_ipc::IpcReply::Error(msg) => Err(CliError::Ipc(msg)),
+        _ => Err(CliError::Ipc(i18n::error_unexpected_reply().to_string())),
+    }
+}
+
+/// `lptr pair request <point>`: run the full outbound pairing flow.
+///
+/// This command runs in the CLI process. It resolves the target from
+/// discovery, opens a TCP connection, runs the XX handshake with the
+/// peer-binding check, and drives the pairing stream. On success it
+/// writes the requester's trust store.
+fn cmd_pair_request(data_dir: &Path, point: &str) -> Result<(), CliError> {
+    let daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+
+    // Check if the target is already paired.
+    {
+        let ts = daemon
+            .trust_store()
+            .lock()
+            .map_err(|_| CliError::Ipc("internal error".to_string()))?;
+        let known: Vec<lptr_identity::DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
+        if let Ok(_idx) = lptr_identity::DeviceId::resolve_prefix(point, &known) {
+            return Err(CliError::IpcError(lptr_ipc::IpcErrorKind::AlreadyPaired));
+        }
+    }
+
+    // Discover the target. The browse blocks for the browse window.
+    let browse_duration = std::time::Duration::from_secs(lptr_transport::BROWSE_WINDOW_SECS);
+    let discovered =
+        lptr_transport::dnssd::browse_once(daemon.identity().device_id(), browse_duration)
+            .map_err(|e| CliError::Transport(lptr_daemon::transport_error_to_info(&e)))?;
+
+    // Find the target in the discovery result. Must be tgt=1 and unpaired.
+    let target_ids: Vec<lptr_identity::DeviceId> = discovered
+        .iter()
+        .filter(|p| p.target_capable)
+        .map(|p| p.device_id.clone())
+        .collect();
+    let idx = lptr_identity::DeviceId::resolve_prefix(point, &target_ids).map_err(|_| {
+        CliError::IpcError(lptr_ipc::IpcErrorKind::TargetNotFound {
+            prefix: point.to_string(),
+        })
+    })?;
+    let target_point = discovered
+        .iter()
+        .filter(|p| p.target_capable)
+        .nth(idx)
+        .ok_or_else(|| {
+            CliError::IpcError(lptr_ipc::IpcErrorKind::TargetNotFound {
+                prefix: point.to_string(),
+            })
+        })?;
+    let target_id = target_point.device_id.clone();
+    let target_addrs = lptr_transport::local::order_addresses(&target_point.addrs);
+    let target_port = target_point.port;
+
+    if target_addrs.is_empty() {
+        return Err(CliError::IpcError(lptr_ipc::IpcErrorKind::TargetNotFound {
+            prefix: point.to_string(),
+        }));
+    }
+
+    let local_secret = *daemon.identity().secret_key_bytes();
+    let local_pub = *daemon.identity().public_key_bytes();
+    let local_name = daemon.identity().display_name().to_string();
+    let mgr = Arc::clone(daemon.pairing_manager());
+
+    let rt = tokio::runtime::Runtime::new()
+        .map_err(|e| CliError::Ipc(i18n::error_create_runtime(&e)))?;
+
+    rt.block_on(async {
+        // Connect to the target.
+        let addr = std::net::SocketAddr::new(target_addrs[0], target_port);
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| CliError::Ipc(format!("connect to {addr}: {e}")))?;
+
+        // Run the XX handshake. The peer-binding check runs inside
+        // xx_initiate BEFORE message 3 (the initiator's static key).
+        let xx = lptr_secure::handshake::xx_initiate(&mut stream, &local_secret, &target_id)
+            .await
+            .map_err(|e| match e {
+                lptr_secure::SecureError::PeerBindingMismatch => {
+                    CliError::IpcError(lptr_ipc::IpcErrorKind::PeerBindingMismatch)
+                }
+                other => CliError::Ipc(format!("handshake: {other}")),
+            })?;
+
+        // Run the pairing flow over the same stream. The on_verify
+        // callback prints the emoji to the terminal BEFORE the
+        // verification result arrives, so the human sees it during the
+        // 30-second window.
+        let result = lptr_trust::wire::run_initiator(
+            &mut stream,
+            xx,
+            &target_id,
+            &local_name,
+            &local_pub,
+            &mgr,
+            |triple| {
+                let emoji_line = i18n::format_requester_emoji(triple);
+                let secs = lptr_trust::pairing::VERIFICATION_WINDOW_SECS;
+                println!("{}", i18n::msg_verification_emoji(&emoji_line, secs));
+            },
+        )
+        .await
+        .map_err(|e| CliError::Ipc(format!("pairing: {e}")))?;
+
+        if result.paired {
+            println!("{}", i18n::msg_pair_complete(&target_id.short()));
+            Ok(())
+        } else {
+            Err(CliError::Ipc(i18n::msg_pair_failed(
+                &i18n::msg_pair_denied_or_failed(),
+            )))
+        }
+    })
+}
+
+/// `lptr pair status` -- needs the daemon IPC socket (not available yet).
+fn cmd_pair_status(data_dir: &Path, _id: Option<&str>) -> Result<(), CliError> {
+    let _daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    // The status of a pending request lives in the service process. The
+    // daemon IPC socket will connect this command to the running service.
+    Err(CliError::Ipc(i18n::error_needs_service_ipc().to_string()))
+}
+
+/// `lptr pair cancel` -- needs the daemon IPC socket (not available yet).
+fn cmd_pair_cancel(data_dir: &Path, _id: &str) -> Result<(), CliError> {
+    let _daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    Err(CliError::Ipc(i18n::error_needs_service_ipc().to_string()))
+}
+
+/// `lptr access requests` -- needs the daemon IPC socket (not available yet).
+fn cmd_access_requests(data_dir: &Path) -> Result<(), CliError> {
+    let _daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    Err(CliError::Ipc(i18n::error_needs_service_ipc().to_string()))
+}
+
+/// `lptr access allow` -- needs the daemon IPC socket (not available yet).
+fn cmd_access_allow(data_dir: &Path, _id: &str) -> Result<(), CliError> {
+    let _daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    Err(CliError::Ipc(i18n::error_needs_service_ipc().to_string()))
+}
+
+/// `lptr access deny` -- needs the daemon IPC socket (not available yet).
+fn cmd_access_deny(data_dir: &Path, _id: &str) -> Result<(), CliError> {
+    let _daemon = Daemon::load(data_dir.to_path_buf())
+        .map_err(CliError::Daemon)?
+        .ok_or(CliError::NoIdentity)?;
+    Err(CliError::Ipc(i18n::error_needs_service_ipc().to_string()))
 }

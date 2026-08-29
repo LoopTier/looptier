@@ -42,16 +42,40 @@ pub trait KnownKeys: Send + Sync {
 // Handshake outcome
 // ---------------------------------------------------------------------------
 
+/// The full result of an XX handshake: the outcome plus the transport state.
+///
+/// The pairing layer uses the [`HandshakeOutcome`] for verification (hash)
+/// and identity (remote static key). The transport state drives the
+/// encrypted pairing stream.
+pub struct XxOutcome {
+    /// The outcome (hash and remote static key).
+    pub outcome: HandshakeOutcome,
+    /// The Noise transport state for the encrypted pairing stream.
+    pub transport: snow::TransportState,
+}
+
+impl std::fmt::Debug for XxOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("XxOutcome")
+            .field("outcome", &self.outcome)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The result of a completed XX handshake.
 ///
-/// Both ends hold the same handshake hash and the peer's static key. The hash
-/// feeds the pairing emoji verification. No session is created from XX alone.
+/// Both ends hold the same handshake hash, the peer's static key, and a
+/// transport secret. The hash and the transport secret feed the pairing
+/// emoji verification. No session is created from XX alone.
 #[derive(Clone)]
 pub struct HandshakeOutcome {
     /// The Noise handshake hash (32 bytes). Both ends compute the same value.
     hash: [u8; 32],
     /// The remote peer's X25519 static public key (32 bytes).
     remote_static: [u8; 32],
+    /// A 32-byte secret derived from the Noise split keys. Both ends hold
+    /// the same value. The secret is never sent on the wire.
+    transport_secret: [u8; 32],
 }
 
 impl HandshakeOutcome {
@@ -63,6 +87,13 @@ impl HandshakeOutcome {
     /// The remote peer's static public key.
     pub fn remote_static(&self) -> &[u8; 32] {
         &self.remote_static
+    }
+
+    /// A 32-byte transport secret identical on both ends and never on the
+    /// wire. Derived from the Noise split cipher keys via
+    /// `SHA-256(initiator_key || responder_key)`.
+    pub fn transport_secret(&self) -> &[u8; 32] {
+        &self.transport_secret
     }
 
     /// Derive the Device ID from the remote static key.

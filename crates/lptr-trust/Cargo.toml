@@ -1,0 +1,32 @@
+[package]
+name = "lptr-trust"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Trust store, pairing state machine, emoji verification, and failure counter."
+
+[lints]
+workspace = true
+
+[dependencies]
+ciborium = "0.2.2"
+getrandom = "0.4"
+hkdf = "0.13.0"
+lptr-identity = { path = "../lptr-identity" }
+lptr-proto = { path = "../lptr-proto" }
+lptr-secure = { path = "../lptr-secure" }
+rand = "0.9"
+serde = { workspace = true }
+serde_json = "1"
+sha2 = "0.11.0"
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["time", "io-util", "macros"] }
+tracing = "0.1"
+zeroize = "1.9.0"
+
+[dev-dependencies]
+snow = { version = "0.10.0", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }
+x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }

@@ -83,6 +83,7 @@ pub trait MessageCatalog: Send + Sync {
                 let info = lptr_daemon::transport_error_to_info(te);
                 self.render_transport_error_info(&info)
             }
+            DaemonError::Trust(te) => format!("trust store error: {te}"),
         }
     }
 
@@ -275,7 +276,167 @@ pub trait MessageCatalog: Send + Sync {
             IpcErrorKind::PrefixNotBase32 => {
                 "the point argument contains characters outside the base32 alphabet".to_string()
             }
+            IpcErrorKind::AlreadyPending => "a pairing request is already pending".to_string(),
+            IpcErrorKind::AlreadyPaired => "the target is already paired".to_string(),
+            IpcErrorKind::CooldownActive { remaining_secs } => {
+                format!("cooldown active: {remaining_secs} seconds remain before the next attempt")
+            }
+            IpcErrorKind::RequestNotFound { id } => format!("request not found: {id}"),
+            IpcErrorKind::WrongState {
+                id,
+                state,
+                expected,
+            } => format!("request {id} is in state {state}, expected {expected}"),
+            IpcErrorKind::WrongPick => {
+                "wrong verification pick. The pairing did not complete.".to_string()
+            }
+            IpcErrorKind::VerificationTimeout => "the verification window expired".to_string(),
+            IpcErrorKind::PeerBindingMismatch => {
+                "the peer's identity does not match the target".to_string()
+            }
+            IpcErrorKind::PeerRejectedIk => {
+                "the peer rejected the connection. The peer may have removed this device. \
+                 Run `lptr point remove <point>` and send a new `lptr pair request`."
+                    .to_string()
+            }
+            IpcErrorKind::TargetNotFound { prefix } => {
+                format!("no target found for \"{prefix}\" in the discovery result")
+            }
         }
+    }
+
+    // -- Pairing messages --
+
+    /// Message when a pairing request was created.
+    fn msg_pair_request_created(&self, id: &str, target: &str, secs: u64) -> String {
+        format!("pairing request {id} sent to {target} ({secs}s)")
+    }
+
+    /// Message when the verification starts (requester side).
+    fn msg_verification_emoji(&self, emoji_line: &str, secs: u64) -> String {
+        format!("{emoji_line} - {secs}s")
+    }
+
+    /// Label for the paired Points list header: STATUS column.
+    fn header_status(&self) -> &str {
+        "STATUS"
+    }
+
+    /// Label for the last-seen column.
+    fn header_last_seen(&self) -> &str {
+        "LAST SEEN"
+    }
+
+    /// Message when `point list` finds no paired Points.
+    fn msg_no_paired_points(&self) -> &str {
+        "no paired points"
+    }
+
+    /// Message when `access requests` finds no pending requests.
+    fn msg_no_access_requests(&self) -> &str {
+        "no pending requests"
+    }
+
+    /// Label for the "online" status.
+    fn status_online(&self) -> &str {
+        "online"
+    }
+
+    /// Label for the "offline" status.
+    fn status_offline(&self) -> &str {
+        "offline"
+    }
+
+    /// SAS emoji name by index. Returns the English name from the table.
+    fn emoji_name(&self, index: u8) -> &str {
+        if (index as usize) < lptr_trust::verify::EMOJI_COUNT {
+            lptr_trust::verify::EMOJI_TABLE[index as usize].name
+        } else {
+            "?"
+        }
+    }
+
+    /// SAS emoji character by index.
+    fn emoji_char(&self, index: u8) -> &str {
+        if (index as usize) < lptr_trust::verify::EMOJI_COUNT {
+            lptr_trust::verify::EMOJI_TABLE[index as usize].emoji
+        } else {
+            "?"
+        }
+    }
+
+    /// Format a verification card as a display line.
+    fn format_card(&self, card_num: usize, indices: &[u8]) -> String {
+        let parts: Vec<String> = indices
+            .iter()
+            .map(|&idx| {
+                let emoji = self.emoji_char(idx);
+                let name = self.emoji_name(idx);
+                format!("{emoji} {name}")
+            })
+            .collect();
+        format!("{}) {}", card_num, parts.join("   "))
+    }
+
+    /// Format the requester's emoji display line.
+    fn format_requester_emoji(&self, triple: &[u8]) -> String {
+        let parts: Vec<String> = triple
+            .iter()
+            .map(|&idx| {
+                let emoji = self.emoji_char(idx);
+                let name = self.emoji_name(idx);
+                format!("{emoji} {name}")
+            })
+            .collect();
+        parts.join("   ")
+    }
+
+    /// Message when the pairing completed on the requester side.
+    fn msg_pair_complete(&self, peer_short: &str) -> String {
+        format!("paired with {peer_short}")
+    }
+
+    /// Message when the pairing failed on the requester side.
+    fn msg_pair_failed(&self, detail: &str) -> String {
+        format!("pairing failed: {detail}")
+    }
+
+    /// Message for a pending countdown tick (requester waiting for allow).
+    fn msg_pair_pending(&self, id: &str, secs: u64) -> String {
+        format!("request {id}: waiting for the target ({secs}s)")
+    }
+
+    /// Message when a paired Point was removed.
+    fn msg_point_removed(&self) -> &str {
+        "point removed"
+    }
+
+    /// Prompt for the verification card pick.
+    fn msg_pick_prompt(&self) -> &str {
+        "Pick 1, 2, or 3:"
+    }
+
+    /// Detail text when the pairing failed because the target denied or
+    /// the verification did not pass.
+    fn msg_pair_denied_or_failed(&self) -> String {
+        "the target denied or the verification failed".to_string()
+    }
+
+    /// Walking-skeleton error for commands that need the daemon IPC socket.
+    fn error_needs_service_ipc(&self) -> &str {
+        "this command needs the daemon IPC socket, which is not available yet. \
+         The pairing flow runs through `lptr pair request` on the requester side. \
+         The target side needs the daemon IPC feature to connect `access allow`."
+    }
+
+    /// Message when the service creates an inbound pending request.
+    fn msg_inbound_request_created(&self, id: &str, peer_short: &str) -> String {
+        format!("inbound pairing request {id} from {peer_short}")
+    }
+
+    /// Message when the inbound pending window expires without a decision.
+    fn msg_inbound_expired(&self, id: &str) -> String {
+        format!("inbound request {id} expired (no decision received)")
     }
 
     // -- Handshake reject messages --
@@ -587,4 +748,102 @@ pub fn render_ping_probe_error(err: &lptr_ipc::PingProbeError) -> String {
 /// route through this function.
 pub fn render_transport_error_info(err: &lptr_ipc::TransportErrorInfo) -> String {
     ENGLISH.render_transport_error_info(err)
+}
+
+// Pairing messages
+
+/// Message when a pairing request was created.
+pub fn msg_pair_request_created(id: &str, target: &str, secs: u64) -> String {
+    ENGLISH.msg_pair_request_created(id, target, secs)
+}
+
+/// Header for the STATUS column.
+pub fn header_status() -> &'static str {
+    ENGLISH.header_status()
+}
+
+/// Header for the LAST SEEN column.
+pub fn header_last_seen() -> &'static str {
+    ENGLISH.header_last_seen()
+}
+
+/// Message when `point list` finds no paired Points.
+pub fn msg_no_paired_points() -> &'static str {
+    ENGLISH.msg_no_paired_points()
+}
+
+/// Message when `access requests` finds no pending requests.
+pub fn msg_no_access_requests() -> &'static str {
+    ENGLISH.msg_no_access_requests()
+}
+
+/// Label for the "online" status.
+pub fn status_online() -> &'static str {
+    ENGLISH.status_online()
+}
+
+/// Label for the "offline" status.
+pub fn status_offline() -> &'static str {
+    ENGLISH.status_offline()
+}
+
+/// Format a verification card as a display line.
+pub fn format_card(card_num: usize, indices: &[u8]) -> String {
+    ENGLISH.format_card(card_num, indices)
+}
+
+/// Format the requester's emoji display line.
+pub fn format_requester_emoji(triple: &[u8]) -> String {
+    ENGLISH.format_requester_emoji(triple)
+}
+
+/// Format the verification emoji line with countdown.
+pub fn msg_verification_emoji(emoji_line: &str, secs: u64) -> String {
+    ENGLISH.msg_verification_emoji(emoji_line, secs)
+}
+
+/// Message when the pairing completed on the requester side.
+pub fn msg_pair_complete(peer_short: &str) -> String {
+    ENGLISH.msg_pair_complete(peer_short)
+}
+
+/// Message when the pairing failed on the requester side.
+pub fn msg_pair_failed(detail: &str) -> String {
+    ENGLISH.msg_pair_failed(detail)
+}
+
+/// Message for a pending countdown tick.
+pub fn msg_pair_pending(id: &str, secs: u64) -> String {
+    ENGLISH.msg_pair_pending(id, secs)
+}
+
+/// Message when a paired Point was removed.
+pub fn msg_point_removed() -> &'static str {
+    ENGLISH.msg_point_removed()
+}
+
+/// Prompt for the verification card pick.
+pub fn msg_pick_prompt() -> &'static str {
+    ENGLISH.msg_pick_prompt()
+}
+
+/// Detail text when the pairing failed because the target denied or the
+/// verification did not pass.
+pub fn msg_pair_denied_or_failed() -> String {
+    ENGLISH.msg_pair_denied_or_failed()
+}
+
+/// Walking-skeleton error for commands that need the daemon IPC socket.
+pub fn error_needs_service_ipc() -> &'static str {
+    ENGLISH.error_needs_service_ipc()
+}
+
+/// Message when the service creates an inbound pending request.
+pub fn msg_inbound_request_created(id: &str, peer_short: &str) -> String {
+    ENGLISH.msg_inbound_request_created(id, peer_short)
+}
+
+/// Message when the inbound pending window expires without a decision.
+pub fn msg_inbound_expired(id: &str) -> String {
+    ENGLISH.msg_inbound_expired(id)
 }

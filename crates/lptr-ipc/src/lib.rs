@@ -26,6 +26,47 @@ pub enum IpcRequest {
         /// A prefix or full Device ID of the target Point.
         point: String,
     },
+    /// Start a pairing request to a target Point.
+    PairRequest {
+        /// A prefix or full Device ID of the target Point.
+        point: String,
+    },
+    /// Query the status of a pairing request.
+    PairStatus {
+        /// The request ID (8 hex characters), or empty for the current.
+        id: Option<String>,
+    },
+    /// Cancel a pending pairing request.
+    PairCancel {
+        /// The request ID (8 hex characters).
+        id: String,
+    },
+    /// List inbound pairing requests awaiting a decision.
+    AccessRequests,
+    /// Allow an inbound pairing request and start verification.
+    AccessAllow {
+        /// The request ID (8 hex characters).
+        id: String,
+    },
+    /// Deny an inbound pairing request.
+    AccessDeny {
+        /// The request ID (8 hex characters).
+        id: String,
+    },
+    /// Submit the verification pick (0-based card index: 0, 1, or 2).
+    AccessPick {
+        /// The request ID (8 hex characters).
+        id: String,
+        /// The chosen card index (0-based).
+        pick: usize,
+    },
+    /// List all paired Points.
+    PointList,
+    /// Remove a paired Point.
+    PointRemove {
+        /// A prefix or full Device ID of the Point to remove.
+        point: String,
+    },
 }
 
 /// A reply from the daemon to the client.
@@ -45,6 +86,30 @@ pub enum IpcReply {
 
     /// The connection paths for a peer.
     PathsResult(PathsResult),
+
+    /// A pairing request was created.
+    PairRequestCreated(PairRequestInfo),
+
+    /// The status of a pairing request.
+    PairStatusResult(PairStatusInfo),
+
+    /// The request was cancelled, denied, or expired.
+    PairEnded(PairEndedInfo),
+
+    /// The list of inbound pairing requests.
+    AccessRequestsList(AccessRequestsList),
+
+    /// The verification cards for `access allow`.
+    AccessAllowResult(AccessAllowResult),
+
+    /// The verification result after the pick.
+    AccessPickResult(AccessPickResult),
+
+    /// The list of paired Points.
+    PointListResult(PointListResult),
+
+    /// A point was removed.
+    PointRemoved,
 
     /// A structured error from the daemon, routed through the catalog.
     IpcError(IpcErrorKind),
@@ -80,6 +145,42 @@ pub enum IpcErrorKind {
     /// The point prefix argument contains characters outside the base32
     /// alphabet.
     PrefixNotBase32,
+    /// A pairing request is already pending.
+    AlreadyPending,
+    /// The target Point is already paired.
+    AlreadyPaired,
+    /// A cooldown is active after failed verifications.
+    CooldownActive {
+        /// Seconds remaining in the cooldown.
+        remaining_secs: u64,
+    },
+    /// The pairing request ID was not found.
+    RequestNotFound {
+        /// The request ID that was looked up.
+        id: String,
+    },
+    /// The request is in the wrong state for the operation.
+    WrongState {
+        /// The request ID.
+        id: String,
+        /// The current state label.
+        state: String,
+        /// The expected state label.
+        expected: String,
+    },
+    /// The verification pick was wrong.
+    WrongPick,
+    /// The verification window expired.
+    VerificationTimeout,
+    /// The peer binding check failed.
+    PeerBindingMismatch,
+    /// The peer rejected the IK handshake (not paired on their end).
+    PeerRejectedIk,
+    /// No target found in the discovery result.
+    TargetNotFound {
+        /// The prefix that was searched.
+        prefix: String,
+    },
 }
 
 /// A structured transport error passed through the IPC reply.
@@ -213,6 +314,111 @@ pub struct PathInfo {
     pub latency_us: Option<u64>,
     /// Whether this is the currently active path.
     pub active: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Pairing IPC types
+// ---------------------------------------------------------------------------
+
+/// Information about a created pairing request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRequestInfo {
+    /// The request ID (8 hex characters).
+    pub id: String,
+    /// The target's short Point ID.
+    pub target_short_id: String,
+    /// Seconds until the pending window expires.
+    pub remaining_secs: u64,
+}
+
+/// The status of a pairing request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairStatusInfo {
+    /// The request ID (8 hex characters).
+    pub id: String,
+    /// The peer's short Point ID.
+    pub peer_short_id: String,
+    /// The peer's claimed display name.
+    pub peer_name: String,
+    /// The current state label.
+    pub state: String,
+    /// Seconds remaining in the current window.
+    pub remaining_secs: u64,
+    /// The direction ("outbound" or "inbound").
+    pub direction: String,
+}
+
+/// Information about an ended pairing request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairEndedInfo {
+    /// The request ID.
+    pub id: String,
+    /// The final state label.
+    pub state: String,
+}
+
+/// The list of inbound pairing requests.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessRequestsList {
+    /// The pending inbound requests.
+    pub requests: Vec<AccessRequestInfo>,
+}
+
+/// One inbound pairing request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessRequestInfo {
+    /// The request ID (8 hex characters).
+    pub id: String,
+    /// The peer's short Point ID.
+    pub peer_short_id: String,
+    /// The peer's claimed display name.
+    pub peer_name: String,
+    /// Seconds remaining in the pending window.
+    pub remaining_secs: u64,
+}
+
+/// The verification cards from `access allow`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessAllowResult {
+    /// The request ID.
+    pub id: String,
+    /// The three verification cards. Each card is three indices into
+    /// the SAS emoji table. The cards are in shuffled order. No true-card
+    /// marker is present.
+    pub cards: Vec<Vec<u8>>,
+    /// Seconds remaining in the verification window.
+    pub remaining_secs: u64,
+}
+
+/// The result of a verification pick.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AccessPickResult {
+    /// Whether the pick was correct.
+    pub correct: bool,
+    /// The request ID.
+    pub id: String,
+}
+
+/// The list of paired Points.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointListResult {
+    /// The paired Points.
+    pub points: Vec<PairedPointInfo>,
+}
+
+/// One paired Point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairedPointInfo {
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The display name.
+    pub name: String,
+    /// Whether the Point is currently online.
+    pub online: bool,
+    /// The network name ("local"), or empty if offline.
+    pub network: String,
+    /// The last-seen time as a human-readable string.
+    pub last_seen: String,
 }
 
 /// The fields returned by `point self`.

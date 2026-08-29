@@ -51,6 +51,23 @@ impl Session {
         }
     }
 
+    /// Create a pairing-only session from a completed XX handshake.
+    ///
+    /// In pairing-only mode the multiplexer allows at most one data stream
+    /// (the pairing stream) and forbids PING/PONG and stream reopen. Use
+    /// this constructor for every XX session so the guards are active
+    /// against the pre-trust peer.
+    pub fn new_pairing(peer: DeviceId, transport: TransportState, is_initiator: bool) -> Self {
+        Self {
+            peer,
+            mux: Mux::new(is_initiator, true),
+            transport: Some(transport),
+            is_initiator,
+            established_at: Instant::now(),
+            failed: false,
+        }
+    }
+
     /// Return `true` when the session is permanently closed.
     pub fn is_failed(&self) -> bool {
         self.failed
@@ -320,8 +337,8 @@ where
 
     match kind {
         HANDSHAKE_XX => {
-            let outcome = handshake::xx_respond(stream, local_secret, &preamble, gate).await?;
-            Ok(InboundResult::Xx(outcome))
+            let xx = handshake::xx_respond(stream, local_secret, &preamble, gate).await?;
+            Ok(InboundResult::Xx(Box::new(xx)))
         }
         HANDSHAKE_IK => {
             let transport =
@@ -350,7 +367,9 @@ where
 /// The result of an inbound handshake.
 pub enum InboundResult {
     /// An XX handshake completed. The pairing layer decides the next step.
-    Xx(crate::HandshakeOutcome),
+    /// Carries both the outcome (hash + remote static) and the transport
+    /// state for the encrypted pairing stream.
+    Xx(Box<crate::XxOutcome>),
     /// An IK handshake completed. A session is ready.
     Ik(Box<Session>),
 }
@@ -358,7 +377,7 @@ pub enum InboundResult {
 impl std::fmt::Debug for InboundResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Xx(outcome) => write!(f, "InboundResult::Xx({outcome:?})"),
+            Self::Xx(xx) => write!(f, "InboundResult::Xx({:?})", xx.as_ref().outcome),
             Self::Ik(session) => write!(f, "InboundResult::Ik({session:?})"),
         }
     }

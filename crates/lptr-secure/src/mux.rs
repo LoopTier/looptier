@@ -189,12 +189,13 @@ impl Mux {
     /// Allocate and open the next data stream for this end.
     ///
     /// Returns the stream ID. The caller sends an OPEN_STREAM message.
-    /// Returns an error when the mux is pairing-only, the concurrent
-    /// stream cap is reached, or the stream ID space is exhausted.
+    /// In pairing-only mode, only the first data stream is allowed (the
+    /// pairing stream). Returns an error when the cap is reached or the
+    /// stream ID space is exhausted.
     pub fn open_stream(&mut self) -> Result<u32, SecureError> {
-        if self.pairing_only {
+        if self.pairing_only && self.data_stream_count() > 0 {
             return Err(SecureError::ProtocolViolation {
-                detail: "open_stream is not allowed on a pairing-only session".to_string(),
+                detail: "only one stream is allowed on a pairing-only session".to_string(),
             });
         }
         if self.data_stream_count() >= MAX_CONCURRENT_STREAMS {
@@ -743,14 +744,18 @@ mod tests {
         );
     }
 
-    /// open_stream is denied on pairing-only sessions.
+    /// The first open_stream on a pairing-only session succeeds; the
+    /// second is denied.
     #[test]
-    fn open_stream_denied_on_pairing_only() {
+    fn open_stream_pairing_only_first_allowed() {
         let mut mux = Mux::new(true, true);
-        let result = mux.open_stream();
+        let id = mux.open_stream();
+        assert!(id.is_ok(), "first open_stream on pairing-only must succeed");
+
+        let second = mux.open_stream();
         assert!(
-            matches!(result, Err(SecureError::ProtocolViolation { .. })),
-            "open_stream on pairing-only must be a violation: {result:?}"
+            matches!(second, Err(SecureError::ProtocolViolation { .. })),
+            "second open_stream on pairing-only must be a violation: {second:?}"
         );
     }
 

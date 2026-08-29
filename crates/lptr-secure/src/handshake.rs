@@ -33,7 +33,7 @@ pub async fn xx_initiate<S>(
     stream: &mut S,
     local_secret: &[u8; 32],
     target: &DeviceId,
-) -> Result<HandshakeOutcome, SecureError>
+) -> Result<crate::XxOutcome, SecureError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -49,7 +49,7 @@ async fn xx_initiate_inner<S>(
     stream: &mut S,
     local_secret: &[u8; 32],
     target: &DeviceId,
-) -> Result<HandshakeOutcome, SecureError>
+) -> Result<crate::XxOutcome, SecureError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -106,21 +106,27 @@ where
     let msg3 = write_hs_msg(&mut hs, &[])?;
     send_hs_msg(stream, &msg3).await?;
 
-    // Handshake complete. Extract the final outcome (hash is now stable).
-    extract_outcome(&hs)
+    // Handshake complete. Extract the outcome, then enter transport mode.
+    let outcome = extract_outcome(&mut hs)?;
+    let transport = hs
+        .into_transport_mode()
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("enter transport mode: {e}"),
+        })?;
+    Ok(crate::XxOutcome { outcome, transport })
 }
 
 /// Run the XX handshake as the responder.
 ///
 /// The caller has already read the preamble and verified the kind is XX.
 /// The responder checks the [`XxGate`] before proceeding. On success, returns
-/// a [`HandshakeOutcome`].
+/// an [`XxOutcome`] with both the handshake outcome and the transport state.
 pub async fn xx_respond<S>(
     stream: &mut S,
     local_secret: &[u8; 32],
     preamble: &[u8; PREAMBLE_LEN],
     gate: &dyn XxGate,
-) -> Result<HandshakeOutcome, SecureError>
+) -> Result<crate::XxOutcome, SecureError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -140,7 +146,7 @@ async fn xx_respond_inner<S>(
     local_secret: &[u8; 32],
     preamble: &[u8; PREAMBLE_LEN],
     gate: &dyn XxGate,
-) -> Result<HandshakeOutcome, SecureError>
+) -> Result<crate::XxOutcome, SecureError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -178,8 +184,14 @@ where
     // XX message 3: initiator -> responder (s, se).
     let _payload3 = recv_hs_msg(stream, &mut hs).await?;
 
-    // Handshake complete.
-    extract_outcome(&hs)
+    // Handshake complete. Extract the outcome, then enter transport mode.
+    let outcome = extract_outcome(&mut hs)?;
+    let transport = hs
+        .into_transport_mode()
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("enter transport mode: {e}"),
+        })?;
+    Ok(crate::XxOutcome { outcome, transport })
 }
 
 // ---------------------------------------------------------------------------
@@ -451,7 +463,13 @@ where
 }
 
 /// Extract the [`HandshakeOutcome`] from a completed handshake state.
-fn extract_outcome(hs: &HandshakeState) -> Result<HandshakeOutcome, SecureError> {
+///
+/// The transport secret is derived from the Noise split cipher keys using
+/// `SHA-256(initiator_key || responder_key)`. Both ends compute the same
+/// value because the split keys are deterministic and in canonical order.
+/// The keys are never sent on the wire, so the secret cannot be recovered
+/// by a passive observer.
+fn extract_outcome(hs: &mut HandshakeState) -> Result<HandshakeOutcome, SecureError> {
     let hash_slice = hs.get_handshake_hash();
     let mut hash = [0u8; 32];
     if hash_slice.len() >= 32 {
@@ -476,9 +494,21 @@ fn extract_outcome(hs: &HandshakeState) -> Result<HandshakeOutcome, SecureError>
         });
     }
 
+    // Export the raw split keys before `into_transport_mode` consumes the
+    // handshake state. The two 32-byte cipher keys are identical on both
+    // ends and in canonical order (initiator key first). Hash them to
+    // produce a single 32-byte transport secret.
+    let (key_init, key_resp) = hs.dangerously_get_raw_split();
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(key_init);
+    hasher.update(key_resp);
+    let transport_secret: [u8; 32] = hasher.finalize().into();
+
     Ok(HandshakeOutcome {
         hash,
         remote_static,
+        transport_secret,
     })
 }
 
@@ -562,17 +592,17 @@ mod tests {
             xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
         });
 
-        let outcome_init = initiator.await.unwrap().expect("initiator must succeed");
-        let outcome_resp = responder.await.unwrap().expect("responder must succeed");
+        let xx_init = initiator.await.unwrap().expect("initiator must succeed");
+        let xx_resp = responder.await.unwrap().expect("responder must succeed");
 
         // Both ends see the same handshake hash.
-        assert_eq!(outcome_init.hash(), outcome_resp.hash());
+        assert_eq!(xx_init.outcome.hash(), xx_resp.outcome.hash());
 
         // The initiator sees the responder's static key.
-        assert_eq!(outcome_init.remote_static(), &pub_b);
+        assert_eq!(xx_init.outcome.remote_static(), &pub_b);
 
         // The responder sees the initiator's static key.
-        assert_eq!(outcome_resp.remote_static(), &pub_a);
+        assert_eq!(xx_resp.outcome.remote_static(), &pub_a);
     }
 
     /// XX handshake fails when the gate denies it.

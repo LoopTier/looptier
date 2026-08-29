@@ -8,6 +8,7 @@ members = [
     "crates/lptr-proto",
     "crates/lptr-secure",
     "crates/lptr-transport",
+    "crates/lptr-trust",
 ]
 exclude = ["vendor/zeroconf"]
 
