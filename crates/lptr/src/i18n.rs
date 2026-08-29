@@ -1,307 +1,584 @@
-//! Minimal English-only message catalog.
+//! Message catalog for user-facing text.
 //!
-//! Every user-facing string goes through this module. The full 16-language
-//! mechanism replaces this module in a later feature. All call sites use
-//! these functions, so the swap is contained.
+//! Most user-facing strings go through the [`MessageCatalog`]. Some
+//! scaffolding tokens (`seq=`, `time=`, `min=`, `avg=`, `max=`,
+//! ` ms`, `--- `, `-`, `*`) are hard-coded in the formatters and are
+//! not yet covered by the catalog.
+//!
+//! English is the only catalog today. The localization feature will
+//! design its own public surface later.
 
 use lptr_daemon::{DaemonError, IdentityError};
 
 // ---------------------------------------------------------------------------
-// Field labels
+// Catalog trait
 // ---------------------------------------------------------------------------
+
+/// The full set of user-facing messages.
+///
+/// This trait exists so the formatters can accept a catalog as a
+/// parameter instead of calling free functions. Every label, error
+/// template, and informational line has a method here. The default
+/// implementation returns English text. A localized catalog overrides
+/// the methods it translates.
+///
+/// This trait is not part of the stable public API. The localization
+/// feature will design its own public surface later.
+#[doc(hidden)]
+pub trait MessageCatalog: Send + Sync {
+    // -- Field labels --
+
+    /// Label for the Point ID field.
+    fn label_point_id(&self) -> &str {
+        "Point ID"
+    }
+
+    /// Label for the display name field.
+    fn label_name(&self) -> &str {
+        "Name"
+    }
+
+    /// Label for the public key field.
+    fn label_public_key(&self) -> &str {
+        "Public key"
+    }
+
+    /// Label for the "can control" field.
+    fn label_can_control(&self) -> &str {
+        "Can control"
+    }
+
+    /// Label for the "can be controlled" field.
+    fn label_can_be_controlled(&self) -> &str {
+        "Can be controlled"
+    }
+
+    /// Label for the capabilities field.
+    fn label_capabilities(&self) -> &str {
+        "Capabilities"
+    }
+
+    /// Format a boolean ability as "yes" or "no".
+    fn format_bool(&self, value: bool) -> &str {
+        if value { "yes" } else { "no" }
+    }
+
+    /// Text for an empty capability list.
+    fn capabilities_none(&self) -> &str {
+        "none"
+    }
+
+    // -- Error rendering --
+
+    /// The prefix printed before every error message.
+    fn error_prefix(&self) -> &str {
+        "error"
+    }
+
+    /// Render a daemon error as user-facing text.
+    fn render_daemon_error(&self, err: &DaemonError) -> String {
+        match err {
+            DaemonError::KeyStore(ks) => self.render_keystore_error(ks),
+            DaemonError::Transport(te) => {
+                let info = lptr_daemon::transport_error_to_info(te);
+                self.render_transport_error_info(&info)
+            }
+        }
+    }
+
+    /// Render a key store error as user-facing text.
+    fn render_keystore_error(&self, err: &IdentityError) -> String {
+        match err {
+            IdentityError::Io { context, source } => {
+                format!("{context}: {source}")
+            }
+            IdentityError::CorruptIdentity { path, detail } => {
+                format!("the identity file is corrupt: {}: {detail}", path.display())
+            }
+            IdentityError::MissingKeyWithTrust { path } => {
+                format!(
+                    "the key file is missing: {}. A trust file exists, so the \
+                     service will not create a new identity. Restore the key file \
+                     or remove the trust file to start fresh.",
+                    path.display()
+                )
+            }
+            IdentityError::LoosePermissions { path, actual } => {
+                format!(
+                    "the key file {} has mode {:04o}; group and other access \
+                     must be removed. Run: chmod go= {}",
+                    path.display(),
+                    actual,
+                    path.display()
+                )
+            }
+            IdentityError::LooseDirPermissions { path, actual } => {
+                format!(
+                    "the identity directory {} has mode {:04o}; group and other \
+                     access must be removed. Run: chmod go= {}",
+                    path.display(),
+                    actual,
+                    path.display()
+                )
+            }
+            IdentityError::IdentityExists { path } => {
+                format!("the identity file already exists: {}", path.display())
+            }
+        }
+    }
+
+    /// Error text when `point self` finds no identity on disk.
+    fn error_no_identity(&self) -> &str {
+        "no identity exists. Run `lptr service run` to create one."
+    }
+
+    // -- Informational messages --
+
+    /// The "service started" status line (stderr, informational).
+    fn msg_service_started(&self, short_id: &str, name: &str) -> String {
+        format!("service started: {short_id} ({name})")
+    }
+
+    /// The ready line printed to stdout when the service is fully up.
+    ///
+    /// This format is stable. Tests parse the port from it.
+    fn service_ready(&self, short_id: &str, port: u16) -> String {
+        format!("service ready: {short_id} port {port}")
+    }
+
+    /// Error text when the platform data directory cannot be determined.
+    fn error_no_data_dir(&self) -> &str {
+        "cannot determine the data directory"
+    }
+
+    /// Wrap a raw daemon/IPC error detail in a catalog template.
+    fn error_service(&self, detail: &str) -> String {
+        format!("service error: {detail}")
+    }
+
+    /// Error text when the IPC reply has an unexpected type.
+    fn error_unexpected_reply(&self) -> &str {
+        "unexpected reply"
+    }
+
+    /// Error text when the async runtime cannot be created.
+    fn error_create_runtime(&self, err: &std::io::Error) -> String {
+        format!("create async runtime: {err}")
+    }
+
+    /// Error text when the signal handler fails to install.
+    fn error_signal_handler(&self, err: &std::io::Error) -> String {
+        format!("signal handler: {err}")
+    }
+
+    /// Error text when the accept loop encounters an error.
+    fn error_accept(&self, err: &dyn std::fmt::Display) -> String {
+        format!("accept error: {err}")
+    }
+
+    /// Warning text when DNS-SD registration cannot start but the
+    /// background thread is retrying.
+    fn warn_registration_unavailable(&self, rendered_error: &str) -> String {
+        format!("{rendered_error}; the service will retry in the background")
+    }
+
+    /// Warning text when DNS-SD registration fails with no retry thread.
+    /// Discovery is unavailable for this run. The service continues
+    /// without it.
+    fn warn_discovery_unavailable(&self, rendered_error: &str) -> String {
+        format!(
+            "{rendered_error}; discovery is unavailable for this run, \
+             the service continues without it"
+        )
+    }
+
+    // -- Discovery output (point discover) --
+
+    /// Column header: the short Point ID.
+    fn header_point(&self) -> &str {
+        "POINT"
+    }
+
+    /// Column header: the address.
+    fn header_address(&self) -> &str {
+        "ADDRESS"
+    }
+
+    /// Column header: the port.
+    fn header_port(&self) -> &str {
+        "PORT"
+    }
+
+    /// Message when `point discover` finds no peers.
+    fn msg_no_points_found(&self) -> &str {
+        "no points found"
+    }
+
+    // -- Ping output (point ping) --
+
+    /// Text for a successful ping reply line.
+    fn msg_ping_reply(&self) -> &str {
+        "reply"
+    }
+
+    /// Text for a timed-out or failed ping probe.
+    fn msg_ping_timeout(&self) -> &str {
+        "timeout"
+    }
+
+    /// Header for the ping summary line.
+    fn msg_ping_summary_header(&self, sent: u32, received: u32) -> String {
+        format!("{sent} probes sent, {received} received")
+    }
+
+    /// Label for the round-trip time line in the ping summary.
+    fn msg_ping_rtt_label(&self) -> &str {
+        "rtt"
+    }
+
+    // -- Paths output (point paths) --
+
+    /// Column header: the network name.
+    fn header_network(&self) -> &str {
+        "NETWORK"
+    }
+
+    /// Column header: the latency.
+    fn header_latency(&self) -> &str {
+        "LATENCY"
+    }
+
+    /// Message when `point paths` finds no paths.
+    fn msg_no_paths(&self) -> &str {
+        "no paths"
+    }
+
+    // -- IPC error rendering --
+
+    /// Render a structured IPC error from the daemon.
+    ///
+    /// Every [`IpcErrorKind`](lptr_ipc::IpcErrorKind) variant maps to a
+    /// catalog entry. No user-facing text is produced by the daemon.
+    fn render_ipc_error(&self, kind: &lptr_ipc::IpcErrorKind) -> String {
+        use lptr_ipc::IpcErrorKind;
+        match kind {
+            IpcErrorKind::NotPaired => {
+                "the target point is not paired. Run `lptr pair request <point>` first.".to_string()
+            }
+            IpcErrorKind::PrefixEmpty => "the point argument is empty".to_string(),
+            IpcErrorKind::PrefixTooLong { len, max } => {
+                format!("the point argument is too long ({len} characters, maximum {max})")
+            }
+            IpcErrorKind::PrefixTooShort { len, min } => {
+                format!("the point prefix is too short ({len} characters, minimum {min})")
+            }
+            IpcErrorKind::PrefixNotBase32 => {
+                "the point argument contains characters outside the base32 alphabet".to_string()
+            }
+        }
+    }
+
+    // -- Handshake reject messages --
+
+    /// Summary line when handshakes were rejected in the last interval.
+    ///
+    /// One line per second replaces the former per-connection log. The
+    /// caller emits this only when `count > 0`.
+    fn msg_handshake_rejections(&self, count: u64) -> String {
+        if count == 1 {
+            "1 handshake rejected in the last second".to_string()
+        } else {
+            format!("{count} handshakes rejected in the last second")
+        }
+    }
+
+    // -- Ping probe error rendering --
+
+    /// Render a typed ping probe error through the catalog.
+    fn render_ping_probe_error(&self, err: &lptr_ipc::PingProbeError) -> String {
+        match err {
+            lptr_ipc::PingProbeError::Timeout => self.msg_ping_timeout().to_string(),
+            lptr_ipc::PingProbeError::ConnectionFailed => {
+                "connection to the peer failed".to_string()
+            }
+        }
+    }
+
+    // -- Transport error rendering --
+
+    /// Render a structured transport error from the IPC layer.
+    ///
+    /// This is the single render path for all transport errors. Both the
+    /// service-run path (via `render_daemon_error`) and the discover path
+    /// route through this function.
+    fn render_transport_error_info(&self, err: &lptr_ipc::TransportErrorInfo) -> String {
+        use lptr_ipc::TransportErrorKind;
+        match &err.kind {
+            TransportErrorKind::DaemonUnavailable => {
+                format!("the DNS-SD daemon is not available: {}", err.detail)
+            }
+            TransportErrorKind::RegistrationFailed => {
+                format!("DNS-SD registration failed: {}", err.detail)
+            }
+            TransportErrorKind::BrowseFailed => {
+                format!("DNS-SD browse failed: {}", err.detail)
+            }
+            TransportErrorKind::AllAddressesUnreachable => {
+                "all addresses for the peer are unreachable".to_string()
+            }
+            TransportErrorKind::BindFailed => {
+                if let Some(port) = err.port {
+                    format!("bind failed on port {port}: {}", err.detail)
+                } else {
+                    format!("bind failed: {}", err.detail)
+                }
+            }
+            TransportErrorKind::Io => err.detail.clone(),
+            TransportErrorKind::UnknownNetwork => {
+                format!(
+                    "unknown network \"{}\"; only \"local\" is available",
+                    err.detail
+                )
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default English catalog
+// ---------------------------------------------------------------------------
+
+/// The default English catalog. All methods use the trait defaults, which
+/// return English text.
+struct EnglishCatalog;
+
+impl MessageCatalog for EnglishCatalog {}
+
+/// Static English catalog instance.
+static ENGLISH: EnglishCatalog = EnglishCatalog;
+
+/// Return the English message catalog.
+///
+/// This function is not part of the stable public API. The localization
+/// feature will design its own public surface later.
+#[doc(hidden)]
+pub fn english() -> &'static dyn MessageCatalog {
+    &ENGLISH
+}
+
+// ---------------------------------------------------------------------------
+// Public free functions -- delegate to the active catalog
+// ---------------------------------------------------------------------------
+
+// Field labels
 
 /// Label for the Point ID field.
 pub fn label_point_id() -> &'static str {
-    "Point ID"
+    ENGLISH.label_point_id()
 }
 
 /// Label for the display name field.
 pub fn label_name() -> &'static str {
-    "Name"
+    ENGLISH.label_name()
 }
 
 /// Label for the public key field.
 pub fn label_public_key() -> &'static str {
-    "Public key"
+    ENGLISH.label_public_key()
 }
 
 /// Label for the "can control" field.
 pub fn label_can_control() -> &'static str {
-    "Can control"
+    ENGLISH.label_can_control()
 }
 
 /// Label for the "can be controlled" field.
 pub fn label_can_be_controlled() -> &'static str {
-    "Can be controlled"
+    ENGLISH.label_can_be_controlled()
 }
 
 /// Label for the capabilities field.
 pub fn label_capabilities() -> &'static str {
-    "Capabilities"
+    ENGLISH.label_capabilities()
 }
 
 /// Format a boolean ability as "yes" or "no".
 pub fn format_bool(value: bool) -> &'static str {
-    if value { "yes" } else { "no" }
+    ENGLISH.format_bool(value)
 }
 
 /// Text for an empty capability list.
 pub fn capabilities_none() -> &'static str {
-    "none"
+    ENGLISH.capabilities_none()
 }
 
-// ---------------------------------------------------------------------------
 // Error rendering
-// ---------------------------------------------------------------------------
 
 /// The prefix printed before every error message.
 pub fn error_prefix() -> &'static str {
-    "error"
+    ENGLISH.error_prefix()
 }
 
 /// Render a daemon error as user-facing text.
 pub fn render_daemon_error(err: &DaemonError) -> String {
-    match err {
-        DaemonError::KeyStore(ks) => render_keystore_error(ks),
-        DaemonError::Transport(te) => {
-            let info = lptr_daemon::transport_error_to_info(te);
-            render_transport_error_info(&info)
-        }
-    }
+    ENGLISH.render_daemon_error(err)
 }
 
 /// Render a key store error as user-facing text.
 pub fn render_keystore_error(err: &IdentityError) -> String {
-    match err {
-        IdentityError::Io { context, source } => {
-            format!("{context}: {source}")
-        }
-        IdentityError::CorruptIdentity { path, detail } => {
-            format!("the identity file is corrupt: {}: {detail}", path.display())
-        }
-        IdentityError::MissingKeyWithTrust { path } => {
-            format!(
-                "the key file is missing: {}. A trust file exists, so the \
-                 service will not create a new identity. Restore the key file \
-                 or remove the trust file to start fresh.",
-                path.display()
-            )
-        }
-        IdentityError::LoosePermissions { path, actual } => {
-            format!(
-                "the key file {} has mode {:04o}; group and other access \
-                 must be removed. Run: chmod go= {}",
-                path.display(),
-                actual,
-                path.display()
-            )
-        }
-        IdentityError::LooseDirPermissions { path, actual } => {
-            format!(
-                "the identity directory {} has mode {:04o}; group and other \
-                 access must be removed. Run: chmod go= {}",
-                path.display(),
-                actual,
-                path.display()
-            )
-        }
-        IdentityError::IdentityExists { path } => {
-            format!("the identity file already exists: {}", path.display())
-        }
-    }
+    ENGLISH.render_keystore_error(err)
 }
 
 /// Error text when `point self` finds no identity on disk.
 pub fn error_no_identity() -> &'static str {
-    "no identity exists. Run `lptr service run` to create one."
+    ENGLISH.error_no_identity()
 }
 
-// ---------------------------------------------------------------------------
 // Informational messages
-// ---------------------------------------------------------------------------
 
 /// The "service started" status line (stderr, informational).
 pub fn msg_service_started(short_id: &str, name: &str) -> String {
-    format!("service started: {short_id} ({name})")
+    ENGLISH.msg_service_started(short_id, name)
 }
 
 /// The ready line printed to stdout when the service is fully up.
 ///
 /// This format is stable. Tests parse the port from it.
 pub fn service_ready(short_id: &str, port: u16) -> String {
-    format!("service ready: {short_id} port {port}")
+    ENGLISH.service_ready(short_id, port)
 }
 
 /// Error text when the platform data directory cannot be determined.
 pub fn error_no_data_dir() -> &'static str {
-    "cannot determine the data directory"
+    ENGLISH.error_no_data_dir()
 }
 
 /// Wrap a raw daemon/IPC error detail in a catalog template.
 pub fn error_service(detail: &str) -> String {
-    format!("service error: {detail}")
+    ENGLISH.error_service(detail)
 }
 
 /// Error text when the IPC reply has an unexpected type.
 pub fn error_unexpected_reply() -> &'static str {
-    "unexpected reply"
+    ENGLISH.error_unexpected_reply()
 }
 
 /// Error text when the async runtime cannot be created.
 pub fn error_create_runtime(err: &std::io::Error) -> String {
-    format!("create async runtime: {err}")
+    ENGLISH.error_create_runtime(err)
 }
 
 /// Error text when the signal handler fails to install.
 pub fn error_signal_handler(err: &std::io::Error) -> String {
-    format!("signal handler: {err}")
+    ENGLISH.error_signal_handler(err)
 }
 
 /// Error text when the accept loop encounters an error.
 pub fn error_accept(err: &dyn std::fmt::Display) -> String {
-    format!("accept error: {err}")
+    ENGLISH.error_accept(err)
 }
 
 /// Warning text when DNS-SD registration cannot start but the background
 /// thread is retrying.
 pub fn warn_registration_unavailable(rendered_error: &str) -> String {
-    format!("{rendered_error}; the service will retry in the background")
+    ENGLISH.warn_registration_unavailable(rendered_error)
 }
 
 /// Warning text when DNS-SD registration fails with no retry thread.
 /// Discovery is unavailable for this run. The service continues without it.
 pub fn warn_discovery_unavailable(rendered_error: &str) -> String {
-    format!(
-        "{rendered_error}; discovery is unavailable for this run, \
-         the service continues without it"
-    )
+    ENGLISH.warn_discovery_unavailable(rendered_error)
 }
 
-// ---------------------------------------------------------------------------
 // Discovery output (point discover)
-// ---------------------------------------------------------------------------
 
 /// Column header: the short Point ID.
 pub fn header_point() -> &'static str {
-    "POINT"
+    ENGLISH.header_point()
 }
 
 /// Column header: the address.
 pub fn header_address() -> &'static str {
-    "ADDRESS"
+    ENGLISH.header_address()
 }
 
 /// Column header: the port.
 pub fn header_port() -> &'static str {
-    "PORT"
+    ENGLISH.header_port()
 }
 
 /// Message when `point discover` finds no peers.
 pub fn msg_no_points_found() -> &'static str {
-    "no points found"
+    ENGLISH.msg_no_points_found()
 }
 
-// ---------------------------------------------------------------------------
 // Ping output (point ping)
-// ---------------------------------------------------------------------------
 
 /// Text for a successful ping reply line.
 pub fn msg_ping_reply() -> &'static str {
-    "reply"
+    ENGLISH.msg_ping_reply()
 }
 
 /// Text for a timed-out or failed ping probe.
 pub fn msg_ping_timeout() -> &'static str {
-    "timeout"
+    ENGLISH.msg_ping_timeout()
 }
 
 /// Header for the ping summary line.
 pub fn msg_ping_summary_header(sent: u32, received: u32) -> String {
-    format!("{sent} probes sent, {received} received")
+    ENGLISH.msg_ping_summary_header(sent, received)
 }
 
 /// Label for the round-trip time line in the ping summary.
 pub fn msg_ping_rtt_label() -> &'static str {
-    "rtt"
+    ENGLISH.msg_ping_rtt_label()
 }
 
-// ---------------------------------------------------------------------------
 // Paths output (point paths)
-// ---------------------------------------------------------------------------
 
 /// Column header: the network name.
 pub fn header_network() -> &'static str {
-    "NETWORK"
+    ENGLISH.header_network()
 }
 
 /// Column header: the latency.
 pub fn header_latency() -> &'static str {
-    "LATENCY"
+    ENGLISH.header_latency()
 }
 
 /// Message when `point paths` finds no paths.
 pub fn msg_no_paths() -> &'static str {
-    "no paths"
+    ENGLISH.msg_no_paths()
 }
 
-// ---------------------------------------------------------------------------
 // IPC error rendering
-// ---------------------------------------------------------------------------
 
 /// Render a structured IPC error from the daemon.
 ///
 /// Every `IpcErrorKind` variant maps to a catalog entry. No user-facing
 /// text is produced by the daemon.
 pub fn render_ipc_error(kind: &lptr_ipc::IpcErrorKind) -> String {
-    use lptr_ipc::IpcErrorKind;
-    match kind {
-        IpcErrorKind::NotPaired => {
-            "the target point is not paired. Run `lptr pair request <point>` first.".to_string()
-        }
-        IpcErrorKind::PrefixEmpty => "the point argument is empty".to_string(),
-        IpcErrorKind::PrefixTooLong { len, max } => {
-            format!("the point argument is too long ({len} characters, maximum {max})")
-        }
-        IpcErrorKind::PrefixTooShort { len, min } => {
-            format!("the point prefix is too short ({len} characters, minimum {min})")
-        }
-        IpcErrorKind::PrefixNotBase32 => {
-            "the point argument contains characters outside the base32 alphabet".to_string()
-        }
-    }
+    ENGLISH.render_ipc_error(kind)
 }
 
-// ---------------------------------------------------------------------------
 // Handshake reject messages (service stderr, informational)
-// ---------------------------------------------------------------------------
 
 /// Summary line when handshakes were rejected in the last interval.
 ///
 /// One line per second replaces the former per-connection log. The caller
 /// emits this only when `count > 0`.
 pub fn msg_handshake_rejections(count: u64) -> String {
-    if count == 1 {
-        "1 handshake rejected in the last second".to_string()
-    } else {
-        format!("{count} handshakes rejected in the last second")
-    }
+    ENGLISH.msg_handshake_rejections(count)
 }
 
-// ---------------------------------------------------------------------------
 // Ping probe error rendering
-// ---------------------------------------------------------------------------
 
 /// Render a typed ping probe error through the catalog.
 pub fn render_ping_probe_error(err: &lptr_ipc::PingProbeError) -> String {
-    match err {
-        lptr_ipc::PingProbeError::Timeout => msg_ping_timeout().to_string(),
-        lptr_ipc::PingProbeError::ConnectionFailed => "connection to the peer failed".to_string(),
-    }
+    ENGLISH.render_ping_probe_error(err)
 }
 
-// ---------------------------------------------------------------------------
 // Transport error rendering
-// ---------------------------------------------------------------------------
 
 /// Render a structured transport error from the IPC layer.
 ///
@@ -309,33 +586,5 @@ pub fn render_ping_probe_error(err: &lptr_ipc::PingProbeError) -> String {
 /// service-run path (via `render_daemon_error`) and the discover path
 /// route through this function.
 pub fn render_transport_error_info(err: &lptr_ipc::TransportErrorInfo) -> String {
-    use lptr_ipc::TransportErrorKind;
-    match &err.kind {
-        TransportErrorKind::DaemonUnavailable => {
-            format!("the DNS-SD daemon is not available: {}", err.detail)
-        }
-        TransportErrorKind::RegistrationFailed => {
-            format!("DNS-SD registration failed: {}", err.detail)
-        }
-        TransportErrorKind::BrowseFailed => {
-            format!("DNS-SD browse failed: {}", err.detail)
-        }
-        TransportErrorKind::AllAddressesUnreachable => {
-            "all addresses for the peer are unreachable".to_string()
-        }
-        TransportErrorKind::BindFailed => {
-            if let Some(port) = err.port {
-                format!("bind failed on port {port}: {}", err.detail)
-            } else {
-                format!("bind failed: {}", err.detail)
-            }
-        }
-        TransportErrorKind::Io => err.detail.clone(),
-        TransportErrorKind::UnknownNetwork => {
-            format!(
-                "unknown network \"{}\"; only \"local\" is available",
-                err.detail
-            )
-        }
-    }
+    ENGLISH.render_transport_error_info(err)
 }

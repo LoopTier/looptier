@@ -1,5 +1,5 @@
 //! Simulation tests for the multiplexer: interleaved streams, injected replay,
-//! and XX-session violations.
+//! XX-session violations, and CBOR recursion-limit enforcement.
 
 use lptr_identity::DeviceId;
 use lptr_secure::handshake::{ik_initiate, ik_respond, read_preamble};
@@ -304,10 +304,66 @@ fn pairing_only_split_control_message() {
     );
 }
 
-/// Two interleaved streams carry data in BOTH directions (A->B and B->A)
-/// with per-stream order intact.
+/// Nested CBOR maps through process_frame trigger the recursion limit.
+///
+/// Each level is a CBOR map(1) with text key "inner", which forces
+/// the deserializer to descend into the value. Depth 17 exceeds the
+/// recursion limit (16). The error detail must mention
+/// "RecursionLimit".
+///
+/// Attacks 1-3 (second stream, PING, split CBOR) are covered by the
+/// unit tests `second_stream_denied_on_pairing_only` and
+/// `pairing_only_ping_violation`, and by the integration test
+/// `pairing_only_split_control_message` above.
+/// This test is the only integration-level check that exercises the
+/// recursion limit through the real `process_frame` dispatch path.
+#[test]
+fn deep_cbor_maps_rejected_by_recursion_limit() {
+    use lptr_proto::{INNER_HEADER_LEN, MessageType, encode_inner_header};
+
+    let mut mux = Mux::new(false, true);
+
+    let depth: usize = 17;
+    let key_bytes: &[u8] = b"inner";
+    let mut deep_cbor = Vec::new();
+    for _ in 0..depth {
+        deep_cbor.push(0xA1); // map(1)
+        deep_cbor.push(0x65); // text(5)
+        deep_cbor.extend_from_slice(key_bytes);
+    }
+    deep_cbor.push(0xF6); // null (innermost value)
+
+    let header = encode_inner_header(MessageType::OpenStream, 1);
+    let mut frame = Vec::with_capacity(INNER_HEADER_LEN + deep_cbor.len());
+    frame.extend_from_slice(&header);
+    frame.extend_from_slice(&deep_cbor);
+
+    let result = mux.process_frame(&frame);
+    match &result {
+        Err(SecureError::ProtocolViolation { detail }) => {
+            assert!(
+                detail.contains("RecursionLimit"),
+                "error must mention the recursion limit: {detail}"
+            );
+        }
+        other => {
+            panic!("expected ProtocolViolation with RecursionLimit, got {other:?}")
+        }
+    }
+}
+
+/// Two streams driven from concurrent tasks in both directions.
+///
+/// Each producer runs as a tokio task feeding its own bounded channel.
+/// The consumer processes frames from both channels via `select!`. The
+/// test asserts:
+///   1. Per-stream ordering on both receivers.
+///   2. No starvation: if one stream drained completely before the
+///      other started, the imbalance would equal the total count.
+///      With bounded channels and round-robin select, the imbalance
+///      stays below that limit.
 #[tokio::test]
-async fn interleaved_streams_both_directions() {
+async fn interleaved_streams_keep_order() {
     let (mut sess_a, mut sess_b) = paired_sessions().await;
 
     // A opens stream 1 (odd ID, initiator).
@@ -320,62 +376,118 @@ async fn interleaved_streams_both_directions() {
 
     // Exchange OPEN_STREAM messages both ways.
     let open_s1 = sess_a.mux().build_open_stream(s1, "stream-1").unwrap();
-    let ct_open_s1 = sess_a.encrypt(&open_s1).unwrap();
-    let pt_open_s1 = sess_b.decrypt(&ct_open_s1).unwrap();
-    sess_b.mux_mut().process_frame(&pt_open_s1).unwrap();
+    let ct = sess_a.encrypt(&open_s1).unwrap();
+    let pt = sess_b.decrypt(&ct).unwrap();
+    sess_b.mux_mut().process_frame(&pt).unwrap();
 
     let open_s2 = sess_b.mux().build_open_stream(s2, "stream-2").unwrap();
-    let ct_open_s2 = sess_b.encrypt(&open_s2).unwrap();
-    let pt_open_s2 = sess_a.decrypt(&ct_open_s2).unwrap();
-    sess_a.mux_mut().process_frame(&pt_open_s2).unwrap();
+    let ct = sess_b.encrypt(&open_s2).unwrap();
+    let pt = sess_a.decrypt(&ct).unwrap();
+    sess_a.mux_mut().process_frame(&pt).unwrap();
 
-    // Numbered messages to track order. Send interleaved in both directions.
-    let count = 20;
-    let mut s1_a_to_b: Vec<Vec<u8>> = Vec::new();
-    let mut s2_b_to_a: Vec<Vec<u8>> = Vec::new();
-    let mut s1_received_at_b: Vec<Vec<u8>> = Vec::new();
-    let mut s2_received_at_a: Vec<Vec<u8>> = Vec::new();
+    // Pre-encrypt frames from both sides. The encryption is sequential
+    // because Session requires &mut self. The concurrency is in the
+    // delivery and processing.
+    let count: usize = 50;
 
+    let mut a_cts = Vec::with_capacity(count);
+    let mut a_expected: Vec<Vec<u8>> = Vec::with_capacity(count);
     for i in 0..count {
-        // A -> B on stream 1.
-        let data_1 = format!("s1-{i}").into_bytes();
-        s1_a_to_b.push(data_1.clone());
-        let frame_1 = sess_a.mux().build_data_frame(s1, &data_1).unwrap();
-        let ct_1 = sess_a.encrypt(&frame_1).unwrap();
-        let pt_1 = sess_b.decrypt(&ct_1).unwrap();
-        let event_1 = sess_b.mux_mut().process_frame(&pt_1).unwrap().unwrap();
-        match event_1 {
-            MuxEvent::Data { stream_id, data } => {
-                assert_eq!(stream_id, s1);
-                s1_received_at_b.push(data);
-            }
-            other => panic!("expected Data, got {other:?}"),
-        }
+        let data = format!("a{i}").into_bytes();
+        let frame = sess_a.mux().build_data_frame(s1, &data).unwrap();
+        let ct = sess_a.encrypt(&frame).unwrap();
+        a_cts.push(ct);
+        a_expected.push(data);
+    }
 
-        // B -> A on stream 2.
-        let data_2 = format!("s2-{i}").into_bytes();
-        s2_b_to_a.push(data_2.clone());
-        let frame_2 = sess_b.mux().build_data_frame(s2, &data_2).unwrap();
-        let ct_2 = sess_b.encrypt(&frame_2).unwrap();
-        let pt_2 = sess_a.decrypt(&ct_2).unwrap();
-        let event_2 = sess_a.mux_mut().process_frame(&pt_2).unwrap().unwrap();
-        match event_2 {
-            MuxEvent::Data { stream_id, data } => {
-                assert_eq!(stream_id, s2);
-                s2_received_at_a.push(data);
+    let mut b_cts = Vec::with_capacity(count);
+    let mut b_expected: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for i in 0..count {
+        let data = format!("b{i}").into_bytes();
+        let frame = sess_b.mux().build_data_frame(s2, &data).unwrap();
+        let ct = sess_b.encrypt(&frame).unwrap();
+        b_cts.push(ct);
+        b_expected.push(data);
+    }
+
+    // Bounded channels (capacity 1) force the producers to wait for the
+    // consumer between sends. This creates interleaving without sleeps.
+    let (tx_a, mut rx_a) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    let (tx_b, mut rx_b) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+
+    let prod_a = tokio::spawn(async move {
+        for ct in a_cts {
+            tx_a.send(ct).await.unwrap();
+        }
+    });
+
+    let prod_b = tokio::spawn(async move {
+        for ct in b_cts {
+            tx_b.send(ct).await.unwrap();
+        }
+    });
+
+    // Consumer: read from both channels concurrently, decrypt, process.
+    let mut s1_received: Vec<Vec<u8>> = Vec::new();
+    let mut s2_received: Vec<Vec<u8>> = Vec::new();
+    let mut a_count: usize = 0;
+    let mut b_count: usize = 0;
+    let mut max_imbalance: usize = 0;
+
+    loop {
+        if a_count >= count && b_count >= count {
+            break;
+        }
+        tokio::select! {
+            Some(ct) = rx_a.recv(), if a_count < count => {
+                let pt = sess_b.decrypt(&ct).unwrap();
+                let event = sess_b.mux_mut().process_frame(&pt).unwrap().unwrap();
+                match event {
+                    MuxEvent::Data { stream_id, data } => {
+                        assert_eq!(stream_id, s1);
+                        s1_received.push(data);
+                        a_count += 1;
+                    }
+                    other => panic!("expected Data, got {other:?}"),
+                }
+                max_imbalance = max_imbalance.max(a_count.abs_diff(b_count));
             }
-            other => panic!("expected Data, got {other:?}"),
+            Some(ct) = rx_b.recv(), if b_count < count => {
+                let pt = sess_a.decrypt(&ct).unwrap();
+                let event = sess_a.mux_mut().process_frame(&pt).unwrap().unwrap();
+                match event {
+                    MuxEvent::Data { stream_id, data } => {
+                        assert_eq!(stream_id, s2);
+                        s2_received.push(data);
+                        b_count += 1;
+                    }
+                    other => panic!("expected Data, got {other:?}"),
+                }
+                max_imbalance = max_imbalance.max(a_count.abs_diff(b_count));
+            }
         }
     }
 
-    // Per-stream order: every message received in the order sent.
+    prod_a.await.unwrap();
+    prod_b.await.unwrap();
+
+    // 1. Per-stream ordering.
     assert_eq!(
-        s1_received_at_b, s1_a_to_b,
-        "stream-1 order must be preserved"
+        s1_received, a_expected,
+        "stream-1 data must arrive in send order"
     );
     assert_eq!(
-        s2_received_at_a, s2_b_to_a,
-        "stream-2 order must be preserved"
+        s2_received, b_expected,
+        "stream-2 data must arrive in send order"
+    );
+
+    // 2. No starvation. If one stream drained completely before the
+    //    other started, the imbalance would equal `count`. With bounded
+    //    channels and round-robin select, the imbalance stays low.
+    assert!(
+        max_imbalance < count,
+        "one stream must not drain completely before the other starts: \
+         max_imbalance={max_imbalance}, count={count}"
     );
 }
 
