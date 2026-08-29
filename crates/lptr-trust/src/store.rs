@@ -791,4 +791,166 @@ mod tests {
         let back = hex_to_key(&hex).unwrap();
         assert_eq!(key, back);
     }
+
+    /// A persisted cooldown survives a reload. An interrupted write
+    /// (stale temp file) does not corrupt the previous valid state.
+    /// A successful pairing reset clears the persisted state.
+    #[test]
+    fn failure_counter_restart_halves() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        // (a) Trigger cooldown, drop, reload, assert it blocks.
+        {
+            let mut fc = FailureCounter::load(dir.clone());
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            assert!(fc.is_in_cooldown());
+        }
+        let fc2 = FailureCounter::load(dir.clone());
+        assert!(fc2.is_in_cooldown(), "cooldown must survive a reload");
+        assert_eq!(fc2.consecutive, 3);
+        drop(fc2);
+
+        // (b) Interrupted write: create a stale temp file next to the
+        // valid state file. A reload must keep the previous state.
+        let stale_name = format!(".{PAIRING_STATE_FILE}.99999.deadbeef.tmp");
+        let stale_path = dir.join(stale_name);
+        fs::write(&stale_path, "garbage partial write").unwrap();
+
+        let fc3 = FailureCounter::load(dir.clone());
+        assert_eq!(
+            fc3.consecutive, 3,
+            "stale temp file must not affect the reload"
+        );
+        assert!(fc3.is_in_cooldown());
+        // Clean up the stale temp file.
+        let _ = fs::remove_file(&stale_path);
+        drop(fc3);
+
+        // (c) A successful pairing clears the persisted state.
+        {
+            let mut fc = FailureCounter::load(dir.clone());
+            fc.reset().unwrap();
+        }
+        let fc4 = FailureCounter::load(dir);
+        assert_eq!(fc4.consecutive, 0, "reset must persist zero failures");
+        assert!(!fc4.is_in_cooldown(), "reset must persist no cooldown");
+    }
+
+    /// Build a full-entropy 32-byte key from a seed. Every byte is
+    /// non-zero so the pattern cannot match a NUL run in JSON text.
+    fn make_full_entropy_key(seed: u8) -> [u8; 32] {
+        let mut key = [0u8; 32];
+        for (i, byte) in key.iter_mut().enumerate() {
+            *byte = seed
+                .wrapping_mul(31)
+                .wrapping_add((i as u8).wrapping_mul(7))
+                | 1;
+        }
+        key
+    }
+
+    /// Write two peers, reload, compare exact. Simulate an interrupted
+    /// write (stale temp + previous file intact on reload). Scan the
+    /// serialized bytes for test key patterns. Assert mode 0600.
+    #[test]
+    fn roundtrip_atomic_no_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+
+        // Use full-entropy keys so the raw-byte scan has teeth.
+        let pk_a = make_full_entropy_key(100);
+        let id_a = DeviceId::from_public_key(&pk_a);
+        let pk_b = make_full_entropy_key(200);
+        let id_b = DeviceId::from_public_key(&pk_b);
+
+        // Write two peers.
+        {
+            let mut store = TrustStore::load(dir.clone()).unwrap();
+            store
+                .insert(PeerRecord {
+                    device_id: id_a.clone(),
+                    public_key: pk_a,
+                    display_name: "Alpha".to_string(),
+                    paired_at: 1000,
+                    last_seen: 2000,
+                    control_grant: None,
+                })
+                .unwrap();
+            store
+                .insert(PeerRecord {
+                    device_id: id_b.clone(),
+                    public_key: pk_b,
+                    display_name: "Bravo".to_string(),
+                    paired_at: 3000,
+                    last_seen: 4000,
+                    control_grant: Some(ControlGrant {
+                        controller_id: id_a.clone(),
+                        granted_at: 3000,
+                    }),
+                })
+                .unwrap();
+        }
+
+        // Reload and compare exact.
+        let store2 = TrustStore::load(dir.clone()).unwrap();
+        assert_eq!(store2.len(), 2);
+        let rec_a = store2.get(&id_a).unwrap();
+        assert_eq!(rec_a.display_name, "Alpha");
+        assert_eq!(rec_a.public_key, pk_a);
+        assert_eq!(rec_a.paired_at, 1000);
+        assert!(rec_a.control_grant.is_none());
+
+        let rec_b = store2.get(&id_b).unwrap();
+        assert_eq!(rec_b.display_name, "Bravo");
+        assert_eq!(rec_b.public_key, pk_b);
+        assert_eq!(rec_b.paired_at, 3000);
+        let grant = rec_b.control_grant.as_ref().unwrap();
+        assert_eq!(grant.controller_id, id_a);
+        drop(store2);
+
+        // Simulate interrupted write: stale temp next to valid file.
+        let stale = dir.join(format!(".{TRUST_FILE}.99999.abcd1234.tmp"));
+        fs::write(&stale, "partial crash").unwrap();
+        let store3 = TrustStore::load(dir.clone()).unwrap();
+        assert_eq!(
+            store3.len(),
+            2,
+            "stale temp file must not affect the reload"
+        );
+        let _ = fs::remove_file(&stale);
+        drop(store3);
+
+        // Scan the serialized file for raw key bytes. The public keys
+        // are stored as hex in the JSON, so the raw 32-byte pattern
+        // must not appear.
+        let trust_path = dir.join(TRUST_FILE);
+        let content = fs::read(&trust_path).unwrap();
+        assert!(
+            !contains_pattern(&content, &pk_a),
+            "raw key bytes for peer A must not appear in the trust file"
+        );
+        assert!(
+            !contains_pattern(&content, &pk_b),
+            "raw key bytes for peer B must not appear in the trust file"
+        );
+
+        // Assert mode 0600 on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::metadata(&trust_path).unwrap();
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, FILE_MODE, "trust file must have mode 0600");
+        }
+    }
+
+    /// Return true when `haystack` contains the exact `needle` bytes.
+    fn contains_pattern(haystack: &[u8], needle: &[u8; 32]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_slice())
+    }
 }

@@ -1121,6 +1121,7 @@ dependencies = [
  "lptr-identity",
  "lptr-proto",
  "lptr-secure",
+ "lptr-trust",
  "rand",
  "serde",
  "serde_json",

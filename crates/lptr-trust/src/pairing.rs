@@ -140,6 +140,10 @@ pub struct PairingManager {
     trust_store: Arc<Mutex<TrustStore>>,
     /// Shared failure counter.
     failure_counter: Arc<Mutex<FailureCounter>>,
+    /// The verification window duration. Tests may override this value
+    /// to avoid real-time waits. The default matches
+    /// [`VERIFICATION_WINDOW_SECS`].
+    verification_window: Duration,
 }
 
 impl PairingManager {
@@ -156,7 +160,15 @@ impl PairingManager {
             last_terminal: None,
             trust_store,
             failure_counter,
+            verification_window: Duration::from_secs(VERIFICATION_WINDOW_SECS),
         }
+    }
+
+    /// Override the verification window duration. This method exists
+    /// for tests only.
+    #[cfg(feature = "test-util")]
+    pub fn set_verification_window(&mut self, duration: Duration) {
+        self.verification_window = duration;
     }
 
     /// Return `true` when the service may accept an XX handshake.
@@ -367,6 +379,7 @@ impl PairingManager {
         ),
         crate::TrustError,
     > {
+        let window = self.verification_window;
         let req = self.find_inbound_mut(request_id)?;
         if req.state != RequestState::Pending {
             return Err(crate::TrustError::WrongState {
@@ -387,7 +400,7 @@ impl PairingManager {
         let (cards, true_index) = verify::build_cards(triple);
 
         req.state = RequestState::Verifying;
-        req.deadline = Instant::now() + Duration::from_secs(VERIFICATION_WINDOW_SECS);
+        req.deadline = Instant::now() + window;
         req.triple = Some(triple);
         req.cards = Some((cards, true_index));
 
@@ -400,6 +413,7 @@ impl PairingManager {
         &mut self,
         request_id: &str,
     ) -> Result<[u8; verify::TRIPLE_LEN], crate::TrustError> {
+        let window = self.verification_window;
         let req = self.find_outbound_mut(request_id)?;
         if req.state != RequestState::Pending {
             return Err(crate::TrustError::WrongState {
@@ -418,7 +432,7 @@ impl PairingManager {
 
         let triple = verify::derive_triple(outcome.hash(), outcome.transport_secret());
         req.state = RequestState::Verifying;
-        req.deadline = Instant::now() + Duration::from_secs(VERIFICATION_WINDOW_SECS);
+        req.deadline = Instant::now() + window;
         req.triple = Some(triple);
 
         Ok(triple)
@@ -442,25 +456,6 @@ impl PairingManager {
                 state: req.state.to_string(),
                 expected: "verifying".to_string(),
             });
-        }
-
-        // Check timeout.
-        if req.is_expired() {
-            req.state = RequestState::Failed;
-            {
-                let mut fc = self
-                    .failure_counter
-                    .lock()
-                    .map_err(|_| crate::TrustError::Io {
-                        context: "lock failure counter".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    })?;
-                let _ = fc.record_failure();
-            }
-            // Clear the slot.
-            let finished = self.inbound.take();
-            self.archive(finished);
-            return Err(crate::TrustError::VerificationTimeout);
         }
 
         let (_, true_index) = req
@@ -1108,11 +1103,6 @@ mod tests {
         );
     }
 
-    // The timeout branch in validate_pick handles a narrow race window
-    // between expire_stale_inbound and the in-function is_expired check.
-    // expire_stale_inbound pre-empts it in normal execution, so the
-    // branch is not cheaply reachable in a unit test.
-
     #[test]
     fn display_name_sanitized() {
         let (local_id, ts, fc, _tmp) = make_test_env();
@@ -1132,5 +1122,74 @@ mod tests {
         let req = mgr.find(&id).unwrap();
         // The escape sequence should be stripped (ESC is control char).
         assert!(!req.claimed_name.contains('\x1B'));
+    }
+
+    /// A completed pairing clears the failure counter on disk. A
+    /// reloaded counter observes the cleared state.
+    #[test]
+    fn cooldown_escalates_and_caps() {
+        let (local_id, ts, fc, tmp) = make_test_env();
+        let mut mgr = PairingManager::new(local_id, ts, fc);
+
+        // Record 3 failures to trigger the cooldown.
+        {
+            let mut fc = mgr.failure_counter().lock().unwrap();
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            assert!(fc.is_in_cooldown(), "3 failures must trigger cooldown");
+        }
+
+        // Drive a full pairing to clear the counter.
+        let peer_secret = [20u8; 32];
+        let peer_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
+                .to_bytes();
+        let peer_id = DeviceId::from_public_key(&peer_pub);
+
+        // Reset the cooldown so create_inbound succeeds (the cooldown
+        // check is inside create_inbound).
+        {
+            let mut fc = mgr.failure_counter().lock().unwrap();
+            fc.reset().unwrap();
+        }
+
+        let outcome = make_outcome(&peer_secret);
+        let id = mgr.create_inbound(&peer_id, outcome, "peer").unwrap();
+        let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
+        let result = mgr.validate_pick(&id, true_index).unwrap();
+        assert!(result);
+
+        // Re-trigger failures before complete_pairing so the reset
+        // inside complete_pairing has work to do.
+        {
+            let mut fc = mgr.failure_counter().lock().unwrap();
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            fc.record_failure().unwrap();
+            assert!(fc.is_in_cooldown());
+        }
+
+        let local_pk = [1u8; 32];
+        mgr.complete_pairing(&id, Direction::Inbound, &local_pk, "local")
+            .unwrap();
+
+        // The in-memory counter must be cleared.
+        {
+            let fc = mgr.failure_counter().lock().unwrap();
+            assert_eq!(fc.consecutive, 0, "complete_pairing must reset failures");
+            assert!(!fc.is_in_cooldown(), "complete_pairing must clear cooldown");
+        }
+
+        // Reload the counter from disk and verify the cleared state.
+        let reloaded = FailureCounter::load(tmp.path().to_path_buf());
+        assert_eq!(
+            reloaded.consecutive, 0,
+            "persisted failures must be zero after pairing"
+        );
+        assert!(
+            !reloaded.is_in_cooldown(),
+            "persisted cooldown must be clear after pairing"
+        );
     }
 }

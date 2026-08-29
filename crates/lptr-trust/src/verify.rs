@@ -527,4 +527,90 @@ mod tests {
         }
         assert!(found, "must find a hash that produces repeated indices");
     }
+
+    /// Decoys are distinct and the true card position is roughly uniform.
+    #[test]
+    fn decoys_distinct_and_shuffled() {
+        let true_triple: [u8; TRIPLE_LEN] = [10, 20, 30];
+        let mut slot_counts = [0u32; CARD_COUNT];
+
+        for _ in 0..1000 {
+            let (cards, true_index) = build_cards(true_triple);
+            assert_eq!(
+                cards[true_index], true_triple,
+                "the true card must sit at the reported index"
+            );
+            // All three cards must be distinct.
+            assert_ne!(cards[0], cards[1], "card 0 and 1 must differ");
+            assert_ne!(cards[0], cards[2], "card 0 and 2 must differ");
+            assert_ne!(cards[1], cards[2], "card 1 and 2 must differ");
+            // No decoy equals the true card (already implied by distinct,
+            // but state it for clarity).
+            for (i, card) in cards.iter().enumerate() {
+                if i != true_index {
+                    assert_ne!(
+                        *card, true_triple,
+                        "decoy at position {i} must differ from the true card"
+                    );
+                }
+            }
+            slot_counts[true_index] += 1;
+        }
+
+        // Each slot must receive a roughly uniform share. With 1000
+        // trials and 3 slots, the expected count is ~333. Bounds
+        // 250..=420 give wide margin against flakes.
+        for (slot, &count) in slot_counts.iter().enumerate() {
+            assert!(
+                (250..=420).contains(&count),
+                "slot {slot} got {count} of 1000; expected 250..=420"
+            );
+        }
+    }
+
+    /// The compiled emoji table must match the vendored JSON file
+    /// entry-for-entry and the file must match its pinned hash.
+    #[test]
+    fn table_matches_pin() {
+        use sha2::{Digest, Sha256};
+
+        let json_bytes = include_bytes!("../data/sas-emoji.json");
+
+        // Check the SHA-256 against the pinned hash in SOURCE.md.
+        let digest = Sha256::digest(json_bytes);
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let expected_hash = "2b4defb276d61f11cb9cbfb0ba326b96a8dbd9e768e6bc53fa0f565cd598e887";
+        assert_eq!(hex, expected_hash, "JSON file hash must match the pin");
+
+        // Parse the JSON and verify structure.
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_slice(json_bytes).expect("JSON must parse");
+        assert_eq!(entries.len(), EMOJI_COUNT, "JSON must have 64 entries");
+
+        // Verify the compiled table matches the JSON entry-for-entry.
+        let mut seen_emoji = std::collections::HashSet::new();
+        for (i, entry) in entries.iter().enumerate() {
+            let desc = entry["description"]
+                .as_str()
+                .expect("entry must have a description");
+            let emoji = entry["emoji"].as_str().expect("entry must have an emoji");
+
+            // All emoji characters must be distinct.
+            assert!(
+                seen_emoji.insert(emoji.to_string()),
+                "duplicate emoji at index {i}: {emoji}"
+            );
+
+            // The compiled table name is the lowercased description.
+            assert_eq!(
+                EMOJI_TABLE[i].name,
+                desc.to_lowercase(),
+                "table name must match JSON description at index {i}"
+            );
+            assert_eq!(
+                EMOJI_TABLE[i].emoji, emoji,
+                "table emoji must match JSON emoji at index {i}"
+            );
+        }
+    }
 }

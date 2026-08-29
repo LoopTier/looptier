@@ -847,3 +847,71 @@ pub fn msg_inbound_request_created(id: &str, peer_short: &str) -> String {
 pub fn msg_inbound_expired(id: &str) -> String {
     ENGLISH.msg_inbound_expired(id)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The verification card formatter uses catalog entries, not
+    /// hard-coded text. A sentinel catalog that overrides emoji_name
+    /// produces different output than the English default. An
+    /// unsupported (missing) override falls back to English.
+    #[test]
+    fn card_formatter_uses_catalog() {
+        // A sentinel catalog that replaces emoji names with markers.
+        struct Sentinel;
+        impl MessageCatalog for Sentinel {
+            fn emoji_name(&self, index: u8) -> &str {
+                match index {
+                    0 => "S_DOG",
+                    1 => "S_CAT",
+                    2 => "S_LION",
+                    _ => "S_OTHER",
+                }
+            }
+        }
+
+        let sentinel: &dyn MessageCatalog = &Sentinel;
+
+        // Format a card with indices [0, 1, 2] under the sentinel.
+        let card = sentinel.format_card(1, &[0, 1, 2]);
+        assert!(card.contains("S_DOG"), "sentinel name must appear: {card}");
+        assert!(card.contains("S_CAT"), "sentinel name must appear: {card}");
+        assert!(card.contains("S_LION"), "sentinel name must appear: {card}");
+        // The English default must NOT appear.
+        assert!(
+            !card.contains("dog"),
+            "English default must not appear: {card}"
+        );
+
+        // Format the same card under the English default.
+        let eng: &dyn MessageCatalog = english();
+        let card_en = eng.format_card(1, &[0, 1, 2]);
+        assert!(
+            card_en.contains("dog"),
+            "English name must appear: {card_en}"
+        );
+        assert!(
+            !card_en.contains("S_DOG"),
+            "sentinel name must not appear in English: {card_en}"
+        );
+
+        // Format the requester emoji line under the sentinel.
+        let emoji_line = sentinel.format_requester_emoji(&[0, 1, 2]);
+        assert!(
+            emoji_line.contains("S_DOG"),
+            "sentinel name must appear in requester line: {emoji_line}"
+        );
+
+        // An unsupported locale (no override) falls back to English
+        // through the trait default.
+        struct Fallback;
+        impl MessageCatalog for Fallback {}
+        let fb: &dyn MessageCatalog = &Fallback;
+        let card_fb = fb.format_card(1, &[0, 1, 2]);
+        assert!(
+            card_fb.contains("dog"),
+            "fallback must produce English: {card_fb}"
+        );
+    }
+}
