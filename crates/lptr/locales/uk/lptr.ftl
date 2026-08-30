@@ -1,0 +1,195 @@
+# Ukrainian catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = Ідентифікатор точки
+label-name = Ім'я
+label-public-key = Публічний ключ
+label-can-control = Може керувати
+label-can-be-controlled = Можна керувати
+label-capabilities = Можливості
+bool-yes = так
+bool-no = ні
+capabilities-none = немає
+
+# -- Error prefix --
+error-prefix = помилка
+
+# -- Daemon and identity errors --
+error-trust-store = помилка сховища довіри: { $detail }
+error-lock-held = у цьому каталозі даних уже працює інший екземпляр служби
+error-io = { $context }: { $detail }
+error-corrupt-identity = файл ідентифікації пошкоджено: { $path }: { $detail }
+error-missing-key-with-trust = файл ключа відсутній: { $path }. Файл довіри існує, тому служба не створить нову ідентифікацію. Відновіть файл ключа або видаліть файл довіри, щоб почати заново.
+error-loose-permissions = файл ключа { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
+error-loose-dir-permissions = каталог ідентифікації { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
+error-identity-exists = файл ідентифікації вже існує: { $path }
+error-no-identity = ідентифікацію не знайдено. Виконайте `lptr service run`, щоб створити її.
+
+# -- Informational messages --
+msg-service-started = службу запущено: { $id } ({ $name })
+service-ready = служба готова: { $id }, порт { $port }
+error-no-data-dir = не вдається визначити каталог даних
+error-service = помилка служби: { $detail }
+error-unexpected-reply = неочікувана відповідь
+error-create-runtime = створення асинхронного середовища виконання: { $detail }
+error-signal-handler = обробник сигналів: { $detail }
+error-accept = помилка прийняття з'єднання: { $detail }
+warn-registration-unavailable = { $detail }; служба повторить спробу у фоновому режимі
+warn-discovery-unavailable = { $detail }; виявлення недоступне для цього запуску, служба продовжує роботу без нього
+
+# -- Discovery output --
+header-point = ТОЧКА
+header-address = АДРЕСА
+header-port = ПОРТ
+msg-no-points-found = точок не знайдено
+
+# -- Ping output --
+msg-ping-reply = відповідь
+msg-ping-timeout = тайм-аут
+msg-ping-summary = надіслано зондів: { $sent }, отримано: { $received }
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = МЕРЕЖА
+header-latency = ЗАТРИМКА
+msg-no-paths = немає шляхів
+
+# -- IPC errors --
+error-not-paired = цільову точку не спряжено. Спочатку виконайте `lptr pair request <point>`.
+error-prefix-empty = аргумент точки порожній
+error-prefix-too-long = аргумент точки задовгий (символів: { $len }, максимум { $max })
+error-prefix-too-short = префікс точки закороткий (символів: { $len }, мінімум { $min })
+error-prefix-not-base32 = аргумент точки містить символи поза алфавітом base32
+error-already-pending = запит на спарювання вже очікує на відповідь
+error-already-paired = ціль уже спряжено
+error-cooldown-active = діє затримка: до наступної спроби залишилося секунд: { $remaining }
+error-request-not-found = запит не знайдено: { $id }
+error-wrong-state = запит { $id } перебуває у стані { $state }, очікувалося { $expected }
+error-wrong-pick = неправильний вибір під час перевірки. Спарювання не завершено.
+error-verification-timeout = час вікна перевірки минув
+error-peer-binding-mismatch = ідентифікація вузла не відповідає цілі
+error-peer-rejected-ik = вузол відхилив з'єднання. Можливо, він видалив цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
+error-target-not-found = ціль для "{ $prefix }" не знайдено в результаті виявлення
+error-version-mismatch = невідповідність версій: клієнт v{ $client_v }, сервер v{ $server_v }. Перезапустіть службу після оновлення.
+error-unknown-command = невідома команда "{ $cmd }". Можливо, служба має старішу версію. Перезапустіть її після оновлення.
+
+# -- Transport errors --
+error-transport = помилка транспорту: { $detail }
+error-transport-daemon-unavailable = служба DNS-SD недоступна: { $detail }
+error-transport-registration-failed = реєстрація DNS-SD не вдалася: { $detail }
+error-transport-browse-failed = огляд DNS-SD не вдався: { $detail }
+error-transport-all-unreachable = усі адреси вузла недосяжні
+error-transport-bind-failed = не вдалося прив'язатися до порту { $port }: { $detail }
+error-transport-bind-failed-no-port = не вдалося виконати прив'язку: { $detail }
+error-transport-unknown-network = невідома мережа "{ $detail }"; доступна лише "local"
+error-transport-generic = помилка транспорту: { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = запит на спарювання { $id } надіслано цілі { $target } ({ $secs } с)
+msg-verification-emoji = { $emoji } - { $secs } с
+header-status = СТАТУС
+header-last-seen = ОСТАННЯ АКТИВНІСТЬ
+msg-no-paired-points = немає спряжених точок
+msg-no-access-requests = немає запитів, що очікують
+status-online = у мережі
+status-offline = не в мережі
+msg-pair-complete = спряжено з { $peer }
+msg-pair-failed = спарювання не вдалося: { $detail }
+msg-pair-pending = запит { $id }: очікування відповіді цілі ({ $secs } с)
+msg-point-removed = точку видалено
+msg-pick-prompt = Виберіть 1, 2 або 3:
+msg-pair-denied-or-failed = ціль відхилила запит або перевірка не вдалася
+error-needs-service-ipc = для цієї команди потрібен сокет IPC служби, який поки що недоступний
+msg-inbound-request-created = вхідний запит на спарювання { $id } від { $peer }
+msg-inbound-expired = термін вхідного запиту { $id } минув (рішення не отримано)
+msg-handshake-rejections-one = за останню секунду відхилено рукостискань: 1
+msg-handshake-rejections = за останню секунду відхилено рукостискань: { $count }
+error-ping-connection-failed = не вдалося з'єднатися з вузлом
+
+# -- Internal error codes --
+error-internal = внутрішня помилка: { $detail }
+error-no-session = вузол спряжено, але сесія не активна
+error-handshake = помилка рукостискання: { $detail }
+error-invalid-params = недопустимі параметри команди
+error-pair-request-not-implemented = запит на спарювання недоступний через IPC
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = пес
+emoji-01 = кіт
+emoji-02 = лев
+emoji-03 = кінь
+emoji-04 = єдиноріг
+emoji-05 = свиня
+emoji-06 = слон
+emoji-07 = кріль
+emoji-08 = панда
+emoji-09 = когут
+emoji-10 = пінгвін
+emoji-11 = черепаха
+emoji-12 = риба
+emoji-13 = восьминіг
+emoji-14 = метелик
+emoji-15 = квітка
+emoji-16 = дерево
+emoji-17 = кактус
+emoji-18 = гриб
+emoji-19 = глобус
+emoji-20 = місяць
+emoji-21 = хмара
+emoji-22 = вогонь
+emoji-23 = банан
+emoji-24 = яблуко
+emoji-25 = полуниця
+emoji-26 = кукурудза
+emoji-27 = піца
+emoji-28 = пиріг
+emoji-29 = серце
+emoji-30 = посмішка
+emoji-31 = робот
+emoji-32 = капелюх
+emoji-33 = окуляри
+emoji-34 = гайковий ключ
+emoji-35 = санта клаус
+emoji-36 = великий палець вгору
+emoji-37 = парасолька
+emoji-38 = пісковий годинник
+emoji-39 = годинник
+emoji-40 = подарунок
+emoji-41 = лампочка
+emoji-42 = книга
+emoji-43 = олівець
+emoji-44 = спиначка
+emoji-45 = ножиці
+emoji-46 = замок
+emoji-47 = ключ
+emoji-48 = молоток
+emoji-49 = телефон
+emoji-50 = прапор
+emoji-51 = потяг
+emoji-52 = велосипед
+emoji-53 = літак
+emoji-54 = ракета
+emoji-55 = приз
+emoji-56 = м'яч
+emoji-57 = гітара
+emoji-58 = труба
+emoji-59 = дзвін
+emoji-60 = якір
+emoji-61 = навушники
+emoji-62 = тека
+emoji-63 = кнопка
+
+# -- Status screen --
+status-service-line = служба: { $state } (v{ $version }, час роботи { $uptime } с)
+status-peers-line = вузли: спряжено { $paired }, у мережі { $online }
+status-discovery-line = виявлення: оголошення { $adv }
+service-status-stopped = служба: зупинено. Запустіть: lptr service run
+service-status-not-responding = служба: не відповідає
+msg-wrong-pick = неправильний вибір: спарювання не завершено
+msg-request-ended = запит { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = жодна служба не працює. Запустіть її: lptr service run
+error-lost-connection = з'єднання зі службою втрачено
+error-protocol = помилка протоколу: { $detail }
+error-invalid-pick-number = недопустимий номер вибору

@@ -1,0 +1,195 @@
+# Turkish catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = Nokta Kimliği
+label-name = Ad
+label-public-key = Genel anahtar
+label-can-control = Kontrol edebilir
+label-can-be-controlled = Kontrol edilebilir
+label-capabilities = Yetenekler
+bool-yes = evet
+bool-no = hayır
+capabilities-none = yok
+
+# -- Error prefix --
+error-prefix = hata
+
+# -- Daemon and identity errors --
+error-trust-store = güven deposu hatası: { $detail }
+error-lock-held = bu veri dizininde başka bir hizmet örneği zaten çalışıyor
+error-io = { $context }: { $detail }
+error-corrupt-identity = kimlik dosyası bozuk: { $path }: { $detail }
+error-missing-key-with-trust = anahtar dosyası eksik: { $path }. Bir güven dosyası mevcut, bu nedenle hizmet yeni bir kimlik oluşturmayacak. Yeniden başlamak için anahtar dosyasını geri yükleyin veya güven dosyasını kaldırın.
+error-loose-permissions = { $path } anahtar dosyasının izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
+error-loose-dir-permissions = { $path } kimlik dizininin izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
+error-identity-exists = kimlik dosyası zaten var: { $path }
+error-no-identity = kimlik yok. Bir tane oluşturmak için `lptr service run` komutunu çalıştırın.
+
+# -- Informational messages --
+msg-service-started = hizmet başlatıldı: { $id } ({ $name })
+service-ready = hizmet hazır: { $id }, { $port } portu
+error-no-data-dir = veri dizini belirlenemiyor
+error-service = hizmet hatası: { $detail }
+error-unexpected-reply = beklenmeyen yanıt
+error-create-runtime = eşzamansız çalışma zamanı oluşturma: { $detail }
+error-signal-handler = sinyal işleyici: { $detail }
+error-accept = kabul hatası: { $detail }
+warn-registration-unavailable = { $detail }; hizmet arka planda yeniden deneyecek
+warn-discovery-unavailable = { $detail }; bu çalıştırma için keşif kullanılamıyor, hizmet keşif olmadan devam ediyor
+
+# -- Discovery output --
+header-point = NOKTA
+header-address = ADRES
+header-port = PORT
+msg-no-points-found = nokta bulunamadı
+
+# -- Ping output --
+msg-ping-reply = yanıt
+msg-ping-timeout = zaman aşımı
+msg-ping-summary = { $sent } sonda gönderildi, { $received } alındı
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = AĞ
+header-latency = GECİKME
+msg-no-paths = yol yok
+
+# -- IPC errors --
+error-not-paired = hedef nokta eşleştirilmemiş. Önce `lptr pair request <point>` komutunu çalıştırın.
+error-prefix-empty = nokta bağımsız değişkeni boş
+error-prefix-too-long = nokta bağımsız değişkeni çok uzun ({ $len } karakter, en fazla { $max })
+error-prefix-too-short = nokta öneki çok kısa ({ $len } karakter, en az { $min })
+error-prefix-not-base32 = nokta bağımsız değişkeni base32 alfabesi dışında karakterler içeriyor
+error-already-pending = bir eşleştirme isteği zaten beklemede
+error-already-paired = hedef zaten eşleştirilmiş
+error-cooldown-active = bekleme süresi aktif: sonraki denemeye { $remaining } saniye kaldı
+error-request-not-found = istek bulunamadı: { $id }
+error-wrong-state = { $id } isteği { $state } durumunda, { $expected } bekleniyordu
+error-wrong-pick = yanlış doğrulama seçimi. Eşleştirme tamamlanamadı.
+error-verification-timeout = doğrulama penceresinin süresi doldu
+error-peer-binding-mismatch = eşin kimliği hedefle eşleşmiyor
+error-peer-rejected-ik = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırıp yeni bir `lptr pair request` gönderin.
+error-target-not-found = keşif sonucunda "{ $prefix }" için hedef bulunamadı
+error-version-mismatch = sürüm uyuşmazlığı: istemci v{ $client_v }, sunucu v{ $server_v }. Yükseltmeden sonra hizmeti yeniden başlatın.
+error-unknown-command = bilinmeyen komut "{ $cmd }". Hizmet daha eski bir sürüm olabilir. Yükseltmeden sonra yeniden başlatın.
+
+# -- Transport errors --
+error-transport = aktarım hatası: { $detail }
+error-transport-daemon-unavailable = DNS-SD arka plan hizmeti kullanılamıyor: { $detail }
+error-transport-registration-failed = DNS-SD kaydı başarısız oldu: { $detail }
+error-transport-browse-failed = DNS-SD tarama başarısız oldu: { $detail }
+error-transport-all-unreachable = eşin tüm adreslerine ulaşılamıyor
+error-transport-bind-failed = { $port } portuna bağlanma başarısız oldu: { $detail }
+error-transport-bind-failed-no-port = bağlanma başarısız oldu: { $detail }
+error-transport-unknown-network = bilinmeyen ağ "{ $detail }"; yalnızca "local" kullanılabilir
+error-transport-generic = aktarım hatası: { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = { $id } eşleştirme isteği { $target } hedefine gönderildi ({ $secs } sn)
+msg-verification-emoji = { $emoji } - { $secs } sn
+header-status = DURUM
+header-last-seen = SON GÖRÜLME
+msg-no-paired-points = eşleştirilmiş nokta yok
+msg-no-access-requests = bekleyen istek yok
+status-online = çevrimiçi
+status-offline = çevrimdışı
+msg-pair-complete = { $peer } ile eşleştirildi
+msg-pair-failed = eşleştirme başarısız oldu: { $detail }
+msg-pair-pending = { $id } isteği: hedef bekleniyor ({ $secs } sn)
+msg-point-removed = nokta kaldırıldı
+msg-pick-prompt = 1, 2 veya 3 seçin:
+msg-pair-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
+error-needs-service-ipc = bu komut, henüz kullanılamayan hizmet IPC soketine ihtiyaç duyuyor
+msg-inbound-request-created = { $peer } eşinden gelen eşleştirme isteği { $id }
+msg-inbound-expired = gelen { $id } isteğinin süresi doldu (karar alınmadı)
+msg-handshake-rejections-one = son bir saniyede 1 el sıkışma reddedildi
+msg-handshake-rejections = son bir saniyede { $count } el sıkışma reddedildi
+error-ping-connection-failed = eşe bağlantı başarısız oldu
+
+# -- Internal error codes --
+error-internal = iç hata: { $detail }
+error-no-session = eş eşleştirilmiş ancak etkin bir oturum yok
+error-handshake = el sıkışma hatası: { $detail }
+error-invalid-params = geçersiz komut parametreleri
+error-pair-request-not-implemented = eşleştirme isteği IPC üzerinden kullanılamıyor
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = köpek
+emoji-01 = kedi
+emoji-02 = aslan
+emoji-03 = at
+emoji-04 = tek boynuzlu at
+emoji-05 = domuz
+emoji-06 = fil
+emoji-07 = tavşan
+emoji-08 = panda
+emoji-09 = horoz
+emoji-10 = penguen
+emoji-11 = kaplumbağa
+emoji-12 = balık
+emoji-13 = ahtapot
+emoji-14 = kelebek
+emoji-15 = çiçek
+emoji-16 = ağaç
+emoji-17 = kaktüs
+emoji-18 = mantar
+emoji-19 = küre
+emoji-20 = ay
+emoji-21 = bulut
+emoji-22 = ateş
+emoji-23 = muz
+emoji-24 = elma
+emoji-25 = çilek
+emoji-26 = mısır
+emoji-27 = pizza
+emoji-28 = pasta
+emoji-29 = kalp
+emoji-30 = gülen yüz
+emoji-31 = robot
+emoji-32 = şapka
+emoji-33 = gözlük
+emoji-34 = ingiliz anahtarı
+emoji-35 = noel baba
+emoji-36 = başparmak yukarı
+emoji-37 = şemsiye
+emoji-38 = kum saati
+emoji-39 = saat
+emoji-40 = hediye
+emoji-41 = ampul
+emoji-42 = kitap
+emoji-43 = kalem
+emoji-44 = ataç
+emoji-45 = makas
+emoji-46 = kilit
+emoji-47 = anahtar
+emoji-48 = çekiç
+emoji-49 = telefon
+emoji-50 = bayrak
+emoji-51 = tren
+emoji-52 = bisiklet
+emoji-53 = uçak
+emoji-54 = roket
+emoji-55 = kupa
+emoji-56 = top
+emoji-57 = gitar
+emoji-58 = trompet
+emoji-59 = zil
+emoji-60 = çapa
+emoji-61 = kulaklık
+emoji-62 = klasör
+emoji-63 = toplu iğne
+
+# -- Status screen --
+status-service-line = hizmet: { $state } (v{ $version }, çalışma süresi { $uptime } sn)
+status-peers-line = eşler: { $paired } eşleştirildi, { $online } çevrimiçi
+status-discovery-line = keşif: duyuru { $adv }
+service-status-stopped = hizmet: durduruldu. Başlatın: lptr service run
+service-status-not-responding = hizmet: yanıt vermiyor
+msg-wrong-pick = yanlış seçim: eşleştirme tamamlanamadı
+msg-request-ended = istek { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = çalışan hizmet yok. Başlatın: lptr service run
+error-lost-connection = hizmetle bağlantı kesildi
+error-protocol = protokol hatası: { $detail }
+error-invalid-pick-number = geçersiz seçim numarası

@@ -1,226 +1,505 @@
-//! IPC message types between the `lptr` client and the daemon.
+//! IPC envelope, codec, and body types for the `lptr` client-service protocol.
 //!
-//! This is a walking skeleton. The `get-self` and `discover` requests exist.
-//! The full IPC contract (framing, error envelope, Unix socket transport)
-//! comes with a later feature.
+//! The IPC protocol uses a length-prefixed CBOR envelope over a Unix domain
+//! socket. One connection carries one command invocation.
+//!
+//! The envelope has four message kinds:
+//!
+//! - **Request** (client to service): version, command name, and embedded
+//!   CBOR params.
+//! - **Input** (client to service): an embedded CBOR body, used for the
+//!   verification card pick.
+//! - **Update** (service to client): an embedded CBOR body for progress
+//!   data sent before the final reply.
+//! - **Final** (service to client): a success flag with either an embedded
+//!   CBOR result or a structured error.
+//!
+//! The `params`, `body`, and `result` fields carry pre-encoded CBOR byte
+//! strings. The envelope decoder never touches their content. The command
+//! handler decodes them into typed structures.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// A request from the client to the daemon.
+// ---------------------------------------------------------------------------
+// Protocol constants
+// ---------------------------------------------------------------------------
+
+/// The current envelope version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum encoded message size in bytes (1 MiB).
+pub const MAX_MESSAGE_SIZE: u32 = 1_048_576;
+
+/// CBOR recursion limit for untrusted input.
+pub const CBOR_RECURSION_LIMIT: usize = 16;
+
+/// Maximum concurrent IPC connections.
+pub const MAX_CONNECTIONS: usize = 64;
+
+/// Pre-request idle timeout in seconds.
+pub const PRE_REQUEST_TIMEOUT_SECS: u64 = 10;
+
+/// Client connect timeout in seconds.
+pub const CLIENT_CONNECT_TIMEOUT_SECS: u64 = 2;
+
+/// Exit code for the "stopped" state reported by `service status`.
+pub const EXIT_CODE_STOPPED: i32 = 3;
+
+// ---------------------------------------------------------------------------
+// Envelope types
+// ---------------------------------------------------------------------------
+
+/// A message from the client to the service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IpcRequest {
-    /// Request the local device identity.
-    GetSelf,
-    /// Discover peers on a named network (e.g. "local").
-    Discover {
-        /// The network to browse. Only "local" is supported.
-        network: String,
+#[serde(tag = "type")]
+pub enum ClientMsg {
+    /// A command request with version, command name, and embedded CBOR params.
+    #[serde(rename = "request")]
+    Request {
+        /// The protocol version (must equal [`PROTOCOL_VERSION`]).
+        v: u32,
+        /// The command name (e.g. `"status"`, `"self"`, `"discover"`).
+        cmd: String,
+        /// The command parameters as a pre-encoded CBOR byte string.
+        #[serde(with = "serde_bytes")]
+        params: Vec<u8>,
     },
-    /// Send ping probes to a peer inside the secure channel.
-    Ping {
-        /// A prefix or full Device ID of the target Point.
-        point: String,
-    },
-    /// List the known connection paths for a peer.
-    Paths {
-        /// A prefix or full Device ID of the target Point.
-        point: String,
-    },
-    /// Start a pairing request to a target Point.
-    PairRequest {
-        /// A prefix or full Device ID of the target Point.
-        point: String,
-    },
-    /// Query the status of a pairing request.
-    PairStatus {
-        /// The request ID (8 hex characters), or empty for the current.
-        id: Option<String>,
-    },
-    /// Cancel a pending pairing request.
-    PairCancel {
-        /// The request ID (8 hex characters).
-        id: String,
-    },
-    /// List inbound pairing requests awaiting a decision.
-    AccessRequests,
-    /// Allow an inbound pairing request and start verification.
-    AccessAllow {
-        /// The request ID (8 hex characters).
-        id: String,
-    },
-    /// Deny an inbound pairing request.
-    AccessDeny {
-        /// The request ID (8 hex characters).
-        id: String,
-    },
-    /// Submit the verification pick (0-based card index: 0, 1, or 2).
-    AccessPick {
-        /// The request ID (8 hex characters).
-        id: String,
-        /// The chosen card index (0-based).
-        pick: usize,
-    },
-    /// List all paired Points.
-    PointList,
-    /// Remove a paired Point.
-    PointRemove {
-        /// A prefix or full Device ID of the Point to remove.
-        point: String,
+    /// An input message during an exchange (e.g. the verification pick).
+    #[serde(rename = "input")]
+    Input {
+        /// The input body as a pre-encoded CBOR byte string.
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
     },
 }
 
-/// A reply from the daemon to the client.
+/// A message from the service to the client.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IpcReply {
-    /// The local device identity.
-    SelfInfo(SelfInfo),
-
-    /// Discovered peers on a network.
-    DiscoverResult(DiscoverResult),
-
-    /// A transport or discovery error, structured for i18n rendering.
-    TransportError(TransportErrorInfo),
-
-    /// The combined ping result: all probes and the summary.
-    PingResult(PingResultReply),
-
-    /// The connection paths for a peer.
-    PathsResult(PathsResult),
-
-    /// A pairing request was created.
-    PairRequestCreated(PairRequestInfo),
-
-    /// The status of a pairing request.
-    PairStatusResult(PairStatusInfo),
-
-    /// The request was cancelled, denied, or expired.
-    PairEnded(PairEndedInfo),
-
-    /// The list of inbound pairing requests.
-    AccessRequestsList(AccessRequestsList),
-
-    /// The verification cards for `access allow`.
-    AccessAllowResult(AccessAllowResult),
-
-    /// The verification result after the pick.
-    AccessPickResult(AccessPickResult),
-
-    /// The list of paired Points.
-    PointListResult(PointListResult),
-
-    /// A point was removed.
-    PointRemoved,
-
-    /// A structured error from the daemon, routed through the catalog.
-    IpcError(IpcErrorKind),
-
-    /// An error from the daemon (legacy, unstructured).
-    Error(String),
+#[serde(tag = "type")]
+pub enum ServerMsg {
+    /// A progress update sent before the final reply.
+    #[serde(rename = "update")]
+    Update {
+        /// The update body as a pre-encoded CBOR byte string.
+        #[serde(with = "serde_bytes")]
+        body: Vec<u8>,
+    },
+    /// The final reply for a command invocation.
+    #[serde(rename = "final")]
+    Final {
+        /// Whether the command completed with success.
+        ok: bool,
+        /// The result body as a pre-encoded CBOR byte string (present when
+        /// `ok` is true).
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "option_serde_bytes"
+        )]
+        result: Option<Vec<u8>>,
+        /// The structured error (present when `ok` is false).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<IpcError>,
+    },
 }
 
-/// Structured error kinds carried through the IPC layer.
+/// A structured error carried in the final reply.
 ///
-/// The CLI renders each variant through the message catalog. No user-facing
-/// text is produced by the daemon.
+/// The `code` is a stable identifier for programmatic use. The `key` is a
+/// Fluent message key for localized rendering. The `args` map holds the
+/// substitution arguments for the message template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum IpcErrorKind {
-    /// The target Point is not paired.
-    NotPaired,
-    /// The point prefix argument is empty.
-    PrefixEmpty,
-    /// The point prefix argument is too long.
-    PrefixTooLong {
-        /// The actual length in characters.
-        len: usize,
-        /// The maximum allowed length.
-        max: usize,
-    },
-    /// The point prefix argument is too short.
-    PrefixTooShort {
-        /// The actual length in characters.
-        len: usize,
-        /// The minimum required length.
-        min: usize,
-    },
-    /// The point prefix argument contains characters outside the base32
-    /// alphabet.
-    PrefixNotBase32,
-    /// A pairing request is already pending.
-    AlreadyPending,
-    /// The target Point is already paired.
-    AlreadyPaired,
-    /// A cooldown is active after failed verifications.
-    CooldownActive {
-        /// Seconds remaining in the cooldown.
-        remaining_secs: u64,
-    },
-    /// The pairing request ID was not found.
-    RequestNotFound {
-        /// The request ID that was looked up.
-        id: String,
-    },
-    /// The request is in the wrong state for the operation.
-    WrongState {
-        /// The request ID.
-        id: String,
-        /// The current state label.
-        state: String,
-        /// The expected state label.
-        expected: String,
-    },
-    /// The verification pick was wrong.
-    WrongPick,
-    /// The verification window expired.
-    VerificationTimeout,
-    /// The peer binding check failed.
-    PeerBindingMismatch,
-    /// The peer rejected the IK handshake (not paired on their end).
-    PeerRejectedIk,
-    /// No target found in the discovery result.
-    TargetNotFound {
-        /// The prefix that was searched.
-        prefix: String,
-    },
+pub struct IpcError {
+    /// A stable error code (e.g. `"not_paired"`, `"unknown_command"`).
+    pub code: String,
+    /// A Fluent message key for client-side rendering.
+    pub key: String,
+    /// Substitution arguments for the message template.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub args: BTreeMap<String, String>,
 }
 
-/// A structured transport error passed through the IPC reply.
+// ---------------------------------------------------------------------------
+// Codec
+// ---------------------------------------------------------------------------
+
+/// Errors from the IPC codec.
+#[derive(Debug, thiserror::Error)]
+pub enum CodecError {
+    /// The encoded message exceeds the size cap.
+    #[error("message too large: {size} bytes (limit {limit})")]
+    MessageTooLarge {
+        /// The actual size.
+        size: u32,
+        /// The size limit.
+        limit: u32,
+    },
+
+    /// The CBOR data is malformed or exceeds the recursion limit.
+    #[error("CBOR decode error: {detail}")]
+    CborDecode {
+        /// A description of the decode failure.
+        detail: String,
+    },
+
+    /// An I/O error during read or write.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// The connection closed before a complete message arrived.
+    #[error("connection closed")]
+    ConnectionClosed,
+}
+
+/// Encode a value as a length-prefixed CBOR message.
 ///
-/// This carries the variant kind and a detail string so the CLI can render
-/// the error through the message catalog instead of passing a pre-formatted
-/// string. The full IPC error envelope (stable codes, message keys) comes
-/// with a later feature.
+/// Returns the framed bytes: a 4-byte big-endian length followed by the
+/// CBOR payload. Returns [`CodecError::MessageTooLarge`] when the encoded
+/// size exceeds [`MAX_MESSAGE_SIZE`].
+pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
+    let mut payload = Vec::new();
+    ciborium::into_writer(value, &mut payload).map_err(|e| CodecError::CborDecode {
+        detail: e.to_string(),
+    })?;
+    let len = payload.len();
+    if len > MAX_MESSAGE_SIZE as usize {
+        return Err(CodecError::MessageTooLarge {
+            size: len as u32,
+            limit: MAX_MESSAGE_SIZE,
+        });
+    }
+    let mut frame = Vec::with_capacity(4 + len);
+    frame.extend_from_slice(&(len as u32).to_be_bytes());
+    frame.extend_from_slice(&payload);
+    Ok(frame)
+}
+
+/// Encode a serde value as CBOR bytes for embedding inside an envelope
+/// field (`params`, `body`, or `result`).
+pub fn encode_body<T: Serialize>(value: &T) -> Result<Vec<u8>, CodecError> {
+    let mut buf = Vec::new();
+    ciborium::into_writer(value, &mut buf).map_err(|e| CodecError::CborDecode {
+        detail: e.to_string(),
+    })?;
+    Ok(buf)
+}
+
+/// Decode CBOR bytes from an embedded envelope field into a typed value.
+///
+/// Uses the recursion-limited decoder for safety.
+pub fn decode_body<T: serde::de::DeserializeOwned>(data: &[u8]) -> Result<T, CodecError> {
+    ciborium::de::from_reader_with_recursion_limit(data, CBOR_RECURSION_LIMIT).map_err(|e| {
+        CodecError::CborDecode {
+            detail: e.to_string(),
+        }
+    })
+}
+
+/// Read one length-prefixed message from a byte slice.
+///
+/// Returns the decoded value and the number of bytes consumed. Uses the
+/// recursion-limited CBOR decoder.
+pub fn decode_frame<T: serde::de::DeserializeOwned>(buf: &[u8]) -> Result<(T, usize), CodecError> {
+    if buf.len() < 4 {
+        return Err(CodecError::ConnectionClosed);
+    }
+    let len = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if len > MAX_MESSAGE_SIZE {
+        return Err(CodecError::MessageTooLarge {
+            size: len,
+            limit: MAX_MESSAGE_SIZE,
+        });
+    }
+    let total = 4 + len as usize;
+    if buf.len() < total {
+        return Err(CodecError::ConnectionClosed);
+    }
+    let payload = &buf[4..total];
+    let value: T = ciborium::de::from_reader_with_recursion_limit(payload, CBOR_RECURSION_LIMIT)
+        .map_err(|e| CodecError::CborDecode {
+            detail: e.to_string(),
+        })?;
+    Ok((value, total))
+}
+
+/// Read one length-prefixed message from an async reader.
+///
+/// Reads the 4-byte length header, validates the size cap, reads the
+/// payload, and decodes with the recursion-limited CBOR decoder.
+pub async fn read_msg<T: serde::de::DeserializeOwned>(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<T, CodecError> {
+    let mut len_buf = [0u8; 4];
+    match reader.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(CodecError::ConnectionClosed);
+        }
+        Err(e) => return Err(CodecError::Io(e)),
+    }
+    let len = u32::from_be_bytes(len_buf);
+    if len > MAX_MESSAGE_SIZE {
+        return Err(CodecError::MessageTooLarge {
+            size: len,
+            limit: MAX_MESSAGE_SIZE,
+        });
+    }
+    let mut payload = vec![0u8; len as usize];
+    match reader.read_exact(&mut payload).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(CodecError::ConnectionClosed);
+        }
+        Err(e) => return Err(CodecError::Io(e)),
+    }
+    let value: T =
+        ciborium::de::from_reader_with_recursion_limit(payload.as_slice(), CBOR_RECURSION_LIMIT)
+            .map_err(|e| CodecError::CborDecode {
+                detail: e.to_string(),
+            })?;
+    Ok(value)
+}
+
+/// Write one length-prefixed message to an async writer.
+///
+/// Encodes the value as CBOR, checks the size cap, writes the 4-byte
+/// length header followed by the payload.
+pub async fn write_msg<T: Serialize>(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    value: &T,
+) -> Result<(), CodecError> {
+    let frame = encode_frame(value)?;
+    writer.write_all(&frame).await.map_err(CodecError::Io)
+}
+
+// ---------------------------------------------------------------------------
+// IpcError constructors
+// ---------------------------------------------------------------------------
+
+impl IpcError {
+    /// Create an error with no arguments.
+    pub fn simple(code: &str, key: &str) -> Self {
+        Self {
+            code: code.to_string(),
+            key: key.to_string(),
+            args: BTreeMap::new(),
+        }
+    }
+
+    /// Create an error with arguments.
+    pub fn with_args(code: &str, key: &str, args: BTreeMap<String, String>) -> Self {
+        Self {
+            code: code.to_string(),
+            key: key.to_string(),
+            args,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Well-known error codes
+// ---------------------------------------------------------------------------
+
+/// Error code: the target Point is not paired.
+pub const ERR_NOT_PAIRED: &str = "not_paired";
+/// Error code: the point prefix argument is empty.
+pub const ERR_PREFIX_EMPTY: &str = "prefix_empty";
+/// Error code: the point prefix argument is too long.
+pub const ERR_PREFIX_TOO_LONG: &str = "prefix_too_long";
+/// Error code: the point prefix argument is too short.
+pub const ERR_PREFIX_TOO_SHORT: &str = "prefix_too_short";
+/// Error code: the point prefix argument is not base32.
+pub const ERR_PREFIX_NOT_BASE32: &str = "prefix_not_base32";
+/// Error code: a pairing request is already pending.
+pub const ERR_ALREADY_PENDING: &str = "already_pending";
+/// Error code: the target Point is already paired.
+pub const ERR_ALREADY_PAIRED: &str = "already_paired";
+/// Error code: a cooldown is active after failed verifications.
+pub const ERR_COOLDOWN_ACTIVE: &str = "cooldown_active";
+/// Error code: the pairing request ID was not found.
+pub const ERR_REQUEST_NOT_FOUND: &str = "request_not_found";
+/// Error code: the request is in the wrong state.
+pub const ERR_WRONG_STATE: &str = "wrong_state";
+/// Error code: the verification pick was wrong.
+pub const ERR_WRONG_PICK: &str = "wrong_pick";
+/// Error code: the verification window expired.
+pub const ERR_VERIFICATION_TIMEOUT: &str = "verification_timeout";
+/// Error code: the peer binding check failed.
+pub const ERR_PEER_BINDING_MISMATCH: &str = "peer_binding_mismatch";
+/// Error code: the peer rejected the IK handshake.
+pub const ERR_PEER_REJECTED_IK: &str = "peer_rejected_ik";
+/// Error code: no target found in the discovery result.
+pub const ERR_TARGET_NOT_FOUND: &str = "target_not_found";
+/// Error code: envelope version mismatch.
+pub const ERR_VERSION_MISMATCH: &str = "version_mismatch";
+/// Error code: unknown command.
+pub const ERR_UNKNOWN_COMMAND: &str = "unknown_command";
+
+// ---------------------------------------------------------------------------
+// Well-known command names
+// ---------------------------------------------------------------------------
+
+/// Command name: query the full status overview.
+pub const CMD_STATUS: &str = "status";
+/// Command name: query the service state and uptime.
+pub const CMD_SERVICE_INFO: &str = "service_info";
+/// Command name: query the local device identity.
+pub const CMD_SELF: &str = "self";
+/// Command name: discover peers on a network.
+pub const CMD_DISCOVER: &str = "discover";
+/// Command name: send ping probes to a peer.
+pub const CMD_PING: &str = "ping";
+/// Command name: list the connection paths to a peer.
+pub const CMD_PATHS: &str = "paths";
+/// Command name: start a pairing request.
+pub const CMD_PAIR_REQUEST: &str = "pair_request";
+/// Command name: query the status of a pairing request.
+pub const CMD_PAIR_STATUS: &str = "pair_status";
+/// Command name: cancel a pending pairing request.
+pub const CMD_PAIR_CANCEL: &str = "pair_cancel";
+/// Command name: list inbound pairing requests.
+pub const CMD_ACCESS_REQUESTS: &str = "access_requests";
+/// Command name: allow an inbound pairing request.
+pub const CMD_ACCESS_ALLOW: &str = "access_allow";
+/// Command name: deny an inbound pairing request.
+pub const CMD_ACCESS_DENY: &str = "access_deny";
+/// Command name: list all paired Points.
+pub const CMD_POINT_LIST: &str = "point_list";
+/// Command name: remove a paired Point.
+pub const CMD_POINT_REMOVE: &str = "point_remove";
+
+// ---------------------------------------------------------------------------
+// ServerMsg constructors
+// ---------------------------------------------------------------------------
+
+impl ServerMsg {
+    /// Build a success final with an encoded result body.
+    pub fn ok_result(result: Vec<u8>) -> Self {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    /// Build a success final with no result body.
+    pub fn ok_empty() -> Self {
+        ServerMsg::Final {
+            ok: true,
+            result: None,
+            error: None,
+        }
+    }
+
+    /// Build an error final from an [`IpcError`].
+    pub fn err(error: IpcError) -> Self {
+        ServerMsg::Final {
+            ok: false,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Body types — typed structures for each command's params and result
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `discover` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TransportErrorInfo {
-    /// The error variant kind.
-    pub kind: TransportErrorKind,
-    /// A human-readable detail string.
-    pub detail: String,
-    /// The port number, when the error is port-specific (e.g. `BindFailed`).
+pub struct DiscoverParams {
+    /// The network to browse. Only `"local"` is supported.
+    pub network: String,
+}
+
+/// Parameters for the `ping` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PointParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+}
+
+/// Parameters for the `pair_request` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRequestParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+}
+
+/// Parameters for the `pair_status` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairStatusParams {
+    /// The request ID (8 hex characters), or empty for the current.
+    pub id: Option<String>,
+}
+
+/// Parameters for the `pair_cancel` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdParams {
+    /// The request ID (8 hex characters).
+    pub id: String,
+}
+
+/// Input body for the verification card pick.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickInput {
+    /// The chosen card index (0-based: 0, 1, or 2).
+    pub pick: usize,
+}
+
+/// An update sent during the `pair_request` flow.
+///
+/// The service streams these to the client so the client can render the
+/// emoji verification display. The triple is the requester's own emoji
+/// indices; the requester legitimately shows them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PairRequestUpdate {
+    /// The request ID (8 hex characters).
+    pub id: String,
+    /// The phase of the pairing flow.
+    pub phase: String,
+    /// The verification triple (3 emoji indices, 0..63). Present only
+    /// when `phase` is `"verifying"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
+    pub triple: Option<Vec<u8>>,
+    /// Seconds remaining in the current window.
+    pub remaining_secs: u64,
 }
 
-/// The transport error variant kind.
-///
-/// Mirrors the variant names in `lptr_transport::TransportError` without
-/// pulling in the transport crate as a dependency. The CLI uses this enum
-/// to route to the correct catalog entry.
+/// The result returned when the `pair_request` flow completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum TransportErrorKind {
-    /// The DNS-SD daemon is not available.
-    DaemonUnavailable,
-    /// DNS-SD registration failed.
-    RegistrationFailed,
-    /// DNS-SD browse failed.
-    BrowseFailed,
-    /// All resolved addresses were unreachable.
-    AllAddressesUnreachable,
-    /// TCP bind failed.
-    BindFailed,
-    /// A general I/O error.
-    Io,
-    /// Unknown network name.
-    UnknownNetwork,
+pub struct PairRequestResult {
+    /// The request ID.
+    pub id: String,
+    /// The peer's short (12-character) Device ID.
+    pub peer_short_id: String,
+    /// Whether the pairing succeeded.
+    pub paired: bool,
+    /// The final state label.
+    pub state: String,
+}
+
+/// The fields returned by `point self`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfInfo {
+    /// The full 52-character Device ID.
+    pub device_id: String,
+
+    /// The display name.
+    pub display_name: String,
+
+    /// The public key as a lowercase base32 string (no padding).
+    pub public_key: String,
+
+    /// Whether this device can control others.
+    pub can_control: bool,
+
+    /// Whether this device can be controlled by others.
+    pub can_be_controlled: bool,
+
+    /// The capability list. Empty until capabilities are implemented.
+    pub capabilities: Vec<String>,
 }
 
 /// The result of a `Discover` request.
@@ -421,24 +700,425 @@ pub struct PairedPointInfo {
     pub last_seen: String,
 }
 
-/// The fields returned by `point self`.
+// ---------------------------------------------------------------------------
+// Status types
+// ---------------------------------------------------------------------------
+
+/// The full status overview returned by the `status` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SelfInfo {
+pub struct StatusResult {
+    /// The local Point identity.
+    pub point: StatusPoint,
+    /// The service state.
+    pub service: StatusService,
+    /// Paired and online peer counts.
+    pub peers: StatusPeers,
+    /// The discovery state.
+    pub discovery: StatusDiscovery,
+}
+
+/// The local Point in the status overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusPoint {
     /// The full 52-character Device ID.
-    pub device_id: String,
-
+    pub id: String,
+    /// The short (12-character) Device ID.
+    pub short_id: String,
     /// The display name.
-    pub display_name: String,
-
-    /// The public key as a lowercase base32 string (no padding).
-    pub public_key: String,
-
+    pub name: String,
     /// Whether this device can control others.
     pub can_control: bool,
-
     /// Whether this device can be controlled by others.
     pub can_be_controlled: bool,
+}
 
-    /// The capability list. Empty until capabilities are implemented.
-    pub capabilities: Vec<String>,
+/// The service state in the status overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusService {
+    /// The service state label (e.g. "running").
+    pub state: String,
+    /// The service version string.
+    pub version: String,
+    /// The service uptime in seconds.
+    pub uptime_seconds: u64,
+}
+
+/// Peer counts in the status overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusPeers {
+    /// The number of paired Points.
+    pub paired: usize,
+    /// The number of Points currently online.
+    pub online: usize,
+}
+
+/// The discovery state in the status overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusDiscovery {
+    /// Whether the service is advertising its presence.
+    pub advertising: bool,
+}
+
+/// The result of the `service_info` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceInfoResult {
+    /// The service state label.
+    pub state: String,
+    /// The service version string.
+    pub version: String,
+    /// The service uptime in seconds.
+    pub uptime_seconds: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Transport error types
+// ---------------------------------------------------------------------------
+
+/// A structured transport error passed through the IPC reply.
+///
+/// This carries the variant kind and a detail string so the CLI can render
+/// the error through the message catalog instead of passing a pre-formatted
+/// string.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransportErrorInfo {
+    /// The error variant kind.
+    pub kind: TransportErrorKind,
+    /// A human-readable detail string.
+    pub detail: String,
+    /// The port number, when the error is port-specific (e.g. `BindFailed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// The transport error variant kind.
+///
+/// Mirrors the variant names in `lptr_transport::TransportError` without
+/// pulling in the transport crate as a dependency. The CLI uses this enum
+/// to route to the correct catalog entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum TransportErrorKind {
+    /// The DNS-SD daemon is not available.
+    DaemonUnavailable,
+    /// DNS-SD registration failed.
+    RegistrationFailed,
+    /// DNS-SD browse failed.
+    BrowseFailed,
+    /// All resolved addresses were unreachable.
+    AllAddressesUnreachable,
+    /// TCP bind failed.
+    BindFailed,
+    /// A general I/O error.
+    Io,
+    /// Unknown network name.
+    UnknownNetwork,
+}
+
+// ---------------------------------------------------------------------------
+// serde_bytes helper for Option<Vec<u8>>
+// ---------------------------------------------------------------------------
+
+/// Serde helper module for `Option<Vec<u8>>` that uses the CBOR byte string
+/// encoding when the value is `Some`.
+mod option_serde_bytes {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    /// Serialize an optional byte vector using the byte string encoding.
+    pub fn serialize<S: Serializer>(
+        value: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(bytes) => serde_bytes::Bytes::new(bytes).serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Deserialize an optional byte vector using the byte string encoding.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        Option::<serde_bytes::ByteBuf>::deserialize(deserializer)
+            .map(|opt| opt.map(|bb| bb.into_vec()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encode and decode a Request envelope through the frame codec.
+    #[test]
+    fn request_roundtrip() {
+        let params = encode_body(&DiscoverParams {
+            network: "local".to_string(),
+        })
+        .unwrap();
+        let msg = ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: CMD_DISCOVER.to_string(),
+            params,
+        };
+        let frame = encode_frame(&msg).unwrap();
+        let (decoded, consumed): (ClientMsg, usize) = decode_frame(&frame).unwrap();
+        assert_eq!(consumed, frame.len());
+        match decoded {
+            ClientMsg::Request { v, cmd, params } => {
+                assert_eq!(v, PROTOCOL_VERSION);
+                assert_eq!(cmd, CMD_DISCOVER);
+                let dp: DiscoverParams = decode_body(&params).unwrap();
+                assert_eq!(dp.network, "local");
+            }
+            _ => panic!("expected Request"),
+        }
+    }
+
+    /// Encode and decode a Final success reply through the frame codec.
+    #[test]
+    fn final_ok_roundtrip() {
+        let body = encode_body(&SelfInfo {
+            device_id: "abc".to_string(),
+            display_name: "test".to_string(),
+            public_key: "pk".to_string(),
+            can_control: true,
+            can_be_controlled: false,
+            capabilities: vec![],
+        })
+        .unwrap();
+        let msg = ServerMsg::ok_result(body);
+        let frame = encode_frame(&msg).unwrap();
+        let (decoded, _): (ServerMsg, usize) = decode_frame(&frame).unwrap();
+        match decoded {
+            ServerMsg::Final {
+                ok,
+                result: Some(data),
+                error: None,
+            } => {
+                assert!(ok);
+                let info: SelfInfo = decode_body(&data).unwrap();
+                assert_eq!(info.device_id, "abc");
+            }
+            _ => panic!("expected Final ok"),
+        }
+    }
+
+    /// Encode and decode a Final error reply through the frame codec.
+    #[test]
+    fn final_error_roundtrip() {
+        let mut args = BTreeMap::new();
+        args.insert("prefix".to_string(), "xyz".to_string());
+        let err = IpcError::with_args(ERR_TARGET_NOT_FOUND, "error-target-not-found", args.clone());
+        let msg = ServerMsg::err(err);
+        let frame = encode_frame(&msg).unwrap();
+        let (decoded, _): (ServerMsg, usize) = decode_frame(&frame).unwrap();
+        match decoded {
+            ServerMsg::Final {
+                ok,
+                result: None,
+                error: Some(e),
+            } => {
+                assert!(!ok);
+                assert_eq!(e.code, ERR_TARGET_NOT_FOUND);
+                assert_eq!(e.key, "error-target-not-found");
+                assert_eq!(e.args.get("prefix").map(|s| s.as_str()), Some("xyz"));
+            }
+            _ => panic!("expected Final error"),
+        }
+    }
+
+    /// Encode and decode an Update message.
+    #[test]
+    fn update_roundtrip() {
+        let body = encode_body(&AccessAllowResult {
+            id: "abcd1234".to_string(),
+            cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
+            remaining_secs: 30,
+        })
+        .unwrap();
+        let msg = ServerMsg::Update { body };
+        let frame = encode_frame(&msg).unwrap();
+        let (decoded, _): (ServerMsg, usize) = decode_frame(&frame).unwrap();
+        match decoded {
+            ServerMsg::Update { body } => {
+                let result: AccessAllowResult = decode_body(&body).unwrap();
+                assert_eq!(result.id, "abcd1234");
+                assert_eq!(result.cards.len(), 3);
+            }
+            _ => panic!("expected Update"),
+        }
+    }
+
+    /// Encode and decode an Input message.
+    #[test]
+    fn input_roundtrip() {
+        let body = encode_body(&PickInput { pick: 2 }).unwrap();
+        let msg = ClientMsg::Input { body };
+        let frame = encode_frame(&msg).unwrap();
+        let (decoded, _): (ClientMsg, usize) = decode_frame(&frame).unwrap();
+        match decoded {
+            ClientMsg::Input { body } => {
+                let pick: PickInput = decode_body(&body).unwrap();
+                assert_eq!(pick.pick, 2);
+            }
+            _ => panic!("expected Input"),
+        }
+    }
+
+    /// A message that exceeds the 1 MiB cap returns MessageTooLarge.
+    #[test]
+    fn cap_violation() {
+        let big = vec![0u8; MAX_MESSAGE_SIZE as usize + 1];
+        // Build a frame header that claims a size above the cap.
+        let len = MAX_MESSAGE_SIZE + 1;
+        let mut buf = Vec::with_capacity(4 + big.len());
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.extend_from_slice(&big);
+        let result = decode_frame::<ClientMsg>(&buf);
+        assert!(
+            matches!(result, Err(CodecError::MessageTooLarge { .. })),
+            "expected MessageTooLarge, got: {result:?}"
+        );
+    }
+
+    /// Deeply nested CBOR triggers a decode error (recursion limit).
+    #[test]
+    fn recursion_limit() {
+        // Build a CBOR payload with nested arrays deeper than the limit.
+        // Each 0x81 byte opens a 1-element array.
+        let depth = CBOR_RECURSION_LIMIT + 5;
+        let mut payload = vec![0x81u8; depth]; // CBOR: array(1)
+        payload.push(0x00); // CBOR: integer 0
+        let mut buf = Vec::with_capacity(4 + payload.len());
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&payload);
+        let result = decode_frame::<ciborium::Value>(&buf);
+        assert!(
+            matches!(result, Err(CodecError::CborDecode { .. })),
+            "expected CborDecode error from recursion limit, got: {result:?}"
+        );
+    }
+
+    /// A truncated frame (fewer bytes than the length header claims)
+    /// returns ConnectionClosed.
+    #[test]
+    fn truncated_frame() {
+        let buf = [0, 0, 0, 10, 1, 2]; // claims 10 bytes but only 2 follow
+        let result = decode_frame::<ClientMsg>(&buf);
+        assert!(
+            matches!(result, Err(CodecError::ConnectionClosed)),
+            "expected ConnectionClosed, got: {result:?}"
+        );
+    }
+
+    /// Malformed CBOR returns a CborDecode error.
+    #[test]
+    fn malformed_cbor() {
+        let garbage = [0xFF, 0xFE, 0xFD];
+        let mut buf = Vec::with_capacity(4 + garbage.len());
+        buf.extend_from_slice(&(garbage.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&garbage);
+        let result = decode_frame::<ClientMsg>(&buf);
+        assert!(
+            matches!(result, Err(CodecError::CborDecode { .. })),
+            "expected CborDecode, got: {result:?}"
+        );
+    }
+
+    /// Async read/write roundtrip through a socketpair.
+    #[tokio::test]
+    async fn async_roundtrip() {
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let msg = ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: CMD_STATUS.to_string(),
+            params: vec![],
+        };
+        write_msg(&mut client, &msg).await.unwrap();
+        drop(client); // close the write half
+        let decoded: ClientMsg = read_msg(&mut server).await.unwrap();
+        match decoded {
+            ClientMsg::Request { v, cmd, .. } => {
+                assert_eq!(v, PROTOCOL_VERSION);
+                assert_eq!(cmd, CMD_STATUS);
+            }
+            _ => panic!("expected Request"),
+        }
+    }
+
+    /// A 30000-level nested body inside an envelope does not cause a stack
+    /// overflow. The recursion-limited decoder must reject it with a decode
+    /// error, not a crash.
+    #[test]
+    fn deeply_nested_body_no_stack_overflow() {
+        // Build a deeply nested CBOR array (30000 levels).
+        let depth = 30000;
+        let mut nested = vec![0x81u8; depth];
+        nested.push(0x00);
+        // Embed this as the `params` field of a Request envelope.
+        let msg = ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: "test".to_string(),
+            params: nested.clone(),
+        };
+        let frame = encode_frame(&msg).unwrap();
+        // The envelope itself decodes (params is just bytes).
+        let (decoded, _): (ClientMsg, usize) = decode_frame(&frame).unwrap();
+        match decoded {
+            ClientMsg::Request { params, .. } => {
+                // Decode the nested body with the recursion limit.
+                let result = decode_body::<ciborium::Value>(&params);
+                assert!(
+                    result.is_err(),
+                    "30000-level nested body must be rejected, not crash"
+                );
+            }
+            _ => panic!("expected Request"),
+        }
+    }
+
+    /// A deeply nested envelope (the envelope itself is 30000 levels)
+    /// must be rejected.
+    #[test]
+    fn deeply_nested_envelope_rejected() {
+        let depth = 30000;
+        let mut payload = vec![0x81u8; depth];
+        payload.push(0x00);
+        let mut buf = Vec::with_capacity(4 + payload.len());
+        buf.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        buf.extend_from_slice(&payload);
+        let result = decode_frame::<ClientMsg>(&buf);
+        assert!(
+            matches!(result, Err(CodecError::CborDecode { .. })),
+            "30000-level envelope must be rejected, got: {result:?}"
+        );
+    }
+
+    /// `decode_body` uses the recursion-limited decoder. A nested CBOR
+    /// payload that a plain `ciborium::from_reader` would accept must be
+    /// rejected by `decode_body`. Falsification: replacing
+    /// `from_reader_with_recursion_limit` with plain `from_reader` in
+    /// `decode_body` makes this test pass where it must fail.
+    #[test]
+    fn decode_body_recursion_limit() {
+        // Build a nested CBOR array just over the limit.
+        let depth = CBOR_RECURSION_LIMIT + 2;
+        let mut nested = vec![0x81u8; depth]; // each byte = array(1)
+        nested.push(0x00); // integer 0 at the bottom
+
+        let result = decode_body::<ciborium::Value>(&nested);
+        assert!(
+            result.is_err(),
+            "decode_body must reject nesting beyond the recursion limit"
+        );
+
+        // Verify that a depth within the limit passes.
+        let safe_depth = CBOR_RECURSION_LIMIT - 2;
+        let mut safe = vec![0x81u8; safe_depth];
+        safe.push(0x00);
+        let ok = decode_body::<ciborium::Value>(&safe);
+        assert!(ok.is_ok(), "depth within the limit must succeed");
+    }
 }

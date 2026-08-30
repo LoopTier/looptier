@@ -258,6 +258,31 @@ impl SessionTable {
         self.sessions.remove(peer)
     }
 
+    /// Remove the session for a peer only when its `established_at`
+    /// matches the given timestamp. A reconnect may have replaced the
+    /// old session with a newer one; the stale cleanup task must not
+    /// evict the live replacement.
+    ///
+    /// `Instant` equality is sound here: two handshakes for one peer
+    /// cannot complete on the same monotonic tick because each
+    /// handshake takes multiple network round trips.
+    ///
+    /// Returns `true` when the entry was removed, `false` when the
+    /// entry was absent or had a different timestamp.
+    pub fn remove_if_established_at(
+        &mut self,
+        peer: &DeviceId,
+        established: std::time::Instant,
+    ) -> bool {
+        match self.sessions.get(peer) {
+            Some(s) if s.established_at() == established => {
+                self.sessions.remove(peer);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Return a reference to the session for a peer, if one exists.
     pub fn get(&self, peer: &DeviceId) -> Option<&Session> {
         self.sessions.get(peer)
@@ -568,5 +593,54 @@ mod tests {
 
         // Cleanup: drop the unused initiator transport.
         drop(t3);
+    }
+
+    /// A stale cleanup task must not evict a newer session that a
+    /// reconnect placed into the table. `remove_if_established_at`
+    /// only removes when the timestamp matches.
+    ///
+    /// Falsification: use unconditional `remove` instead of the
+    /// guarded variant -> the newer session is evicted and the test
+    /// fails (RED).
+    #[test]
+    fn stale_cleanup_does_not_evict_newer_session() {
+        let local_secret = [1u8; 32];
+        let remote_secret = [2u8; 32];
+        let remote_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(remote_secret))
+                .to_bytes();
+        let local_pub =
+            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(local_secret))
+                .to_bytes();
+        let local_id = DeviceId::from_public_key(&local_pub);
+        let remote_id = DeviceId::from_public_key(&remote_pub);
+
+        let t1 = make_transport(&local_secret, &remote_secret, &remote_pub);
+        let s1 = Session::new(remote_id.clone(), t1, true);
+        let old_ts = s1.established_at();
+
+        let mut table = SessionTable::new(local_id);
+        assert!(table.insert(s1).is_none());
+
+        // Simulate a reconnect: a newer session displaces the old one.
+        let t2 = make_transport(&local_secret, &remote_secret, &remote_pub);
+        let s2 = Session::new(remote_id.clone(), t2, true);
+        let new_ts = s2.established_at();
+        let _evicted = table.insert(s2);
+
+        // The stale cleanup task holds the OLD timestamp. It must
+        // NOT evict the new session.
+        let removed = table.remove_if_established_at(&remote_id, old_ts);
+        assert!(!removed, "stale cleanup must not evict the newer session");
+        assert_eq!(
+            table.len(),
+            1,
+            "the table must still hold the newer session"
+        );
+
+        // The newer timestamp DOES match and removes it.
+        let removed2 = table.remove_if_established_at(&remote_id, new_ts);
+        assert!(removed2, "matching timestamp must remove the session");
+        assert!(table.is_empty(), "the table must be empty");
     }
 }

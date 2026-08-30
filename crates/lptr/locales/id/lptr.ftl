@@ -1,0 +1,195 @@
+# Indonesian catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = ID Titik
+label-name = Nama
+label-public-key = Kunci publik
+label-can-control = Dapat mengontrol
+label-can-be-controlled = Dapat dikontrol
+label-capabilities = Kemampuan
+bool-yes = ya
+bool-no = tidak
+capabilities-none = tidak ada
+
+# -- Error prefix --
+error-prefix = galat
+
+# -- Daemon and identity errors --
+error-trust-store = galat penyimpanan kepercayaan: { $detail }
+error-lock-held = instans layanan lain sedang berjalan di direktori data ini
+error-io = { $context }: { $detail }
+error-corrupt-identity = berkas identitas rusak: { $path }: { $detail }
+error-missing-key-with-trust = berkas kunci tidak ada: { $path }. Berkas kepercayaan sudah ada, sehingga layanan tidak akan membuat identitas baru. Pulihkan berkas kunci atau hapus berkas kepercayaan untuk memulai dari awal.
+error-loose-permissions = berkas kunci { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
+error-loose-dir-permissions = direktori identitas { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
+error-identity-exists = berkas identitas sudah ada: { $path }
+error-no-identity = tidak ada identitas. Jalankan `lptr service run` untuk membuatnya.
+
+# -- Informational messages --
+msg-service-started = layanan dimulai: { $id } ({ $name })
+service-ready = layanan siap: { $id } port { $port }
+error-no-data-dir = tidak dapat menentukan direktori data
+error-service = galat layanan: { $detail }
+error-unexpected-reply = balasan tak terduga
+error-create-runtime = membuat runtime asinkron: { $detail }
+error-signal-handler = penanganan sinyal: { $detail }
+error-accept = galat penerimaan koneksi: { $detail }
+warn-registration-unavailable = { $detail }; layanan akan mencoba lagi di latar belakang
+warn-discovery-unavailable = { $detail }; penemuan tidak tersedia untuk sesi ini, layanan tetap berjalan tanpanya
+
+# -- Discovery output --
+header-point = TITIK
+header-address = ALAMAT
+header-port = PORT
+msg-no-points-found = tidak ada titik ditemukan
+
+# -- Ping output --
+msg-ping-reply = balasan
+msg-ping-timeout = habis waktu
+msg-ping-summary = { $sent } probe terkirim, { $received } diterima
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = JARINGAN
+header-latency = LATENSI
+msg-no-paths = tidak ada jalur
+
+# -- IPC errors --
+error-not-paired = titik tujuan belum dipasangkan. Jalankan `lptr pair request <point>` terlebih dahulu.
+error-prefix-empty = argumen titik kosong
+error-prefix-too-long = argumen titik terlalu panjang ({ $len } karakter, maksimum { $max })
+error-prefix-too-short = awalan titik terlalu pendek ({ $len } karakter, minimum { $min })
+error-prefix-not-base32 = argumen titik berisi karakter di luar alfabet base32
+error-already-pending = permintaan pemasangan sudah menunggu
+error-already-paired = tujuan sudah dipasangkan
+error-cooldown-active = masa jeda aktif: { $remaining } detik lagi sebelum percobaan berikutnya
+error-request-not-found = permintaan tidak ditemukan: { $id }
+error-wrong-state = permintaan { $id } berada dalam status { $state }, seharusnya { $expected }
+error-wrong-pick = pilihan verifikasi salah. Pemasangan tidak selesai.
+error-verification-timeout = jendela waktu verifikasi habis
+error-peer-binding-mismatch = identitas rekan tidak cocok dengan tujuan
+error-peer-rejected-ik = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
+error-target-not-found = tidak ada tujuan ditemukan untuk "{ $prefix }" pada hasil penemuan
+error-version-mismatch = versi tidak cocok: klien v{ $client_v }, server v{ $server_v }. Mulai ulang layanan setelah pembaruan.
+error-unknown-command = perintah tidak dikenal "{ $cmd }". Layanan mungkin memakai versi lama. Mulai ulang setelah pembaruan.
+
+# -- Transport errors --
+error-transport = galat transportasi: { $detail }
+error-transport-daemon-unavailable = daemon DNS-SD tidak tersedia: { $detail }
+error-transport-registration-failed = pendaftaran DNS-SD gagal: { $detail }
+error-transport-browse-failed = penelusuran DNS-SD gagal: { $detail }
+error-transport-all-unreachable = semua alamat rekan tidak dapat dijangkau
+error-transport-bind-failed = bind gagal pada port { $port }: { $detail }
+error-transport-bind-failed-no-port = bind gagal: { $detail }
+error-transport-unknown-network = jaringan tidak dikenal "{ $detail }"; hanya "local" yang tersedia
+error-transport-generic = galat transportasi: { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = permintaan pemasangan { $id } terkirim ke { $target } ({ $secs }s)
+msg-verification-emoji = { $emoji } - { $secs }s
+header-status = STATUS
+header-last-seen = TERLIHAT TERAKHIR
+msg-no-paired-points = tidak ada titik yang dipasangkan
+msg-no-access-requests = tidak ada permintaan tertunda
+status-online = daring
+status-offline = luring
+msg-pair-complete = dipasangkan dengan { $peer }
+msg-pair-failed = pemasangan gagal: { $detail }
+msg-pair-pending = permintaan { $id }: menunggu tujuan ({ $secs }s)
+msg-point-removed = titik dihapus
+msg-pick-prompt = Pilih 1, 2, atau 3:
+msg-pair-denied-or-failed = tujuan menolak atau verifikasi gagal
+error-needs-service-ipc = perintah ini memerlukan soket IPC daemon, yang belum tersedia
+msg-inbound-request-created = permintaan pemasangan masuk { $id } dari { $peer }
+msg-inbound-expired = permintaan masuk { $id } kedaluwarsa (tidak ada keputusan diterima)
+msg-handshake-rejections-one = 1 jabat tangan ditolak dalam detik terakhir
+msg-handshake-rejections = { $count } jabat tangan ditolak dalam detik terakhir
+error-ping-connection-failed = koneksi ke rekan gagal
+
+# -- Internal error codes --
+error-internal = galat internal: { $detail }
+error-no-session = rekan sudah dipasangkan tetapi tidak ada sesi aktif
+error-handshake = galat jabat tangan: { $detail }
+error-invalid-params = parameter perintah tidak valid
+error-pair-request-not-implemented = permintaan pemasangan tidak tersedia melalui IPC
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = anjing
+emoji-01 = kucing
+emoji-02 = singa
+emoji-03 = kuda
+emoji-04 = unicorn
+emoji-05 = babi
+emoji-06 = gajah
+emoji-07 = kelinci
+emoji-08 = panda
+emoji-09 = ayam
+emoji-10 = penguin
+emoji-11 = kura-kura
+emoji-12 = ikan
+emoji-13 = gurita
+emoji-14 = kupu-kupu
+emoji-15 = bunga
+emoji-16 = pohon
+emoji-17 = kaktus
+emoji-18 = jamur
+emoji-19 = bola dunia
+emoji-20 = bulan
+emoji-21 = awan
+emoji-22 = api
+emoji-23 = pisang
+emoji-24 = apel
+emoji-25 = stroberi
+emoji-26 = jagung
+emoji-27 = pizza
+emoji-28 = kue
+emoji-29 = hati
+emoji-30 = senyuman
+emoji-31 = robot
+emoji-32 = topi
+emoji-33 = kacamata
+emoji-34 = kunci bengkel
+emoji-35 = santa
+emoji-36 = jempol
+emoji-37 = payung
+emoji-38 = jam pasir
+emoji-39 = jam
+emoji-40 = kado
+emoji-41 = bohlam lampu
+emoji-42 = buku
+emoji-43 = pensil
+emoji-44 = klip kertas
+emoji-45 = gunting
+emoji-46 = gembok
+emoji-47 = kunci
+emoji-48 = palu
+emoji-49 = telepon
+emoji-50 = bendera
+emoji-51 = kereta api
+emoji-52 = sepeda
+emoji-53 = pesawat
+emoji-54 = roket
+emoji-55 = piala
+emoji-56 = bola
+emoji-57 = gitar
+emoji-58 = terompet
+emoji-59 = lonceng
+emoji-60 = jangkar
+emoji-61 = headphone
+emoji-62 = map
+emoji-63 = pin
+
+# -- Status screen --
+status-service-line = layanan: { $state } (v{ $version }, waktu aktif { $uptime }s)
+status-peers-line = rekan: { $paired } dipasangkan, { $online } daring
+status-discovery-line = penemuan: penyiaran { $adv }
+service-status-stopped = layanan: berhenti. Mulai dengan: lptr service run
+service-status-not-responding = layanan: tidak merespons
+msg-wrong-pick = pilihan salah: pemasangan tidak selesai
+msg-request-ended = permintaan { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = tidak ada layanan yang berjalan. Mulai dengan: lptr service run
+error-lost-connection = koneksi ke layanan terputus
+error-protocol = galat protokol: { $detail }
+error-invalid-pick-number = nomor pilihan tidak valid

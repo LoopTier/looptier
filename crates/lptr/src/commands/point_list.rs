@@ -1,20 +1,20 @@
 //! Handler for `lptr point list`.
 
-use lptr::i18n;
+use lptr::i18n::Catalog;
 use lptr_ipc::PointListResult;
 
 /// Print the list of paired Points as a table.
-pub fn print_point_list(result: &PointListResult) {
+pub fn print_point_list(cat: &Catalog, result: &PointListResult) {
     if result.points.is_empty() {
-        println!("{}", i18n::msg_no_paired_points());
+        println!("{}", cat.msg_no_paired_points());
         return;
     }
 
-    let header_point = i18n::header_point();
-    let header_name = i18n::label_name();
-    let header_status = i18n::header_status();
-    let header_network = i18n::header_network();
-    let header_last_seen = i18n::header_last_seen();
+    let header_point = cat.header_point();
+    let header_name = cat.label_name();
+    let header_status = cat.header_status();
+    let header_network = cat.header_network();
+    let header_last_seen = cat.header_last_seen();
 
     let mut w_point = header_point.len();
     let mut w_name = header_name.len();
@@ -26,9 +26,9 @@ pub fn print_point_list(result: &PointListResult) {
         w_point = w_point.max(p.short_id.len());
         w_name = w_name.max(p.name.len());
         let status = if p.online {
-            i18n::status_online()
+            cat.status_online()
         } else {
-            i18n::status_offline()
+            cat.status_offline()
         };
         w_status = w_status.max(status.len());
         w_network = w_network.max(p.network.len());
@@ -42,9 +42,9 @@ pub fn print_point_list(result: &PointListResult) {
 
     for p in &result.points {
         let status = if p.online {
-            i18n::status_online()
+            cat.status_online()
         } else {
-            i18n::status_offline()
+            cat.status_offline()
         };
         println!(
             "{:<w_point$}  {:<w_name$}  {:<w_status$}  {:<w_network$}  {:<w_last_seen$}",

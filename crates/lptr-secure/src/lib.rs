@@ -100,6 +100,17 @@ impl HandshakeOutcome {
     pub fn remote_device_id(&self) -> DeviceId {
         DeviceId::from_public_key(&self.remote_static)
     }
+
+    /// Build an outcome from raw values. Test use only: the caller must
+    /// provide values that are consistent with a real handshake.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_parts(hash: [u8; 32], remote_static: [u8; 32], transport_secret: [u8; 32]) -> Self {
+        Self {
+            hash,
+            remote_static,
+            transport_secret,
+        }
+    }
 }
 
 impl std::fmt::Debug for HandshakeOutcome {

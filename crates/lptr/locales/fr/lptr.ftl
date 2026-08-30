@@ -1,0 +1,195 @@
+# French catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = ID du point
+label-name = Nom
+label-public-key = Clé publique
+label-can-control = Peut contrôler
+label-can-be-controlled = Peut être contrôlé
+label-capabilities = Capacités
+bool-yes = oui
+bool-no = non
+capabilities-none = aucune
+
+# -- Error prefix --
+error-prefix = erreur
+
+# -- Daemon and identity errors --
+error-trust-store = erreur du magasin de confiance : { $detail }
+error-lock-held = une autre instance du service est déjà en cours d'exécution dans ce répertoire de données
+error-io = { $context } : { $detail }
+error-corrupt-identity = le fichier d'identité est corrompu : { $path } : { $detail }
+error-missing-key-with-trust = le fichier de clé est manquant : { $path }. Un fichier de confiance existe, le service ne créera donc pas de nouvelle identité. Restaurez le fichier de clé ou supprimez le fichier de confiance pour repartir à zéro.
+error-loose-permissions = le fichier de clé { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
+error-loose-dir-permissions = le répertoire d'identité { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
+error-identity-exists = le fichier d'identité existe déjà : { $path }
+error-no-identity = aucune identité n'existe. Exécutez `lptr service run` pour en créer une.
+
+# -- Informational messages --
+msg-service-started = service démarré : { $id } ({ $name })
+service-ready = service prêt : { $id }, port { $port }
+error-no-data-dir = impossible de déterminer le répertoire de données
+error-service = erreur de service : { $detail }
+error-unexpected-reply = réponse inattendue
+error-create-runtime = création de l'environnement d'exécution asynchrone : { $detail }
+error-signal-handler = gestionnaire de signal : { $detail }
+error-accept = erreur d'acceptation : { $detail }
+warn-registration-unavailable = { $detail } ; le service réessaiera en arrière-plan
+warn-discovery-unavailable = { $detail } ; la découverte est indisponible pour cette exécution, le service continue sans elle
+
+# -- Discovery output --
+header-point = POINT
+header-address = ADRESSE
+header-port = PORT
+msg-no-points-found = aucun point trouvé
+
+# -- Ping output --
+msg-ping-reply = réponse
+msg-ping-timeout = délai dépassé
+msg-ping-summary = { $sent } sondes envoyées, { $received } reçues
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = RÉSEAU
+header-latency = LATENCE
+msg-no-paths = aucune route
+
+# -- IPC errors --
+error-not-paired = le point cible n'est pas appairé. Exécutez d'abord `lptr pair request <point>`.
+error-prefix-empty = l'argument du point est vide
+error-prefix-too-long = l'argument du point est trop long ({ $len } caractères, maximum { $max })
+error-prefix-too-short = le préfixe du point est trop court ({ $len } caractères, minimum { $min })
+error-prefix-not-base32 = l'argument du point contient des caractères hors de l'alphabet base32
+error-already-pending = une demande d'appairage est déjà en attente
+error-already-paired = la cible est déjà appairée
+error-cooldown-active = délai de sécurité actif : { $remaining } secondes restantes avant la prochaine tentative
+error-request-not-found = demande introuvable : { $id }
+error-wrong-state = la demande { $id } est dans l'état { $state }, { $expected } était attendu
+error-wrong-pick = mauvais choix de vérification. L'appairage n'a pas abouti.
+error-verification-timeout = la fenêtre de vérification a expiré
+error-peer-binding-mismatch = l'identité du pair ne correspond pas à la cible
+error-peer-rejected-ik = le pair a rejeté la connexion. Il a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>` puis envoyez une nouvelle `lptr pair request`.
+error-target-not-found = aucune cible trouvée pour "{ $prefix }" dans le résultat de la découverte
+error-version-mismatch = versions incompatibles : client v{ $client_v }, serveur v{ $server_v }. Redémarrez le service après une mise à niveau.
+error-unknown-command = commande inconnue "{ $cmd }". Le service a peut-être une version plus ancienne. Redémarrez-le après une mise à niveau.
+
+# -- Transport errors --
+error-transport = erreur de transport : { $detail }
+error-transport-daemon-unavailable = le service DNS-SD est indisponible : { $detail }
+error-transport-registration-failed = l'enregistrement DNS-SD a échoué : { $detail }
+error-transport-browse-failed = la recherche DNS-SD a échoué : { $detail }
+error-transport-all-unreachable = toutes les adresses du pair sont inaccessibles
+error-transport-bind-failed = la liaison au port { $port } a échoué : { $detail }
+error-transport-bind-failed-no-port = la liaison a échoué : { $detail }
+error-transport-unknown-network = réseau inconnu "{ $detail }" ; seul "local" est disponible
+error-transport-generic = erreur de transport : { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = demande d'appairage { $id } envoyée à { $target } ({ $secs } s)
+msg-verification-emoji = { $emoji } - { $secs } s
+header-status = STATUT
+header-last-seen = DERNIÈRE ACTIVITÉ
+msg-no-paired-points = aucun point appairé
+msg-no-access-requests = aucune demande en attente
+status-online = en ligne
+status-offline = hors ligne
+msg-pair-complete = appairé avec { $peer }
+msg-pair-failed = l'appairage a échoué : { $detail }
+msg-pair-pending = demande { $id } : en attente de la cible ({ $secs } s)
+msg-point-removed = point supprimé
+msg-pick-prompt = Choisissez 1, 2 ou 3 :
+msg-pair-denied-or-failed = la cible a refusé, ou la vérification a échoué
+error-needs-service-ipc = cette commande nécessite le socket IPC du service, qui n'est pas encore disponible
+msg-inbound-request-created = demande d'appairage entrante { $id } de { $peer }
+msg-inbound-expired = la demande entrante { $id } a expiré (aucune décision reçue)
+msg-handshake-rejections-one = 1 négociation rejetée au cours de la dernière seconde
+msg-handshake-rejections = { $count } négociations rejetées au cours de la dernière seconde
+error-ping-connection-failed = la connexion au pair a échoué
+
+# -- Internal error codes --
+error-internal = erreur interne : { $detail }
+error-no-session = le pair est appairé mais aucune session n'est active
+error-handshake = erreur de négociation : { $detail }
+error-invalid-params = paramètres de commande invalides
+error-pair-request-not-implemented = la demande d'appairage n'est pas disponible via IPC
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = chien
+emoji-01 = chat
+emoji-02 = lion
+emoji-03 = cheval
+emoji-04 = licorne
+emoji-05 = cochon
+emoji-06 = éléphant
+emoji-07 = lapin
+emoji-08 = panda
+emoji-09 = coq
+emoji-10 = manchot
+emoji-11 = tortue
+emoji-12 = poisson
+emoji-13 = poulpe
+emoji-14 = papillon
+emoji-15 = fleur
+emoji-16 = arbre
+emoji-17 = cactus
+emoji-18 = champignon
+emoji-19 = globe
+emoji-20 = lune
+emoji-21 = nuage
+emoji-22 = feu
+emoji-23 = banane
+emoji-24 = pomme
+emoji-25 = fraise
+emoji-26 = maïs
+emoji-27 = pizza
+emoji-28 = gâteau
+emoji-29 = cœur
+emoji-30 = sourire
+emoji-31 = robot
+emoji-32 = chapeau
+emoji-33 = lunettes
+emoji-34 = clé à molette
+emoji-35 = père noël
+emoji-36 = pouce en l’air
+emoji-37 = parapluie
+emoji-38 = sablier
+emoji-39 = réveil
+emoji-40 = cadeau
+emoji-41 = ampoule
+emoji-42 = livre
+emoji-43 = crayon
+emoji-44 = trombone
+emoji-45 = ciseaux
+emoji-46 = cadenas
+emoji-47 = clé
+emoji-48 = marteau
+emoji-49 = téléphone
+emoji-50 = drapeau
+emoji-51 = train
+emoji-52 = vélo
+emoji-53 = avion
+emoji-54 = fusée
+emoji-55 = trophée
+emoji-56 = ballon
+emoji-57 = guitare
+emoji-58 = trompette
+emoji-59 = cloche
+emoji-60 = ancre
+emoji-61 = casque audio
+emoji-62 = dossier
+emoji-63 = punaise
+
+# -- Status screen --
+status-service-line = service : { $state } (v{ $version }, durée de fonctionnement { $uptime } s)
+status-peers-line = pairs : { $paired } appairés, { $online } en ligne
+status-discovery-line = découverte : annonce { $adv }
+service-status-stopped = service : arrêté. Démarrez avec : lptr service run
+service-status-not-responding = service : ne répond pas
+msg-wrong-pick = mauvais choix : l'appairage n'a pas abouti
+msg-request-ended = demande { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = aucun service n'est en cours d'exécution. Démarrez-le avec : lptr service run
+error-lost-connection = la connexion au service a été perdue
+error-protocol = erreur de protocole : { $detail }
+error-invalid-pick-number = numéro de choix invalide

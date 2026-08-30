@@ -1,0 +1,195 @@
+# Korean catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = 포인트 ID
+label-name = 이름
+label-public-key = 공개 키
+label-can-control = 제어 가능
+label-can-be-controlled = 제어될 수 있음
+label-capabilities = 기능
+bool-yes = 예
+bool-no = 아니요
+capabilities-none = 없음
+
+# -- Error prefix --
+error-prefix = 오류
+
+# -- Daemon and identity errors --
+error-trust-store = 신뢰 저장소 오류: { $detail }
+error-lock-held = 이 데이터 디렉터리에서 다른 서비스 인스턴스가 이미 실행 중입니다
+error-io = { $context }: { $detail }
+error-corrupt-identity = ID 파일이 손상되었습니다: { $path }: { $detail }
+error-missing-key-with-trust = 키 파일을 찾을 수 없습니다: { $path }. 신뢰 파일이 존재하므로 서비스는 새 ID를 생성하지 않습니다. 키 파일을 복원하거나 신뢰 파일을 삭제한 후 다시 시작하세요.
+error-loose-permissions = 키 파일 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
+error-loose-dir-permissions = ID 디렉터리 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
+error-identity-exists = ID 파일이 이미 존재합니다: { $path }
+error-no-identity = ID가 없습니다. `lptr service run`을 실행하여 생성하세요.
+
+# -- Informational messages --
+msg-service-started = 서비스가 시작되었습니다: { $id } ({ $name })
+service-ready = 서비스 준비 완료: { $id }, 포트 { $port }
+error-no-data-dir = 데이터 디렉터리를 확인할 수 없습니다
+error-service = 서비스 오류: { $detail }
+error-unexpected-reply = 예상치 못한 응답
+error-create-runtime = 비동기 런타임 생성: { $detail }
+error-signal-handler = 시그널 핸들러: { $detail }
+error-accept = 연결 수락 중 오류가 발생했습니다: { $detail }
+warn-registration-unavailable = { $detail }. 서비스가 백그라운드에서 재시도합니다
+warn-discovery-unavailable = { $detail }. 이번 실행에서는 검색 기능을 사용할 수 없습니다. 서비스는 검색 기능 없이 계속 실행됩니다
+
+# -- Discovery output --
+header-point = 포인트
+header-address = 주소
+header-port = 포트
+msg-no-points-found = 포인트를 찾을 수 없습니다
+
+# -- Ping output --
+msg-ping-reply = 응답
+msg-ping-timeout = 시간 초과
+msg-ping-summary = 전송 { $sent }개, 수신 { $received }개
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = 네트워크
+header-latency = 지연 시간
+msg-no-paths = 경로가 없습니다
+
+# -- IPC errors --
+error-not-paired = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr pair request <point>`를 실행하세요.
+error-prefix-empty = 포인트 인수가 비어 있습니다
+error-prefix-too-long = 포인트 인수가 너무 깁니다 ({ $len }자, 최대 { $max })
+error-prefix-too-short = 포인트 접두사가 너무 짧습니다 ({ $len }자, 최소 { $min })
+error-prefix-not-base32 = 포인트 인수에 base32 알파벳 이외의 문자가 포함되어 있습니다
+error-already-pending = 페어링 요청이 이미 대기 중입니다
+error-already-paired = 대상이 이미 페어링되어 있습니다
+error-cooldown-active = 대기 시간이 진행 중입니다: 다음 시도까지 { $remaining }초 남음
+error-request-not-found = 요청을 찾을 수 없습니다: { $id }
+error-wrong-state = 요청 { $id }의 상태가 { $state }입니다 (예상 상태: { $expected })
+error-wrong-pick = 검증 중 잘못된 선택입니다. 페어링이 완료되지 않았습니다.
+error-verification-timeout = 검증 시간이 만료되었습니다
+error-peer-binding-mismatch = 상대방의 ID가 대상과 일치하지 않습니다
+error-peer-rejected-ik = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
+error-target-not-found = 검색 결과에서 "{ $prefix }"와 일치하는 대상을 찾을 수 없습니다
+error-version-mismatch = 버전이 일치하지 않습니다: 클라이언트 v{ $client_v }, 서버 v{ $server_v }. 업그레이드 후 서비스를 다시 시작하세요.
+error-unknown-command = 알 수 없는 명령 "{ $cmd }"입니다. 서비스가 이전 버전일 수 있습니다. 업그레이드 후 다시 시작하세요.
+
+# -- Transport errors --
+error-transport = 전송 오류: { $detail }
+error-transport-daemon-unavailable = DNS-SD 데몬을 사용할 수 없습니다: { $detail }
+error-transport-registration-failed = DNS-SD 등록에 실패했습니다: { $detail }
+error-transport-browse-failed = DNS-SD 검색에 실패했습니다: { $detail }
+error-transport-all-unreachable = 상대방의 모든 주소에 연결할 수 없습니다
+error-transport-bind-failed = 포트 { $port }에 바인딩하지 못했습니다: { $detail }
+error-transport-bind-failed-no-port = 바인딩하지 못했습니다: { $detail }
+error-transport-unknown-network = 알 수 없는 네트워크 "{ $detail }"입니다. 현재 "local"만 사용할 수 있습니다
+error-transport-generic = 전송 오류: { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = 페어링 요청 { $id }을(를) { $target }에 전송했습니다 ({ $secs }초)
+msg-verification-emoji = { $emoji } - { $secs }초
+header-status = 상태
+header-last-seen = 마지막 접속
+msg-no-paired-points = 페어링된 포인트가 없습니다
+msg-no-access-requests = 대기 중인 요청이 없습니다
+status-online = 온라인
+status-offline = 오프라인
+msg-pair-complete = { $peer }와(과) 페어링되었습니다
+msg-pair-failed = 페어링에 실패했습니다: { $detail }
+msg-pair-pending = 요청 { $id }: 대상의 응답을 기다리는 중 ({ $secs }초)
+msg-point-removed = 포인트가 제거되었습니다
+msg-pick-prompt = 1, 2, 3 중에서 선택하세요:
+msg-pair-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
+error-needs-service-ipc = 이 명령에는 서비스의 IPC 소켓이 필요하지만 아직 사용할 수 없습니다
+msg-inbound-request-created = { $peer }(으)로부터 수신 페어링 요청 { $id }
+msg-inbound-expired = 수신 요청 { $id }이(가) 만료되었습니다 (결정을 받지 못함)
+msg-handshake-rejections-one = 지난 1초 동안 핸드셰이크 1건이 거부되었습니다
+msg-handshake-rejections = 지난 1초 동안 핸드셰이크 { $count }건이 거부되었습니다
+error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
+
+# -- Internal error codes --
+error-internal = 내부 오류: { $detail }
+error-no-session = 상대방은 페어링되어 있지만 활성 세션이 없습니다
+error-handshake = 핸드셰이크 오류: { $detail }
+error-invalid-params = 명령 매개변수가 유효하지 않습니다
+error-pair-request-not-implemented = 페어링 요청은 IPC를 통해 사용할 수 없습니다
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = 개
+emoji-01 = 고양이
+emoji-02 = 사자
+emoji-03 = 말
+emoji-04 = 유니콘
+emoji-05 = 돼지
+emoji-06 = 코끼리
+emoji-07 = 토끼
+emoji-08 = 판다
+emoji-09 = 수탉
+emoji-10 = 펭귄
+emoji-11 = 거북이
+emoji-12 = 물고기
+emoji-13 = 문어
+emoji-14 = 나비
+emoji-15 = 꽃
+emoji-16 = 나무
+emoji-17 = 선인장
+emoji-18 = 버섯
+emoji-19 = 지구본
+emoji-20 = 달
+emoji-21 = 구름
+emoji-22 = 불
+emoji-23 = 바나나
+emoji-24 = 사과
+emoji-25 = 딸기
+emoji-26 = 옥수수
+emoji-27 = 피자
+emoji-28 = 케이크
+emoji-29 = 하트
+emoji-30 = 스마일
+emoji-31 = 로봇
+emoji-32 = 모자
+emoji-33 = 안경
+emoji-34 = 렌치
+emoji-35 = 산타
+emoji-36 = 엄지척
+emoji-37 = 우산
+emoji-38 = 모래시계
+emoji-39 = 시계
+emoji-40 = 선물
+emoji-41 = 전구
+emoji-42 = 책
+emoji-43 = 연필
+emoji-44 = 클립
+emoji-45 = 가위
+emoji-46 = 자물쇠
+emoji-47 = 열쇠
+emoji-48 = 망치
+emoji-49 = 전화기
+emoji-50 = 깃발
+emoji-51 = 기차
+emoji-52 = 자전거
+emoji-53 = 비행기
+emoji-54 = 로켓
+emoji-55 = 트로피
+emoji-56 = 공
+emoji-57 = 기타
+emoji-58 = 트럼펫
+emoji-59 = 종
+emoji-60 = 닻
+emoji-61 = 헤드폰
+emoji-62 = 폴더
+emoji-63 = 압정
+
+# -- Status screen --
+status-service-line = 서비스: { $state } (v{ $version }, 가동 시간 { $uptime }초)
+status-peers-line = 상대방: { $paired }개 페어링됨, { $online }개 온라인
+status-discovery-line = 검색: 광고 중 { $adv }
+service-status-stopped = 서비스: 중지됨. 실행: lptr service run
+service-status-not-responding = 서비스: 응답 없음
+msg-wrong-pick = 잘못된 선택: 페어링이 완료되지 않았습니다
+msg-request-ended = 요청 { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = 서비스가 실행되고 있지 않습니다. 실행: lptr service run
+error-lost-connection = 서비스와의 연결이 끊어졌습니다
+error-protocol = 프로토콜 오류: { $detail }
+error-invalid-pick-number = 선택 번호가 유효하지 않습니다

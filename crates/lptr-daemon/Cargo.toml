@@ -6,12 +6,26 @@ rust-version.workspace = true
 license.workspace = true
 description = "LoopTier service daemon: startup, IPC server, request routing."
 
+[features]
+test-util = []
+
 [lints]
 workspace = true
 
 [dependencies]
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
+lptr-secure = { path = "../lptr-secure" }
 lptr-transport = { path = "../lptr-transport" }
 lptr-trust = { path = "../lptr-trust" }
+zeroize = "1.9.0"
+serde = { workspace = true }
 thiserror = { workspace = true }
+tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "sync", "signal"] }
+tracing = "0.1"
+
+[dev-dependencies]
+libc = "0.2"
+lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full", "test-util"] }

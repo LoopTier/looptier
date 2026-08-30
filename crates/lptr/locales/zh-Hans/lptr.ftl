@@ -1,0 +1,195 @@
+# Simplified Chinese catalog for LoopTier CLI. Mirrors en/lptr.ftl key for key.
+
+# -- Field labels --
+label-point-id = 节点 ID
+label-name = 名称
+label-public-key = 公钥
+label-can-control = 可控制
+label-can-be-controlled = 可被控制
+label-capabilities = 功能
+bool-yes = 是
+bool-no = 否
+capabilities-none = 无
+
+# -- Error prefix --
+error-prefix = 错误
+
+# -- Daemon and identity errors --
+error-trust-store = 信任存储库错误: { $detail }
+error-lock-held = 此数据目录中已有另一个服务实例正在运行
+error-io = { $context }: { $detail }
+error-corrupt-identity = 身份文件已损坏: { $path }: { $detail }
+error-missing-key-with-trust = 找不到密钥文件: { $path }。信任文件已存在，因此服务不会创建新的身份。请恢复密钥文件，或删除信任文件以重新开始。
+error-loose-permissions = 密钥文件 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
+error-loose-dir-permissions = 身份目录 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
+error-identity-exists = 身份文件已存在: { $path }
+error-no-identity = 没有身份。请执行 `lptr service run` 来创建一个。
+
+# -- Informational messages --
+msg-service-started = 服务已启动: { $id }（{ $name }）
+service-ready = 服务就绪: { $id }，端口 { $port }
+error-no-data-dir = 无法确定数据目录
+error-service = 服务错误: { $detail }
+error-unexpected-reply = 意外的响应
+error-create-runtime = 创建异步运行时: { $detail }
+error-signal-handler = 信号处理程序: { $detail }
+error-accept = 接受连接时发生错误: { $detail }
+warn-registration-unavailable = { $detail }；服务将在后台重试
+warn-discovery-unavailable = { $detail }；本次运行无法使用发现功能，服务将在没有发现功能的情况下继续运行
+
+# -- Discovery output --
+header-point = 节点
+header-address = 地址
+header-port = 端口
+msg-no-points-found = 未找到任何节点
+
+# -- Ping output --
+msg-ping-reply = 响应
+msg-ping-timeout = 超时
+msg-ping-summary = 已发送 { $sent } 个探测，已收到 { $received } 个
+msg-ping-rtt-label = rtt
+
+# -- Paths output --
+header-network = 网络
+header-latency = 延迟
+msg-no-paths = 没有路径
+
+# -- IPC errors --
+error-not-paired = 目标节点尚未配对。请先执行 `lptr pair request <point>`。
+error-prefix-empty = 节点参数为空
+error-prefix-too-long = 节点参数过长（{ $len } 个字符，上限为 { $max }）
+error-prefix-too-short = 节点前缀过短（{ $len } 个字符，下限为 { $min }）
+error-prefix-not-base32 = 节点参数包含 base32 字母表以外的字符
+error-already-pending = 已有一个配对请求正在等待中
+error-already-paired = 目标已配对
+error-cooldown-active = 冷却时间仍在进行: 距离下次尝试还剩 { $remaining } 秒
+error-request-not-found = 找不到请求: { $id }
+error-wrong-state = 请求 { $id } 当前状态为 { $state }，预期状态为 { $expected }
+error-wrong-pick = 验证时选择错误。配对未完成。
+error-verification-timeout = 验证时间已过期
+error-peer-binding-mismatch = 对方的身份与目标不符
+error-peer-rejected-ik = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr pair request`。
+error-target-not-found = 在发现结果中找不到符合“{ $prefix }”的目标
+error-version-mismatch = 版本不匹配: 客户端 v{ $client_v }，服务器 v{ $server_v }。请在升级后重新启动服务。
+error-unknown-command = 未知命令“{ $cmd }”。服务可能是较旧的版本。请在升级后重新启动它。
+
+# -- Transport errors --
+error-transport = 传输错误: { $detail }
+error-transport-daemon-unavailable = DNS-SD 服务不可用: { $detail }
+error-transport-registration-failed = DNS-SD 注册失败: { $detail }
+error-transport-browse-failed = DNS-SD 浏览失败: { $detail }
+error-transport-all-unreachable = 对方的所有地址均无法访问
+error-transport-bind-failed = 绑定到端口 { $port } 失败: { $detail }
+error-transport-bind-failed-no-port = 绑定失败: { $detail }
+error-transport-unknown-network = 未知网络“{ $detail }”；目前仅支持“local”
+error-transport-generic = 传输错误: { $detail }
+
+# -- Pairing messages --
+msg-pair-request-created = 配对请求 { $id } 已发送至 { $target }（{ $secs } 秒）
+msg-verification-emoji = { $emoji } - { $secs } 秒
+header-status = 状态
+header-last-seen = 最后上线
+msg-no-paired-points = 没有已配对的节点
+msg-no-access-requests = 没有待处理的请求
+status-online = 在线
+status-offline = 离线
+msg-pair-complete = 已与 { $peer } 配对
+msg-pair-failed = 配对失败: { $detail }
+msg-pair-pending = 请求 { $id }: 正在等待目标响应（{ $secs } 秒）
+msg-point-removed = 节点已移除
+msg-pick-prompt = 请选择 1、2 或 3:
+msg-pair-denied-or-failed = 目标拒绝了请求，或验证失败
+error-needs-service-ipc = 此命令需要服务的 IPC 套接字，但目前尚不可用
+msg-inbound-request-created = 收到来自 { $peer } 的入站配对请求 { $id }
+msg-inbound-expired = 入站请求 { $id } 已过期（未收到决定）
+msg-handshake-rejections-one = 上一秒有 1 次握手遭拒绝
+msg-handshake-rejections = 上一秒有 { $count } 次握手遭拒绝
+error-ping-connection-failed = 连接到对方失败
+
+# -- Internal error codes --
+error-internal = 内部错误: { $detail }
+error-no-session = 对方已配对，但没有活动的会话
+error-handshake = 握手错误: { $detail }
+error-invalid-params = 命令参数无效
+error-pair-request-not-implemented = 无法通过 IPC 使用配对请求
+
+# -- SAS emoji names (64 entries, protocol v1) --
+emoji-00 = 狗
+emoji-01 = 猫
+emoji-02 = 狮子
+emoji-03 = 马
+emoji-04 = 独角兽
+emoji-05 = 猪
+emoji-06 = 大象
+emoji-07 = 兔子
+emoji-08 = 熊猫
+emoji-09 = 公鸡
+emoji-10 = 企鹅
+emoji-11 = 乌龟
+emoji-12 = 鱼
+emoji-13 = 章鱼
+emoji-14 = 蝴蝶
+emoji-15 = 花
+emoji-16 = 树
+emoji-17 = 仙人掌
+emoji-18 = 蘑菇
+emoji-19 = 地球
+emoji-20 = 月亮
+emoji-21 = 云
+emoji-22 = 火
+emoji-23 = 香蕉
+emoji-24 = 苹果
+emoji-25 = 草莓
+emoji-26 = 玉米
+emoji-27 = 披萨
+emoji-28 = 蛋糕
+emoji-29 = 心
+emoji-30 = 笑脸
+emoji-31 = 机器人
+emoji-32 = 帽子
+emoji-33 = 眼镜
+emoji-34 = 扳手
+emoji-35 = 圣诞老人
+emoji-36 = 赞
+emoji-37 = 伞
+emoji-38 = 沙漏
+emoji-39 = 时钟
+emoji-40 = 礼物
+emoji-41 = 灯泡
+emoji-42 = 书
+emoji-43 = 铅笔
+emoji-44 = 回形针
+emoji-45 = 剪刀
+emoji-46 = 锁
+emoji-47 = 钥匙
+emoji-48 = 锤子
+emoji-49 = 电话
+emoji-50 = 旗帜
+emoji-51 = 火车
+emoji-52 = 自行车
+emoji-53 = 飞机
+emoji-54 = 火箭
+emoji-55 = 奖杯
+emoji-56 = 球
+emoji-57 = 吉他
+emoji-58 = 喇叭
+emoji-59 = 铃铛
+emoji-60 = 锚
+emoji-61 = 耳机
+emoji-62 = 文件夹
+emoji-63 = 图钉
+
+# -- Status screen --
+status-service-line = 服务: { $state }（v{ $version }，运行时间 { $uptime } 秒）
+status-peers-line = 对方: 已配对 { $paired }，在线 { $online }
+status-discovery-line = 发现: 正在广播 { $adv }
+service-status-stopped = 服务: 已停止。请执行: lptr service run
+service-status-not-responding = 服务: 无响应
+msg-wrong-pick = 选择错误: 配对未完成
+msg-request-ended = 请求 { $id } { $state }
+
+# -- Client connector errors --
+error-no-service = 没有服务正在运行。请执行: lptr service run
+error-lost-connection = 与服务的连接已断开
+error-protocol = 协议错误: { $detail }
+error-invalid-pick-number = 选择编号无效

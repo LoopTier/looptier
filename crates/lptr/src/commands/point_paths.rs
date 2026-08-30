@@ -1,22 +1,18 @@
 //! Handler for `lptr point paths`.
 
-use lptr::i18n::{self, MessageCatalog};
+use lptr::i18n::Catalog;
 use lptr_ipc::PathsResult;
 use std::fmt::Write;
 
 /// Print the paths table.
-///
-/// Uses the English catalog.
-pub fn print_paths(result: &PathsResult) {
-    print!("{}", format_paths(i18n::english(), result));
+pub fn print_paths(cat: &Catalog, result: &PathsResult) {
+    print!("{}", format_paths(cat, result));
 }
 
 /// Format the paths table as a displayable string.
 ///
 /// Each path produces one row. The active path is marked with `*`.
-/// The caller supplies the catalog so that the function is safe for
-/// concurrent use without a global lock.
-pub fn format_paths(cat: &dyn MessageCatalog, result: &PathsResult) -> String {
+pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
     let mut buf = String::new();
 
     if result.paths.is_empty() {
@@ -47,7 +43,6 @@ pub fn format_paths(cat: &dyn MessageCatalog, result: &PathsResult) -> String {
         lat_strings.push(lat_str);
     }
 
-    // Header row with space for the active marker.
     let _ = writeln!(
         buf,
         "  {:<w_net$}  {:<w_addr$}  {:<w_port$}  {:<w_lat$}",

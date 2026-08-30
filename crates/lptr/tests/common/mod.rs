@@ -12,7 +12,11 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     cmd
 }
 
-/// A running `lptr service run` process. Kills the child on drop.
+/// A running `lptr service run` process with RAII cleanup.
+///
+/// The child process is killed and reaped on every exit path, including
+/// assertion panics in tests. Drop sends SIGTERM for a clean shutdown,
+/// waits up to 2 seconds, then sends SIGKILL as a fallback.
 #[allow(dead_code)]
 pub struct ServiceProcess {
     child: Child,
@@ -61,6 +65,7 @@ impl ServiceProcess {
     /// service does not print the ready line within 15 seconds. Both stdout
     /// and stderr are captured in background threads and available via
     /// `captured_stdout` and `captured_stderr`.
+    #[allow(dead_code)]
     pub fn start(data_dir: &std::path::Path) -> Self {
         Self::start_inner(data_dir, &[])
     }
@@ -111,8 +116,6 @@ impl ServiceProcess {
                         if let Ok(mut buf) = stdout_lines_clone.lock() {
                             buf.push(l.clone());
                         }
-                        // The channel may disconnect after the ready line is
-                        // found. Keep buffering, but stop sending.
                         let _ = tx.send(l);
                     }
                     Err(_) => break,
@@ -128,11 +131,11 @@ impl ServiceProcess {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("service did not print ready line within {timeout:?}");
             }
             match rx.recv_timeout(remaining) {
                 Ok(line) if line.contains("service ready:") => {
-                    // Parse port from "service ready: <id> port <port>".
                     if let Some(port_str) = line.rsplit("port ").next() {
                         port = port_str
                             .trim()
@@ -144,10 +147,12 @@ impl ServiceProcess {
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     panic!("service did not print ready line within {timeout:?}");
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = child.kill();
+                    let _ = child.wait();
                     panic!("service stdout closed before ready line");
                 }
             }
@@ -184,10 +189,64 @@ impl ServiceProcess {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
+
+    /// Return the child process ID.
+    #[allow(dead_code)]
+    pub fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+
+    /// Wait for the child to exit within the given timeout.
+    ///
+    /// Returns `Some(status)` when the child exits, or `None` on timeout.
+    #[allow(dead_code)]
+    pub fn wait(&mut self, timeout: std::time::Duration) -> Option<std::process::ExitStatus> {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 impl Drop for ServiceProcess {
     fn drop(&mut self) {
+        // Check whether the process already exited before sending a
+        // signal. This avoids killing a reused PID.
+        match self.child.try_wait() {
+            Ok(Some(_)) => return, // already exited
+            Err(_) => return,      // cannot determine state
+            Ok(None) => {}         // still running, continue to signal
+        }
+
+        let pid = self.child.id() as i32;
+        // Send SIGTERM for a clean shutdown.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        // Wait up to 2 seconds for the process to exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        // SIGKILL as a fallback.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

@@ -2,26 +2,25 @@
 //!
 //! The daemon loads or creates the device identity at startup, starts the
 //! local TCP listener, registers the DNS-SD advertisement, and handles IPC
-//! requests. The full daemon (Unix socket IPC server, signal handling) comes
-//! with a later feature.
+//! requests over a Unix domain socket.
 
-use lptr_identity::DeviceId;
-use lptr_identity::device_id::MIN_PREFIX_LEN;
+pub mod ipc_server;
+pub mod router;
+
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
 };
 use lptr_ipc::{
-    AccessRequestInfo, AccessRequestsList, DiscoverResult, DiscoveredPointInfo, IpcErrorKind,
-    IpcReply, IpcRequest, PairEndedInfo, PairStatusInfo, PairedPointInfo, PointListResult,
-    SelfInfo, TransportErrorInfo, TransportErrorKind,
+    IpcError, SelfInfo, ServiceInfoResult, StatusDiscovery, StatusPeers, StatusPoint, StatusResult,
+    StatusService, TransportErrorInfo, TransportErrorKind,
 };
 use lptr_transport::TransportError;
-use lptr_trust::pairing::{Direction, PairingManager};
+use lptr_trust::pairing::PairingManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::Instant;
 
 // Re-export KeyStoreError so the CLI can match on error variants.
 pub use lptr_identity::keystore::KeyStoreError as IdentityError;
@@ -46,10 +45,25 @@ pub enum DaemonError {
     /// A trust store error.
     #[error("{0}")]
     Trust(#[from] lptr_trust::TrustError),
+
+    /// The service lock is held by another instance.
+    #[error("another service instance is running in this data directory")]
+    LockHeld,
+
+    /// An I/O error during startup.
+    #[error("{context}: {source}")]
+    Io {
+        /// What the operation tried to do.
+        context: String,
+        /// The underlying I/O error.
+        source: std::io::Error,
+    },
 }
 
-/// The running daemon state. In the walking skeleton, the daemon holds the
-/// identity and answers IPC requests in-process.
+/// The running daemon state.
+///
+/// The daemon holds the identity, the trust store, the pairing manager,
+/// the session table, and the service-level state needed by IPC handlers.
 pub struct Daemon {
     identity: DeviceIdentity,
     /// The shared trust store.
@@ -58,6 +72,12 @@ pub struct Daemon {
     pairing_manager: Arc<Mutex<PairingManager>>,
     /// The shared failure counter.
     failure_counter: Arc<Mutex<FailureCounter>>,
+    /// The session table for live secure-channel sessions.
+    sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
+    /// The time the service started.
+    started_at: Instant,
+    /// Whether discovery advertising is active.
+    advertising: Arc<Mutex<bool>>,
 }
 
 impl Daemon {
@@ -88,11 +108,18 @@ impl Daemon {
             Arc::clone(&failure_counter),
         )));
 
+        let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
+            identity.device_id().clone(),
+        )));
+
         Ok(Self {
             identity,
             trust_store,
             pairing_manager,
             failure_counter,
+            sessions,
+            started_at: Instant::now(),
+            advertising: Arc::new(Mutex::new(false)),
         })
     }
 
@@ -112,293 +139,20 @@ impl Daemon {
                     Arc::clone(&trust_store),
                     Arc::clone(&failure_counter),
                 )));
+                let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
+                    identity.device_id().clone(),
+                )));
                 Ok(Some(Self {
                     identity,
                     trust_store,
                     pairing_manager,
                     failure_counter,
+                    sessions,
+                    started_at: Instant::now(),
+                    advertising: Arc::new(Mutex::new(false)),
                 }))
             }
             None => Ok(None),
-        }
-    }
-
-    /// Handle an IPC request and return a reply.
-    pub fn handle(&self, request: &IpcRequest) -> IpcReply {
-        match request {
-            IpcRequest::GetSelf => IpcReply::SelfInfo(self.self_info()),
-            IpcRequest::Discover { network } => self.handle_discover(network),
-            IpcRequest::Ping { point } => self.handle_ping(point),
-            IpcRequest::Paths { point } => self.handle_paths(point),
-            IpcRequest::PairRequest { point: _ } => {
-                // The full pair request flow requires async network I/O.
-                // The real flow is driven by the CLI process via
-                // `cmd_pair_request`. The in-process IPC path cannot
-                // drive it.
-                IpcReply::Error(
-                    "the pair request flow runs through the CLI; use `lptr pair request`"
-                        .to_string(),
-                )
-            }
-            IpcRequest::PairStatus { id } => self.handle_pair_status(id.as_deref()),
-            IpcRequest::PairCancel { id } => self.handle_pair_cancel(id),
-            IpcRequest::AccessRequests => self.handle_access_requests(),
-            IpcRequest::AccessAllow { id } => self.handle_access_allow(id),
-            IpcRequest::AccessDeny { id } => self.handle_access_deny(id),
-            IpcRequest::AccessPick { id, pick } => self.handle_access_pick(id, *pick),
-            IpcRequest::PointList => self.handle_point_list(),
-            IpcRequest::PointRemove { point } => self.handle_point_remove(point),
-        }
-    }
-
-    /// Handle a discover request.
-    ///
-    /// This method blocks the calling thread for the browse window duration.
-    /// The async wrapper belongs to a later feature.
-    fn handle_discover(&self, network: &str) -> IpcReply {
-        if network != "local" {
-            return IpcReply::TransportError(transport_error_to_info(
-                &TransportError::UnknownNetwork {
-                    name: network.to_string(),
-                },
-            ));
-        }
-
-        let browse_duration = Duration::from_secs(lptr_transport::BROWSE_WINDOW_SECS);
-        match lptr_transport::dnssd::browse_once(self.identity.device_id(), browse_duration) {
-            Ok(points) => {
-                let paired = self.paired_ids();
-                let infos: Vec<DiscoveredPointInfo> = points
-                    .into_iter()
-                    .filter(|p| p.target_capable)
-                    .filter(|p| filter_paired(&p.device_id, &paired))
-                    .map(|p| {
-                        let ordered = lptr_transport::local::order_addresses(&p.addrs);
-                        DiscoveredPointInfo {
-                            device_id: p.device_id.full(),
-                            short_id: p.device_id.short(),
-                            addrs: ordered.iter().map(|a| a.to_string()).collect(),
-                            port: p.port,
-                            target_capable: p.target_capable,
-                        }
-                    })
-                    .collect();
-                IpcReply::DiscoverResult(DiscoverResult { points: infos })
-            }
-            Err(e) => IpcReply::TransportError(transport_error_to_info(&e)),
-        }
-    }
-
-    /// Handle a ping request.
-    ///
-    /// Validates the prefix argument. Returns an error when the target is not
-    /// paired.
-    fn handle_ping(&self, point: &str) -> IpcReply {
-        if let Some(err_kind) = validate_point_prefix(point) {
-            return IpcReply::IpcError(err_kind);
-        }
-
-        // Check if the target is paired.
-        if let Ok(ts) = self.trust_store.lock() {
-            let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
-            if DeviceId::resolve_prefix(point, &known).is_ok() {
-                // The peer is paired but no live session exists yet. The
-                // full ping flow requires the session infrastructure.
-                return IpcReply::Error(
-                    "the peer is paired but no session is active yet".to_string(),
-                );
-            }
-        }
-
-        IpcReply::IpcError(IpcErrorKind::NotPaired)
-    }
-
-    /// Handle a paths request.
-    fn handle_paths(&self, point: &str) -> IpcReply {
-        if let Some(err_kind) = validate_point_prefix(point) {
-            return IpcReply::IpcError(err_kind);
-        }
-
-        IpcReply::IpcError(IpcErrorKind::NotPaired)
-    }
-
-    /// Handle `pair status`.
-    fn handle_pair_status(&self, id: Option<&str>) -> IpcReply {
-        let mgr = match self.pairing_manager.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        let req = match id {
-            Some(rid) => mgr.find(rid),
-            None => mgr.current_or_recent(),
-        };
-
-        match req {
-            Some(r) => IpcReply::PairStatusResult(PairStatusInfo {
-                id: r.id_hex(),
-                peer_short_id: r.peer.short(),
-                peer_name: r.claimed_name.clone(),
-                state: r.state.to_string(),
-                remaining_secs: r.remaining().as_secs(),
-                direction: match r.direction {
-                    Direction::Outbound => "outbound".to_string(),
-                    Direction::Inbound => "inbound".to_string(),
-                },
-            }),
-            None => IpcReply::IpcError(IpcErrorKind::RequestNotFound {
-                id: id.unwrap_or("").to_string(),
-            }),
-        }
-    }
-
-    /// Handle `pair cancel`.
-    fn handle_pair_cancel(&self, id: &str) -> IpcReply {
-        let mut mgr = match self.pairing_manager.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        match mgr.cancel(id) {
-            Ok(_dir) => IpcReply::PairEnded(PairEndedInfo {
-                id: id.to_string(),
-                state: "cancelled".to_string(),
-            }),
-            Err(e) => trust_error_to_ipc(e),
-        }
-    }
-
-    /// Handle `access requests`.
-    fn handle_access_requests(&self) -> IpcReply {
-        let mgr = match self.pairing_manager.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        let requests: Vec<AccessRequestInfo> = mgr
-            .inbound_requests()
-            .iter()
-            .map(|r| AccessRequestInfo {
-                id: r.id_hex(),
-                peer_short_id: r.peer.short(),
-                peer_name: r.claimed_name.clone(),
-                remaining_secs: r.remaining().as_secs(),
-            })
-            .collect();
-
-        IpcReply::AccessRequestsList(AccessRequestsList { requests })
-    }
-
-    /// Handle `access allow`.
-    ///
-    /// The in-process IPC path cannot independently complete a pairing
-    /// because it has no wire flow to send `verify_result`. The daemon
-    /// IPC feature will drive the same wire flow as `run_responder`.
-    /// Until then, this handler returns the walking-skeleton error.
-    fn handle_access_allow(&self, _id: &str) -> IpcReply {
-        IpcReply::Error(
-            "access allow needs the daemon IPC socket to drive the wire flow".to_string(),
-        )
-    }
-
-    /// Handle `access deny`.
-    fn handle_access_deny(&self, id: &str) -> IpcReply {
-        let mut mgr = match self.pairing_manager.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        match mgr.deny(id) {
-            Ok(()) => IpcReply::PairEnded(PairEndedInfo {
-                id: id.to_string(),
-                state: "denied".to_string(),
-            }),
-            Err(e) => trust_error_to_ipc(e),
-        }
-    }
-
-    /// Handle `access pick`.
-    ///
-    /// The in-process IPC path cannot independently complete a pairing
-    /// because it has no wire flow to send `verify_result`. The daemon
-    /// IPC feature will drive the same wire flow as `run_responder`.
-    /// Until then, this handler returns the walking-skeleton error.
-    fn handle_access_pick(&self, _id: &str, _pick: usize) -> IpcReply {
-        IpcReply::Error(
-            "access pick needs the daemon IPC socket to drive the wire flow".to_string(),
-        )
-    }
-
-    /// Handle `point list`.
-    fn handle_point_list(&self) -> IpcReply {
-        let ts = match self.trust_store.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        let points: Vec<PairedPointInfo> = ts
-            .peers()
-            .map(|r| {
-                let last_seen = format_unix_time(r.last_seen);
-                PairedPointInfo {
-                    short_id: r.device_id.short(),
-                    name: r.display_name.clone(),
-                    online: false, // Sessions are not tracked yet.
-                    network: String::new(),
-                    last_seen,
-                }
-            })
-            .collect();
-
-        IpcReply::PointListResult(PointListResult { points })
-    }
-
-    /// Handle `point remove`.
-    fn handle_point_remove(&self, point: &str) -> IpcReply {
-        if let Some(err_kind) = validate_point_prefix(point) {
-            return IpcReply::IpcError(err_kind);
-        }
-
-        let mut ts = match self.trust_store.lock() {
-            Ok(g) => g,
-            Err(_) => return IpcReply::Error("internal error".to_string()),
-        };
-
-        let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
-        match DeviceId::resolve_prefix(point, &known) {
-            Ok(idx) => {
-                let id = known[idx].clone();
-                match ts.remove(&id) {
-                    Ok(Some(_)) => IpcReply::PointRemoved,
-                    Ok(None) => IpcReply::IpcError(IpcErrorKind::NotPaired),
-                    Err(e) => trust_error_to_ipc(lptr_trust::TrustError::Io {
-                        context: format!("{e}"),
-                        source: std::io::Error::other(e.to_string()),
-                    }),
-                }
-            }
-            Err(_) => IpcReply::IpcError(IpcErrorKind::NotPaired),
-        }
-    }
-
-    /// Return the set of paired Device IDs. When the set is non-empty, the
-    /// discover filter hides paired Points from the unpaired list.
-    fn paired_ids(&self) -> HashSet<String> {
-        match self.trust_store.lock() {
-            Ok(ts) => ts.paired_ids(),
-            Err(_) => HashSet::new(),
-        }
-    }
-
-    /// Build the self-info reply.
-    fn self_info(&self) -> SelfInfo {
-        SelfInfo {
-            device_id: self.identity.device_id().full(),
-            display_name: self.identity.display_name().to_string(),
-            public_key: self.identity.public_key_base32(),
-            can_control: platform_can_control(),
-            can_be_controlled: platform_can_be_controlled(),
-            capabilities: Vec::new(),
         }
     }
 
@@ -421,6 +175,96 @@ impl Daemon {
     pub fn failure_counter(&self) -> &Arc<Mutex<FailureCounter>> {
         &self.failure_counter
     }
+
+    /// Return the shared session table.
+    pub fn sessions(&self) -> &Arc<Mutex<lptr_secure::session::SessionTable>> {
+        &self.sessions
+    }
+
+    /// Return the time the service started.
+    pub fn started_at(&self) -> Instant {
+        self.started_at
+    }
+
+    /// Return the advertising state handle.
+    pub fn advertising(&self) -> &Arc<Mutex<bool>> {
+        &self.advertising
+    }
+
+    /// Set the advertising state.
+    pub fn set_advertising(&self, active: bool) {
+        if let Ok(mut v) = self.advertising.lock() {
+            *v = active;
+        }
+    }
+
+    /// Return the set of paired Device IDs. When the set is non-empty, the
+    /// discover filter hides paired Points from the unpaired list.
+    pub fn paired_ids(&self) -> HashSet<String> {
+        match self.trust_store.lock() {
+            Ok(ts) => ts.paired_ids(),
+            Err(_) => HashSet::new(),
+        }
+    }
+
+    /// Build the self-info reply.
+    pub fn self_info(&self) -> SelfInfo {
+        SelfInfo {
+            device_id: self.identity.device_id().full(),
+            display_name: self.identity.display_name().to_string(),
+            public_key: self.identity.public_key_base32(),
+            can_control: platform_can_control(),
+            can_be_controlled: platform_can_be_controlled(),
+            capabilities: Vec::new(),
+        }
+    }
+
+    /// Build the full status result.
+    pub fn status_result(&self) -> StatusResult {
+        let info = self.self_info();
+        let uptime = self.started_at.elapsed().as_secs();
+        let (paired, online) = self.peer_counts();
+        let advertising = self.advertising.lock().map(|v| *v).unwrap_or(false);
+
+        StatusResult {
+            point: StatusPoint {
+                id: info.device_id.clone(),
+                short_id: self.identity.device_id().short(),
+                name: info.display_name.clone(),
+                can_control: info.can_control,
+                can_be_controlled: info.can_be_controlled,
+            },
+            service: StatusService {
+                state: "running".to_string(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+                uptime_seconds: uptime,
+            },
+            peers: StatusPeers { paired, online },
+            discovery: StatusDiscovery { advertising },
+        }
+    }
+
+    /// Build the service info result.
+    pub fn service_info_result(&self) -> ServiceInfoResult {
+        ServiceInfoResult {
+            state: "running".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            uptime_seconds: self.started_at.elapsed().as_secs(),
+        }
+    }
+
+    /// Count paired and online peers.
+    fn peer_counts(&self) -> (usize, usize) {
+        let paired = match self.trust_store.lock() {
+            Ok(ts) => ts.peers().count(),
+            Err(_) => 0,
+        };
+        let online = match self.sessions.lock() {
+            Ok(st) => st.len(),
+            Err(_) => 0,
+        };
+        (paired, online)
+    }
 }
 
 /// Filter discovered peers by the paired-device set.
@@ -428,42 +272,11 @@ impl Daemon {
 /// When the paired set is empty, all peers pass (no pairing filter active).
 /// When the set is non-empty, only peers whose full Device ID is NOT in the
 /// set pass. Paired Points leave the discover result.
-fn filter_paired(device_id: &DeviceId, paired: &HashSet<String>) -> bool {
+pub fn filter_paired(device_id: &lptr_identity::DeviceId, paired: &HashSet<String>) -> bool {
     if paired.is_empty() {
         return true;
     }
     !paired.contains(&device_id.full())
-}
-
-/// Validate a point prefix argument.
-///
-/// Returns `None` on success, or `Some(IpcErrorKind)` with the structured
-/// error. Checks empty, too short, too long, and non-base32 inputs.
-fn validate_point_prefix(prefix: &str) -> Option<IpcErrorKind> {
-    if prefix.is_empty() {
-        return Some(IpcErrorKind::PrefixEmpty);
-    }
-    let char_count = prefix.chars().count();
-    if char_count > lptr_identity::device_id::FULL_LEN {
-        return Some(IpcErrorKind::PrefixTooLong {
-            len: char_count,
-            max: lptr_identity::device_id::FULL_LEN,
-        });
-    }
-    if char_count < MIN_PREFIX_LEN {
-        return Some(IpcErrorKind::PrefixTooShort {
-            len: char_count,
-            min: MIN_PREFIX_LEN,
-        });
-    }
-    // Base32 alphabet: RFC 4648, characters a-z and 2-7 (case-insensitive).
-    let valid_base32 = prefix
-        .bytes()
-        .all(|b| matches!(b, b'a'..=b'z' | b'A'..=b'Z' | b'2'..=b'7'));
-    if !valid_base32 {
-        return Some(IpcErrorKind::PrefixNotBase32);
-    }
-    None
 }
 
 /// Map a transport error to the serializable IPC representation.
@@ -502,31 +315,51 @@ pub fn transport_error_to_info(err: &TransportError) -> TransportErrorInfo {
     }
 }
 
-/// Map a trust error to an IPC reply.
-fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcReply {
+/// Map a trust error to an IPC error.
+pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
     use lptr_trust::TrustError;
     match err {
-        TrustError::AlreadyPending => IpcReply::IpcError(IpcErrorKind::AlreadyPending),
-        TrustError::AlreadyPaired => IpcReply::IpcError(IpcErrorKind::AlreadyPaired),
+        TrustError::AlreadyPending => {
+            IpcError::simple(lptr_ipc::ERR_ALREADY_PENDING, "error-already-pending")
+        }
+        TrustError::AlreadyPaired => {
+            IpcError::simple(lptr_ipc::ERR_ALREADY_PAIRED, "error-already-paired")
+        }
         TrustError::CooldownActive { remaining_secs } => {
-            IpcReply::IpcError(IpcErrorKind::CooldownActive { remaining_secs })
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("remaining".to_string(), remaining_secs.to_string());
+            IpcError::with_args(lptr_ipc::ERR_COOLDOWN_ACTIVE, "error-cooldown-active", args)
         }
         TrustError::RequestNotFound { id } => {
-            IpcReply::IpcError(IpcErrorKind::RequestNotFound { id })
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("id".to_string(), id);
+            IpcError::with_args(
+                lptr_ipc::ERR_REQUEST_NOT_FOUND,
+                "error-request-not-found",
+                args,
+            )
         }
         TrustError::WrongState {
             id,
             state,
             expected,
-        } => IpcReply::IpcError(IpcErrorKind::WrongState {
-            id,
-            state,
-            expected,
-        }),
-        TrustError::WrongPick => IpcReply::IpcError(IpcErrorKind::WrongPick),
-        TrustError::VerificationTimeout => IpcReply::IpcError(IpcErrorKind::VerificationTimeout),
-        TrustError::PeerBindingMismatch => IpcReply::IpcError(IpcErrorKind::PeerBindingMismatch),
-        other => IpcReply::Error(other.to_string()),
+        } => {
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("id".to_string(), id);
+            args.insert("state".to_string(), state);
+            args.insert("expected".to_string(), expected);
+            IpcError::with_args(lptr_ipc::ERR_WRONG_STATE, "error-wrong-state", args)
+        }
+        TrustError::WrongPick => IpcError::simple(lptr_ipc::ERR_WRONG_PICK, "error-wrong-pick"),
+        TrustError::VerificationTimeout => IpcError::simple(
+            lptr_ipc::ERR_VERIFICATION_TIMEOUT,
+            "error-verification-timeout",
+        ),
+        TrustError::PeerBindingMismatch => IpcError::simple(
+            lptr_ipc::ERR_PEER_BINDING_MISMATCH,
+            "error-peer-binding-mismatch",
+        ),
+        other => IpcError::simple("internal_error", &format!("error-internal: {other}")),
     }
 }
 
@@ -534,11 +367,10 @@ fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcReply {
 ///
 /// Uses a simple division-based format (YYYY-MM-DD HH:MM UTC) without
 /// pulling in chrono. Returns "never" for a zero timestamp.
-fn format_unix_time(unix: u64) -> String {
+pub fn format_unix_time(unix: u64) -> String {
     if unix == 0 {
         return "never".to_string();
     }
-    // Days from the Unix epoch to the timestamp.
     let total_secs = unix;
     let secs_in_day: u64 = 86400;
     let mut days = total_secs / secs_in_day;
@@ -546,8 +378,6 @@ fn format_unix_time(unix: u64) -> String {
     let hours = day_secs / 3600;
     let minutes = (day_secs % 3600) / 60;
 
-    // Convert days since 1970-01-01 to (year, month, day) using a civil
-    // calendar algorithm (Howard Hinnant).
     days += 719_468;
     let era = days / 146_097;
     let doe = days - era * 146_097;
@@ -574,6 +404,7 @@ fn platform_can_be_controlled() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lptr_identity::DeviceId;
 
     /// Paired IDs are excluded from the discover result; unpaired IDs pass.
     #[test]
@@ -613,7 +444,6 @@ mod tests {
     #[test]
     fn format_unix_time_values() {
         assert_eq!(format_unix_time(0), "never");
-        // 2024-01-01 00:00:00 UTC = 1704067200
         let formatted = format_unix_time(1_704_067_200);
         assert!(
             formatted.contains("2024") && formatted.contains("UTC"),

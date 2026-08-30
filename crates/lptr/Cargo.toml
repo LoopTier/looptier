@@ -16,18 +16,28 @@ path = "src/main.rs"
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 dirs = "6.0.0"
+fluent-bundle = "0.16.0"
+i18n-embed = { version = "0.16", features = ["fluent-system"] }
+libc = "0.2"
 lptr-daemon = { path = "../lptr-daemon" }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
 lptr-secure = { path = "../lptr-secure" }
+serde = { workspace = true }
 lptr-transport = { path = "../lptr-transport" }
 lptr-trust = { path = "../lptr-trust" }
+rust-embed = "8"
+serde_json = "1"
+thiserror = { workspace = true }
+unic-langid = "0.9"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "net"] }
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zeroize = "1.9.0"
 
 [dev-dependencies]
 assert_cmd = "2"
 data-encoding = "2.11.1"
+fluent-bundle = "0.16.0"
 hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
 lptr-proto = { path = "../lptr-proto" }

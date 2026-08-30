@@ -868,6 +868,42 @@ mod tests {
         fs::set_permissions(&id_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    /// The `toml_error_detail` sanitizer must not include key material
+    /// from the corrupt file content in the error detail. A file whose
+    /// content contains a known key-like byte pattern must produce an
+    /// error that does not echo that pattern.
+    ///
+    /// Falsification: make `toml_error_detail` append the file content
+    /// to the detail string -> this test fails (RED).
+    #[test]
+    fn corrupt_identity_does_not_leak_key() {
+        // Build a corrupt identity file that contains a known key-like
+        // pattern. The base64 of a 32-byte key is 44 characters.
+        let fake_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let corrupt = format!(
+            "schema_version = 1\nprivate_key = \"{fake_key}\"\n\
+             display_name = 42\ncreated_unix = \"not a number\""
+        );
+
+        // Simulate the toml parse error.
+        let err = match toml::from_str::<super::IdentityFile>(&corrupt) {
+            Ok(_) => panic!("corrupt identity must fail to parse"),
+            Err(e) => e,
+        };
+        let detail = toml_error_detail(&corrupt, &err);
+
+        // The detail must not contain the fake key.
+        assert!(
+            !detail.contains(fake_key),
+            "error detail must not leak key material, got: {detail}"
+        );
+        // The detail must contain a useful location.
+        assert!(
+            detail.contains("line") || detail.contains("not valid TOML"),
+            "error detail must contain a location or a description, got: {detail}"
+        );
+    }
+
     /// Eight threads with their own `FileKeyStore` on one shared directory all
     /// call `load_or_create`. Exactly one identity must exist at the end, and
     /// every thread must see the same Device ID.

@@ -491,7 +491,7 @@ pub async fn run_initiator<S>(
     local_display_name: &str,
     local_public_key: &[u8; 32],
     manager: &Arc<Mutex<PairingManager>>,
-    on_verify: impl FnOnce(&[u8; verify::TRIPLE_LEN]),
+    on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
 ) -> Result<InitiatorResult, TrustError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -587,7 +587,7 @@ where
             };
 
             // Show the emoji to the human BEFORE waiting for the result.
-            on_verify(&triple);
+            on_verify(&request_id, &triple);
 
             // Wait for verify_result.
             let result_msg = tokio::time::timeout(

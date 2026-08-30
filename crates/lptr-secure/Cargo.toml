@@ -6,6 +6,9 @@ rust-version.workspace = true
 license.workspace = true
 description = "Noise-based secure channel: handshake drivers, session lifecycle, and multiplexer."
 
+[features]
+test-util = []
+
 [lints]
 workspace = true
 

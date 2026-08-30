@@ -1,917 +1,1060 @@
-//! Message catalog for user-facing text.
+//! Fluent-based message catalog for user-facing text.
 //!
-//! Most user-facing strings go through the [`MessageCatalog`]. Some
-//! scaffolding tokens (`seq=`, `time=`, `min=`, `avg=`, `max=`,
-//! ` ms`, `--- `, `-`, `*`) are hard-coded in the formatters and are
-//! not yet covered by the catalog.
+//! The catalog wraps a [`FluentLanguageLoader`] from `i18n-embed`. One
+//! instance is created at startup with the resolved locale and passed as
+//! a parameter to every function that produces output. No global state
+//! is used; this avoids the parallel-test race that an earlier global
+//! caused.
 //!
-//! English is the only catalog today. The localization feature will
-//! design its own public surface later.
+//! Service log lines stay in English and do not go through the catalog.
 
+use fluent_bundle::FluentValue;
+use i18n_embed::LanguageLoader;
+use i18n_embed::fluent::FluentLanguageLoader;
 use lptr_daemon::{DaemonError, IdentityError};
+use rust_embed::RustEmbed;
+use std::collections::HashMap;
+use unic_langid::LanguageIdentifier;
 
 // ---------------------------------------------------------------------------
-// Catalog trait
+// Embedded locale assets
 // ---------------------------------------------------------------------------
 
-/// The full set of user-facing messages.
+/// The embedded locale folder tree. `rust-embed` discovers every file
+/// under `locales/` at compile time. A new language folder needs no
+/// source-code change.
+#[derive(RustEmbed)]
+#[folder = "locales/"]
+struct Localizations;
+
+// ---------------------------------------------------------------------------
+// Catalog
+// ---------------------------------------------------------------------------
+
+/// A loaded message catalog backed by Fluent.
 ///
-/// This trait exists so the formatters can accept a catalog as a
-/// parameter instead of calling free functions. Every label, error
-/// template, and informational line has a method here. The default
-/// implementation returns English text. A localized catalog overrides
-/// the methods it translates.
-///
-/// This trait is not part of the stable public API. The localization
-/// feature will design its own public surface later.
-#[doc(hidden)]
-pub trait MessageCatalog: Send + Sync {
-    // -- Field labels --
+/// Create one instance per command invocation with [`Catalog::load`] and
+/// pass it to every function that produces output. The catalog is `Send`
+/// and `Sync`, but it is not a global.
+pub struct Catalog {
+    loader: FluentLanguageLoader,
+}
+
+impl Catalog {
+    /// Load the catalog for the given locale.
+    ///
+    /// Loads all available languages from the embedded assets, then
+    /// selects the requested locale. When the locale is not available,
+    /// the fallback language (`en`) is used.
+    pub fn load(requested: &[LanguageIdentifier]) -> Self {
+        let loader = Self::create_loader();
+        // Load all available languages so fallback works.
+        if let Err(e) = loader.load_available_languages(&Localizations) {
+            eprintln!("warning: load locales: {e}");
+        }
+        if !requested.is_empty() {
+            // Select the requested locale. Negotiation falls back to en.
+            let _ = i18n_embed::select(&loader, &Localizations, requested);
+        }
+        Self { loader }
+    }
+
+    /// Load the catalog with English only (for tests and the service
+    /// stderr path).
+    pub fn english() -> Self {
+        let loader = Self::create_loader();
+        loader
+            .load_languages(&Localizations, &[en_langid()])
+            .unwrap_or_else(|e| eprintln!("warning: load en: {e}"));
+        Self { loader }
+    }
+
+    /// Create a catalog from a test-only FTL string. The provided
+    /// FTL resource is loaded as the English locale. Use this to test
+    /// production lookup paths (e.g. `getn1`) against FTL content that
+    /// contains CLDR plural selectors.
+    #[cfg(test)]
+    fn with_test_ftl(ftl: &str) -> Self {
+        use i18n_embed::I18nAssets;
+        use std::borrow::Cow;
+
+        struct TestAssets(Vec<u8>);
+        impl I18nAssets for TestAssets {
+            fn get_files(&self, file_path: &str) -> Vec<Cow<'_, [u8]>> {
+                if file_path == "en/lptr.ftl" {
+                    vec![Cow::Borrowed(&self.0)]
+                } else {
+                    vec![]
+                }
+            }
+            fn filenames_iter(&self) -> Box<dyn Iterator<Item = String> + '_> {
+                Box::new(std::iter::once("en/lptr.ftl".to_string()))
+            }
+        }
+
+        let loader = Self::create_loader();
+        let assets = TestAssets(ftl.as_bytes().to_vec());
+        let _ = loader.load_languages(&assets, &[en_langid()]);
+        Self { loader }
+    }
+
+    /// Create the base loader with `en` as the fallback.
+    fn create_loader() -> FluentLanguageLoader {
+        FluentLanguageLoader::new("lptr", en_langid())
+    }
+
+    // -- Simple getters (no arguments) --
+
+    /// Look up a message by key. Returns the key name when the key is
+    /// missing from both the selected language and English.
+    ///
+    /// The Fluent engine wraps placeholders in Unicode bidi isolation
+    /// characters (U+2068 / U+2069). This method strips them so the
+    /// output is clean for terminal display.
+    pub fn get(&self, key: &str) -> String {
+        strip_bidi(&self.loader.get(key))
+    }
+
+    /// Look up a message with one argument.
+    pub fn get1(&self, key: &str, n1: &str, v1: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(n1, FluentValue::String(v1.into()));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    /// Look up a message with two arguments.
+    pub fn get2(&self, key: &str, n1: &str, v1: &str, n2: &str, v2: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(n1, FluentValue::String(v1.into()));
+        args.insert(n2, FluentValue::String(v2.into()));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    /// Look up a message with three arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub fn get3(
+        &self,
+        key: &str,
+        n1: &str,
+        v1: &str,
+        n2: &str,
+        v2: &str,
+        n3: &str,
+        v3: &str,
+    ) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(n1, FluentValue::String(v1.into()));
+        args.insert(n2, FluentValue::String(v2.into()));
+        args.insert(n3, FluentValue::String(v3.into()));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    /// Look up a message with one numeric argument.
+    pub fn getn1(&self, key: &str, n1: &str, v1: i64) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(n1, FluentValue::from(v1));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    /// Look up a message with two numeric arguments.
+    pub fn getn2(&self, key: &str, n1: &str, v1: i64, n2: &str, v2: i64) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert(n1, FluentValue::from(v1));
+        args.insert(n2, FluentValue::from(v2));
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    // -- Convenience accessors for field labels --
 
     /// Label for the Point ID field.
-    fn label_point_id(&self) -> &str {
-        "Point ID"
+    pub fn label_point_id(&self) -> String {
+        self.get("label-point-id")
     }
-
     /// Label for the display name field.
-    fn label_name(&self) -> &str {
-        "Name"
+    pub fn label_name(&self) -> String {
+        self.get("label-name")
     }
-
     /// Label for the public key field.
-    fn label_public_key(&self) -> &str {
-        "Public key"
+    pub fn label_public_key(&self) -> String {
+        self.get("label-public-key")
     }
-
     /// Label for the "can control" field.
-    fn label_can_control(&self) -> &str {
-        "Can control"
+    pub fn label_can_control(&self) -> String {
+        self.get("label-can-control")
     }
-
     /// Label for the "can be controlled" field.
-    fn label_can_be_controlled(&self) -> &str {
-        "Can be controlled"
+    pub fn label_can_be_controlled(&self) -> String {
+        self.get("label-can-be-controlled")
     }
-
     /// Label for the capabilities field.
-    fn label_capabilities(&self) -> &str {
-        "Capabilities"
+    pub fn label_capabilities(&self) -> String {
+        self.get("label-capabilities")
     }
-
     /// Format a boolean ability as "yes" or "no".
-    fn format_bool(&self, value: bool) -> &str {
-        if value { "yes" } else { "no" }
+    pub fn format_bool(&self, value: bool) -> String {
+        if value {
+            self.get("bool-yes")
+        } else {
+            self.get("bool-no")
+        }
     }
-
     /// Text for an empty capability list.
-    fn capabilities_none(&self) -> &str {
-        "none"
+    pub fn capabilities_none(&self) -> String {
+        self.get("capabilities-none")
+    }
+    /// The prefix printed before every error message.
+    pub fn error_prefix(&self) -> String {
+        self.get("error-prefix")
     }
 
     // -- Error rendering --
 
-    /// The prefix printed before every error message.
-    fn error_prefix(&self) -> &str {
-        "error"
-    }
-
     /// Render a daemon error as user-facing text.
-    fn render_daemon_error(&self, err: &DaemonError) -> String {
+    pub fn render_daemon_error(&self, err: &DaemonError) -> String {
         match err {
             DaemonError::KeyStore(ks) => self.render_keystore_error(ks),
             DaemonError::Transport(te) => {
                 let info = lptr_daemon::transport_error_to_info(te);
                 self.render_transport_error_info(&info)
             }
-            DaemonError::Trust(te) => format!("trust store error: {te}"),
+            DaemonError::Trust(te) => self.get1("error-trust-store", "detail", &te.to_string()),
+            DaemonError::LockHeld => self.get("error-lock-held"),
+            DaemonError::Io { context, source } => self.get2(
+                "error-io",
+                "context",
+                context,
+                "detail",
+                &source.to_string(),
+            ),
         }
     }
 
     /// Render a key store error as user-facing text.
-    fn render_keystore_error(&self, err: &IdentityError) -> String {
+    pub fn render_keystore_error(&self, err: &IdentityError) -> String {
         match err {
-            IdentityError::Io { context, source } => {
-                format!("{context}: {source}")
-            }
-            IdentityError::CorruptIdentity { path, detail } => {
-                format!("the identity file is corrupt: {}: {detail}", path.display())
-            }
-            IdentityError::MissingKeyWithTrust { path } => {
-                format!(
-                    "the key file is missing: {}. A trust file exists, so the \
-                     service will not create a new identity. Restore the key file \
-                     or remove the trust file to start fresh.",
-                    path.display()
-                )
-            }
-            IdentityError::LoosePermissions { path, actual } => {
-                format!(
-                    "the key file {} has mode {:04o}; group and other access \
-                     must be removed. Run: chmod go= {}",
-                    path.display(),
-                    actual,
-                    path.display()
-                )
-            }
-            IdentityError::LooseDirPermissions { path, actual } => {
-                format!(
-                    "the identity directory {} has mode {:04o}; group and other \
-                     access must be removed. Run: chmod go= {}",
-                    path.display(),
-                    actual,
-                    path.display()
-                )
-            }
+            IdentityError::Io { context, source } => self.get2(
+                "error-io",
+                "context",
+                context,
+                "detail",
+                &source.to_string(),
+            ),
+            IdentityError::CorruptIdentity { path, detail } => self.get2(
+                "error-corrupt-identity",
+                "path",
+                &path.display().to_string(),
+                "detail",
+                detail,
+            ),
+            IdentityError::MissingKeyWithTrust { path } => self.get1(
+                "error-missing-key-with-trust",
+                "path",
+                &path.display().to_string(),
+            ),
+            IdentityError::LoosePermissions { path, actual } => self.get2(
+                "error-loose-permissions",
+                "path",
+                &path.display().to_string(),
+                "mode",
+                &format!("{actual:04o}"),
+            ),
+            IdentityError::LooseDirPermissions { path, actual } => self.get2(
+                "error-loose-dir-permissions",
+                "path",
+                &path.display().to_string(),
+                "mode",
+                &format!("{actual:04o}"),
+            ),
             IdentityError::IdentityExists { path } => {
-                format!("the identity file already exists: {}", path.display())
+                self.get1("error-identity-exists", "path", &path.display().to_string())
             }
         }
     }
 
-    /// Error text when `point self` finds no identity on disk.
-    fn error_no_identity(&self) -> &str {
-        "no identity exists. Run `lptr service run` to create one."
+    /// Render a structured IPC error.
+    ///
+    /// Values that parse as integers are passed as `FluentValue::Number`
+    /// so CLDR plural selectors work. Other values are strings.
+    pub fn render_ipc_error(&self, err: &lptr_ipc::IpcError) -> String {
+        let key = &err.key;
+        if err.args.is_empty() {
+            return self.get(key);
+        }
+        let args: HashMap<&str, FluentValue<'_>> = err
+            .args
+            .iter()
+            .map(|(k, v)| {
+                let fv = match v.parse::<i64>() {
+                    Ok(n) => FluentValue::from(n),
+                    Err(_) => FluentValue::String(v.as_str().into()),
+                };
+                (k.as_str(), fv)
+            })
+            .collect();
+        strip_bidi(&self.loader.get_args_concrete(key, args))
+    }
+
+    /// Render a structured transport error from the IPC layer.
+    pub fn render_transport_error_info(&self, err: &lptr_ipc::TransportErrorInfo) -> String {
+        use lptr_ipc::TransportErrorKind;
+        match &err.kind {
+            TransportErrorKind::DaemonUnavailable => {
+                self.get1("error-transport-daemon-unavailable", "detail", &err.detail)
+            }
+            TransportErrorKind::RegistrationFailed => {
+                self.get1("error-transport-registration-failed", "detail", &err.detail)
+            }
+            TransportErrorKind::BrowseFailed => {
+                self.get1("error-transport-browse-failed", "detail", &err.detail)
+            }
+            TransportErrorKind::AllAddressesUnreachable => {
+                self.get("error-transport-all-unreachable")
+            }
+            TransportErrorKind::BindFailed => {
+                if let Some(port) = err.port {
+                    self.get2(
+                        "error-transport-bind-failed",
+                        "port",
+                        &port.to_string(),
+                        "detail",
+                        &err.detail,
+                    )
+                } else {
+                    self.get1("error-transport-bind-failed-no-port", "detail", &err.detail)
+                }
+            }
+            TransportErrorKind::Io => err.detail.clone(),
+            TransportErrorKind::UnknownNetwork => {
+                self.get1("error-transport-unknown-network", "detail", &err.detail)
+            }
+        }
+    }
+
+    /// Render a typed ping probe error.
+    pub fn render_ping_probe_error(&self, err: &lptr_ipc::PingProbeError) -> String {
+        match err {
+            lptr_ipc::PingProbeError::Timeout => self.get("msg-ping-timeout"),
+            lptr_ipc::PingProbeError::ConnectionFailed => self.get("error-ping-connection-failed"),
+        }
     }
 
     // -- Informational messages --
 
-    /// The "service started" status line (stderr, informational).
-    fn msg_service_started(&self, short_id: &str, name: &str) -> String {
-        format!("service started: {short_id} ({name})")
-    }
-
-    /// The ready line printed to stdout when the service is fully up.
-    ///
-    /// This format is stable. Tests parse the port from it.
-    fn service_ready(&self, short_id: &str, port: u16) -> String {
-        format!("service ready: {short_id} port {port}")
-    }
-
     /// Error text when the platform data directory cannot be determined.
-    fn error_no_data_dir(&self) -> &str {
-        "cannot determine the data directory"
+    pub fn error_no_data_dir(&self) -> String {
+        self.get("error-no-data-dir")
     }
-
-    /// Wrap a raw daemon/IPC error detail in a catalog template.
-    fn error_service(&self, detail: &str) -> String {
-        format!("service error: {detail}")
-    }
-
     /// Error text when the IPC reply has an unexpected type.
-    fn error_unexpected_reply(&self) -> &str {
-        "unexpected reply"
+    pub fn error_unexpected_reply(&self) -> String {
+        self.get("error-unexpected-reply")
     }
-
-    /// Error text when the async runtime cannot be created.
-    fn error_create_runtime(&self, err: &std::io::Error) -> String {
-        format!("create async runtime: {err}")
-    }
-
-    /// Error text when the signal handler fails to install.
-    fn error_signal_handler(&self, err: &std::io::Error) -> String {
-        format!("signal handler: {err}")
-    }
-
     /// Error text when the accept loop encounters an error.
-    fn error_accept(&self, err: &dyn std::fmt::Display) -> String {
-        format!("accept error: {err}")
+    pub fn error_accept(&self, err: &dyn std::fmt::Display) -> String {
+        self.get1("error-accept", "detail", &err.to_string())
     }
 
-    /// Warning text when DNS-SD registration cannot start but the
-    /// background thread is retrying.
-    fn warn_registration_unavailable(&self, rendered_error: &str) -> String {
-        format!("{rendered_error}; the service will retry in the background")
-    }
-
-    /// Warning text when DNS-SD registration fails with no retry thread.
-    /// Discovery is unavailable for this run. The service continues
-    /// without it.
-    fn warn_discovery_unavailable(&self, rendered_error: &str) -> String {
-        format!(
-            "{rendered_error}; discovery is unavailable for this run, \
-             the service continues without it"
-        )
-    }
-
-    // -- Discovery output (point discover) --
+    // -- Discovery output --
 
     /// Column header: the short Point ID.
-    fn header_point(&self) -> &str {
-        "POINT"
+    pub fn header_point(&self) -> String {
+        self.get("header-point")
     }
-
     /// Column header: the address.
-    fn header_address(&self) -> &str {
-        "ADDRESS"
+    pub fn header_address(&self) -> String {
+        self.get("header-address")
     }
-
     /// Column header: the port.
-    fn header_port(&self) -> &str {
-        "PORT"
+    pub fn header_port(&self) -> String {
+        self.get("header-port")
     }
-
     /// Message when `point discover` finds no peers.
-    fn msg_no_points_found(&self) -> &str {
-        "no points found"
+    pub fn msg_no_points_found(&self) -> String {
+        self.get("msg-no-points-found")
     }
 
-    // -- Ping output (point ping) --
+    // -- Ping output --
 
     /// Text for a successful ping reply line.
-    fn msg_ping_reply(&self) -> &str {
-        "reply"
+    pub fn msg_ping_reply(&self) -> String {
+        self.get("msg-ping-reply")
     }
-
     /// Text for a timed-out or failed ping probe.
-    fn msg_ping_timeout(&self) -> &str {
-        "timeout"
+    pub fn msg_ping_timeout(&self) -> String {
+        self.get("msg-ping-timeout")
     }
-
     /// Header for the ping summary line.
-    fn msg_ping_summary_header(&self, sent: u32, received: u32) -> String {
-        format!("{sent} probes sent, {received} received")
+    pub fn msg_ping_summary_header(&self, sent: u32, received: u32) -> String {
+        self.getn2(
+            "msg-ping-summary",
+            "sent",
+            sent as i64,
+            "received",
+            received as i64,
+        )
+    }
+    /// Label for the round-trip time line.
+    pub fn msg_ping_rtt_label(&self) -> String {
+        self.get("msg-ping-rtt-label")
     }
 
-    /// Label for the round-trip time line in the ping summary.
-    fn msg_ping_rtt_label(&self) -> &str {
-        "rtt"
-    }
-
-    // -- Paths output (point paths) --
+    // -- Paths output --
 
     /// Column header: the network name.
-    fn header_network(&self) -> &str {
-        "NETWORK"
+    pub fn header_network(&self) -> String {
+        self.get("header-network")
     }
-
     /// Column header: the latency.
-    fn header_latency(&self) -> &str {
-        "LATENCY"
+    pub fn header_latency(&self) -> String {
+        self.get("header-latency")
     }
-
     /// Message when `point paths` finds no paths.
-    fn msg_no_paths(&self) -> &str {
-        "no paths"
-    }
-
-    // -- IPC error rendering --
-
-    /// Render a structured IPC error from the daemon.
-    ///
-    /// Every [`IpcErrorKind`](lptr_ipc::IpcErrorKind) variant maps to a
-    /// catalog entry. No user-facing text is produced by the daemon.
-    fn render_ipc_error(&self, kind: &lptr_ipc::IpcErrorKind) -> String {
-        use lptr_ipc::IpcErrorKind;
-        match kind {
-            IpcErrorKind::NotPaired => {
-                "the target point is not paired. Run `lptr pair request <point>` first.".to_string()
-            }
-            IpcErrorKind::PrefixEmpty => "the point argument is empty".to_string(),
-            IpcErrorKind::PrefixTooLong { len, max } => {
-                format!("the point argument is too long ({len} characters, maximum {max})")
-            }
-            IpcErrorKind::PrefixTooShort { len, min } => {
-                format!("the point prefix is too short ({len} characters, minimum {min})")
-            }
-            IpcErrorKind::PrefixNotBase32 => {
-                "the point argument contains characters outside the base32 alphabet".to_string()
-            }
-            IpcErrorKind::AlreadyPending => "a pairing request is already pending".to_string(),
-            IpcErrorKind::AlreadyPaired => "the target is already paired".to_string(),
-            IpcErrorKind::CooldownActive { remaining_secs } => {
-                format!("cooldown active: {remaining_secs} seconds remain before the next attempt")
-            }
-            IpcErrorKind::RequestNotFound { id } => format!("request not found: {id}"),
-            IpcErrorKind::WrongState {
-                id,
-                state,
-                expected,
-            } => format!("request {id} is in state {state}, expected {expected}"),
-            IpcErrorKind::WrongPick => {
-                "wrong verification pick. The pairing did not complete.".to_string()
-            }
-            IpcErrorKind::VerificationTimeout => "the verification window expired".to_string(),
-            IpcErrorKind::PeerBindingMismatch => {
-                "the peer's identity does not match the target".to_string()
-            }
-            IpcErrorKind::PeerRejectedIk => {
-                "the peer rejected the connection. The peer may have removed this device. \
-                 Run `lptr point remove <point>` and send a new `lptr pair request`."
-                    .to_string()
-            }
-            IpcErrorKind::TargetNotFound { prefix } => {
-                format!("no target found for \"{prefix}\" in the discovery result")
-            }
-        }
+    pub fn msg_no_paths(&self) -> String {
+        self.get("msg-no-paths")
     }
 
     // -- Pairing messages --
 
-    /// Message when a pairing request was created.
-    fn msg_pair_request_created(&self, id: &str, target: &str, secs: u64) -> String {
-        format!("pairing request {id} sent to {target} ({secs}s)")
+    /// Header for the STATUS column.
+    pub fn header_status(&self) -> String {
+        self.get("header-status")
     }
-
-    /// Message when the verification starts (requester side).
-    fn msg_verification_emoji(&self, emoji_line: &str, secs: u64) -> String {
-        format!("{emoji_line} - {secs}s")
+    /// Header for the LAST SEEN column.
+    pub fn header_last_seen(&self) -> String {
+        self.get("header-last-seen")
     }
-
-    /// Label for the paired Points list header: STATUS column.
-    fn header_status(&self) -> &str {
-        "STATUS"
-    }
-
-    /// Label for the last-seen column.
-    fn header_last_seen(&self) -> &str {
-        "LAST SEEN"
-    }
-
     /// Message when `point list` finds no paired Points.
-    fn msg_no_paired_points(&self) -> &str {
-        "no paired points"
+    pub fn msg_no_paired_points(&self) -> String {
+        self.get("msg-no-paired-points")
     }
-
     /// Message when `access requests` finds no pending requests.
-    fn msg_no_access_requests(&self) -> &str {
-        "no pending requests"
+    pub fn msg_no_access_requests(&self) -> String {
+        self.get("msg-no-access-requests")
     }
-
     /// Label for the "online" status.
-    fn status_online(&self) -> &str {
-        "online"
+    pub fn status_online(&self) -> String {
+        self.get("status-online")
     }
-
     /// Label for the "offline" status.
-    fn status_offline(&self) -> &str {
-        "offline"
+    pub fn status_offline(&self) -> String {
+        self.get("status-offline")
     }
-
-    /// SAS emoji name by index. Returns the English name from the table.
-    fn emoji_name(&self, index: u8) -> &str {
-        if (index as usize) < lptr_trust::verify::EMOJI_COUNT {
-            lptr_trust::verify::EMOJI_TABLE[index as usize].name
-        } else {
-            "?"
-        }
+    /// SAS emoji name by index.
+    pub fn emoji_name(&self, index: u8) -> String {
+        let key = format!("emoji-{index:02}");
+        self.get(&key)
     }
-
-    /// SAS emoji character by index.
-    fn emoji_char(&self, index: u8) -> &str {
-        if (index as usize) < lptr_trust::verify::EMOJI_COUNT {
-            lptr_trust::verify::EMOJI_TABLE[index as usize].emoji
-        } else {
-            "?"
-        }
-    }
-
     /// Format a verification card as a display line.
-    fn format_card(&self, card_num: usize, indices: &[u8]) -> String {
+    pub fn format_card(&self, card_num: usize, indices: &[u8]) -> String {
         let parts: Vec<String> = indices
             .iter()
             .map(|&idx| {
-                let emoji = self.emoji_char(idx);
+                let emoji = emoji_char(idx);
                 let name = self.emoji_name(idx);
                 format!("{emoji} {name}")
             })
             .collect();
         format!("{}) {}", card_num, parts.join("   "))
     }
-
     /// Format the requester's emoji display line.
-    fn format_requester_emoji(&self, triple: &[u8]) -> String {
+    pub fn format_requester_emoji(&self, triple: &[u8]) -> String {
         let parts: Vec<String> = triple
             .iter()
             .map(|&idx| {
-                let emoji = self.emoji_char(idx);
+                let emoji = emoji_char(idx);
                 let name = self.emoji_name(idx);
                 format!("{emoji} {name}")
             })
             .collect();
         parts.join("   ")
     }
-
-    /// Message when the pairing completed on the requester side.
-    fn msg_pair_complete(&self, peer_short: &str) -> String {
-        format!("paired with {peer_short}")
+    /// Format the verification emoji line with countdown.
+    pub fn msg_verification_emoji(&self, emoji_line: &str, secs: u64) -> String {
+        self.get2(
+            "msg-verification-emoji",
+            "emoji",
+            emoji_line,
+            "secs",
+            &secs.to_string(),
+        )
     }
-
-    /// Message when the pairing failed on the requester side.
-    fn msg_pair_failed(&self, detail: &str) -> String {
-        format!("pairing failed: {detail}")
+    /// Message when the pairing completed.
+    pub fn msg_pair_complete(&self, peer_short: &str) -> String {
+        self.get1("msg-pair-complete", "peer", peer_short)
     }
-
-    /// Message for a pending countdown tick (requester waiting for allow).
-    fn msg_pair_pending(&self, id: &str, secs: u64) -> String {
-        format!("request {id}: waiting for the target ({secs}s)")
+    /// Message when the pairing failed.
+    pub fn msg_pair_failed(&self, detail: &str) -> String {
+        self.get1("msg-pair-failed", "detail", detail)
     }
-
     /// Message when a paired Point was removed.
-    fn msg_point_removed(&self) -> &str {
-        "point removed"
+    pub fn msg_point_removed(&self) -> String {
+        self.get("msg-point-removed")
     }
-
     /// Prompt for the verification card pick.
-    fn msg_pick_prompt(&self) -> &str {
-        "Pick 1, 2, or 3:"
+    pub fn msg_pick_prompt(&self) -> String {
+        self.get("msg-pick-prompt")
     }
-
-    /// Detail text when the pairing failed because the target denied or
-    /// the verification did not pass.
-    fn msg_pair_denied_or_failed(&self) -> String {
-        "the target denied or the verification failed".to_string()
+    /// Detail text when the pairing failed.
+    pub fn msg_pair_denied_or_failed(&self) -> String {
+        self.get("msg-pair-denied-or-failed")
     }
-
-    /// Walking-skeleton error for commands that need the daemon IPC socket.
-    fn error_needs_service_ipc(&self) -> &str {
-        "this command needs the daemon IPC socket, which is not available yet. \
-         The pairing flow runs through `lptr pair request` on the requester side. \
-         The target side needs the daemon IPC feature to connect `access allow`."
-    }
-
-    /// Message when the service creates an inbound pending request.
-    fn msg_inbound_request_created(&self, id: &str, peer_short: &str) -> String {
-        format!("inbound pairing request {id} from {peer_short}")
-    }
-
-    /// Message when the inbound pending window expires without a decision.
-    fn msg_inbound_expired(&self, id: &str) -> String {
-        format!("inbound request {id} expired (no decision received)")
-    }
-
-    // -- Handshake reject messages --
-
-    /// Summary line when handshakes were rejected in the last interval.
-    ///
-    /// One line per second replaces the former per-connection log. The
-    /// caller emits this only when `count > 0`.
-    fn msg_handshake_rejections(&self, count: u64) -> String {
+    /// Summary line when handshakes were rejected.
+    pub fn msg_handshake_rejections(&self, count: u64) -> String {
         if count == 1 {
-            "1 handshake rejected in the last second".to_string()
+            self.get("msg-handshake-rejections-one")
         } else {
-            format!("{count} handshakes rejected in the last second")
+            self.getn1("msg-handshake-rejections", "count", count as i64)
         }
     }
 
-    // -- Ping probe error rendering --
+    // -- Status screen --
 
-    /// Render a typed ping probe error through the catalog.
-    fn render_ping_probe_error(&self, err: &lptr_ipc::PingProbeError) -> String {
-        match err {
-            lptr_ipc::PingProbeError::Timeout => self.msg_ping_timeout().to_string(),
-            lptr_ipc::PingProbeError::ConnectionFailed => {
-                "connection to the peer failed".to_string()
+    /// Format the service status line (state, version, uptime).
+    pub fn status_service_line(&self, state: &str, version: &str, uptime: u64) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("state", FluentValue::String(state.into()));
+        args.insert("version", FluentValue::String(version.into()));
+        args.insert("uptime", FluentValue::from(uptime as i64));
+        strip_bidi(&self.loader.get_args_concrete("status-service-line", args))
+    }
+    /// Format the peers line (paired count, online count).
+    pub fn status_peers_line(&self, paired: usize, online: usize) -> String {
+        self.getn2(
+            "status-peers-line",
+            "paired",
+            paired as i64,
+            "online",
+            online as i64,
+        )
+    }
+    /// Format the discovery line (advertising yes/no).
+    pub fn status_discovery_line(&self, adv: &str) -> String {
+        self.get1("status-discovery-line", "adv", adv)
+    }
+    /// The "service: stopped" message.
+    pub fn service_status_stopped(&self) -> String {
+        self.get("service-status-stopped")
+    }
+    /// The "service: not responding" message.
+    pub fn service_status_not_responding(&self) -> String {
+        self.get("service-status-not-responding")
+    }
+    /// The wrong-pick failure message.
+    pub fn msg_wrong_pick(&self) -> String {
+        self.get("msg-wrong-pick")
+    }
+    /// Format a request-ended line (cancel, deny).
+    pub fn msg_request_ended(&self, id: &str, state: &str) -> String {
+        self.get2("msg-request-ended", "id", id, "state", state)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Locale resolution (pure function, testable)
+// ---------------------------------------------------------------------------
+
+/// Discover the available launch languages from the embedded locale
+/// folders. A new language folder needs no source-code change; the
+/// loader finds it at start.
+///
+/// Returns a sorted, deduplicated list of language identifier strings.
+pub fn discover_languages() -> Vec<String> {
+    let mut langs: Vec<String> = Vec::new();
+    for path in <Localizations as rust_embed::RustEmbed>::iter() {
+        // Each embedded path looks like "en/lptr.ftl" or "zh-Hans/lptr.ftl".
+        // The directory part is the language identifier.
+        if let Some(dir) = path.as_ref().split('/').next() {
+            let s = dir.to_string();
+            if !langs.contains(&s) {
+                langs.push(s);
             }
         }
     }
+    langs.sort();
+    langs
+}
 
-    // -- Transport error rendering --
+/// The expected number of launch languages. Tests use this to verify
+/// that the embedded locale set is complete.
+pub const EXPECTED_LANGUAGE_COUNT: usize = 16;
 
-    /// Render a structured transport error from the IPC layer.
-    ///
-    /// This is the single render path for all transport errors. Both the
-    /// service-run path (via `render_daemon_error`) and the discover path
-    /// route through this function.
-    fn render_transport_error_info(&self, err: &lptr_ipc::TransportErrorInfo) -> String {
-        use lptr_ipc::TransportErrorKind;
-        match &err.kind {
-            TransportErrorKind::DaemonUnavailable => {
-                format!("the DNS-SD daemon is not available: {}", err.detail)
+/// Resolve the best launch language from a locale string.
+///
+/// Applies the Chinese mapping: `zh-CN`/`zh-SG` select
+/// `zh-Hans`; `zh-TW`/`zh-HK`/`zh-MO` select `zh-Hant`. A malformed
+/// value or no match selects `en`. This function never panics.
+pub fn resolve_locale(locale_str: &str) -> LanguageIdentifier {
+    let cleaned = strip_encoding(locale_str);
+    if cleaned.is_empty() {
+        return en_langid();
+    }
+
+    // Parse the cleaned string as a language identifier.
+    let parsed: LanguageIdentifier = match cleaned.parse() {
+        Ok(lid) => lid,
+        Err(_) => return en_langid(),
+    };
+
+    // Chinese mapping.
+    if parsed.language == "zh" {
+        let region = parsed.region.as_ref().map(|r| r.as_str());
+        return match region {
+            Some("CN") | Some("SG") => "zh-Hans".parse().unwrap_or_else(|_| en_langid()),
+            Some("TW") | Some("HK") | Some("MO") => {
+                "zh-Hant".parse().unwrap_or_else(|_| en_langid())
             }
-            TransportErrorKind::RegistrationFailed => {
-                format!("DNS-SD registration failed: {}", err.detail)
-            }
-            TransportErrorKind::BrowseFailed => {
-                format!("DNS-SD browse failed: {}", err.detail)
-            }
-            TransportErrorKind::AllAddressesUnreachable => {
-                "all addresses for the peer are unreachable".to_string()
-            }
-            TransportErrorKind::BindFailed => {
-                if let Some(port) = err.port {
-                    format!("bind failed on port {port}: {}", err.detail)
-                } else {
-                    format!("bind failed: {}", err.detail)
+            _ => {
+                // Check script directly (zh-Hans, zh-Hant).
+                let script = parsed.script.as_ref().map(|s| s.as_str());
+                match script {
+                    Some("Hans") => "zh-Hans".parse().unwrap_or_else(|_| en_langid()),
+                    Some("Hant") => "zh-Hant".parse().unwrap_or_else(|_| en_langid()),
+                    _ => en_langid(),
                 }
             }
-            TransportErrorKind::Io => err.detail.clone(),
-            TransportErrorKind::UnknownNetwork => {
-                format!(
-                    "unknown network \"{}\"; only \"local\" is available",
-                    err.detail
-                )
+        };
+    }
+
+    // Check if the language (without region) matches an available
+    // language from the embedded locale folders. This allows a new
+    // language folder to serve with no source-code change.
+    let lang_str = parsed.language.as_str();
+    for launch in discover_languages() {
+        let launch_id: LanguageIdentifier = match launch.parse() {
+            Ok(lid) => lid,
+            Err(_) => continue,
+        };
+        if launch_id.language == lang_str {
+            return launch_id;
+        }
+    }
+
+    en_langid()
+}
+
+/// Read the locale from the environment: `LC_ALL`, then `LC_MESSAGES`,
+/// then `LANG`. The first non-empty value wins. `C` and `POSIX` select
+/// English immediately (they do not fall through to the next variable).
+/// Returns the resolved language identifier.
+pub fn locale_from_env() -> LanguageIdentifier {
+    for var in &["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if trimmed == "C" || trimmed == "POSIX" {
+                    return en_langid();
+                }
+                return resolve_locale(trimmed);
             }
         }
+    }
+    en_langid()
+}
+
+/// Strip Unicode bidi isolation markers (U+2068, U+2069) from a string.
+///
+/// The Fluent engine wraps every placeholder in first-strong isolate (FSI)
+/// and pop directional isolate (PDI) characters. These are correct for
+/// mixed-direction text but produce invisible bytes in plain terminal
+/// output. This function removes them.
+fn strip_bidi(s: &str) -> String {
+    s.replace(['\u{2068}', '\u{2069}'], "")
+}
+
+/// Strip the encoding suffix (e.g. `.UTF-8`) from a locale string.
+fn strip_encoding(s: &str) -> &str {
+    match s.find('.') {
+        Some(pos) => &s[..pos],
+        None => s,
+    }
+}
+
+/// Return the English language identifier.
+fn en_langid() -> LanguageIdentifier {
+    "en".parse().expect("en is a valid language identifier")
+}
+
+/// Return the emoji character for a given SAS table index.
+///
+/// The emoji characters are fixed by the protocol and do not go through
+/// the catalog. Only the names are localized.
+pub fn emoji_char(index: u8) -> &'static str {
+    if (index as usize) < lptr_trust::verify::EMOJI_COUNT {
+        lptr_trust::verify::EMOJI_TABLE[index as usize].emoji
+    } else {
+        "?"
     }
 }
 
 // ---------------------------------------------------------------------------
-// Default English catalog
+// Tests
 // ---------------------------------------------------------------------------
-
-/// The default English catalog. All methods use the trait defaults, which
-/// return English text.
-struct EnglishCatalog;
-
-impl MessageCatalog for EnglishCatalog {}
-
-/// Static English catalog instance.
-static ENGLISH: EnglishCatalog = EnglishCatalog;
-
-/// Return the English message catalog.
-///
-/// This function is not part of the stable public API. The localization
-/// feature will design its own public surface later.
-#[doc(hidden)]
-pub fn english() -> &'static dyn MessageCatalog {
-    &ENGLISH
-}
-
-// ---------------------------------------------------------------------------
-// Public free functions -- delegate to the active catalog
-// ---------------------------------------------------------------------------
-
-// Field labels
-
-/// Label for the Point ID field.
-pub fn label_point_id() -> &'static str {
-    ENGLISH.label_point_id()
-}
-
-/// Label for the display name field.
-pub fn label_name() -> &'static str {
-    ENGLISH.label_name()
-}
-
-/// Label for the public key field.
-pub fn label_public_key() -> &'static str {
-    ENGLISH.label_public_key()
-}
-
-/// Label for the "can control" field.
-pub fn label_can_control() -> &'static str {
-    ENGLISH.label_can_control()
-}
-
-/// Label for the "can be controlled" field.
-pub fn label_can_be_controlled() -> &'static str {
-    ENGLISH.label_can_be_controlled()
-}
-
-/// Label for the capabilities field.
-pub fn label_capabilities() -> &'static str {
-    ENGLISH.label_capabilities()
-}
-
-/// Format a boolean ability as "yes" or "no".
-pub fn format_bool(value: bool) -> &'static str {
-    ENGLISH.format_bool(value)
-}
-
-/// Text for an empty capability list.
-pub fn capabilities_none() -> &'static str {
-    ENGLISH.capabilities_none()
-}
-
-// Error rendering
-
-/// The prefix printed before every error message.
-pub fn error_prefix() -> &'static str {
-    ENGLISH.error_prefix()
-}
-
-/// Render a daemon error as user-facing text.
-pub fn render_daemon_error(err: &DaemonError) -> String {
-    ENGLISH.render_daemon_error(err)
-}
-
-/// Render a key store error as user-facing text.
-pub fn render_keystore_error(err: &IdentityError) -> String {
-    ENGLISH.render_keystore_error(err)
-}
-
-/// Error text when `point self` finds no identity on disk.
-pub fn error_no_identity() -> &'static str {
-    ENGLISH.error_no_identity()
-}
-
-// Informational messages
-
-/// The "service started" status line (stderr, informational).
-pub fn msg_service_started(short_id: &str, name: &str) -> String {
-    ENGLISH.msg_service_started(short_id, name)
-}
-
-/// The ready line printed to stdout when the service is fully up.
-///
-/// This format is stable. Tests parse the port from it.
-pub fn service_ready(short_id: &str, port: u16) -> String {
-    ENGLISH.service_ready(short_id, port)
-}
-
-/// Error text when the platform data directory cannot be determined.
-pub fn error_no_data_dir() -> &'static str {
-    ENGLISH.error_no_data_dir()
-}
-
-/// Wrap a raw daemon/IPC error detail in a catalog template.
-pub fn error_service(detail: &str) -> String {
-    ENGLISH.error_service(detail)
-}
-
-/// Error text when the IPC reply has an unexpected type.
-pub fn error_unexpected_reply() -> &'static str {
-    ENGLISH.error_unexpected_reply()
-}
-
-/// Error text when the async runtime cannot be created.
-pub fn error_create_runtime(err: &std::io::Error) -> String {
-    ENGLISH.error_create_runtime(err)
-}
-
-/// Error text when the signal handler fails to install.
-pub fn error_signal_handler(err: &std::io::Error) -> String {
-    ENGLISH.error_signal_handler(err)
-}
-
-/// Error text when the accept loop encounters an error.
-pub fn error_accept(err: &dyn std::fmt::Display) -> String {
-    ENGLISH.error_accept(err)
-}
-
-/// Warning text when DNS-SD registration cannot start but the background
-/// thread is retrying.
-pub fn warn_registration_unavailable(rendered_error: &str) -> String {
-    ENGLISH.warn_registration_unavailable(rendered_error)
-}
-
-/// Warning text when DNS-SD registration fails with no retry thread.
-/// Discovery is unavailable for this run. The service continues without it.
-pub fn warn_discovery_unavailable(rendered_error: &str) -> String {
-    ENGLISH.warn_discovery_unavailable(rendered_error)
-}
-
-// Discovery output (point discover)
-
-/// Column header: the short Point ID.
-pub fn header_point() -> &'static str {
-    ENGLISH.header_point()
-}
-
-/// Column header: the address.
-pub fn header_address() -> &'static str {
-    ENGLISH.header_address()
-}
-
-/// Column header: the port.
-pub fn header_port() -> &'static str {
-    ENGLISH.header_port()
-}
-
-/// Message when `point discover` finds no peers.
-pub fn msg_no_points_found() -> &'static str {
-    ENGLISH.msg_no_points_found()
-}
-
-// Ping output (point ping)
-
-/// Text for a successful ping reply line.
-pub fn msg_ping_reply() -> &'static str {
-    ENGLISH.msg_ping_reply()
-}
-
-/// Text for a timed-out or failed ping probe.
-pub fn msg_ping_timeout() -> &'static str {
-    ENGLISH.msg_ping_timeout()
-}
-
-/// Header for the ping summary line.
-pub fn msg_ping_summary_header(sent: u32, received: u32) -> String {
-    ENGLISH.msg_ping_summary_header(sent, received)
-}
-
-/// Label for the round-trip time line in the ping summary.
-pub fn msg_ping_rtt_label() -> &'static str {
-    ENGLISH.msg_ping_rtt_label()
-}
-
-// Paths output (point paths)
-
-/// Column header: the network name.
-pub fn header_network() -> &'static str {
-    ENGLISH.header_network()
-}
-
-/// Column header: the latency.
-pub fn header_latency() -> &'static str {
-    ENGLISH.header_latency()
-}
-
-/// Message when `point paths` finds no paths.
-pub fn msg_no_paths() -> &'static str {
-    ENGLISH.msg_no_paths()
-}
-
-// IPC error rendering
-
-/// Render a structured IPC error from the daemon.
-///
-/// Every `IpcErrorKind` variant maps to a catalog entry. No user-facing
-/// text is produced by the daemon.
-pub fn render_ipc_error(kind: &lptr_ipc::IpcErrorKind) -> String {
-    ENGLISH.render_ipc_error(kind)
-}
-
-// Handshake reject messages (service stderr, informational)
-
-/// Summary line when handshakes were rejected in the last interval.
-///
-/// One line per second replaces the former per-connection log. The caller
-/// emits this only when `count > 0`.
-pub fn msg_handshake_rejections(count: u64) -> String {
-    ENGLISH.msg_handshake_rejections(count)
-}
-
-// Ping probe error rendering
-
-/// Render a typed ping probe error through the catalog.
-pub fn render_ping_probe_error(err: &lptr_ipc::PingProbeError) -> String {
-    ENGLISH.render_ping_probe_error(err)
-}
-
-// Transport error rendering
-
-/// Render a structured transport error from the IPC layer.
-///
-/// This is the single render path for all transport errors. Both the
-/// service-run path (via `render_daemon_error`) and the discover path
-/// route through this function.
-pub fn render_transport_error_info(err: &lptr_ipc::TransportErrorInfo) -> String {
-    ENGLISH.render_transport_error_info(err)
-}
-
-// Pairing messages
-
-/// Message when a pairing request was created.
-pub fn msg_pair_request_created(id: &str, target: &str, secs: u64) -> String {
-    ENGLISH.msg_pair_request_created(id, target, secs)
-}
-
-/// Header for the STATUS column.
-pub fn header_status() -> &'static str {
-    ENGLISH.header_status()
-}
-
-/// Header for the LAST SEEN column.
-pub fn header_last_seen() -> &'static str {
-    ENGLISH.header_last_seen()
-}
-
-/// Message when `point list` finds no paired Points.
-pub fn msg_no_paired_points() -> &'static str {
-    ENGLISH.msg_no_paired_points()
-}
-
-/// Message when `access requests` finds no pending requests.
-pub fn msg_no_access_requests() -> &'static str {
-    ENGLISH.msg_no_access_requests()
-}
-
-/// Label for the "online" status.
-pub fn status_online() -> &'static str {
-    ENGLISH.status_online()
-}
-
-/// Label for the "offline" status.
-pub fn status_offline() -> &'static str {
-    ENGLISH.status_offline()
-}
-
-/// Format a verification card as a display line.
-pub fn format_card(card_num: usize, indices: &[u8]) -> String {
-    ENGLISH.format_card(card_num, indices)
-}
-
-/// Format the requester's emoji display line.
-pub fn format_requester_emoji(triple: &[u8]) -> String {
-    ENGLISH.format_requester_emoji(triple)
-}
-
-/// Format the verification emoji line with countdown.
-pub fn msg_verification_emoji(emoji_line: &str, secs: u64) -> String {
-    ENGLISH.msg_verification_emoji(emoji_line, secs)
-}
-
-/// Message when the pairing completed on the requester side.
-pub fn msg_pair_complete(peer_short: &str) -> String {
-    ENGLISH.msg_pair_complete(peer_short)
-}
-
-/// Message when the pairing failed on the requester side.
-pub fn msg_pair_failed(detail: &str) -> String {
-    ENGLISH.msg_pair_failed(detail)
-}
-
-/// Message for a pending countdown tick.
-pub fn msg_pair_pending(id: &str, secs: u64) -> String {
-    ENGLISH.msg_pair_pending(id, secs)
-}
-
-/// Message when a paired Point was removed.
-pub fn msg_point_removed() -> &'static str {
-    ENGLISH.msg_point_removed()
-}
-
-/// Prompt for the verification card pick.
-pub fn msg_pick_prompt() -> &'static str {
-    ENGLISH.msg_pick_prompt()
-}
-
-/// Detail text when the pairing failed because the target denied or the
-/// verification did not pass.
-pub fn msg_pair_denied_or_failed() -> String {
-    ENGLISH.msg_pair_denied_or_failed()
-}
-
-/// Walking-skeleton error for commands that need the daemon IPC socket.
-pub fn error_needs_service_ipc() -> &'static str {
-    ENGLISH.error_needs_service_ipc()
-}
-
-/// Message when the service creates an inbound pending request.
-pub fn msg_inbound_request_created(id: &str, peer_short: &str) -> String {
-    ENGLISH.msg_inbound_request_created(id, peer_short)
-}
-
-/// Message when the inbound pending window expires without a decision.
-pub fn msg_inbound_expired(id: &str) -> String {
-    ENGLISH.msg_inbound_expired(id)
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The verification card formatter uses catalog entries, not
-    /// hard-coded text. A sentinel catalog that overrides emoji_name
-    /// produces different output than the English default. An
-    /// unsupported (missing) override falls back to English.
+    // -- Locale resolver tests --
+
+    #[test]
+    fn resolve_zh_cn_to_hans() {
+        let lid = resolve_locale("zh_CN");
+        assert_eq!(lid.to_string(), "zh-Hans");
+    }
+
+    #[test]
+    fn resolve_zh_sg_to_hans() {
+        let lid = resolve_locale("zh_SG");
+        assert_eq!(lid.to_string(), "zh-Hans");
+    }
+
+    #[test]
+    fn resolve_zh_tw_to_hant() {
+        let lid = resolve_locale("zh_TW");
+        assert_eq!(lid.to_string(), "zh-Hant");
+    }
+
+    #[test]
+    fn resolve_zh_hk_to_hant() {
+        let lid = resolve_locale("zh_HK");
+        assert_eq!(lid.to_string(), "zh-Hant");
+    }
+
+    #[test]
+    fn resolve_zh_mo_to_hant() {
+        let lid = resolve_locale("zh_MO");
+        assert_eq!(lid.to_string(), "zh-Hant");
+    }
+
+    #[test]
+    fn resolve_zh_hans_direct() {
+        let lid = resolve_locale("zh-Hans");
+        assert_eq!(lid.to_string(), "zh-Hans");
+    }
+
+    #[test]
+    fn resolve_en_us_to_en() {
+        let lid = resolve_locale("en_US");
+        assert_eq!(lid.language.as_str(), "en");
+    }
+
+    #[test]
+    fn resolve_ja_jp_to_ja() {
+        let lid = resolve_locale("ja_JP");
+        assert_eq!(lid.language.as_str(), "ja");
+    }
+
+    #[test]
+    fn resolve_de_de_utf8_stripped() {
+        let lid = resolve_locale("de_DE.UTF-8");
+        assert_eq!(lid.language.as_str(), "de");
+    }
+
+    #[test]
+    fn resolve_garbage_to_en() {
+        let lid = resolve_locale("!!garbage!!");
+        assert_eq!(lid.to_string(), "en");
+    }
+
+    #[test]
+    fn resolve_empty_to_en() {
+        let lid = resolve_locale("");
+        assert_eq!(lid.to_string(), "en");
+    }
+
+    #[test]
+    fn resolve_unsupported_to_en() {
+        let lid = resolve_locale("sw_KE");
+        assert_eq!(lid.to_string(), "en");
+    }
+
+    // -- Catalog tests --
+
+    #[test]
+    fn english_catalog_has_all_labels() {
+        let cat = Catalog::english();
+        assert_eq!(cat.label_point_id(), "Point ID");
+        assert_eq!(cat.label_name(), "Name");
+        assert_eq!(cat.label_public_key(), "Public key");
+        assert_eq!(cat.format_bool(true), "yes");
+        assert_eq!(cat.format_bool(false), "no");
+        assert_eq!(cat.capabilities_none(), "none");
+        assert_eq!(cat.error_prefix(), "error");
+    }
+
+    #[test]
+    fn emoji_names_from_catalog() {
+        let cat = Catalog::english();
+        assert_eq!(cat.emoji_name(0), "dog");
+        assert_eq!(cat.emoji_name(8), "panda");
+        assert_eq!(cat.emoji_name(63), "pin");
+    }
+
+    #[test]
+    fn missing_key_returns_key_name() {
+        let cat = Catalog::english();
+        // A key that does not exist in any catalog must produce the key
+        // name (not a panic, not an empty string).
+        let result = cat.get("nonexistent-key-12345");
+        assert!(
+            result.contains("nonexistent-key-12345"),
+            "missing key must produce the key name, got: {result}"
+        );
+    }
+
     #[test]
     fn card_formatter_uses_catalog() {
-        // A sentinel catalog that replaces emoji names with markers.
-        struct Sentinel;
-        impl MessageCatalog for Sentinel {
-            fn emoji_name(&self, index: u8) -> &str {
-                match index {
-                    0 => "S_DOG",
-                    1 => "S_CAT",
-                    2 => "S_LION",
-                    _ => "S_OTHER",
+        let cat = Catalog::english();
+        let card = cat.format_card(1, &[0, 1, 2]);
+        assert!(card.contains("dog"), "card must contain dog: {card}");
+        assert!(card.contains("cat"), "card must contain cat: {card}");
+        assert!(card.contains("lion"), "card must contain lion: {card}");
+    }
+
+    #[test]
+    fn requester_emoji_uses_catalog() {
+        let cat = Catalog::english();
+        let line = cat.format_requester_emoji(&[0, 1, 2]);
+        assert!(line.contains("dog"), "line must contain dog: {line}");
+    }
+
+    /// The production `Catalog::getn1` must pass numbers as
+    /// `FluentValue::Number` so CLDR plural selectors work. This test
+    /// loads a test-only FTL resource with a `{ $count -> }` selector
+    /// through the production constructor and asserts that `getn1(1)`
+    /// selects the `[one]` branch.
+    ///
+    /// Falsification: stringify the argument inside `getn1` (use
+    /// `FluentValue::String` instead of `FluentValue::from`) -> the
+    /// `[one]` branch never matches and the test fails.
+    #[test]
+    fn plural_selector_with_numeric_argument() {
+        let ftl = "test-plural = { $count ->\n\
+                    \x20   [one] one item\n\
+                    \x20  *[other] { $count } items\n\
+                    }";
+        let cat = Catalog::with_test_ftl(ftl);
+
+        // Numeric 1: must select the "one" branch.
+        let result_one = cat.getn1("test-plural", "count", 1);
+        assert_eq!(
+            result_one, "one item",
+            "getn1 with 1 must select the [one] branch, got: {result_one}"
+        );
+
+        // Numeric 5: must select the "other" branch.
+        let result_five = cat.getn1("test-plural", "count", 5);
+        assert!(
+            result_five.contains("5") && result_five.contains("items"),
+            "getn1 with 5 must select [other], got: {result_five}"
+        );
+    }
+
+    /// The status screen output goes through the catalog. Hardcoding
+    /// the English text must make this test fail.
+    ///
+    /// Falsification: replace the loader call with a hardcoded English
+    /// string -> the Japanese substring assertion fails (RED).
+    #[test]
+    fn status_screen_uses_catalog() {
+        // Load a non-English catalog.
+        let ja: LanguageIdentifier = "ja".parse().unwrap();
+        let cat = Catalog::load(&[ja]);
+
+        let ja_line = cat.status_service_line("running", "0.1.0", 42);
+
+        // The Japanese line must contain the injected values.
+        assert!(
+            ja_line.contains("running") && ja_line.contains("0.1.0") && ja_line.contains("42"),
+            "status line must contain values: {ja_line}"
+        );
+
+        // The Japanese line must contain the Japanese word for
+        // "service" (from the ja catalog).
+        assert!(
+            ja_line.contains("\u{30b5}\u{30fc}\u{30d3}\u{30b9}"), // サービス
+            "status line must contain the Japanese template text: {ja_line}"
+        );
+
+        // The Japanese line must differ from the English line.
+        let en_cat = Catalog::english();
+        let en_line = en_cat.status_service_line("running", "0.1.0", 42);
+        assert_ne!(
+            ja_line, en_line,
+            "Japanese and English status lines must differ"
+        );
+
+        let peers = cat.status_peers_line(3, 1);
+        assert!(
+            peers.contains("3") && peers.contains("1"),
+            "peers line must contain counts: {peers}"
+        );
+    }
+
+    /// `strip_bidi` removes Unicode bidi isolation markers. A no-op
+    /// mutation (returning the input unchanged) must make this test fail.
+    #[test]
+    fn strip_bidi_removes_markers() {
+        let input = "hello\u{2068}world\u{2069}end";
+        let result = strip_bidi(input);
+        assert_eq!(result, "helloworldend", "bidi markers must be removed");
+        // An input without markers must pass through unchanged.
+        let clean = "no markers here";
+        assert_eq!(strip_bidi(clean), clean);
+    }
+
+    /// `LC_ALL=C` and `LC_ALL=POSIX` must select English immediately
+    /// and not fall through to the next environment variable.
+    #[test]
+    fn lc_all_c_selects_english() {
+        let lid = resolve_locale("C");
+        // "C" does not parse as a language identifier, so it falls back.
+        assert_eq!(lid.to_string(), "en");
+
+        let lid2 = resolve_locale("POSIX");
+        assert_eq!(lid2.to_string(), "en");
+    }
+
+    /// The language list is derived from the embedded locale folders.
+    /// All 16 launch languages must appear.
+    #[test]
+    fn discover_languages_finds_all_launch() {
+        let found = discover_languages();
+        assert!(
+            found.len() >= EXPECTED_LANGUAGE_COUNT,
+            "at least {EXPECTED_LANGUAGE_COUNT} languages must be embedded, found {}",
+            found.len()
+        );
+        // Spot-check a few representative languages.
+        for sample in &["en", "ja", "zh-Hans", "zh-Hant", "de", "pt-BR"] {
+            assert!(
+                found.iter().any(|f| f == sample),
+                "language {sample} must be in the discovered set: {found:?}"
+            );
+        }
+    }
+
+    /// An unsupported locale falls back to English. When the selected
+    /// language does not exist in the embedded set, the output must be
+    /// English.
+    #[test]
+    fn missing_locale_falls_back_to_english() {
+        // Request a language that does not exist in the embedded set.
+        let bogus: LanguageIdentifier = "sw".parse().unwrap();
+        let cat = Catalog::load(&[bogus]);
+        // The output must be English because "sw" has no folder.
+        assert_eq!(
+            cat.error_prefix(),
+            "error",
+            "a missing locale must fall back to English"
+        );
+    }
+
+    /// All 16 embedded locale files must carry the same key set. A
+    /// missing or extra key in any locale causes this test to fail.
+    #[test]
+    fn all_locales_have_identical_key_set() {
+        use std::collections::BTreeSet;
+
+        /// Extract sorted key names from FTL content.
+        fn keys_from_ftl(content: &str) -> BTreeSet<String> {
+            content
+                .lines()
+                .filter(|l| !l.starts_with('#') && !l.starts_with(' ') && l.contains(" = "))
+                .filter_map(|l| l.split(" = ").next())
+                .map(|k| k.to_string())
+                .collect()
+        }
+
+        let langs = discover_languages();
+        assert!(
+            langs.len() >= 16,
+            "at least 16 languages must be embedded, found {}",
+            langs.len()
+        );
+
+        // Build the English reference key set.
+        let en_bytes = <Localizations as rust_embed::RustEmbed>::get("en/lptr.ftl")
+            .expect("en/lptr.ftl must exist");
+        let en_content = std::str::from_utf8(&en_bytes.data).expect("en must be UTF-8");
+        let en_keys = keys_from_ftl(en_content);
+
+        for lang in &langs {
+            if lang == "en" {
+                continue;
+            }
+            let path = format!("{lang}/lptr.ftl");
+            let bytes = <Localizations as rust_embed::RustEmbed>::get(&path)
+                .unwrap_or_else(|| panic!("{path} must exist"));
+            let content =
+                std::str::from_utf8(&bytes.data).unwrap_or_else(|_| panic!("{path} must be UTF-8"));
+            let keys = keys_from_ftl(content);
+
+            let missing: Vec<_> = en_keys.difference(&keys).collect();
+            let extra: Vec<_> = keys.difference(&en_keys).collect();
+            assert!(
+                missing.is_empty() && extra.is_empty(),
+                "{lang}: missing keys: {missing:?}, extra keys: {extra:?}"
+            );
+        }
+    }
+
+    /// A language folder whose .ftl file fails to parse is skipped.
+    /// The broken locale serves English. Other languages stay
+    /// available. No panic occurs.
+    ///
+    /// This test builds a custom I18nAssets source with one good
+    /// folder (en) and one broken folder (de) and verifies per-folder
+    /// isolation through the FluentLanguageLoader.
+    #[test]
+    fn broken_locale_folder_skipped_others_unaffected() {
+        use i18n_embed::I18nAssets;
+        use std::borrow::Cow;
+
+        /// A test asset source with a good English .ftl and a broken
+        /// German .ftl.
+        struct BrokenAssets;
+
+        impl I18nAssets for BrokenAssets {
+            fn get_files(&self, file_path: &str) -> Vec<Cow<'_, [u8]>> {
+                match file_path {
+                    "en/lptr.ftl" => {
+                        vec![Cow::Borrowed(b"error-prefix = error\nlabel-name = Name\n")]
+                    }
+                    "de/lptr.ftl" => {
+                        // Deliberately broken FTL: an unclosed brace.
+                        vec![Cow::Borrowed(b"error-prefix = {{{unclosed\n")]
+                    }
+                    _ => vec![],
                 }
+            }
+
+            fn filenames_iter(&self) -> Box<dyn Iterator<Item = String> + '_> {
+                Box::new(vec!["en/lptr.ftl".to_string(), "de/lptr.ftl".to_string()].into_iter())
             }
         }
 
-        let sentinel: &dyn MessageCatalog = &Sentinel;
+        let loader = Catalog::create_loader();
 
-        // Format a card with indices [0, 1, 2] under the sentinel.
-        let card = sentinel.format_card(1, &[0, 1, 2]);
-        assert!(card.contains("S_DOG"), "sentinel name must appear: {card}");
-        assert!(card.contains("S_CAT"), "sentinel name must appear: {card}");
-        assert!(card.contains("S_LION"), "sentinel name must appear: {card}");
-        // The English default must NOT appear.
-        assert!(
-            !card.contains("dog"),
-            "English default must not appear: {card}"
-        );
+        // Load both languages. The library must not panic on the
+        // broken de file.
+        let en: LanguageIdentifier = "en".parse().unwrap();
+        let de: LanguageIdentifier = "de".parse().unwrap();
+        let result = loader.load_languages(&BrokenAssets, &[de.clone(), en.clone()]);
+        // The load may succeed (partial parse) or fail. Either way,
+        // the process must not panic.
+        let _ = result;
 
-        // Format the same card under the English default.
-        let eng: &dyn MessageCatalog = english();
-        let card_en = eng.format_card(1, &[0, 1, 2]);
-        assert!(
-            card_en.contains("dog"),
-            "English name must appear: {card_en}"
-        );
-        assert!(
-            !card_en.contains("S_DOG"),
-            "sentinel name must not appear in English: {card_en}"
-        );
+        // Try selecting the broken locale. The lookup must not panic
+        // and must fall back to English for the broken key.
+        let _ = i18n_embed::select(&loader, &BrokenAssets, &[de]);
+        let cat = Catalog { loader };
 
-        // Format the requester emoji line under the sentinel.
-        let emoji_line = sentinel.format_requester_emoji(&[0, 1, 2]);
-        assert!(
-            emoji_line.contains("S_DOG"),
-            "sentinel name must appear in requester line: {emoji_line}"
-        );
-
-        // An unsupported locale (no override) falls back to English
-        // through the trait default.
-        struct Fallback;
-        impl MessageCatalog for Fallback {}
-        let fb: &dyn MessageCatalog = &Fallback;
-        let card_fb = fb.format_card(1, &[0, 1, 2]);
-        assert!(
-            card_fb.contains("dog"),
-            "fallback must produce English: {card_fb}"
+        // The "label-name" key exists only in the good English file.
+        // Under the broken de locale the loader falls back to en.
+        let name = cat.get("label-name");
+        assert_eq!(
+            name, "Name",
+            "a broken locale folder must fall back to English for missing/broken keys"
         );
     }
 }

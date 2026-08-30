@@ -94,7 +94,7 @@ async fn happy_path_pairing() {
             &name_a,
             &pk_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -212,7 +212,7 @@ async fn wrong_pick_aborts() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -306,7 +306,7 @@ async fn deny_aborts() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -380,7 +380,7 @@ async fn remove_blocks_known_keys() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -471,7 +471,7 @@ async fn inbound_without_ipc_denies() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -548,7 +548,7 @@ async fn request_to_paired_target_stops() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -665,7 +665,7 @@ async fn verify_timeout_aborts() {
             "Device A",
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
@@ -1124,7 +1124,7 @@ async fn malicious_name_sanitized_in_store() {
             &name_a,
             &pub_a,
             &mgr_a2,
-            |_| {},
+            |_, _| {},
         )
         .await
     });
