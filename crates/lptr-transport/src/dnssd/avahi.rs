@@ -151,6 +151,15 @@ trait AvahiEntryGroup {
     #[zbus(name = "Reset")]
     fn reset(&self) -> zbus::Result<()>;
 
+    /// Query the current state of the entry group.
+    ///
+    /// Returns the Avahi entry group state code: 0 = UNCOMMITTED,
+    /// 1 = REGISTERING, 2 = ESTABLISHED, 3 = COLLISION, 4 = FAILURE.
+    /// When the daemon restarted, the object path is stale and the
+    /// call fails with `UnknownObject`.
+    #[zbus(name = "GetState")]
+    fn get_state(&self) -> zbus::Result<i32>;
+
     /// Signal: entry group state changed.
     #[zbus(signal, name = "StateChanged")]
     fn state_changed(&self, state: i32, error: &str) -> zbus::Result<()>;
@@ -597,7 +606,7 @@ async fn browse_continuous_async(
 
         // Log the error (the service log captures it).
         if let Err(ref e) = result {
-            eprintln!("background browse: {e}; retry in {retry_secs}s");
+            tracing::warn!("discovery lost: {e}; retrying in {retry_secs}s");
         }
 
         // Clear the cache on disconnect so stale entries do not persist.
@@ -707,6 +716,26 @@ async fn browse_continuous_inner(
             detail: format!("start browser: {e}"),
         })?;
 
+    tracing::info!("discovery restored");
+
+    // Subscribe to NameOwnerChanged for "org.freedesktop.Avahi".
+    // When the daemon restarts, the D-Bus well-known name changes
+    // owner. zbus 5.x keeps signal streams alive across owner
+    // changes, so the item_new/item_remove streams never end. This
+    // subscription detects the restart and forces a reconnect.
+    let dbus_proxy =
+        zbus::fdo::DBusProxy::new(&connection)
+            .await
+            .map_err(|e| TransportError::BrowseFailed {
+                detail: format!("DBus proxy: {e}"),
+            })?;
+    let mut owner_stream = dbus_proxy
+        .receive_name_owner_changed_with_args(&[(0, "org.freedesktop.Avahi")])
+        .await
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("NameOwnerChanged subscription: {e}"),
+        })?;
+
     let per_resolve = std::time::Duration::from_secs(2);
     let mut seen_names: HashSet<String> = HashSet::new();
     let mut removed_names: HashSet<String> = HashSet::new();
@@ -765,6 +794,16 @@ async fn browse_continuous_inner(
                     let _ = browser.free().await;
                     return Ok(());
                 }
+            }
+
+            _owner_event = owner_stream.next() => {
+                // Either the owner changed (daemon restarted) or the
+                // subscription ended (connection can no longer be
+                // trusted). Both cases require a reconnect.
+                let _ = browser.free().await;
+                return Err(TransportError::BrowseFailed {
+                    detail: "owner watch ended or owner changed".to_string(),
+                });
             }
 
             signal = item_new.next(), if !item_new_ended => {
@@ -1114,8 +1153,8 @@ async fn registration_loop(
         let builder = match zbus::connection::Builder::system() {
             Ok(b) => b.method_timeout(CONNECT_TIMEOUT),
             Err(e) => {
-                eprintln!(
-                    "DNS-SD registration: D-Bus address failed: {e}; retrying in {retry_secs}s"
+                tracing::warn!(
+                    "DNS-SD registration lost (D-Bus address: {e}); retrying in {retry_secs}s"
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1128,8 +1167,8 @@ async fn registration_loop(
         let connection = match tokio::time::timeout(CONNECT_TIMEOUT, builder.build()).await {
             Ok(Ok(c)) => c,
             Ok(Err(e)) => {
-                eprintln!(
-                    "DNS-SD registration: D-Bus connect failed: {e}; retrying in {retry_secs}s"
+                tracing::warn!(
+                    "DNS-SD registration lost (D-Bus connect: {e}); retrying in {retry_secs}s"
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1139,8 +1178,8 @@ async fn registration_loop(
                 continue;
             }
             Err(_elapsed) => {
-                eprintln!(
-                    "DNS-SD registration: D-Bus connect timed out; retrying in {retry_secs}s"
+                tracing::warn!(
+                    "DNS-SD registration lost (D-Bus connect timed out); retrying in {retry_secs}s"
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1154,8 +1193,8 @@ async fn registration_loop(
         let server = match AvahiServerProxy::new(&connection).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "DNS-SD registration: Avahi proxy failed: {e}; retrying in {retry_secs}s"
+                tracing::warn!(
+                    "DNS-SD registration lost (Avahi proxy: {e}); retrying in {retry_secs}s"
                 );
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
                 if async_sleep_until_or_stop(deadline, stop).await {
@@ -1170,7 +1209,7 @@ async fn registration_loop(
             match create_entry_group(&connection, &server, &instance_name, txt_pairs, port).await {
                 Ok(g) => g,
                 Err(e) => {
-                    eprintln!("DNS-SD registration failed: {e}; retrying in {retry_secs}s");
+                    tracing::warn!("DNS-SD registration lost ({e}); retrying in {retry_secs}s");
                     let deadline = Instant::now() + Duration::from_secs(retry_secs);
                     if async_sleep_until_or_stop(deadline, stop).await {
                         break;
@@ -1187,8 +1226,8 @@ async fn registration_loop(
         let state_stream = match group.receive_state_changed().await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "DNS-SD registration: state signal stream failed: {e}; retrying in {retry_secs}s"
+                tracing::warn!(
+                    "DNS-SD registration lost (state stream: {e}); retrying in {retry_secs}s"
                 );
                 let _ = group.free().await;
                 let deadline = Instant::now() + Duration::from_secs(retry_secs);
@@ -1201,8 +1240,14 @@ async fn registration_loop(
         };
 
         let mut state_stream = std::pin::pin!(state_stream);
+        tracing::info!("DNS-SD registration established");
 
-        // Keep alive: poll signals and the stop flag.
+        // Heartbeat interval: probe the daemon to detect a restart
+        // that does not close the D-Bus connection.
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(30));
+        heartbeat.tick().await; // consume the immediate first tick
+
+        // Keep alive: poll signals, heartbeat, and the stop flag.
         loop {
             if should_stop(stop) {
                 let _ = group.free().await;
@@ -1210,8 +1255,36 @@ async fn registration_loop(
             }
 
             tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(250)) => {
-                    // Check the stop flag on the next iteration.
+                _ = heartbeat.tick() => {
+                    // Probe the entry group's object path. When the
+                    // daemon restarted, the path is stale and the
+                    // call fails with UnknownObject. A server-level
+                    // probe (GetVersionString) would reach the NEW
+                    // daemon and succeed even though the entry group
+                    // belongs to the DEAD one.
+                    let probe = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        group.get_state(),
+                    )
+                    .await;
+                    match probe {
+                        Ok(Ok(_)) => {} // entry group is alive
+                        _ => {
+                            tracing::warn!(
+                                "DNS-SD registration lost (heartbeat failed); \
+                                 retrying in {retry_secs}s"
+                            );
+                            let _ = group.free().await;
+                            let deadline =
+                                Instant::now() + Duration::from_secs(retry_secs);
+                            if async_sleep_until_or_stop(deadline, stop).await {
+                                break 'outer;
+                            }
+                            retry_secs =
+                                (retry_secs * 2).min(REGISTRATION_RETRY_MAX_SECS);
+                            continue 'outer;
+                        }
+                    }
                 }
                 state_opt = state_stream.next() => {
                     match state_opt {
@@ -1222,8 +1295,9 @@ async fn registration_loop(
                                 // 0 = UNCOMMITTED, 1 = REGISTERING, 2 = ESTABLISHED,
                                 // 3 = COLLISION, 4 = FAILURE
                                 if state == 4 {
-                                    eprintln!(
-                                        "DNS-SD registration: entry group failure: {}; rebuilding",
+                                    tracing::warn!(
+                                        "DNS-SD registration lost (entry group failure: {}); \
+                                         retrying in {retry_secs}s",
                                         args.error()
                                     );
                                     let _ = group.free().await;
@@ -1239,7 +1313,7 @@ async fn registration_loop(
                                     // Per the Avahi reference, do not free the group on
                                     // collision so that mDNS traffic limiting stays
                                     // effective.
-                                    eprintln!("DNS-SD registration: name collision; renaming");
+                                    tracing::warn!("DNS-SD registration: name collision; renaming");
 
                                     // Get an alternative name. If the daemon call fails,
                                     // fall back to a locally generated suffix.
@@ -1319,8 +1393,8 @@ async fn registration_loop(
                         None => {
                             // The state stream ended (D-Bus connection dropped).
                             // Free the group best-effort, apply backoff, and rebuild.
-                            eprintln!(
-                                "DNS-SD registration: state stream ended; rebuilding in {retry_secs}s"
+                            tracing::warn!(
+                                "DNS-SD registration lost (state stream ended); retrying in {retry_secs}s"
                             );
                             let _ = group.free().await;
                             let deadline = Instant::now() + Duration::from_secs(retry_secs);

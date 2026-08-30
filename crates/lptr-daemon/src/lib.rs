@@ -773,10 +773,15 @@ pub async fn run_ik_session<S>(
 
     // Cleanup: remove the session and command channel only when the table
     // entry still belongs to us (a reconnect may have replaced it).
-    if let Ok(mut st) = sessions.lock() {
-        st.remove_if_established_at(&peer_id, established);
-    }
-    if let Ok(mut ch) = session_channels.lock() {
+    let removed = if let Ok(mut st) = sessions.lock() {
+        st.remove_if_established_at(&peer_id, established)
+    } else {
+        false
+    };
+    // Remove the channel entry only when the session entry was ours.
+    // A replacement session may have inserted a new channel; removing
+    // it would orphan the replacement.
+    if removed && let Ok(mut ch) = session_channels.lock() {
         ch.remove(&peer_id);
     }
 }

@@ -199,8 +199,8 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Get or create a session command channel.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
-        Ok(tx) => tx,
+    let (cmd_tx, established_at) = match get_or_dial(daemon, &peer_id).await {
+        Ok(pair) => pair,
         Err(e) => return dial_error_to_msg(e),
     };
 
@@ -263,6 +263,24 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     }
 
+    // When every probe timed out, the peer is unreachable. Tear down
+    // the session so the next request dials fresh. Guard the removal
+    // against a replacement session that arrived during the probe
+    // window: remove only the session that was probed (matched by
+    // established_at) and only the channel that belongs to it
+    // (matched by same_channel).
+    if rtts.is_empty() && !probes.is_empty() {
+        if let Ok(mut ch) = daemon.session_channels().lock()
+            && ch.get(&peer_id).is_some_and(|tx| tx.same_channel(&cmd_tx))
+        {
+            ch.remove(&peer_id);
+        }
+        drop(cmd_tx);
+        if let Ok(mut st) = daemon.sessions().lock() {
+            st.remove_if_established_at(&peer_id, established_at);
+        }
+    }
+
     // Build the summary.
     let sent = probes.len() as u32;
     let received = rtts.len() as u32;
@@ -320,8 +338,8 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Get or create a session.
-    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
-        Ok(tx) => tx,
+    let (cmd_tx, _established_at) = match get_or_dial(daemon, &peer_id).await {
+        Ok(pair) => pair,
         Err(e) => return dial_error_to_msg(e),
     };
 
@@ -660,17 +678,30 @@ fn internal_error(detail: &str) -> ServerMsg {
 async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
-) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
+) -> Result<(tokio::sync::mpsc::Sender<SessionCmd>, std::time::Instant), DialError> {
     // Check for an existing session command channel.
     if let Ok(ch) = daemon.session_channels().lock()
         && let Some(tx) = ch.get(peer_id).filter(|tx| !tx.is_closed())
     {
-        return Ok(tx.clone());
+        let established = daemon
+            .sessions()
+            .lock()
+            .ok()
+            .and_then(|st| st.get(peer_id).map(|s| s.established_at()))
+            .unwrap_or_else(std::time::Instant::now);
+        return Ok((tx.clone(), established));
     }
 
     // No live session: dial the peer.
     let local_secret = *daemon.identity().secret_key_bytes();
-    dial_peer_by_id(daemon, peer_id, &local_secret).await
+    let tx = dial_peer_by_id(daemon, peer_id, &local_secret).await?;
+    let established = daemon
+        .sessions()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(peer_id).map(|s| s.established_at()))
+        .unwrap_or_else(std::time::Instant::now);
+    Ok((tx, established))
 }
 
 /// Convert a [`DialError`] to an IPC server message.

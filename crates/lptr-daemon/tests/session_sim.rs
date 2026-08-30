@@ -636,3 +636,235 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
          a_is_smaller={a_is_smaller}"
     );
 }
+
+/// Shared setup for the ping-teardown tests. Creates a Daemon, pairs
+/// it with a peer, establishes an IK session where the peer never
+/// answers PONGs, and returns the handles needed by both test cases.
+struct PingTeardownHarness {
+    daemon: std::sync::Arc<lptr_daemon::Daemon>,
+    id_b: DeviceId,
+    secret_b: [u8; 32],
+    pub_b: [u8; 32],
+    established: std::time::Instant,
+    _keep: tokio::io::DuplexStream, // peer stream kept alive
+    _tmp: tempfile::TempDir,
+}
+
+async fn setup_ping_teardown_harness() -> PingTeardownHarness {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = std::sync::Arc::new(
+        lptr_daemon::Daemon::start(tmp.path().to_path_buf()).expect("daemon start"),
+    );
+
+    let (secret_b, pub_b, id_b) = gen_keypair(150);
+    {
+        let mut ts = daemon.trust_store().lock().unwrap();
+        let record = lptr_trust::store::PeerRecord {
+            device_id: id_b.clone(),
+            public_key: pub_b,
+            display_name: "Peer B".to_string(),
+            paired_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+        };
+        ts.insert(record).expect("insert peer record");
+    }
+
+    let own_pub =
+        PublicKey::from(&StaticSecret::from(*daemon.identity().secret_key_bytes())).to_bytes();
+    let own_id = daemon.identity().device_id().clone();
+    let local_secret = *daemon.identity().secret_key_bytes();
+
+    let (mut client_stream, mut server_stream) = duplex(65536);
+    let known = TestKnownKeys { keys: vec![pub_b] };
+    let peer_task = tokio::spawn(async move {
+        ik_initiate(&mut client_stream, &secret_b, &own_pub, &own_id)
+            .await
+            .unwrap();
+        client_stream
+    });
+    let (_, pre) = read_preamble(&mut server_stream).await.unwrap();
+    let our_transport = ik_respond(&mut server_stream, &local_secret, &pre, &known)
+        .await
+        .unwrap();
+    let peer_stream = peer_task.await.unwrap();
+
+    let session = lptr_secure::session::Session::new(id_b.clone(), our_transport, false);
+    let established = session.established_at();
+    daemon.sessions().lock().unwrap().insert(session);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .insert(id_b.clone(), cmd_tx);
+
+    let d2 = std::sync::Arc::clone(&daemon);
+    let id_b2 = id_b.clone();
+    tokio::spawn(async move {
+        run_ik_session(
+            server_stream,
+            id_b2,
+            established,
+            std::sync::Arc::clone(d2.sessions()),
+            std::sync::Arc::clone(d2.session_channels()),
+            cmd_rx,
+        )
+        .await;
+    });
+
+    PingTeardownHarness {
+        daemon,
+        id_b,
+        secret_b,
+        pub_b,
+        established,
+        _keep: peer_stream,
+        _tmp: tmp,
+    }
+}
+
+/// When every probe times out and NO replacement session exists, the
+/// teardown must remove the session and its channel from the daemon.
+///
+/// Falsification: delete the teardown block in `handle_ping`
+/// (router.rs). The session survives. The assertion "session must be
+/// removed after all-timeout teardown" goes RED.
+#[tokio::test]
+async fn all_probes_timeout_removes_session_no_replacement() {
+    use lptr_ipc::{PingResultReply, ServerMsg};
+
+    let h = setup_ping_teardown_harness().await;
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.id_b.short(),
+    })
+    .unwrap();
+    let reply = lptr_daemon::router::route(&h.daemon, "ping", &params).await;
+
+    match &reply {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            let pr: PingResultReply = lptr_ipc::decode_body(body).unwrap();
+            assert_eq!(pr.summary.received, 0, "all probes must time out");
+        }
+        other => panic!("expected ok result, got: {other:?}"),
+    }
+
+    let has_session = h.daemon.sessions().lock().unwrap().get(&h.id_b).is_some();
+    assert!(
+        !has_session,
+        "session must be removed after all-timeout teardown"
+    );
+
+    let has_channel = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&h.id_b);
+    assert!(
+        !has_channel,
+        "channel must be removed after all-timeout teardown"
+    );
+}
+
+/// When a replacement session arrives mid-probe, the guarded teardown
+/// must remove the OLD session but preserve the NEW one.
+///
+/// Falsification: use plain `st.remove` and unconditional `ch.remove`
+/// in the teardown. The new session is evicted. The assertion
+/// "replacement session must survive the guarded teardown" goes RED.
+#[tokio::test]
+async fn all_probes_timeout_replacement_survives() {
+    use lptr_ipc::{PingResultReply, ServerMsg};
+
+    let h = setup_ping_teardown_harness().await;
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.id_b.short(),
+    })
+    .unwrap();
+    let d_route = std::sync::Arc::clone(&h.daemon);
+    let route_handle =
+        tokio::spawn(async move { lptr_daemon::router::route(&d_route, "ping", &params).await });
+
+    // Wait 2 s, then insert a replacement session and channel.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let (mut c2, mut s2) = duplex(65536);
+    let known2 = TestKnownKeys {
+        keys: vec![h.pub_b],
+    };
+    let own_pub2 =
+        PublicKey::from(&StaticSecret::from(*h.daemon.identity().secret_key_bytes())).to_bytes();
+    let own_id2 = h.daemon.identity().device_id().clone();
+    let local_secret2 = *h.daemon.identity().secret_key_bytes();
+    let secret_b = h.secret_b;
+    let peer_task2 = tokio::spawn(async move {
+        ik_initiate(&mut c2, &secret_b, &own_pub2, &own_id2)
+            .await
+            .unwrap();
+        c2
+    });
+    let (_, pre2) = read_preamble(&mut s2).await.unwrap();
+    let transport2 = ik_respond(&mut s2, &local_secret2, &pre2, &known2)
+        .await
+        .unwrap();
+    let peer2 = peer_task2.await.unwrap();
+
+    let new_session = lptr_secure::session::Session::new(h.id_b.clone(), transport2, false);
+    let new_established = new_session.established_at();
+    assert_ne!(h.established, new_established);
+    h.daemon.sessions().lock().unwrap().insert(new_session);
+
+    let (new_tx, new_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    h.daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .insert(h.id_b.clone(), new_tx);
+    let _keep2 = (peer2, s2, new_rx);
+
+    let reply = route_handle.await.unwrap();
+
+    match &reply {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            let pr: PingResultReply = lptr_ipc::decode_body(body).unwrap();
+            assert_eq!(pr.summary.received, 0, "all probes must time out");
+        }
+        other => panic!("expected ok result, got: {other:?}"),
+    }
+
+    let surviving = h
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&h.id_b)
+        .map(|s| s.established_at());
+    assert_eq!(
+        surviving,
+        Some(new_established),
+        "replacement session must survive the guarded teardown"
+    );
+
+    let has_channel = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&h.id_b);
+    assert!(
+        has_channel,
+        "replacement channel must survive the guarded teardown"
+    );
+}
