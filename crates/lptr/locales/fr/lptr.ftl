@@ -23,18 +23,11 @@ error-missing-key-with-trust = le fichier de clé est manquant : { $path }. Un f
 error-loose-permissions = le fichier de clé { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-loose-dir-permissions = le répertoire d'identité { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-identity-exists = le fichier d'identité existe déjà : { $path }
-error-no-identity = aucune identité n'existe. Exécutez `lptr service run` pour en créer une.
 
 # -- Informational messages --
-msg-service-started = service démarré : { $id } ({ $name })
-service-ready = service prêt : { $id }, port { $port }
 error-no-data-dir = impossible de déterminer le répertoire de données
-error-service = erreur de service : { $detail }
 error-unexpected-reply = réponse inattendue
-error-create-runtime = création de l'environnement d'exécution asynchrone : { $detail }
-error-signal-handler = gestionnaire de signal : { $detail }
 error-accept = erreur d'acceptation : { $detail }
-warn-registration-unavailable = { $detail } ; le service réessaiera en arrière-plan
 warn-discovery-unavailable = { $detail } ; la découverte est indisponible pour cette exécution, le service continue sans elle
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = la demande { $id } est dans l'état { $state }, { $expected 
 error-wrong-pick = mauvais choix de vérification. L'appairage n'a pas abouti.
 error-verification-timeout = la fenêtre de vérification a expiré
 error-peer-binding-mismatch = l'identité du pair ne correspond pas à la cible
-error-peer-rejected-ik = le pair a rejeté la connexion. Il a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>` puis envoyez une nouvelle `lptr pair request`.
 error-target-not-found = aucune cible trouvée pour "{ $prefix }" dans le résultat de la découverte
 error-version-mismatch = versions incompatibles : client v{ $client_v }, serveur v{ $server_v }. Redémarrez le service après une mise à niveau.
 error-unknown-command = commande inconnue "{ $cmd }". Le service a peut-être une version plus ancienne. Redémarrez-le après une mise à niveau.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = toutes les adresses du pair sont inaccessibles
 error-transport-bind-failed = la liaison au port { $port } a échoué : { $detail }
 error-transport-bind-failed-no-port = la liaison a échoué : { $detail }
 error-transport-unknown-network = réseau inconnu "{ $detail }" ; seul "local" est disponible
-error-transport-generic = erreur de transport : { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = demande d'appairage { $id } envoyée à { $target } ({ $secs } s)
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUT
 header-last-seen = DERNIÈRE ACTIVITÉ
@@ -95,23 +85,17 @@ status-online = en ligne
 status-offline = hors ligne
 msg-pair-complete = appairé avec { $peer }
 msg-pair-failed = l'appairage a échoué : { $detail }
-msg-pair-pending = demande { $id } : en attente de la cible ({ $secs } s)
 msg-point-removed = point supprimé
 msg-pick-prompt = Choisissez 1, 2 ou 3 :
 msg-pair-denied-or-failed = la cible a refusé, ou la vérification a échoué
-error-needs-service-ipc = cette commande nécessite le socket IPC du service, qui n'est pas encore disponible
-msg-inbound-request-created = demande d'appairage entrante { $id } de { $peer }
-msg-inbound-expired = la demande entrante { $id } a expiré (aucune décision reçue)
 msg-handshake-rejections-one = 1 négociation rejetée au cours de la dernière seconde
 msg-handshake-rejections = { $count } négociations rejetées au cours de la dernière seconde
 error-ping-connection-failed = la connexion au pair a échoué
 
 # -- Internal error codes --
 error-internal = erreur interne : { $detail }
-error-no-session = le pair est appairé mais aucune session n'est active
 error-handshake = erreur de négociation : { $detail }
 error-invalid-params = paramètres de commande invalides
-error-pair-request-not-implemented = la demande d'appairage n'est pas disponible via IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = chien
@@ -193,3 +177,11 @@ error-no-service = aucun service n'est en cours d'exécution. Démarrez-le avec 
 error-lost-connection = la connexion au service a été perdue
 error-protocol = erreur de protocole : { $detail }
 error-invalid-pick-number = numéro de choix invalide
+
+error-wire-responder-exited = le répondeur d'appairage s'est arrêté avant la fin de l'échange
+error-expected-input = un message de saisie de choix était attendu
+msg-pair-cancelled = la demande d'appairage a été annulée
+msg-pair-cancelled-by-requester = le demandeur a annulé la demande d'appairage
+
+error-peer-rejected-ik = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr pair request`.
+error-dial-failed = la connexion a échoué : { $detail }

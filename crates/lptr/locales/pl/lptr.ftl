@@ -23,18 +23,11 @@ error-missing-key-with-trust = brak pliku klucza: { $path }. Plik zaufania istni
 error-loose-permissions = plik klucza { $path } ma tryb { $mode }; usuń dostęp dla grupy i innych. Uruchom: chmod go= { $path }
 error-loose-dir-permissions = katalog tożsamości { $path } ma tryb { $mode }; usuń dostęp dla grupy i innych. Uruchom: chmod go= { $path }
 error-identity-exists = plik tożsamości już istnieje: { $path }
-error-no-identity = tożsamość nie istnieje. Uruchom `lptr service run`, aby ją utworzyć.
 
 # -- Informational messages --
-msg-service-started = usługa uruchomiona: { $id } ({ $name })
-service-ready = usługa gotowa: { $id }, port { $port }
 error-no-data-dir = nie można ustalić katalogu danych
-error-service = błąd usługi: { $detail }
 error-unexpected-reply = nieoczekiwana odpowiedź
-error-create-runtime = tworzenie środowiska asynchronicznego: { $detail }
-error-signal-handler = procedura obsługi sygnału: { $detail }
 error-accept = błąd akceptacji połączenia: { $detail }
-warn-registration-unavailable = { $detail }; usługa ponowi próbę w tle
 warn-discovery-unavailable = { $detail }; wykrywanie jest niedostępne dla tego uruchomienia, usługa działa dalej bez niego
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = żądanie { $id } jest w stanie { $state }, oczekiwano { $ex
 error-wrong-pick = nieprawidłowy wybór podczas weryfikacji. Parowanie nie zostało ukończone.
 error-verification-timeout = okno weryfikacji wygasło
 error-peer-binding-mismatch = tożsamość węzła nie zgadza się z celem
-error-peer-rejected-ik = węzeł odrzucił połączenie. Mógł usunąć to urządzenie. Uruchom `lptr point remove <point>` i wyślij nowe `lptr pair request`.
 error-target-not-found = nie znaleziono celu dla „{ $prefix }” w wyniku wykrywania
 error-version-mismatch = niezgodność wersji: klient v{ $client_v }, serwer v{ $server_v }. Uruchom usługę ponownie po aktualizacji.
 error-unknown-command = nieznane polecenie „{ $cmd }”. Usługa może mieć starszą wersję. Uruchom ją ponownie po aktualizacji.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = wszystkie adresy węzła są nieosiągalne
 error-transport-bind-failed = powiązanie z portem { $port } nie powiodło się: { $detail }
 error-transport-bind-failed-no-port = powiązanie nie powiodło się: { $detail }
 error-transport-unknown-network = nieznana sieć „{ $detail }”; dostępna jest tylko „local”
-error-transport-generic = błąd transportu: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = żądanie parowania { $id } wysłano do { $target } ({ $secs } s)
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = OSTATNIO WIDZIANY
@@ -95,23 +85,17 @@ status-online = online
 status-offline = offline
 msg-pair-complete = sparowano z { $peer }
 msg-pair-failed = parowanie nie powiodło się: { $detail }
-msg-pair-pending = żądanie { $id }: oczekiwanie na cel ({ $secs } s)
 msg-point-removed = punkt usunięty
 msg-pick-prompt = Wybierz 1, 2 lub 3:
 msg-pair-denied-or-failed = cel odrzucił żądanie lub weryfikacja nie powiodła się
-error-needs-service-ipc = to polecenie wymaga gniazda IPC usługi, które nie jest jeszcze dostępne
-msg-inbound-request-created = przychodzące żądanie parowania { $id } od { $peer }
-msg-inbound-expired = przychodzące żądanie { $id } wygasło (nie otrzymano decyzji)
 msg-handshake-rejections-one = w ciągu ostatniej sekundy odrzucono uzgodnień: 1
 msg-handshake-rejections = w ciągu ostatniej sekundy odrzucono uzgodnień: { $count }
 error-ping-connection-failed = połączenie z węzłem nie powiodło się
 
 # -- Internal error codes --
 error-internal = błąd wewnętrzny: { $detail }
-error-no-session = węzeł jest sparowany, ale brak aktywnej sesji
 error-handshake = błąd uzgadniania: { $detail }
 error-invalid-params = nieprawidłowe parametry polecenia
-error-pair-request-not-implemented = żądanie parowania jest niedostępne przez IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = pies
@@ -193,3 +177,11 @@ error-no-service = żadna usługa nie działa. Uruchom ją: lptr service run
 error-lost-connection = utracono połączenie z usługą
 error-protocol = błąd protokołu: { $detail }
 error-invalid-pick-number = nieprawidłowy numer wyboru
+
+error-wire-responder-exited = proces parowania zakończył działanie, zanim wymiana się zakończyła
+error-expected-input = oczekiwano komunikatu wejściowego z wyborem
+msg-pair-cancelled = żądanie parowania zostało anulowane
+msg-pair-cancelled-by-requester = żądający anulował żądanie parowania
+
+error-peer-rejected-ik = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
+error-dial-failed = połączenie nie powiodło się: { $detail }

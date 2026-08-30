@@ -147,7 +147,7 @@ unsafe extern "system" fn browse_callback(
             ctx.invoke_callback(Err(e));
         }
     } else {
-        unsafe { handle_browse_remove(ctx, name, regtype, domain) };
+        unsafe { handle_browse_remove(ctx, name, regtype, domain, interface_index) };
     }
 }
 
@@ -187,6 +187,7 @@ unsafe fn handle_browse_remove(
     name: *const c_char,
     regtype: *const c_char,
     domain: *const c_char,
+    interface_index: u32,
 ) {
     let name = unsafe { c_str::raw_to_str(name) };
     let regtype = unsafe { c_str::raw_to_str(regtype) };
@@ -201,6 +202,7 @@ unsafe fn handle_browse_remove(
             .name(name.to_string())
             .kind(regtype_s)
             .domain(domain_s)
+            .interface_index(interface_index)
             .build()
             .expect("could not build ServiceRemoval"),
     )));

@@ -532,6 +532,375 @@ async fn browse_once_async(
     }
 }
 
+// ---- Background browse ------------------------------------------------------
+
+/// Run a continuous DNS-SD browse on a background thread.
+///
+/// The browse thread maintains a shared [`DiscoveryCache`] that tracks
+/// peers currently visible on the network. Entries are added on
+/// `ItemNew` signals and removed on `ItemRemove` signals from the Avahi
+/// daemon. The cache is bounded by [`CACHE_CAP`](crate::CACHE_CAP).
+///
+/// Returns a [`BrowseHandle`](super::BrowseHandle) that keeps the browse
+/// alive. Drop the handle to stop the browse thread.
+pub(super) fn browse_continuous(
+    own_id: &DeviceId,
+    cache: Arc<std::sync::Mutex<DiscoveryCache>>,
+) -> Result<super::BrowseHandle, TransportError> {
+    let own_full = own_id.full();
+    let stop = Arc::new(std::sync::Mutex::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    let thread = std::thread::Builder::new()
+        .name("lptr-dnssd-browse".to_string())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(r) => r,
+                Err(_) => return,
+            };
+            rt.block_on(browse_continuous_async(&own_full, cache, &stop_clone));
+        })
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("spawn browse thread: {e}"),
+        })?;
+
+    Ok(super::BrowseHandle::from_thread(thread, stop))
+}
+
+/// The async core of the continuous browse.
+///
+/// Runs until the stop flag is set or the D-Bus connection closes. On a
+/// recoverable error (daemon restart, connection drop) it retries with
+/// exponential backoff up to 5 minutes.
+async fn browse_continuous_async(
+    own_full_id: &str,
+    cache: Arc<std::sync::Mutex<DiscoveryCache>>,
+    stop: &std::sync::Mutex<bool>,
+) {
+    let mut retry_secs = 5u64;
+    let max_retry_secs = 300u64;
+
+    loop {
+        if super::should_stop(stop) {
+            return;
+        }
+
+        let session_start = std::time::Instant::now();
+        let result = browse_continuous_inner(own_full_id, &cache, stop).await;
+
+        if super::should_stop(stop) {
+            return;
+        }
+
+        // Log the error (the service log captures it).
+        if let Err(ref e) = result {
+            eprintln!("background browse: {e}; retry in {retry_secs}s");
+        }
+
+        // Clear the cache on disconnect so stale entries do not persist.
+        if let Ok(mut c) = cache.lock() {
+            *c = DiscoveryCache::new();
+        }
+
+        // Reset backoff when the session outlived the current interval
+        // (the daemon was healthy for a while).
+        if session_start.elapsed() > std::time::Duration::from_secs(retry_secs) {
+            retry_secs = 5;
+        }
+
+        // Backoff.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(retry_secs);
+        if super::async_sleep_until_or_stop(deadline, stop).await {
+            return;
+        }
+        retry_secs = (retry_secs * 2).min(max_retry_secs);
+    }
+}
+
+/// One browse session. Returns when the D-Bus connection closes, the
+/// daemon fails, or the stop flag is set.
+async fn browse_continuous_inner(
+    own_full_id: &str,
+    cache: &Arc<std::sync::Mutex<DiscoveryCache>>,
+    stop: &std::sync::Mutex<bool>,
+) -> Result<(), TransportError> {
+    use futures_util::StreamExt;
+    use futures_util::stream::FuturesUnordered;
+    use std::collections::HashSet;
+
+    let builder = zbus::connection::Builder::system()
+        .map_err(|e| TransportError::DaemonUnavailable {
+            detail: daemon_detail(&format!("D-Bus system bus address: {e}")),
+        })?
+        .method_timeout(CONNECT_TIMEOUT);
+
+    let connection = tokio::time::timeout(CONNECT_TIMEOUT, builder.build())
+        .await
+        .map_err(|_| TransportError::DaemonUnavailable {
+            detail: daemon_detail("D-Bus system bus connect timed out"),
+        })?
+        .map_err(|e| TransportError::DaemonUnavailable {
+            detail: daemon_detail(&format!("D-Bus system bus: {e}")),
+        })?;
+
+    let server2 = AvahiServer2Proxy::new(&connection).await.map_err(|e| {
+        TransportError::DaemonUnavailable {
+            detail: daemon_detail(&format!("Server2 proxy: {e}")),
+        }
+    })?;
+
+    let browser_path = server2
+        .service_browser_prepare(
+            AVAHI_IF_UNSPEC,
+            AVAHI_PROTO_UNSPEC,
+            crate::SERVICE_TYPE,
+            "",
+            AVAHI_LOOKUP_NO_FLAGS,
+        )
+        .await
+        .map_err(|e| TransportError::DaemonUnavailable {
+            detail: daemon_detail(&format!("prepare service browser: {e}")),
+        })?;
+
+    let browser = AvahiServiceBrowserProxy::builder(&connection)
+        .path(browser_path)
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("browser proxy path: {e}"),
+        })?
+        .build()
+        .await
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("browser proxy build: {e}"),
+        })?;
+
+    let mut item_new =
+        browser
+            .receive_item_new()
+            .await
+            .map_err(|e| TransportError::BrowseFailed {
+                detail: format!("ItemNew signal: {e}"),
+            })?;
+
+    let mut item_remove =
+        browser
+            .receive_item_remove()
+            .await
+            .map_err(|e| TransportError::BrowseFailed {
+                detail: format!("ItemRemove signal: {e}"),
+            })?;
+
+    let mut failure =
+        browser
+            .receive_failure()
+            .await
+            .map_err(|e| TransportError::BrowseFailed {
+                detail: format!("Failure signal: {e}"),
+            })?;
+
+    browser
+        .start()
+        .await
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("start browser: {e}"),
+        })?;
+
+    let per_resolve = std::time::Duration::from_secs(2);
+    let mut seen_names: HashSet<String> = HashSet::new();
+    let mut removed_names: HashSet<String> = HashSet::new();
+
+    type ResolveResult = (
+        i32,
+        i32,
+        String,
+        String,
+        String,
+        String,
+        i32,
+        String,
+        u16,
+        Vec<Vec<u8>>,
+        u32,
+    );
+    type ResolveFuture = std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = (
+                        String,
+                        Result<Option<ResolveResult>, tokio::time::error::Elapsed>,
+                    ),
+                > + Send,
+        >,
+    >;
+    let mut resolves: FuturesUnordered<ResolveFuture> = FuturesUnordered::new();
+
+    // Check the stop flag every 500 ms.
+    let mut stop_check = tokio::time::interval(std::time::Duration::from_millis(500));
+
+    // Track stream termination explicitly. When a signal stream
+    // yields `None`, its arm in the `select!` loop becomes disabled.
+    // Without this tracking, the `stop_check.tick()` arm is always
+    // enabled, which makes the `else` branch unreachable -- and the
+    // loop spins on the tick forever with a frozen cache.
+    let mut item_new_ended = false;
+    let mut item_remove_ended = false;
+    let mut failure_ended = false;
+
+    loop {
+        // When all three signal streams have ended, the D-Bus
+        // connection dropped. Return an error so the outer loop
+        // clears the cache and retries.
+        if item_new_ended && item_remove_ended && failure_ended {
+            let _ = browser.free().await;
+            return Err(TransportError::BrowseFailed {
+                detail: "all D-Bus signal streams ended".to_string(),
+            });
+        }
+
+        tokio::select! {
+            _ = stop_check.tick() => {
+                if super::should_stop(stop) {
+                    let _ = browser.free().await;
+                    return Ok(());
+                }
+            }
+
+            signal = item_new.next(), if !item_new_ended => {
+                let Some(signal) = signal else {
+                    item_new_ended = true;
+                    continue;
+                };
+                let Ok(args) = signal.args() else { continue };
+                let name = args.name().to_string();
+                let iface = *args.interface();
+                let proto = *args.protocol();
+
+                // Register the (interface, protocol) tuple so the
+                // cache knows how many paths advertise this name.
+                // The point is inserted later when the resolve
+                // completes (two-phase add).
+                if let Ok(mut c) = cache.lock() {
+                    super::apply_browse_event(
+                        &mut c,
+                        super::BrowseEventKind::Add,
+                        &name,
+                        iface,
+                        proto,
+                        None,
+                    );
+                }
+
+                if removed_names.remove(&name) {
+                    seen_names.remove(&name);
+                }
+                if resolves.len() >= crate::CACHE_CAP {
+                    continue;
+                }
+                if !seen_names.insert(name.clone()) {
+                    // Already resolved or in flight. The tuple was
+                    // still registered above so the refcount is
+                    // correct.
+                    continue;
+                }
+
+                // Prune tracking sets against cache contents to
+                // prevent unbounded growth.
+                if seen_names.len() > crate::CACHE_CAP {
+                    let cache_names: HashSet<String> = cache
+                        .lock()
+                        .ok()
+                        .map(|c| c.all().iter().map(|p| p.device_id.short()).collect())
+                        .unwrap_or_default();
+                    seen_names.retain(|n| cache_names.contains(n));
+                    removed_names.retain(|n| cache_names.contains(n));
+                }
+
+                let iface = *args.interface();
+                let proto = *args.protocol();
+                let svc_name = args.name().to_string();
+                let svc_type = args.r#type().to_string();
+                let svc_domain = args.domain().to_string();
+                let conn = connection.clone();
+                let resolve_name = name;
+
+                resolves.push(Box::pin(async move {
+                    let result = tokio::time::timeout(per_resolve, async {
+                        let proxy = AvahiServerProxy::new(&conn).await.ok()?;
+                        proxy.resolve_service(
+                            iface,
+                            proto,
+                            &svc_name,
+                            &svc_type,
+                            &svc_domain,
+                            AVAHI_PROTO_UNSPEC,
+                            AVAHI_LOOKUP_NO_FLAGS,
+                        ).await.ok()
+                    }).await;
+                    (resolve_name, result)
+                }));
+            }
+
+            signal = item_remove.next(), if !item_remove_ended => {
+                let Some(signal) = signal else {
+                    item_remove_ended = true;
+                    continue;
+                };
+                if let Ok(args) = signal.args() {
+                    let removed = args.name().to_string();
+                    let rm_iface = *args.interface();
+                    let rm_proto = *args.protocol();
+                    if let Ok(mut c) = cache.lock() {
+                        super::apply_browse_event(
+                            &mut c,
+                            super::BrowseEventKind::Remove,
+                            &removed,
+                            rm_iface,
+                            rm_proto,
+                            None,
+                        );
+                    }
+                    removed_names.insert(removed);
+                }
+            }
+
+            signal = failure.next(), if !failure_ended => {
+                let Some(signal) = signal else {
+                    failure_ended = true;
+                    continue;
+                };
+                let detail = signal.args()
+                    .map(|a| a.error().to_string())
+                    .unwrap_or_else(|_| "unknown browser failure".to_string());
+                let _ = browser.free().await;
+                return Err(TransportError::BrowseFailed { detail });
+            }
+
+            Some((resolve_name, resolved)) = resolves.next() => {
+                match resolved {
+                    Ok(Some(res)) => {
+                        if removed_names.contains(&resolve_name) {
+                            continue;
+                        }
+                        let (_iface, _proto, _name, _stype, _domain,
+                             _host, _aprotocol, address, port, txt_raw, _flags) = res;
+                        let pairs = decode_txt_avahi(&txt_raw);
+                        if let Some(point) = parse_resolved(own_full_id, &address, port, &pairs)
+                            && let Ok(mut c) = cache.lock()
+                        {
+                            c.insert(point);
+                        }
+                    }
+                    _ => {
+                        seen_names.remove(&resolve_name);
+                    }
+                }
+            }
+        }
+    }
+}
+
 // ---- Register ---------------------------------------------------------------
 
 /// Register a DNS-SD service through the Avahi D-Bus interface.

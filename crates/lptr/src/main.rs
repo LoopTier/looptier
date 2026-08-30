@@ -429,7 +429,7 @@ fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 }
 
 /// `lptr service run`: start the daemon and keep it running.
-fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
+fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     use lptr_daemon::ipc_server;
 
     // Install a tracing subscriber so connection errors from spawned
@@ -512,6 +512,23 @@ fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
         };
 
+        // Start a background browse that keeps the discovery cache
+        // up to date. The cache feeds the online status for paired
+        // peers (online = live session OR discovery presence).
+        let _browse = match lptr_transport::dnssd::browse_continuous(
+            &device_id,
+            Arc::clone(daemon.discovery_cache()),
+        ) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                eprintln!(
+                    "{}",
+                    cat.get1("warn-discovery-unavailable", "detail", &e.to_string())
+                );
+                None
+            }
+        };
+
         let reject_count = Arc::new(AtomicU64::new(0));
         let mut reject_interval = tokio::time::interval(tokio::time::Duration::from_secs(1));
         reject_interval.tick().await;
@@ -537,7 +554,9 @@ fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             let counter = Arc::clone(&reject_count);
                             let mgr = Arc::clone(daemon.pairing_manager());
                             let sessions = Arc::clone(daemon.sessions());
+                            let session_channels = Arc::clone(daemon.session_channels());
                             let trust = Arc::clone(daemon.trust_store());
+                            let registry = Arc::clone(daemon.decision_registry());
                             let svc_name = display_name.clone();
                             let svc_pub = *daemon.identity().public_key_bytes();
                             tokio::spawn(async move {
@@ -552,21 +571,110 @@ fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                 match result {
                                     Ok(lptr_secure::session::InboundResult::Xx(boxed_xx)) => {
                                         let xx = *boxed_xx;
-                                        let timeout_dur = tokio::time::Duration::from_secs(
-                                            lptr_trust::pairing::PENDING_WINDOW_SECS,
+                                        // Safety timeout covers the pending
+                                        // window plus the verification window
+                                        // plus a margin. The internal timeouts
+                                        // inside run_responder are the primary
+                                        // guards.
+                                        let safety_dur = tokio::time::Duration::from_secs(
+                                            lptr_trust::pairing::PENDING_WINDOW_SECS
+                                            + lptr_trust::pairing::VERIFICATION_WINDOW_SECS
+                                            + 30,
                                         );
-                                        match tokio::time::timeout(
-                                            timeout_dur,
+
+                                        // Pre-create the rendezvous channels.
+                                        let (decision_tx, decision_rx) =
+                                            tokio::sync::oneshot::channel();
+                                        let (cards_tx, cards_rx) =
+                                            tokio::sync::oneshot::channel();
+                                        let (pick_tx, pick_rx) =
+                                            tokio::sync::oneshot::channel();
+                                        let (result_tx, result_rx) =
+                                            tokio::sync::oneshot::channel();
+
+                                        // Shared holder for the request ID
+                                        // so we can clean up the registry
+                                        // after the flow completes.
+                                        let req_id_holder: Arc<std::sync::Mutex<Option<String>>> =
+                                            Arc::new(std::sync::Mutex::new(None));
+                                        let holder_for_cb = Arc::clone(&req_id_holder);
+                                        let reg_for_cb = Arc::clone(&registry);
+
+                                        let on_created = move |request_id: &str| {
+                                            if let Ok(mut h) = holder_for_cb.lock() {
+                                                *h = Some(request_id.to_string());
+                                            }
+                                            reg_for_cb.register(
+                                                request_id,
+                                                decision_tx,
+                                                cards_rx,
+                                                pick_tx,
+                                                result_rx,
+                                            );
+                                        };
+
+                                        let decision_fut = async move {
+                                            decision_rx.await.unwrap_or(
+                                                lptr_trust::wire::ResponderDecision::Deny,
+                                            )
+                                        };
+
+                                        let decide_fn = move |id: String,
+                                            cards: [[u8; 3]; 3],
+                                            _true_idx: usize|
+                                        {
+                                            async move {
+                                                let payload = lptr_daemon::CardsPayload {
+                                                    request_id: id,
+                                                    cards: cards
+                                                        .iter()
+                                                        .map(|c| c.to_vec())
+                                                        .collect(),
+                                                    remaining_secs:
+                                                        lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                                };
+                                                if cards_tx.send(payload).is_err() {
+                                                    return None;
+                                                }
+                                                pick_rx.await.ok()
+                                            }
+                                        };
+
+                                        let resp = tokio::time::timeout(
+                                            safety_dur,
                                             lptr_trust::wire::run_responder(
                                                 &mut stream,
                                                 xx,
                                                 &svc_name,
                                                 &svc_pub,
                                                 &mgr,
-                                                false,
-                                                |_id, _cards, _true_idx| async { None },
+                                                decision_fut,
+                                                decide_fn,
+                                                on_created,
                                             ),
-                                        ).await {
+                                        ).await;
+
+                                        // Send the result and clean up.
+                                        let registered_id = req_id_holder
+                                            .lock()
+                                            .ok()
+                                            .and_then(|h| h.clone());
+                                        if let Some(ref id) = registered_id {
+                                            let outcome = match &resp {
+                                                Ok(Ok(r)) => lptr_daemon::ResponderOutcome {
+                                                    paired: r.paired,
+                                                    cancelled_by_requester: r.cancelled_by_requester,
+                                                },
+                                                _ => lptr_daemon::ResponderOutcome {
+                                                    paired: false,
+                                                    cancelled_by_requester: false,
+                                                },
+                                            };
+                                            let _ = result_tx.send(outcome);
+                                            registry.remove(id);
+                                        }
+
+                                        match resp {
                                             Ok(Ok(_res)) => {}
                                             Ok(Err(e)) => {
                                                 eprintln!("pairing responder: {e}");
@@ -595,25 +703,29 @@ fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         // and block new inbound connections.
                                         drop(guard.take());
 
-                                        // Own the stream for the connection
-                                        // lifetime. A read returns when the
-                                        // remote end closes (EOF), errors, or
-                                        // sends data (protocol violation).
-                                        let mut buf = [0u8; 1];
-                                        let _ = tokio::io::AsyncReadExt::read(
-                                            &mut stream, &mut buf,
+                                        // Create a command channel and register it.
+                                        let (cmd_tx, cmd_rx) =
+                                            tokio::sync::mpsc::channel::<lptr_daemon::SessionCmd>(16);
+                                        if let Ok(mut ch) = session_channels.lock() {
+                                            ch.insert(peer_id.clone(), cmd_tx);
+                                        }
+
+                                        // Run the shared session task that handles
+                                        // the mux read loop, control PINGs, and
+                                        // deregisters on close.
+                                        lptr_daemon::run_ik_session(
+                                            stream,
+                                            peer_id,
+                                            established,
+                                            Arc::clone(&sessions),
+                                            Arc::clone(&session_channels),
+                                            cmd_rx,
                                         )
                                         .await;
 
-                                        // Remove the session only when the
-                                        // table entry is still ours. A
-                                        // reconnect may have replaced it.
-                                        if let Ok(mut st) = sessions.lock() {
-                                            st.remove_if_established_at(
-                                                &peer_id,
-                                                established,
-                                            );
-                                        }
+                                        // The task cleaned up; skip the
+                                        // manual stream/guard drop below.
+                                        return;
                                     }
                                     Err(_) => {
                                         counter.fetch_add(1, Ordering::Relaxed);
@@ -643,14 +755,20 @@ fn cmd_service_run(_cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // Shutdown order per spec: close sessions, drop discovery
         // registration, remove socket, exit 0.
 
-        // 1. Close open sessions.
+        // 1. Close open sessions and drop command channels.
+        if let Ok(mut ch) = daemon.session_channels().lock() {
+            ch.clear();
+        }
         if let Ok(mut st) = daemon.sessions().lock() {
             // Clearing the table drops all Session objects, which drops
             // their Noise transport state (zeroizes the key material).
             *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
         }
 
-        // 2. Drop the discovery registration (unregister the DNS-SD
+        // 2. Stop the background browse.
+        drop(_browse);
+
+        // 3. Drop the discovery registration (unregister the DNS-SD
         //    advertisement). The handle is an Option; dropping it
         //    triggers unregistration.
         drop(_registration);
@@ -706,6 +824,10 @@ fn cmd_pair_request_ipc(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(
                     Ok(pr) if pr.paired => {
                         println!("{}", cat.msg_pair_complete(&pr.peer_short_id));
                         return Ok(());
+                    }
+                    Ok(pr) if pr.state == "cancelled" => {
+                        eprintln!("{}", cat.get("msg-pair-cancelled"));
+                        process::exit(1);
                     }
                     Ok(_pr) => {
                         return Err(CliError::Client(ClientError::Protocol(
@@ -780,6 +902,10 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
                 if let Some(body) = result {
                     let pick_result: AccessPickResult = lptr_ipc::decode_body(&body)
                         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+                    if pick_result.state.as_deref() == Some("cancelled") {
+                        println!("{}", cat.get("msg-pair-cancelled-by-requester"));
+                        return Ok(());
+                    }
                     if pick_result.correct {
                         println!("{}", cat.msg_pair_complete(&pick_result.id));
                     } else {
@@ -788,6 +914,24 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
                     }
                 }
                 Ok(())
+            }
+            // The wire task exited before the cards arrived (e.g. the
+            // requester cancelled). The server sends a normal final
+            // with state "cancelled" instead of an error.
+            ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } => {
+                if let Ok(pick_result) = lptr_ipc::decode_body::<AccessPickResult>(&body)
+                    && pick_result.state.as_deref() == Some("cancelled")
+                {
+                    println!("{}", cat.get("msg-pair-cancelled-by-requester"));
+                    return Ok(());
+                }
+                Err(CliError::Client(ClientError::Protocol(
+                    cat.error_unexpected_reply(),
+                )))
             }
             ServerMsg::Final {
                 ok: false,

@@ -614,6 +614,17 @@ impl PairingManager {
     /// Deny an inbound request.
     pub fn deny(&mut self, request_id: &str) -> Result<(), crate::TrustError> {
         let req = self.find_inbound_mut(request_id)?;
+        // Only a Pending request can be denied. A request that already
+        // moved to Verifying is mid-pick; denying it would archive the
+        // slot and cause the in-flight validate_pick to fail with a
+        // confusing RequestNotFound.
+        if req.state != RequestState::Pending {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.state.to_string(),
+                expected: "pending".to_string(),
+            });
+        }
         req.state = RequestState::Denied;
         let finished = self.inbound.take();
         self.archive(finished);

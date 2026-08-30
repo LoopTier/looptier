@@ -220,7 +220,7 @@ async fn timed_write_msg<T: serde::Serialize>(
 
 /// Handle one request-reply exchange on an IPC connection.
 async fn handle_one_request(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     stream: UnixStream,
     timeout_secs: u64,
 ) -> Result<(), CodecError> {
@@ -267,11 +267,16 @@ async fn handle_one_request(
 
 /// Handle the `access_allow` command with the card/pick exchange.
 ///
+/// The flow bridges the IPC client (the CLI) and the wire responder
+/// task through the inbound decision registry:
+///
 /// 1. Decode the params (request ID).
-/// 2. Call the pairing manager to start verification and get the cards.
-/// 3. Send an update with the cards.
-/// 4. Read an input with the pick.
-/// 5. Validate the pick and send the final.
+/// 2. Send `Allow` to the wire responder via the registry.
+/// 3. Receive the cards from the wire responder (without the true index).
+/// 4. Send the cards as an IPC update to the CLI.
+/// 5. Read the pick from the CLI.
+/// 6. Send the pick to the wire responder.
+/// 7. Wait for the result and send the IPC final.
 async fn handle_access_allow_flow(
     daemon: &Daemon,
     params: &[u8],
@@ -287,46 +292,86 @@ async fn handle_access_allow_flow(
         }
     };
 
-    // Start verification and get the cards. The lock guard must not
-    // span an await point, so we compute the result synchronously and
-    // drop the guard before any write.
-    enum AllowOutcome {
-        Ok(Vec<Vec<u8>>, u64),
-        LockFailed,
-        TrustErr(IpcError),
-    }
-    let outcome = {
-        let lock = daemon.pairing_manager().lock();
-        match lock {
-            Err(_) => AllowOutcome::LockFailed,
-            Ok(mut mgr) => match mgr.allow(&ip.id) {
-                Ok((_triple, cards_arr, _true_index)) => {
-                    let cards: Vec<Vec<u8>> = cards_arr.iter().map(|c| c.to_vec()).collect();
-                    let remaining = lptr_trust::pairing::VERIFICATION_WINDOW_SECS;
-                    AllowOutcome::Ok(cards, remaining)
+    // Resolve Allow via the decision registry. This sends the Allow
+    // signal to the wire responder and returns the card/pick/result
+    // channel handles. When the entry does not exist (unknown or
+    // expired request), the user sees "request not found". When the
+    // decision was already consumed (a second allow on a mid-flow
+    // request), the user sees "wrong state".
+    let handles = match daemon.decision_registry().resolve_allow(&ip.id) {
+        Ok(h) => h,
+        Err(e) => {
+            let reply = match &e {
+                crate::RegistryError::AlreadyInProgress { id } => {
+                    // Look up the actual request state from the pairing
+                    // manager for an accurate error message.
+                    let state = daemon
+                        .pairing_manager()
+                        .lock()
+                        .ok()
+                        .and_then(|mgr| mgr.find(id).map(|r| r.state.to_string()))
+                        .unwrap_or_else(|| "verifying".to_string());
+                    let mut args = BTreeMap::new();
+                    args.insert("id".to_string(), id.clone());
+                    args.insert("state".to_string(), state);
+                    args.insert("expected".to_string(), "pending".to_string());
+                    ServerMsg::err(IpcError::with_args(
+                        lptr_ipc::ERR_WRONG_STATE,
+                        "error-wrong-state",
+                        args,
+                    ))
                 }
-                Err(e) => AllowOutcome::TrustErr(crate::trust_error_to_ipc(e)),
-            },
-        }
-    }; // guard dropped here
-    let (cards, remaining_secs) = match outcome {
-        AllowOutcome::Ok(cards, remaining) => (cards, remaining),
-        AllowOutcome::LockFailed => {
-            let reply = ServerMsg::err(IpcError::simple("internal_error", "error-internal"));
+                _ => {
+                    let mut args = BTreeMap::new();
+                    args.insert("id".to_string(), ip.id.clone());
+                    ServerMsg::err(IpcError::with_args(
+                        lptr_ipc::ERR_REQUEST_NOT_FOUND,
+                        "error-request-not-found",
+                        args,
+                    ))
+                }
+            };
             timed_write_msg(writer, &reply).await?;
-            return Ok(());
-        }
-        AllowOutcome::TrustErr(err) => {
-            timed_write_msg(writer, &ServerMsg::err(err)).await?;
             return Ok(());
         }
     };
 
-    // Send the cards as an update.
+    // Wait for the cards from the wire responder. The wire responder
+    // derives the cards via mgr.allow() and sends them here.
+    let cards_timeout =
+        tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
+    let payload = match tokio::time::timeout(cards_timeout, handles.cards_rx).await {
+        Ok(Ok(p)) => p,
+        Ok(Err(_)) => {
+            // The wire task exited before sending cards. Check why:
+            // a PairCancel from the requester is not an error.
+            if let Ok(outcome) = handles.result_rx.await
+                && outcome.cancelled_by_requester
+            {
+                return send_cancelled_final(writer, &ip.id).await;
+            }
+            let reply = ServerMsg::err(IpcError::simple(
+                "internal_error",
+                "error-wire-responder-exited",
+            ));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
+        Err(_) => {
+            let reply = ServerMsg::err(IpcError::simple(
+                ERR_VERIFICATION_TIMEOUT,
+                "error-verification-timeout",
+            ));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
+    };
+
+    // Send the cards as an update (no true-card marker).
     let card_result = AccessAllowResult {
-        id: ip.id.clone(),
-        cards,
-        remaining_secs,
+        id: payload.request_id.clone(),
+        cards: payload.cards,
+        remaining_secs: payload.remaining_secs,
     };
     let body = match encode_body(&card_result) {
         Ok(b) => b,
@@ -341,12 +386,14 @@ async fn handle_access_allow_flow(
     };
     timed_write_msg(writer, &ServerMsg::Update { body }).await?;
 
-    // Read the pick input with a timeout (verification window).
+    // Read the pick from the CLI with a timeout (verification window).
     let pick_timeout =
         tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
     let input: ClientMsg = match tokio::time::timeout(pick_timeout, read_msg(reader)).await {
         Ok(Ok(msg)) => msg,
         Ok(Err(_)) | Err(_) => {
+            // Drop pick_tx so the wire side gets a RecvError.
+            drop(handles.pick_tx);
             let reply = ServerMsg::err(IpcError::simple(
                 ERR_VERIFICATION_TIMEOUT,
                 "error-verification-timeout",
@@ -360,6 +407,7 @@ async fn handle_access_allow_flow(
         ClientMsg::Input { body } => match decode_body::<PickInput>(&body) {
             Ok(p) => p.pick,
             Err(_) => {
+                drop(handles.pick_tx);
                 let reply =
                     ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
                 timed_write_msg(writer, &reply).await?;
@@ -367,47 +415,107 @@ async fn handle_access_allow_flow(
             }
         },
         _ => {
+            drop(handles.pick_tx);
             let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-expected-input"));
             timed_write_msg(writer, &reply).await?;
             return Ok(());
         }
     };
 
-    // Validate the pick. Drop the lock guard before any await.
-    let pick_result = {
-        match daemon.pairing_manager().lock() {
-            Err(_) => Err(IpcError::simple("internal_error", "error-internal")),
-            Ok(mut mgr) => match mgr.validate_pick(&ip.id, pick) {
-                Ok(correct) => Ok(correct),
-                Err(e) => Err(crate::trust_error_to_ipc(e)),
-            },
+    // Send the pick to the wire responder. When the send fails, the
+    // wire task already exited. Read the outcome to distinguish a
+    // requester cancel from an internal failure.
+    if handles.pick_tx.send(pick).is_err() {
+        if let Ok(outcome) = handles.result_rx.await
+            && outcome.cancelled_by_requester
+        {
+            return send_cancelled_final(writer, &ip.id).await;
         }
+        let reply = ServerMsg::err(IpcError::simple(
+            "internal_error",
+            "error-wire-responder-exited",
+        ));
+        timed_write_msg(writer, &reply).await?;
+        return Ok(());
+    }
+
+    // Wait for the result from the wire responder.
+    let result_timeout =
+        tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
+    let wire_outcome = match tokio::time::timeout(result_timeout, handles.result_rx).await {
+        Ok(Ok(o)) => o,
+        _ => crate::ResponderOutcome {
+            paired: false,
+            cancelled_by_requester: false,
+        },
     };
 
-    match pick_result {
-        Ok(correct) => {
-            let result = AccessPickResult { correct, id: ip.id };
-            match encode_body(&result) {
-                Ok(body) => {
-                    timed_write_msg(writer, &ServerMsg::ok_result(body)).await?;
-                }
-                Err(e) => {
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    let reply = ServerMsg::err(IpcError::with_args(
-                        "internal_error",
-                        "error-internal",
-                        args,
-                    ));
-                    timed_write_msg(writer, &reply).await?;
-                }
-            }
+    // When the requester cancelled, deliver the message as a normal
+    // final (not an error) so the CLI prints it without the error
+    // prefix.
+    if wire_outcome.cancelled_by_requester {
+        return send_cancelled_final(writer, &ip.id).await;
+    }
+
+    // Look up the peer short ID from the pairing manager so the CLI
+    // prints "paired with <peer>" instead of the request ID.
+    let peer_short_id = daemon
+        .pairing_manager()
+        .lock()
+        .ok()
+        .and_then(|mgr| mgr.find(&ip.id).map(|r| r.peer.short()))
+        .unwrap_or_else(|| ip.id.clone());
+
+    let result = AccessPickResult {
+        correct: wire_outcome.paired,
+        id: peer_short_id,
+        state: None,
+    };
+    match encode_body(&result) {
+        Ok(body) => {
+            timed_write_msg(writer, &ServerMsg::ok_result(body)).await?;
         }
-        Err(err) => {
-            timed_write_msg(writer, &ServerMsg::err(err)).await?;
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            let reply = ServerMsg::err(IpcError::with_args(
+                "internal_error",
+                "error-internal",
+                args,
+            ));
+            timed_write_msg(writer, &reply).await?;
         }
     }
 
+    Ok(())
+}
+
+/// Deliver a requester-cancelled message as a normal `ok_result` final
+/// so the CLI prints it without the error prefix.
+async fn send_cancelled_final<W>(writer: &mut W, request_id: &str) -> Result<(), CodecError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let result = AccessPickResult {
+        correct: false,
+        id: request_id.to_string(),
+        state: Some("cancelled".to_string()),
+    };
+    match encode_body(&result) {
+        Ok(body) => {
+            timed_write_msg(writer, &ServerMsg::ok_result(body)).await?;
+        }
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            let reply = ServerMsg::err(IpcError::with_args(
+                "internal_error",
+                "error-internal",
+                args,
+            ));
+            timed_write_msg(writer, &reply).await?;
+        }
+    }
     Ok(())
 }
 
@@ -610,6 +718,19 @@ async fn handle_pair_request_flow(
 
     let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
 
+    // The request ID received from the initiator flow. Set by the
+    // on_request_created callback, which fires at create_outbound
+    // time. Used to cancel exactly that outbound slot on disconnect
+    // and to register the outbound cancel channel.
+    let outbound_request_id: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let id_holder = Arc::clone(&outbound_request_id);
+
+    // Cancel channel: `pair cancel` over IPC sends on this channel
+    // so the flow sends PairCancel on the wire.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let cancel_reg = Arc::clone(daemon.outbound_cancel_registry());
+
     let flow_fut = lptr_trust::wire::run_initiator(
         &mut tcp_stream,
         xx,
@@ -617,6 +738,13 @@ async fn handle_pair_request_flow(
         &local_name,
         &local_pub,
         &mgr,
+        cancel_rx,
+        move |request_id: &str| {
+            if let Ok(mut h) = id_holder.lock() {
+                *h = Some(request_id.to_string());
+            }
+            cancel_reg.register(request_id, cancel_tx);
+        },
         |request_id, triple| {
             let _ = triple_tx.try_send((request_id.to_string(), *triple));
         },
@@ -625,12 +753,6 @@ async fn handle_pair_request_flow(
 
     // A one-byte read buffer to detect client disconnect.
     let mut eof_buf = [0u8; 1];
-
-    // The request ID received from the initiator flow. Set when the
-    // triple arrives. Used to cancel exactly that outbound slot on
-    // disconnect (never current_or_recent, which could hit an
-    // unrelated inbound request).
-    let mut outbound_request_id: Option<String> = None;
 
     // Today the closure captures `triple_tx` by shared reference (no
     // `move`), so the Sender stays alive in this frame and `recv()`
@@ -657,7 +779,6 @@ async fn handle_pair_request_flow(
             msg = triple_rx.recv(), if !triple_closed => {
                 match msg {
                     Some((req_id, triple)) => {
-                        outbound_request_id = Some(req_id.clone());
                         let update = PairRequestUpdate {
                             id: req_id,
                             phase: "verifying".to_string(),
@@ -693,6 +814,11 @@ async fn handle_pair_request_flow(
         }
     };
 
+    // Clean up the cancel registry entry regardless of outcome.
+    if let Some(id) = outbound_request_id.lock().ok().and_then(|h| h.clone()) {
+        daemon.outbound_cancel_registry().remove(&id);
+    }
+
     let initiator_result = match initiator_result {
         Some(r) => r,
         None => {
@@ -701,7 +827,8 @@ async fn handle_pair_request_flow(
             // reached create_outbound has nothing to cancel and the
             // slot self-expires. Never use current_or_recent here: it
             // could hit an unrelated inbound pending request.
-            cancel_on_disconnect(&mgr, outbound_request_id.as_deref());
+            let id = outbound_request_id.lock().ok().and_then(|h| h.clone());
+            cancel_on_disconnect(&mgr, id.as_deref());
             return Ok(());
         }
     };
@@ -715,6 +842,8 @@ async fn handle_pair_request_flow(
                 paired: result.paired,
                 state: if result.paired {
                     "paired".to_string()
+                } else if result.cancelled {
+                    "cancelled".to_string()
                 } else {
                     "failed".to_string()
                 },
@@ -1087,5 +1216,269 @@ mod tests {
         assert_eq!(updates.len(), 1, "exactly one update must be delivered");
         assert_eq!(updates[0].0, "abcd1234");
         assert_eq!(updates[0].1, [1, 2, 3]);
+    }
+
+    /// The decision registry bridges the wire task and the IPC handler.
+    /// This test registers an inbound decision, resolves it with Allow,
+    /// verifies the cards reach the IPC side without the true index, and
+    /// the pick reaches the flow.
+    ///
+    /// Falsification: include the true index in the CardsPayload
+    /// struct -> the struct does not compile (the field does not exist).
+    /// Alternatively, add a `true_index` field to AccessAllowResult
+    /// and populate it -> the assertion on the serialized body finds
+    /// the true index -> RED.
+    #[tokio::test]
+    async fn registry_rendezvous_cards_and_pick() {
+        use crate::InboundDecisionRegistry;
+        use lptr_trust::wire::ResponderDecision;
+
+        let registry = InboundDecisionRegistry::new();
+
+        // Create the channel pairs. The decision receiver is unused because
+        // resolve_allow consumes the sender internally.
+        let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
+        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
+
+        // Register the entry.
+        registry.register("aabb1122", decision_tx, cards_rx, pick_tx, result_rx);
+
+        // Simulate the IPC handler: resolve Allow.
+        let handles = registry
+            .resolve_allow("aabb1122")
+            .expect("resolve must succeed");
+
+        // Simulate the wire task: send the cards (no true index).
+        let true_index = 1usize;
+        let payload = crate::CardsPayload {
+            request_id: "aabb1122".to_string(),
+            cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
+            remaining_secs: 30,
+        };
+        cards_tx.send(payload).expect("cards send must succeed");
+
+        // The IPC handler receives cards.
+        let received = handles.cards_rx.await.expect("cards recv must succeed");
+
+        // Verify the payload has NO true-index field. CardsPayload has
+        // only request_id, cards, and remaining_secs. The CBOR body
+        // sent to the CLI is AccessAllowResult which also has no
+        // true_index.
+        assert_eq!(received.cards.len(), 3, "three cards must arrive");
+        assert_eq!(received.request_id, "aabb1122");
+
+        // Encode the IPC reply and verify the true index does not appear
+        // in the serialized body.
+        let allow_result = AccessAllowResult {
+            id: received.request_id.clone(),
+            cards: received.cards.clone(),
+            remaining_secs: received.remaining_secs,
+        };
+        let body = encode_body(&allow_result).expect("encode must succeed");
+        let decoded: AccessAllowResult = decode_body(&body).expect("decode must succeed");
+        // AccessAllowResult has no true_index field. Confirm the
+        // struct round-trips with exactly the same cards.
+        assert_eq!(decoded.cards, allow_result.cards);
+
+        // Assert on the decoded CBOR map keys: exactly id, cards,
+        // remaining_secs. A true_index field or any other extra field
+        // breaks this assertion.
+        let map: ciborium::Value =
+            ciborium::de::from_reader(&body[..]).expect("CBOR decode as Value");
+        if let ciborium::Value::Map(entries) = map {
+            let mut keys: Vec<String> = entries
+                .iter()
+                .filter_map(|(k, _)| k.as_text().map(|s| s.to_string()))
+                .collect();
+            keys.sort();
+            assert_eq!(
+                keys,
+                vec!["cards", "id", "remaining_secs"],
+                "the serialized body must contain exactly id, cards, remaining_secs"
+            );
+        } else {
+            panic!("CBOR body must be a map");
+        }
+
+        // Simulate the CLI: send the pick.
+        handles
+            .pick_tx
+            .send(true_index)
+            .expect("pick send must succeed");
+
+        // The wire task receives the pick.
+        let pick = pick_rx.await.expect("pick recv must succeed");
+        assert_eq!(pick, true_index, "pick must match");
+
+        // Send the result.
+        let outcome = crate::ResponderOutcome {
+            paired: true,
+            cancelled_by_requester: false,
+        };
+        result_tx.send(outcome).expect("result send must succeed");
+        let result = handles.result_rx.await.expect("result recv must succeed");
+        assert!(result.paired, "result must be paired");
+
+        // Clean up.
+        registry.remove("aabb1122");
+
+        // A second resolve_allow for the same ID must fail. Keep all
+        // receivers alive so the send inside resolve_allow succeeds.
+        let (dtx2, _drx2) = tokio::sync::oneshot::channel();
+        let (_ctx2, crx2) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (ptx2, _prx2) = tokio::sync::oneshot::channel::<usize>();
+        let (_rtx2, rrx2) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
+        registry.register("ccdd3344", dtx2, crx2, ptx2, rrx2);
+        let first = registry.resolve_allow("ccdd3344");
+        assert!(first.is_ok(), "first resolve must succeed");
+        let second = registry.resolve_allow("ccdd3344");
+        assert!(
+            second.is_err(),
+            "second resolve must fail (already consumed)"
+        );
+    }
+
+    /// resolve_deny sends Deny to the wire task and does not panic
+    /// on a missing entry.
+    #[tokio::test]
+    async fn registry_resolve_deny() {
+        use crate::InboundDecisionRegistry;
+        use lptr_trust::wire::ResponderDecision;
+
+        let registry = InboundDecisionRegistry::new();
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
+        let (_, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (pick_tx, _) = tokio::sync::oneshot::channel::<usize>();
+        let (_, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
+
+        registry.register("deny0001", decision_tx, cards_rx, pick_tx, result_rx);
+        registry.resolve_deny("deny0001");
+
+        let decision = tokio::time::timeout(tokio::time::Duration::from_secs(2), decision_rx)
+            .await
+            .expect("must not hang: the decision must arrive within 2 s")
+            .expect("decision must arrive");
+        assert_eq!(decision, ResponderDecision::Deny, "must be Deny");
+
+        // Resolve deny on a missing entry must not panic.
+        registry.resolve_deny("nonexistent");
+    }
+
+    /// `send_cancelled_final` writes an `ok_result` (ok=true) with an
+    /// `AccessPickResult` body that carries state "cancelled". The
+    /// test calls the function against a duplex stream and decodes the
+    /// serialized message to verify the fields.
+    ///
+    /// Falsification: replace the `send_cancelled_final` call with
+    /// `ServerMsg::err(IpcError::simple("internal_error",
+    /// "error-wire-responder-exited"))`. The decoded Final has
+    /// `ok: false`, not `ok: true`, and the assertion "the final must
+    /// be ok=true (not an error)" goes RED.
+    #[tokio::test]
+    async fn send_cancelled_final_produces_ok_result_with_state() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+
+        // The handler calls send_cancelled_final on the server side.
+        let write_task =
+            tokio::spawn(async move { send_cancelled_final(&mut server, "cancel01").await });
+
+        // Read the raw frame on the client side. The frame is a
+        // 4-byte big-endian length followed by the CBOR payload.
+        use tokio::io::AsyncReadExt;
+        let mut len_buf = [0u8; 4];
+        client.read_exact(&mut len_buf).await.unwrap();
+        let frame_len = u32::from_be_bytes(len_buf) as usize;
+        let mut frame = vec![0u8; frame_len];
+        client.read_exact(&mut frame).await.unwrap();
+
+        write_task.await.unwrap().unwrap();
+
+        // Decode the ServerMsg from the raw CBOR payload.
+        let msg: ServerMsg = ciborium::de::from_reader(&frame[..]).unwrap();
+        match msg {
+            ServerMsg::Final {
+                ok,
+                result: Some(body),
+                error,
+            } => {
+                assert!(ok, "the final must be ok=true (not an error)");
+                assert!(error.is_none(), "the final must have no error field");
+                let pick: AccessPickResult = decode_body(&body).expect("decode pick result");
+                assert_eq!(
+                    pick.state.as_deref(),
+                    Some("cancelled"),
+                    "the state must be cancelled"
+                );
+                assert!(!pick.correct, "correct must be false");
+                assert_eq!(pick.id, "cancel01", "id must match");
+            }
+            other => panic!("expected Final with ok=true and a body, got: {other:?}"),
+        }
+    }
+
+    /// When the wire task drops `pick_rx` and sends
+    /// `cancelled_by_requester: true` on `result_tx`, the handler
+    /// must read `result_rx` after `pick_tx.send` fails and find the
+    /// cancel. This test verifies the channel state that triggers the
+    /// handler's cancel path.
+    ///
+    /// Falsification: drop `result_tx` before sending the outcome
+    /// (so `result_rx` returns Err). Then the handler falls through
+    /// to the generic error path. The assertion "the outcome must
+    /// report cancelled_by_requester" goes RED.
+    #[tokio::test]
+    async fn wire_exit_before_pick_delivers_cancel() {
+        use crate::InboundDecisionRegistry;
+        use lptr_trust::wire::ResponderDecision;
+
+        let registry = InboundDecisionRegistry::new();
+
+        let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
+        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
+
+        registry.register("cancel01", decision_tx, cards_rx, pick_tx, result_rx);
+
+        let handles = registry
+            .resolve_allow("cancel01")
+            .expect("resolve must succeed");
+
+        // Simulate the wire task: send cards.
+        let payload = crate::CardsPayload {
+            request_id: "cancel01".to_string(),
+            cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
+            remaining_secs: 30,
+        };
+        cards_tx.send(payload).expect("cards send must succeed");
+
+        // Simulate the wire task exiting: drop pick_rx, send result.
+        drop(pick_rx);
+        let outcome = crate::ResponderOutcome {
+            paired: false,
+            cancelled_by_requester: true,
+        };
+        result_tx.send(outcome).expect("result send must succeed");
+
+        // The IPC handler receives cards.
+        let received = handles.cards_rx.await.expect("cards recv must succeed");
+        assert_eq!(received.cards.len(), 3);
+
+        // The IPC handler tries to send the pick. The send fails
+        // because pick_rx was dropped.
+        let send_result = handles.pick_tx.send(0);
+        assert!(
+            send_result.is_err(),
+            "pick send must fail (wire task exited)"
+        );
+
+        // The IPC handler reads the result. It must find the cancel.
+        let wire_outcome = handles.result_rx.await.expect("result recv must succeed");
+        assert!(
+            wire_outcome.cancelled_by_requester,
+            "the outcome must report cancelled_by_requester"
+        );
     }
 }

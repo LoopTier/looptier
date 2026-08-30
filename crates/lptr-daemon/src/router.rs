@@ -4,27 +4,31 @@
 //! dispatches to the correct handler. Each handler decodes the typed
 //! params, runs the logic, and returns a server message.
 
-use crate::{Daemon, filter_paired, format_unix_time, transport_error_to_info, trust_error_to_ipc};
+use crate::{
+    Daemon, DialError, SessionCmd, dial_peer_by_id, filter_paired, format_unix_time,
+    transport_error_to_info, trust_error_to_ipc,
+};
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
 use lptr_ipc::*;
 use lptr_trust::pairing::Direction;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Route one IPC request to the correct handler.
 ///
 /// Returns the server message to send as the final reply. The discover
 /// handler runs the blocking browse on a separate thread.
-pub async fn route(daemon: &Daemon, cmd: &str, params: &[u8]) -> ServerMsg {
+pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg {
     match cmd {
         CMD_STATUS => handle_status(daemon),
         CMD_SERVICE_INFO => handle_service_info(daemon),
         CMD_SELF => handle_self(daemon),
         CMD_DISCOVER => handle_discover(daemon, params).await,
-        CMD_PING => handle_ping(daemon, params),
-        CMD_PATHS => handle_paths(daemon, params),
+        CMD_PING => handle_ping(daemon, params).await,
+        CMD_PATHS => handle_paths(daemon, params).await,
         // CMD_PAIR_REQUEST is handled inline in ipc_server (streaming flow).
         CMD_PAIR_STATUS => handle_pair_status(daemon, params),
         CMD_PAIR_CANCEL => handle_pair_cancel(daemon, params),
@@ -167,7 +171,11 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 }
 
 /// Handle the `ping` command.
-fn handle_ping(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+///
+/// Resolves the target, dials if no live session exists, then sends 4
+/// PING probes 1 second apart on the control stream and measures the
+/// round-trip time for each.
+async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -177,20 +185,118 @@ fn handle_ping(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(err);
     }
 
-    // Check if the target is paired.
-    if let Ok(ts) = daemon.trust_store().lock() {
+    // Resolve the prefix to a paired peer.
+    let peer_id = {
+        let ts = match daemon.trust_store().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
         let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
-        if DeviceId::resolve_prefix(&pp.point, &known).is_ok() {
-            // The peer is paired but no live session exists yet.
-            return ServerMsg::err(IpcError::simple("no_session", "error-no-session"));
+        match DeviceId::resolve_prefix(&pp.point, &known) {
+            Ok(idx) => known[idx].clone(),
+            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+        }
+    };
+
+    // Get or create a session command channel.
+    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+        Ok(tx) => tx,
+        Err(e) => return dial_error_to_msg(e),
+    };
+
+    // Send 4 PING probes, 1 second apart.
+    let probe_count = lptr_secure::PING_PROBE_COUNT;
+    let interval = Duration::from_millis(lptr_secure::PING_INTERVAL_MS);
+    let mut probes = Vec::with_capacity(probe_count as usize);
+    let mut rtts: Vec<u64> = Vec::new();
+
+    for seq in 1..=probe_count {
+        let token = seq as u64;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let send_result = cmd_tx.try_send(SessionCmd::PingProbe {
+            token,
+            reply: reply_tx,
+        });
+
+        if send_result.is_err() {
+            // The session task exited or the channel is full.
+            probes.push(PingProbeResult {
+                seq,
+                rtt_us: None,
+                error: Some(PingProbeError::ConnectionFailed),
+            });
+            continue;
+        }
+
+        let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
+        match tokio::time::timeout(probe_timeout, reply_rx).await {
+            Ok(Ok(rtt)) => {
+                let us = rtt.as_micros() as u64;
+                rtts.push(us);
+                probes.push(PingProbeResult {
+                    seq,
+                    rtt_us: Some(us),
+                    error: None,
+                });
+            }
+            Ok(Err(_)) => {
+                // The session task dropped the reply channel.
+                probes.push(PingProbeResult {
+                    seq,
+                    rtt_us: None,
+                    error: Some(PingProbeError::ConnectionFailed),
+                });
+            }
+            Err(_) => {
+                // Timeout waiting for PONG.
+                probes.push(PingProbeResult {
+                    seq,
+                    rtt_us: None,
+                    error: Some(PingProbeError::Timeout),
+                });
+            }
+        }
+
+        // Wait the interval before the next probe (except after the last).
+        if seq < probe_count {
+            tokio::time::sleep(interval).await;
         }
     }
 
-    ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"))
+    // Build the summary.
+    let sent = probes.len() as u32;
+    let received = rtts.len() as u32;
+    let min_us = rtts.iter().copied().min();
+    let max_us = rtts.iter().copied().max();
+    let avg_us = if rtts.is_empty() {
+        None
+    } else {
+        Some(rtts.iter().sum::<u64>() / rtts.len() as u64)
+    };
+
+    let result = PingResultReply {
+        probes,
+        summary: PingSummary {
+            sent,
+            received,
+            min_us,
+            avg_us,
+            max_us,
+        },
+    };
+
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
 }
 
 /// Handle the `paths` command.
-fn handle_paths(_daemon: &Daemon, params: &[u8]) -> ServerMsg {
+///
+/// Resolves the target, dials if no live session exists, then returns
+/// one Local path row with the peer's address, port, the last measured
+/// latency, and the current-path marker.
+async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -200,7 +306,85 @@ fn handle_paths(_daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(err);
     }
 
-    ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"))
+    // Resolve the prefix to a paired peer.
+    let peer_id = {
+        let ts = match daemon.trust_store().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
+        match DeviceId::resolve_prefix(&pp.point, &known) {
+            Ok(idx) => known[idx].clone(),
+            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+        }
+    };
+
+    // Get or create a session.
+    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
+        Ok(tx) => tx,
+        Err(e) => return dial_error_to_msg(e),
+    };
+
+    // Measure one latency probe when the mux has no recent measurement.
+    let last_latency_us = {
+        let st = daemon.sessions().lock().ok();
+        st.as_ref()
+            .and_then(|s| s.get(&peer_id))
+            .and_then(|s| s.mux().last_latency())
+            .map(|d| d.as_micros() as u64)
+    };
+
+    let latency = if let Some(us) = last_latency_us {
+        Some(us)
+    } else {
+        // Send one probe to measure the latency.
+        let token = 0xFFFF_FFFF_u64;
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
+        if cmd_tx
+            .try_send(SessionCmd::PingProbe {
+                token,
+                reply: reply_tx,
+            })
+            .is_ok()
+        {
+            tokio::time::timeout(probe_timeout, reply_rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .map(|d| d.as_micros() as u64)
+        } else {
+            None
+        }
+    };
+
+    // Get the peer's address and port from the discovery cache.
+    let (address, port) = {
+        let cache = daemon.discovery_cache().lock().ok();
+        match cache.as_ref().and_then(|c| c.get(&peer_id)) {
+            Some(point) => {
+                let ordered = lptr_transport::local::order_addresses(&point.addrs);
+                let addr_str = ordered.first().map(|a| a.to_string()).unwrap_or_default();
+                (addr_str, point.port)
+            }
+            None => (String::new(), 0),
+        }
+    };
+
+    let result = PathsResult {
+        paths: vec![PathInfo {
+            network: "local".to_string(),
+            address,
+            port,
+            latency_us: latency,
+            active: true,
+        }],
+    };
+
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
 }
 
 /// Handle the `pair_status` command.
@@ -251,11 +435,22 @@ fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 }
 
 /// Handle the `pair_cancel` command.
+///
+/// For outbound requests: signals the running `handle_pair_request_flow`
+/// to send `PairCancel` on the pairing stream and abort the flow. The
+/// flow task handles the wire message; this handler only transitions the
+/// pairing manager state.
+///
+/// For inbound requests: transitions the state to Cancelled. The wire
+/// responder detects the state change or the decision-channel close.
 fn handle_pair_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
+
+    // Signal the outbound flow to send PairCancel on the wire.
+    daemon.outbound_cancel_registry().cancel(&ip.id);
 
     let mut mgr = match daemon.pairing_manager().lock() {
         Ok(g) => g,
@@ -303,12 +498,22 @@ fn handle_access_requests(daemon: &Daemon) -> ServerMsg {
 }
 
 /// Handle the `access_deny` command.
+///
+/// Sends `Deny` to the wire responder via the decision registry, then
+/// transitions the pairing manager state to Denied. The registry
+/// notify is best-effort: the wire responder will deny on the decision
+/// channel or on the pending-window timeout.
 fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
 
+    // Notify the wire responder (best-effort).
+    daemon.decision_registry().resolve_deny(&ip.id);
+
+    // Transition the pairing manager state immediately so that
+    // `pair status` shows the updated state right away.
     let mut mgr = match daemon.pairing_manager().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
@@ -330,22 +535,19 @@ fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 }
 
 /// Handle the `point_list` command.
+///
+/// Online = a live IK session OR presence in the discovery cache.
 fn handle_point_list(daemon: &Daemon) -> ServerMsg {
     let ts = match daemon.trust_store().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
     };
 
-    let sessions = daemon.sessions().lock().ok();
-
     let points: Vec<PairedPointInfo> = ts
         .peers()
         .map(|r| {
             let last_seen = format_unix_time(r.last_seen);
-            let online = sessions
-                .as_ref()
-                .map(|st| st.get(&r.device_id).is_some())
-                .unwrap_or(false);
+            let online = daemon.is_peer_online(&r.device_id);
             PairedPointInfo {
                 short_id: r.device_id.short(),
                 name: r.display_name.clone(),
@@ -392,6 +594,10 @@ fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                     // Close any live session for the removed peer.
                     if let Ok(mut st) = daemon.sessions().lock() {
                         st.remove(&id);
+                    }
+                    // Drop the command channel so the session task exits.
+                    if let Ok(mut ch) = daemon.session_channels().lock() {
+                        ch.remove(&id);
                     }
                     ServerMsg::ok_empty()
                 }
@@ -444,6 +650,71 @@ fn internal_error(detail: &str) -> ServerMsg {
         "error-internal",
         args,
     ))
+}
+
+/// Get the command channel for an existing session, or dial the peer.
+///
+/// When a live session task exists for the peer, returns its command
+/// channel sender. Otherwise, dials the peer and returns the new
+/// channel.
+async fn get_or_dial(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
+    // Check for an existing session command channel.
+    if let Ok(ch) = daemon.session_channels().lock()
+        && let Some(tx) = ch.get(peer_id).filter(|tx| !tx.is_closed())
+    {
+        return Ok(tx.clone());
+    }
+
+    // No live session: dial the peer.
+    let local_secret = *daemon.identity().secret_key_bytes();
+    dial_peer_by_id(daemon, peer_id, &local_secret).await
+}
+
+/// Convert a [`DialError`] to an IPC server message.
+pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
+    match err {
+        DialError::NotPaired => {
+            ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"))
+        }
+        DialError::PeerRejectedIk => ServerMsg::err(IpcError::simple(
+            ERR_PEER_REJECTED_IK,
+            "error-peer-rejected-ik",
+        )),
+        DialError::NoAddress => {
+            let mut args = BTreeMap::new();
+            args.insert(
+                "detail".to_string(),
+                "no address available for the peer".to_string(),
+            );
+            ServerMsg::err(IpcError::with_args(
+                ERR_DIAL_FAILED,
+                "error-dial-failed",
+                args,
+            ))
+        }
+        DialError::ConnectFailed(detail) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), detail);
+            ServerMsg::err(IpcError::with_args(
+                ERR_DIAL_FAILED,
+                "error-dial-failed",
+                args,
+            ))
+        }
+        DialError::HandshakeFailed(detail) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), detail);
+            ServerMsg::err(IpcError::with_args(
+                "handshake_error",
+                "error-handshake",
+                args,
+            ))
+        }
+        DialError::LockPoisoned => internal_error("lock poisoned"),
+    }
 }
 
 /// Validate a point prefix argument and return an IPC error on failure.
@@ -523,7 +794,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_command_returns_error() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let daemon = crate::Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+        let daemon = std::sync::Arc::new(
+            crate::Daemon::start(tmp.path().to_path_buf()).expect("daemon start"),
+        );
         let msg = route(&daemon, "nonexistent_cmd", &[]).await;
         match msg {
             ServerMsg::Final {

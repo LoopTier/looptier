@@ -190,3 +190,173 @@ fn service_status_not_responding() {
         "silent socket must produce not-responding, got: {stderr}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Locale key coverage: every message key referenced from Rust code
+// must exist in the English catalog
+// ---------------------------------------------------------------------------
+
+/// Collect all message keys defined in the English Fluent catalog.
+fn en_catalog_keys() -> std::collections::HashSet<String> {
+    let en_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("locales")
+        .join("en")
+        .join("lptr.ftl");
+    let content = std::fs::read_to_string(&en_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", en_path.display()));
+    let mut keys = std::collections::HashSet::new();
+    for line in content.lines() {
+        let trimmed = line.trim();
+        // A Fluent message key is at the start of a line, before ` = `.
+        if let Some(eq_pos) = trimmed.find(" = ") {
+            let candidate = &trimmed[..eq_pos];
+            // Keys contain only lowercase ASCII, digits, and hyphens.
+            if !candidate.is_empty()
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                keys.insert(candidate.to_string());
+            }
+        }
+    }
+    keys
+}
+
+/// Collect all message key string literals from the Rust source files
+/// in the crates directory. A key literal is a double-quoted string that
+/// matches the `error-*` / `msg-*` / `label-*` / `status-*` / `warn-*` /
+/// `header-*` / `bool-*` / `service-*` / `emoji-*` / `capabilities-*`
+/// pattern used by the project's Fluent catalog.
+fn source_key_references() -> std::collections::HashSet<String> {
+    use std::collections::HashSet;
+
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("parent of lptr is crates/");
+    let mut keys = HashSet::new();
+    let prefixes = &[
+        "error-",
+        "msg-",
+        "label-",
+        "status-",
+        "warn-",
+        "header-",
+        "bool-",
+        "service-",
+        "capabilities-",
+        "emoji-",
+    ];
+
+    fn walk_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk_rs_files(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let mut rs_files = Vec::new();
+    walk_rs_files(crates_dir, &mut rs_files);
+
+    for path in &rs_files {
+        // Skip the test file itself to avoid self-reference. The
+        // library i18n.rs (src/i18n.rs) must be scanned because it
+        // contains the Catalog helper methods that reference keys.
+        if path.ends_with("tests/i18n.rs") {
+            continue;
+        }
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        // Find all double-quoted strings that look like Fluent keys.
+        let mut start = 0;
+        while let Some(q1) = content[start..].find('"') {
+            let abs_q1 = start + q1 + 1;
+            if abs_q1 >= content.len() {
+                break;
+            }
+            if let Some(q2) = content[abs_q1..].find('"') {
+                let candidate = &content[abs_q1..abs_q1 + q2];
+                if prefixes.iter().any(|p| candidate.starts_with(p))
+                    && candidate
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    keys.insert(candidate.to_string());
+                }
+                start = abs_q1 + q2 + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    keys
+}
+
+/// Every message key referenced from Rust code must exist in the English
+/// catalog. A missing key means the user sees "No localization for id".
+///
+/// Falsification: reference a bogus key `"error-bogus-test-key"` from
+/// Rust source -> this test finds it missing -> RED.
+#[test]
+fn all_source_keys_exist_in_en_catalog() {
+    let catalog = en_catalog_keys();
+    let source = source_key_references();
+
+    let mut missing: Vec<&str> = source
+        .iter()
+        .filter(|k| !catalog.contains(k.as_str()))
+        .map(|s| s.as_str())
+        .collect();
+    missing.sort();
+
+    assert!(
+        missing.is_empty(),
+        "message keys referenced from Rust code are missing from the English catalog:\n  {}",
+        missing.join("\n  ")
+    );
+}
+
+/// Every key in the English catalog must be referenced from at least
+/// one Rust source file. Dead keys waste translator time and hide
+/// stale code paths.
+///
+/// Keys built at runtime via `format!("emoji-{index:02}")` are
+/// allow-listed because the scanner cannot see the constructed string.
+/// Keys used only by Catalog helper methods or the service-run path
+/// (pending full localization) are also allow-listed.
+///
+/// Falsification: add a dead key to en/lptr.ftl -> RED.
+#[test]
+fn no_dead_keys_in_en_catalog() {
+    let catalog = en_catalog_keys();
+    let source = source_key_references();
+
+    // Allow-list: keys built at runtime via format!. Each entry names
+    // the construction site.
+    let allowed: std::collections::HashSet<String> = (0..64)
+        // emoji-00..emoji-63: format!("emoji-{index:02}") in
+        // Catalog::emoji_name (i18n.rs:443).
+        .map(|i| format!("emoji-{i:02}"))
+        .collect();
+
+    let mut dead: Vec<&str> = catalog
+        .iter()
+        .filter(|k| !source.contains(k.as_str()))
+        .filter(|k| !allowed.contains(k.as_str()))
+        .map(|s| s.as_str())
+        .collect();
+    dead.sort();
+
+    assert!(
+        dead.is_empty(),
+        "keys in the English catalog are not referenced from any Rust source file:\n  {}",
+        dead.join("\n  ")
+    );
+}

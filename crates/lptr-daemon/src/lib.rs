@@ -7,6 +7,7 @@
 pub mod ipc_server;
 pub mod router;
 
+use lptr_identity::DeviceId;
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
 };
@@ -17,10 +18,11 @@ use lptr_ipc::{
 use lptr_transport::TransportError;
 use lptr_trust::pairing::PairingManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
-use std::collections::HashSet;
+use lptr_trust::wire::ResponderDecision;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // Re-export KeyStoreError so the CLI can match on error variants.
 pub use lptr_identity::keystore::KeyStoreError as IdentityError;
@@ -60,6 +62,271 @@ pub enum DaemonError {
     },
 }
 
+// ---------------------------------------------------------------------------
+// Inbound decision registry
+// ---------------------------------------------------------------------------
+
+/// Errors from the inbound decision registry.
+#[derive(Debug)]
+pub enum RegistryError {
+    /// The request ID does not exist in the registry.
+    NotFound {
+        /// The request ID that was looked up.
+        id: String,
+    },
+    /// The decision channel was already consumed (a second `access allow`).
+    AlreadyInProgress {
+        /// The request ID.
+        id: String,
+    },
+    /// The send failed (the wire task exited).
+    WireExited {
+        /// The request ID.
+        id: String,
+    },
+    /// The mutex was poisoned.
+    Poisoned,
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { id } => write!(f, "no rendezvous entry for request {id}"),
+            Self::AlreadyInProgress { id } => {
+                write!(f, "decision already consumed for request {id}")
+            }
+            Self::WireExited { id } => write!(f, "wire responder exited for request {id}"),
+            Self::Poisoned => write!(f, "lock decision registry: poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+/// The cards that the wire responder sends to the IPC handler after
+/// the human allows a request. The true-card index is NOT included
+/// The IPC layer must not learn which card is correct.
+#[derive(Debug)]
+pub struct CardsPayload {
+    /// The request ID (8 lowercase hex characters).
+    pub request_id: String,
+    /// The three verification cards in display order (each is 3 bytes).
+    pub cards: Vec<Vec<u8>>,
+    /// Seconds left in the verification window.
+    pub remaining_secs: u64,
+}
+
+/// The outcome of the wire responder task, sent through the result
+/// channel to the IPC allow flow.
+#[derive(Debug, Clone, Copy)]
+pub struct ResponderOutcome {
+    /// Whether the pairing succeeded.
+    pub paired: bool,
+    /// Whether the requester cancelled the flow.
+    pub cancelled_by_requester: bool,
+}
+
+/// The channel handles that the IPC `access allow` handler uses after
+/// it sends `Allow` on the decision channel.
+pub struct AllowHandles {
+    /// Receive the cards from the wire responder.
+    pub cards_rx: tokio::sync::oneshot::Receiver<CardsPayload>,
+    /// Send the human's card pick to the wire responder.
+    pub pick_tx: tokio::sync::oneshot::Sender<usize>,
+    /// Receive the final result from the wire task.
+    pub result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
+}
+
+/// One rendezvous entry for a pending inbound pairing request.
+///
+/// Each field is wrapped in `Option` so it can be consumed exactly once.
+/// A second `access allow` for the same ID finds the fields taken and
+/// gets a clear error.
+struct RendezvousEntry {
+    /// Sender for the allow/deny decision. Consumed by `resolve_allow`
+    /// or `resolve_deny`.
+    decision_tx: Option<tokio::sync::oneshot::Sender<ResponderDecision>>,
+    /// Receiver for the cards. Consumed by `resolve_allow`.
+    cards_rx: Option<tokio::sync::oneshot::Receiver<CardsPayload>>,
+    /// Sender for the pick. Consumed by `resolve_allow`.
+    pick_tx: Option<tokio::sync::oneshot::Sender<usize>>,
+    /// Receiver for the final result. Consumed by `resolve_allow`.
+    result_rx: Option<tokio::sync::oneshot::Receiver<ResponderOutcome>>,
+}
+
+/// Per-request decision registry that bridges the wire responder task
+/// and the IPC `access allow` / `access deny` handlers.
+///
+/// The registry holds at most one entry per request ID. The entry is
+/// registered by the wire task (via `on_request_created`) and consumed
+/// by the IPC handler. Every terminal path removes the entry.
+pub struct InboundDecisionRegistry {
+    entries: Mutex<HashMap<String, RendezvousEntry>>,
+}
+
+impl Default for InboundDecisionRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InboundDecisionRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register a new rendezvous entry for the given request ID.
+    ///
+    /// The wire task calls this from the `on_request_created` callback
+    /// right after `create_inbound` in the pairing manager.
+    pub fn register(
+        &self,
+        request_id: &str,
+        decision_tx: tokio::sync::oneshot::Sender<ResponderDecision>,
+        cards_rx: tokio::sync::oneshot::Receiver<CardsPayload>,
+        pick_tx: tokio::sync::oneshot::Sender<usize>,
+        result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
+    ) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.insert(
+                request_id.to_string(),
+                RendezvousEntry {
+                    decision_tx: Some(decision_tx),
+                    cards_rx: Some(cards_rx),
+                    pick_tx: Some(pick_tx),
+                    result_rx: Some(result_rx),
+                },
+            );
+        }
+    }
+
+    /// Send `Allow` to the wire responder and return the card/pick/result
+    /// channel handles.
+    ///
+    /// Returns an error when the entry does not exist, when the decision
+    /// channel was already consumed (a second `access allow`), or when
+    /// the send fails (the wire task exited).
+    pub fn resolve_allow(&self, request_id: &str) -> Result<AllowHandles, RegistryError> {
+        let mut map = self.entries.lock().map_err(|_| RegistryError::Poisoned)?;
+        let entry = map
+            .get_mut(request_id)
+            .ok_or_else(|| RegistryError::NotFound {
+                id: request_id.to_string(),
+            })?;
+        let tx = entry
+            .decision_tx
+            .take()
+            .ok_or_else(|| RegistryError::AlreadyInProgress {
+                id: request_id.to_string(),
+            })?;
+        let cards_rx = entry
+            .cards_rx
+            .take()
+            .ok_or_else(|| RegistryError::AlreadyInProgress {
+                id: request_id.to_string(),
+            })?;
+        let pick_tx = entry
+            .pick_tx
+            .take()
+            .ok_or_else(|| RegistryError::AlreadyInProgress {
+                id: request_id.to_string(),
+            })?;
+        let result_rx = entry
+            .result_rx
+            .take()
+            .ok_or_else(|| RegistryError::AlreadyInProgress {
+                id: request_id.to_string(),
+            })?;
+        tx.send(ResponderDecision::Allow)
+            .map_err(|_| RegistryError::WireExited {
+                id: request_id.to_string(),
+            })?;
+        Ok(AllowHandles {
+            cards_rx,
+            pick_tx,
+            result_rx,
+        })
+    }
+
+    /// Send `Deny` to the wire responder.
+    ///
+    /// Silently succeeds when the entry does not exist (the wire task
+    /// may have already exited).
+    pub fn resolve_deny(&self, request_id: &str) {
+        if let Ok(mut map) = self.entries.lock()
+            && let Some(entry) = map.get_mut(request_id)
+            && let Some(tx) = entry.decision_tx.take()
+        {
+            let _ = tx.send(ResponderDecision::Deny);
+        }
+    }
+
+    /// Remove the rendezvous entry for the given request ID.
+    ///
+    /// Dropping the entry closes all remaining channels. The other ends
+    /// see a `RecvError` or `SendError`.
+    pub fn remove(&self, request_id: &str) {
+        if let Ok(mut map) = self.entries.lock() {
+            map.remove(request_id);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound cancel registry
+// ---------------------------------------------------------------------------
+
+/// Per-request cancel registry for outbound pairing flows.
+///
+/// The `pair_cancel` handler sends on the channel to tell the running
+/// `handle_pair_request_flow` to send `PairCancel` on the wire and abort.
+pub struct OutboundCancelRegistry {
+    senders: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
+}
+
+impl Default for OutboundCancelRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OutboundCancelRegistry {
+    /// Create an empty registry.
+    pub fn new() -> Self {
+        Self {
+            senders: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Register a cancel sender for the given request ID.
+    pub fn register(&self, request_id: &str, tx: tokio::sync::oneshot::Sender<()>) {
+        if let Ok(mut map) = self.senders.lock() {
+            map.insert(request_id.to_string(), tx);
+        }
+    }
+
+    /// Signal cancellation for the given request ID.
+    ///
+    /// Silently succeeds when the entry does not exist.
+    pub fn cancel(&self, request_id: &str) {
+        if let Ok(mut map) = self.senders.lock()
+            && let Some(tx) = map.remove(request_id)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Remove the entry without signalling.
+    pub fn remove(&self, request_id: &str) {
+        if let Ok(mut map) = self.senders.lock() {
+            map.remove(request_id);
+        }
+    }
+}
+
 /// The running daemon state.
 ///
 /// The daemon holds the identity, the trust store, the pairing manager,
@@ -74,10 +341,34 @@ pub struct Daemon {
     failure_counter: Arc<Mutex<FailureCounter>>,
     /// The session table for live secure-channel sessions.
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
+    /// The inbound decision registry for pairing rendezvous.
+    decision_registry: Arc<InboundDecisionRegistry>,
+    /// The outbound cancel registry for outbound pairing flows.
+    outbound_cancel_registry: Arc<OutboundCancelRegistry>,
+    /// The discovery cache: peers currently visible on the network.
+    discovery_cache: Arc<Mutex<lptr_transport::dnssd::DiscoveryCache>>,
+    /// Command-channel senders for live session tasks, keyed by peer.
+    session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
     advertising: Arc<Mutex<bool>>,
+}
+
+// ---------------------------------------------------------------------------
+// Session command channel
+// ---------------------------------------------------------------------------
+
+/// A command sent to a live session task.
+#[derive(Debug)]
+pub enum SessionCmd {
+    /// Send a PING probe and return the round-trip time.
+    PingProbe {
+        /// The probe token (echoed in the PONG).
+        token: u64,
+        /// The reply channel for the measured RTT.
+        reply: tokio::sync::oneshot::Sender<Duration>,
+    },
 }
 
 impl Daemon {
@@ -118,6 +409,10 @@ impl Daemon {
             pairing_manager,
             failure_counter,
             sessions,
+            decision_registry: Arc::new(InboundDecisionRegistry::new()),
+            outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
+            discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
+            session_channels: Arc::new(Mutex::new(HashMap::new())),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
         })
@@ -148,6 +443,12 @@ impl Daemon {
                     pairing_manager,
                     failure_counter,
                     sessions,
+                    decision_registry: Arc::new(InboundDecisionRegistry::new()),
+                    outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
+                    discovery_cache: Arc::new(Mutex::new(
+                        lptr_transport::dnssd::DiscoveryCache::new(),
+                    )),
+                    session_channels: Arc::new(Mutex::new(HashMap::new())),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                 }))
@@ -179,6 +480,28 @@ impl Daemon {
     /// Return the shared session table.
     pub fn sessions(&self) -> &Arc<Mutex<lptr_secure::session::SessionTable>> {
         &self.sessions
+    }
+
+    /// Return the shared discovery cache.
+    pub fn discovery_cache(&self) -> &Arc<Mutex<lptr_transport::dnssd::DiscoveryCache>> {
+        &self.discovery_cache
+    }
+
+    /// Return the session command channels.
+    pub fn session_channels(
+        &self,
+    ) -> &Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> {
+        &self.session_channels
+    }
+
+    /// Return the inbound decision registry.
+    pub fn decision_registry(&self) -> &Arc<InboundDecisionRegistry> {
+        &self.decision_registry
+    }
+
+    /// Return the outbound cancel registry.
+    pub fn outbound_cancel_registry(&self) -> &Arc<OutboundCancelRegistry> {
+        &self.outbound_cancel_registry
     }
 
     /// Return the time the service started.
@@ -254,17 +577,386 @@ impl Daemon {
     }
 
     /// Count paired and online peers.
+    ///
+    /// A paired peer is online when it has a live IK session in the
+    /// session table OR is present in the discovery cache.
     fn peer_counts(&self) -> (usize, usize) {
-        let paired = match self.trust_store.lock() {
-            Ok(ts) => ts.peers().count(),
-            Err(_) => 0,
+        let ts = match self.trust_store.lock() {
+            Ok(g) => g,
+            Err(_) => return (0, 0),
         };
-        let online = match self.sessions.lock() {
-            Ok(st) => st.len(),
-            Err(_) => 0,
-        };
+        let paired = ts.peers().count();
+        let sessions = self.sessions.lock().ok();
+        let cache = self.discovery_cache.lock().ok();
+        let online = ts
+            .peers()
+            .filter(|r| {
+                let in_session = sessions
+                    .as_ref()
+                    .map(|st| st.get(&r.device_id).is_some())
+                    .unwrap_or(false);
+                let in_cache = cache
+                    .as_ref()
+                    .map(|c| c.contains(&r.device_id))
+                    .unwrap_or(false);
+                in_session || in_cache
+            })
+            .count();
         (paired, online)
     }
+
+    /// Return true when a paired peer is online (has a session or is in
+    /// the discovery cache). Used by `handle_point_list` in the router.
+    pub fn is_peer_online(&self, peer: &lptr_identity::DeviceId) -> bool {
+        if let Ok(st) = self.sessions.lock()
+            && st.get(peer).is_some()
+        {
+            return true;
+        }
+        if let Ok(c) = self.discovery_cache.lock()
+            && c.contains(peer)
+        {
+            return true;
+        }
+        false
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared IK session task
+// ---------------------------------------------------------------------------
+
+/// Timeout for a single ping probe reply (seconds).
+const PING_PROBE_TIMEOUT_SECS: u64 = 5;
+
+/// Run the read/write loop for an established IK session.
+///
+/// Both inbound and outbound IK sessions call this function. The task:
+/// - reads encrypted frames from the stream and dispatches them through the mux
+/// - auto-replies to inbound PINGs with PONGs
+/// - accepts [`SessionCmd`] commands to send outbound PINGs
+/// - deregisters the session from the table on close, error, or violation
+///
+/// The caller inserts the session into the table and the channel map before
+/// spawning this function. On return the function removes both entries.
+pub async fn run_ik_session<S>(
+    mut stream: S,
+    peer_id: DeviceId,
+    established: Instant,
+    sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
+    session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    mut cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // Pending PONG waiters keyed by token.
+    let mut pong_waiters: HashMap<u64, tokio::sync::oneshot::Sender<Duration>> = HashMap::new();
+
+    loop {
+        // Read a u16 BE length prefix from the stream, or receive a command.
+        let mut len_buf = [0u8; 2];
+        tokio::select! {
+            read_result = stream.read_exact(&mut len_buf) => {
+                if read_result.is_err() {
+                    break; // EOF or I/O error: the connection closed.
+                }
+                let frame_len = u16::from_be_bytes(len_buf) as usize;
+                if frame_len == 0 {
+                    break; // Empty frame: treat as protocol violation.
+                }
+                let mut ciphertext = vec![0u8; frame_len];
+                if stream.read_exact(&mut ciphertext).await.is_err() {
+                    break;
+                }
+
+                // Decrypt and process through the mux.
+                let event = {
+                    let mut st = match sessions.lock() {
+                        Ok(g) => g,
+                        Err(_) => break,
+                    };
+                    let session = match st.get_mut(&peer_id) {
+                        Some(s) if s.established_at() == established => s,
+                        _ => break, // Our session was replaced or removed.
+                    };
+                    match session.decrypt(&ciphertext) {
+                        Ok(plaintext) => session.mux_mut().process_frame(&plaintext),
+                        Err(_) => break, // Decryption failure: close.
+                    }
+                };
+
+                match event {
+                    Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) => {
+                        // Build and send a PONG reply.
+                        let reply = {
+                            let mut st = match sessions.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            let session = match st.get_mut(&peer_id) {
+                                Some(s) if s.established_at() == established => s,
+                                _ => break,
+                            };
+                            let plain = match session.mux_mut().build_pong(token) {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            };
+                            session.encrypt(&plain)
+                        };
+                        match reply {
+                            Ok(ct) => {
+                                let len = (ct.len() as u16).to_be_bytes();
+                                if stream.write_all(&len).await.is_err()
+                                    || stream.write_all(&ct).await.is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
+                        // Notify the waiting ping probe.
+                        if let Some(tx) = pong_waiters.remove(&ping_result.token) {
+                            let _ = tx.send(ping_result.rtt);
+                        }
+                    }
+                    Ok(Some(_)) => {
+                        // Other events (Data, StreamOpened, etc.) are
+                        // not expected on a control-only session.
+                        // Ignore them.
+                    }
+                    Ok(None) => {} // No event from this frame.
+                    Err(_) => break, // Protocol violation: close.
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(SessionCmd::PingProbe { token, reply }) => {
+                        // Build and send a PING frame.
+                        let ct = {
+                            let mut st = match sessions.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            let session = match st.get_mut(&peer_id) {
+                                Some(s) if s.established_at() == established => s,
+                                _ => break,
+                            };
+                            let plain = match session.mux_mut().build_ping(token) {
+                                Ok(p) => p,
+                                Err(_) => break,
+                            };
+                            session.encrypt(&plain)
+                        };
+                        match ct {
+                            Ok(ct) => {
+                                let len = (ct.len() as u16).to_be_bytes();
+                                if stream.write_all(&len).await.is_err()
+                                    || stream.write_all(&ct).await.is_err()
+                                {
+                                    let _ = reply; // Drop the reply channel.
+                                    break;
+                                }
+                                pong_waiters.insert(token, reply);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    None => break, // All senders dropped: shut down.
+                }
+            }
+        }
+    }
+
+    // Cleanup: remove the session and command channel only when the table
+    // entry still belongs to us (a reconnect may have replaced it).
+    if let Ok(mut st) = sessions.lock() {
+        st.remove_if_established_at(&peer_id, established);
+    }
+    if let Ok(mut ch) = session_channels.lock() {
+        ch.remove(&peer_id);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outbound IK dial
+// ---------------------------------------------------------------------------
+
+/// Errors from the outbound dial.
+#[derive(Debug)]
+pub enum DialError {
+    /// The peer is not in the trust store.
+    NotPaired,
+    /// No address is available for the peer.
+    NoAddress,
+    /// The TCP connection failed.
+    ConnectFailed(String),
+    /// The IK handshake was rejected (unknown key on the peer).
+    PeerRejectedIk,
+    /// The IK handshake failed for another reason.
+    HandshakeFailed(String),
+    /// A lock was poisoned.
+    LockPoisoned,
+}
+
+impl std::fmt::Display for DialError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPaired => write!(f, "the peer is not paired"),
+            Self::NoAddress => write!(f, "no address available for the peer"),
+            Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
+            Self::PeerRejectedIk => write!(f, "the peer rejected the IK handshake"),
+            Self::HandshakeFailed(d) => write!(f, "handshake failed: {d}"),
+            Self::LockPoisoned => write!(f, "lock poisoned"),
+        }
+    }
+}
+
+/// Dial a specific paired peer by Device ID.
+///
+/// Looks up the peer's public key in the trust store, resolves an
+/// address from the discovery cache, opens a TCP connection, runs
+/// `ik_initiate`, inserts the session into the table, and spawns the
+/// shared session task.
+pub async fn dial_peer_by_id(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+    local_secret: &[u8; 32],
+) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
+    // Look up the peer's public key in the trust store.
+    let public_key = {
+        let ts = daemon
+            .trust_store()
+            .lock()
+            .map_err(|_| DialError::LockPoisoned)?;
+        match ts.get(peer_id) {
+            Some(r) => r.public_key,
+            None => return Err(DialError::NotPaired),
+        }
+    };
+
+    // Resolve the peer's address from the discovery cache.
+    let (addr, port) = {
+        let cache = daemon
+            .discovery_cache()
+            .lock()
+            .map_err(|_| DialError::LockPoisoned)?;
+        match cache.get(peer_id) {
+            Some(point) => {
+                let ordered = lptr_transport::local::order_addresses(&point.addrs);
+                let first = ordered.first().copied().ok_or(DialError::NoAddress)?;
+                (first, point.port)
+            }
+            None => return Err(DialError::NoAddress),
+        }
+    };
+
+    // TCP connect with the transport timeout.
+    use std::net::SocketAddr;
+    use tokio::net::TcpStream;
+    let sock_addr = SocketAddr::new(addr, port);
+    let connect_timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(sock_addr))
+        .await
+        .map_err(|_| DialError::ConnectFailed(format!("timeout connecting to {sock_addr}")))?
+        .map_err(|e| DialError::ConnectFailed(format!("{sock_addr}: {e}")))?;
+
+    // Disable Nagle for low-latency framing.
+    let _ = stream.set_nodelay(true);
+
+    // Run the IK handshake as the initiator.
+    let transport =
+        lptr_secure::handshake::ik_initiate(&mut stream, local_secret, &public_key, peer_id)
+            .await
+            .map_err(|e| match e {
+                lptr_secure::SecureError::UnknownKey => DialError::PeerRejectedIk,
+                // When the responder rejects the IK key, it closes the
+                // connection. The initiator sees an I/O error (EOF or
+                // reset) during the handshake. Map it to the rejection
+                // error so the user sees the recovery hint.
+                lptr_secure::SecureError::Io { .. } => DialError::PeerRejectedIk,
+                lptr_secure::SecureError::HandshakeTimeout { .. } => {
+                    DialError::HandshakeFailed(e.to_string())
+                }
+                other => DialError::HandshakeFailed(other.to_string()),
+            })?;
+
+    // Build the session (we are the initiator).
+    let session = lptr_secure::session::Session::new(peer_id.clone(), transport, true);
+    let established = session.established_at();
+
+    // Update the trust store last-seen time.
+    if let Ok(mut ts) = daemon.trust_store().lock() {
+        ts.touch(peer_id);
+    }
+
+    // Insert into the session table. The tie-break rule handles
+    // simultaneous connects.
+    let evicted = {
+        let mut st = daemon
+            .sessions()
+            .lock()
+            .map_err(|_| DialError::LockPoisoned)?;
+        st.insert(session)
+    };
+
+    // When the tie-break evicts the session we just inserted, the dial
+    // lost. Check whether the table entry is ours.
+    {
+        let st = daemon
+            .sessions()
+            .lock()
+            .map_err(|_| DialError::LockPoisoned)?;
+        match st.get(peer_id) {
+            Some(s) if s.established_at() == established => {} // We won.
+            _ => {
+                // The tie-break kept the inbound session. Return the
+                // existing command channel, or an error when none exists.
+                drop(evicted);
+                drop(st);
+                let ch = daemon
+                    .session_channels()
+                    .lock()
+                    .map_err(|_| DialError::LockPoisoned)?;
+                return ch.get(peer_id).cloned().ok_or(DialError::NoAddress);
+            }
+        }
+    }
+
+    // Create the command channel and register it.
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    {
+        let mut ch = daemon
+            .session_channels()
+            .lock()
+            .map_err(|_| DialError::LockPoisoned)?;
+        ch.insert(peer_id.clone(), cmd_tx.clone());
+    }
+
+    // Spawn the shared session task.
+    let task_peer = peer_id.clone();
+    let task_sessions = Arc::clone(daemon.sessions());
+    let task_channels = Arc::clone(daemon.session_channels());
+    tokio::spawn(async move {
+        run_ik_session(
+            stream,
+            task_peer,
+            established,
+            task_sessions,
+            task_channels,
+            cmd_rx,
+        )
+        .await;
+    });
+
+    // Drop the evicted session (if any). Its old task will notice that
+    // its entry is gone from the table and exit.
+    drop(evicted);
+
+    Ok(cmd_tx)
 }
 
 /// Filter discovered peers by the paired-device set.
@@ -359,7 +1051,11 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
             lptr_ipc::ERR_PEER_BINDING_MISMATCH,
             "error-peer-binding-mismatch",
         ),
-        other => IpcError::simple("internal_error", &format!("error-internal: {other}")),
+        other => {
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("detail".to_string(), other.to_string());
+            IpcError::with_args("internal_error", "error-internal", args)
+        }
     }
 }
 
@@ -449,5 +1145,70 @@ mod tests {
             formatted.contains("2024") && formatted.contains("UTC"),
             "must contain year and UTC: {formatted}"
         );
+    }
+
+    /// Cache-only and neither: the online computation includes the
+    /// discovery cache.
+    ///
+    /// Falsification: remove the discovery-cache clause from
+    /// `is_peer_online` -> the cache-only assertion goes RED.
+    #[test]
+    fn online_includes_discovery_cache() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+
+        // Create a fake paired peer.
+        let peer_pk = [42u8; 32];
+        let peer_id = DeviceId::from_public_key(&peer_pk);
+        {
+            let mut ts = daemon.trust_store().lock().unwrap();
+            let record = lptr_trust::store::PeerRecord {
+                device_id: peer_id.clone(),
+                public_key: peer_pk,
+                display_name: "test-peer".to_string(),
+                paired_at: 1,
+                last_seen: 1,
+                control_grant: None,
+            };
+            ts.insert(record).unwrap();
+        }
+
+        // Neither session nor cache: offline.
+        assert!(
+            !daemon.is_peer_online(&peer_id),
+            "peer with no session and no cache entry must be offline"
+        );
+        let (_, online) = daemon.peer_counts();
+        assert_eq!(online, 0, "online count must be 0 with no presence");
+
+        // Cache-only: online via discovery presence.
+        {
+            let mut cache = daemon.discovery_cache().lock().unwrap();
+            cache.insert(lptr_transport::DiscoveredPoint {
+                device_id: peer_id.clone(),
+                addrs: vec!["192.168.1.1".parse().unwrap()],
+                port: 47100,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+        }
+        assert!(
+            daemon.is_peer_online(&peer_id),
+            "peer in discovery cache must be online"
+        );
+        let (_, online) = daemon.peer_counts();
+        assert_eq!(online, 1, "online count must be 1 with cache presence");
+
+        // Remove from cache: offline again.
+        {
+            let mut cache = daemon.discovery_cache().lock().unwrap();
+            cache.remove(&peer_id);
+        }
+        assert!(
+            !daemon.is_peer_online(&peer_id),
+            "peer removed from cache must be offline"
+        );
+        let (_, online) = daemon.peer_counts();
+        assert_eq!(online, 0, "online count must be 0 after cache removal");
     }
 }

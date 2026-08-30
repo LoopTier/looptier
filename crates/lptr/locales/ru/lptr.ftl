@@ -23,18 +23,11 @@ error-missing-key-with-trust = файл ключа отсутствует: { $pa
 error-loose-permissions = файл ключа { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-loose-dir-permissions = каталог идентификации { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-identity-exists = файл идентификации уже существует: { $path }
-error-no-identity = идентификация не найдена. Выполните `lptr service run`, чтобы создать её.
 
 # -- Informational messages --
-msg-service-started = служба запущена: { $id } ({ $name })
-service-ready = служба готова: { $id }, порт { $port }
 error-no-data-dir = не удаётся определить каталог данных
-error-service = ошибка службы: { $detail }
 error-unexpected-reply = неожиданный ответ
-error-create-runtime = создание асинхронной среды выполнения: { $detail }
-error-signal-handler = обработчик сигналов: { $detail }
 error-accept = ошибка приёма соединения: { $detail }
-warn-registration-unavailable = { $detail }; служба повторит попытку в фоновом режиме
 warn-discovery-unavailable = { $detail }; обнаружение недоступно для этого запуска, служба продолжает работу без него
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = запрос { $id } находится в состояни�
 error-wrong-pick = неверный выбор при проверке. Сопряжение не завершено.
 error-verification-timeout = истекло время окна проверки
 error-peer-binding-mismatch = идентификация узла не соответствует цели
-error-peer-rejected-ik = узел отклонил соединение. Возможно, он удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr pair request`.
 error-target-not-found = цель для "{ $prefix }" не найдена в результате обнаружения
 error-version-mismatch = несовпадение версий: клиент v{ $client_v }, сервер v{ $server_v }. Перезапустите службу после обновления.
 error-unknown-command = неизвестная команда "{ $cmd }". Возможно, служба имеет более старую версию. Перезапустите её после обновления.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = все адреса узла недоступ�
 error-transport-bind-failed = не удалось привязаться к порту { $port }: { $detail }
 error-transport-bind-failed-no-port = не удалось выполнить привязку: { $detail }
 error-transport-unknown-network = неизвестная сеть "{ $detail }"; доступна только "local"
-error-transport-generic = ошибка транспорта: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = запрос на сопряжение { $id } отправлен цели { $target } ({ $secs } с)
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ПОСЛЕДНИЙ РАЗ
@@ -95,23 +85,17 @@ status-online = в сети
 status-offline = не в сети
 msg-pair-complete = сопряжено с { $peer }
 msg-pair-failed = сопряжение не удалось: { $detail }
-msg-pair-pending = запрос { $id }: ожидание ответа цели ({ $secs } с)
 msg-point-removed = точка удалена
 msg-pick-prompt = Выберите 1, 2 или 3:
 msg-pair-denied-or-failed = цель отклонила запрос, либо проверка не удалась
-error-needs-service-ipc = для этой команды нужен сокет IPC службы, который пока недоступен
-msg-inbound-request-created = входящий запрос на сопряжение { $id } от { $peer }
-msg-inbound-expired = срок входящего запроса { $id } истёк (решение не получено)
 msg-handshake-rejections-one = отклонено рукопожатий за последнюю секунду: 1
 msg-handshake-rejections = отклонено рукопожатий за последнюю секунду: { $count }
 error-ping-connection-failed = не удалось подключиться к узлу
 
 # -- Internal error codes --
 error-internal = внутренняя ошибка: { $detail }
-error-no-session = узел сопряжён, но сессия не активна
 error-handshake = ошибка рукопожатия: { $detail }
 error-invalid-params = недопустимые параметры команды
-error-pair-request-not-implemented = запрос на сопряжение недоступен через IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = собака
@@ -194,3 +178,11 @@ error-no-service = служба не работает. Запустите её: 
 error-lost-connection = соединение со службой потеряно
 error-protocol = ошибка протокола: { $detail }
 error-invalid-pick-number = недопустимый номер выбора
+
+error-wire-responder-exited = обработчик сопряжения завершился раньше, чем закончился обмен
+error-expected-input = ожидалось сообщение с выбором
+msg-pair-cancelled = запрос на сопряжение отменён
+msg-pair-cancelled-by-requester = инициатор отменил запрос на сопряжение
+
+error-peer-rejected-ik = узел отклонил соединение. Возможно, узел удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr pair request`.
+error-dial-failed = не удалось подключиться: { $detail }

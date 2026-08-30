@@ -23,18 +23,11 @@ error-missing-key-with-trust = berkas kunci tidak ada: { $path }. Berkas keperca
 error-loose-permissions = berkas kunci { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-loose-dir-permissions = direktori identitas { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-identity-exists = berkas identitas sudah ada: { $path }
-error-no-identity = tidak ada identitas. Jalankan `lptr service run` untuk membuatnya.
 
 # -- Informational messages --
-msg-service-started = layanan dimulai: { $id } ({ $name })
-service-ready = layanan siap: { $id } port { $port }
 error-no-data-dir = tidak dapat menentukan direktori data
-error-service = galat layanan: { $detail }
 error-unexpected-reply = balasan tak terduga
-error-create-runtime = membuat runtime asinkron: { $detail }
-error-signal-handler = penanganan sinyal: { $detail }
 error-accept = galat penerimaan koneksi: { $detail }
-warn-registration-unavailable = { $detail }; layanan akan mencoba lagi di latar belakang
 warn-discovery-unavailable = { $detail }; penemuan tidak tersedia untuk sesi ini, layanan tetap berjalan tanpanya
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = permintaan { $id } berada dalam status { $state }, seharusny
 error-wrong-pick = pilihan verifikasi salah. Pemasangan tidak selesai.
 error-verification-timeout = jendela waktu verifikasi habis
 error-peer-binding-mismatch = identitas rekan tidak cocok dengan tujuan
-error-peer-rejected-ik = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
 error-target-not-found = tidak ada tujuan ditemukan untuk "{ $prefix }" pada hasil penemuan
 error-version-mismatch = versi tidak cocok: klien v{ $client_v }, server v{ $server_v }. Mulai ulang layanan setelah pembaruan.
 error-unknown-command = perintah tidak dikenal "{ $cmd }". Layanan mungkin memakai versi lama. Mulai ulang setelah pembaruan.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = semua alamat rekan tidak dapat dijangkau
 error-transport-bind-failed = bind gagal pada port { $port }: { $detail }
 error-transport-bind-failed-no-port = bind gagal: { $detail }
 error-transport-unknown-network = jaringan tidak dikenal "{ $detail }"; hanya "local" yang tersedia
-error-transport-generic = galat transportasi: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = permintaan pemasangan { $id } terkirim ke { $target } ({ $secs }s)
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = TERLIHAT TERAKHIR
@@ -95,23 +85,17 @@ status-online = daring
 status-offline = luring
 msg-pair-complete = dipasangkan dengan { $peer }
 msg-pair-failed = pemasangan gagal: { $detail }
-msg-pair-pending = permintaan { $id }: menunggu tujuan ({ $secs }s)
 msg-point-removed = titik dihapus
 msg-pick-prompt = Pilih 1, 2, atau 3:
 msg-pair-denied-or-failed = tujuan menolak atau verifikasi gagal
-error-needs-service-ipc = perintah ini memerlukan soket IPC daemon, yang belum tersedia
-msg-inbound-request-created = permintaan pemasangan masuk { $id } dari { $peer }
-msg-inbound-expired = permintaan masuk { $id } kedaluwarsa (tidak ada keputusan diterima)
 msg-handshake-rejections-one = 1 jabat tangan ditolak dalam detik terakhir
 msg-handshake-rejections = { $count } jabat tangan ditolak dalam detik terakhir
 error-ping-connection-failed = koneksi ke rekan gagal
 
 # -- Internal error codes --
 error-internal = galat internal: { $detail }
-error-no-session = rekan sudah dipasangkan tetapi tidak ada sesi aktif
 error-handshake = galat jabat tangan: { $detail }
 error-invalid-params = parameter perintah tidak valid
-error-pair-request-not-implemented = permintaan pemasangan tidak tersedia melalui IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = anjing
@@ -193,3 +177,11 @@ error-no-service = tidak ada layanan yang berjalan. Mulai dengan: lptr service r
 error-lost-connection = koneksi ke layanan terputus
 error-protocol = galat protokol: { $detail }
 error-invalid-pick-number = nomor pilihan tidak valid
+
+error-wire-responder-exited = penangan pemasangan keluar sebelum pertukaran selesai
+error-expected-input = pesan input pilihan seharusnya diterima
+msg-pair-cancelled = permintaan pemasangan dibatalkan
+msg-pair-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
+
+error-peer-rejected-ik = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
+error-dial-failed = koneksi gagal: { $detail }

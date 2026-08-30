@@ -335,6 +335,8 @@ pub const ERR_TARGET_NOT_FOUND: &str = "target_not_found";
 pub const ERR_VERSION_MISMATCH: &str = "version_mismatch";
 /// Error code: unknown command.
 pub const ERR_UNKNOWN_COMMAND: &str = "unknown_command";
+/// Error code: the outbound dial to the peer failed.
+pub const ERR_DIAL_FAILED: &str = "dial_failed";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -676,6 +678,11 @@ pub struct AccessPickResult {
     pub correct: bool,
     /// The request ID.
     pub id: String,
+    /// The terminal state. Present only when the flow ended before a
+    /// pick result (for example, `"cancelled"` when the requester
+    /// cancelled the request). Absent in the normal path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
 }
 
 /// The list of paired Points.

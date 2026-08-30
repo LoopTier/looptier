@@ -29,6 +29,7 @@ tracing = "0.1"
 zeroize = "1.9.0"
 
 [dev-dependencies]
+lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 lptr-trust = { path = ".", features = ["test-util"] }
 snow = { version = "0.10.0", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom", "risky-raw-split"] }
 tempfile = "3"

@@ -9,12 +9,30 @@
 filter = "test(=port_fallback_when_taken)"
 threads-required = "num-test-threads"
 
+# DNS-SD browse-window tests register services, call `point discover`,
+# or start pairing flows that depend on a shared system daemon
+# (mDNSResponder on macOS, avahi-daemon on Linux). Under parallel
+# load the daemon can fall behind and the browse window times out.
+# Serialise these tests so only one DNS-SD user runs at a time.
+[test-groups.dnssd]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery)"
+test-group = "dnssd"
+threads-required = "num-test-threads"
+
 [profile.evidence]
 fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
 filter = "test(=port_fallback_when_taken)"
+threads-required = "num-test-threads"
+
+[[profile.evidence.overrides]]
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery)"
+test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [profile.evidence.junit]

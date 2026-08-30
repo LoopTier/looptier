@@ -23,18 +23,11 @@ error-missing-key-with-trust = 키 파일을 찾을 수 없습니다: { $path }.
 error-loose-permissions = 키 파일 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-loose-dir-permissions = ID 디렉터리 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-identity-exists = ID 파일이 이미 존재합니다: { $path }
-error-no-identity = ID가 없습니다. `lptr service run`을 실행하여 생성하세요.
 
 # -- Informational messages --
-msg-service-started = 서비스가 시작되었습니다: { $id } ({ $name })
-service-ready = 서비스 준비 완료: { $id }, 포트 { $port }
 error-no-data-dir = 데이터 디렉터리를 확인할 수 없습니다
-error-service = 서비스 오류: { $detail }
 error-unexpected-reply = 예상치 못한 응답
-error-create-runtime = 비동기 런타임 생성: { $detail }
-error-signal-handler = 시그널 핸들러: { $detail }
 error-accept = 연결 수락 중 오류가 발생했습니다: { $detail }
-warn-registration-unavailable = { $detail }. 서비스가 백그라운드에서 재시도합니다
 warn-discovery-unavailable = { $detail }. 이번 실행에서는 검색 기능을 사용할 수 없습니다. 서비스는 검색 기능 없이 계속 실행됩니다
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = 요청 { $id }의 상태가 { $state }입니다 (예상 상�
 error-wrong-pick = 검증 중 잘못된 선택입니다. 페어링이 완료되지 않았습니다.
 error-verification-timeout = 검증 시간이 만료되었습니다
 error-peer-binding-mismatch = 상대방의 ID가 대상과 일치하지 않습니다
-error-peer-rejected-ik = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
 error-target-not-found = 검색 결과에서 "{ $prefix }"와 일치하는 대상을 찾을 수 없습니다
 error-version-mismatch = 버전이 일치하지 않습니다: 클라이언트 v{ $client_v }, 서버 v{ $server_v }. 업그레이드 후 서비스를 다시 시작하세요.
 error-unknown-command = 알 수 없는 명령 "{ $cmd }"입니다. 서비스가 이전 버전일 수 있습니다. 업그레이드 후 다시 시작하세요.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = 상대방의 모든 주소에 연결할 수 �
 error-transport-bind-failed = 포트 { $port }에 바인딩하지 못했습니다: { $detail }
 error-transport-bind-failed-no-port = 바인딩하지 못했습니다: { $detail }
 error-transport-unknown-network = 알 수 없는 네트워크 "{ $detail }"입니다. 현재 "local"만 사용할 수 있습니다
-error-transport-generic = 전송 오류: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = 페어링 요청 { $id }을(를) { $target }에 전송했습니다 ({ $secs }초)
 msg-verification-emoji = { $emoji } - { $secs }초
 header-status = 상태
 header-last-seen = 마지막 접속
@@ -95,23 +85,17 @@ status-online = 온라인
 status-offline = 오프라인
 msg-pair-complete = { $peer }와(과) 페어링되었습니다
 msg-pair-failed = 페어링에 실패했습니다: { $detail }
-msg-pair-pending = 요청 { $id }: 대상의 응답을 기다리는 중 ({ $secs }초)
 msg-point-removed = 포인트가 제거되었습니다
 msg-pick-prompt = 1, 2, 3 중에서 선택하세요:
 msg-pair-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
-error-needs-service-ipc = 이 명령에는 서비스의 IPC 소켓이 필요하지만 아직 사용할 수 없습니다
-msg-inbound-request-created = { $peer }(으)로부터 수신 페어링 요청 { $id }
-msg-inbound-expired = 수신 요청 { $id }이(가) 만료되었습니다 (결정을 받지 못함)
 msg-handshake-rejections-one = 지난 1초 동안 핸드셰이크 1건이 거부되었습니다
 msg-handshake-rejections = 지난 1초 동안 핸드셰이크 { $count }건이 거부되었습니다
 error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
 
 # -- Internal error codes --
 error-internal = 내부 오류: { $detail }
-error-no-session = 상대방은 페어링되어 있지만 활성 세션이 없습니다
 error-handshake = 핸드셰이크 오류: { $detail }
 error-invalid-params = 명령 매개변수가 유효하지 않습니다
-error-pair-request-not-implemented = 페어링 요청은 IPC를 통해 사용할 수 없습니다
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = 개
@@ -193,3 +177,11 @@ error-no-service = 서비스가 실행되고 있지 않습니다. 실행: lptr s
 error-lost-connection = 서비스와의 연결이 끊어졌습니다
 error-protocol = 프로토콜 오류: { $detail }
 error-invalid-pick-number = 선택 번호가 유효하지 않습니다
+
+error-wire-responder-exited = 페어링 응답자가 교환이 완료되기 전에 종료되었습니다
+error-expected-input = 선택 입력 메시지를 예상했습니다
+msg-pair-cancelled = 페어링 요청이 취소되었습니다
+msg-pair-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
+
+error-peer-rejected-ik = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
+error-dial-failed = 연결에 실패했습니다: { $detail }

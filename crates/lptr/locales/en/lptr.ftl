@@ -24,18 +24,11 @@ error-missing-key-with-trust = the key file is missing: { $path }. A trust file 
 error-loose-permissions = the key file { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-loose-dir-permissions = the identity directory { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-identity-exists = the identity file already exists: { $path }
-error-no-identity = no identity exists. Run `lptr service run` to create one.
 
 # -- Informational messages --
-msg-service-started = service started: { $id } ({ $name })
-service-ready = service ready: { $id } port { $port }
 error-no-data-dir = cannot determine the data directory
-error-service = service error: { $detail }
 error-unexpected-reply = unexpected reply
-error-create-runtime = create async runtime: { $detail }
-error-signal-handler = signal handler: { $detail }
 error-accept = accept error: { $detail }
-warn-registration-unavailable = { $detail }; the service will retry in the background
 warn-discovery-unavailable = { $detail }; discovery is unavailable for this run, the service continues without it
 
 # -- Discovery output --
@@ -69,7 +62,6 @@ error-wrong-state = request { $id } is in state { $state }, expected { $expected
 error-wrong-pick = wrong verification pick. The pairing did not complete.
 error-verification-timeout = the verification window expired
 error-peer-binding-mismatch = the peer's identity does not match the target
-error-peer-rejected-ik = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
 error-target-not-found = no target found for "{ $prefix }" in the discovery result
 error-version-mismatch = version mismatch: client v{ $client_v }, server v{ $server_v }. Restart the service after an upgrade.
 error-unknown-command = unknown command "{ $cmd }". The service may be an older version. Restart it after an upgrade.
@@ -83,7 +75,6 @@ error-transport-all-unreachable = all addresses for the peer are unreachable
 error-transport-bind-failed = bind failed on port { $port }: { $detail }
 error-transport-bind-failed-no-port = bind failed: { $detail }
 error-transport-unknown-network = unknown network "{ $detail }"; only "local" is available
-error-transport-generic = transport error: { $detail }
 
 # -- Status screen --
 status-service-line = service: { $state } (v{ $version }, uptime { $uptime }s)
@@ -95,7 +86,6 @@ msg-wrong-pick = wrong pick: the pairing did not complete
 msg-request-ended = request { $id } { $state }
 
 # -- Pairing messages --
-msg-pair-request-created = pairing request { $id } sent to { $target } ({ $secs }s)
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = LAST SEEN
@@ -105,13 +95,11 @@ status-online = online
 status-offline = offline
 msg-pair-complete = paired with { $peer }
 msg-pair-failed = pairing failed: { $detail }
-msg-pair-pending = request { $id }: waiting for the target ({ $secs }s)
 msg-point-removed = point removed
 msg-pick-prompt = Pick 1, 2, or 3:
 msg-pair-denied-or-failed = the target denied or the verification failed
-error-needs-service-ipc = this command needs the daemon IPC socket, which is not available yet
-msg-inbound-request-created = inbound pairing request { $id } from { $peer }
-msg-inbound-expired = inbound request { $id } expired (no decision received)
+msg-pair-cancelled = the pairing request was cancelled
+msg-pair-cancelled-by-requester = the requester cancelled the pairing request
 msg-handshake-rejections-one = 1 handshake rejected in the last second
 msg-handshake-rejections = { $count } handshakes rejected in the last second
 error-ping-connection-failed = connection to the peer failed
@@ -124,10 +112,12 @@ error-invalid-pick-number = invalid pick number
 
 # -- Internal error codes --
 error-internal = internal error: { $detail }
-error-no-session = the peer is paired but no session is active
 error-handshake = handshake error: { $detail }
 error-invalid-params = invalid command parameters
-error-pair-request-not-implemented = pair request is not available through IPC
+error-expected-input = expected a pick input message
+error-wire-responder-exited = the pairing responder exited before the exchange completed
+error-peer-rejected-ik = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
+error-dial-failed = dial failed: { $detail }
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = dog

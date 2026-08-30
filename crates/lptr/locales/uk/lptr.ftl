@@ -23,18 +23,11 @@ error-missing-key-with-trust = файл ключа відсутній: { $path }
 error-loose-permissions = файл ключа { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
 error-loose-dir-permissions = каталог ідентифікації { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
 error-identity-exists = файл ідентифікації вже існує: { $path }
-error-no-identity = ідентифікацію не знайдено. Виконайте `lptr service run`, щоб створити її.
 
 # -- Informational messages --
-msg-service-started = службу запущено: { $id } ({ $name })
-service-ready = служба готова: { $id }, порт { $port }
 error-no-data-dir = не вдається визначити каталог даних
-error-service = помилка служби: { $detail }
 error-unexpected-reply = неочікувана відповідь
-error-create-runtime = створення асинхронного середовища виконання: { $detail }
-error-signal-handler = обробник сигналів: { $detail }
 error-accept = помилка прийняття з'єднання: { $detail }
-warn-registration-unavailable = { $detail }; служба повторить спробу у фоновому режимі
 warn-discovery-unavailable = { $detail }; виявлення недоступне для цього запуску, служба продовжує роботу без нього
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = запит { $id } перебуває у стані { $state
 error-wrong-pick = неправильний вибір під час перевірки. Спарювання не завершено.
 error-verification-timeout = час вікна перевірки минув
 error-peer-binding-mismatch = ідентифікація вузла не відповідає цілі
-error-peer-rejected-ik = вузол відхилив з'єднання. Можливо, він видалив цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
 error-target-not-found = ціль для "{ $prefix }" не знайдено в результаті виявлення
 error-version-mismatch = невідповідність версій: клієнт v{ $client_v }, сервер v{ $server_v }. Перезапустіть службу після оновлення.
 error-unknown-command = невідома команда "{ $cmd }". Можливо, служба має старішу версію. Перезапустіть її після оновлення.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = усі адреси вузла недосяж�
 error-transport-bind-failed = не вдалося прив'язатися до порту { $port }: { $detail }
 error-transport-bind-failed-no-port = не вдалося виконати прив'язку: { $detail }
 error-transport-unknown-network = невідома мережа "{ $detail }"; доступна лише "local"
-error-transport-generic = помилка транспорту: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = запит на спарювання { $id } надіслано цілі { $target } ({ $secs } с)
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ОСТАННЯ АКТИВНІСТЬ
@@ -95,23 +85,17 @@ status-online = у мережі
 status-offline = не в мережі
 msg-pair-complete = спряжено з { $peer }
 msg-pair-failed = спарювання не вдалося: { $detail }
-msg-pair-pending = запит { $id }: очікування відповіді цілі ({ $secs } с)
 msg-point-removed = точку видалено
 msg-pick-prompt = Виберіть 1, 2 або 3:
 msg-pair-denied-or-failed = ціль відхилила запит або перевірка не вдалася
-error-needs-service-ipc = для цієї команди потрібен сокет IPC служби, який поки що недоступний
-msg-inbound-request-created = вхідний запит на спарювання { $id } від { $peer }
-msg-inbound-expired = термін вхідного запиту { $id } минув (рішення не отримано)
 msg-handshake-rejections-one = за останню секунду відхилено рукостискань: 1
 msg-handshake-rejections = за останню секунду відхилено рукостискань: { $count }
 error-ping-connection-failed = не вдалося з'єднатися з вузлом
 
 # -- Internal error codes --
 error-internal = внутрішня помилка: { $detail }
-error-no-session = вузол спряжено, але сесія не активна
 error-handshake = помилка рукостискання: { $detail }
 error-invalid-params = недопустимі параметри команди
-error-pair-request-not-implemented = запит на спарювання недоступний через IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = пес
@@ -193,3 +177,11 @@ error-no-service = жодна служба не працює. Запустіть
 error-lost-connection = з'єднання зі службою втрачено
 error-protocol = помилка протоколу: { $detail }
 error-invalid-pick-number = недопустимий номер вибору
+
+error-wire-responder-exited = обробник спарювання завершив роботу до завершення обміну
+error-expected-input = очікувалося повідомлення з вибором
+msg-pair-cancelled = запит на спарювання скасовано
+msg-pair-cancelled-by-requester = ініціатор скасував запит на спарювання
+
+error-peer-rejected-ik = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
+error-dial-failed = не вдалося з'єднатися: { $detail }

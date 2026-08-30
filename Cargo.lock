@@ -1202,6 +1202,7 @@ dependencies = [
 name = "lptr-daemon"
 version = "0.1.0"
 dependencies = [
+ "ciborium",
  "libc",
  "lptr-identity",
  "lptr-ipc",
@@ -1213,6 +1214,7 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "x25519-dalek",
  "zeroize",
 ]
 

@@ -23,18 +23,11 @@ error-missing-key-with-trust = 鍵ファイルが見つかりません: { $path 
 error-loose-permissions = 鍵ファイル { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-loose-dir-permissions = ID ディレクトリ { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-identity-exists = ID ファイルは既に存在します: { $path }
-error-no-identity = ID が存在しません。`lptr service run` を実行して作成してください。
 
 # -- Informational messages --
-msg-service-started = サービスを開始しました: { $id }（{ $name }）
-service-ready = サービス準備完了: { $id }、ポート { $port }
 error-no-data-dir = データディレクトリを特定できません
-error-service = サービスエラー: { $detail }
 error-unexpected-reply = 予期しない応答
-error-create-runtime = 非同期ランタイムの作成: { $detail }
-error-signal-handler = シグナルハンドラ: { $detail }
 error-accept = 接続の受け入れでエラーが発生しました: { $detail }
-warn-registration-unavailable = { $detail }。サービスはバックグラウンドで再試行します
 warn-discovery-unavailable = { $detail }。今回の実行では検出機能を利用できません。サービスは検出機能なしで続行します
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = リクエスト { $id } の状態は { $state } です（期
 error-wrong-pick = 検証時の選択が誤っています。ペアリングは完了しませんでした。
 error-verification-timeout = 検証時間の期限が切れました
 error-peer-binding-mismatch = 相手の ID が対象と一致しません
-error-peer-rejected-ik = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
 error-target-not-found = 検出結果に「{ $prefix }」に一致する対象が見つかりません
 error-version-mismatch = バージョンが一致しません: クライアント v{ $client_v }、サーバー v{ $server_v }。アップグレード後にサービスを再起動してください。
 error-unknown-command = 不明なコマンド「{ $cmd }」。サービスが古いバージョンの可能性があります。アップグレード後に再起動してください。
@@ -82,10 +74,8 @@ error-transport-all-unreachable = 相手のすべてのアドレスに到達で�
 error-transport-bind-failed = ポート { $port } へのバインドに失敗しました: { $detail }
 error-transport-bind-failed-no-port = バインドに失敗しました: { $detail }
 error-transport-unknown-network = 不明なネットワーク「{ $detail }」。現在「local」のみ利用できます
-error-transport-generic = トランスポートエラー: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = ペアリングリクエスト { $id } を { $target } に送信しました（{ $secs } 秒）
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = ステータス
 header-last-seen = 最終確認
@@ -95,23 +85,17 @@ status-online = オンライン
 status-offline = オフライン
 msg-pair-complete = { $peer } とペアリングしました
 msg-pair-failed = ペアリングに失敗しました: { $detail }
-msg-pair-pending = リクエスト { $id }: 対象の応答を待っています（{ $secs } 秒）
 msg-point-removed = ポイントを削除しました
 msg-pick-prompt = 1、2、3 のいずれかを選択してください:
 msg-pair-denied-or-failed = 対象がリクエストを拒否したか、検証に失敗しました
-error-needs-service-ipc = このコマンドにはサービスの IPC ソケットが必要ですが、まだ利用できません
-msg-inbound-request-created = { $peer } からの受信ペアリングリクエスト { $id }
-msg-inbound-expired = 受信リクエスト { $id } は期限切れです（決定は受信されませんでした）
 msg-handshake-rejections-one = 直前の1秒間に1件のハンドシェイクが拒否されました
 msg-handshake-rejections = 直前の1秒間に { $count } 件のハンドシェイクが拒否されました
 error-ping-connection-failed = 相手への接続に失敗しました
 
 # -- Internal error codes --
 error-internal = 内部エラー: { $detail }
-error-no-session = 相手はペアリング済みですが、アクティブなセッションがありません
 error-handshake = ハンドシェイクエラー: { $detail }
 error-invalid-params = コマンドパラメータが無効です
-error-pair-request-not-implemented = ペアリングリクエストは IPC 経由では利用できません
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = 犬
@@ -193,3 +177,11 @@ error-no-service = サービスが実行されていません。実行: lptr ser
 error-lost-connection = サービスへの接続が失われました
 error-protocol = プロトコルエラー: { $detail }
 error-invalid-pick-number = 選択番号が無効です
+
+error-wire-responder-exited = ペアリングのレスポンダーが、交換の完了前に終了しました
+error-expected-input = 選択の入力メッセージを期待していました
+msg-pair-cancelled = ペアリングリクエストはキャンセルされました
+msg-pair-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
+
+error-peer-rejected-ik = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
+error-dial-failed = 接続に失敗しました: { $detail }

@@ -25,9 +25,19 @@ use std::time::{Duration, Instant};
 
 /// A bounded cache of discovered peers. Evicts the entry with the oldest
 /// `seen_at` time when the cap is reached.
+///
+/// For the continuous browse, the cache also tracks which (interface,
+/// protocol) tuples currently advertise each instance name. A removal
+/// event from one tuple does not evict the entry when another tuple
+/// still advertises it.
 #[derive(Debug)]
 pub struct DiscoveryCache {
     entries: HashMap<String, DiscoveredPoint>,
+    /// Per-instance-name set of (interface, protocol) tuples that
+    /// currently advertise the name. Keyed by the short instance name.
+    /// An entry is removed from `entries` only when its tuple set
+    /// becomes empty.
+    tuple_counts: HashMap<String, std::collections::HashSet<(i32, i32)>>,
     cap: usize,
     /// Count of silently discarded malformed advertisements.
     pub discarded: u64,
@@ -38,6 +48,7 @@ impl DiscoveryCache {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            tuple_counts: HashMap::new(),
             cap: CACHE_CAP,
             discarded: 0,
         }
@@ -48,6 +59,7 @@ impl DiscoveryCache {
     pub fn with_cap(cap: usize) -> Self {
         Self {
             entries: HashMap::new(),
+            tuple_counts: HashMap::new(),
             cap,
             discarded: 0,
         }
@@ -77,24 +89,54 @@ impl DiscoveryCache {
         }
     }
 
+    /// Register an (interface, protocol) tuple for the given instance name.
+    ///
+    /// Call this on each `ItemNew` event before inserting the point. The
+    /// tuple set tracks which network paths currently advertise the name.
+    pub fn add_tuple(&mut self, short_id: &str, interface: i32, protocol: i32) {
+        self.tuple_counts
+            .entry(short_id.to_string())
+            .or_default()
+            .insert((interface, protocol));
+    }
+
+    /// Unregister an (interface, protocol) tuple for the given instance
+    /// name. Returns true when the tuple set is now empty (the last path
+    /// was removed and the cache entry should be evicted).
+    pub fn remove_tuple(&mut self, short_id: &str, interface: i32, protocol: i32) -> bool {
+        if let Some(set) = self.tuple_counts.get_mut(short_id) {
+            set.remove(&(interface, protocol));
+            if set.is_empty() {
+                self.tuple_counts.remove(short_id);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Remove a peer by Device ID.
     pub fn remove(&mut self, id: &DeviceId) {
+        let short = id.short();
         self.entries.remove(&id.full());
+        self.tuple_counts.remove(&short);
     }
 
     /// Remove a peer by the short (12-character) Device ID prefix.
     ///
-    /// DNS-SD removal events carry only the instance name (the short ID).
-    /// Matching compares the instance name against the stored short ID. When
-    /// a name collision causes the published instance name to change (via
-    /// `GetAlternativeServiceName`), the renamed instance no longer matches
-    /// the original short ID, so its removal event is missed. The cache is
-    /// rebuilt fresh on every browse call, so the effect is bounded to one
-    /// browse window at most.
+    /// DNS-SD removal events carry the instance name (the short ID) and
+    /// the (interface, protocol) tuple. When the caller provides a tuple,
+    /// the entry is removed only when no other tuple advertises the name.
+    /// When no tuple is provided (one-shot browse), the entry is removed
+    /// unconditionally.
     ///
-    /// When multiple entries share the same short prefix (unlikely but
-    /// possible), all are removed.
+    /// When a name collision causes the published instance name to change
+    /// (via `GetAlternativeServiceName`), the renamed instance no longer
+    /// matches the original short ID, so its removal event is missed. In
+    /// the continuous browse this means the renamed entry stays until the
+    /// next session reconnect clears the cache. For the one-shot browse,
+    /// the cache lives only for the browse window.
     pub fn remove_by_short_id(&mut self, short_id: &str) {
+        // Unconditional removal (one-shot browse path).
         let keys_to_remove: Vec<String> = self
             .entries
             .iter()
@@ -104,6 +146,34 @@ impl DiscoveryCache {
         for key in keys_to_remove {
             self.entries.remove(&key);
         }
+        self.tuple_counts.remove(short_id);
+    }
+
+    /// Remove a peer by short ID, but only when the given (interface,
+    /// protocol) tuple was the last one advertising the name.
+    pub fn remove_by_short_id_tuple(&mut self, short_id: &str, interface: i32, protocol: i32) {
+        let last = self.remove_tuple(short_id, interface, protocol);
+        if last {
+            let keys_to_remove: Vec<String> = self
+                .entries
+                .iter()
+                .filter(|(_, p)| p.device_id.short() == short_id)
+                .map(|(k, _)| k.clone())
+                .collect();
+            for key in keys_to_remove {
+                self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Return true when the cache contains an entry for the given device.
+    pub fn contains(&self, id: &DeviceId) -> bool {
+        self.entries.contains_key(&id.full())
+    }
+
+    /// Return the cached entry for a device, if present.
+    pub fn get(&self, id: &DeviceId) -> Option<&DiscoveredPoint> {
+        self.entries.get(&id.full())
     }
 
     /// Return all cached points as a vector.
@@ -138,6 +208,51 @@ impl DiscoveryCache {
 impl Default for DiscoveryCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+// ---- Shared browse-event handler -------------------------------------------
+
+/// The kind of browse event from the DNS-SD daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BrowseEventKind {
+    /// A service appeared (Avahi `ItemNew`, Bonjour `Add`).
+    Add,
+    /// A service disappeared (Avahi `ItemRemove`, Bonjour `Remove`).
+    Remove,
+}
+
+/// Apply one browse event to the shared cache.
+///
+/// Both the Avahi and Bonjour backends call this function from their
+/// event loops. The function handles tuple accounting and insertion
+/// (on Add) or tuple-aware removal (on Remove).
+///
+/// `short_id` is the instance name (the 12-character short Device ID).
+/// `interface` and `protocol` identify the network path. On Bonjour,
+/// `protocol` is always 0 because the crate does not expose per-add
+/// protocol information.
+///
+/// On `Add`, the caller must also supply the resolved `DiscoveredPoint`.
+/// On `Remove`, `point` is `None`.
+pub(crate) fn apply_browse_event(
+    cache: &mut DiscoveryCache,
+    kind: BrowseEventKind,
+    short_id: &str,
+    interface: i32,
+    protocol: i32,
+    point: Option<DiscoveredPoint>,
+) {
+    match kind {
+        BrowseEventKind::Add => {
+            cache.add_tuple(short_id, interface, protocol);
+            if let Some(p) = point {
+                cache.insert(p);
+            }
+        }
+        BrowseEventKind::Remove => {
+            cache.remove_by_short_id_tuple(short_id, interface, protocol);
+        }
     }
 }
 
@@ -253,6 +368,47 @@ impl Drop for RegistrationHandle {
     }
 }
 
+// ---- Browse handle ----------------------------------------------------------
+
+/// A handle to a running background DNS-SD browse. The browse stays active
+/// as long as this handle is alive. Drop it to stop the browse thread.
+pub struct BrowseHandle {
+    _thread: Option<std::thread::JoinHandle<()>>,
+    stop: std::sync::Arc<std::sync::Mutex<bool>>,
+}
+
+impl BrowseHandle {
+    /// Create a handle from a thread and a stop flag.
+    pub(crate) fn from_thread(
+        thread: std::thread::JoinHandle<()>,
+        stop: std::sync::Arc<std::sync::Mutex<bool>>,
+    ) -> Self {
+        Self {
+            _thread: Some(thread),
+            stop,
+        }
+    }
+}
+
+impl Drop for BrowseHandle {
+    fn drop(&mut self) {
+        if let Ok(mut flag) = self.stop.lock() {
+            *flag = true;
+        }
+        if let Some(handle) = self._thread.take() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::Builder::new()
+                .name("lptr-dnssd-browse-join".to_string())
+                .spawn(move || {
+                    let _ = handle.join();
+                    let _ = tx.send(());
+                })
+                .ok();
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+    }
+}
+
 // ---- Public API (platform-dispatched) ---------------------------------------
 
 /// Maximum retry interval for registration backoff (seconds).
@@ -311,6 +467,36 @@ pub fn register(
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = (device_id, port, target_capable);
+        Err(TransportError::DaemonUnavailable {
+            detail: "no DNS-SD backend for this platform".to_string(),
+        })
+    }
+}
+
+/// Start a continuous DNS-SD browse on a background thread.
+///
+/// The browse thread maintains the given shared [`DiscoveryCache`]. Entries
+/// are added on `ItemNew` and removed on `ItemRemove` signals from the
+/// system daemon. The cache is bounded by [`CACHE_CAP`](crate::CACHE_CAP).
+/// On a daemon failure the thread retries with exponential backoff.
+///
+/// Returns a [`BrowseHandle`] that keeps the browse alive. Drop the handle
+/// to stop the thread.
+pub fn browse_continuous(
+    device_id: &DeviceId,
+    cache: std::sync::Arc<std::sync::Mutex<DiscoveryCache>>,
+) -> Result<BrowseHandle, TransportError> {
+    #[cfg(target_os = "linux")]
+    {
+        avahi::browse_continuous(device_id, cache)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        zeroconf_backend::browse_continuous(device_id, cache)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (device_id, cache);
         Err(TransportError::DaemonUnavailable {
             detail: "no DNS-SD backend for this platform".to_string(),
         })
@@ -613,6 +799,145 @@ mod tests {
         assert!(
             advert::decode_txt(&pairs).is_err(),
             "non-UTF-8 lossy key must cause decode failure"
+        );
+    }
+
+    /// Multi-interface tuple counting: remove one tuple while another
+    /// still advertises the name -> the entry stays. Remove both ->
+    /// the entry is evicted.
+    ///
+    /// Falsification: drop the refcount (use `remove_by_short_id`
+    /// instead of `remove_by_short_id_tuple`) -> the first removal
+    /// evicts the entry -> RED.
+    #[test]
+    fn multi_interface_tuple_counting() {
+        let id = make_device_id(50);
+        let now = Instant::now();
+        let mut cache = DiscoveryCache::new();
+
+        // Simulate two interfaces advertising the same peer.
+        let short = id.short();
+        cache.add_tuple(&short, 2, 0); // eth0, IPv4
+        cache.add_tuple(&short, 2, 1); // eth0, IPv6
+        cache.insert(make_point(&id, now));
+
+        assert!(cache.contains(&id), "peer must be in cache");
+
+        // Remove from one tuple: the peer must stay.
+        cache.remove_by_short_id_tuple(&short, 2, 0);
+        assert!(
+            cache.contains(&id),
+            "peer must stay when one tuple still advertises it"
+        );
+
+        // Remove from the second tuple: the peer must be evicted.
+        cache.remove_by_short_id_tuple(&short, 2, 1);
+        assert!(
+            !cache.contains(&id),
+            "peer must be evicted when all tuples are removed"
+        );
+    }
+
+    /// Simulate the continuous browse event handler pattern used by
+    /// both the Avahi and Bonjour backends: add events register tuples
+    /// and insert; remove events call the tuple-aware remove. Verifies
+    /// that using the plain `remove_by_short_id` instead would
+    /// incorrectly evict the entry on the first removal.
+    ///
+    /// Falsification: replace `remove_by_short_id_tuple` with
+    /// `remove_by_short_id` -> the first removal evicts the entry and
+    /// the assertion goes RED.
+    #[test]
+    fn browse_handler_tuple_aware_removal() {
+        let id = make_device_id(60);
+        let now = Instant::now();
+        let short = id.short();
+        let mut cache = DiscoveryCache::new();
+
+        // Simulate two add events from different interfaces (the
+        // pattern the Avahi and Bonjour backends both follow).
+        cache.add_tuple(&short, 3, 0); // interface 3, protocol 0
+        cache.insert(make_point(&id, now));
+        cache.add_tuple(&short, 5, 0); // interface 5, protocol 0
+        cache.insert(make_point(&id, now));
+
+        assert!(cache.contains(&id), "peer must be in cache after adds");
+
+        // Remove from interface 3: the peer must stay (interface 5
+        // still advertises it).
+        cache.remove_by_short_id_tuple(&short, 3, 0);
+        assert!(
+            cache.contains(&id),
+            "peer must survive removal from one of two interfaces"
+        );
+
+        // Remove from interface 5: the peer must go.
+        cache.remove_by_short_id_tuple(&short, 5, 0);
+        assert!(
+            !cache.contains(&id),
+            "peer must be evicted when no interface advertises it"
+        );
+    }
+
+    /// The shared `apply_browse_event` function that both the Avahi and
+    /// Bonjour backends call. Tests the Add and Remove paths through the
+    /// shared function with two interface indexes.
+    ///
+    /// Both backends call `apply_browse_event` from their event loops:
+    /// - Avahi: `ItemNew` -> `apply_browse_event(Add, ..., None)` for
+    ///   tuple registration, then `cache.insert(point)` on resolve.
+    ///   `ItemRemove` -> `apply_browse_event(Remove, ..., None)`.
+    /// - Bonjour: `Found` -> `apply_browse_event(Add, ..., Some(point))`.
+    ///   `Removed` -> `apply_browse_event(Remove, ..., None)`.
+    ///
+    /// Falsification: change the Remove call inside `apply_browse_event`
+    /// to use `remove_by_short_id` (the plain, non-tuple-aware remove)
+    /// instead of `remove_by_short_id_tuple`. Then the first removal
+    /// evicts the entry even though interface 5 still advertises it.
+    /// The assertion "peer must survive removal from one of two
+    /// interfaces" goes RED.
+    #[test]
+    fn apply_browse_event_two_interfaces() {
+        let id = make_device_id(70);
+        let now = Instant::now();
+        let short = id.short();
+        let mut cache = DiscoveryCache::new();
+
+        // Add from interface 3.
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &short,
+            3,
+            0,
+            Some(make_point(&id, now)),
+        );
+
+        // Add from interface 5.
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &short,
+            5,
+            0,
+            Some(make_point(&id, now)),
+        );
+
+        assert!(cache.contains(&id), "peer must be in cache after adds");
+
+        // Remove from interface 3: the peer must stay (interface 5
+        // still advertises it).
+        apply_browse_event(&mut cache, BrowseEventKind::Remove, &short, 3, 0, None);
+        assert!(
+            cache.contains(&id),
+            "peer must survive removal from one of two interfaces"
+        );
+
+        // Remove from interface 5: the peer must go.
+        apply_browse_event(&mut cache, BrowseEventKind::Remove, &short, 5, 0, None);
+        assert!(
+            !cache.contains(&id),
+            "peer must be evicted when no interface advertises it"
         );
     }
 }

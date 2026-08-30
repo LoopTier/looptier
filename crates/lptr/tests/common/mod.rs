@@ -6,6 +6,7 @@ use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 
 /// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
+#[allow(dead_code)]
 pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
     cmd.env("LPTR_DATA_DIR", data_dir);

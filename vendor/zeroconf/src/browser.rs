@@ -81,4 +81,8 @@ pub struct ServiceRemoval {
     kind: String,
     /// The "local" part in "abc._http._udp.local"
     domain: String,
+    /// The network interface index that reported the removal. Bonjour
+    /// fires one remove event per interface; the consumer should evict
+    /// the cache entry only when the last interface withdraws the name.
+    interface_index: u32,
 }

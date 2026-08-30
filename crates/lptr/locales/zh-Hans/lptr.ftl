@@ -23,18 +23,11 @@ error-missing-key-with-trust = 找不到密钥文件: { $path }。信任文件�
 error-loose-permissions = 密钥文件 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
 error-loose-dir-permissions = 身份目录 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
 error-identity-exists = 身份文件已存在: { $path }
-error-no-identity = 没有身份。请执行 `lptr service run` 来创建一个。
 
 # -- Informational messages --
-msg-service-started = 服务已启动: { $id }（{ $name }）
-service-ready = 服务就绪: { $id }，端口 { $port }
 error-no-data-dir = 无法确定数据目录
-error-service = 服务错误: { $detail }
 error-unexpected-reply = 意外的响应
-error-create-runtime = 创建异步运行时: { $detail }
-error-signal-handler = 信号处理程序: { $detail }
 error-accept = 接受连接时发生错误: { $detail }
-warn-registration-unavailable = { $detail }；服务将在后台重试
 warn-discovery-unavailable = { $detail }；本次运行无法使用发现功能，服务将在没有发现功能的情况下继续运行
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = 请求 { $id } 当前状态为 { $state }，预期状态为 
 error-wrong-pick = 验证时选择错误。配对未完成。
 error-verification-timeout = 验证时间已过期
 error-peer-binding-mismatch = 对方的身份与目标不符
-error-peer-rejected-ik = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr pair request`。
 error-target-not-found = 在发现结果中找不到符合“{ $prefix }”的目标
 error-version-mismatch = 版本不匹配: 客户端 v{ $client_v }，服务器 v{ $server_v }。请在升级后重新启动服务。
 error-unknown-command = 未知命令“{ $cmd }”。服务可能是较旧的版本。请在升级后重新启动它。
@@ -82,10 +74,8 @@ error-transport-all-unreachable = 对方的所有地址均无法访问
 error-transport-bind-failed = 绑定到端口 { $port } 失败: { $detail }
 error-transport-bind-failed-no-port = 绑定失败: { $detail }
 error-transport-unknown-network = 未知网络“{ $detail }”；目前仅支持“local”
-error-transport-generic = 传输错误: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = 配对请求 { $id } 已发送至 { $target }（{ $secs } 秒）
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = 状态
 header-last-seen = 最后上线
@@ -95,23 +85,17 @@ status-online = 在线
 status-offline = 离线
 msg-pair-complete = 已与 { $peer } 配对
 msg-pair-failed = 配对失败: { $detail }
-msg-pair-pending = 请求 { $id }: 正在等待目标响应（{ $secs } 秒）
 msg-point-removed = 节点已移除
 msg-pick-prompt = 请选择 1、2 或 3:
 msg-pair-denied-or-failed = 目标拒绝了请求，或验证失败
-error-needs-service-ipc = 此命令需要服务的 IPC 套接字，但目前尚不可用
-msg-inbound-request-created = 收到来自 { $peer } 的入站配对请求 { $id }
-msg-inbound-expired = 入站请求 { $id } 已过期（未收到决定）
 msg-handshake-rejections-one = 上一秒有 1 次握手遭拒绝
 msg-handshake-rejections = 上一秒有 { $count } 次握手遭拒绝
 error-ping-connection-failed = 连接到对方失败
 
 # -- Internal error codes --
 error-internal = 内部错误: { $detail }
-error-no-session = 对方已配对，但没有活动的会话
 error-handshake = 握手错误: { $detail }
 error-invalid-params = 命令参数无效
-error-pair-request-not-implemented = 无法通过 IPC 使用配对请求
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = 狗
@@ -193,3 +177,11 @@ error-no-service = 没有服务正在运行。请执行: lptr service run
 error-lost-connection = 与服务的连接已断开
 error-protocol = 协议错误: { $detail }
 error-invalid-pick-number = 选择编号无效
+
+error-wire-responder-exited = 配对响应方在交换完成前已退出
+error-expected-input = 预期收到选择输入消息
+msg-pair-cancelled = 配对请求已取消
+msg-pair-cancelled-by-requester = 请求方取消了配对请求
+
+error-peer-rejected-ik = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr pair request`。
+error-dial-failed = 连接失败: { $detail }

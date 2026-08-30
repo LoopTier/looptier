@@ -23,18 +23,11 @@ error-missing-key-with-trust = anahtar dosyası eksik: { $path }. Bir güven dos
 error-loose-permissions = { $path } anahtar dosyasının izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-loose-dir-permissions = { $path } kimlik dizininin izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-identity-exists = kimlik dosyası zaten var: { $path }
-error-no-identity = kimlik yok. Bir tane oluşturmak için `lptr service run` komutunu çalıştırın.
 
 # -- Informational messages --
-msg-service-started = hizmet başlatıldı: { $id } ({ $name })
-service-ready = hizmet hazır: { $id }, { $port } portu
 error-no-data-dir = veri dizini belirlenemiyor
-error-service = hizmet hatası: { $detail }
 error-unexpected-reply = beklenmeyen yanıt
-error-create-runtime = eşzamansız çalışma zamanı oluşturma: { $detail }
-error-signal-handler = sinyal işleyici: { $detail }
 error-accept = kabul hatası: { $detail }
-warn-registration-unavailable = { $detail }; hizmet arka planda yeniden deneyecek
 warn-discovery-unavailable = { $detail }; bu çalıştırma için keşif kullanılamıyor, hizmet keşif olmadan devam ediyor
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = { $id } isteği { $state } durumunda, { $expected } bekleniy
 error-wrong-pick = yanlış doğrulama seçimi. Eşleştirme tamamlanamadı.
 error-verification-timeout = doğrulama penceresinin süresi doldu
 error-peer-binding-mismatch = eşin kimliği hedefle eşleşmiyor
-error-peer-rejected-ik = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırıp yeni bir `lptr pair request` gönderin.
 error-target-not-found = keşif sonucunda "{ $prefix }" için hedef bulunamadı
 error-version-mismatch = sürüm uyuşmazlığı: istemci v{ $client_v }, sunucu v{ $server_v }. Yükseltmeden sonra hizmeti yeniden başlatın.
 error-unknown-command = bilinmeyen komut "{ $cmd }". Hizmet daha eski bir sürüm olabilir. Yükseltmeden sonra yeniden başlatın.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = eşin tüm adreslerine ulaşılamıyor
 error-transport-bind-failed = { $port } portuna bağlanma başarısız oldu: { $detail }
 error-transport-bind-failed-no-port = bağlanma başarısız oldu: { $detail }
 error-transport-unknown-network = bilinmeyen ağ "{ $detail }"; yalnızca "local" kullanılabilir
-error-transport-generic = aktarım hatası: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = { $id } eşleştirme isteği { $target } hedefine gönderildi ({ $secs } sn)
 msg-verification-emoji = { $emoji } - { $secs } sn
 header-status = DURUM
 header-last-seen = SON GÖRÜLME
@@ -95,23 +85,17 @@ status-online = çevrimiçi
 status-offline = çevrimdışı
 msg-pair-complete = { $peer } ile eşleştirildi
 msg-pair-failed = eşleştirme başarısız oldu: { $detail }
-msg-pair-pending = { $id } isteği: hedef bekleniyor ({ $secs } sn)
 msg-point-removed = nokta kaldırıldı
 msg-pick-prompt = 1, 2 veya 3 seçin:
 msg-pair-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
-error-needs-service-ipc = bu komut, henüz kullanılamayan hizmet IPC soketine ihtiyaç duyuyor
-msg-inbound-request-created = { $peer } eşinden gelen eşleştirme isteği { $id }
-msg-inbound-expired = gelen { $id } isteğinin süresi doldu (karar alınmadı)
 msg-handshake-rejections-one = son bir saniyede 1 el sıkışma reddedildi
 msg-handshake-rejections = son bir saniyede { $count } el sıkışma reddedildi
 error-ping-connection-failed = eşe bağlantı başarısız oldu
 
 # -- Internal error codes --
 error-internal = iç hata: { $detail }
-error-no-session = eş eşleştirilmiş ancak etkin bir oturum yok
 error-handshake = el sıkışma hatası: { $detail }
 error-invalid-params = geçersiz komut parametreleri
-error-pair-request-not-implemented = eşleştirme isteği IPC üzerinden kullanılamıyor
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = köpek
@@ -193,3 +177,11 @@ error-no-service = çalışan hizmet yok. Başlatın: lptr service run
 error-lost-connection = hizmetle bağlantı kesildi
 error-protocol = protokol hatası: { $detail }
 error-invalid-pick-number = geçersiz seçim numarası
+
+error-wire-responder-exited = eşleştirme yanıtlayıcısı, değişim tamamlanmadan önce sonlandı
+error-expected-input = seçim girişi iletisi bekleniyordu
+msg-pair-cancelled = eşleştirme isteği iptal edildi
+msg-pair-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
+
+error-peer-rejected-ik = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
+error-dial-failed = bağlantı başarısız oldu: { $detail }

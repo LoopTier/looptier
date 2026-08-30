@@ -277,21 +277,53 @@ impl Catalog {
     /// so CLDR plural selectors work. Other values are strings.
     pub fn render_ipc_error(&self, err: &lptr_ipc::IpcError) -> String {
         let key = &err.key;
-        if err.args.is_empty() {
-            return self.get(key);
+        let rendered = if err.args.is_empty() {
+            self.get(key)
+        } else {
+            let args: HashMap<&str, FluentValue<'_>> = err
+                .args
+                .iter()
+                .map(|(k, v)| {
+                    let fv = match v.parse::<i64>() {
+                        Ok(n) => FluentValue::from(n),
+                        Err(_) => FluentValue::String(v.as_str().into()),
+                    };
+                    (k.as_str(), fv)
+                })
+                .collect();
+            strip_bidi(&self.loader.get_args_concrete(key, args))
+        };
+        // Guard: when the Fluent engine leaves an unresolved
+        // placeholder, fall back to the key text with all detail
+        // args appended. Fluent renders unresolved variables as
+        // "{$name}" (no space) or "{ $name }" (with spaces).
+        if rendered.contains("{$") || rendered.contains("{ $") {
+            let detail = err.args.values().cloned().collect::<Vec<_>>().join("; ");
+            if detail.is_empty() {
+                // Strip the placeholder syntax so the user sees no
+                // raw Fluent markup. Re-render the key text with a
+                // generic suffix instead of the variable name.
+                let clean = self.get(key);
+                // Remove all "{$...}" and "{ $... }" patterns.
+                let mut result = String::new();
+                let mut chars = clean.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == '{' {
+                        // Skip until the closing '}'.
+                        for inner in chars.by_ref() {
+                            if inner == '}' {
+                                break;
+                            }
+                        }
+                    } else {
+                        result.push(c);
+                    }
+                }
+                return result.trim().to_string();
+            }
+            return format!("{key}: {detail}");
         }
-        let args: HashMap<&str, FluentValue<'_>> = err
-            .args
-            .iter()
-            .map(|(k, v)| {
-                let fv = match v.parse::<i64>() {
-                    Ok(n) => FluentValue::from(n),
-                    Err(_) => FluentValue::String(v.as_str().into()),
-                };
-                (k.as_str(), fv)
-            })
-            .collect();
-        strip_bidi(&self.loader.get_args_concrete(key, args))
+        rendered
     }
 
     /// Render a structured transport error from the IPC layer.
@@ -1055,6 +1087,60 @@ mod tests {
         assert_eq!(
             name, "Name",
             "a broken locale folder must fall back to English for missing/broken keys"
+        );
+    }
+
+    /// The placeholder guard in `render_ipc_error` must never emit a
+    /// string that contains `{$` (Fluent's unresolved variable
+    /// syntax). The guard fires on empty args, wrong arg names, and
+    /// any other cause. The fallback must not expose the bare
+    /// variable name to the user.
+    #[test]
+    fn render_ipc_error_placeholder_guard() {
+        let ftl = "test-dial = dial failed: { $detail }\n";
+        let cat = Catalog::with_test_ftl(ftl);
+
+        // Empty args: Fluent renders "{$detail}" literally. The
+        // guard strips the placeholder and returns the key text.
+        let err_no_args = lptr_ipc::IpcError::simple("dial_failed", "test-dial");
+        let rendered = cat.render_ipc_error(&err_no_args);
+        assert!(
+            !rendered.contains("{$") && !rendered.contains("{ $"),
+            "empty-args: must not contain unresolved placeholder, got: {rendered}"
+        );
+        assert!(
+            !rendered.contains("detail"),
+            "empty-args: must not expose the variable name, got: {rendered}"
+        );
+
+        // Wrong arg name: Fluent cannot resolve "$detail" because
+        // only "wrong_name" was provided. The guard falls back to
+        // the key text with the arg values appended.
+        let mut wrong_args = std::collections::BTreeMap::new();
+        wrong_args.insert("wrong_name".to_string(), "connection refused".to_string());
+        let err_wrong = lptr_ipc::IpcError::with_args("dial_failed", "test-dial", wrong_args);
+        let rendered = cat.render_ipc_error(&err_wrong);
+        assert!(
+            !rendered.contains("{$") && !rendered.contains("{ $"),
+            "wrong-arg: must not contain unresolved placeholder, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("connection refused"),
+            "wrong-arg: must contain the detail value, got: {rendered}"
+        );
+
+        // Correct args: Fluent resolves the placeholder.
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("detail".to_string(), "connection refused".to_string());
+        let err_ok = lptr_ipc::IpcError::with_args("dial_failed", "test-dial", args);
+        let rendered = cat.render_ipc_error(&err_ok);
+        assert!(
+            !rendered.contains("{$") && !rendered.contains("{ $"),
+            "correct-args: must not contain placeholder, got: {rendered}"
+        );
+        assert!(
+            rendered.contains("connection refused"),
+            "correct-args: must contain the detail, got: {rendered}"
         );
     }
 }

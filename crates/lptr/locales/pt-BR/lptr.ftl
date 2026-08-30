@@ -23,18 +23,11 @@ error-missing-key-with-trust = o arquivo de chave está ausente: { $path }. Exis
 error-loose-permissions = o arquivo de chave { $path } tem o modo { $mode }; remova o acesso de grupo e de outros. Execute: chmod go= { $path }
 error-loose-dir-permissions = o diretório de identidade { $path } tem o modo { $mode }; remova o acesso de grupo e de outros. Execute: chmod go= { $path }
 error-identity-exists = o arquivo de identidade já existe: { $path }
-error-no-identity = nenhuma identidade existe. Execute `lptr service run` para criar uma.
 
 # -- Informational messages --
-msg-service-started = serviço iniciado: { $id } ({ $name })
-service-ready = serviço pronto: { $id }, porta { $port }
 error-no-data-dir = não é possível determinar o diretório de dados
-error-service = erro no serviço: { $detail }
 error-unexpected-reply = resposta inesperada
-error-create-runtime = criação do ambiente de execução assíncrono: { $detail }
-error-signal-handler = manipulador de sinal: { $detail }
 error-accept = erro ao aceitar a conexão: { $detail }
-warn-registration-unavailable = { $detail }; o serviço vai tentar novamente em segundo plano
 warn-discovery-unavailable = { $detail }; a descoberta não está disponível nesta execução, o serviço continua sem ela
 
 # -- Discovery output --
@@ -68,7 +61,6 @@ error-wrong-state = a solicitação { $id } está no estado { $state }, esperava
 error-wrong-pick = seleção de verificação incorreta. O pareamento não foi concluído.
 error-verification-timeout = a janela de verificação expirou
 error-peer-binding-mismatch = a identidade do peer não corresponde ao destino
-error-peer-rejected-ik = o peer recusou a conexão. Ele pode ter removido este dispositivo. Execute `lptr point remove <point>` e envie uma nova `lptr pair request`.
 error-target-not-found = nenhum destino encontrado para "{ $prefix }" no resultado da descoberta
 error-version-mismatch = incompatibilidade de versão: cliente v{ $client_v }, servidor v{ $server_v }. Reinicie o serviço após uma atualização.
 error-unknown-command = comando desconhecido "{ $cmd }". O serviço pode estar em uma versão mais antiga. Reinicie-o após uma atualização.
@@ -82,10 +74,8 @@ error-transport-all-unreachable = todos os endereços do peer estão inacessíve
 error-transport-bind-failed = falha ao vincular à porta { $port }: { $detail }
 error-transport-bind-failed-no-port = falha na vinculação: { $detail }
 error-transport-unknown-network = rede desconhecida "{ $detail }"; apenas "local" está disponível
-error-transport-generic = erro de transporte: { $detail }
 
 # -- Pairing messages --
-msg-pair-request-created = solicitação de pareamento { $id } enviada para { $target } ({ $secs } s)
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = VISTO PELA ÚLTIMA VEZ
@@ -95,23 +85,17 @@ status-online = on-line
 status-offline = off-line
 msg-pair-complete = pareado com { $peer }
 msg-pair-failed = falha no pareamento: { $detail }
-msg-pair-pending = solicitação { $id }: aguardando o destino ({ $secs } s)
 msg-point-removed = ponto removido
 msg-pick-prompt = Escolha 1, 2 ou 3:
 msg-pair-denied-or-failed = o destino recusou, ou a verificação falhou
-error-needs-service-ipc = este comando precisa do socket IPC do serviço, que ainda não está disponível
-msg-inbound-request-created = solicitação de pareamento recebida { $id } de { $peer }
-msg-inbound-expired = a solicitação recebida { $id } expirou (nenhuma decisão recebida)
 msg-handshake-rejections-one = 1 handshake rejeitado no último segundo
 msg-handshake-rejections = { $count } handshakes rejeitados no último segundo
 error-ping-connection-failed = a conexão com o peer falhou
 
 # -- Internal error codes --
 error-internal = erro interno: { $detail }
-error-no-session = o peer está pareado, mas nenhuma sessão está ativa
 error-handshake = erro de handshake: { $detail }
 error-invalid-params = parâmetros de comando inválidos
-error-pair-request-not-implemented = a solicitação de pareamento não está disponível via IPC
 
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = cachorro
@@ -193,3 +177,11 @@ error-no-service = nenhum serviço está em execução. Inicie um com: lptr serv
 error-lost-connection = a conexão com o serviço foi perdida
 error-protocol = erro de protocolo: { $detail }
 error-invalid-pick-number = número de seleção inválido
+
+error-wire-responder-exited = o respondedor de pareamento encerrou antes que a troca fosse concluída
+error-expected-input = esperava-se uma mensagem de entrada de seleção
+msg-pair-cancelled = a solicitação de pareamento foi cancelada
+msg-pair-cancelled-by-requester = o solicitante cancelou a solicitação de pareamento
+
+error-peer-rejected-ik = o peer recusou a conexão. O peer pode ter removido este dispositivo. Execute `lptr point remove <point>` e envie uma nova `lptr pair request`.
+error-dial-failed = a conexão falhou: { $detail }

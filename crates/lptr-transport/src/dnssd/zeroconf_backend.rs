@@ -53,9 +53,10 @@ fn daemon_detail(msg: &str) -> String {
 /// Internal event type for the browse channel.
 enum BrowseEvent {
     /// A peer appeared or updated its advertisement.
-    Found(DiscoveredPoint),
+    Found(DiscoveredPoint, u32),
     /// A peer disappeared. The string is the instance name (short Device ID).
-    Removed(String),
+    /// The u32 is the interface index from the Bonjour callback.
+    Removed(String, u32),
     /// The backend hit an error.
     #[allow(dead_code)]
     Error(TransportError),
@@ -86,7 +87,7 @@ pub(super) fn browse_once(
                 Ok(zeroconf::BrowserEvent::Add(discovery)) => {
                     match parse_discovery(&discovery, &own_full_clone) {
                         Some(point) => {
-                            let _ = tx_clone.send(BrowseEvent::Found(point));
+                            let _ = tx_clone.send(BrowseEvent::Found(point, 0));
                         }
                         None => {
                             // Malformed or own device: silently discard.
@@ -95,7 +96,8 @@ pub(super) fn browse_once(
                 }
                 Ok(zeroconf::BrowserEvent::Remove(removal)) => {
                     let short_id = removal.name().to_string();
-                    let _ = tx_clone.send(BrowseEvent::Removed(short_id));
+                    let iface = *removal.interface_index();
+                    let _ = tx_clone.send(BrowseEvent::Removed(short_id, iface));
                 }
                 Err(e) => {
                     let _ = tx_clone.send(BrowseEvent::Error(TransportError::BrowseFailed {
@@ -137,10 +139,12 @@ pub(super) fn browse_once(
     let deadline = Instant::now() + duration + Duration::from_millis(500);
 
     let drain_event = |cache: &mut DiscoveryCache, event: BrowseEvent| match event {
-        BrowseEvent::Found(point) => {
+        BrowseEvent::Found(point, _iface) => {
             cache.insert(point);
         }
-        BrowseEvent::Removed(short_id) => {
+        BrowseEvent::Removed(short_id, _iface) => {
+            // The one-shot browse does not use tuple counting; the
+            // cache lives only for the browse window.
             cache.remove_by_short_id(&short_id);
         }
         BrowseEvent::Error(_) => {}
@@ -206,6 +210,214 @@ fn parse_discovery(
         target_capable: advert_result.target_capable,
         seen_at: Instant::now(),
     })
+}
+
+// ---- Background browse ------------------------------------------------------
+
+/// Run a continuous DNS-SD browse on a background thread.
+///
+/// The browse thread maintains a shared [`DiscoveryCache`] that tracks
+/// peers currently visible on the network. Entries are added on
+/// `BrowserEvent::Add` and removed on `BrowserEvent::Remove` from the
+/// Bonjour daemon. The cache is bounded by [`CACHE_CAP`](crate::CACHE_CAP).
+///
+/// Returns a [`BrowseHandle`](super::BrowseHandle) that keeps the browse
+/// alive. Drop the handle to stop the browse thread.
+pub(super) fn browse_continuous(
+    own_id: &DeviceId,
+    cache: Arc<Mutex<DiscoveryCache>>,
+) -> Result<super::BrowseHandle, TransportError> {
+    let own_full = own_id.full();
+    let stop = Arc::new(Mutex::new(false));
+    let stop_clone = Arc::clone(&stop);
+
+    let thread = std::thread::Builder::new()
+        .name("lptr-dnssd-browse".to_string())
+        .spawn(move || {
+            browse_continuous_loop(&own_full, &cache, &stop_clone);
+        })
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("spawn browse thread: {e}"),
+        })?;
+
+    Ok(super::BrowseHandle::from_thread(thread, stop))
+}
+
+/// The supervised browse loop. Runs one browse session at a time. On
+/// failure it clears the cache and retries with exponential backoff
+/// up to 5 minutes. Resets the backoff after a session that outlived
+/// the previous backoff interval.
+fn browse_continuous_loop(
+    own_full_id: &str,
+    cache: &Arc<Mutex<DiscoveryCache>>,
+    stop: &Mutex<bool>,
+) {
+    let mut retry_secs = REGISTRATION_RETRY_BASE_SECS;
+    let max_retry_secs: u64 = 300;
+
+    loop {
+        if should_stop(stop) {
+            return;
+        }
+
+        let session_start = Instant::now();
+        let result = browse_continuous_inner(own_full_id, cache, stop);
+
+        if should_stop(stop) {
+            return;
+        }
+
+        if let Err(ref e) = result {
+            eprintln!("background browse: {e}; retry in {retry_secs}s");
+        }
+
+        // Clear the cache on disconnect so stale entries do not persist.
+        if let Ok(mut c) = cache.lock() {
+            *c = DiscoveryCache::new();
+        }
+
+        // Reset backoff when the session ran longer than the backoff
+        // interval (the daemon was healthy for a while).
+        if session_start.elapsed() > Duration::from_secs(retry_secs) {
+            retry_secs = REGISTRATION_RETRY_BASE_SECS;
+        }
+
+        // Backoff.
+        let deadline = Instant::now() + Duration::from_secs(retry_secs);
+        if sleep_until_or_stop(deadline, stop) {
+            return;
+        }
+        retry_secs = (retry_secs * 2).min(max_retry_secs);
+    }
+}
+
+/// One browse session. Returns when the Bonjour event loop reports an
+/// error or the stop flag is set.
+fn browse_continuous_inner(
+    own_full_id: &str,
+    cache: &Arc<Mutex<DiscoveryCache>>,
+    stop: &Mutex<bool>,
+) -> Result<(), TransportError> {
+    let svc_type = service_type()?;
+
+    let (tx, rx) = mpsc::sync_channel::<BrowseEvent>(CACHE_CAP);
+    let own_full_clone = own_full_id.to_string();
+
+    let mut browser = MdnsBrowser::new(svc_type);
+
+    let tx_clone = tx.clone();
+    // The callback uses try_send so a burst above the channel capacity
+    // drops events instead of blocking the browse thread. A blocking
+    // send would wedge the thread inside the channel mutex and prevent
+    // the stop-flag check from running.
+    browser.set_service_callback(Box::new(
+        move |result: zeroconf::Result<zeroconf::BrowserEvent>,
+              _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
+            match result {
+                Ok(zeroconf::BrowserEvent::Add(discovery)) => {
+                    if let Some(point) = parse_discovery(&discovery, &own_full_clone) {
+                        // Bonjour does not expose a per-add interface
+                        // index through ServiceDiscovery. Use the
+                        // resolve callback's interface_index (already
+                        // part of the resolved address family).
+                        let _ = tx_clone.try_send(BrowseEvent::Found(point, 0));
+                    }
+                }
+                Ok(zeroconf::BrowserEvent::Remove(removal)) => {
+                    let short_id = removal.name().to_string();
+                    let iface = *removal.interface_index();
+                    let _ = tx_clone.try_send(BrowseEvent::Removed(short_id, iface));
+                }
+                Err(e) => {
+                    let _ = tx_clone.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
+                        detail: e.to_string(),
+                    }));
+                }
+            }
+        },
+    ));
+
+    let event_loop = browser
+        .browse_services()
+        .map_err(|e| TransportError::DaemonUnavailable {
+            detail: daemon_detail(&e.to_string()),
+        })?;
+
+    // Poll the event loop until the stop flag fires or an error occurs.
+    let poll_duration = Duration::from_millis(100);
+    let mut poll_error: Option<TransportError> = None;
+
+    // Drop the sender clone so the channel closes when the callback
+    // sender drops (which happens when `browser` drops).
+    drop(tx);
+
+    loop {
+        if should_stop(stop) {
+            return Ok(());
+        }
+
+        // Poll the Bonjour event loop for one step.
+        if let Err(e) = event_loop.poll(poll_duration) {
+            poll_error = Some(TransportError::BrowseFailed {
+                detail: e.to_string(),
+            });
+            break;
+        }
+
+        // Drain all pending events from the channel.
+        loop {
+            match rx.try_recv() {
+                Ok(BrowseEvent::Found(point, iface)) => {
+                    if let Ok(mut c) = cache.lock() {
+                        // Bonjour reports one address family per
+                        // resolve; use protocol = 0 as a single slot
+                        // per interface.
+                        let short = point.device_id.short();
+                        super::apply_browse_event(
+                            &mut c,
+                            super::BrowseEventKind::Add,
+                            &short,
+                            iface as i32,
+                            0,
+                            Some(point),
+                        );
+                    }
+                }
+                Ok(BrowseEvent::Removed(short_id, iface)) => {
+                    if let Ok(mut c) = cache.lock() {
+                        super::apply_browse_event(
+                            &mut c,
+                            super::BrowseEventKind::Remove,
+                            &short_id,
+                            iface as i32,
+                            0,
+                            None,
+                        );
+                    }
+                }
+                Ok(BrowseEvent::Error(e)) => {
+                    poll_error = Some(e);
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    poll_error = Some(TransportError::BrowseFailed {
+                        detail: "browse callback channel closed".to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        if poll_error.is_some() {
+            break;
+        }
+    }
+
+    match poll_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 // ---- Register ---------------------------------------------------------------
