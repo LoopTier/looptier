@@ -445,6 +445,12 @@ pub struct PointParams {
 pub struct PairRequestParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
+    /// The overlay network name (for overlay pairing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The overlay peer address (for overlay pairing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
 }
 
 /// Parameters for the `pair_status` command.

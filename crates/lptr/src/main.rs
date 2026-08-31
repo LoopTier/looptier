@@ -896,6 +896,8 @@ fn cmd_pair_request_ipc(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(
     rt.block_on(async {
         let params = lptr_ipc::encode_body(&PairRequestParams {
             point: point.to_string(),
+            network: None,
+            peer: None,
         })
         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
 

@@ -110,14 +110,50 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
+    // Overlay discover: list the stack's peers as candidates.
     if dp.network != "local" {
-        let mut args = BTreeMap::new();
-        args.insert("detail".to_string(), dp.network);
-        return ServerMsg::err(IpcError::with_args(
-            "transport_error",
-            "error-transport-unknown-network",
-            args,
-        ));
+        let profile = {
+            let reg = match daemon.network_registry().lock() {
+                Ok(g) => g,
+                Err(_) => return internal_error("lock poisoned"),
+            };
+            reg.find_by_name(&dp.network)
+        };
+        let profile = match profile {
+            Some(p) => p,
+            None => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), dp.network);
+                return ServerMsg::err(IpcError::with_args(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                    args,
+                ));
+            }
+        };
+        // Get the peers from the stack.
+        let peers = daemon
+            .network_stacks()
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&profile.id).cloned())
+            .map(|stack| stack.peers_sync())
+            .unwrap_or_default();
+        let points: Vec<DiscoveredPointInfo> = peers
+            .into_iter()
+            .map(|p| DiscoveredPointInfo {
+                device_id: String::new(), // No Device ID for overlay peers.
+                short_id: String::new(),
+                addrs: vec![p.address.clone()],
+                port: lptr_transport::DEFAULT_PORT,
+                target_capable: true,
+            })
+            .collect();
+        let result = DiscoverResult { points };
+        return match encode_result(&result) {
+            Ok(body) => ServerMsg::ok_result(body),
+            Err(e) => internal_error(&e),
+        };
     }
 
     let device_id = daemon.identity().device_id().clone();
