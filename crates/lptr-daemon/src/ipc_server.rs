@@ -665,34 +665,159 @@ async fn handle_pair_request_flow(
         // authenticates the peer.
         let local_secret: Zeroizing<[u8; 32]> =
             Zeroizing::new(*daemon.identity().secret_key_bytes());
-        let target_id = lptr_identity::DeviceId::from_public_key(&[0u8; 32]);
-        let xx = match lptr_secure::handshake::xx_initiate(
+        let xx =
+            match lptr_secure::handshake::xx_initiate_overlay(&mut overlay_stream, &local_secret)
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let mut args = BTreeMap::new();
+                    args.insert("detail".to_string(), e.to_string());
+                    let reply = ServerMsg::err(IpcError::with_args(
+                        "handshake_error",
+                        "error-handshake",
+                        args,
+                    ));
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
+                }
+            };
+
+        // The learned Device ID from the overlay handshake. The card
+        // ceremony authenticates this identity.
+        let target_id = xx.outcome.remote_device_id();
+
+        // Run the initiator pairing flow over the overlay stream.
+        let local_pub = *daemon.identity().public_key_bytes();
+        let local_name = daemon.identity().display_name().to_string();
+        let mgr = Arc::clone(daemon.pairing_manager());
+
+        let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
+
+        let outbound_request_id: Arc<std::sync::Mutex<Option<String>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let id_holder = Arc::clone(&outbound_request_id);
+
+        let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let cancel_reg = Arc::clone(daemon.outbound_cancel_registry());
+
+        let flow_fut = lptr_trust::wire::run_initiator(
             &mut overlay_stream,
-            &local_secret,
+            xx,
             &target_id,
-        )
-        .await
-        {
-            Ok(outcome) => outcome,
-            Err(e) => {
-                let mut args = BTreeMap::new();
-                args.insert("detail".to_string(), e.to_string());
-                let reply = ServerMsg::err(IpcError::with_args(
-                    "handshake_error",
-                    "error-handshake",
-                    args,
-                ));
-                timed_write_msg(writer, &reply).await?;
+            &local_name,
+            &local_pub,
+            &mgr,
+            cancel_rx,
+            move |request_id: &str| {
+                if let Ok(mut h) = id_holder.lock() {
+                    *h = Some(request_id.to_string());
+                }
+                cancel_reg.register(request_id, cancel_tx);
+            },
+            |request_id, triple| {
+                let _ = triple_tx.try_send((request_id.to_string(), *triple));
+            },
+        );
+        tokio::pin!(flow_fut);
+
+        let mut eof_buf = [0u8; 1];
+        let mut triple_closed = false;
+
+        let initiator_result: Option<
+            Result<lptr_trust::wire::InitiatorResult, lptr_trust::TrustError>,
+        > = loop {
+            tokio::select! {
+                biased;
+                msg = triple_rx.recv(), if !triple_closed => {
+                    match msg {
+                        Some((req_id, triple)) => {
+                            let update = PairRequestUpdate {
+                                id: req_id,
+                                phase: "verifying".to_string(),
+                                triple: Some(triple.to_vec()),
+                                remaining_secs: lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                            };
+                            if let Ok(body) = encode_body(&update) {
+                                let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
+                            }
+                        }
+                        None => {
+                            triple_closed = true;
+                        }
+                    }
+                }
+                result = &mut flow_fut => {
+                    break Some(result);
+                }
+                read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
+                    match read_result {
+                        Ok(0) | Err(_) => {
+                            tracing::warn!("IPC client disconnected during overlay pair request");
+                            break None;
+                        }
+                        Ok(_) => {
+                            tracing::warn!("unexpected data from IPC client during overlay pair request");
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Clean up the cancel registry entry.
+        if let Some(id) = outbound_request_id.lock().ok().and_then(|h| h.clone()) {
+            daemon.outbound_cancel_registry().remove(&id);
+        }
+
+        let initiator_result = match initiator_result {
+            Some(r) => r,
+            None => {
+                let id = outbound_request_id.lock().ok().and_then(|h| h.clone());
+                cancel_on_disconnect(&mgr, id.as_deref());
                 return Ok(());
             }
         };
-        // The overlay dial and XX handshake succeeded. Continue with
-        // the full pairing flow. The xx outcome contains the peer's
-        // identity learned during the handshake.
-        drop(xx);
-        drop(overlay_stream);
-        let reply = ServerMsg::err(IpcError::simple("not_implemented", "error-internal"));
-        timed_write_msg(writer, &reply).await?;
+
+        // Send the final result. The peer_short_id uses the Device ID
+        // learned from the overlay handshake.
+        match initiator_result {
+            Ok(result) => {
+                let pr = PairRequestResult {
+                    id: result.request_id.clone(),
+                    peer_short_id: target_id.short(),
+                    paired: result.paired,
+                    state: if result.paired {
+                        "paired".to_string()
+                    } else if result.cancelled {
+                        "cancelled".to_string()
+                    } else {
+                        "failed".to_string()
+                    },
+                };
+                match encode_body(&pr) {
+                    Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await?,
+                    Err(e) => {
+                        let mut args = BTreeMap::new();
+                        args.insert("detail".to_string(), e.to_string());
+                        timed_write_msg(
+                            writer,
+                            &ServerMsg::err(IpcError::with_args(
+                                "internal_error",
+                                "error-internal",
+                                args,
+                            )),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Err(e) => {
+                let reply = ServerMsg::err(crate::trust_error_to_ipc(e));
+                timed_write_msg(writer, &reply).await?;
+            }
+        }
+
         return Ok(());
     }
 

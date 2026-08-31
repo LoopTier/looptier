@@ -116,6 +116,87 @@ where
     Ok(crate::XxOutcome { outcome, transport })
 }
 
+/// Run the XX handshake as the initiator on an overlay path.
+///
+/// This variant skips the peer-binding check. On the overlay path the
+/// initiator does not know the responder's Device ID in advance; the card
+/// ceremony authenticates the peer instead. Every other rule (preamble,
+/// prologue binding, message order, timeout, outcome extraction) is
+/// identical to [`xx_initiate`].
+///
+/// The learned Device ID is available from
+/// [`HandshakeOutcome::remote_device_id`] on the returned outcome.
+pub async fn xx_initiate_overlay<S>(
+    stream: &mut S,
+    local_secret: &[u8; 32],
+) -> Result<crate::XxOutcome, SecureError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    timeout(deadline, xx_initiate_overlay_inner(stream, local_secret))
+        .await
+        .map_err(|_| SecureError::HandshakeTimeout {
+            secs: HANDSHAKE_TIMEOUT_SECS,
+        })?
+}
+
+async fn xx_initiate_overlay_inner<S>(
+    stream: &mut S,
+    local_secret: &[u8; 32],
+) -> Result<crate::XxOutcome, SecureError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let preamble = build_preamble(HANDSHAKE_XX);
+
+    // Build the Noise initiator with the preamble as prologue.
+    let params = NOISE_XX_PATTERN
+        .parse()
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("parse noise params: {e}"),
+        })?;
+    let mut hs: HandshakeState = Builder::new(params)
+        .local_private_key(local_secret)
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("set local key: {e}"),
+        })?
+        .prologue(&preamble)
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("set prologue: {e}"),
+        })?
+        .build_initiator()
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("build initiator: {e}"),
+        })?;
+
+    // Send preamble.
+    write_all(stream, &preamble).await?;
+
+    // XX message 1: initiator -> responder (e).
+    let msg1 = write_hs_msg(&mut hs, &[])?;
+    send_hs_msg(stream, &msg1).await?;
+
+    // XX message 2: responder -> initiator (e, ee, s, es).
+    let _payload2 = recv_hs_msg(stream, &mut hs).await?;
+
+    // No peer-binding check: the overlay path learns the remote identity
+    // from the handshake and authenticates it through the card ceremony.
+
+    // XX message 3: initiator -> responder (s, se).
+    let msg3 = write_hs_msg(&mut hs, &[])?;
+    send_hs_msg(stream, &msg3).await?;
+
+    // Handshake complete. Extract the outcome, then enter transport mode.
+    let outcome = extract_outcome(&mut hs)?;
+    let transport = hs
+        .into_transport_mode()
+        .map_err(|e| SecureError::HandshakeFailed {
+            detail: format!("enter transport mode: {e}"),
+        })?;
+    Ok(crate::XxOutcome { outcome, transport })
+}
+
 /// Run the XX handshake as the responder.
 ///
 /// The caller has already read the preamble and verified the kind is XX.
@@ -659,6 +740,39 @@ mod tests {
 
         // The responder may or may not have finished. Either outcome is acceptable.
         let _ = responder.await;
+    }
+
+    /// XX overlay handshake: the initiator learns the remote identity
+    /// without a prior binding check, and both ends get identical hashes.
+    #[tokio::test]
+    async fn xx_overlay_learns_remote_id() {
+        let (secret_a, _pub_a, _id_a) = gen_keypair(40);
+        let (secret_b, pub_b, id_b) = gen_keypair(41);
+
+        let (mut client, mut server) = duplex(8192);
+
+        let initiator =
+            tokio::spawn(async move { xx_initiate_overlay(&mut client, &secret_a).await });
+
+        let preamble = build_preamble(HANDSHAKE_XX);
+        let responder = tokio::spawn(async move {
+            let (kind, preamble_buf) = read_preamble(&mut server).await.unwrap();
+            assert_eq!(kind, HANDSHAKE_XX);
+            assert_eq!(preamble_buf, preamble);
+            xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
+        });
+
+        let xx_init = initiator.await.unwrap().expect("initiator must succeed");
+        let xx_resp = responder.await.unwrap().expect("responder must succeed");
+
+        // Both ends see the same handshake hash.
+        assert_eq!(xx_init.outcome.hash(), xx_resp.outcome.hash());
+
+        // The initiator learned the responder's static key.
+        assert_eq!(xx_init.outcome.remote_static(), &pub_b);
+
+        // The learned Device ID matches the responder's identity.
+        assert_eq!(xx_init.outcome.remote_device_id(), id_b);
     }
 
     /// XX handshake: tampered message fails. Uses a paused clock so the

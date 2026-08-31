@@ -608,11 +608,10 @@ impl Daemon {
         stack: Arc<dyn lptr_transport::stack::NetworkStack>,
     ) {
         let daemon = Arc::clone(self);
-        let port = self
-            .listen_port
-            .lock()
-            .map(|p| *p)
-            .unwrap_or(lptr_transport::DEFAULT_PORT);
+        // The overlay port is always DEFAULT_PORT. Each overlay node has
+        // its own virtual IP, so the port does not conflict with the LAN
+        // listener even when both run on the same machine.
+        let port = lptr_transport::DEFAULT_PORT;
         let secret = match self.local_secret.lock().ok().and_then(|s| *s) {
             Some(s) => s,
             None => return, // Not ready yet.

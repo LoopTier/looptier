@@ -1,88 +1,119 @@
-//! End-to-end test: two services on one headscale tailnet verify the
-//! overlay path is ready for connections. The test asserts that
-//! `network show` returns the joined state with IPs and that
-//! `point discover --network` lists the other node.
+//! End-to-end tests for the overlay (headscale/tailscale) path.
+//!
+//! `overlay_discover_and_show` verifies that `network show` returns the
+//! joined state with IPs and that `point discover --network` lists the
+//! other node.
+//!
+//! `overlay_pair_and_ping` pairs two services through the overlay with
+//! `pair request --network`, runs the card verification, and then pings
+//! the paired device over the established channel.
 
 mod common;
 
 use common::{ServiceProcess, lptr_cmd};
-use std::process::{Command, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
-/// Two services on one tailnet: verify overlay discover and show.
-#[test]
-fn overlay_discover_and_show() {
-    let hs_bin = match common::headscale_bin() {
-        Some(p) => p,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
+// ---------------------------------------------------------------------------
+// Shared headscale fixture
+// ---------------------------------------------------------------------------
+
+/// A running headscale server with two pre-auth keys.
+struct HeadscaleFixture {
+    child: Child,
+    url: String,
+    key1: String,
+    key2: String,
+    _dir: tempfile::TempDir,
+}
+
+impl HeadscaleFixture {
+    /// Start a headscale server and create two pre-auth keys.
+    ///
+    /// Returns `None` when the headscale binary is absent.
+    fn start() -> Option<Self> {
+        let hs_bin = common::headscale_bin()?;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}");
+        let cfg_path = dir.path().join("config.yaml");
+        let config = format!(
+            "server_url: {url}\nlisten_addr: 127.0.0.1:{port}\n\
+             metrics_listen_addr: 127.0.0.1:0\ngrpc_listen_addr: 127.0.0.1:0\n\
+             noise:\n  private_key_path: {n}\nprivate_key_path: {p}\n\
+             database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
+             unix_socket: {s}\nprefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
+             ip_allocation:\n  type: sequential\nlog:\n  level: warn\n\
+             dns:\n  base_domain: test.local\n  magic_dns: false\n  override_local_dns: false\n\
+             \x20 nameservers:\n    global: []\n\
+             derp:\n  server:\n    enabled: true\n    region_id: 999\n    region_code: test\n\
+             \x20   region_name: Test\n    stun_listen_addr: 0.0.0.0:0\n\
+             \x20   automatically_add_embedded_derp_region: true\n\
+             \x20   private_key_path: {dk}\n",
+            url = url,
+            port = port,
+            n = dir.path().join("noise.key").display(),
+            p = dir.path().join("pk.key").display(),
+            d = dir.path().join("hs.db").display(),
+            s = dir.path().join("hs.sock").display(),
+            dk = dir.path().join("derp.key").display(),
+        );
+        std::fs::write(&cfg_path, &config).unwrap();
+
+        let mut child = Command::new(&hs_bin)
+            .args(["serve", "--config", cfg_path.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if std::time::Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("headscale did not start");
+            }
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
         }
-    };
 
-    let dir = tempfile::TempDir::new().unwrap();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    let url = format!("http://127.0.0.1:{port}");
-    let cfg_path = dir.path().join("config.yaml");
-    let config = format!(
-        "server_url: {url}\nlisten_addr: 127.0.0.1:{port}\n\
-         metrics_listen_addr: 127.0.0.1:0\ngrpc_listen_addr: 127.0.0.1:0\n\
-         noise:\n  private_key_path: {n}\nprivate_key_path: {p}\n\
-         database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
-         unix_socket: {s}\nprefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
-         ip_allocation:\n  type: sequential\nlog:\n  level: warn\n\
-         dns:\n  base_domain: test.local\n  magic_dns: false\n  override_local_dns: false\n\
-         \x20 nameservers:\n    global: []\n\
-         derp:\n  server:\n    enabled: true\n    region_id: 999\n    region_code: test\n\
-         \x20   region_name: Test\n    stun_listen_addr: 0.0.0.0:0\n\
-         \x20   automatically_add_embedded_derp_region: true\n\
-         \x20   private_key_path: {dk}\n",
-        url = url,
-        port = port,
-        n = dir.path().join("noise.key").display(),
-        p = dir.path().join("pk.key").display(),
-        d = dir.path().join("hs.db").display(),
-        s = dir.path().join("hs.sock").display(),
-        dk = dir.path().join("derp.key").display(),
-    );
-    std::fs::write(&cfg_path, &config).unwrap();
+        let cfg = cfg_path.to_str().unwrap();
+        let _ = Command::new(&hs_bin)
+            .args(["--config", cfg, "users", "create", "pair-test"])
+            .output()
+            .unwrap();
 
-    let mut hs_child = Command::new(&hs_bin)
-        .args(["serve", "--config", cfg_path.to_str().unwrap()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        let key1 = create_key(&hs_bin, cfg);
+        let key2 = create_key(&hs_bin, cfg);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if std::time::Instant::now() > deadline {
-            let _ = hs_child.kill();
-            let _ = hs_child.wait();
-            panic!("headscale did not start");
-        }
-        if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        Some(HeadscaleFixture {
+            child,
+            url,
+            key1,
+            key2,
+            _dir: dir,
+        })
     }
+}
 
-    let cfg = cfg_path.to_str().unwrap();
-    let _ = Command::new(&hs_bin)
-        .args(["--config", cfg, "users", "create", "pair-test"])
-        .output()
-        .unwrap();
+impl Drop for HeadscaleFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
 
-    let key1 = create_key(&hs_bin, cfg);
-    let key2 = create_key(&hs_bin, cfg);
-
-    let tmp1 = tempfile::TempDir::new().unwrap();
-    let tmp2 = tempfile::TempDir::new().unwrap();
-    let _svc1 = ServiceProcess::start(tmp1.path());
-    let _svc2 = ServiceProcess::start(tmp2.path());
-
-    let add1 = lptr_cmd(tmp1.path())
+/// Join both services to the headscale tailnet.
+fn join_tailnet(tmp1: &std::path::Path, tmp2: &std::path::Path, url: &str, key1: &str, key2: &str) {
+    let add1 = lptr_cmd(tmp1)
         .args([
             "network",
             "add",
@@ -91,12 +122,12 @@ fn overlay_discover_and_show() {
             "ts-a",
             "--auth-key-stdin",
             "--control-server",
-            &url,
+            url,
             "--hostname",
             "node-a",
         ])
         .write_stdin(format!("{key1}\n"))
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(Duration::from_secs(120))
         .output()
         .unwrap();
     assert!(
@@ -105,7 +136,7 @@ fn overlay_discover_and_show() {
         String::from_utf8_lossy(&add1.stderr)
     );
 
-    let add2 = lptr_cmd(tmp2.path())
+    let add2 = lptr_cmd(tmp2)
         .args([
             "network",
             "add",
@@ -114,12 +145,12 @@ fn overlay_discover_and_show() {
             "ts-b",
             "--auth-key-stdin",
             "--control-server",
-            &url,
+            url,
             "--hostname",
             "node-b",
         ])
         .write_stdin(format!("{key2}\n"))
-        .timeout(std::time::Duration::from_secs(120))
+        .timeout(Duration::from_secs(120))
         .output()
         .unwrap();
     assert!(
@@ -128,12 +159,36 @@ fn overlay_discover_and_show() {
         String::from_utf8_lossy(&add2.stderr)
     );
 
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // Let the tailnet settle.
+    std::thread::sleep(Duration::from_secs(5));
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+/// Two services on one tailnet: verify overlay discover and show.
+#[test]
+fn overlay_discover_and_show() {
+    let hs = match HeadscaleFixture::start() {
+        Some(h) => h,
+        None => {
+            eprintln!("headscale binary absent; skip");
+            return;
+        }
+    };
+
+    let tmp1 = tempfile::TempDir::new().unwrap();
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let _svc1 = ServiceProcess::start(tmp1.path());
+    let _svc2 = ServiceProcess::start(tmp2.path());
+
+    join_tailnet(tmp1.path(), tmp2.path(), &hs.url, &hs.key1, &hs.key2);
 
     // Verify `network show` returns the joined state with IPs.
     let show = lptr_cmd(tmp1.path())
         .args(["network", "show", "ts-a"])
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
         .output()
         .unwrap();
     let show_out = String::from_utf8_lossy(&show.stdout);
@@ -145,7 +200,7 @@ fn overlay_discover_and_show() {
     // Verify overlay discover lists the other node.
     let discover = lptr_cmd(tmp1.path())
         .args(["point", "discover", "--network", "ts-a"])
-        .timeout(std::time::Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
         .output()
         .unwrap();
     assert!(
@@ -160,9 +215,310 @@ fn overlay_discover_and_show() {
         disc_out.contains("100.64") || disc_out.lines().count() > 1,
         "discover must list the other node: {disc_out}"
     );
+}
 
-    let _ = hs_child.kill();
-    let _ = hs_child.wait();
+/// Two services on one tailnet: pair via `pair request --network`,
+/// complete the card verification, then ping the paired device.
+#[test]
+fn overlay_pair_and_ping() {
+    let hs = match HeadscaleFixture::start() {
+        Some(h) => h,
+        None => {
+            eprintln!("headscale binary absent; skip");
+            return;
+        }
+    };
+
+    let tmp_a = tempfile::TempDir::new().unwrap();
+    let tmp_b = tempfile::TempDir::new().unwrap();
+    let _svc_a = ServiceProcess::start(tmp_a.path());
+    let _svc_b = ServiceProcess::start(tmp_b.path());
+
+    join_tailnet(tmp_a.path(), tmp_b.path(), &hs.url, &hs.key1, &hs.key2);
+
+    // Get device B's short ID from `point self`.
+    let self_b = lptr_cmd(tmp_b.path())
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(
+        self_b.status.success(),
+        "point self B must succeed: {}",
+        String::from_utf8_lossy(&self_b.stderr)
+    );
+    let self_b_out = String::from_utf8_lossy(&self_b.stdout);
+    let short_b = self_b_out
+        .lines()
+        .find(|l| l.contains("ID:"))
+        .and_then(|l| l.split_whitespace().last())
+        .expect("must find short ID for B")
+        .to_string();
+
+    // Start A's pair request with --network in the background.
+    let (mut pair_child, pair_rx, pair_err_rx) =
+        spawn_pair_request_network(tmp_a.path(), &short_b, "ts-a");
+
+    // Poll access requests on B until the inbound request appears.
+    let mut req_id = String::new();
+    let poll_end = std::time::Instant::now() + Duration::from_secs(30);
+    while std::time::Instant::now() < poll_end {
+        std::thread::sleep(Duration::from_secs(2));
+        let reqs_out = lptr_cmd(tmp_b.path())
+            .args(["access", "requests"])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("access requests");
+        let text = String::from_utf8_lossy(&reqs_out.stdout);
+        if let Some(id) = text
+            .lines()
+            .find(|l| {
+                l.split_whitespace()
+                    .next()
+                    .map(|w| w.len() == 8 && w.chars().all(|c| c.is_ascii_hexdigit()))
+                    .unwrap_or(false)
+            })
+            .and_then(|l| l.split_whitespace().next())
+        {
+            req_id = id.to_string();
+            break;
+        }
+    }
+    if req_id.is_empty() {
+        // Collect diagnostics from the pair request process.
+        let mut pair_err_lines = Vec::new();
+        while let Ok(l) = pair_err_rx.try_recv() {
+            pair_err_lines.push(l);
+        }
+        let exit_status = pair_child.try_wait().ok().flatten();
+        panic!(
+            "must find a request ID within 30 s; \
+             pair request stderr={pair_err_lines:?} exit={exit_status:?}"
+        );
+    }
+
+    // Spawn B's `access allow` with stdin and stdout piped.
+    let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp_b.path())
+        .args(["access", "allow", &req_id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn access allow");
+
+    let allow_stdout = allow_child.stdout.take().expect("allow stdout");
+    let (allow_tx, allow_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(allow_stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    let _ = allow_tx.send(l);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // Read B's card lines from access allow stdout.
+    let mut cards: Vec<String> = Vec::new();
+    let card_deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while std::time::Instant::now() < card_deadline {
+        match allow_rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains("Pick") {
+                    break;
+                }
+                if line.starts_with("1)") || line.starts_with("2)") || line.starts_with("3)") {
+                    cards.push(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert_eq!(cards.len(), 3, "must read exactly 3 card lines from B");
+
+    // Read A's triple line from the pair request stdout.
+    let triple_line = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut found = String::new();
+        while std::time::Instant::now() < deadline {
+            match pair_rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(l) if !l.trim().is_empty() => {
+                    found = l;
+                    break;
+                }
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        found
+    };
+    assert!(
+        !triple_line.is_empty(),
+        "must read the triple line from A's pair request stdout"
+    );
+
+    // Match the triple against the three cards.
+    let triple_body = extract_emoji_body(&triple_line);
+    let mut correct_pick: Option<usize> = None;
+    for (i, card_line) in cards.iter().enumerate() {
+        let card_body = extract_emoji_body(card_line);
+        if card_body == triple_body {
+            correct_pick = Some(i + 1); // 1-based
+            break;
+        }
+    }
+    let pick = correct_pick.unwrap_or_else(|| {
+        panic!(
+            "no card matches the triple; triple=[{triple_body}] cards={:?}",
+            cards
+                .iter()
+                .map(|c| extract_emoji_body(c))
+                .collect::<Vec<_>>()
+        )
+    });
+
+    // Write the correct pick to B's access allow stdin.
+    if let Some(ref mut stdin) = allow_child.stdin {
+        writeln!(stdin, "{pick}").expect("write pick to stdin");
+    }
+    drop(allow_child.stdin.take());
+
+    // Wait for both processes to finish.
+    let allow_out = allow_child.wait_with_output().expect("wait access allow");
+    let allow_stderr = String::from_utf8_lossy(&allow_out.stderr);
+    let pair_status = pair_child.wait().expect("wait pair request");
+
+    assert!(
+        allow_out.status.success(),
+        "access allow must succeed; stderr=[{allow_stderr}]"
+    );
+    assert!(
+        pair_status.success(),
+        "pair request must succeed; exit={pair_status}"
+    );
+
+    // Verify both trust stores hold the peer.
+    std::thread::sleep(Duration::from_secs(1));
+
+    let status_a = lptr_cmd(tmp_a.path())
+        .args(["status", "--json"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("status A");
+    let sa = String::from_utf8_lossy(&status_a.stdout);
+    assert!(
+        sa.contains("\"paired\":1") || sa.contains("\"paired\": 1"),
+        "A must show paired 1; got: {sa}"
+    );
+
+    let status_b = lptr_cmd(tmp_b.path())
+        .args(["status", "--json"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("status B");
+    let sb = String::from_utf8_lossy(&status_b.stdout);
+    assert!(
+        sb.contains("\"paired\":1") || sb.contains("\"paired\": 1"),
+        "B must show paired 1; got: {sb}"
+    );
+
+    // Ping B from A over the paired channel.
+    let ping = lptr_cmd(tmp_a.path())
+        .args(["point", "ping", &short_b])
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("point ping");
+    assert!(
+        ping.status.success(),
+        "ping must succeed; stdout=[{}] stderr=[{}]",
+        String::from_utf8_lossy(&ping.stdout),
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    let ping_out = String::from_utf8_lossy(&ping.stdout);
+    // The ping output must contain at least one reply line.
+    assert!(
+        ping_out.contains("ms") || ping_out.lines().count() >= 1,
+        "ping must show at least one reply: {ping_out}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Extract the emoji body from a triple line or a card line.
+///
+/// A triple line is `emoji1 name1   emoji2 name2   emoji3 name3 - 30s`.
+/// A card line is `N) emoji1 name1   emoji2 name2   emoji3 name3`.
+/// This function returns the `emoji1 name1   emoji2 name2   emoji3 name3`
+/// part with leading/trailing whitespace stripped.
+fn extract_emoji_body(line: &str) -> String {
+    let s = line.trim();
+    // Strip card prefix `N) `
+    let s = if s.len() > 2 && s.as_bytes()[1] == b')' {
+        s[2..].trim_start()
+    } else {
+        s
+    };
+    // Strip triple suffix ` - Ns`
+    let s = if let Some(idx) = s.rfind(" - ") {
+        let after = &s[idx + 3..];
+        if after.ends_with('s') && after[..after.len() - 1].parse::<u64>().is_ok() {
+            &s[..idx]
+        } else {
+            s
+        }
+    } else {
+        s
+    };
+    s.trim().to_string()
+}
+
+/// Spawn `lptr pair request` with `--network` and piped stdout/stderr readers.
+fn spawn_pair_request_network(
+    data_dir: &std::path::Path,
+    target: &str,
+    network: &str,
+) -> (Child, mpsc::Receiver<String>, mpsc::Receiver<String>) {
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", data_dir)
+        .args(["pair", "request", target, "--network", network])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn pair request with --network");
+    let stdout = child.stdout.take().expect("pair request stdout");
+    let stderr = child.stderr.take().expect("pair request stderr");
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    let _ = tx.send(l);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines() {
+            match line {
+                Ok(l) => {
+                    let _ = err_tx.send(l);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (child, rx, err_rx)
 }
 
 fn create_key(bin: &std::path::Path, cfg: &str) -> String {
