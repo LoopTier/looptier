@@ -26,6 +26,9 @@ pub struct AddressHint {
     pub port: u16,
     /// The last successful use time (UTC Unix timestamp).
     pub last_success_utc: u64,
+    /// The profile add timestamp (for rule 4: later-added first).
+    #[serde(default)]
+    pub profile_added_utc: u64,
 }
 
 /// The runtime hint store.
@@ -67,6 +70,11 @@ impl HintStore {
     }
 
     /// Update a hint (insert or refresh).
+    /// Insert or update a hint.
+    ///
+    /// `profile_added_utc` records when the profile was added so the
+    /// ordering puts later-added profiles first (spec rule 4), then
+    /// the most recent working hint within the same add time.
     pub fn put(
         &mut self,
         device_id: &str,
@@ -75,10 +83,18 @@ impl HintStore {
         port: u16,
         timestamp_utc: u64,
     ) {
+        let existing_add_time = self
+            .data
+            .hints
+            .get(device_id)
+            .and_then(|m| m.get(profile_id))
+            .map(|h| h.profile_added_utc)
+            .unwrap_or(timestamp_utc);
         let hint = AddressHint {
             address: address.to_string(),
             port,
             last_success_utc: timestamp_utc,
+            profile_added_utc: existing_add_time,
         };
         self.data
             .hints
@@ -101,13 +117,18 @@ impl HintStore {
         Ok(())
     }
 
-    /// Return all hints for a device, ordered by most recent first.
+    /// Return all hints for a device, ordered per the spec:
+    /// later-added profile first, then the most recent working hint.
     pub fn hints_for_device(&self, device_id: &str) -> Vec<(&str, &AddressHint)> {
         match self.data.hints.get(device_id) {
             Some(map) => {
                 let mut entries: Vec<(&str, &AddressHint)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_success_utc));
+                entries.sort_by(|a, b| {
+                    b.1.profile_added_utc
+                        .cmp(&a.1.profile_added_utc)
+                        .then_with(|| b.1.last_success_utc.cmp(&a.1.last_success_utc))
+                });
                 entries
             }
             None => Vec::new(),

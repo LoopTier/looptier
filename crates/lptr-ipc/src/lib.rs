@@ -630,7 +630,7 @@ pub struct PathInfo {
 /// The `secret` field carries the auth key (Tailscale) or the network
 /// secret (EasyTier). It crosses the IPC socket one time and never
 /// reaches a file.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkAddParams {
     /// The network type: `"tailscale"` or `"easytier"`.
     #[serde(rename = "type")]
@@ -643,6 +643,17 @@ pub struct NetworkAddParams {
     /// Type-specific parameters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<NetworkAddExtraParams>,
+}
+
+impl std::fmt::Debug for NetworkAddParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkAddParams")
+            .field("network_type", &self.network_type)
+            .field("name", &self.name)
+            .field("secret", &self.secret.as_ref().map(|_| "[redacted]"))
+            .field("params", &self.params)
+            .finish()
+    }
 }
 
 /// Type-specific parameters for `network_add`.

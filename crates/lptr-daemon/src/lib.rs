@@ -354,6 +354,10 @@ pub struct Daemon {
     network_registry: Arc<Mutex<network::registry::Registry>>,
     /// Running embedded network stack instances, keyed by profile ID.
     network_stacks: Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>>,
+    /// Overlay accept task handles for graceful shutdown.
+    overlay_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Pre-handshake connection cap shared with the Local listener.
+    overlay_semaphore: Arc<tokio::sync::Semaphore>,
     /// The listen port for inbound connections.
     listen_port: Arc<Mutex<u16>>,
     /// The local secret key for IK handshakes (set after service start).
@@ -430,6 +434,10 @@ impl Daemon {
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
             network_stacks: Arc::new(Mutex::new(HashMap::new())),
+            overlay_tasks: Arc::new(Mutex::new(Vec::new())),
+            overlay_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                lptr_transport::PRE_HANDSHAKE_CAP,
+            )),
             listen_port: Arc::new(Mutex::new(0)),
             local_secret: Arc::new(Mutex::new(None)),
             xx_gate: Arc::new(Mutex::new(None)),
@@ -474,6 +482,10 @@ impl Daemon {
                     session_channels: Arc::new(Mutex::new(HashMap::new())),
                     network_registry,
                     network_stacks: Arc::new(Mutex::new(HashMap::new())),
+                    overlay_tasks: Arc::new(Mutex::new(Vec::new())),
+                    overlay_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        lptr_transport::PRE_HANDSHAKE_CAP,
+                    )),
                     listen_port: Arc::new(Mutex::new(0)),
                     local_secret: Arc::new(Mutex::new(None)),
                     xx_gate: Arc::new(Mutex::new(None)),
@@ -555,6 +567,11 @@ impl Daemon {
         &self.advertising
     }
 
+    /// Return the overlay pre-handshake semaphore.
+    pub fn overlay_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.overlay_semaphore
+    }
+
     /// Set the handshake materials for overlay accept loops.
     ///
     /// Call once from `cmd_service_run` after the identity and gate are
@@ -611,11 +628,20 @@ impl Daemon {
         let display_name = self.identity.display_name().to_string();
         let public_key = *self.identity.public_key_bytes();
 
-        tokio::spawn(async move {
+        let sem = Arc::clone(&self.overlay_semaphore);
+        let handle = tokio::spawn(async move {
             loop {
                 let conn = match stack.listen(port).await {
                     Ok(c) => c,
-                    Err(_) => break, // Stack closed or error.
+                    Err(e) => {
+                        tracing::warn!("overlay accept error: {e}");
+                        break;
+                    }
+                };
+                // Acquire a pre-handshake permit.
+                let _permit = match sem.try_acquire() {
+                    Ok(p) => p,
+                    Err(_) => continue, // Cap reached; drop connection.
                 };
                 // Feed the connection into the inbound handler.
                 let gate = Arc::clone(&gate);
@@ -749,6 +775,127 @@ impl Daemon {
                 });
             }
         });
+        if let Ok(mut tasks) = self.overlay_tasks.lock() {
+            tasks.push(handle);
+        }
+    }
+
+    /// Rejoin saved profiles at service start.
+    ///
+    /// For each registered profile, loads its config and secret, starts
+    /// the embedded stack, and spawns an overlay accept loop. A profile
+    /// that fails does not stop the service; its error state is recorded.
+    pub fn rejoin_saved_profiles(self: &Arc<Self>) {
+        let profiles = match self.network_registry().lock() {
+            Ok(r) => r
+                .profiles()
+                .into_iter()
+                .filter(|p| p.origin == network::ProfileOrigin::Configured)
+                .collect::<Vec<_>>(),
+            Err(_) => return,
+        };
+        let data_dir = match self.network_registry().lock() {
+            Ok(r) => r.data_dir().to_path_buf(),
+            Err(_) => return,
+        };
+
+        for profile in profiles {
+            let state_dir = data_dir.join("net").join(&profile.id);
+            let fp = match self.network_registry().lock() {
+                Ok(r) => r.file_profile(&profile.id).cloned(),
+                Err(_) => continue,
+            };
+            let fp = match fp {
+                Some(fp) => fp,
+                None => continue,
+            };
+            let params = fp.params.clone().unwrap_or_default();
+            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> =
+                match profile.network_type {
+                    #[cfg(feature = "net-tailscale")]
+                    network::NetworkType::Tailscale => {
+                        let url = params
+                            .get("control_server")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let host = params
+                            .get("hostname")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("looptier");
+                        lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
+                            .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                            .map_err(|e| e.to_string())
+                    }
+                    #[cfg(feature = "net-easytier")]
+                    network::NetworkType::Easytier => {
+                        let net_id = params
+                            .get("network_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let secret_path = data_dir.join("net").join(&profile.id).join("secret");
+                        let secret = std::fs::read_to_string(&secret_path).unwrap_or_default();
+                        let peer = params.get("peer").and_then(|v| {
+                            v.as_array()
+                                .and_then(|a| a.first())
+                                .and_then(|v| v.as_str())
+                        });
+                        let addr = params.get("address").and_then(|v| v.as_str());
+                        lptr_transport::easytier::EasytierNode::join(
+                            &profile.id,
+                            net_id,
+                            &secret,
+                            peer,
+                            addr,
+                        )
+                        .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                        .map_err(|e| e.to_string())
+                    }
+                    _ => continue,
+                };
+            match result {
+                Ok(stack) => {
+                    let stack_clone = Arc::clone(&stack);
+                    if let Ok(mut stacks) = self.network_stacks().lock() {
+                        stacks.insert(profile.id.clone(), stack);
+                    }
+                    if let Ok(mut reg) = self.network_registry().lock() {
+                        reg.set_state(&profile.id, network::NetworkState::Joining, None);
+                    }
+                    self.spawn_overlay_accept(stack_clone);
+                    eprintln!("rejoined profile: {}", profile.display_name);
+                }
+                Err(e) => {
+                    if let Ok(mut reg) = self.network_registry().lock() {
+                        reg.set_state(&profile.id, network::NetworkState::Error, None);
+                    }
+                    eprintln!("profile {} failed to rejoin: {e}", profile.display_name);
+                }
+            }
+        }
+    }
+
+    /// Shut down all overlay stacks and join their accept tasks.
+    pub async fn shutdown_overlays(&self) {
+        // Clone the stacks out of the lock before the await.
+        let stacks: Vec<Arc<dyn lptr_transport::stack::NetworkStack>> = self
+            .network_stacks()
+            .lock()
+            .ok()
+            .map(|s| s.values().cloned().collect())
+            .unwrap_or_default();
+        for stack in &stacks {
+            stack.close().await;
+        }
+        // Drain the task handles out of the lock before the await.
+        let tasks: Vec<tokio::task::JoinHandle<()>> = self
+            .overlay_tasks
+            .lock()
+            .ok()
+            .map(|mut t| t.drain(..).collect())
+            .unwrap_or_default();
+        for handle in tasks {
+            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        }
     }
 
     /// Set the advertising state.
@@ -1080,70 +1227,78 @@ pub async fn dial_peer_by_id(
         }
     };
 
-    // Resolve the peer's address. Try Local first (the discovery cache),
-    // then overlay paths from the hint store (transport order).
-    let local_addr = {
-        let cache = daemon
-            .discovery_cache()
-            .lock()
-            .map_err(|_| DialError::LockPoisoned)?;
-        cache.get(peer_id).map(|point| {
-            let ordered = lptr_transport::local::order_addresses(&point.addrs);
-            let first = ordered.first().copied();
-            (first, point.port)
-        })
-    };
+    // Build an ordered candidate list (transport order: Local first,
+    // then overlay paths ordered by most recent hint).
 
-    // Try the Local path first.
-    let mut stream: Box<dyn lptr_transport::Connection> = if let Some((Some(addr), port)) =
-        local_addr
+    enum Candidate {
+        Local(std::net::IpAddr, u16),
+        Overlay(String, String, u16), // profile_id, address, port
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+
+    // Local candidates from the discovery cache.
+    if let Ok(cache) = daemon.discovery_cache().lock()
+        && let Some(point) = cache.get(peer_id)
     {
-        use std::net::SocketAddr;
-        use tokio::net::TcpStream;
-        let sock_addr = SocketAddr::new(addr, port);
-        let connect_timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
-        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(sock_addr))
-            .await
-            .map_err(|_| DialError::ConnectFailed(format!("timeout connecting to {sock_addr}")))?
-            .map_err(|e| DialError::ConnectFailed(format!("{sock_addr}: {e}")))?;
-        let _ = tcp.set_nodelay(true);
-        Box::new(tcp)
-    } else {
-        // Try overlay stacks. Check each stack for the peer and
-        // try to dial through it using the hint store address.
-        let hint = {
-            let reg = daemon
-                .network_registry()
-                .lock()
-                .map_err(|_| DialError::LockPoisoned)?;
-            let hint_store = network::hints::HintStore::load(reg.data_dir());
-            hint_store
-                .hints_for_device(&peer_id.full())
-                .into_iter()
-                .map(|(profile_id, hint)| (profile_id.to_string(), hint.address.clone(), hint.port))
-                .collect::<Vec<_>>()
-        };
+        let ordered = lptr_transport::local::order_addresses(&point.addrs);
+        if let Some(&addr) = ordered.first() {
+            candidates.push(Candidate::Local(addr, point.port));
+        }
+    }
 
-        let mut overlay_stream: Option<Box<dyn lptr_transport::Connection>> = None;
-        for (profile_id, addr, port) in &hint {
-            // Clone the Arc out of the lock so no guard crosses await.
-            let stack = daemon
-                .network_stacks()
-                .lock()
-                .ok()
-                .and_then(|s| s.get(profile_id.as_str()).cloned());
-            if let Some(stack) = stack {
-                match stack.dial(addr, *port).await {
-                    Ok(conn) => {
-                        overlay_stream = Some(conn);
-                        break;
-                    }
-                    Err(_) => continue,
+    // Overlay candidates from the hint store.
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let hint_store = network::hints::HintStore::load(reg.data_dir());
+        for (profile_id, hint) in hint_store.hints_for_device(&peer_id.full()) {
+            candidates.push(Candidate::Overlay(
+                profile_id.to_string(),
+                hint.address.clone(),
+                hint.port,
+            ));
+        }
+    }
+
+    // Try each candidate in order until one connects.
+    let mut stream: Option<Box<dyn lptr_transport::Connection>> = None;
+    let mut connected_profile: Option<String> = None;
+    let mut connected_addr: Option<(String, u16)> = None;
+
+    for candidate in &candidates {
+        match candidate {
+            Candidate::Local(addr, port) => {
+                use std::net::SocketAddr;
+                use tokio::net::TcpStream;
+                let sock_addr = SocketAddr::new(*addr, *port);
+                let timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
+                if let Ok(Ok(tcp)) =
+                    tokio::time::timeout(timeout, TcpStream::connect(sock_addr)).await
+                {
+                    let _ = tcp.set_nodelay(true);
+                    stream = Some(Box::new(tcp));
+                    break;
+                }
+                // Local failed; fall through to overlay candidates.
+            }
+            Candidate::Overlay(profile_id, addr, port) => {
+                let stack = daemon
+                    .network_stacks()
+                    .lock()
+                    .ok()
+                    .and_then(|s| s.get(profile_id.as_str()).cloned());
+                if let Some(stack) = stack
+                    && let Ok(conn) = stack.dial(addr, *port).await
+                {
+                    connected_profile = Some(profile_id.clone());
+                    connected_addr = Some((addr.clone(), *port));
+                    stream = Some(conn);
+                    break;
                 }
             }
         }
-        overlay_stream.ok_or(DialError::NoAddress)?
-    };
+    }
+
+    let mut stream = stream.ok_or(DialError::NoAddress)?;
 
     // Run the IK handshake as the initiator.
     let transport =
@@ -1165,6 +1320,20 @@ pub async fn dial_peer_by_id(
     // Update the trust store last-seen time.
     if let Ok(mut ts) = daemon.trust_store().lock() {
         ts.touch(peer_id);
+    }
+
+    // Record the address hint for overlay paths (M2).
+    if let Some(ref profile) = connected_profile
+        && let Some((ref addr, port)) = connected_addr
+        && let Ok(reg) = daemon.network_registry().lock()
+    {
+        let mut hints = network::hints::HintStore::load(reg.data_dir());
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        hints.put(&peer_id.full(), profile, addr, port, now);
+        let _ = hints.save();
     }
 
     // Insert into the session table. The tie-break rule handles

@@ -1059,13 +1059,27 @@ fn handle_network_list(daemon: &Daemon) -> ServerMsg {
     };
     reg.refresh_local();
     let profiles = reg.profiles();
+    // Query live stack state for each profile.
+    let stacks = daemon.network_stacks().lock().ok();
     let rows: Vec<lptr_ipc::NetworkListRow> = profiles
         .iter()
-        .map(|p| lptr_ipc::NetworkListRow {
-            id: p.id.clone(),
-            network_type: p.network_type.to_string(),
-            state: p.state.to_string(),
-            address: p.self_addr.clone().unwrap_or_default(),
+        .map(|p| {
+            let (state, addr) = stacks
+                .as_ref()
+                .and_then(|s| s.get(&p.id))
+                .map(|stack| {
+                    let st = stack.state_sync().to_string();
+                    let addrs = stack.self_addrs_sync();
+                    let a = addrs.first().map(|ip| ip.to_string()).unwrap_or_default();
+                    (st, a)
+                })
+                .unwrap_or_else(|| (p.state.to_string(), p.self_addr.clone().unwrap_or_default()));
+            lptr_ipc::NetworkListRow {
+                id: p.id.clone(),
+                network_type: p.network_type.to_string(),
+                state,
+                address: addr,
+            }
         })
         .collect();
     let result = lptr_ipc::NetworkListResult { networks: rows };
@@ -1156,11 +1170,29 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             } else {
                 (Vec::new(), profile.state.to_string())
             };
+            // Extract tailnet name from the status JSON.
+            let mut tailnet_name = String::new();
+            if let Ok(stacks) = daemon.network_stacks().lock()
+                && let Some(stack) = stacks.get(&profile.id)
+                && let Some(json) = stack.status_detail()
+            {
+                tailnet_name = json
+                    .get("CurrentTailnet")
+                    .and_then(|v| v.get("Name"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        json.get("CurrentTailnet")
+                            .and_then(|v| v.get("MagicDNSSuffix"))
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("")
+                    .to_string();
+            }
             lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
                 network_type: "tailscale".to_string(),
                 state: state_word.clone(),
                 ips,
-                tailnet_name: String::new(),
+                tailnet_name,
                 auth_state: state_word,
                 endpoint_variant: "embedded".to_string(),
             })
@@ -1184,13 +1216,39 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                     profile.state.to_string(),
                 )
             };
+            // Extract hostname, network name, and version from the
+            // status JSON.
+            let (hostname, network_name, node_version) = daemon
+                .network_stacks()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&profile.id).and_then(|st| st.status_detail()))
+                .map(|json| {
+                    let h = json
+                        .get("hostname")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let n = json
+                        .get("network_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let v = json
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    (h, n, v)
+                })
+                .unwrap_or_default();
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
                 state: state_word,
                 virtual_ipv4,
-                hostname: String::new(),
-                network_name: String::new(),
-                node_version: String::new(),
+                hostname,
+                network_name,
+                node_version,
             })
         }
         crate::network::NetworkType::Unknown(_) => {

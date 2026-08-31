@@ -164,6 +164,9 @@ enum PairAction {
     Request {
         /// The target Point (prefix or full Device ID).
         point: String,
+        /// The overlay network to dial through.
+        #[arg(long)]
+        network: Option<String>,
     },
     /// Show the status of a pairing request.
     Status {
@@ -321,7 +324,9 @@ fn main() {
             }
         },
         Command::Pair { action } => match action {
-            PairAction::Request { point } => cmd_pair_request_ipc(&cat, &data_dir, &point),
+            PairAction::Request { point, network } => {
+                cmd_pair_request_ipc(&cat, &data_dir, &point, network.as_deref())
+            }
             PairAction::Status { id } => {
                 let params = encode_body(&PairStatusParams { id }).ok();
                 cmd_ipc_with_params(
@@ -604,6 +609,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
         println!("service ready: {short_id} port {port}");
 
+        // Rejoin saved profiles from the registry.
+        daemon.rejoin_saved_profiles();
+
         // The catalog for service log lines is English (operator diagnostics).
         let svc_cat = Catalog::english();
 
@@ -880,6 +888,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
         }
 
+        // 1b. Shut down overlay stacks and join accept tasks.
+        daemon.shutdown_overlays().await;
+
         // 2. Stop the background browse.
         drop(_browse);
 
@@ -899,13 +910,18 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 }
 
 /// `lptr pair request <point>`: send the request over IPC.
-fn cmd_pair_request_ipc(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliError> {
+fn cmd_pair_request_ipc(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &str,
+    network: Option<&str>,
+) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
     rt.block_on(async {
         let params = lptr_ipc::encode_body(&PairRequestParams {
             point: point.to_string(),
-            network: None,
+            network: network.map(|s| s.to_string()),
             peer: None,
         })
         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;

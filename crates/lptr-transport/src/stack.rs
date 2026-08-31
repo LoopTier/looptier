@@ -82,6 +82,15 @@ pub trait NetworkStack: Send + Sync {
     /// accept stream.
     fn listen(&self, port: u16) -> BoxFut<'_, ConnResult>;
 
+    /// Return the raw status as a JSON value for detailed queries.
+    ///
+    /// The Tailscale wrapper returns the ipnstate.Status JSON. The
+    /// EasyTier wrapper returns the collected instance info. Returns
+    /// `None` when status is unavailable.
+    fn status_detail(&self) -> Option<serde_json::Value> {
+        None
+    }
+
     /// Shut down the embedded node.
     fn close(&self) -> BoxFut<'_, ()>;
 }

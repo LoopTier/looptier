@@ -330,6 +330,10 @@ impl NetworkStack for EasytierNode {
         result
     }
 
+    fn status_detail(&self) -> Option<serde_json::Value> {
+        self.collect_info()
+    }
+
     fn dial(&self, addr: &str, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
         let addr = addr.to_string();
         let session = Arc::clone(&self.session);
