@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "LoopTier CLI: device connection and remote control."
 
+[features]
+default = ["net-tailscale", "net-easytier"]
+net-tailscale = ["lptr-daemon/net-tailscale"]
+net-easytier = ["lptr-daemon/net-easytier"]
+
 [lints]
 workspace = true
 

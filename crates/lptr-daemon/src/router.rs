@@ -869,23 +869,103 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         }
     }
 
-    // Mark the profile as joining. The embedded stack will update the
-    // state when it connects.
+    // Mark the profile as joining.
     if let Ok(mut reg) = daemon.network_registry().lock() {
         reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
     }
 
-    // The actual embedded stack join is wired in t09 (Tailscale) and
-    // t13 (EasyTier). For now the profile stays in the "joining" state.
+    // Start the embedded stack.
+    #[allow(unused_variables)]
+    let state_dir = data_dir
+        .as_ref()
+        .map(|d| d.join("net").join(&profile_id))
+        .unwrap_or_default();
 
-    let result = lptr_ipc::NetworkAddResult {
-        id: profile_id,
-        name: ap.name,
-        state: "joining".to_string(),
+    let join_result = match ap.network_type.as_str() {
+        #[cfg(feature = "net-tailscale")]
+        "tailscale" => {
+            let control_url = ap
+                .params
+                .as_ref()
+                .and_then(|p| p.control_server.as_deref())
+                .unwrap_or("");
+            let hostname = ap
+                .params
+                .as_ref()
+                .and_then(|p| p.hostname.as_deref())
+                .unwrap_or("looptier");
+            let auth_key = ap.secret.as_deref().unwrap_or("");
+            lptr_transport::tailscale::TailscaleNode::join(
+                state_dir,
+                control_url,
+                auth_key,
+                hostname,
+            )
+            .map(|node| Box::new(node) as Box<dyn lptr_transport::stack::NetworkStack>)
+        }
+        #[cfg(feature = "net-easytier")]
+        "easytier" => {
+            let network_id = ap
+                .params
+                .as_ref()
+                .and_then(|p| p.network_id.as_deref())
+                .unwrap_or("");
+            let secret = ap.secret.as_deref().unwrap_or("");
+            let peer = ap.params.as_ref().and_then(|p| p.peer.as_deref());
+            let address = ap.params.as_ref().and_then(|p| p.address.as_deref());
+            lptr_transport::easytier::EasytierNode::join(
+                &profile_id,
+                network_id,
+                secret,
+                peer,
+                address,
+            )
+            .map(|node| Box::new(node) as Box<dyn lptr_transport::stack::NetworkStack>)
+        }
+        _ => {
+            // The type was validated earlier; this arm handles the
+            // case when the feature is compiled out.
+            Err(lptr_transport::TransportError::UnknownNetwork {
+                name: ap.network_type.clone(),
+            })
+        }
     };
-    match encode_result(&result) {
-        Ok(body) => ServerMsg::ok_result(body),
-        Err(e) => internal_error(&e),
+
+    match join_result {
+        Ok(stack) => {
+            // Update the state from the stack.
+            let state_word = "joining".to_string();
+            if let Ok(mut reg) = daemon.network_registry().lock() {
+                reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
+            }
+            // Store the stack instance.
+            if let Ok(mut stacks) = daemon.network_stacks().lock() {
+                stacks.insert(profile_id.clone(), stack);
+            }
+
+            let result = lptr_ipc::NetworkAddResult {
+                id: profile_id,
+                name: ap.name,
+                state: state_word,
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
+        Err(e) => {
+            // Rollback the registry entry.
+            if let Ok(mut reg) = daemon.network_registry().lock() {
+                let _ = reg.remove_last();
+            }
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            ServerMsg::err(IpcError::with_args(
+                ERR_JOIN_FAILED,
+                "error-join-failed",
+                args,
+            ))
+        }
     }
 }
 

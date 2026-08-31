@@ -352,6 +352,8 @@ pub struct Daemon {
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
+    /// Running embedded network stack instances, keyed by profile ID.
+    network_stacks: Arc<Mutex<HashMap<String, Box<dyn lptr_transport::stack::NetworkStack>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -419,6 +421,7 @@ impl Daemon {
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
+            network_stacks: Arc::new(Mutex::new(HashMap::new())),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
         })
@@ -458,6 +461,7 @@ impl Daemon {
                     )),
                     session_channels: Arc::new(Mutex::new(HashMap::new())),
                     network_registry,
+                    network_stacks: Arc::new(Mutex::new(HashMap::new())),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                 }))
@@ -521,6 +525,13 @@ impl Daemon {
     /// Return the network registry.
     pub fn network_registry(&self) -> &Arc<Mutex<network::registry::Registry>> {
         &self.network_registry
+    }
+
+    /// Return the network stack instances.
+    pub fn network_stacks(
+        &self,
+    ) -> &Arc<Mutex<HashMap<String, Box<dyn lptr_transport::stack::NetworkStack>>>> {
+        &self.network_stacks
     }
 
     /// Return the advertising state handle.

@@ -7,6 +7,9 @@ license.workspace = true
 description = "LoopTier service daemon: startup, IPC server, request routing."
 
 [features]
+default = ["net-tailscale", "net-easytier"]
+net-tailscale = ["lptr-transport/net-tailscale"]
+net-easytier = ["lptr-transport/net-easytier"]
 test-util = []
 
 [lints]
