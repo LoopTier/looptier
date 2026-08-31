@@ -1277,6 +1277,8 @@ version = "0.1.0"
 dependencies = [
  "futures-util",
  "lptr-identity",
+ "serde",
+ "serde_json",
  "socket2",
  "thiserror 2.0.20",
  "tokio",

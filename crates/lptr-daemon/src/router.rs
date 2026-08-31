@@ -819,7 +819,11 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     // Create the profile state directory.
-    let data_dir = daemon.network_registry().lock().ok().map(|r| r.data_dir().to_path_buf());
+    let data_dir = daemon
+        .network_registry()
+        .lock()
+        .ok()
+        .map(|r| r.data_dir().to_path_buf());
     if let Some(ref dd) = data_dir {
         let net_dir = dd.join("net").join(&profile_id);
         if let Err(e) = std::fs::create_dir_all(&net_dir) {
@@ -868,11 +872,7 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     // Mark the profile as joining. The embedded stack will update the
     // state when it connects.
     if let Ok(mut reg) = daemon.network_registry().lock() {
-        reg.set_state(
-            &profile_id,
-            crate::network::NetworkState::Joining,
-            None,
-        );
+        reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
     }
 
     // The actual embedded stack join is wired in t09 (Tailscale) and
@@ -1045,10 +1045,7 @@ fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
     // Reject `local`.
     if matches!(profile.network_type, crate::network::NetworkType::Local) {
-        return ServerMsg::err(IpcError::simple(
-            ERR_PEERS_LOCAL,
-            "error-peers-local",
-        ));
+        return ServerMsg::err(IpcError::simple(ERR_PEERS_LOCAL, "error-peers-local"));
     }
 
     // Peers are filled by the embedded stacks. Return an empty list

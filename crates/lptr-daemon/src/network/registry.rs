@@ -126,7 +126,11 @@ impl Registry {
         params: Option<serde_json::Value>,
     ) -> Result<(), RegistryError> {
         // Check for duplicate name.
-        if self.file_profiles.iter().any(|fp| fp.display_name == display_name) {
+        if self
+            .file_profiles
+            .iter()
+            .any(|fp| fp.display_name == display_name)
+        {
             return Err(RegistryError::DuplicateName(display_name));
         }
         if display_name.eq_ignore_ascii_case("local") {
@@ -162,19 +166,15 @@ impl Registry {
     pub fn profiles(&self) -> Vec<NetworkProfile> {
         let mut result = vec![self.local.clone()];
         for fp in &self.file_profiles {
-            let (state, addr) = self
-                .runtime_states
-                .get(&fp.id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    let s = match &fp.profile_type {
-                        NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
-                            NetworkState::Joining
-                        }
-                        NetworkType::Unknown(_) => NetworkState::Unsupported,
-                    };
-                    (s, None)
-                });
+            let (state, addr) = self.runtime_states.get(&fp.id).cloned().unwrap_or_else(|| {
+                let s = match &fp.profile_type {
+                    NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
+                        NetworkState::Joining
+                    }
+                    NetworkType::Unknown(_) => NetworkState::Unsupported,
+                };
+                (s, None)
+            });
             result.push(NetworkProfile {
                 id: fp.id.clone(),
                 network_type: fp.profile_type.clone(),

@@ -105,12 +105,11 @@ impl TailscaleNode {
             source: e,
         })?;
 
-        let c_dir = CString::new(state_dir.to_string_lossy().as_ref()).map_err(|_| {
-            TransportError::Io {
+        let c_dir =
+            CString::new(state_dir.to_string_lossy().as_ref()).map_err(|_| TransportError::Io {
                 context: "state dir path".to_string(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"),
-            }
-        })?;
+            })?;
         // SAFETY: the CString is valid for the duration of the call.
         if unsafe { tailscale_set_dir(sd, c_dir.as_ptr()) } != 0 {
             let msg = errmsg(sd);
@@ -180,16 +179,19 @@ impl TailscaleNode {
     }
 
     /// Rejoin from an existing state directory (no auth key needed).
-    pub fn rejoin(state_dir: PathBuf, control_url: &str, hostname: &str) -> Result<Self, TransportError> {
+    pub fn rejoin(
+        state_dir: PathBuf,
+        control_url: &str,
+        hostname: &str,
+    ) -> Result<Self, TransportError> {
         let sd = unsafe { tailscale_new() };
         unsafe { tailscale_set_logfd(sd, -1) };
 
-        let c_dir = CString::new(state_dir.to_string_lossy().as_ref()).map_err(|_| {
-            TransportError::Io {
+        let c_dir =
+            CString::new(state_dir.to_string_lossy().as_ref()).map_err(|_| TransportError::Io {
                 context: "state dir path".to_string(),
                 source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"),
-            }
-        })?;
+            })?;
         if unsafe { tailscale_set_dir(sd, c_dir.as_ptr()) } != 0 {
             let msg = errmsg(sd);
             unsafe { tailscale_close(sd) };
@@ -243,8 +245,7 @@ impl TailscaleNode {
     pub fn get_ips(&self) -> Vec<String> {
         let mut buf = vec![0u8; 256];
         // SAFETY: the buffer is valid for the specified length.
-        let rc =
-            unsafe { tailscale_getips(self.sd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+        let rc = unsafe { tailscale_getips(self.sd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
         if rc != 0 {
             return Vec::new();
         }
@@ -377,9 +378,7 @@ impl NetworkStack for TailscaleNode {
             })?;
             let mut conn: TailscaleConn = 0;
             // SAFETY: the CStrings are valid for the call duration.
-            let rc = unsafe {
-                tailscale_dial(self.sd, c_net.as_ptr(), c_addr.as_ptr(), &mut conn)
-            };
+            let rc = unsafe { tailscale_dial(self.sd, c_net.as_ptr(), c_addr.as_ptr(), &mut conn) };
             if rc != 0 {
                 let msg = errmsg(self.sd);
                 return Err(TransportError::Io {
@@ -391,12 +390,11 @@ impl NetworkStack for TailscaleNode {
             // SAFETY: the fd is a valid, open pipe descriptor returned by
             // libtailscale. We take ownership.
             let std_stream = unsafe { fd_to_stream(conn) };
-            let async_stream = tokio::net::TcpStream::from_std(std_stream).map_err(|e| {
-                TransportError::Io {
+            let async_stream =
+                tokio::net::TcpStream::from_std(std_stream).map_err(|e| TransportError::Io {
                     context: "wrap dial fd".to_string(),
                     source: e,
-                }
-            })?;
+                })?;
             Ok(Box::new(async_stream) as Box<dyn Connection>)
         })
     }
@@ -440,19 +438,16 @@ impl NetworkStack for TailscaleNode {
                 });
             }
             let std_stream = unsafe { fd_to_stream(conn) };
-            let async_stream = tokio::net::TcpStream::from_std(std_stream).map_err(|e| {
-                TransportError::Io {
+            let async_stream =
+                tokio::net::TcpStream::from_std(std_stream).map_err(|e| TransportError::Io {
                     context: "wrap accept fd".to_string(),
                     source: e,
-                }
-            })?;
+                })?;
             Ok(Box::new(async_stream) as Box<dyn Connection>)
         })
     }
 
-    fn close(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    fn close(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             // SAFETY: valid handle. tailscale_close is idempotent.
             unsafe { tailscale_close(self.sd) };

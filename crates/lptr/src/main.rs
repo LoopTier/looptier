@@ -217,16 +217,13 @@ fn main() {
                 commands::network::print_network_list(&cat, &result);
                 Ok(())
             }),
-            NetworkAction::Local => {
-                cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
-                    let result: NetworkLocalResult = decode_body(body)?;
-                    commands::network::print_network_local(&cat, &result);
-                    Ok(())
-                })
-            }
+            NetworkAction::Local => cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
+                let result: NetworkLocalResult = decode_body(body)?;
+                commands::network::print_network_local(&cat, &result);
+                Ok(())
+            }),
             NetworkAction::Show { network } => {
-                let params =
-                    encode_body(&NetworkShowParams { network }).ok();
+                let params = encode_body(&NetworkShowParams { network }).ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
@@ -240,8 +237,7 @@ fn main() {
                 )
             }
             NetworkAction::Peers { network } => {
-                let params =
-                    encode_body(&NetworkPeersParams { network }).ok();
+                let params = encode_body(&NetworkPeersParams { network }).ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,

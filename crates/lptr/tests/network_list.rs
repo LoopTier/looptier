@@ -21,10 +21,7 @@ fn network_list_shows_local() {
         "output must contain 'local': {stdout}"
     );
     // Exactly one data row (plus the header line).
-    let data_lines: Vec<&str> = stdout
-        .lines()
-        .filter(|l| l.contains("local"))
-        .collect();
+    let data_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("local")).collect();
     assert_eq!(
         data_lines.len(),
         1,
@@ -90,10 +87,7 @@ fn network_local_shows_state() {
         "permission-off",
         "no-interface",
     ];
-    let matched: Vec<&&str> = states
-        .iter()
-        .filter(|s| stdout.contains(**s))
-        .collect();
+    let matched: Vec<&&str> = states.iter().filter(|s| stdout.contains(**s)).collect();
     assert_eq!(
         matched.len(),
         1,

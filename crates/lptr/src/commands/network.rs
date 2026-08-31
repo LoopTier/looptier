@@ -2,8 +2,7 @@
 
 use lptr::i18n::Catalog;
 use lptr_ipc::{
-    NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult,
-    NetworkShowResult,
+    NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult, NetworkShowResult,
 };
 
 /// Print the `network list` output.

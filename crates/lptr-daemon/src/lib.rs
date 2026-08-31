@@ -395,8 +395,7 @@ impl Daemon {
         let identity = store.load_or_create(hostname)?;
 
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
-        let failure_counter =
-            Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
+        let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
             identity.device_id().clone(),
             Arc::clone(&trust_store),
@@ -407,9 +406,7 @@ impl Daemon {
             identity.device_id().clone(),
         )));
 
-        let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
-            data_dir,
-        )));
+        let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
 
         Ok(Self {
             identity,
@@ -437,8 +434,7 @@ impl Daemon {
         match store.load()? {
             Some(identity) => {
                 let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
-                let failure_counter =
-                    Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
+                let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
                 let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
                     identity.device_id().clone(),
                     Arc::clone(&trust_store),
@@ -447,9 +443,8 @@ impl Daemon {
                 let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
                     identity.device_id().clone(),
                 )));
-                let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
-                    data_dir,
-                )));
+                let network_registry =
+                    Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
                 Ok(Some(Self {
                     identity,
                     trust_store,
