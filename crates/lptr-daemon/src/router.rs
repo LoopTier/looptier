@@ -818,12 +818,11 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Generate a collision-free profile ID from the type prefix and
-    // a random suffix.
+    // a random suffix using the OS random source.
     let mut rand_bytes = [0u8; 8];
-    let _ = std::io::Read::read(
-        &mut std::fs::File::open("/dev/urandom").unwrap(),
-        &mut rand_bytes,
-    );
+    if let Err(e) = getrandom::fill(&mut rand_bytes) {
+        return internal_error(&format!("random: {e}"));
+    }
     let profile_id = format!(
         "{}-{}",
         ap.network_type,
@@ -869,7 +868,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     if let Some(ref dd) = data_dir {
         let net_dir = dd.join("net").join(&profile_id);
         if let Err(e) = std::fs::create_dir_all(&net_dir) {
-            rollback_profile(daemon, &profile_id, None);
+            rollback_profile(daemon, &profile_id, Some(&net_dir));
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), e.to_string());
             return ServerMsg::err(IpcError::with_args(
@@ -1043,11 +1042,15 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
 /// Remove a profile from the registry and delete its state directory.
 fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::path::Path>) {
-    if let Ok(mut reg) = daemon.network_registry().lock() {
-        let _ = reg.remove_by_id(profile_id);
+    if let Ok(mut reg) = daemon.network_registry().lock()
+        && let Err(e) = reg.remove_by_id(profile_id)
+    {
+        tracing::warn!("rollback registry remove: {e}");
     }
-    if let Some(dir) = net_dir {
-        let _ = std::fs::remove_dir_all(dir);
+    if let Some(dir) = net_dir
+        && let Err(e) = std::fs::remove_dir_all(dir)
+    {
+        tracing::warn!("rollback directory remove: {e}");
     }
 }
 
@@ -1218,30 +1221,37 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             };
             // Extract hostname, network name, and version from the
             // status JSON.
-            let (hostname, network_name, node_version) = daemon
+            // The vendored status nests hostname and version under
+            // my_node_info. The network name comes from the stored
+            // config, not from the status.
+            let (hostname, node_version) = daemon
                 .network_stacks()
                 .lock()
                 .ok()
                 .and_then(|s| s.get(&profile.id).and_then(|st| st.status_detail()))
                 .map(|json| {
-                    let h = json
-                        .get("hostname")
+                    let node = json.get("my_node_info");
+                    let h = node
+                        .and_then(|n| n.get("hostname"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let n = json
-                        .get("network_name")
+                    let v = node
+                        .and_then(|n| n.get("version"))
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let v = json
-                        .get("version")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    (h, n, v)
+                    (h, v)
                 })
                 .unwrap_or_default();
+            // Read the network name from the stored config params.
+            let network_name = reg
+                .file_profile(&profile.id)
+                .and_then(|fp| fp.params.as_ref())
+                .and_then(|p| p.get("network_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
                 state: state_word,

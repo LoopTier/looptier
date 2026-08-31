@@ -628,8 +628,9 @@ pub struct PathInfo {
 /// Parameters for the `network_add` command.
 ///
 /// The `secret` field carries the auth key (Tailscale) or the network
-/// secret (EasyTier). It crosses the IPC socket one time and never
-/// reaches a file.
+/// secret (EasyTier). It crosses the IPC socket one time. The Tailscale
+/// auth key stays in memory only. The EasyTier secret is stored in the
+/// profile directory with mode 0600 and never in networks.json.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct NetworkAddParams {
     /// The network type: `"tailscale"` or `"easytier"`.

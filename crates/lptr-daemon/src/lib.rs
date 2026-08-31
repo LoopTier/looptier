@@ -812,48 +812,60 @@ impl Daemon {
                 None => continue,
             };
             let params = fp.params.clone().unwrap_or_default();
-            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> =
-                match profile.network_type {
-                    #[cfg(feature = "net-tailscale")]
-                    network::NetworkType::Tailscale => {
-                        let url = params
-                            .get("control_server")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let host = params
-                            .get("hostname")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("looptier");
-                        lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
-                            .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                            .map_err(|e| e.to_string())
-                    }
-                    #[cfg(feature = "net-easytier")]
-                    network::NetworkType::Easytier => {
-                        let net_id = params
-                            .get("network_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let secret_path = data_dir.join("net").join(&profile.id).join("secret");
-                        let secret = std::fs::read_to_string(&secret_path).unwrap_or_default();
-                        let peer = params.get("peer").and_then(|v| {
+            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> = match profile
+                .network_type
+            {
+                #[cfg(feature = "net-tailscale")]
+                network::NetworkType::Tailscale => {
+                    let url = params
+                        .get("control_server")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let host = params
+                        .get("hostname")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("looptier");
+                    lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
+                        .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                        .map_err(|e| e.to_string())
+                }
+                #[cfg(feature = "net-easytier")]
+                network::NetworkType::Easytier => {
+                    let net_id = params
+                        .get("network_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let secret_path = data_dir.join("net").join(&profile.id).join("secret");
+                    let secret = match std::fs::read_to_string(&secret_path) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if let Ok(mut reg) = self.network_registry().lock() {
+                                reg.set_state(&profile.id, network::NetworkState::Error, None);
+                            }
+                            eprintln!("profile {} secret read failed: {e}", profile.display_name);
+                            continue;
+                        }
+                    };
+                    let peer = params.get("peer").and_then(|v| {
+                        v.as_str().or_else(|| {
                             v.as_array()
                                 .and_then(|a| a.first())
                                 .and_then(|v| v.as_str())
-                        });
-                        let addr = params.get("address").and_then(|v| v.as_str());
-                        lptr_transport::easytier::EasytierNode::join(
-                            &profile.id,
-                            net_id,
-                            &secret,
-                            peer,
-                            addr,
-                        )
-                        .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                        .map_err(|e| e.to_string())
-                    }
-                    _ => continue,
-                };
+                        })
+                    });
+                    let addr = params.get("address").and_then(|v| v.as_str());
+                    lptr_transport::easytier::EasytierNode::join(
+                        &profile.id,
+                        net_id,
+                        &secret,
+                        peer,
+                        addr,
+                    )
+                    .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                    .map_err(|e| e.to_string())
+                }
+                _ => continue,
+            };
             match result {
                 Ok(stack) => {
                     let stack_clone = Arc::clone(&stack);
@@ -1341,7 +1353,9 @@ pub async fn dial_peer_by_id(
             .unwrap_or_default()
             .as_secs();
         hints.put(&peer_id.full(), profile, addr, port, now);
-        let _ = hints.save();
+        if let Err(e) = hints.save() {
+            tracing::warn!("hint save: {e}");
+        }
     }
 
     // Insert into the session table. The tie-break rule handles

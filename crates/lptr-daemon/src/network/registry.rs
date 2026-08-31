@@ -35,6 +35,9 @@ pub struct FileProfile {
     /// Configuration parameters (type-specific, no secrets).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
+    /// The creation timestamp (UTC Unix seconds).
+    #[serde(default)]
+    pub added_utc: u64,
 }
 
 /// Read the registry file from the data directory.
@@ -125,7 +128,7 @@ impl Registry {
         display_name: String,
         params: Option<serde_json::Value>,
     ) -> Result<(), RegistryError> {
-        // Check for duplicate name.
+        // Reject duplicate name or ID.
         if self
             .file_profiles
             .iter()
@@ -136,16 +139,28 @@ impl Registry {
         if display_name.eq_ignore_ascii_case("local") {
             return Err(RegistryError::DuplicateName(display_name));
         }
+        if self.file_profiles.iter().any(|fp| fp.id == id) {
+            return Err(RegistryError::DuplicateName(id));
+        }
 
+        let added_utc = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let entry = FileProfile {
             id,
             profile_type: network_type,
             display_name,
             origin: ProfileOrigin::Configured,
             params,
+            added_utc,
         };
+        // Persist before mutating memory. On write failure, memory
+        // stays unchanged.
+        let mut with_new = self.file_profiles.clone();
+        with_new.push(entry.clone());
+        write_registry_file(&self.data_dir, &with_new)?;
         self.file_profiles.push(entry);
-        write_registry_file(&self.data_dir, &self.file_profiles)?;
         Ok(())
     }
 
@@ -276,6 +291,7 @@ mod tests {
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
                 params: None,
+                added_utc: 0,
             }],
         };
         let content = serde_json::to_string(&file).unwrap();
@@ -299,6 +315,7 @@ mod tests {
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
                 params: None,
+                added_utc: 0,
             }],
         };
         let content = serde_json::to_string_pretty(&file).unwrap();

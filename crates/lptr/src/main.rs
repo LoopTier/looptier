@@ -609,8 +609,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
         println!("service ready: {short_id} port {port}");
 
-        // Rejoin saved profiles from the registry.
-        daemon.rejoin_saved_profiles();
+        // Rejoin saved profiles in the background so the IPC
+        // accept loop starts immediately.
+        let rejoin_daemon = Arc::clone(&daemon);
+        tokio::task::spawn_blocking(move || rejoin_daemon.rejoin_saved_profiles());
 
         // The catalog for service log lines is English (operator diagnostics).
         let svc_cat = Catalog::english();
