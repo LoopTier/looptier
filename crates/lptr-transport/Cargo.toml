@@ -10,7 +10,7 @@ build = "build.rs"
 [features]
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = []
-net-easytier = []
+net-easytier = ["dep:easytier-ffi"]
 
 [lints]
 workspace = true
@@ -23,6 +23,7 @@ socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
 tracing = "0.1"
+easytier-ffi = { git = "https://github.com/EasyTier/EasyTier", rev = "81487c3", default-features = false, features = ["ffi-dataplane"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 futures-util = "0.3"
