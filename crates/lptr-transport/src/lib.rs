@@ -8,6 +8,10 @@
 pub mod advert;
 pub mod dnssd;
 pub mod local;
+pub mod stack;
+
+#[cfg(feature = "net-tailscale")]
+pub mod tailscale;
 
 use lptr_identity::DeviceId;
 use std::net::IpAddr;
