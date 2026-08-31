@@ -8,7 +8,7 @@ description = "Transport trait, discovery abstraction, and Local (TCP + DNS-SD) 
 build = "build.rs"
 
 [features]
-default = ["net-easytier"]
+default = ["net-tailscale", "net-easytier"]
 net-tailscale = []
 net-easytier = []
 

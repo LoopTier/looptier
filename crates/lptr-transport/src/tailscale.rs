@@ -20,9 +20,11 @@ type Tailscale = c_int;
 type TailscaleConn = c_int;
 type TailscaleListener = c_int;
 
-extern "C" {
+// SAFETY: these are the stable C functions exported by the libtailscale
+// c-archive. The Go runtime serializes access to the global handle
+// table. Each function's preconditions are documented at the call site.
+unsafe extern "C" {
     fn tailscale_new() -> Tailscale;
-    fn tailscale_start(sd: Tailscale) -> c_int;
     fn tailscale_up(sd: Tailscale) -> c_int;
     fn tailscale_close(sd: Tailscale) -> c_int;
     fn tailscale_set_dir(sd: Tailscale, dir: *const c_char) -> c_int;
@@ -69,6 +71,7 @@ fn errmsg(sd: Tailscale) -> String {
 /// One embedded Tailscale node backed by libtailscale.
 pub struct TailscaleNode {
     sd: Tailscale,
+    #[allow(dead_code)]
     state_dir: PathBuf,
 }
 
@@ -116,7 +119,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set dir".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -130,7 +133,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set control URL".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -144,7 +147,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set auth key".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -158,7 +161,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set hostname".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -171,7 +174,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "tailscale up".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -197,7 +200,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set dir".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -210,7 +213,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set control URL".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -223,7 +226,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "set hostname".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -234,7 +237,7 @@ impl TailscaleNode {
             unsafe { tailscale_close(sd) };
             return Err(TransportError::Io {
                 context: "tailscale rejoin".to_string(),
-                source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                source: std::io::Error::other(msg),
             });
         }
 
@@ -276,7 +279,8 @@ impl TailscaleNode {
     }
 }
 
-extern "C" {
+// SAFETY: libc free is always available when linking the Go runtime.
+unsafe extern "C" {
     #[link_name = "free"]
     fn libc_free(ptr: *mut std::ffi::c_void);
 }
@@ -383,7 +387,7 @@ impl NetworkStack for TailscaleNode {
                 let msg = errmsg(self.sd);
                 return Err(TransportError::Io {
                     context: format!("dial {target}"),
-                    source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                    source: std::io::Error::other(msg),
                 });
             }
             // Wrap the fd in a tokio async stream.
@@ -424,7 +428,7 @@ impl NetworkStack for TailscaleNode {
                 let msg = errmsg(self.sd);
                 return Err(TransportError::Io {
                     context: format!("listen {bind_addr}"),
-                    source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                    source: std::io::Error::other(msg),
                 });
             }
             // Accept one connection.
@@ -434,7 +438,7 @@ impl NetworkStack for TailscaleNode {
                 let msg = errmsg(self.sd);
                 return Err(TransportError::Io {
                     context: "accept".to_string(),
-                    source: std::io::Error::new(std::io::ErrorKind::Other, msg),
+                    source: std::io::Error::other(msg),
                 });
             }
             let std_stream = unsafe { fd_to_stream(conn) };
@@ -471,7 +475,9 @@ impl Drop for TailscaleNode {
 #[cfg(unix)]
 unsafe fn fd_to_stream(fd: c_int) -> std::net::TcpStream {
     use std::os::unix::io::FromRawFd;
-    std::net::TcpStream::from_raw_fd(fd)
+    // SAFETY: the caller guarantees fd is a valid, open descriptor
+    // whose ownership transfers to the returned stream.
+    unsafe { std::net::TcpStream::from_raw_fd(fd) }
 }
 
 #[cfg(not(unix))]

@@ -1,9 +1,8 @@
 //! Build script for lptr-transport.
 //!
-//! When the `net-tailscale` feature is enabled, this script copies the
-//! libtailscale Go source to a local directory (to avoid NFS lock
-//! issues) and compiles it into a C archive. The Go toolchain must be
-//! on PATH.
+//! When the `net-tailscale` feature is enabled, this script compiles
+//! the libtailscale Go source into a C archive (`libtailscale.a`) and
+//! tells cargo to link it. The Go toolchain must be on PATH.
 
 fn main() {
     #[cfg(feature = "net-tailscale")]
@@ -32,36 +31,46 @@ fn build_libtailscale() {
         );
     }
 
-    // Find go on PATH.
     let go = which_go().unwrap_or_else(|| {
         panic!(
             "the Go toolchain is required to build the Tailscale stack. \
-             Install Go >= 1.25.5 and add it to PATH."
+             Install Go and add it to PATH."
         );
     });
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let archive = out_dir.join("libtailscale.a");
 
-    // Copy the source to a local directory to avoid NFS file-lock
-    // issues with Go module operations.
+    // Some filesystems do not support the POSIX locks that Go
+    // requires. Build from a copy under OUT_DIR.
     let local_src = out_dir.join("libtailscale-src");
     copy_dir_recursive(&libtailscale_dir, &local_src);
 
-    // Only rebuild when the source changes.
+    // Read the Go version from go.mod so a submodule bump keeps
+    // working. Prefer a `toolchain` directive; fall back to `go`.
+    let toolchain_version = read_go_version(&local_src.join("go.mod"));
+
     println!("cargo::rerun-if-changed={}", libtailscale_dir.display());
 
-    let status = Command::new(&go)
-        .args([
-            "build",
-            "-buildmode=c-archive",
-            "-buildvcs=false",
-            "-o",
-            archive.to_str().unwrap(),
-            ".",
-        ])
-        .current_dir(&local_src)
-        .env("CGO_ENABLED", "1")
+    let mut cmd = Command::new(&go);
+    cmd.args([
+        "build",
+        "-buildmode=c-archive",
+        "-buildvcs=false",
+        "-o",
+        archive.to_str().unwrap(),
+        ".",
+    ])
+    .current_dir(&local_src)
+    .env("CGO_ENABLED", "1");
+
+    // Pin the toolchain to the version declared in go.mod. Go
+    // auto-downloads the exact toolchain on first use.
+    if let Some(ref ver) = toolchain_version {
+        cmd.env("GOTOOLCHAIN", format!("go{ver}"));
+    }
+
+    let status = cmd
         .status()
         .unwrap_or_else(|e| panic!("failed to run go build: {e}"));
 
@@ -69,7 +78,6 @@ fn build_libtailscale() {
         panic!("go build -buildmode=c-archive failed");
     }
 
-    // Tell cargo to link the archive.
     println!("cargo::rustc-link-search=native={}", out_dir.display());
     println!("cargo::rustc-link-lib=static=tailscale");
 
@@ -87,9 +95,40 @@ fn build_libtailscale() {
     }
 }
 
+/// Read the Go version from go.mod.
+///
+/// Prefers a `toolchain goX.Y.Z` directive. Falls back to the `go X.Y`
+/// directive. Returns `None` when neither is found.
+#[cfg(feature = "net-tailscale")]
+fn read_go_version(go_mod: &std::path::Path) -> Option<String> {
+    let content = std::fs::read_to_string(go_mod).ok()?;
+    // Look for `toolchain goX.Y.Z` first.
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("toolchain") {
+            let ver = rest.trim().strip_prefix("go").unwrap_or(rest.trim());
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    // Fall back to the `go X.Y` directive.
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("go ") && !trimmed.starts_with("go.") && !trimmed.contains("module")
+        {
+            let ver = trimmed.strip_prefix("go ").unwrap_or("").trim();
+            if !ver.is_empty() {
+                return Some(ver.to_string());
+            }
+        }
+    }
+    None
+}
+
 #[cfg(feature = "net-tailscale")]
 fn which_go() -> Option<String> {
-    for candidate in &["go", "go1.27"] {
+    for candidate in &["go"] {
         if std::process::Command::new(candidate)
             .arg("version")
             .output()
@@ -112,7 +151,6 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) {
         let path = entry.path();
         let dest = dst.join(entry.file_name());
         if path.is_dir() {
-            // Skip .git directories.
             if entry.file_name() == ".git" {
                 continue;
             }
