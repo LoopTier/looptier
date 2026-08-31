@@ -13,6 +13,7 @@ use std::ffi::{CStr, CString};
 use std::net::IpAddr;
 use std::os::raw::{c_char, c_int};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // FFI declarations from tailscale.h
@@ -82,7 +83,7 @@ pub struct TailscaleNode {
     #[allow(dead_code)]
     state_dir: PathBuf,
     /// The persistent listener handle, created once per listen port.
-    persistent_listener: std::sync::Mutex<Option<TailscaleListener>>,
+    persistent_listener: Arc<std::sync::Mutex<Option<TailscaleListener>>>,
 }
 
 // SAFETY: the handle is a plain integer. The Go runtime serializes.
@@ -181,7 +182,7 @@ impl TailscaleNode {
         Ok(Self {
             sd,
             state_dir,
-            persistent_listener: std::sync::Mutex::new(None),
+            persistent_listener: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -206,7 +207,7 @@ impl TailscaleNode {
         Ok(Self {
             sd,
             state_dir,
-            persistent_listener: std::sync::Mutex::new(None),
+            persistent_listener: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -237,34 +238,6 @@ impl TailscaleNode {
         let value = serde_json::from_str(&c_str.to_string_lossy()).ok();
         unsafe { libc_free(json_ptr as *mut std::ffi::c_void) };
         value
-    }
-
-    /// Get or create the persistent listener for the given port.
-    fn ensure_listener(&self, port: u16) -> Result<TailscaleListener, TransportError> {
-        let mut guard = self
-            .persistent_listener
-            .lock()
-            .map_err(|_| TransportError::Io {
-                context: "listener lock".into(),
-                source: std::io::Error::other("poisoned"),
-            })?;
-        if let Some(l) = *guard {
-            return Ok(l);
-        }
-        let bind_addr = format!(":{port}");
-        let c_net = CString::new("tcp").unwrap();
-        let c_addr = CString::new(bind_addr.as_str()).unwrap();
-        let mut listener: TailscaleListener = 0;
-        let rc =
-            unsafe { tailscale_listen(self.sd, c_net.as_ptr(), c_addr.as_ptr(), &mut listener) };
-        if rc != 0 {
-            return Err(TransportError::Io {
-                context: format!("listen {bind_addr}"),
-                source: std::io::Error::other(errmsg(self.sd)),
-            });
-        }
-        *guard = Some(listener);
-        Ok(listener)
     }
 }
 
@@ -371,11 +344,38 @@ impl NetworkStack for TailscaleNode {
     }
 
     fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
+        let listener_cache = self.persistent_listener.clone();
+        let sd = self.sd;
         Box::pin(async move {
-            let listener = self.ensure_listener(port)?;
-            // Run the blocking accept on a dedicated thread.
-            let sd = self.sd;
+            // Run the blocking listen+accept on a dedicated thread.
             let conn_fd = tokio::task::spawn_blocking(move || {
+                // Ensure the persistent listener exists.
+                let mut guard = listener_cache.lock().map_err(|_| TransportError::Io {
+                    context: "listener lock".into(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let listener = match *guard {
+                    Some(l) => l,
+                    None => {
+                        let bind = format!(":{port}");
+                        let c_net = CString::new("tcp").unwrap();
+                        let c_addr = CString::new(bind.as_str()).unwrap();
+                        let mut l: TailscaleListener = 0;
+                        let rc = unsafe {
+                            tailscale_listen(sd, c_net.as_ptr(), c_addr.as_ptr(), &mut l)
+                        };
+                        if rc != 0 {
+                            return Err(TransportError::Io {
+                                context: format!("listen {bind}"),
+                                source: std::io::Error::other(errmsg(sd)),
+                            });
+                        }
+                        *guard = Some(l);
+                        l
+                    }
+                };
+                drop(guard);
+                // Accept one connection.
                 let mut conn: TailscaleConn = 0;
                 let rc = unsafe { tailscale_accept(listener, &mut conn) };
                 if rc != 0 {

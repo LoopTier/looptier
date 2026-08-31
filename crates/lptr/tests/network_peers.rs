@@ -17,10 +17,10 @@ fn two_services_see_each_other_as_peers() {
     };
 
     let dir = tempfile::TempDir::new().unwrap();
-    let hs = start_headscale(&hs_bin, dir.path());
-    create_user(&hs_bin, &hs.1, "peers-test");
-    let key1 = create_key(&hs_bin, &hs.1);
-    let key2 = create_key(&hs_bin, &hs.1);
+    let (hs_url, hs_cfg, mut hs_child) = start_headscale(&hs_bin, dir.path());
+    create_user(&hs_bin, &hs_cfg, "peers-test");
+    let key1 = create_key(&hs_bin, &hs_cfg);
+    let key2 = create_key(&hs_bin, &hs_cfg);
 
     let tmp1 = tempfile::TempDir::new().unwrap();
     let tmp2 = tempfile::TempDir::new().unwrap();
@@ -36,7 +36,7 @@ fn two_services_see_each_other_as_peers() {
             "ts-peer-1",
             "--auth-key-stdin",
             "--control-server",
-            &hs.0,
+            &hs_url,
             "--hostname",
             "peer1",
         ])
@@ -59,7 +59,7 @@ fn two_services_see_each_other_as_peers() {
             "ts-peer-2",
             "--auth-key-stdin",
             "--control-server",
-            &hs.0,
+            &hs_url,
             "--hostname",
             "peer2",
         ])
@@ -85,6 +85,8 @@ fn two_services_see_each_other_as_peers() {
         show_out.contains("joined") || show_out.contains("100.64"),
         "network show must have joined or an IP: {show_out}"
     );
+    let _ = hs_child.kill();
+    let _ = hs_child.wait();
 }
 
 // -- Fixture helpers -------------------------------------------------------

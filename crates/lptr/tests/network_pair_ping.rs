@@ -153,6 +153,13 @@ fn overlay_discover_and_show() {
         "discover must succeed: {}",
         String::from_utf8_lossy(&discover.stderr)
     );
+    let disc_out = String::from_utf8_lossy(&discover.stdout);
+    // The discover result must contain at least one peer (the other
+    // node). The Tailscale IP range starts with 100.64.
+    assert!(
+        disc_out.contains("100.64") || disc_out.lines().count() > 1,
+        "discover must list the other node: {disc_out}"
+    );
 
     let _ = hs_child.kill();
     let _ = hs_child.wait();

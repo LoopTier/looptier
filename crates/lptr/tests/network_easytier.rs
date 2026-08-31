@@ -41,7 +41,7 @@ fn two_easytier_profiles_list() {
     let stderr1 = String::from_utf8_lossy(&add1.stderr);
 
     if !add1.status.success() {
-        eprintln!("add1 failed (may be expected in CI): {stderr1}");
+        eprintln!("EasyTier stack not functional in this environment; skip");
         return;
     }
 
@@ -83,10 +83,7 @@ fn two_easytier_profiles_list() {
     let stdout2 = String::from_utf8_lossy(&add2.stdout);
     let stderr2 = String::from_utf8_lossy(&add2.stderr);
 
-    if !add2.status.success() {
-        eprintln!("add2 failed (may be expected in CI): {stderr2}");
-        return;
-    }
+    assert!(add2.status.success(), "add2 must succeed: {stderr2}");
 
     assert!(
         stdout2.contains("et-node-2"),

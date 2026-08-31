@@ -1262,7 +1262,7 @@ pub async fn dial_peer_by_id(
         && let Some(point) = cache.get(peer_id)
     {
         let ordered = lptr_transport::local::order_addresses(&point.addrs);
-        if let Some(&addr) = ordered.first() {
+        for &addr in &ordered {
             candidates.push(Candidate::Local(addr, point.port));
         }
     }
