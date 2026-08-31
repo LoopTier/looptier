@@ -330,6 +330,20 @@ impl OutboundCancelRegistry {
 
 /// The running daemon state.
 ///
+/// Combined state for overlay stacks, accept tasks, and the shutdown
+/// flag. All three are under one mutex so that rejoin and shutdown
+/// cannot race: rejoin checks the flag, inserts a stack, and pushes
+/// a task handle atomically; shutdown sets the flag and snapshots the
+/// stacks and tasks atomically.
+pub struct OverlayState {
+    /// The cooperative shutdown flag.
+    pub shutting_down: bool,
+    /// Running embedded network stacks, keyed by profile ID.
+    pub stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
+    /// Accept task handles for graceful shutdown.
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
 /// The daemon holds the identity, the trust store, the pairing manager,
 /// the session table, and the service-level state needed by IPC handlers.
 pub struct Daemon {
@@ -352,10 +366,10 @@ pub struct Daemon {
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
-    /// Running embedded network stack instances, keyed by profile ID.
-    network_stacks: Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>>,
-    /// Overlay accept task handles for graceful shutdown.
-    overlay_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    /// Running embedded network stack instances and accept task handles.
+    /// The shutdown flag, stacks, and tasks share one mutex so that
+    /// rejoin and shutdown cannot race.
+    overlay_state: Arc<Mutex<OverlayState>>,
     /// Pre-handshake connection cap shared with the Local listener.
     overlay_semaphore: Arc<tokio::sync::Semaphore>,
     /// The listen port for inbound connections.
@@ -370,9 +384,6 @@ pub struct Daemon {
     started_at: Instant,
     /// Whether discovery advertising is active.
     advertising: Arc<Mutex<bool>>,
-    /// Cooperative shutdown flag. When set, `rejoin_saved_profiles`
-    /// stops inserting stacks and spawning accept loops.
-    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -436,8 +447,11 @@ impl Daemon {
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
-            network_stacks: Arc::new(Mutex::new(HashMap::new())),
-            overlay_tasks: Arc::new(Mutex::new(Vec::new())),
+            overlay_state: Arc::new(Mutex::new(OverlayState {
+                shutting_down: false,
+                stacks: HashMap::new(),
+                tasks: Vec::new(),
+            })),
             overlay_semaphore: Arc::new(tokio::sync::Semaphore::new(
                 lptr_transport::PRE_HANDSHAKE_CAP,
             )),
@@ -447,7 +461,6 @@ impl Daemon {
             known_keys: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
-            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -485,8 +498,11 @@ impl Daemon {
                     )),
                     session_channels: Arc::new(Mutex::new(HashMap::new())),
                     network_registry,
-                    network_stacks: Arc::new(Mutex::new(HashMap::new())),
-                    overlay_tasks: Arc::new(Mutex::new(Vec::new())),
+                    overlay_state: Arc::new(Mutex::new(OverlayState {
+                        shutting_down: false,
+                        stacks: HashMap::new(),
+                        tasks: Vec::new(),
+                    })),
                     overlay_semaphore: Arc::new(tokio::sync::Semaphore::new(
                         lptr_transport::PRE_HANDSHAKE_CAP,
                     )),
@@ -496,7 +512,6 @@ impl Daemon {
                     known_keys: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
-                    shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 }))
             }
             None => Ok(None),
@@ -560,11 +575,9 @@ impl Daemon {
         &self.network_registry
     }
 
-    /// Return the network stack instances.
-    pub fn network_stacks(
-        &self,
-    ) -> &Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>> {
-        &self.network_stacks
+    /// Return the overlay state (stacks, tasks, shutdown flag).
+    pub fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
+        &self.overlay_state
     }
 
     /// Return the advertising state handle.
@@ -611,6 +624,7 @@ impl Daemon {
     pub fn spawn_overlay_accept(
         self: &Arc<Self>,
         stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+        profile_id: String,
     ) {
         let daemon = Arc::clone(self);
         // The overlay port is always DEFAULT_PORT. Each overlay node has
@@ -633,6 +647,7 @@ impl Daemon {
         let public_key = *self.identity.public_key_bytes();
 
         let sem = Arc::clone(&self.overlay_semaphore);
+        let overlay_profile_id = profile_id;
         let handle = tokio::spawn(async move {
             loop {
                 let conn = match stack.listen(port).await {
@@ -658,6 +673,7 @@ impl Daemon {
                 let mgr = Arc::clone(daemon.pairing_manager());
                 let svc_name = display_name.clone();
                 let svc_pub = public_key;
+                let inbound_profile = overlay_profile_id.clone();
 
                 tokio::spawn(async move {
                     let mut stream = conn;
@@ -676,9 +692,12 @@ impl Daemon {
                     drop(permit);
 
                     match result {
-                        Ok(lptr_secure::session::InboundResult::Ik(session)) => {
+                        Ok(lptr_secure::session::InboundResult::Ik(mut session)) => {
                             let peer_id = session.peer().clone();
                             let established = session.established_at();
+                            // Record the overlay profile so point paths
+                            // marks the active row for inbound sessions.
+                            session.set_connected_via(inbound_profile.clone(), String::new(), port);
                             if let Ok(mut ts) = trust.lock() {
                                 ts.touch(&peer_id);
                             }
@@ -786,8 +805,8 @@ impl Daemon {
                 });
             }
         });
-        if let Ok(mut tasks) = self.overlay_tasks.lock() {
-            tasks.push(handle);
+        if let Ok(mut os) = self.overlay_state.lock() {
+            os.tasks.push(handle);
         }
     }
 
@@ -877,24 +896,28 @@ impl Daemon {
             };
             match result {
                 Ok(stack) => {
-                    // Check the shutdown flag before inserting. The
-                    // flag is set by shutdown before waiting for this
-                    // task, so a stack inserted after the flag is set
-                    // would start an accept loop that shutdown misses.
-                    if self
-                        .shutting_down
-                        .load(std::sync::atomic::Ordering::Acquire)
-                    {
+                    // Check the shutdown flag, insert the stack, and
+                    // register the accept task under the overlay_state
+                    // lock so shutdown cannot race.
+                    let inserted = if let Ok(mut os) = self.overlay_state.lock() {
+                        if os.shutting_down {
+                            false
+                        } else {
+                            os.stacks.insert(profile.id.clone(), Arc::clone(&stack));
+                            true
+                        }
+                    } else {
+                        false
+                    };
+                    if !inserted {
                         break;
-                    }
-                    let stack_clone = Arc::clone(&stack);
-                    if let Ok(mut stacks) = self.network_stacks().lock() {
-                        stacks.insert(profile.id.clone(), stack);
                     }
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
-                    self.spawn_overlay_accept(stack_clone);
+                    // spawn_overlay_accept locks overlay_state to push
+                    // the task handle.
+                    self.spawn_overlay_accept(stack, profile.id.clone());
                     eprintln!("rejoined profile: {}", profile.display_name);
                 }
                 Err(e) => {
@@ -909,23 +932,22 @@ impl Daemon {
 
     /// Shut down all overlay stacks and join their accept tasks.
     pub async fn shutdown_overlays(&self) {
-        // Clone the stacks out of the lock before the await.
-        let stacks: Vec<Arc<dyn lptr_transport::stack::NetworkStack>> = self
-            .network_stacks()
-            .lock()
-            .ok()
-            .map(|s| s.values().cloned().collect())
-            .unwrap_or_default();
+        // Set the shutdown flag and snapshot stacks + tasks under one
+        // lock, then close and join outside the lock.
+        let (stacks, tasks) = {
+            let mut os = match self.overlay_state.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            os.shutting_down = true;
+            let s: Vec<Arc<dyn lptr_transport::stack::NetworkStack>> =
+                os.stacks.values().cloned().collect();
+            let t = std::mem::take(&mut os.tasks);
+            (s, t)
+        };
         for stack in &stacks {
             stack.close().await;
         }
-        // Drain the task handles out of the lock before the await.
-        let tasks: Vec<tokio::task::JoinHandle<()>> = self
-            .overlay_tasks
-            .lock()
-            .ok()
-            .map(|mut t| t.drain(..).collect())
-            .unwrap_or_default();
         for mut handle in tasks {
             // Try a short wait; abort survivors.
             if tokio::time::timeout(Duration::from_secs(2), &mut handle)
@@ -947,8 +969,9 @@ impl Daemon {
     /// Signal the cooperative shutdown flag. After this call,
     /// `rejoin_saved_profiles` will stop inserting new stacks.
     pub fn signal_shutdown(&self) {
-        self.shutting_down
-            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut os) = self.overlay_state.lock() {
+            os.shutting_down = true;
+        }
     }
 
     /// Return the set of paired Device IDs. When the set is non-empty, the
@@ -1328,10 +1351,10 @@ pub async fn dial_peer_by_id(
             }
             Candidate::Overlay(profile_id, addr, port) => {
                 let stack = daemon
-                    .network_stacks()
+                    .overlay_state()
                     .lock()
                     .ok()
-                    .and_then(|s| s.get(profile_id.as_str()).cloned());
+                    .and_then(|os| os.stacks.get(profile_id.as_str()).cloned());
                 if let Some(stack) = stack
                     && let Ok(conn) = stack.dial(addr, *port).await
                 {

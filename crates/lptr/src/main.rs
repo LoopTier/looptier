@@ -925,7 +925,13 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         ipc_server::remove_socket(data_dir);
 
         Ok::<(), CliError>(())
-    })
+    })?;
+
+    // Consume the runtime with a bounded timeout so a stuck
+    // spawn_blocking thread does not block the process exit forever.
+    // Leaking the thread at process exit is acceptable.
+    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    Ok(())
 }
 
 /// `lptr pair request <point>`: send the request over IPC.

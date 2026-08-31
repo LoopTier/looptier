@@ -428,9 +428,9 @@ impl NetworkStack for EasytierNode {
                 );
             }
 
-            let mut guard = OpGuard::new(session.handle, op_id);
-            let comp = OpFuture::new(Arc::clone(&session), op_id).await;
-            if comp.status != 0 {
+            let guard = OpGuard::new(session.handle, op_id);
+            let mut oc = OpFuture::new(Arc::clone(&session), guard).await;
+            if oc.comp.status != 0 {
                 return Err(TransportError::Io {
                     context: "tcp connect".into(),
                     source: std::io::Error::other("connect failed"),
@@ -455,7 +455,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("result take failed"),
                 });
             }
-            guard.defuse();
+            oc.guard.defuse();
 
             Ok(Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>)
         })
@@ -493,9 +493,9 @@ impl NetworkStack for EasytierNode {
                     },
                 );
             }
-            let mut bind_guard = OpGuard::new(session.handle, bind_op);
-            let comp = OpFuture::new(Arc::clone(&session), bind_op).await;
-            if comp.status != 0 {
+            let bind_guard = OpGuard::new(session.handle, bind_op);
+            let mut bind_oc = OpFuture::new(Arc::clone(&session), bind_guard).await;
+            if bind_oc.comp.status != 0 {
                 return Err(TransportError::Io {
                     context: "tcp bind".into(),
                     source: std::io::Error::other("bind failed"),
@@ -517,7 +517,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("bind result failed"),
                 });
             }
-            bind_guard.defuse();
+            bind_oc.guard.defuse();
 
             let mut accept_op: u64 = 0;
             {
@@ -550,10 +550,15 @@ impl NetworkStack for EasytierNode {
                     },
                 );
             }
-            let mut accept_guard = OpGuard::new(session.handle, accept_op);
-            let comp = OpFuture::new(Arc::clone(&session), accept_op).await;
+            let accept_guard = OpGuard::new(session.handle, accept_op);
+            // The listener guard closes the listener on cancel or error.
+            let mut lg = ListenerGuard::new(session.handle, listener);
+            let mut accept_oc = OpFuture::new(Arc::clone(&session), accept_guard).await;
+            // The listener is consumed; close it (or let the guard close
+            // it on error).
+            lg.defuse();
             easytier_ffi::data_plane_resource_close(session.handle, listener);
-            if comp.status != 0 {
+            if accept_oc.comp.status != 0 {
                 return Err(TransportError::Io {
                     context: "tcp accept".into(),
                     source: std::io::Error::other("accept failed"),
@@ -578,7 +583,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("accept result failed"),
                 });
             }
-            accept_guard.defuse();
+            accept_oc.guard.defuse();
 
             Ok(Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>)
         })
@@ -644,47 +649,94 @@ impl Drop for OpGuard {
     }
 }
 
+/// Closes a bound listener on drop. Call `defuse` after a successful
+/// accept to prevent the close.
+struct ListenerGuard {
+    session_handle: u64,
+    listener: u64,
+    active: bool,
+}
+
+impl ListenerGuard {
+    fn new(session_handle: u64, listener: u64) -> Self {
+        Self {
+            session_handle,
+            listener,
+            active: true,
+        }
+    }
+
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            easytier_ffi::data_plane_resource_close(self.session_handle, self.listener);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // OpFuture
 // ---------------------------------------------------------------------------
 
 struct OpFuture {
     session: Arc<SessionState>,
-    op_id: u64,
+    guard: OpGuard,
     completed: bool,
 }
 
 impl OpFuture {
-    fn new(session: Arc<SessionState>, op_id: u64) -> Self {
+    fn new(session: Arc<SessionState>, guard: OpGuard) -> Self {
         Self {
             session,
-            op_id,
+            guard,
             completed: false,
         }
     }
 }
 
 impl std::future::Future for OpFuture {
-    type Output = DataPlaneCompletion;
+    type Output = OpCompletion;
 
     fn poll(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        match self.session.poll_op(self.op_id, cx.waker()) {
+        match self.session.poll_op(self.guard.op_id, cx.waker()) {
             std::task::Poll::Ready(comp) => {
                 self.completed = true;
-                std::task::Poll::Ready(comp)
+                // Take the guard out so the caller can defuse it
+                // after a successful result-take.
+                let mut g = OpGuard::new(0, 0);
+                g.defuse(); // placeholder — will be replaced
+                std::mem::swap(&mut self.guard, &mut g);
+                std::task::Poll::Ready(OpCompletion { comp, guard: g })
             }
             std::task::Poll::Pending => std::task::Poll::Pending,
         }
     }
 }
 
+/// The result of a completed operation: the completion status and the
+/// guard that owns the FFI operation handle. Call `guard.defuse()`
+/// after a successful result-take.
+struct OpCompletion {
+    comp: DataPlaneCompletion,
+    guard: OpGuard,
+}
+
 impl Drop for OpFuture {
     fn drop(&mut self) {
         if !self.completed {
-            self.session.cancel_op(self.op_id);
+            // Cancel the in-flight operation. The guard handles the free.
+            easytier_ffi::data_plane_operation_cancel(self.session.handle, self.guard.op_id);
+            if let Ok(mut map) = self.session.pending.lock() {
+                map.remove(&self.guard.op_id);
+            }
         }
     }
 }

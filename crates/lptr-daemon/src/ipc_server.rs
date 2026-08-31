@@ -560,23 +560,29 @@ async fn handle_pair_request_flow(
         }
     };
 
-    // Check if the target is already paired. Drop the guard before await.
-    let already_paired = {
-        daemon
-            .trust_store()
-            .lock()
-            .ok()
-            .map(|ts| {
-                let known: Vec<lptr_identity::DeviceId> =
-                    ts.peers().map(|p| p.device_id.clone()).collect();
-                lptr_identity::DeviceId::resolve_prefix(&pp.point, &known).is_ok()
-            })
-            .unwrap_or(false)
-    };
-    if already_paired {
-        let reply = ServerMsg::err(IpcError::simple(ERR_ALREADY_PAIRED, "error-already-paired"));
-        timed_write_msg(writer, &reply).await?;
-        return Ok(());
+    // Check if the target is already paired. The overlay path sends a
+    // hostname or address in pp.point, not a Device ID prefix, so the
+    // precheck applies only to the LAN form. The overlay path checks
+    // the learned identity after the handshake.
+    if pp.network.is_none() {
+        let already_paired = {
+            daemon
+                .trust_store()
+                .lock()
+                .ok()
+                .map(|ts| {
+                    let known: Vec<lptr_identity::DeviceId> =
+                        ts.peers().map(|p| p.device_id.clone()).collect();
+                    lptr_identity::DeviceId::resolve_prefix(&pp.point, &known).is_ok()
+                })
+                .unwrap_or(false)
+        };
+        if already_paired {
+            let reply =
+                ServerMsg::err(IpcError::simple(ERR_ALREADY_PAIRED, "error-already-paired"));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
     }
 
     // When a network is specified, dial through the overlay stack
@@ -602,9 +608,12 @@ async fn handle_pair_request_flow(
         let wanted = match pp.peer {
             Some(ref w) => w.clone(),
             None => {
-                let reply = ServerMsg::err(IpcError::simple(
+                let mut args = BTreeMap::new();
+                args.insert("prefix".to_string(), pp.point.clone());
+                let reply = ServerMsg::err(IpcError::with_args(
                     ERR_TARGET_NOT_FOUND,
                     "error-target-not-found",
+                    args,
                 ));
                 timed_write_msg(writer, &reply).await?;
                 return Ok(());
@@ -612,10 +621,10 @@ async fn handle_pair_request_flow(
         };
         let peer_addr = {
             let stack = daemon
-                .network_stacks()
+                .overlay_state()
                 .lock()
                 .ok()
-                .and_then(|s| s.get(&profile.id).cloned());
+                .and_then(|os| os.stacks.get(&profile.id).cloned());
             let stack = match stack {
                 Some(s) => s,
                 None => {
@@ -651,10 +660,10 @@ async fn handle_pair_request_flow(
         };
         // Dial through the overlay stack.
         let stack = daemon
-            .network_stacks()
+            .overlay_state()
             .lock()
             .ok()
-            .and_then(|s| s.get(&profile.id).cloned());
+            .and_then(|os| os.stacks.get(&profile.id).cloned());
         let stack = match stack {
             Some(s) => s,
             None => {

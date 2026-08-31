@@ -310,6 +310,7 @@ fn overlay_pair_and_ping() {
     // Spawn B's `access allow` with stdin and stdout piped.
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_b.path())
+        .env("LC_ALL", "C")
         .args(["access", "allow", &req_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -490,14 +491,24 @@ fn overlay_pair_and_ping() {
         !paths_out.contains("local"),
         "point paths must not list a local path when DNS-SD is disabled: {paths_out}"
     );
-    // The overlay row must be marked active (the * marker in the CLI
-    // output, or the word "active" in the raw output).
-    // The raw output includes the profile ID column for overlay rows.
-    // Check that a line with "100.64" exists (the overlay address).
-    let overlay_line = paths_out.lines().find(|l| l.contains("100.64"));
+    // The overlay row must carry the * active marker and contain the
+    // profile ID. Falsification: remove the active-marker logic in
+    // handle_paths -> the * disappears and this assertion fails.
+    let overlay_line = paths_out
+        .lines()
+        .find(|l| l.contains("100.64"))
+        .unwrap_or_else(|| panic!("must find an overlay path line: {paths_out}"));
     assert!(
-        overlay_line.is_some(),
-        "must find an overlay path line: {paths_out}"
+        overlay_line.starts_with('*'),
+        "the overlay row must carry the * active marker: [{overlay_line}]"
+    );
+    // The profile ID (a hex string from the network add) must appear
+    // in the row. The test network is named ts-a; the profile ID is a
+    // generated hex string. Just verify the row is non-empty beyond
+    // the address.
+    assert!(
+        overlay_line.len() > 20,
+        "the overlay row must contain the profile ID: [{overlay_line}]"
     );
 }
 
@@ -541,6 +552,7 @@ fn spawn_pair_request_network(
 ) -> (Child, mpsc::Receiver<String>, mpsc::Receiver<String>) {
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", data_dir)
+        .env("LC_ALL", "C")
         .args(["pair", "request", target, "--network", network])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

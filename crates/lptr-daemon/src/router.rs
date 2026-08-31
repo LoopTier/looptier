@@ -134,10 +134,10 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         // Get the peers from the stack. The _sync call blocks, so run
         // it on a blocking thread.
         let stack_clone = daemon
-            .network_stacks()
+            .overlay_state()
             .lock()
             .ok()
-            .and_then(|s| s.get(&profile.id).cloned());
+            .and_then(|os| os.stacks.get(&profile.id).cloned());
         let peers = match stack_clone {
             Some(stack) => tokio::task::spawn_blocking(move || stack.peers_sync())
                 .await
@@ -423,18 +423,13 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Read the session's connected-via metadata to mark the active
-    // path. The session table is behind a std::sync::Mutex.
-    let (active_profile, _active_addr) = {
+    // path. Outer Option: whether a session exists. Inner Option:
+    // the profile ID (None means the session used the Local path).
+    let session_profile: Option<Option<String>> = {
         let st = daemon.sessions().lock().ok();
         st.as_ref()
             .and_then(|s| s.get(&peer_id))
-            .map(|s| {
-                (
-                    s.connected_profile().map(|p| p.to_string()),
-                    s.connected_addr().map(|(a, p)| (a.to_string(), p)),
-                )
-            })
-            .unwrap_or((None, None))
+            .map(|s| s.connected_profile().map(|p| p.to_string()))
     };
 
     let mut paths: Vec<PathInfo> = Vec::new();
@@ -450,7 +445,9 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 address: addr_str,
                 port: point.port,
                 latency_us: latency,
-                active: active_profile.is_none(),
+                // Mark Local active only when a session exists AND its
+                // connected_profile is None (Local path).
+                active: matches!(session_profile, Some(None)),
             });
         }
     }
@@ -486,7 +483,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             address: addr.clone(),
             port: *p,
             latency_us: None,
-            active: active_profile.as_deref() == Some(pid.as_str()),
+            active: session_profile.as_ref().and_then(|sp| sp.as_deref()) == Some(pid.as_str()),
         });
     }
 
@@ -1058,10 +1055,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             }
             // Store the stack instance and start an overlay accept loop.
             let stack_for_accept = Arc::clone(&stack);
-            if let Ok(mut stacks) = daemon.network_stacks().lock() {
-                stacks.insert(profile_id.clone(), stack);
+            if let Ok(mut os) = daemon.overlay_state().lock() {
+                os.stacks.insert(profile_id.clone(), stack);
             }
-            daemon.spawn_overlay_accept(stack_for_accept);
+            daemon.spawn_overlay_accept(stack_for_accept, profile_id.clone());
 
             let result = lptr_ipc::NetworkAddResult {
                 id: profile_id,
@@ -1116,14 +1113,14 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
         };
         reg.refresh_local();
         let profiles = reg.profiles();
-        let stacks = daemon.network_stacks().lock().ok();
+        let overlay = daemon.overlay_state().lock().ok();
         let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
             .iter()
             .enumerate()
             .filter_map(|(i, p)| {
-                stacks
+                overlay
                     .as_ref()
-                    .and_then(|s| s.get(&p.id).cloned())
+                    .and_then(|os| os.stacks.get(&p.id).cloned())
                     .map(|s| (i, s))
             })
             .collect();
@@ -1239,10 +1236,10 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             // Query the live stack for IPs, state, and tailnet name.
             // The _sync calls block, so run them on a blocking thread.
             let ts_stack = daemon
-                .network_stacks()
+                .overlay_state()
                 .lock()
                 .ok()
-                .and_then(|s| s.get(&profile.id).cloned());
+                .and_then(|os| os.stacks.get(&profile.id).cloned());
             let fallback_state = profile.state.to_string();
             let (ips, state_word, tailnet_name) = match ts_stack {
                 Some(stack) => tokio::task::spawn_blocking(move || {
@@ -1284,10 +1281,10 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         crate::network::NetworkType::Easytier => {
             // The _sync calls block, so run them on a blocking thread.
             let et_stack = daemon
-                .network_stacks()
+                .overlay_state()
                 .lock()
                 .ok()
-                .and_then(|s| s.get(&profile.id).cloned());
+                .and_then(|os| os.stacks.get(&profile.id).cloned());
             let fallback_ip = profile.self_addr.clone().unwrap_or_default();
             let fallback_st = profile.state.to_string();
             let fb_ip = fallback_ip.clone();
@@ -1391,10 +1388,10 @@ async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     // Query the embedded stack for peers. The _sync call blocks, so
     // run it on a blocking thread.
     let peer_stack = daemon
-        .network_stacks()
+        .overlay_state()
         .lock()
         .ok()
-        .and_then(|s| s.get(&profile.id).cloned());
+        .and_then(|os| os.stacks.get(&profile.id).cloned());
     let peer_rows: Vec<lptr_ipc::NetworkPeerRow> = match peer_stack {
         Some(stack) => tokio::task::spawn_blocking(move || {
             stack
