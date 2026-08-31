@@ -149,9 +149,10 @@ impl Registry {
         Ok(())
     }
 
-    /// Remove the last added profile (for rollback on join failure).
-    pub fn remove_last(&mut self) -> Result<(), std::io::Error> {
-        self.file_profiles.pop();
+    /// Remove a profile by ID (for rollback on join failure).
+    pub fn remove_by_id(&mut self, id: &str) -> Result<(), std::io::Error> {
+        self.file_profiles.retain(|fp| fp.id != id);
+        self.runtime_states.remove(id);
         write_registry_file(&self.data_dir, &self.file_profiles)
     }
 
@@ -350,7 +351,7 @@ mod tests {
     }
 
     #[test]
-    fn remove_last_rollback() {
+    fn remove_by_id_rollback() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut registry = Registry::new(tmp.path().to_path_buf());
         registry
@@ -362,7 +363,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(registry.profiles().len(), 2);
-        registry.remove_last().unwrap();
+        registry.remove_by_id("ts-001").unwrap();
         assert_eq!(registry.profiles().len(), 1);
         // Reload from disk to confirm.
         let registry2 = Registry::new(tmp.path().to_path_buf());

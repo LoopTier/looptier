@@ -817,14 +817,20 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Generate a profile ID.
+    // Generate a collision-free profile ID from the type prefix and
+    // a random suffix.
+    let mut rand_bytes = [0u8; 8];
+    let _ = std::io::Read::read(
+        &mut std::fs::File::open("/dev/urandom").unwrap(),
+        &mut rand_bytes,
+    );
     let profile_id = format!(
-        "{}-{:08x}",
+        "{}-{}",
         ap.network_type,
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as u32
+        rand_bytes
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
 
     // Add to the registry.
@@ -863,10 +869,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     if let Some(ref dd) = data_dir {
         let net_dir = dd.join("net").join(&profile_id);
         if let Err(e) = std::fs::create_dir_all(&net_dir) {
-            // Rollback the registry entry.
-            if let Ok(mut reg) = daemon.network_registry().lock() {
-                let _ = reg.remove_last();
-            }
+            rollback_profile(daemon, &profile_id, None);
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), e.to_string());
             return ServerMsg::err(IpcError::with_args(
@@ -876,31 +879,59 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             ));
         }
 
-        // Store the secret in the profile directory (EasyTier) or use
-        // it once (Tailscale). The Tailscale auth key stays in memory
-        // only; it is used by the stack join and never written to disk.
+        // Store the secret in the profile directory (EasyTier). The
+        // Tailscale auth key stays in memory only.
         if ap.network_type == "easytier"
             && let Some(ref secret) = ap.secret
         {
             let secret_path = net_dir.join("secret");
-            if let Err(e) = std::fs::write(&secret_path, secret.as_bytes()) {
-                if let Ok(mut reg) = daemon.network_registry().lock() {
-                    let _ = reg.remove_last();
-                }
-                let mut args = BTreeMap::new();
-                args.insert("detail".to_string(), e.to_string());
-                return ServerMsg::err(IpcError::with_args(
-                    ERR_JOIN_FAILED,
-                    "error-join-failed",
-                    args,
-                ));
-            }
-            // Set mode 0600.
+            // Create the file with mode 0600 from the start.
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let perms = std::fs::Permissions::from_mode(0o600);
-                let _ = std::fs::set_permissions(&secret_path, perms);
+                use std::fs::OpenOptions;
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = match OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&secret_path)
+                {
+                    Ok(f) => f,
+                    Err(e) => {
+                        rollback_profile(daemon, &profile_id, Some(&net_dir));
+                        let mut args = BTreeMap::new();
+                        args.insert("detail".to_string(), e.to_string());
+                        return ServerMsg::err(IpcError::with_args(
+                            ERR_JOIN_FAILED,
+                            "error-join-failed",
+                            args,
+                        ));
+                    }
+                };
+                if let Err(e) = f.write_all(secret.as_bytes()) {
+                    rollback_profile(daemon, &profile_id, Some(&net_dir));
+                    let mut args = BTreeMap::new();
+                    args.insert("detail".to_string(), e.to_string());
+                    return ServerMsg::err(IpcError::with_args(
+                        ERR_JOIN_FAILED,
+                        "error-join-failed",
+                        args,
+                    ));
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                if let Err(e) = std::fs::write(&secret_path, secret.as_bytes()) {
+                    rollback_profile(daemon, &profile_id, Some(&net_dir));
+                    let mut args = BTreeMap::new();
+                    args.insert("detail".to_string(), e.to_string());
+                    return ServerMsg::err(IpcError::with_args(
+                        ERR_JOIN_FAILED,
+                        "error-join-failed",
+                        args,
+                    ));
+                }
             }
         }
     }
@@ -991,19 +1022,32 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 Err(e) => internal_error(&e),
             }
         }
-        Err(e) => {
-            // Rollback the registry entry.
-            if let Ok(mut reg) = daemon.network_registry().lock() {
-                let _ = reg.remove_last();
-            }
+        Err(_e) => {
+            // Rollback the registry entry and remove the profile
+            // directory (including the secret file).
+            let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
+            rollback_profile(daemon, &profile_id, net_dir.as_deref());
             let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), e.to_string());
+            args.insert(
+                "detail".to_string(),
+                "the stack failed to start".to_string(),
+            );
             ServerMsg::err(IpcError::with_args(
                 ERR_JOIN_FAILED,
                 "error-join-failed",
                 args,
             ))
         }
+    }
+}
+
+/// Remove a profile from the registry and delete its state directory.
+fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::path::Path>) {
+    if let Ok(mut reg) = daemon.network_registry().lock() {
+        let _ = reg.remove_by_id(profile_id);
+    }
+    if let Some(dir) = net_dir {
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 

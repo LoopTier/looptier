@@ -58,7 +58,7 @@ pub fn local_view() -> LocalView {
             settings_path: None,
         }
     } else {
-        // Check macOS local-network permission (not implemented in this iteration
+        // Check macOS local-network permission (not implemented in automated
         // automated tests; the injected state handles this).
         LocalView {
             state: NetworkState::NoInterface,

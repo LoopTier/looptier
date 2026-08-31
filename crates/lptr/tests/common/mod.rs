@@ -252,3 +252,28 @@ impl Drop for ServiceProcess {
         let _ = self.child.wait();
     }
 }
+
+/// Resolve the headscale test binary path.
+///
+/// Checks `HEADSCALE_PATH` first. Falls back to `$HOME` with a fixed
+/// relative path. Returns `None` when the binary is absent.
+#[allow(dead_code)]
+pub fn headscale_bin() -> Option<std::path::PathBuf> {
+    if let Ok(p) = std::env::var("HEADSCALE_PATH") {
+        let path = std::path::PathBuf::from(p);
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let path = std::path::PathBuf::from(home)
+            .join(".cache")
+            .join("looptier-test")
+            .join("net-env")
+            .join("headscale");
+        if path.exists() {
+            return Some(path);
+        }
+    }
+    None
+}

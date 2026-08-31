@@ -10,7 +10,7 @@ build = "build.rs"
 [features]
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = []
-net-easytier = ["dep:easytier-ffi"]
+net-easytier = ["dep:easytier-ffi", "dep:toml"]
 
 [lints]
 workspace = true
@@ -22,6 +22,7 @@ serde_json = "1"
 socket2 = { version = "0.6.5", features = ["all"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
+toml = { version = "1.1.4", optional = true }
 tracing = "0.1"
 easytier-ffi = { git = "https://github.com/EasyTier/EasyTier", rev = "81487c3", default-features = false, features = ["ffi-dataplane"], optional = true }
 

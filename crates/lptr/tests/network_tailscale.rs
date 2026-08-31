@@ -1,186 +1,27 @@
 //! CLI tests for the embedded Tailscale stack against a headscale fixture.
-//!
-//! These tests start a local headscale instance on an ephemeral port,
-//! create a user, generate an auth key, and use it to join. When the
-//! headscale binary is not staged, the tests skip with a clear message.
 
 mod common;
 
 use common::{ServiceProcess, lptr_cmd};
-use std::process::{Child, Command, Stdio};
-
-const HEADSCALE_PATH: &str = concat!(env!("HOME"), "/.cache/looptier-test/net-env/headscale");
-
-/// A running headscale fixture with RAII cleanup.
-struct HeadscaleFixture {
-    child: Child,
-    url: String,
-    config_path: String,
-    _dir: tempfile::TempDir,
-}
-
-impl HeadscaleFixture {
-    /// Start headscale on 127.0.0.1 with an ephemeral port.
-    ///
-    /// Returns `None` when the binary is absent.
-    fn start() -> Option<Self> {
-        if !std::path::Path::new(HEADSCALE_PATH).exists() {
-            eprintln!("headscale binary not found at {HEADSCALE_PATH}; skipping");
-            return None;
-        }
-
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let db_path = dir.path().join("headscale.db");
-        let socket_path = dir.path().join("headscale.sock");
-        let config_path = dir.path().join("config.yaml");
-        let private_key_path = dir.path().join("private.key");
-        let noise_key_path = dir.path().join("noise_private.key");
-        let derp_key_path = dir.path().join("derp.key");
-
-        // Find an ephemeral port.
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let port = listener.local_addr().expect("addr").port();
-        drop(listener);
-
-        let url = format!("http://127.0.0.1:{port}");
-
-        // Write a minimal headscale config.
-        let config = format!(
-            r#"server_url: {url}
-listen_addr: 127.0.0.1:{port}
-metrics_listen_addr: 127.0.0.1:0
-grpc_listen_addr: 127.0.0.1:0
-noise:
-  private_key_path: {noise_key}
-private_key_path: {private_key}
-database:
-  type: sqlite3
-  sqlite:
-    path: {db}
-unix_socket: {socket}
-prefixes:
-  v4: 100.64.0.0/10
-  v6: fd7a:115c:a1e0::/48
-ip_allocation:
-  type: sequential
-log:
-  level: warn
-dns:
-  base_domain: test.looptier
-  magic_dns: false
-  override_local_dns: false
-  nameservers:
-    global: []
-derp:
-  server:
-    enabled: true
-    region_id: 999
-    region_code: test
-    region_name: Test
-    stun_listen_addr: 0.0.0.0:0
-    automatically_add_embedded_derp_region: true
-    private_key_path: {derp_key}
-"#,
-            url = url,
-            port = port,
-            noise_key = noise_key_path.display(),
-            private_key = private_key_path.display(),
-            db = db_path.display(),
-            socket = socket_path.display(),
-            derp_key = derp_key_path.display(),
-        );
-        std::fs::write(&config_path, config).expect("write config");
-
-        let child = Command::new(HEADSCALE_PATH)
-            .args(["serve", "--config", config_path.to_str().unwrap()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn headscale");
-
-        // Wait for the server to accept TCP connections.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        loop {
-            if std::time::Instant::now() > deadline {
-                panic!("headscale did not start within 15 seconds");
-            }
-            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-
-        Some(Self {
-            child,
-            url,
-            config_path: config_path.to_string_lossy().into_owned(),
-            _dir: dir,
-        })
-    }
-
-    /// Create a user and return a pre-auth key.
-    fn create_user_and_key(&self, user: &str) -> String {
-        // Create user.
-        let output = Command::new(HEADSCALE_PATH)
-            .args(["--config", &self.config_path, "users", "create", user])
-            .output()
-            .expect("create user");
-        assert!(
-            output.status.success(),
-            "create user failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        // Create pre-auth key (user ID is 1 for the first user).
-        let output = Command::new(HEADSCALE_PATH)
-            .args([
-                "--config",
-                &self.config_path,
-                "preauthkeys",
-                "create",
-                "-u",
-                "1",
-                "--reusable",
-                "--expiration",
-                "1h",
-            ])
-            .output()
-            .expect("create key");
-        assert!(
-            output.status.success(),
-            "create key failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.lines().last().unwrap_or("").trim().to_string()
-    }
-}
-
-impl Drop for HeadscaleFixture {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
+use std::process::{Command, Stdio};
 
 /// Join a headscale fixture and verify the profile exists.
-///
-/// Skip when the headscale binary is absent.
 #[test]
 fn network_add_tailscale_join() {
-    let hs = match HeadscaleFixture::start() {
-        Some(h) => h,
-        None => return,
+    let hs_bin = match common::headscale_bin() {
+        Some(p) => p,
+        None => {
+            eprintln!("headscale binary absent; skip");
+            return;
+        }
     };
-
-    let key = hs.create_user_and_key("testuser");
+    let hs = HeadscaleFixture::start(&hs_bin);
+    let key = hs.create_user_and_key(&hs_bin, "testuser");
     assert!(!key.is_empty(), "pre-auth key must not be empty");
 
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    // Run `lptr network add tailscale`.
     let output = lptr_cmd(tmp.path())
         .args([
             "network",
@@ -197,53 +38,46 @@ fn network_add_tailscale_join() {
         .output()
         .expect("command must run");
 
+    assert!(
+        output.status.success(),
+        "add must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stdout.contains("test-ts"),
+        "output must contain the name: {stdout}"
+    );
 
-    // The add might fail if the Go runtime cannot complete the join
-    // within the test timeout. Accept both success and a clear error.
-    if output.status.success() {
-        assert!(
-            stdout.contains("test-ts"),
-            "output must contain the profile name: {stdout}"
-        );
-
-        // Verify `network list` shows the profile.
-        let list_out = lptr_cmd(tmp.path())
-            .args(["network", "list"])
-            .output()
-            .expect("list must run");
-        let list_stdout = String::from_utf8_lossy(&list_out.stdout);
-        assert!(
-            list_stdout.contains("tailscale"),
-            "list must show the tailscale profile: {list_stdout}"
-        );
-    } else {
-        // A join failure with a clear error is acceptable.
-        assert!(
-            stderr.contains("error") || stderr.contains("join") || stderr.contains("tailscale"),
-            "failed join must produce a clear error: {stderr}"
-        );
-    }
+    let list = lptr_cmd(tmp.path())
+        .args(["network", "list"])
+        .output()
+        .expect("list must run");
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("tailscale"),
+        "list must show tailscale: {list_out}"
+    );
 }
 
-/// Verify that no TUN device is created during a join.
+/// No TUN device is created during a join.
 #[test]
 fn network_add_tailscale_no_tun() {
-    let hs = match HeadscaleFixture::start() {
-        Some(h) => h,
-        None => return,
+    let hs_bin = match common::headscale_bin() {
+        Some(p) => p,
+        None => {
+            eprintln!("headscale binary absent; skip");
+            return;
+        }
     };
-
-    // Count TUN devices before.
     let before = count_tun_devices();
-
-    let key = hs.create_user_and_key("notun");
+    let hs = HeadscaleFixture::start(&hs_bin);
+    let key = hs.create_user_and_key(&hs_bin, "notun");
 
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let _ = lptr_cmd(tmp.path())
+    let output = lptr_cmd(tmp.path())
         .args([
             "network",
             "add",
@@ -256,17 +90,23 @@ fn network_add_tailscale_no_tun() {
         ])
         .write_stdin(format!("{key}\n"))
         .timeout(std::time::Duration::from_secs(120))
-        .output();
+        .output()
+        .expect("command must run");
 
-    // Count TUN devices after.
+    // After the environment check passes, a failure is a real failure.
+    assert!(
+        output.status.success(),
+        "add must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     let after = count_tun_devices();
     assert_eq!(
         before, after,
-        "the join must not create a TUN device (before={before}, after={after})"
+        "no TUN device (before={before}, after={after})"
     );
 }
 
-/// Count the number of TUN devices on the system.
 fn count_tun_devices() -> usize {
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return 0;
@@ -275,8 +115,121 @@ fn count_tun_devices() -> usize {
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().to_string();
-            let tun_path = format!("/sys/class/net/{name}/tun_flags");
-            std::path::Path::new(&tun_path).exists()
+            std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists()
         })
         .count()
+}
+
+// -- Fixture helpers -------------------------------------------------------
+
+struct HeadscaleFixture {
+    child: std::process::Child,
+    url: String,
+    config_path: String,
+    _dir: tempfile::TempDir,
+}
+
+impl HeadscaleFixture {
+    fn start(bin: &std::path::Path) -> Self {
+        let dir = tempfile::TempDir::new().unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let url = format!("http://127.0.0.1:{port}");
+        let cfg_path = dir.path().join("config.yaml");
+        let config = format!(
+            "server_url: {url}\n\
+             listen_addr: 127.0.0.1:{port}\n\
+             metrics_listen_addr: 127.0.0.1:0\n\
+             grpc_listen_addr: 127.0.0.1:0\n\
+             noise:\n  private_key_path: {n}\n\
+             private_key_path: {p}\n\
+             database:\n  type: sqlite3\n  sqlite:\n    path: {d}\n\
+             unix_socket: {s}\n\
+             prefixes:\n  v4: 100.64.0.0/10\n  v6: fd7a:115c:a1e0::/48\n\
+             ip_allocation:\n  type: sequential\n\
+             log:\n  level: warn\n\
+             dns:\n  base_domain: test.local\n  magic_dns: false\n\
+             \x20 override_local_dns: false\n  nameservers:\n    global: []\n\
+             derp:\n  server:\n    enabled: true\n    region_id: 999\n\
+             \x20   region_code: test\n    region_name: Test\n\
+             \x20   stun_listen_addr: 0.0.0.0:0\n\
+             \x20   automatically_add_embedded_derp_region: true\n\
+             \x20   private_key_path: {dk}\n",
+            url = url,
+            port = port,
+            n = dir.path().join("noise.key").display(),
+            p = dir.path().join("pk.key").display(),
+            d = dir.path().join("hs.db").display(),
+            s = dir.path().join("hs.sock").display(),
+            dk = dir.path().join("derp.key").display(),
+        );
+        std::fs::write(&cfg_path, &config).unwrap();
+        let child = Command::new(bin)
+            .args(["serve", "--config", cfg_path.to_str().unwrap()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if std::time::Instant::now() > deadline {
+                panic!("headscale did not start");
+            }
+            if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        Self {
+            child,
+            url,
+            config_path: cfg_path.to_string_lossy().into_owned(),
+            _dir: dir,
+        }
+    }
+
+    fn create_user_and_key(&self, bin: &std::path::Path, user: &str) -> String {
+        let o = Command::new(bin)
+            .args(["--config", &self.config_path, "users", "create", user])
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "create user: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        let o = Command::new(bin)
+            .args([
+                "--config",
+                &self.config_path,
+                "preauthkeys",
+                "create",
+                "-u",
+                "1",
+                "--reusable",
+                "--expiration",
+                "1h",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            o.status.success(),
+            "create key: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    }
+}
+
+impl Drop for HeadscaleFixture {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }

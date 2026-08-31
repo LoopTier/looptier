@@ -1081,7 +1081,7 @@ pub async fn dial_peer_by_id(
     };
 
     // Resolve the peer's address. Try Local first (the discovery cache),
-    // then overlay paths from the hint store (the transport order).
+    // then overlay paths from the hint store (transport order).
     let local_addr = {
         let cache = daemon
             .discovery_cache()

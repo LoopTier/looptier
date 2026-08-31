@@ -21,6 +21,6 @@ This file lists the third-party components that `lptr` links or embeds.
   the `net-easytier` feature is on)
 - Compliance: the entire lptr source is public (Apache-2.0 + MIT).
   LGPL-3.0 section 4(d)(0) is satisfied because recombination is
-  possible from the published source. The license decision records the
+  possible from the published source. The project decision record covers the
   acceptance.
 - Crates: `easytier`, `easytier-ffi`, `easytier-proto`
