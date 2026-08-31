@@ -124,64 +124,58 @@ use_smoltcp = true
 }
 
 impl NetworkStack for EasytierNode {
-    fn state(&self) -> crate::stack::BoxFut<'_, StackState> {
-        Box::pin(async move {
-            match self.collect_info() {
-                Some(_info) => StackState::Joined,
-                None => StackState::Connecting,
-            }
-        })
+    fn state_sync(&self) -> StackState {
+        match self.collect_info() {
+            Some(_info) => StackState::Joined,
+            None => StackState::Connecting,
+        }
     }
 
-    fn self_addrs(&self) -> crate::stack::BoxFut<'_, Vec<IpAddr>> {
-        Box::pin(async move {
-            let info = match self.collect_info() {
-                Some(v) => v,
-                None => return Vec::new(),
-            };
-            let mut addrs = Vec::new();
-            if let Some(ip_str) = info.get("virtual_ipv4").and_then(|v| v.as_str())
-                && let Ok(ip) = ip_str.parse()
-            {
-                addrs.push(ip);
-            }
-            addrs
-        })
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        let info = match self.collect_info() {
+            Some(v) => v,
+            None => return Vec::new(),
+        };
+        let mut addrs = Vec::new();
+        if let Some(ip_str) = info.get("virtual_ipv4").and_then(|v| v.as_str())
+            && let Ok(ip) = ip_str.parse()
+        {
+            addrs.push(ip);
+        }
+        addrs
     }
 
-    fn peers(&self) -> crate::stack::BoxFut<'_, Vec<OverlayPeer>> {
-        Box::pin(async move {
-            let info = match self.collect_info() {
-                Some(v) => v,
-                None => return Vec::new(),
-            };
-            let mut result = Vec::new();
-            if let Some(peers) = info.get("peers").and_then(|v| v.as_array()) {
-                for peer in peers {
-                    let name = peer
-                        .get("hostname")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let addr = peer
-                        .get("ipv4_addr")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let online = peer
-                        .get("cost")
-                        .and_then(|v| v.as_i64())
-                        .map(|c| c < 1000)
-                        .unwrap_or(false);
-                    result.push(OverlayPeer {
-                        name,
-                        address: addr,
-                        presence: if online { "online" } else { "offline" }.to_string(),
-                    });
-                }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        let info = match self.collect_info() {
+            Some(v) => v,
+            None => return Vec::new(),
+        };
+        let mut result = Vec::new();
+        if let Some(peers) = info.get("peers").and_then(|v| v.as_array()) {
+            for peer in peers {
+                let name = peer
+                    .get("hostname")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let addr = peer
+                    .get("ipv4_addr")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let online = peer
+                    .get("cost")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c < 1000)
+                    .unwrap_or(false);
+                result.push(OverlayPeer {
+                    name,
+                    address: addr,
+                    presence: if online { "online" } else { "offline" }.to_string(),
+                });
             }
-            result
-        })
+        }
+        result
     }
 
     fn dial(&self, _addr: &str, _port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {

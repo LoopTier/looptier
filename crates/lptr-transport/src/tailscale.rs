@@ -286,79 +286,67 @@ unsafe extern "C" {
 }
 
 impl NetworkStack for TailscaleNode {
-    fn state(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StackState> + Send + '_>> {
-        Box::pin(async move {
-            match self.status_json() {
-                Some(json) => {
-                    let backend = json
-                        .get("BackendState")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("NoState");
-                    match backend {
-                        "Running" => StackState::Joined,
-                        "Starting" => StackState::Joining,
-                        "NeedsLogin" | "NeedsMachineAuth" => StackState::NeedsAuth,
-                        _ => StackState::Joining,
-                    }
+    fn state_sync(&self) -> StackState {
+        match self.status_json() {
+            Some(json) => {
+                let backend = json
+                    .get("BackendState")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("NoState");
+                match backend {
+                    "Running" => StackState::Joined,
+                    "Starting" => StackState::Joining,
+                    "NeedsLogin" | "NeedsMachineAuth" => StackState::NeedsAuth,
+                    _ => StackState::Joining,
                 }
-                None => StackState::Error("status unavailable".to_string()),
             }
-        })
+            None => StackState::Error("status unavailable".to_string()),
+        }
     }
 
-    fn self_addrs(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<IpAddr>> + Send + '_>> {
-        Box::pin(async move {
-            self.get_ips()
-                .into_iter()
-                .filter_map(|s| s.parse().ok())
-                .collect()
-        })
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        self.get_ips()
+            .into_iter()
+            .filter_map(|s| s.parse().ok())
+            .collect()
     }
 
-    fn peers(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<OverlayPeer>> + Send + '_>> {
-        Box::pin(async move {
-            let json = match self.status_json() {
-                Some(j) => j,
-                None => return Vec::new(),
-            };
-            let peer_map = match json.get("Peer").and_then(|v| v.as_object()) {
-                Some(m) => m,
-                None => return Vec::new(),
-            };
-            let mut result = Vec::new();
-            for (_key, peer) in peer_map {
-                let name = peer
-                    .get("HostName")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| peer.get("DNSName").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .trim_end_matches('.')
-                    .to_string();
-                let addr = peer
-                    .get("TailscaleIPs")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let online = peer
-                    .get("Online")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                result.push(OverlayPeer {
-                    name,
-                    address: addr,
-                    presence: if online { "online" } else { "offline" }.to_string(),
-                });
-            }
-            result
-        })
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        let json = match self.status_json() {
+            Some(j) => j,
+            None => return Vec::new(),
+        };
+        let peer_map = match json.get("Peer").and_then(|v| v.as_object()) {
+            Some(m) => m,
+            None => return Vec::new(),
+        };
+        let mut result = Vec::new();
+        for (_key, peer) in peer_map {
+            let name = peer
+                .get("HostName")
+                .and_then(|v| v.as_str())
+                .or_else(|| peer.get("DNSName").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_string();
+            let addr = peer
+                .get("TailscaleIPs")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let online = peer
+                .get("Online")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            result.push(OverlayPeer {
+                name,
+                address: addr,
+                presence: if online { "online" } else { "offline" }.to_string(),
+            });
+        }
+        result
     }
 
     fn dial(

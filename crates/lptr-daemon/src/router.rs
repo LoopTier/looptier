@@ -1058,25 +1058,54 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             })
         }
         crate::network::NetworkType::Tailscale => {
+            // Query the live stack for IPs and state.
+            let (ips, state_word) = if let Ok(stacks) = daemon.network_stacks().lock() {
+                if let Some(stack) = stacks.get(&profile.id) {
+                    let addrs: Vec<String> = stack
+                        .self_addrs_sync()
+                        .iter()
+                        .map(|a| a.to_string())
+                        .collect();
+                    let st = stack.state_sync().to_string();
+                    (addrs, st)
+                } else {
+                    (Vec::new(), profile.state.to_string())
+                }
+            } else {
+                (Vec::new(), profile.state.to_string())
+            };
             lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
                 network_type: "tailscale".to_string(),
-                state: profile.state.to_string(),
-                ips: profile
-                    .self_addr
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-                    .unwrap_or_default(),
+                state: state_word.clone(),
+                ips,
                 tailnet_name: String::new(),
-                auth_state: profile.state.to_string(),
+                auth_state: state_word,
                 endpoint_variant: "embedded".to_string(),
             })
         }
         crate::network::NetworkType::Easytier => {
+            let (virtual_ipv4, state_word) = if let Ok(stacks) = daemon.network_stacks().lock() {
+                if let Some(stack) = stacks.get(&profile.id) {
+                    let addrs = stack.self_addrs_sync();
+                    let ip = addrs.first().map(|a| a.to_string()).unwrap_or_default();
+                    let st = stack.state_sync().to_string();
+                    (ip, st)
+                } else {
+                    (
+                        profile.self_addr.clone().unwrap_or_default(),
+                        profile.state.to_string(),
+                    )
+                }
+            } else {
+                (
+                    profile.self_addr.clone().unwrap_or_default(),
+                    profile.state.to_string(),
+                )
+            };
             lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
                 network_type: "easytier".to_string(),
-                state: profile.state.to_string(),
-                virtual_ipv4: profile.self_addr.clone().unwrap_or_default(),
+                state: state_word,
+                virtual_ipv4,
                 hostname: String::new(),
                 network_name: String::new(),
                 node_version: String::new(),
@@ -1133,10 +1162,20 @@ fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(IpcError::simple(ERR_PEERS_LOCAL, "error-peers-local"));
     }
 
-    // The peer query uses the stack's sync path. The async BoxFut
-    // returned by the stack is polled to completion inline. This is
-    // safe because the stack methods do not perform blocking I/O.
-    let result = lptr_ipc::NetworkPeersResult { peers: Vec::new() };
+    // Query the embedded stack for peers (sync path).
+    let mut peer_rows = Vec::new();
+    if let Ok(stacks) = daemon.network_stacks().lock()
+        && let Some(stack) = stacks.get(&profile.id)
+    {
+        for p in stack.peers_sync() {
+            peer_rows.push(lptr_ipc::NetworkPeerRow {
+                name: p.name,
+                address: p.address,
+                presence: p.presence,
+            });
+        }
+    }
+    let result = lptr_ipc::NetworkPeersResult { peers: peer_rows };
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),

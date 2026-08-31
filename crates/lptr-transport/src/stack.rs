@@ -44,20 +44,36 @@ pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> +
 /// The result type for connection operations.
 pub type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
 
+impl std::fmt::Display for StackState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Joined => write!(f, "joined"),
+            Self::Joining => write!(f, "joining"),
+            Self::WaitingForApproval => write!(f, "waiting-for-approval"),
+            Self::NeedsAuth => write!(f, "needs-auth"),
+            Self::Connecting => write!(f, "connecting"),
+            Self::Error(msg) => write!(f, "error: {msg}"),
+        }
+    }
+}
+
 /// The common interface for embedded network stacks.
 ///
 /// Each stack instance is created by the `network add` flow and lives
 /// for the lifetime of the service. The trait is dyn-compatible so the
 /// registry can hold heterogeneous stacks.
+///
+/// The `_sync` methods are non-blocking queries used by synchronous IPC
+/// handlers. The async methods are for the data-plane (dial, listen).
 pub trait NetworkStack: Send + Sync {
-    /// Return the current state of the stack.
-    fn state(&self) -> BoxFut<'_, StackState>;
+    /// Return the current state (sync, non-blocking).
+    fn state_sync(&self) -> StackState;
 
-    /// Return the overlay IP addresses assigned to this node.
-    fn self_addrs(&self) -> BoxFut<'_, Vec<IpAddr>>;
+    /// Return the overlay IP addresses (sync, non-blocking).
+    fn self_addrs_sync(&self) -> Vec<IpAddr>;
 
-    /// Return the overlay peers.
-    fn peers(&self) -> BoxFut<'_, Vec<OverlayPeer>>;
+    /// Return the overlay peers (sync, non-blocking).
+    fn peers_sync(&self) -> Vec<OverlayPeer>;
 
     /// Dial a peer address through the overlay and return a byte stream.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult>;
