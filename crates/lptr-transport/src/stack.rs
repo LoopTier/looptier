@@ -39,10 +39,10 @@ pub enum StackState {
 
 /// A boxed future that is Send and tied to the lifetime of the
 /// receiver.
-type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// The result type for connection operations.
-type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
+pub type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
 
 /// The common interface for embedded network stacks.
 ///
