@@ -97,6 +97,33 @@ error-internal = lỗi nội bộ: { $detail }
 error-handshake = lỗi bắt tay: { $detail }
 error-invalid-params = tham số lệnh không hợp lệ
 
+# -- Network output --
+header-state = STATE
+header-peer-name = NAME
+header-presence = PRESENCE
+label-state = State
+label-type = Type
+label-interface-type = Interface type
+label-interface-name = Interface name
+label-local-ip = Local IP
+label-discovery = Discovery
+label-permission = Permission
+label-settings-path = Settings
+label-ips = IPs
+label-tailnet = Tailnet
+label-auth-state = Auth state
+label-virtual-ip = Virtual IP
+label-hostname = Hostname
+label-network-name = Network name
+label-version = Version
+msg-no-network-peers = no network peers
+msg-network-added = added "{ $name }" ({ $state })
+error-unknown-network-name = unknown network "{ $name }"; known profiles: { $known }
+error-peers-local = `network peers` does not apply to local. Use `point discover` instead.
+error-secret-empty = the secret is empty; pipe it to stdin
+error-duplicate-name = a profile named "{ $name }" already exists
+error-join-failed = join failed: { $detail }
+
 # -- SAS emoji names (64 entries, protocol v1) --
 emoji-00 = chó
 emoji-01 = mèo

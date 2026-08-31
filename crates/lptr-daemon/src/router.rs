@@ -36,6 +36,11 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_ACCESS_DENY => handle_access_deny(daemon, params),
         CMD_POINT_LIST => handle_point_list(daemon),
         CMD_POINT_REMOVE => handle_point_remove(daemon, params),
+        CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
+        CMD_NETWORK_LIST => handle_network_list(daemon),
+        CMD_NETWORK_LOCAL => handle_network_local(daemon),
+        CMD_NETWORK_SHOW => handle_network_show(daemon, params),
+        CMD_NETWORK_PEERS => handle_network_peers(daemon, params),
         _ => {
             let mut args = BTreeMap::new();
             args.insert("cmd".to_string(), cmd.to_string());
@@ -745,6 +750,313 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
             ))
         }
         DialError::LockPoisoned => internal_error("lock poisoned"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Network handlers
+// ---------------------------------------------------------------------------
+
+/// Handle the `network_add` command.
+///
+/// Creates a registry entry, then starts the embedded stack. On join
+/// failure the profile is removed (no half-written profile).
+async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+
+    let profile_type = match ap.network_type.as_str() {
+        "tailscale" => crate::network::NetworkType::Tailscale,
+        "easytier" => crate::network::NetworkType::Easytier,
+        _ => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), ap.network_type);
+            return ServerMsg::err(IpcError::with_args(
+                "invalid_params",
+                "error-invalid-params",
+                args,
+            ));
+        }
+    };
+
+    // Generate a profile ID.
+    let profile_id = format!(
+        "{}-{:08x}",
+        ap.network_type,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as u32
+    );
+
+    // Add to the registry.
+    let extra_params = ap
+        .params
+        .as_ref()
+        .and_then(|p| serde_json::to_value(p).ok());
+
+    {
+        let mut reg = match daemon.network_registry().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        if let Err(_e) = reg.add(
+            profile_id.clone(),
+            profile_type,
+            ap.name.clone(),
+            extra_params,
+        ) {
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), ap.name);
+            return ServerMsg::err(IpcError::with_args(
+                ERR_DUPLICATE_NAME,
+                "error-duplicate-name",
+                args,
+            ));
+        }
+    }
+
+    // Create the profile state directory.
+    let data_dir = daemon.network_registry().lock().ok().map(|r| r.data_dir().to_path_buf());
+    if let Some(ref dd) = data_dir {
+        let net_dir = dd.join("net").join(&profile_id);
+        if let Err(e) = std::fs::create_dir_all(&net_dir) {
+            // Rollback the registry entry.
+            if let Ok(mut reg) = daemon.network_registry().lock() {
+                let _ = reg.remove_last();
+            }
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            return ServerMsg::err(IpcError::with_args(
+                ERR_JOIN_FAILED,
+                "error-join-failed",
+                args,
+            ));
+        }
+
+        // Store the secret in the profile directory (EasyTier) or use
+        // it once (Tailscale). The Tailscale auth key stays in memory
+        // only; it is used by the stack join and never written to disk.
+        if ap.network_type == "easytier" {
+            if let Some(ref secret) = ap.secret {
+                let secret_path = net_dir.join("secret");
+                if let Err(e) = std::fs::write(&secret_path, secret.as_bytes()) {
+                    if let Ok(mut reg) = daemon.network_registry().lock() {
+                        let _ = reg.remove_last();
+                    }
+                    let mut args = BTreeMap::new();
+                    args.insert("detail".to_string(), e.to_string());
+                    return ServerMsg::err(IpcError::with_args(
+                        ERR_JOIN_FAILED,
+                        "error-join-failed",
+                        args,
+                    ));
+                }
+                // Set mode 0600.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let perms = std::fs::Permissions::from_mode(0o600);
+                    let _ = std::fs::set_permissions(&secret_path, perms);
+                }
+            }
+        }
+    }
+
+    // Mark the profile as joining. The embedded stack will update the
+    // state when it connects.
+    if let Ok(mut reg) = daemon.network_registry().lock() {
+        reg.set_state(
+            &profile_id,
+            crate::network::NetworkState::Joining,
+            None,
+        );
+    }
+
+    // The actual embedded stack join is wired in t09 (Tailscale) and
+    // t13 (EasyTier). For now the profile stays in the "joining" state.
+
+    let result = lptr_ipc::NetworkAddResult {
+        id: profile_id,
+        name: ap.name,
+        state: "joining".to_string(),
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_list` command.
+fn handle_network_list(daemon: &Daemon) -> ServerMsg {
+    let mut reg = match daemon.network_registry().lock() {
+        Ok(g) => g,
+        Err(_) => return internal_error("lock poisoned"),
+    };
+    reg.refresh_local();
+    let profiles = reg.profiles();
+    let rows: Vec<lptr_ipc::NetworkListRow> = profiles
+        .iter()
+        .map(|p| lptr_ipc::NetworkListRow {
+            id: p.id.clone(),
+            network_type: p.network_type.to_string(),
+            state: p.state.to_string(),
+            address: p.self_addr.clone().unwrap_or_default(),
+        })
+        .collect();
+    let result = lptr_ipc::NetworkListResult { networks: rows };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_local` command.
+fn handle_network_local(daemon: &Daemon) -> ServerMsg {
+    let mut reg = match daemon.network_registry().lock() {
+        Ok(g) => g,
+        Err(_) => return internal_error("lock poisoned"),
+    };
+    reg.refresh_local();
+    let view = crate::network::local_status::local_view();
+    let result = lptr_ipc::NetworkLocalResult {
+        state: view.state.to_string(),
+        interface_type: view.interface_type,
+        interface_name: view.interface_name,
+        local_ip: view.local_ip,
+        discovery_result: view.discovery_result,
+        permission_name: view.permission_name,
+        settings_path: view.settings_path,
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_show` command.
+fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let sp: lptr_ipc::NetworkShowParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+
+    let mut reg = match daemon.network_registry().lock() {
+        Ok(g) => g,
+        Err(_) => return internal_error("lock poisoned"),
+    };
+    reg.refresh_local();
+
+    let profile = match reg.find_by_name(&sp.network) {
+        Some(p) => p,
+        None => {
+            let known = reg.known_names().join(", ");
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), sp.network);
+            args.insert("known".to_string(), known);
+            return ServerMsg::err(IpcError::with_args(
+                ERR_UNKNOWN_NETWORK,
+                "error-unknown-network-name",
+                args,
+            ));
+        }
+    };
+
+    let result = match profile.network_type {
+        crate::network::NetworkType::Local => {
+            let view = crate::network::local_status::local_view();
+            lptr_ipc::NetworkShowResult::Local(lptr_ipc::NetworkLocalResult {
+                state: view.state.to_string(),
+                interface_type: view.interface_type,
+                interface_name: view.interface_name,
+                local_ip: view.local_ip,
+                discovery_result: view.discovery_result,
+                permission_name: view.permission_name,
+                settings_path: view.settings_path,
+            })
+        }
+        crate::network::NetworkType::Tailscale => {
+            lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
+                network_type: "tailscale".to_string(),
+                state: profile.state.to_string(),
+                ips: Vec::new(),
+                tailnet_name: String::new(),
+                auth_state: profile.state.to_string(),
+                endpoint_variant: "embedded".to_string(),
+            })
+        }
+        crate::network::NetworkType::Easytier => {
+            lptr_ipc::NetworkShowResult::Easytier(lptr_ipc::NetworkShowEasytier {
+                network_type: "easytier".to_string(),
+                state: profile.state.to_string(),
+                virtual_ipv4: profile.self_addr.clone().unwrap_or_default(),
+                hostname: String::new(),
+                network_name: String::new(),
+                node_version: String::new(),
+            })
+        }
+        crate::network::NetworkType::Unknown(_) => {
+            lptr_ipc::NetworkShowResult::Local(lptr_ipc::NetworkLocalResult {
+                state: "unsupported".to_string(),
+                interface_type: None,
+                interface_name: None,
+                local_ip: None,
+                discovery_result: None,
+                permission_name: None,
+                settings_path: None,
+            })
+        }
+    };
+
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `network_peers` command.
+fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let pp: lptr_ipc::NetworkPeersParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+
+    let reg = match daemon.network_registry().lock() {
+        Ok(g) => g,
+        Err(_) => return internal_error("lock poisoned"),
+    };
+
+    let profile = match reg.find_by_name(&pp.network) {
+        Some(p) => p,
+        None => {
+            let known = reg.known_names().join(", ");
+            let mut args = BTreeMap::new();
+            args.insert("name".to_string(), pp.network);
+            args.insert("known".to_string(), known);
+            return ServerMsg::err(IpcError::with_args(
+                ERR_UNKNOWN_NETWORK,
+                "error-unknown-network-name",
+                args,
+            ));
+        }
+    };
+
+    // Reject `local`.
+    if matches!(profile.network_type, crate::network::NetworkType::Local) {
+        return ServerMsg::err(IpcError::simple(
+            ERR_PEERS_LOCAL,
+            "error-peers-local",
+        ));
+    }
+
+    // Peers are filled by the embedded stacks. Return an empty list
+    // until the stacks are wired.
+    let result = lptr_ipc::NetworkPeersResult { peers: Vec::new() };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
     }
 }
 

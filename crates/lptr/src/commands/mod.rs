@@ -1,6 +1,7 @@
 //! CLI command handlers.
 
 pub mod access;
+pub mod network;
 pub mod pair;
 pub mod point_discover;
 pub mod point_list;

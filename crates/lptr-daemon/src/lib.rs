@@ -350,6 +350,8 @@ pub struct Daemon {
     discovery_cache: Arc<Mutex<lptr_transport::dnssd::DiscoveryCache>>,
     /// Command-channel senders for live session tasks, keyed by peer.
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    /// The network registry.
+    network_registry: Arc<Mutex<network::registry::Registry>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -393,7 +395,8 @@ impl Daemon {
         let identity = store.load_or_create(hostname)?;
 
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
-        let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir)));
+        let failure_counter =
+            Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
             identity.device_id().clone(),
             Arc::clone(&trust_store),
@@ -402,6 +405,10 @@ impl Daemon {
 
         let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
             identity.device_id().clone(),
+        )));
+
+        let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
+            data_dir,
         )));
 
         Ok(Self {
@@ -414,6 +421,7 @@ impl Daemon {
             outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
+            network_registry,
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
         })
@@ -429,7 +437,8 @@ impl Daemon {
         match store.load()? {
             Some(identity) => {
                 let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
-                let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir)));
+                let failure_counter =
+                    Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
                 let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
                     identity.device_id().clone(),
                     Arc::clone(&trust_store),
@@ -437,6 +446,9 @@ impl Daemon {
                 )));
                 let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
                     identity.device_id().clone(),
+                )));
+                let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
+                    data_dir,
                 )));
                 Ok(Some(Self {
                     identity,
@@ -450,6 +462,7 @@ impl Daemon {
                         lptr_transport::dnssd::DiscoveryCache::new(),
                     )),
                     session_channels: Arc::new(Mutex::new(HashMap::new())),
+                    network_registry,
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                 }))
@@ -508,6 +521,11 @@ impl Daemon {
     /// Return the time the service started.
     pub fn started_at(&self) -> Instant {
         self.started_at
+    }
+
+    /// Return the network registry.
+    pub fn network_registry(&self) -> &Arc<Mutex<network::registry::Registry>> {
+        &self.network_registry
     }
 
     /// Return the advertising state handle.

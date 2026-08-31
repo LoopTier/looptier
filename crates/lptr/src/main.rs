@@ -47,11 +47,76 @@ enum Command {
         #[command(subcommand)]
         action: AccessAction,
     },
+    /// Network profile operations.
+    Network {
+        #[command(subcommand)]
+        action: NetworkAction,
+    },
     /// Show the status overview.
     Status {
         /// Print the output as JSON.
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkAction {
+    /// List all network profiles.
+    List,
+    /// Show the local network status.
+    Local,
+    /// Show one network profile detail.
+    Show {
+        /// The network name.
+        network: String,
+    },
+    /// List the overlay peers of a network profile.
+    Peers {
+        /// The network name.
+        network: String,
+    },
+    /// Add a network profile.
+    Add {
+        #[command(subcommand)]
+        kind: NetworkAddKind,
+    },
+}
+
+#[derive(Subcommand)]
+enum NetworkAddKind {
+    /// Add a Tailscale profile.
+    Tailscale {
+        /// Display name for the profile.
+        #[arg(long)]
+        name: String,
+        /// Read the auth key from stdin.
+        #[arg(long)]
+        auth_key_stdin: bool,
+        /// The control server URL.
+        #[arg(long)]
+        control_server: String,
+        /// Override the node hostname.
+        #[arg(long)]
+        hostname: Option<String>,
+    },
+    /// Add an EasyTier profile.
+    Easytier {
+        /// Display name for the profile.
+        #[arg(long)]
+        name: String,
+        /// The EasyTier network ID.
+        #[arg(long)]
+        network_id: String,
+        /// Read the network secret from stdin.
+        #[arg(long)]
+        secret_stdin: bool,
+        /// A peer URL to connect to.
+        #[arg(long)]
+        peer: Option<String>,
+        /// The virtual address: "auto" or a CIDR.
+        #[arg(long, default_value = "auto")]
+        address: String,
     },
 }
 
@@ -145,6 +210,51 @@ fn main() {
         Command::Service { action } => match action {
             ServiceAction::Run => cmd_service_run(&cat, &data_dir),
             ServiceAction::Status => cmd_service_status(&cat, &data_dir),
+        },
+        Command::Network { action } => match action {
+            NetworkAction::List => cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LIST, |body| {
+                let result: NetworkListResult = decode_body(body)?;
+                commands::network::print_network_list(&cat, &result);
+                Ok(())
+            }),
+            NetworkAction::Local => {
+                cmd_ipc_simple(&cat, &data_dir, CMD_NETWORK_LOCAL, |body| {
+                    let result: NetworkLocalResult = decode_body(body)?;
+                    commands::network::print_network_local(&cat, &result);
+                    Ok(())
+                })
+            }
+            NetworkAction::Show { network } => {
+                let params =
+                    encode_body(&NetworkShowParams { network }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_NETWORK_SHOW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: NetworkShowResult = decode_body(body)?;
+                        commands::network::print_network_show(&cat, &result);
+                        Ok(())
+                    },
+                )
+            }
+            NetworkAction::Peers { network } => {
+                let params =
+                    encode_body(&NetworkPeersParams { network }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_NETWORK_PEERS,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: NetworkPeersResult = decode_body(body)?;
+                        commands::network::print_network_peers(&cat, &result);
+                        Ok(())
+                    },
+                )
+            }
+            NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
         },
         Command::Status { json } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {
@@ -942,5 +1052,84 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
                 cat.error_unexpected_reply(),
             ))),
         }
+    })
+}
+
+/// `lptr network add tailscale|easytier`: read the secret from stdin,
+/// send `network_add` over IPC.
+fn cmd_network_add(cat: &Catalog, data_dir: &Path, kind: NetworkAddKind) -> Result<(), CliError> {
+    use lptr_ipc::{NetworkAddExtraParams, NetworkAddParams, NetworkAddResult};
+
+    // Build the params from the CLI arguments.
+    let (network_type, name, read_stdin, extra) = match &kind {
+        NetworkAddKind::Tailscale {
+            name,
+            auth_key_stdin,
+            control_server,
+            hostname,
+        } => (
+            "tailscale".to_string(),
+            name.clone(),
+            *auth_key_stdin,
+            NetworkAddExtraParams {
+                control_server: Some(control_server.clone()),
+                hostname: hostname.clone(),
+                network_id: None,
+                peer: None,
+                address: None,
+            },
+        ),
+        NetworkAddKind::Easytier {
+            name,
+            network_id,
+            secret_stdin,
+            peer,
+            address,
+        } => (
+            "easytier".to_string(),
+            name.clone(),
+            *secret_stdin,
+            NetworkAddExtraParams {
+                control_server: None,
+                hostname: None,
+                network_id: Some(network_id.clone()),
+                peer: peer.clone(),
+                address: Some(address.clone()),
+            },
+        ),
+    };
+
+    // Read the secret from stdin when requested.
+    let secret = if read_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(|e| CliError::Client(ClientError::Io(e)))?;
+        let trimmed = buf.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(CliError::Client(ClientError::Protocol(
+                cat.get("error-secret-empty"),
+            )));
+        }
+        // Wrap in Zeroizing so the heap copy is wiped.
+        Some(Zeroizing::new(trimmed))
+    } else {
+        None
+    };
+
+    let add_params = NetworkAddParams {
+        network_type,
+        name,
+        secret: secret.as_deref().map(|s| s.to_string()),
+        params: Some(extra),
+    };
+
+    let params = lptr_ipc::encode_body(&add_params)
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+
+    cmd_ipc_with_params(cat, data_dir, CMD_NETWORK_ADD, &params, |body| {
+        let result: NetworkAddResult = decode_body(body)?;
+        commands::network::print_network_add(cat, &result);
+        Ok(())
     })
 }

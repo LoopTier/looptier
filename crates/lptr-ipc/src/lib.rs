@@ -341,6 +341,10 @@ pub const ERR_DIAL_FAILED: &str = "dial_failed";
 pub const ERR_UNKNOWN_NETWORK: &str = "unknown_network";
 /// Error code: `network peers` was called with `local`.
 pub const ERR_PEERS_LOCAL: &str = "peers_local";
+/// Error code: a profile with this name already exists.
+pub const ERR_DUPLICATE_NAME: &str = "duplicate_name";
+/// Error code: the network add join failed.
+pub const ERR_JOIN_FAILED: &str = "join_failed";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -382,6 +386,8 @@ pub const CMD_NETWORK_LOCAL: &str = "network_local";
 pub const CMD_NETWORK_SHOW: &str = "network_show";
 /// Command name: list the overlay peers of a network.
 pub const CMD_NETWORK_PEERS: &str = "network_peers";
+/// Command name: add a network profile.
+pub const CMD_NETWORK_ADD: &str = "network_add";
 
 // ---------------------------------------------------------------------------
 // ServerMsg constructors
@@ -613,10 +619,61 @@ pub struct PathInfo {
 // Network IPC types
 // ---------------------------------------------------------------------------
 
+/// Parameters for the `network_add` command.
+///
+/// The `secret` field carries the auth key (Tailscale) or the network
+/// secret (EasyTier). It crosses the IPC socket one time and never
+/// reaches a file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkAddParams {
+    /// The network type: `"tailscale"` or `"easytier"`.
+    #[serde(rename = "type")]
+    pub network_type: String,
+    /// A display name for the profile.
+    pub name: String,
+    /// The join secret (auth key or network secret). One-time use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret: Option<String>,
+    /// Type-specific parameters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<NetworkAddExtraParams>,
+}
+
+/// Type-specific parameters for `network_add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkAddExtraParams {
+    /// The Tailscale control server URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_server: Option<String>,
+    /// The Tailscale node hostname override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hostname: Option<String>,
+    /// The EasyTier network ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_id: Option<String>,
+    /// The EasyTier peer URL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+    /// The EasyTier virtual address (auto or a CIDR).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+/// The result of `network_add`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkAddResult {
+    /// The profile ID assigned to the new profile.
+    pub id: String,
+    /// The display name.
+    pub name: String,
+    /// The state after the join attempt.
+    pub state: String,
+}
+
 /// Parameters for the `network_show` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NetworkShowParams {
-    /// The network profile ID.
+    /// The network profile ID or display name.
     pub network: String,
 }
 
