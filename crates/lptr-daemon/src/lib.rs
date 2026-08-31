@@ -5,6 +5,7 @@
 //! requests over a Unix domain socket.
 
 pub mod ipc_server;
+pub mod network;
 pub mod router;
 
 use lptr_identity::DeviceId;

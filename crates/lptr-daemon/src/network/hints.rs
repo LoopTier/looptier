@@ -1,0 +1,173 @@
+//! Address hint store (`paths.json`).
+//!
+//! Per paired Device, per profile, the last working overlay address and
+//! port with a timestamp. Hints are routing data, not trust data. They
+//! never enter `trust.json`. The file is mode 0600.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+/// The on-disk schema for the hint store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HintFile {
+    /// Schema version (must be 1).
+    pub v: u32,
+    /// Hints keyed by Device ID, then by profile ID.
+    pub hints: HashMap<String, HashMap<String, AddressHint>>,
+}
+
+/// One address hint.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddressHint {
+    /// The overlay address.
+    pub address: String,
+    /// The port.
+    pub port: u16,
+    /// The last successful use time (UTC Unix timestamp).
+    pub last_success_utc: u64,
+}
+
+/// The runtime hint store.
+pub struct HintStore {
+    path: PathBuf,
+    data: HintFile,
+}
+
+impl HintStore {
+    /// Load or create the hint store at `<data-dir>/paths.json`.
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join("paths.json");
+        let data = if path.exists() {
+            match std::fs::read_to_string(&path) {
+                Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| HintFile {
+                    v: 1,
+                    hints: HashMap::new(),
+                }),
+                Err(_) => HintFile {
+                    v: 1,
+                    hints: HashMap::new(),
+                },
+            }
+        } else {
+            HintFile {
+                v: 1,
+                hints: HashMap::new(),
+            }
+        };
+        Self { path, data }
+    }
+
+    /// Get the hint for a device on a network profile.
+    pub fn get(&self, device_id: &str, profile_id: &str) -> Option<&AddressHint> {
+        self.data
+            .hints
+            .get(device_id)
+            .and_then(|m| m.get(profile_id))
+    }
+
+    /// Update a hint (insert or refresh).
+    pub fn put(
+        &mut self,
+        device_id: &str,
+        profile_id: &str,
+        address: &str,
+        port: u16,
+        timestamp_utc: u64,
+    ) {
+        let hint = AddressHint {
+            address: address.to_string(),
+            port,
+            last_success_utc: timestamp_utc,
+        };
+        self.data
+            .hints
+            .entry(device_id.to_string())
+            .or_default()
+            .insert(profile_id.to_string(), hint);
+    }
+
+    /// Save the hint store to disk with mode 0600.
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        let content = serde_json::to_string_pretty(&self.data)?;
+        std::fs::write(&self.path, &content)?;
+        // Set permissions to 0600.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perms = std::fs::Permissions::from_mode(0o600);
+            std::fs::set_permissions(&self.path, perms)?;
+        }
+        Ok(())
+    }
+
+    /// Return all hints for a device, ordered by most recent first.
+    pub fn hints_for_device(&self, device_id: &str) -> Vec<(&str, &AddressHint)> {
+        match self.data.hints.get(device_id) {
+            Some(map) => {
+                let mut entries: Vec<(&str, &AddressHint)> =
+                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+                entries.sort_by(|a, b| b.1.last_success_utc.cmp(&a.1.last_success_utc));
+                entries
+            }
+            None => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_missing_file_creates_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = HintStore::load(tmp.path());
+        assert!(store.data.hints.is_empty());
+    }
+
+    #[test]
+    fn put_and_get() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
+        let hint = store.get("device-abc", "tailscale").unwrap();
+        assert_eq!(hint.address, "100.64.0.1");
+        assert_eq!(hint.port, 47100);
+        assert_eq!(hint.last_success_utc, 1000);
+    }
+
+    #[test]
+    fn save_and_reload() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
+        store.save().unwrap();
+
+        // Check file permissions on unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(tmp.path().join("paths.json")).unwrap();
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "paths.json must be mode 0600");
+        }
+
+        let store2 = HintStore::load(tmp.path());
+        let hint = store2.get("device-abc", "tailscale").unwrap();
+        assert_eq!(hint.address, "100.64.0.1");
+    }
+
+    #[test]
+    fn hints_for_device_ordered() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
+        store.put("device-abc", "easytier", "10.0.0.1", 47100, 2000);
+        let hints = store.hints_for_device("device-abc");
+        assert_eq!(hints.len(), 2);
+        // Most recent first.
+        assert_eq!(hints[0].0, "easytier");
+        assert_eq!(hints[1].0, "tailscale");
+    }
+}

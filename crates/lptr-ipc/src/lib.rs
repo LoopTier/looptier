@@ -337,6 +337,10 @@ pub const ERR_VERSION_MISMATCH: &str = "version_mismatch";
 pub const ERR_UNKNOWN_COMMAND: &str = "unknown_command";
 /// Error code: the outbound dial to the peer failed.
 pub const ERR_DIAL_FAILED: &str = "dial_failed";
+/// Error code: the network name is not in the registry.
+pub const ERR_UNKNOWN_NETWORK: &str = "unknown_network";
+/// Error code: `network peers` was called with `local`.
+pub const ERR_PEERS_LOCAL: &str = "peers_local";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -370,6 +374,14 @@ pub const CMD_ACCESS_DENY: &str = "access_deny";
 pub const CMD_POINT_LIST: &str = "point_list";
 /// Command name: remove a paired Point.
 pub const CMD_POINT_REMOVE: &str = "point_remove";
+/// Command name: list all network profiles.
+pub const CMD_NETWORK_LIST: &str = "network_list";
+/// Command name: show the local network status.
+pub const CMD_NETWORK_LOCAL: &str = "network_local";
+/// Command name: show one network profile detail.
+pub const CMD_NETWORK_SHOW: &str = "network_show";
+/// Command name: list the overlay peers of a network.
+pub const CMD_NETWORK_PEERS: &str = "network_peers";
 
 // ---------------------------------------------------------------------------
 // ServerMsg constructors
@@ -595,6 +607,136 @@ pub struct PathInfo {
     pub latency_us: Option<u64>,
     /// Whether this is the currently active path.
     pub active: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Network IPC types
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `network_show` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkShowParams {
+    /// The network profile ID.
+    pub network: String,
+}
+
+/// Parameters for the `network_peers` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkPeersParams {
+    /// The network profile ID.
+    pub network: String,
+}
+
+/// One row in the `network list` result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkListRow {
+    /// The profile ID.
+    pub id: String,
+    /// The network type.
+    pub network_type: String,
+    /// The state word.
+    pub state: String,
+    /// The own address on this network, if available.
+    pub address: String,
+}
+
+/// The result of `network_list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkListResult {
+    /// The network profiles.
+    pub networks: Vec<NetworkListRow>,
+}
+
+/// The result of `network_local`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkLocalResult {
+    /// The state word.
+    pub state: String,
+    /// The interface type (e.g. "Wi-Fi", "Ethernet").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_type: Option<String>,
+    /// The interface name (e.g. "en0", "eth0").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_name: Option<String>,
+    /// The local IP address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_ip: Option<String>,
+    /// The discovery result text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovery_result: Option<String>,
+    /// The permission name (macOS, when state is "permission-off").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_name: Option<String>,
+    /// The system settings path (macOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_path: Option<String>,
+}
+
+/// The result of `network_show` for a Tailscale profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkShowTailscale {
+    /// The network type.
+    pub network_type: String,
+    /// The state word.
+    pub state: String,
+    /// The Tailscale IP addresses.
+    pub ips: Vec<String>,
+    /// The tailnet name.
+    pub tailnet_name: String,
+    /// The authentication state.
+    pub auth_state: String,
+    /// The endpoint variant used for detection.
+    pub endpoint_variant: String,
+}
+
+/// The result of `network_show` for an EasyTier profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkShowEasytier {
+    /// The network type.
+    pub network_type: String,
+    /// The state word.
+    pub state: String,
+    /// The virtual IPv4 address.
+    pub virtual_ipv4: String,
+    /// The hostname.
+    pub hostname: String,
+    /// The network name.
+    pub network_name: String,
+    /// The node version.
+    pub node_version: String,
+}
+
+/// The result of `network_show`. The variant depends on the network type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind")]
+pub enum NetworkShowResult {
+    /// The local network view.
+    #[serde(rename = "local")]
+    Local(NetworkLocalResult),
+    /// The Tailscale detail.
+    #[serde(rename = "tailscale")]
+    Tailscale(NetworkShowTailscale),
+    /// The EasyTier detail.
+    #[serde(rename = "easytier")]
+    Easytier(NetworkShowEasytier),
+}
+
+/// One overlay peer in the `network_peers` result.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkPeerRow {
+    /// The peer name or hostname.
+    pub name: String,
+    /// The overlay address.
+    pub address: String,
+    /// A presence hint word.
+    pub presence: String,
+}
+
+/// The result of `network_peers`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NetworkPeersResult {
+    /// The overlay peers.
+    pub peers: Vec<NetworkPeerRow>,
 }
 
 // ---------------------------------------------------------------------------
