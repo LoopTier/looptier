@@ -1,12 +1,12 @@
-//! Network registry: merge built-in Local, file entries, and detected profiles.
+//! Network registry: the built-in Local profile and configured overlay
+//! profiles from `networks.json`.
 //!
-//! The registry file is `<data-dir>/networks.json`. This iteration reads it
-//! and never writes it. An entry with an unknown type stays in the file and
-//! renders with the state `unsupported`.
+//! The registry file is `<data-dir>/networks.json`. `network add` writes
+//! it. An entry with an unknown type stays in the file and renders with
+//! the state `unsupported`.
 
 use super::{
-    NetworkAdapter, NetworkDetail, NetworkProfile, NetworkState, NetworkType, PeerEntry,
-    ProfileOrigin,
+    NetworkDetail, NetworkProfile, NetworkState, NetworkType, ProfileOrigin, local_status,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,9 @@ pub struct FileProfile {
     pub display_name: String,
     /// The origin of the entry.
     pub origin: ProfileOrigin,
+    /// Configuration parameters (type-specific, no secrets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params: Option<serde_json::Value>,
 }
 
 /// Read the registry file from the data directory.
@@ -44,69 +47,47 @@ pub fn read_registry_file(data_dir: &Path) -> Result<Vec<FileProfile>, std::io::
         return Ok(Vec::new());
     }
     let content = std::fs::read_to_string(&path)?;
-    let registry: RegistryFile =
-        serde_json::from_str(&content).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let registry: RegistryFile = serde_json::from_str(&content)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     Ok(registry.profiles)
+}
+
+/// Write the registry file to the data directory.
+fn write_registry_file(data_dir: &Path, profiles: &[FileProfile]) -> Result<(), std::io::Error> {
+    let file = RegistryFile {
+        v: 1,
+        profiles: profiles.to_vec(),
+    };
+    let content = serde_json::to_string_pretty(&file)?;
+    std::fs::write(data_dir.join("networks.json"), content)
 }
 
 /// The runtime network registry.
 ///
-/// Holds the merged set of profiles: built-in Local, file entries, and
-/// detected runtime entries. Call [`Registry::refresh`] to update the
-/// detected entries.
+/// Holds the merged set of profiles: built-in Local and file entries.
 pub struct Registry {
     data_dir: PathBuf,
     /// The built-in Local profile (always present).
     local: NetworkProfile,
     /// Profiles loaded from the registry file.
-    file_profiles: Vec<NetworkProfile>,
-    /// The Tailscale adapter (if the platform supports it).
-    tailscale_adapter: Option<Box<dyn NetworkAdapter>>,
-    /// The EasyTier adapter.
-    easytier_adapter: Option<Box<dyn NetworkAdapter>>,
-    /// The last detected Tailscale profile.
-    tailscale_profile: Option<NetworkProfile>,
-    /// The last detected EasyTier profile.
-    easytier_profile: Option<NetworkProfile>,
+    file_profiles: Vec<FileProfile>,
+    /// Runtime states for configured profiles, keyed by profile ID.
+    runtime_states: std::collections::HashMap<String, (NetworkState, Option<String>)>,
 }
 
 impl Registry {
     /// Create a new registry for the given data directory.
     ///
-    /// Loads file entries and creates the built-in Local profile. Call
-    /// [`refresh`](Self::refresh) to detect running daemons.
-    pub fn new(
-        data_dir: PathBuf,
-        tailscale: Option<Box<dyn NetworkAdapter>>,
-        easytier: Option<Box<dyn NetworkAdapter>>,
-    ) -> Self {
-        let file_profiles = read_registry_file(&data_dir)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|fp| {
-                let state = match &fp.profile_type {
-                    NetworkType::Local
-                    | NetworkType::Tailscale
-                    | NetworkType::Easytier => NetworkState::Stopped,
-                    NetworkType::Unknown(_) => NetworkState::Unsupported,
-                };
-                NetworkProfile {
-                    id: fp.id,
-                    network_type: fp.profile_type,
-                    display_name: fp.display_name,
-                    origin: fp.origin,
-                    state,
-                    self_addr: None,
-                }
-            })
-            .collect();
+    /// Loads file entries and creates the built-in Local profile.
+    pub fn new(data_dir: PathBuf) -> Self {
+        let file_profiles = read_registry_file(&data_dir).unwrap_or_default();
 
         let local = NetworkProfile {
             id: "local".to_string(),
             network_type: NetworkType::Local,
             display_name: "Local".to_string(),
             origin: ProfileOrigin::Builtin,
-            state: NetworkState::Running,
+            state: NetworkState::NoInterface,
             self_addr: None,
         };
 
@@ -114,103 +95,158 @@ impl Registry {
             data_dir,
             local,
             file_profiles,
-            tailscale_adapter: tailscale,
-            easytier_adapter: easytier,
-            tailscale_profile: None,
-            easytier_profile: None,
+            runtime_states: std::collections::HashMap::new(),
         }
     }
 
-    /// Refresh the detected profiles by querying the adapters.
-    pub async fn refresh(&mut self) {
-        if let Some(adapter) = &self.tailscale_adapter {
-            self.tailscale_profile = adapter.detect().await;
+    /// Refresh the Local profile address.
+    pub fn refresh_local(&mut self) {
+        let ip = local_status::primary_ip();
+        if ip.is_some() {
+            let (iface_type, _) = local_status::detect_interface();
+            self.local.state = match iface_type.as_deref() {
+                Some("Wi-Fi") => NetworkState::Wifi,
+                Some("Ethernet") => NetworkState::Ethernet,
+                _ => NetworkState::NoPointNearby,
+            };
+        } else {
+            self.local.state = NetworkState::NoInterface;
         }
-        if let Some(adapter) = &self.easytier_adapter {
-            self.easytier_profile = adapter.detect().await;
+        self.local.self_addr = ip;
+    }
+
+    /// Add a new profile to the registry and save.
+    ///
+    /// Returns an error when a profile with the same display name exists.
+    pub fn add(
+        &mut self,
+        id: String,
+        network_type: NetworkType,
+        display_name: String,
+        params: Option<serde_json::Value>,
+    ) -> Result<(), RegistryError> {
+        // Check for duplicate name.
+        if self.file_profiles.iter().any(|fp| fp.display_name == display_name) {
+            return Err(RegistryError::DuplicateName(display_name));
         }
-        // Update the local address.
-        self.local.self_addr = local_status::primary_ip();
+        if display_name.eq_ignore_ascii_case("local") {
+            return Err(RegistryError::DuplicateName(display_name));
+        }
+
+        let entry = FileProfile {
+            id,
+            profile_type: network_type,
+            display_name,
+            origin: ProfileOrigin::Configured,
+            params,
+        };
+        self.file_profiles.push(entry);
+        write_registry_file(&self.data_dir, &self.file_profiles)?;
+        Ok(())
+    }
+
+    /// Remove the last added profile (for rollback on join failure).
+    pub fn remove_last(&mut self) -> Result<(), std::io::Error> {
+        self.file_profiles.pop();
+        write_registry_file(&self.data_dir, &self.file_profiles)
+    }
+
+    /// Update the runtime state for a profile.
+    pub fn set_state(&mut self, id: &str, state: NetworkState, addr: Option<String>) {
+        self.runtime_states.insert(id.to_string(), (state, addr));
     }
 
     /// Return all profiles in the registry.
     ///
-    /// Order: Local first, then detected profiles, then file entries
-    /// (unknown types last).
-    pub fn profiles(&self) -> Vec<&NetworkProfile> {
-        let mut result = vec![&self.local];
-        if let Some(ref ts) = self.tailscale_profile {
-            result.push(ts);
-        }
-        if let Some(ref et) = self.easytier_profile {
-            result.push(et);
-        }
+    /// Order: Local first, then configured profiles in add order.
+    pub fn profiles(&self) -> Vec<NetworkProfile> {
+        let mut result = vec![self.local.clone()];
         for fp in &self.file_profiles {
-            // Skip file entries that overlap with built-in or detected.
-            if fp.id == "local" || fp.id == "tailscale" || fp.id == "easytier" {
-                continue;
-            }
-            result.push(fp);
+            let (state, addr) = self
+                .runtime_states
+                .get(&fp.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let s = match &fp.profile_type {
+                        NetworkType::Local | NetworkType::Tailscale | NetworkType::Easytier => {
+                            NetworkState::Joining
+                        }
+                        NetworkType::Unknown(_) => NetworkState::Unsupported,
+                    };
+                    (s, None)
+                });
+            result.push(NetworkProfile {
+                id: fp.id.clone(),
+                network_type: fp.profile_type.clone(),
+                display_name: fp.display_name.clone(),
+                origin: fp.origin.clone(),
+                state,
+                self_addr: addr,
+            });
         }
         result
     }
 
-    /// Look up a profile by ID.
-    pub fn get(&self, id: &str) -> Option<&NetworkProfile> {
-        self.profiles().into_iter().find(|p| p.id == id)
+    /// Look up a profile by name (display name, case-insensitive).
+    pub fn find_by_name(&self, name: &str) -> Option<NetworkProfile> {
+        self.profiles()
+            .into_iter()
+            .find(|p| p.display_name.eq_ignore_ascii_case(name) || p.id == name)
     }
 
-    /// Return the known profile IDs (for error messages).
-    pub fn known_ids(&self) -> Vec<String> {
-        self.profiles().iter().map(|p| p.id.clone()).collect()
+    /// Return the known profile names (for error messages).
+    pub fn known_names(&self) -> Vec<String> {
+        self.profiles()
+            .iter()
+            .map(|p| p.display_name.clone())
+            .collect()
+    }
+
+    /// Return the file profile entry by ID.
+    pub fn file_profile(&self, id: &str) -> Option<&FileProfile> {
+        self.file_profiles.iter().find(|fp| fp.id == id)
     }
 
     /// Return the detail view for `network show`.
-    pub async fn detail(&self, id: &str) -> Option<NetworkDetail> {
-        match id {
-            "local" => Some(NetworkDetail::Local(local_status::local_view())),
-            "tailscale" => {
-                if let Some(adapter) = &self.tailscale_adapter {
-                    adapter.detail().await
-                } else {
-                    None
-                }
-            }
-            "easytier" => {
-                if let Some(adapter) = &self.easytier_adapter {
-                    adapter.detail().await
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// Return the overlay peers for `network peers`.
-    pub async fn peers(&self, id: &str) -> Option<Vec<PeerEntry>> {
-        match id {
-            "tailscale" => {
-                if let Some(adapter) = &self.tailscale_adapter {
-                    Some(adapter.peers().await)
-                } else {
-                    None
-                }
-            }
-            "easytier" => {
-                if let Some(adapter) = &self.easytier_adapter {
-                    Some(adapter.peers().await)
-                } else {
-                    None
-                }
-            }
-            _ => None,
+    pub fn detail(&self, name: &str) -> Option<NetworkDetail> {
+        let profile = self.find_by_name(name)?;
+        match profile.network_type {
+            NetworkType::Local => Some(NetworkDetail::Local(local_status::local_view())),
+            _ => None, // Stack-specific details are filled by the stack.
         }
     }
 
     /// Return the data directory path.
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+}
+
+/// Errors from the registry.
+#[derive(Debug)]
+pub enum RegistryError {
+    /// A profile with this display name already exists.
+    DuplicateName(String),
+    /// An I/O error during save.
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for RegistryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuplicateName(name) => {
+                write!(f, "a profile named \"{name}\" already exists")
+            }
+            Self::Io(e) => write!(f, "registry I/O: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RegistryError {}
+
+impl From<std::io::Error> for RegistryError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
@@ -221,7 +257,7 @@ mod tests {
     #[test]
     fn builtin_local_always_present() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let registry = Registry::new(tmp.path().to_path_buf(), None, None);
+        let registry = Registry::new(tmp.path().to_path_buf());
         let profiles = registry.profiles();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].id, "local");
@@ -234,19 +270,20 @@ mod tests {
         let file = RegistryFile {
             v: 1,
             profiles: vec![FileProfile {
-                id: "frobnet".to_string(),
+                id: "frobnet-001".to_string(),
                 profile_type: NetworkType::Unknown("frobnet".to_string()),
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
+                params: None,
             }],
         };
         let content = serde_json::to_string(&file).unwrap();
         std::fs::write(tmp.path().join("networks.json"), content).unwrap();
 
-        let registry = Registry::new(tmp.path().to_path_buf(), None, None);
+        let registry = Registry::new(tmp.path().to_path_buf());
         let profiles = registry.profiles();
         assert_eq!(profiles.len(), 2); // local + frobnet
-        assert_eq!(profiles[1].id, "frobnet");
+        assert_eq!(profiles[1].id, "frobnet-001");
         assert_eq!(profiles[1].state, NetworkState::Unsupported);
     }
 
@@ -256,18 +293,79 @@ mod tests {
         let file = RegistryFile {
             v: 1,
             profiles: vec![FileProfile {
-                id: "frobnet".to_string(),
+                id: "frobnet-001".to_string(),
                 profile_type: NetworkType::Unknown("frobnet".to_string()),
                 display_name: "FrobNet".to_string(),
                 origin: ProfileOrigin::Configured,
+                params: None,
             }],
         };
         let content = serde_json::to_string_pretty(&file).unwrap();
         let path = tmp.path().join("networks.json");
         std::fs::write(&path, &content).unwrap();
 
-        let _registry = Registry::new(tmp.path().to_path_buf(), None, None);
+        let _registry = Registry::new(tmp.path().to_path_buf());
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(content, after, "the file must not change after a read");
+    }
+
+    #[test]
+    fn add_and_find() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        registry
+            .add(
+                "ts-001".to_string(),
+                NetworkType::Tailscale,
+                "My Tailnet".to_string(),
+                None,
+            )
+            .unwrap();
+        let profiles = registry.profiles();
+        assert_eq!(profiles.len(), 2);
+        let found = registry.find_by_name("My Tailnet");
+        assert!(found.is_some());
+        assert_eq!(found.unwrap().id, "ts-001");
+    }
+
+    #[test]
+    fn duplicate_name_rejected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        registry
+            .add(
+                "ts-001".to_string(),
+                NetworkType::Tailscale,
+                "MyNet".to_string(),
+                None,
+            )
+            .unwrap();
+        let err = registry.add(
+            "ts-002".to_string(),
+            NetworkType::Tailscale,
+            "MyNet".to_string(),
+            None,
+        );
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn remove_last_rollback() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut registry = Registry::new(tmp.path().to_path_buf());
+        registry
+            .add(
+                "ts-001".to_string(),
+                NetworkType::Tailscale,
+                "MyNet".to_string(),
+                None,
+            )
+            .unwrap();
+        assert_eq!(registry.profiles().len(), 2);
+        registry.remove_last().unwrap();
+        assert_eq!(registry.profiles().len(), 1);
+        // Reload from disk to confirm.
+        let registry2 = Registry::new(tmp.path().to_path_buf());
+        assert_eq!(registry2.profiles().len(), 1);
     }
 }

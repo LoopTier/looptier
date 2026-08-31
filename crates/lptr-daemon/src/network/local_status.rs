@@ -42,7 +42,7 @@ pub fn primary_ip() -> Option<String> {
 pub fn local_view() -> LocalView {
     // Attempt to find the primary interface.
     if let Some(ip) = primary_ip() {
-        let (iface_type, iface_name) = detect_interface_type();
+        let (iface_type, iface_name) = detect_interface();
         let state = match iface_type.as_deref() {
             Some("Wi-Fi") => NetworkState::Wifi,
             Some("Ethernet") => NetworkState::Ethernet,
@@ -75,8 +75,8 @@ pub fn local_view() -> LocalView {
 /// Detect the primary interface type and name.
 ///
 /// Returns (type, name) where type is "Wi-Fi" or "Ethernet". Uses
-/// platform-specific logic.
-fn detect_interface_type() -> (Option<String>, Option<String>) {
+/// platform-specific logic. Public so the registry can call it.
+pub fn detect_interface() -> (Option<String>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
         detect_interface_linux()

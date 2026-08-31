@@ -1,16 +1,12 @@
-//! Network registry, detection adapters, and overlay support.
+//! Network registry, local status, and hint store.
 //!
 //! The registry holds one profile per known network: the built-in Local
-//! profile, detected runtime profiles (Tailscale, EasyTier), and file
-//! entries from `networks.json`. Detection runs at service start and on
-//! each `network` or dial request. It never scans, probes, or starts a
-//! daemon.
+//! profile and configured profiles from `networks.json`. Each configured
+//! profile owns an embedded network stack instance.
 
-pub mod easytier;
 pub mod hints;
 pub mod local_status;
 pub mod registry;
-pub mod tailscale;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,9 +46,7 @@ impl std::fmt::Display for NetworkType {
 pub enum ProfileOrigin {
     /// Built in to the service (the Local profile).
     Builtin,
-    /// Detected at runtime from a running daemon.
-    Detected,
-    /// Read from the `networks.json` file.
+    /// Added by the user through `network add`.
     Configured,
 }
 
@@ -60,7 +54,6 @@ impl std::fmt::Display for ProfileOrigin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Builtin => write!(f, "builtin"),
-            Self::Detected => write!(f, "detected"),
             Self::Configured => write!(f, "configured"),
         }
     }
@@ -72,21 +65,19 @@ impl std::fmt::Display for ProfileOrigin {
 /// renders the state as a plain word, never only a color or symbol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetworkState {
-    // -- Tailscale states (mapped from BackendState) --
-    /// The daemon is running and connected.
-    Running,
-    /// The daemon needs a login.
-    NeedsLogin,
-    /// The daemon is starting up.
-    Starting,
-    /// The daemon is stopped.
-    Stopped,
-    /// A socket file exists but no daemon is behind it.
-    StaleSocket,
+    // -- Tailscale embedded states --
+    /// The node is connected to the control server and has peers.
+    Joined,
+    /// The node is connecting to the control server.
+    Joining,
+    /// The node awaits admin approval on the control server.
+    WaitingForApproval,
+    /// The node needs an auth key (first start or expired key).
+    NeedsAuth,
 
-    // -- EasyTier states --
-    /// The RPC portal is unreachable (refused or timed out).
-    Unreachable,
+    // -- EasyTier embedded states --
+    /// The instance is connecting to its peer(s).
+    Connecting,
 
     // -- Local states --
     /// Wi-Fi path is active.
@@ -100,6 +91,9 @@ pub enum NetworkState {
     /// No usable network interface.
     NoInterface,
 
+    // -- Shared --
+    /// The stack hit an error during start or operation.
+    Error,
     /// The profile type is not known to this build.
     Unsupported,
 }
@@ -107,17 +101,17 @@ pub enum NetworkState {
 impl std::fmt::Display for NetworkState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let word = match self {
-            Self::Running => "running",
-            Self::NeedsLogin => "needs-login",
-            Self::Starting => "starting",
-            Self::Stopped => "stopped",
-            Self::StaleSocket => "stale-socket",
-            Self::Unreachable => "unreachable",
+            Self::Joined => "joined",
+            Self::Joining => "joining",
+            Self::WaitingForApproval => "waiting-for-approval",
+            Self::NeedsAuth => "needs-auth",
+            Self::Connecting => "connecting",
             Self::Wifi => "wifi",
             Self::Ethernet => "ethernet",
             Self::NoPointNearby => "no-point-nearby",
             Self::PermissionOff => "permission-off",
             Self::NoInterface => "no-interface",
+            Self::Error => "error",
             Self::Unsupported => "unsupported",
         };
         write!(f, "{word}")
@@ -127,7 +121,7 @@ impl std::fmt::Display for NetworkState {
 /// A network profile in the registry.
 #[derive(Debug, Clone)]
 pub struct NetworkProfile {
-    /// The stable profile identifier (e.g. "local", "tailscale", "easytier").
+    /// The stable profile identifier. Generated at `network add` time.
     pub id: String,
     /// The type of network.
     pub network_type: NetworkType,
@@ -162,10 +156,8 @@ pub struct TailscaleDetail {
     pub ips: Vec<String>,
     /// The tailnet name (MagicDNS suffix).
     pub tailnet_name: String,
-    /// The authentication state (the BackendState string).
+    /// The authentication state word.
     pub auth_state: String,
-    /// The endpoint variant that was used for detection.
-    pub endpoint_variant: String,
 }
 
 /// Detail view for an EasyTier profile.
@@ -177,8 +169,8 @@ pub struct EasytierDetail {
     pub hostname: String,
     /// The network name.
     pub network_name: String,
-    /// The node version.
-    pub node_version: String,
+    /// The stack version.
+    pub stack_version: String,
 }
 
 /// The detail of a network show result.
@@ -190,33 +182,6 @@ pub enum NetworkDetail {
     Tailscale(TailscaleDetail),
     /// The EasyTier detail.
     Easytier(EasytierDetail),
-}
-
-/// A network adapter detects a running network daemon and mirrors its
-/// state as a read-only profile.
-///
-/// Each adapter type (Tailscale, EasyTier) implements this trait. The
-/// registry calls the adapter during a refresh cycle. The trait is
-/// dyn-compatible so the registry can hold heterogeneous adapters.
-pub trait NetworkAdapter: Send + Sync {
-    /// Detect whether the network daemon is running.
-    ///
-    /// Returns `Some(profile)` when the daemon is detected, `None` when
-    /// it is absent. A stale socket or an unreachable portal returns a
-    /// profile with the matching state word.
-    fn detect(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<NetworkProfile>> + Send + '_>>;
-
-    /// Return the detail view for `network show`.
-    fn detail(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<NetworkDetail>> + Send + '_>>;
-
-    /// Return the overlay peers for `network peers`.
-    fn peers(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<PeerEntry>> + Send + '_>>;
 }
 
 #[cfg(test)]
@@ -236,16 +201,21 @@ mod tests {
 
     #[test]
     fn network_state_display() {
-        assert_eq!(NetworkState::Running.to_string(), "running");
-        assert_eq!(NetworkState::NeedsLogin.to_string(), "needs-login");
-        assert_eq!(NetworkState::StaleSocket.to_string(), "stale-socket");
+        assert_eq!(NetworkState::Joined.to_string(), "joined");
+        assert_eq!(NetworkState::Joining.to_string(), "joining");
+        assert_eq!(
+            NetworkState::WaitingForApproval.to_string(),
+            "waiting-for-approval"
+        );
+        assert_eq!(NetworkState::NeedsAuth.to_string(), "needs-auth");
+        assert_eq!(NetworkState::Connecting.to_string(), "connecting");
+        assert_eq!(NetworkState::Error.to_string(), "error");
         assert_eq!(NetworkState::Unsupported.to_string(), "unsupported");
     }
 
     #[test]
     fn profile_origin_display() {
         assert_eq!(ProfileOrigin::Builtin.to_string(), "builtin");
-        assert_eq!(ProfileOrigin::Detected.to_string(), "detected");
         assert_eq!(ProfileOrigin::Configured.to_string(), "configured");
     }
 
