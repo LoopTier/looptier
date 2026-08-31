@@ -353,7 +353,7 @@ pub struct Daemon {
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
     /// Running embedded network stack instances, keyed by profile ID.
-    network_stacks: Arc<Mutex<HashMap<String, Box<dyn lptr_transport::stack::NetworkStack>>>>,
+    network_stacks: Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -530,7 +530,7 @@ impl Daemon {
     /// Return the network stack instances.
     pub fn network_stacks(
         &self,
-    ) -> &Arc<Mutex<HashMap<String, Box<dyn lptr_transport::stack::NetworkStack>>>> {
+    ) -> &Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>> {
         &self.network_stacks
     }
 
@@ -868,34 +868,70 @@ pub async fn dial_peer_by_id(
         }
     };
 
-    // Resolve the peer's address from the discovery cache.
-    let (addr, port) = {
+    // Resolve the peer's address. Try Local first (the discovery cache),
+    // then overlay paths from the hint store (the transport order).
+    let local_addr = {
         let cache = daemon
             .discovery_cache()
             .lock()
             .map_err(|_| DialError::LockPoisoned)?;
-        match cache.get(peer_id) {
-            Some(point) => {
-                let ordered = lptr_transport::local::order_addresses(&point.addrs);
-                let first = ordered.first().copied().ok_or(DialError::NoAddress)?;
-                (first, point.port)
-            }
-            None => return Err(DialError::NoAddress),
-        }
+        cache.get(peer_id).map(|point| {
+            let ordered = lptr_transport::local::order_addresses(&point.addrs);
+            let first = ordered.first().copied();
+            (first, point.port)
+        })
     };
 
-    // TCP connect with the transport timeout.
-    use std::net::SocketAddr;
-    use tokio::net::TcpStream;
-    let sock_addr = SocketAddr::new(addr, port);
-    let connect_timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
-    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(sock_addr))
-        .await
-        .map_err(|_| DialError::ConnectFailed(format!("timeout connecting to {sock_addr}")))?
-        .map_err(|e| DialError::ConnectFailed(format!("{sock_addr}: {e}")))?;
+    // Try the Local path first.
+    let mut stream: Box<dyn lptr_transport::Connection> = if let Some((Some(addr), port)) =
+        local_addr
+    {
+        use std::net::SocketAddr;
+        use tokio::net::TcpStream;
+        let sock_addr = SocketAddr::new(addr, port);
+        let connect_timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
+        let tcp = tokio::time::timeout(connect_timeout, TcpStream::connect(sock_addr))
+            .await
+            .map_err(|_| DialError::ConnectFailed(format!("timeout connecting to {sock_addr}")))?
+            .map_err(|e| DialError::ConnectFailed(format!("{sock_addr}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        Box::new(tcp)
+    } else {
+        // Try overlay stacks. Check each stack for the peer and
+        // try to dial through it using the hint store address.
+        let hint = {
+            let reg = daemon
+                .network_registry()
+                .lock()
+                .map_err(|_| DialError::LockPoisoned)?;
+            let hint_store = network::hints::HintStore::load(reg.data_dir());
+            hint_store
+                .hints_for_device(&peer_id.full())
+                .into_iter()
+                .map(|(profile_id, hint)| (profile_id.to_string(), hint.address.clone(), hint.port))
+                .collect::<Vec<_>>()
+        };
 
-    // Disable Nagle for low-latency framing.
-    let _ = stream.set_nodelay(true);
+        let mut overlay_stream: Option<Box<dyn lptr_transport::Connection>> = None;
+        for (profile_id, addr, port) in &hint {
+            // Clone the Arc out of the lock so no guard crosses await.
+            let stack = daemon
+                .network_stacks()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(profile_id.as_str()).cloned());
+            if let Some(stack) = stack {
+                match stack.dial(addr, *port).await {
+                    Ok(conn) => {
+                        overlay_stream = Some(conn);
+                        break;
+                    }
+                    Err(_) => continue,
+                }
+            }
+        }
+        overlay_stream.ok_or(DialError::NoAddress)?
+    };
 
     // Run the IK handshake as the initiator.
     let transport =
@@ -903,10 +939,6 @@ pub async fn dial_peer_by_id(
             .await
             .map_err(|e| match e {
                 lptr_secure::SecureError::UnknownKey => DialError::PeerRejectedIk,
-                // When the responder rejects the IK key, it closes the
-                // connection. The initiator sees an I/O error (EOF or
-                // reset) during the handshake. Map it to the rejection
-                // error so the user sees the recovery hint.
                 lptr_secure::SecureError::Io { .. } => DialError::PeerRejectedIk,
                 lptr_secure::SecureError::HandshakeTimeout { .. } => {
                     DialError::HandshakeFailed(e.to_string())

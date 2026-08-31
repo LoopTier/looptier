@@ -901,7 +901,7 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 auth_key,
                 hostname,
             )
-            .map(|node| Box::new(node) as Box<dyn lptr_transport::stack::NetworkStack>)
+            .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
         }
         #[cfg(feature = "net-easytier")]
         "easytier" => {
@@ -920,7 +920,7 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 peer,
                 address,
             )
-            .map(|node| Box::new(node) as Box<dyn lptr_transport::stack::NetworkStack>)
+            .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
         }
         _ => {
             // The type was validated earlier; this arm handles the

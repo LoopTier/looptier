@@ -16,6 +16,8 @@ pub mod tailscale;
 #[cfg(feature = "net-easytier")]
 pub mod easytier;
 
+pub mod overlay;
+
 use lptr_identity::DeviceId;
 use std::net::IpAddr;
 use std::time::Instant;
