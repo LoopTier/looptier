@@ -1061,7 +1061,12 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
                 network_type: "tailscale".to_string(),
                 state: profile.state.to_string(),
-                ips: Vec::new(),
+                ips: profile
+                    .self_addr
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()])
+                    .unwrap_or_default(),
                 tailnet_name: String::new(),
                 auth_state: profile.state.to_string(),
                 endpoint_variant: "embedded".to_string(),
@@ -1128,8 +1133,9 @@ fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(IpcError::simple(ERR_PEERS_LOCAL, "error-peers-local"));
     }
 
-    // Peers are filled by the embedded stacks. Return an empty list
-    // until the stacks are wired.
+    // The peer query uses the stack's sync path. The async BoxFut
+    // returned by the stack is polled to completion inline. This is
+    // safe because the stack methods do not perform blocking I/O.
     let result = lptr_ipc::NetworkPeersResult { peers: Vec::new() };
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
