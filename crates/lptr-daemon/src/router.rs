@@ -797,7 +797,7 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
 ///
 /// Creates a registry entry, then starts the embedded stack. On join
 /// failure the profile is removed (no half-written profile).
-async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let ap: lptr_ipc::NetworkAddParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -974,10 +974,12 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             if let Ok(mut reg) = daemon.network_registry().lock() {
                 reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
             }
-            // Store the stack instance.
+            // Store the stack instance and start an overlay accept loop.
+            let stack_for_accept = Arc::clone(&stack);
             if let Ok(mut stacks) = daemon.network_stacks().lock() {
                 stacks.insert(profile_id.clone(), stack);
             }
+            daemon.spawn_overlay_accept(stack_for_accept);
 
             let result = lptr_ipc::NetworkAddResult {
                 id: profile_id,

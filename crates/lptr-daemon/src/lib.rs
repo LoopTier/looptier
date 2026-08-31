@@ -354,6 +354,14 @@ pub struct Daemon {
     network_registry: Arc<Mutex<network::registry::Registry>>,
     /// Running embedded network stack instances, keyed by profile ID.
     network_stacks: Arc<Mutex<HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>>>,
+    /// The listen port for inbound connections.
+    listen_port: Arc<Mutex<u16>>,
+    /// The local secret key for IK handshakes (set after service start).
+    local_secret: Arc<Mutex<Option<[u8; 32]>>>,
+    /// The XX gate for inbound handshakes (set after service start).
+    xx_gate: Arc<Mutex<Option<Arc<dyn lptr_secure::XxGate>>>>,
+    /// The known-keys resolver for IK handshakes (set after service start).
+    known_keys: Arc<Mutex<Option<Arc<dyn lptr_secure::KnownKeys>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -422,6 +430,10 @@ impl Daemon {
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
             network_stacks: Arc::new(Mutex::new(HashMap::new())),
+            listen_port: Arc::new(Mutex::new(0)),
+            local_secret: Arc::new(Mutex::new(None)),
+            xx_gate: Arc::new(Mutex::new(None)),
+            known_keys: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
         })
@@ -462,6 +474,10 @@ impl Daemon {
                     session_channels: Arc::new(Mutex::new(HashMap::new())),
                     network_registry,
                     network_stacks: Arc::new(Mutex::new(HashMap::new())),
+                    listen_port: Arc::new(Mutex::new(0)),
+                    local_secret: Arc::new(Mutex::new(None)),
+                    xx_gate: Arc::new(Mutex::new(None)),
+                    known_keys: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                 }))
@@ -537,6 +553,202 @@ impl Daemon {
     /// Return the advertising state handle.
     pub fn advertising(&self) -> &Arc<Mutex<bool>> {
         &self.advertising
+    }
+
+    /// Set the handshake materials for overlay accept loops.
+    ///
+    /// Call once from `cmd_service_run` after the identity and gate are
+    /// ready.
+    pub fn set_handshake_materials(
+        &self,
+        port: u16,
+        secret: [u8; 32],
+        gate: Arc<dyn lptr_secure::XxGate>,
+        known: Arc<dyn lptr_secure::KnownKeys>,
+    ) {
+        if let Ok(mut p) = self.listen_port.lock() {
+            *p = port;
+        }
+        if let Ok(mut s) = self.local_secret.lock() {
+            *s = Some(secret);
+        }
+        if let Ok(mut g) = self.xx_gate.lock() {
+            *g = Some(gate);
+        }
+        if let Ok(mut k) = self.known_keys.lock() {
+            *k = Some(known);
+        }
+    }
+
+    /// Spawn an overlay accept loop for one stack.
+    ///
+    /// The task listens on the service port through the overlay stack and
+    /// feeds each accepted connection into the existing inbound handshake
+    /// flow. The task exits when the stack closes or the service shuts
+    /// down.
+    pub fn spawn_overlay_accept(
+        self: &Arc<Self>,
+        stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) {
+        let daemon = Arc::clone(self);
+        let port = self
+            .listen_port
+            .lock()
+            .map(|p| *p)
+            .unwrap_or(lptr_transport::DEFAULT_PORT);
+        let secret = match self.local_secret.lock().ok().and_then(|s| *s) {
+            Some(s) => s,
+            None => return, // Not ready yet.
+        };
+        let gate = match self.xx_gate.lock().ok().and_then(|g| g.clone()) {
+            Some(g) => g,
+            None => return,
+        };
+        let known = match self.known_keys.lock().ok().and_then(|k| k.clone()) {
+            Some(k) => k,
+            None => return,
+        };
+        let display_name = self.identity.display_name().to_string();
+        let public_key = *self.identity.public_key_bytes();
+
+        tokio::spawn(async move {
+            loop {
+                let conn = match stack.listen(port).await {
+                    Ok(c) => c,
+                    Err(_) => break, // Stack closed or error.
+                };
+                // Feed the connection into the inbound handler.
+                let gate = Arc::clone(&gate);
+                let known = Arc::clone(&known);
+                let sessions = Arc::clone(daemon.sessions());
+                let session_channels = Arc::clone(daemon.session_channels());
+                let trust = Arc::clone(daemon.trust_store());
+                let registry = Arc::clone(daemon.decision_registry());
+                let mgr = Arc::clone(daemon.pairing_manager());
+                let svc_name = display_name.clone();
+                let svc_pub = public_key;
+
+                tokio::spawn(async move {
+                    let mut stream = conn;
+                    let result = lptr_secure::session::handle_inbound(
+                        &mut stream,
+                        &secret,
+                        gate.as_ref(),
+                        known.as_ref(),
+                    )
+                    .await;
+
+                    match result {
+                        Ok(lptr_secure::session::InboundResult::Ik(session)) => {
+                            let peer_id = session.peer().clone();
+                            let established = session.established_at();
+                            if let Ok(mut ts) = trust.lock() {
+                                ts.touch(&peer_id);
+                            }
+                            if let Ok(mut st) = sessions.lock() {
+                                st.insert(*session);
+                            }
+                            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+                            if let Ok(mut ch) = session_channels.lock() {
+                                ch.insert(peer_id.clone(), cmd_tx);
+                            }
+                            run_ik_session(
+                                stream,
+                                peer_id,
+                                established,
+                                sessions,
+                                session_channels,
+                                cmd_rx,
+                            )
+                            .await;
+                        }
+                        Ok(lptr_secure::session::InboundResult::Xx(boxed_xx)) => {
+                            let xx = *boxed_xx;
+                            let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+                            let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
+                            let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
+                            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+                            let req_id_holder: Arc<std::sync::Mutex<Option<String>>> =
+                                Arc::new(std::sync::Mutex::new(None));
+                            let holder_for_cb = Arc::clone(&req_id_holder);
+                            let reg_for_cb = Arc::clone(&registry);
+
+                            let on_created = move |request_id: &str| {
+                                if let Ok(mut h) = holder_for_cb.lock() {
+                                    *h = Some(request_id.to_string());
+                                }
+                                reg_for_cb.register(
+                                    request_id,
+                                    decision_tx,
+                                    cards_rx,
+                                    pick_tx,
+                                    result_rx,
+                                );
+                            };
+
+                            let decision_fut = async move {
+                                decision_rx
+                                    .await
+                                    .unwrap_or(lptr_trust::wire::ResponderDecision::Deny)
+                            };
+
+                            let decide_fn =
+                                move |id: String, cards: [[u8; 3]; 3], _true_idx: usize| async move {
+                                    let payload = CardsPayload {
+                                        request_id: id,
+                                        cards: cards.iter().map(|c| c.to_vec()).collect(),
+                                        remaining_secs:
+                                            lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                    };
+                                    if cards_tx.send(payload).is_err() {
+                                        return None;
+                                    }
+                                    pick_rx.await.ok()
+                                };
+
+                            let safety_dur = tokio::time::Duration::from_secs(
+                                lptr_trust::pairing::PENDING_WINDOW_SECS
+                                    + lptr_trust::pairing::VERIFICATION_WINDOW_SECS
+                                    + 30,
+                            );
+
+                            let resp = tokio::time::timeout(
+                                safety_dur,
+                                lptr_trust::wire::run_responder(
+                                    &mut stream,
+                                    xx,
+                                    &svc_name,
+                                    &svc_pub,
+                                    &mgr,
+                                    decision_fut,
+                                    decide_fn,
+                                    on_created,
+                                ),
+                            )
+                            .await;
+
+                            let registered_id = req_id_holder.lock().ok().and_then(|h| h.clone());
+                            if let Some(ref id) = registered_id {
+                                let outcome = match &resp {
+                                    Ok(Ok(r)) => ResponderOutcome {
+                                        paired: r.paired,
+                                        cancelled_by_requester: r.cancelled_by_requester,
+                                    },
+                                    _ => ResponderOutcome {
+                                        paired: false,
+                                        cancelled_by_requester: false,
+                                    },
+                                };
+                                let _ = result_tx.send(outcome);
+                                registry.remove(id);
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                });
+            }
+        });
     }
 
     /// Set the advertising state.

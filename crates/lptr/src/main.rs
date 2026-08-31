@@ -587,6 +587,15 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             .map_err(|e| CliError::Daemon(DaemonError::from(e)))?;
         let port = listener.port();
 
+        // Store the handshake materials so the overlay accept loops
+        // started by `network add` can use them.
+        daemon.set_handshake_materials(
+            port,
+            **local_secret,
+            Arc::clone(&gate),
+            Arc::clone(&known_keys),
+        );
+
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm =
             signal(SignalKind::terminate()).map_err(|e| CliError::Client(ClientError::Io(e)))?;
