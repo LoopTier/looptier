@@ -117,11 +117,16 @@ derp:
     // Add a Tailscale profile to each service.
     let add1 = lptr_cmd(tmp1.path())
         .args([
-            "network", "add", "tailscale",
-            "--name", "ts-peer-1",
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            "ts-peer-1",
             "--auth-key-stdin",
-            "--control-server", &url,
-            "--hostname", "peer1",
+            "--control-server",
+            &url,
+            "--hostname",
+            "peer1",
         ])
         .write_stdin(format!("{key1}\n"))
         .timeout(std::time::Duration::from_secs(120))
@@ -130,11 +135,16 @@ derp:
 
     let add2 = lptr_cmd(tmp2.path())
         .args([
-            "network", "add", "tailscale",
-            "--name", "ts-peer-2",
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            "ts-peer-2",
             "--auth-key-stdin",
-            "--control-server", &url,
-            "--hostname", "peer2",
+            "--control-server",
+            &url,
+            "--hostname",
+            "peer2",
         ])
         .write_stdin(format!("{key2}\n"))
         .timeout(std::time::Duration::from_secs(120))
@@ -194,11 +204,15 @@ derp:
 fn create_key(cfg: &str) -> String {
     let out = Command::new(HEADSCALE_PATH)
         .args([
-            "--config", cfg,
-            "preauthkeys", "create",
-            "-u", "1",
+            "--config",
+            cfg,
+            "preauthkeys",
+            "create",
+            "-u",
+            "1",
             "--reusable",
-            "--expiration", "1h",
+            "--expiration",
+            "1h",
         ])
         .output()
         .unwrap();
