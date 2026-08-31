@@ -638,8 +638,9 @@ impl Daemon {
                         break;
                     }
                 };
-                // Acquire a pre-handshake permit.
-                let _permit = match sem.try_acquire() {
+                // Acquire an owned pre-handshake permit that moves into
+                // the spawned task and is held until the handshake resolves.
+                let permit = match Arc::clone(&sem).try_acquire_owned() {
                     Ok(p) => p,
                     Err(_) => continue, // Cap reached; drop connection.
                 };
@@ -655,6 +656,7 @@ impl Daemon {
                 let svc_pub = public_key;
 
                 tokio::spawn(async move {
+                    let _permit = permit; // Hold until handshake resolves.
                     let mut stream = conn;
                     let result = lptr_secure::session::handle_inbound(
                         &mut stream,
@@ -893,8 +895,14 @@ impl Daemon {
             .ok()
             .map(|mut t| t.drain(..).collect())
             .unwrap_or_default();
-        for handle in tasks {
-            let _ = tokio::time::timeout(Duration::from_secs(5), handle).await;
+        for mut handle in tasks {
+            // Try a short wait; abort survivors.
+            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
+                .await
+                .is_err()
+            {
+                handle.abort();
+            }
         }
     }
 
