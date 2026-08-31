@@ -37,6 +37,13 @@ pub enum StackState {
     Error(String),
 }
 
+/// A boxed future that is Send and tied to the lifetime of the
+/// receiver.
+type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The result type for connection operations.
+type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
+
 /// The common interface for embedded network stacks.
 ///
 /// Each stack instance is created by the `network add` flow and lives
@@ -44,52 +51,21 @@ pub enum StackState {
 /// registry can hold heterogeneous stacks.
 pub trait NetworkStack: Send + Sync {
     /// Return the current state of the stack.
-    fn state(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = StackState> + Send + '_>>;
+    fn state(&self) -> BoxFut<'_, StackState>;
 
     /// Return the overlay IP addresses assigned to this node.
-    fn self_addrs(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<IpAddr>> + Send + '_>>;
+    fn self_addrs(&self) -> BoxFut<'_, Vec<IpAddr>>;
 
     /// Return the overlay peers.
-    fn peers(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<OverlayPeer>> + Send + '_>>;
+    fn peers(&self) -> BoxFut<'_, Vec<OverlayPeer>>;
 
     /// Dial a peer address through the overlay and return a byte stream.
-    fn dial(
-        &self,
-        addr: &str,
-        port: u16,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = Result<Box<dyn super::Connection>, super::TransportError>>
-                + Send
-                + '_,
-        >,
-    >;
+    fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult>;
 
     /// Listen for inbound connections on the overlay and return an
     /// accept stream.
-    fn listen(
-        &self,
-        port: u16,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<
-                        Box<dyn super::Connection>,
-                        super::TransportError,
-                    >,
-                > + Send
-                + '_,
-        >,
-    >;
+    fn listen(&self, port: u16) -> BoxFut<'_, ConnResult>;
 
     /// Shut down the embedded node.
-    fn close(
-        &self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>>;
+    fn close(&self) -> BoxFut<'_, ()>;
 }

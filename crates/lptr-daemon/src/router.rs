@@ -839,28 +839,28 @@ async fn handle_network_add(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         // Store the secret in the profile directory (EasyTier) or use
         // it once (Tailscale). The Tailscale auth key stays in memory
         // only; it is used by the stack join and never written to disk.
-        if ap.network_type == "easytier" {
-            if let Some(ref secret) = ap.secret {
-                let secret_path = net_dir.join("secret");
-                if let Err(e) = std::fs::write(&secret_path, secret.as_bytes()) {
-                    if let Ok(mut reg) = daemon.network_registry().lock() {
-                        let _ = reg.remove_last();
-                    }
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    return ServerMsg::err(IpcError::with_args(
-                        ERR_JOIN_FAILED,
-                        "error-join-failed",
-                        args,
-                    ));
+        if ap.network_type == "easytier"
+            && let Some(ref secret) = ap.secret
+        {
+            let secret_path = net_dir.join("secret");
+            if let Err(e) = std::fs::write(&secret_path, secret.as_bytes()) {
+                if let Ok(mut reg) = daemon.network_registry().lock() {
+                    let _ = reg.remove_last();
                 }
-                // Set mode 0600.
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = std::fs::Permissions::from_mode(0o600);
-                    let _ = std::fs::set_permissions(&secret_path, perms);
-                }
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                return ServerMsg::err(IpcError::with_args(
+                    ERR_JOIN_FAILED,
+                    "error-join-failed",
+                    args,
+                ));
+            }
+            // Set mode 0600.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(0o600);
+                let _ = std::fs::set_permissions(&secret_path, perms);
             }
         }
     }

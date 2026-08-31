@@ -107,11 +107,11 @@ fn detect_interface_linux() -> (Option<String>, Option<String>) {
         let is_wireless = std::path::Path::new(&wireless_path).exists();
         // Check operstate.
         let state_path = format!("/sys/class/net/{name}/operstate");
-        if let Ok(state) = std::fs::read_to_string(&state_path) {
-            if state.trim() == "up" {
-                let iface_type = if is_wireless { "Wi-Fi" } else { "Ethernet" };
-                return (Some(iface_type.to_string()), Some(name));
-            }
+        if let Ok(state) = std::fs::read_to_string(&state_path)
+            && state.trim() == "up"
+        {
+            let iface_type = if is_wireless { "Wi-Fi" } else { "Ethernet" };
+            return (Some(iface_type.to_string()), Some(name));
         }
     }
     (None, None)

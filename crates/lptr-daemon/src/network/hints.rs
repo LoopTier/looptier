@@ -107,7 +107,7 @@ impl HintStore {
             Some(map) => {
                 let mut entries: Vec<(&str, &AddressHint)> =
                     map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_by(|a, b| b.1.last_success_utc.cmp(&a.1.last_success_utc));
+                entries.sort_by_key(|a| std::cmp::Reverse(a.1.last_success_utc));
                 entries
             }
             None => Vec::new(),
