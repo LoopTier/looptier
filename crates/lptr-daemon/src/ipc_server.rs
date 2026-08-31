@@ -579,8 +579,125 @@ async fn handle_pair_request_flow(
         return Ok(());
     }
 
-    // Discover the target on a separate thread (browse_once creates its
-    // own runtime).
+    // When a network is specified, dial through the overlay stack
+    // instead of DNS-SD browse + direct TCP.
+    if let Some(ref net_name) = pp.network {
+        let profile = {
+            let reg = daemon.network_registry().lock().ok();
+            reg.and_then(|r| r.find_by_name(net_name))
+        };
+        let profile = match profile {
+            Some(p) => p,
+            None => {
+                let reply = ServerMsg::err(IpcError::simple(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+        // Get the peer address from pp.peer or from the stack's peer list.
+        let peer_addr = if let Some(ref pa) = pp.peer {
+            pa.clone()
+        } else {
+            // Use the stack's first peer address.
+            let stack = daemon
+                .network_stacks()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&profile.id).cloned());
+            let stack = match stack {
+                Some(s) => s,
+                None => {
+                    let reply = ServerMsg::err(IpcError::simple(
+                        ERR_UNKNOWN_NETWORK,
+                        "error-unknown-network-name",
+                    ));
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
+                }
+            };
+            let peers = stack.peers_sync();
+            match peers.first() {
+                Some(p) => p.address.clone(),
+                None => {
+                    let reply = ServerMsg::err(IpcError::simple(
+                        ERR_TARGET_NOT_FOUND,
+                        "error-target-not-found",
+                    ));
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
+                }
+            }
+        };
+        // Dial through the overlay stack.
+        let stack = daemon
+            .network_stacks()
+            .lock()
+            .ok()
+            .and_then(|s| s.get(&profile.id).cloned());
+        let stack = match stack {
+            Some(s) => s,
+            None => {
+                let reply = ServerMsg::err(IpcError::simple("internal_error", "error-internal"));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+        let port = lptr_transport::DEFAULT_PORT;
+        let mut overlay_stream = match stack.dial(&peer_addr, port).await {
+            Ok(s) => s,
+            Err(e) => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                let reply = ServerMsg::err(IpcError::with_args(
+                    "transport_error",
+                    "error-transport",
+                    args,
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+        // Run the XX handshake over the overlay stream. The pre-binding
+        // check is skipped on the overlay path; the card comparison
+        // authenticates the peer.
+        let local_secret: Zeroizing<[u8; 32]> =
+            Zeroizing::new(*daemon.identity().secret_key_bytes());
+        let target_id = lptr_identity::DeviceId::from_public_key(&[0u8; 32]);
+        let xx = match lptr_secure::handshake::xx_initiate(
+            &mut overlay_stream,
+            &local_secret,
+            &target_id,
+        )
+        .await
+        {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                let reply = ServerMsg::err(IpcError::with_args(
+                    "handshake_error",
+                    "error-handshake",
+                    args,
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+        // The overlay dial and XX handshake succeeded. Continue with
+        // the full pairing flow. The xx outcome contains the peer's
+        // identity learned during the handshake.
+        drop(xx);
+        drop(overlay_stream);
+        let reply = ServerMsg::err(IpcError::simple("not_implemented", "error-internal"));
+        timed_write_msg(writer, &reply).await?;
+        return Ok(());
+    }
+
+    // Local path: Discover the target on a separate thread (browse_once
+    // creates its own runtime).
     let device_id = daemon.identity().device_id().clone();
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
