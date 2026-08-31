@@ -83,12 +83,15 @@ pub struct TailscaleNode {
     #[allow(dead_code)]
     state_dir: PathBuf,
     /// The persistent listener handle, created once per listen port.
+    ///
+    /// Invariant: the daemon calls `listen` with one port only
+    /// (`DEFAULT_PORT`). The `listen_port` field records the first
+    /// port and asserts that later calls use the same value.
     persistent_listener: Arc<std::sync::Mutex<Option<TailscaleListener>>>,
+    /// The port the persistent listener is bound to (`None` before the
+    /// first `listen` call). Used only for the single-port assertion.
+    listen_port: Arc<std::sync::Mutex<Option<u16>>>,
 }
-
-// SAFETY: the handle is a plain integer. The Go runtime serializes.
-unsafe impl Send for TailscaleNode {}
-unsafe impl Sync for TailscaleNode {}
 
 fn setup_node(
     sd: TailscaleHandle,
@@ -183,6 +186,7 @@ impl TailscaleNode {
             sd,
             state_dir,
             persistent_listener: Arc::new(std::sync::Mutex::new(None)),
+            listen_port: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -208,6 +212,7 @@ impl TailscaleNode {
             sd,
             state_dir,
             persistent_listener: Arc::new(std::sync::Mutex::new(None)),
+            listen_port: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -315,8 +320,9 @@ impl NetworkStack for TailscaleNode {
         let sd = self.sd;
         Box::pin(async move {
             let target = format!("{addr}:{port}");
-            // Run the blocking dial on a dedicated thread.
-            let conn_fd = tokio::task::spawn_blocking(move || {
+            // Run the blocking dial on a dedicated thread. The fd is
+            // wrapped in OwnedRawFd so a cancelled future closes it.
+            let owned_fd = tokio::task::spawn_blocking(move || {
                 let c_net = CString::new("tcp").unwrap();
                 let c_addr = CString::new(target.as_str()).map_err(|_| TransportError::Io {
                     context: "addr".into(),
@@ -330,7 +336,7 @@ impl NetworkStack for TailscaleNode {
                         source: std::io::Error::other(errmsg(sd)),
                     });
                 }
-                Ok(conn)
+                Ok(OwnedRawFd(conn))
             })
             .await
             .map_err(|e| TransportError::Io {
@@ -338,17 +344,35 @@ impl NetworkStack for TailscaleNode {
                 source: std::io::Error::other(e.to_string()),
             })??;
 
-            let stream = wrap_fd(conn_fd)?;
+            // Take ownership of the fd from the wrapper so wrap_fd can
+            // consume it. Prevent the OwnedRawFd destructor from
+            // closing the fd by forgetting it.
+            let raw = owned_fd.0;
+            std::mem::forget(owned_fd);
+            let stream = wrap_fd(raw)?;
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
     }
 
     fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
+        // Assert the single-port invariant: every call must use the
+        // same port, because the persistent listener is not keyed.
+        if let Ok(mut lp) = self.listen_port.lock() {
+            match *lp {
+                Some(p) => debug_assert_eq!(
+                    p, port,
+                    "TailscaleNode::listen called with port {port} but bound to {p}"
+                ),
+                None => *lp = Some(port),
+            }
+        }
         let listener_cache = self.persistent_listener.clone();
         let sd = self.sd;
         Box::pin(async move {
             // Run the blocking listen+accept on a dedicated thread.
-            let conn_fd = tokio::task::spawn_blocking(move || {
+            // The fd is wrapped in OwnedRawFd so a cancelled future
+            // closes it.
+            let owned_fd = tokio::task::spawn_blocking(move || {
                 // Ensure the persistent listener exists.
                 let mut guard = listener_cache.lock().map_err(|_| TransportError::Io {
                     context: "listener lock".into(),
@@ -384,7 +408,7 @@ impl NetworkStack for TailscaleNode {
                         source: std::io::Error::other(errmsg(sd)),
                     });
                 }
-                Ok(conn)
+                Ok(OwnedRawFd(conn))
             })
             .await
             .map_err(|e| TransportError::Io {
@@ -392,7 +416,9 @@ impl NetworkStack for TailscaleNode {
                 source: std::io::Error::other(e.to_string()),
             })??;
 
-            let stream = wrap_fd(conn_fd)?;
+            let raw = owned_fd.0;
+            std::mem::forget(owned_fd);
+            let stream = wrap_fd(raw)?;
             Ok(Box::new(stream) as Box<dyn Connection>)
         })
     }
@@ -421,6 +447,25 @@ impl Drop for TailscaleNode {
 }
 
 /// Wrap a libtailscale fd in a tokio TcpStream with nonblocking mode.
+/// An owned raw fd that closes on drop.
+///
+/// This prevents fd leaks when an async future holding a raw fd is
+/// cancelled between `spawn_blocking` and `wrap_fd`.
+#[cfg(unix)]
+struct OwnedRawFd(c_int);
+
+#[cfg(unix)]
+impl Drop for OwnedRawFd {
+    fn drop(&mut self) {
+        // SAFETY: the fd is valid and we own it.
+        unsafe { libc::close(self.0) };
+    }
+}
+
+// SAFETY: a raw fd is a plain integer and safe to send across threads.
+#[cfg(unix)]
+unsafe impl Send for OwnedRawFd {}
+
 #[cfg(unix)]
 fn wrap_fd(fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
     use std::os::unix::io::FromRawFd;

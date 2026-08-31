@@ -597,11 +597,11 @@ async fn handle_pair_request_flow(
                 return Ok(());
             }
         };
-        // Get the peer address from pp.peer or from the stack's peer list.
-        let peer_addr = if let Some(ref pa) = pp.peer {
-            pa.clone()
-        } else {
-            // Use the stack's first peer address.
+        // Resolve the overlay peer address. When `--peer` names a
+        // candidate, match it against the stack's peer list. When the
+        // caller omits `--peer`, use the sole peer; reject when multiple
+        // peers exist.
+        let peer_addr = {
             let stack = daemon
                 .network_stacks()
                 .lock()
@@ -618,17 +618,42 @@ async fn handle_pair_request_flow(
                     return Ok(());
                 }
             };
-            let peers = stack.peers_sync();
-            match peers.first() {
-                Some(p) => p.address.clone(),
-                None => {
-                    let reply = ServerMsg::err(IpcError::simple(
-                        ERR_TARGET_NOT_FOUND,
-                        "error-target-not-found",
-                    ));
-                    timed_write_msg(writer, &reply).await?;
-                    return Ok(());
+            let peers = tokio::task::spawn_blocking(move || stack.peers_sync())
+                .await
+                .unwrap_or_default();
+            if let Some(ref wanted) = pp.peer {
+                // Match by address or by hostname.
+                match peers
+                    .iter()
+                    .find(|p| p.address == *wanted || p.name == *wanted)
+                {
+                    Some(p) => p.address.clone(),
+                    None => {
+                        let mut args = BTreeMap::new();
+                        args.insert("peer".to_string(), wanted.clone());
+                        let reply = ServerMsg::err(IpcError::with_args(
+                            ERR_TARGET_NOT_FOUND,
+                            "error-target-not-found",
+                            args,
+                        ));
+                        timed_write_msg(writer, &reply).await?;
+                        return Ok(());
+                    }
                 }
+            } else if peers.len() == 1 {
+                peers[0].address.clone()
+            } else if peers.is_empty() {
+                let reply = ServerMsg::err(IpcError::simple(
+                    ERR_TARGET_NOT_FOUND,
+                    "error-target-not-found",
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            } else {
+                let reply =
+                    ServerMsg::err(IpcError::simple("ambiguous_peer", "error-ambiguous-peer"));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
             }
         };
         // Dial through the overlay stack.
@@ -737,6 +762,7 @@ async fn handle_pair_request_flow(
                                 phase: "verifying".to_string(),
                                 triple: Some(triple.to_vec()),
                                 remaining_secs: lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                peer_short_id: Some(target_id.short()),
                             };
                             if let Ok(body) = encode_body(&update) {
                                 let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
@@ -778,6 +804,26 @@ async fn handle_pair_request_flow(
                 return Ok(());
             }
         };
+
+        // Record the address hint after a successful overlay pairing.
+        if let Ok(ref r) = initiator_result
+            && r.paired
+            && let Ok(reg) = daemon.network_registry().lock()
+        {
+            let mut hints = crate::network::hints::HintStore::load(reg.data_dir());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let added = reg
+                .file_profile(&profile.id)
+                .map(|fp| fp.added_utc)
+                .unwrap_or(now);
+            hints.put(&target_id.full(), &profile.id, &peer_addr, port, now, added);
+            if let Err(e) = hints.save() {
+                tracing::warn!("overlay hint save: {e}");
+            }
+        }
 
         // Send the final result. The peer_short_id uses the Device ID
         // learned from the overlay handshake.
@@ -1026,6 +1072,7 @@ async fn handle_pair_request_flow(
                             phase: "verifying".to_string(),
                             triple: Some(triple.to_vec()),
                             remaining_secs: lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                            peer_short_id: None,
                         };
                         if let Ok(body) = encode_body(&update) {
                             let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;

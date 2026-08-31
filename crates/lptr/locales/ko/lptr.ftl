@@ -62,6 +62,7 @@ error-wrong-pick = 검증 중 잘못된 선택입니다. 페어링이 완료되�
 error-verification-timeout = 검증 시간이 만료되었습니다
 error-peer-binding-mismatch = 상대방의 ID가 대상과 일치하지 않습니다
 error-target-not-found = 검색 결과에서 "{ $prefix }"와 일치하는 대상을 찾을 수 없습니다
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = 버전이 일치하지 않습니다: 클라이언트 v{ $client_v }, 서버 v{ $server_v }. 업그레이드 후 서비스를 다시 시작하세요.
 error-unknown-command = 알 수 없는 명령 "{ $cmd }"입니다. 서비스가 이전 버전일 수 있습니다. 업그레이드 후 다시 시작하세요.
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = 바인딩하지 못했습니다: { $detail
 error-transport-unknown-network = 알 수 없는 네트워크 "{ $detail }"입니다. 현재 "local"만 사용할 수 있습니다
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }초
 header-status = 상태
 header-last-seen = 마지막 접속

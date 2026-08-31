@@ -62,6 +62,7 @@ error-wrong-pick = неправильний вибір під час перев�
 error-verification-timeout = час вікна перевірки минув
 error-peer-binding-mismatch = ідентифікація вузла не відповідає цілі
 error-target-not-found = ціль для "{ $prefix }" не знайдено в результаті виявлення
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = невідповідність версій: клієнт v{ $client_v }, сервер v{ $server_v }. Перезапустіть службу після оновлення.
 error-unknown-command = невідома команда "{ $cmd }". Можливо, служба має старішу версію. Перезапустіть її після оновлення.
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = не вдалося виконати пр�
 error-transport-unknown-network = невідома мережа "{ $detail }"; доступна лише "local"
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ОСТАННЯ АКТИВНІСТЬ

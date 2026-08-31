@@ -40,19 +40,6 @@ struct PendingOp {
 }
 
 impl SessionState {
-    fn register(&self, op_id: u64) {
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(
-                op_id,
-                PendingOp {
-                    result: None,
-                    waker: None,
-                    done: false,
-                },
-            );
-        }
-    }
-
     fn complete(&self, comp: DataPlaneCompletion) {
         if let Ok(mut map) = self.pending.lock()
             && let Some(entry) = map.get_mut(&comp.operation_id)
@@ -117,6 +104,7 @@ impl SessionState {
                     w.wake();
                 }
             }
+            map.drain();
         }
     }
 }
@@ -323,7 +311,12 @@ impl EasytierNode {
             closing: std::sync::atomic::AtomicBool::new(false),
         });
 
-        spawn_completion_dispatcher(Arc::clone(&session))?;
+        if let Err(e) = spawn_completion_dispatcher(Arc::clone(&session)) {
+            // Close the session and delete the instance so neither leaks.
+            easytier_ffi::data_plane_session_close(session_handle);
+            delete_instance_sync(inst_name);
+            return Err(e);
+        }
 
         Ok(Self {
             inst_name: inst_name.to_string(),
@@ -395,24 +388,41 @@ impl NetworkStack for EasytierNode {
         let session = Arc::clone(&self.session);
         Box::pin(async move {
             let peer_addr = parse_ipv4_addr(&addr, port)?;
-            // V2: register BEFORE submit so a fast completion is never lost.
+            // Hold the pending-map mutex across submit and register so a
+            // fast completion from the dispatcher cannot arrive before
+            // the entry exists. The dispatcher takes the same mutex to
+            // deliver completions, so it waits for the insert. No await
+            // exists under this lock, so holding a std::sync::Mutex is
+            // safe.
             let mut op_id: u64 = 0;
-            // Pre-allocate the op_id slot by submitting with a temporary.
-            let rc = unsafe {
-                easytier_ffi::data_plane_tcp_connect_submit(
-                    session.handle,
-                    peer_addr,
-                    30_000,
-                    &mut op_id,
-                )
-            };
-            if rc != 0 {
-                return Err(TransportError::Io {
-                    context: "tcp connect submit".into(),
-                    source: std::io::Error::other("submit failed"),
-                });
+            {
+                let mut map = session.pending.lock().map_err(|_| TransportError::Io {
+                    context: "pending lock".into(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let rc = unsafe {
+                    easytier_ffi::data_plane_tcp_connect_submit(
+                        session.handle,
+                        peer_addr,
+                        30_000,
+                        &mut op_id,
+                    )
+                };
+                if rc != 0 {
+                    return Err(TransportError::Io {
+                        context: "tcp connect submit".into(),
+                        source: std::io::Error::other("submit failed"),
+                    });
+                }
+                map.insert(
+                    op_id,
+                    PendingOp {
+                        result: None,
+                        waker: None,
+                        done: false,
+                    },
+                );
             }
-            session.register(op_id);
 
             let comp = OpFuture::new(Arc::clone(&session), op_id).await;
             if comp.status != 0 {
@@ -449,16 +459,34 @@ impl NetworkStack for EasytierNode {
         let session = Arc::clone(&self.session);
         Box::pin(async move {
             let mut bind_op: u64 = 0;
-            let rc = unsafe {
-                easytier_ffi::data_plane_tcp_bind_submit(session.handle, port, 30_000, &mut bind_op)
-            };
-            if rc != 0 {
-                return Err(TransportError::Io {
-                    context: "tcp bind submit".into(),
-                    source: std::io::Error::other("bind submit failed"),
-                });
+            {
+                let mut map = session.pending.lock().map_err(|_| TransportError::Io {
+                    context: "pending lock".into(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let rc = unsafe {
+                    easytier_ffi::data_plane_tcp_bind_submit(
+                        session.handle,
+                        port,
+                        30_000,
+                        &mut bind_op,
+                    )
+                };
+                if rc != 0 {
+                    return Err(TransportError::Io {
+                        context: "tcp bind submit".into(),
+                        source: std::io::Error::other("bind submit failed"),
+                    });
+                }
+                map.insert(
+                    bind_op,
+                    PendingOp {
+                        result: None,
+                        waker: None,
+                        done: false,
+                    },
+                );
             }
-            session.register(bind_op);
             let comp = OpFuture::new(Arc::clone(&session), bind_op).await;
             if comp.status != 0 {
                 return Err(TransportError::Io {
@@ -484,22 +512,36 @@ impl NetworkStack for EasytierNode {
             }
 
             let mut accept_op: u64 = 0;
-            let rc = unsafe {
-                easytier_ffi::data_plane_tcp_accept_submit(
-                    session.handle,
-                    listener,
-                    u64::MAX,
-                    &mut accept_op,
-                )
-            };
-            if rc != 0 {
-                easytier_ffi::data_plane_resource_close(session.handle, listener);
-                return Err(TransportError::Io {
-                    context: "tcp accept submit".into(),
-                    source: std::io::Error::other("accept submit failed"),
-                });
+            {
+                let mut map = session.pending.lock().map_err(|_| TransportError::Io {
+                    context: "pending lock".into(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let rc = unsafe {
+                    easytier_ffi::data_plane_tcp_accept_submit(
+                        session.handle,
+                        listener,
+                        u64::MAX,
+                        &mut accept_op,
+                    )
+                };
+                if rc != 0 {
+                    drop(map);
+                    easytier_ffi::data_plane_resource_close(session.handle, listener);
+                    return Err(TransportError::Io {
+                        context: "tcp accept submit".into(),
+                        source: std::io::Error::other("accept submit failed"),
+                    });
+                }
+                map.insert(
+                    accept_op,
+                    PendingOp {
+                        result: None,
+                        waker: None,
+                        done: false,
+                    },
+                );
             }
-            session.register(accept_op);
             let comp = OpFuture::new(Arc::clone(&session), accept_op).await;
             easytier_ffi::data_plane_resource_close(session.handle, listener);
             if comp.status != 0 {
@@ -652,7 +694,14 @@ impl tokio::io::AsyncRead for DataPlaneStream {
             None => {
                 let max_len = buf.remaining().min(65535) as u32;
                 let mut op: u64 = 0;
-                // V2: register before submit.
+                // Hold the pending-map mutex across submit and insert
+                // so a fast completion waits for registration.
+                let mut map = match self.session.pending.lock() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        return std::task::Poll::Ready(Err(std::io::Error::other("lock poisoned")));
+                    }
+                };
                 let rc = unsafe {
                     easytier_ffi::data_plane_tcp_read_submit(
                         self.session.handle,
@@ -666,7 +715,15 @@ impl tokio::io::AsyncRead for DataPlaneStream {
                         "read submit failed",
                     )));
                 }
-                self.session.register(op);
+                map.insert(
+                    op,
+                    PendingOp {
+                        result: None,
+                        waker: None,
+                        done: false,
+                    },
+                );
+                drop(map);
                 self.read_op = Some(op);
                 op
             }
@@ -675,6 +732,7 @@ impl tokio::io::AsyncRead for DataPlaneStream {
             std::task::Poll::Ready(comp) => {
                 self.read_op = None;
                 if comp.status != 0 {
+                    easytier_ffi::data_plane_operation_free(self.session.handle, op_id);
                     return std::task::Poll::Ready(Err(std::io::Error::other("read failed")));
                 }
                 let mut size: u32 = 0;
@@ -726,6 +784,14 @@ impl tokio::io::AsyncWrite for DataPlaneStream {
             Some(op) => op,
             None => {
                 let mut op: u64 = 0;
+                // Hold the pending-map mutex across submit and insert
+                // so a fast completion waits for registration.
+                let mut map = match self.session.pending.lock() {
+                    Ok(m) => m,
+                    Err(_) => {
+                        return std::task::Poll::Ready(Err(std::io::Error::other("lock poisoned")));
+                    }
+                };
                 let rc = unsafe {
                     easytier_ffi::data_plane_tcp_write_submit(
                         self.session.handle,
@@ -740,7 +806,15 @@ impl tokio::io::AsyncWrite for DataPlaneStream {
                         "write submit failed",
                     )));
                 }
-                self.session.register(op);
+                map.insert(
+                    op,
+                    PendingOp {
+                        result: None,
+                        waker: None,
+                        done: false,
+                    },
+                );
+                drop(map);
                 self.write_op = Some(op);
                 op
             }
@@ -749,6 +823,7 @@ impl tokio::io::AsyncWrite for DataPlaneStream {
             std::task::Poll::Ready(comp) => {
                 self.write_op = None;
                 if comp.status != 0 {
+                    easytier_ffi::data_plane_operation_free(self.session.handle, op_id);
                     return std::task::Poll::Ready(Err(std::io::Error::other("write failed")));
                 }
                 let mut written: u32 = 0;

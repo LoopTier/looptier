@@ -37,10 +37,10 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_POINT_LIST => handle_point_list(daemon),
         CMD_POINT_REMOVE => handle_point_remove(daemon, params),
         CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
-        CMD_NETWORK_LIST => handle_network_list(daemon),
+        CMD_NETWORK_LIST => handle_network_list(daemon).await,
         CMD_NETWORK_LOCAL => handle_network_local(daemon),
-        CMD_NETWORK_SHOW => handle_network_show(daemon, params),
-        CMD_NETWORK_PEERS => handle_network_peers(daemon, params),
+        CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
+        CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
         _ => {
             let mut args = BTreeMap::new();
             args.insert("cmd".to_string(), cmd.to_string());
@@ -131,14 +131,19 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 ));
             }
         };
-        // Get the peers from the stack.
-        let peers = daemon
+        // Get the peers from the stack. The _sync call blocks, so run
+        // it on a blocking thread.
+        let stack_clone = daemon
             .network_stacks()
             .lock()
             .ok()
-            .and_then(|s| s.get(&profile.id).cloned())
-            .map(|stack| stack.peers_sync())
-            .unwrap_or_default();
+            .and_then(|s| s.get(&profile.id).cloned());
+        let peers = match stack_clone {
+            Some(stack) => tokio::task::spawn_blocking(move || stack.peers_sync())
+                .await
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         let points: Vec<DiscoveredPointInfo> = peers
             .into_iter()
             .map(|p| DiscoveredPointInfo {
@@ -430,15 +435,34 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    let result = PathsResult {
-        paths: vec![PathInfo {
-            network: "local".to_string(),
-            address,
-            port,
-            latency_us: latency,
-            active: true,
-        }],
-    };
+    // Build the paths list: local path from the discovery cache, plus
+    // overlay paths from the hint store.
+    let mut paths = vec![PathInfo {
+        network: "local".to_string(),
+        address,
+        port,
+        latency_us: latency,
+        active: true,
+    }];
+
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let hints = crate::network::hints::HintStore::load(reg.data_dir());
+        for (profile_id, hint) in hints.hints_for_device(&peer_id.full()) {
+            let net_name = reg
+                .file_profile(profile_id)
+                .map(|fp| fp.display_name.clone())
+                .unwrap_or_else(|| profile_id.to_string());
+            paths.push(PathInfo {
+                network: net_name,
+                address: hint.address.clone(),
+                port: hint.port,
+                latency_us: None,
+                active: false,
+            });
+        }
+    }
+
+    let result = PathsResult { paths };
 
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
@@ -1055,27 +1079,48 @@ fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::pat
 }
 
 /// Handle the `network_list` command.
-fn handle_network_list(daemon: &Daemon) -> ServerMsg {
-    let mut reg = match daemon.network_registry().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
+async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
+    // Collect all data under the lock, then drop the guard before await.
+    let (profiles, stack_map) = {
+        let mut reg = match daemon.network_registry().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        reg.refresh_local();
+        let profiles = reg.profiles();
+        let stacks = daemon.network_stacks().lock().ok();
+        let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                stacks
+                    .as_ref()
+                    .and_then(|s| s.get(&p.id).cloned())
+                    .map(|s| (i, s))
+            })
+            .collect();
+        (profiles, smap)
     };
-    reg.refresh_local();
-    let profiles = reg.profiles();
-    // Query live stack state for each profile.
-    let stacks = daemon.network_stacks().lock().ok();
+    // The _sync calls block, so run them on blocking threads.
+    let mut live: std::collections::HashMap<usize, (String, String)> =
+        std::collections::HashMap::new();
+    for (i, stack) in stack_map {
+        let pair = tokio::task::spawn_blocking(move || {
+            let st = stack.state_sync().to_string();
+            let addrs = stack.self_addrs_sync();
+            let a = addrs.first().map(|ip| ip.to_string()).unwrap_or_default();
+            (st, a)
+        })
+        .await
+        .unwrap_or_default();
+        live.insert(i, pair);
+    }
     let rows: Vec<lptr_ipc::NetworkListRow> = profiles
         .iter()
-        .map(|p| {
-            let (state, addr) = stacks
-                .as_ref()
-                .and_then(|s| s.get(&p.id))
-                .map(|stack| {
-                    let st = stack.state_sync().to_string();
-                    let addrs = stack.self_addrs_sync();
-                    let a = addrs.first().map(|ip| ip.to_string()).unwrap_or_default();
-                    (st, a)
-                })
+        .enumerate()
+        .map(|(i, p)| {
+            let (state, addr) = live
+                .remove(&i)
                 .unwrap_or_else(|| (p.state.to_string(), p.self_addr.clone().unwrap_or_default()));
             lptr_ipc::NetworkListRow {
                 id: p.id.clone(),
@@ -1116,30 +1161,36 @@ fn handle_network_local(daemon: &Daemon) -> ServerMsg {
 }
 
 /// Handle the `network_show` command.
-fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let sp: lptr_ipc::NetworkShowParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
 
-    let mut reg = match daemon.network_registry().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
-    };
-    reg.refresh_local();
-
-    let profile = match reg.find_by_name(&sp.network) {
-        Some(p) => p,
-        None => {
-            let known = reg.known_names().join(", ");
-            let mut args = BTreeMap::new();
-            args.insert("name".to_string(), sp.network);
-            args.insert("known".to_string(), known);
-            return ServerMsg::err(IpcError::with_args(
-                ERR_UNKNOWN_NETWORK,
-                "error-unknown-network-name",
-                args,
-            ));
+    // Clone the profile data under the lock, then drop the guard
+    // before any .await point.
+    let (profile, file_profile_params) = {
+        let mut reg = match daemon.network_registry().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        reg.refresh_local();
+        match reg.find_by_name(&sp.network) {
+            Some(p) => {
+                let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());
+                (p, fp_params)
+            }
+            None => {
+                let known = reg.known_names().join(", ");
+                let mut args = BTreeMap::new();
+                args.insert("name".to_string(), sp.network);
+                args.insert("known".to_string(), known);
+                return ServerMsg::err(IpcError::with_args(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                    args,
+                ));
+            }
         }
     };
 
@@ -1157,40 +1208,42 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             })
         }
         crate::network::NetworkType::Tailscale => {
-            // Query the live stack for IPs and state.
-            let (ips, state_word) = if let Ok(stacks) = daemon.network_stacks().lock() {
-                if let Some(stack) = stacks.get(&profile.id) {
+            // Query the live stack for IPs, state, and tailnet name.
+            // The _sync calls block, so run them on a blocking thread.
+            let ts_stack = daemon
+                .network_stacks()
+                .lock()
+                .ok()
+                .and_then(|s| s.get(&profile.id).cloned());
+            let fallback_state = profile.state.to_string();
+            let (ips, state_word, tailnet_name) = match ts_stack {
+                Some(stack) => tokio::task::spawn_blocking(move || {
                     let addrs: Vec<String> = stack
                         .self_addrs_sync()
                         .iter()
                         .map(|a| a.to_string())
                         .collect();
                     let st = stack.state_sync().to_string();
-                    (addrs, st)
-                } else {
-                    (Vec::new(), profile.state.to_string())
-                }
-            } else {
-                (Vec::new(), profile.state.to_string())
+                    let tn = stack
+                        .status_detail()
+                        .and_then(|json| {
+                            json.get("CurrentTailnet")
+                                .and_then(|v| v.get("Name"))
+                                .and_then(|v| v.as_str())
+                                .or_else(|| {
+                                    json.get("CurrentTailnet")
+                                        .and_then(|v| v.get("MagicDNSSuffix"))
+                                        .and_then(|v| v.as_str())
+                                })
+                                .map(|s| s.to_string())
+                        })
+                        .unwrap_or_default();
+                    (addrs, st, tn)
+                })
+                .await
+                .unwrap_or_else(|_| (Vec::new(), fallback_state, String::new())),
+                None => (Vec::new(), fallback_state, String::new()),
             };
-            // Extract tailnet name from the status JSON.
-            let mut tailnet_name = String::new();
-            if let Ok(stacks) = daemon.network_stacks().lock()
-                && let Some(stack) = stacks.get(&profile.id)
-                && let Some(json) = stack.status_detail()
-            {
-                tailnet_name = json
-                    .get("CurrentTailnet")
-                    .and_then(|v| v.get("Name"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| {
-                        json.get("CurrentTailnet")
-                            .and_then(|v| v.get("MagicDNSSuffix"))
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("")
-                    .to_string();
-            }
             lptr_ipc::NetworkShowResult::Tailscale(lptr_ipc::NetworkShowTailscale {
                 network_type: "tailscale".to_string(),
                 state: state_word.clone(),
@@ -1201,53 +1254,46 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             })
         }
         crate::network::NetworkType::Easytier => {
-            let (virtual_ipv4, state_word) = if let Ok(stacks) = daemon.network_stacks().lock() {
-                if let Some(stack) = stacks.get(&profile.id) {
-                    let addrs = stack.self_addrs_sync();
-                    let ip = addrs.first().map(|a| a.to_string()).unwrap_or_default();
-                    let st = stack.state_sync().to_string();
-                    (ip, st)
-                } else {
-                    (
-                        profile.self_addr.clone().unwrap_or_default(),
-                        profile.state.to_string(),
-                    )
-                }
-            } else {
-                (
-                    profile.self_addr.clone().unwrap_or_default(),
-                    profile.state.to_string(),
-                )
-            };
-            // Extract hostname, network name, and version from the
-            // status JSON.
-            // The vendored status nests hostname and version under
-            // my_node_info. The network name comes from the stored
-            // config, not from the status.
-            let (hostname, node_version) = daemon
+            // The _sync calls block, so run them on a blocking thread.
+            let et_stack = daemon
                 .network_stacks()
                 .lock()
                 .ok()
-                .and_then(|s| s.get(&profile.id).and_then(|st| st.status_detail()))
-                .map(|json| {
-                    let node = json.get("my_node_info");
-                    let h = node
-                        .and_then(|n| n.get("hostname"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    let v = node
-                        .and_then(|n| n.get("version"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    (h, v)
+                .and_then(|s| s.get(&profile.id).cloned());
+            let fallback_ip = profile.self_addr.clone().unwrap_or_default();
+            let fallback_st = profile.state.to_string();
+            let fb_ip = fallback_ip.clone();
+            let (virtual_ipv4, state_word, hostname, node_version) = match et_stack {
+                Some(stack) => tokio::task::spawn_blocking(move || {
+                    let addrs = stack.self_addrs_sync();
+                    let ip = addrs.first().map(|a| a.to_string()).unwrap_or(fb_ip);
+                    let st = stack.state_sync().to_string();
+                    let (h, v) = stack
+                        .status_detail()
+                        .map(|json| {
+                            let node = json.get("my_node_info");
+                            let hn = node
+                                .and_then(|n| n.get("hostname"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            let ver = node
+                                .and_then(|n| n.get("version"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            (hn, ver)
+                        })
+                        .unwrap_or_default();
+                    (ip, st, h, v)
                 })
-                .unwrap_or_default();
+                .await
+                .unwrap_or_else(|_| (fallback_ip, fallback_st, String::new(), String::new())),
+                None => (fallback_ip, fallback_st, String::new(), String::new()),
+            };
             // Read the network name from the stored config params.
-            let network_name = reg
-                .file_profile(&profile.id)
-                .and_then(|fp| fp.params.as_ref())
+            let network_name = file_profile_params
+                .as_ref()
                 .and_then(|p| p.get("network_id"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
@@ -1281,29 +1327,31 @@ fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 }
 
 /// Handle the `network_peers` command.
-fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: lptr_ipc::NetworkPeersParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
 
-    let reg = match daemon.network_registry().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
-    };
-
-    let profile = match reg.find_by_name(&pp.network) {
-        Some(p) => p,
-        None => {
-            let known = reg.known_names().join(", ");
-            let mut args = BTreeMap::new();
-            args.insert("name".to_string(), pp.network);
-            args.insert("known".to_string(), known);
-            return ServerMsg::err(IpcError::with_args(
-                ERR_UNKNOWN_NETWORK,
-                "error-unknown-network-name",
-                args,
-            ));
+    // Clone the profile under the lock, then drop the guard before await.
+    let profile = {
+        let reg = match daemon.network_registry().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        match reg.find_by_name(&pp.network) {
+            Some(p) => p,
+            None => {
+                let known = reg.known_names().join(", ");
+                let mut args = BTreeMap::new();
+                args.insert("name".to_string(), pp.network);
+                args.insert("known".to_string(), known);
+                return ServerMsg::err(IpcError::with_args(
+                    ERR_UNKNOWN_NETWORK,
+                    "error-unknown-network-name",
+                    args,
+                ));
+            }
         }
     };
 
@@ -1312,19 +1360,29 @@ fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(IpcError::simple(ERR_PEERS_LOCAL, "error-peers-local"));
     }
 
-    // Query the embedded stack for peers (sync path).
-    let mut peer_rows = Vec::new();
-    if let Ok(stacks) = daemon.network_stacks().lock()
-        && let Some(stack) = stacks.get(&profile.id)
-    {
-        for p in stack.peers_sync() {
-            peer_rows.push(lptr_ipc::NetworkPeerRow {
-                name: p.name,
-                address: p.address,
-                presence: p.presence,
-            });
-        }
-    }
+    // Query the embedded stack for peers. The _sync call blocks, so
+    // run it on a blocking thread.
+    let peer_stack = daemon
+        .network_stacks()
+        .lock()
+        .ok()
+        .and_then(|s| s.get(&profile.id).cloned());
+    let peer_rows: Vec<lptr_ipc::NetworkPeerRow> = match peer_stack {
+        Some(stack) => tokio::task::spawn_blocking(move || {
+            stack
+                .peers_sync()
+                .into_iter()
+                .map(|p| lptr_ipc::NetworkPeerRow {
+                    name: p.name,
+                    address: p.address,
+                    presence: p.presence,
+                })
+                .collect()
+        })
+        .await
+        .unwrap_or_default(),
+        None => Vec::new(),
+    };
     let result = lptr_ipc::NetworkPeersResult { peers: peer_rows };
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),

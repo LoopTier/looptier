@@ -62,6 +62,7 @@ error-wrong-pick = selección de verificación incorrecta. La vinculación no se
 error-verification-timeout = la ventana de verificación expiró
 error-peer-binding-mismatch = la identidad del peer no coincide con el destino
 error-target-not-found = no se encontró ningún destino para "{ $prefix }" en el resultado del descubrimiento
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = las versiones no coinciden: cliente v{ $client_v }, servidor v{ $server_v }. Reinicia el servicio después de una actualización.
 error-unknown-command = comando desconocido "{ $cmd }". Es posible que el servicio tenga una versión anterior. Reinícialo después de una actualización.
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = no se pudo realizar la vinculación: { $de
 error-transport-unknown-network = red desconocida "{ $detail }"; solo está disponible "local"
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = ESTADO
 header-last-seen = ÚLTIMA VEZ VISTO

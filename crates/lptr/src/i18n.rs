@@ -509,6 +509,10 @@ impl Catalog {
             &secs.to_string(),
         )
     }
+    /// Message showing the overlay peer Device ID during verification.
+    pub fn msg_overlay_peer_id(&self, peer_short: &str) -> String {
+        self.get1("msg-overlay-peer-id", "peer", peer_short)
+    }
     /// Message when the pairing completed.
     pub fn msg_pair_complete(&self, peer_short: &str) -> String {
         self.get1("msg-pair-complete", "peer", peer_short)

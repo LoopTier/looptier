@@ -655,7 +655,6 @@ impl Daemon {
                 let svc_pub = public_key;
 
                 tokio::spawn(async move {
-                    let _permit = permit; // Hold until handshake resolves.
                     let mut stream = conn;
                     let result = lptr_secure::session::handle_inbound(
                         &mut stream,
@@ -664,6 +663,12 @@ impl Daemon {
                         known.as_ref(),
                     )
                     .await;
+
+                    // Release the pre-handshake permit now that the
+                    // handshake resolved. The established session must
+                    // not hold it, or 64 long sessions block new
+                    // handshakes.
+                    drop(permit);
 
                     match result {
                         Ok(lptr_secure::session::InboundResult::Ik(session)) => {
@@ -1351,7 +1356,11 @@ pub async fn dial_peer_by_id(
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        hints.put(&peer_id.full(), profile, addr, port, now);
+        let added = reg
+            .file_profile(profile)
+            .map(|fp| fp.added_utc)
+            .unwrap_or(now);
+        hints.put(&peer_id.full(), profile, addr, port, now, added);
         if let Err(e) = hints.save() {
             tracing::warn!("hint save: {e}");
         }

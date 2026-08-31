@@ -62,6 +62,7 @@ error-wrong-pick = nieprawidłowy wybór podczas weryfikacji. Parowanie nie zost
 error-verification-timeout = okno weryfikacji wygasło
 error-peer-binding-mismatch = tożsamość węzła nie zgadza się z celem
 error-target-not-found = nie znaleziono celu dla „{ $prefix }” w wyniku wykrywania
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = niezgodność wersji: klient v{ $client_v }, serwer v{ $server_v }. Uruchom usługę ponownie po aktualizacji.
 error-unknown-command = nieznane polecenie „{ $cmd }”. Usługa może mieć starszą wersję. Uruchom ją ponownie po aktualizacji.
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = powiązanie nie powiodło się: { $detail 
 error-transport-unknown-network = nieznana sieć „{ $detail }”; dostępna jest tylko „local”
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = OSTATNIO WIDZIANY

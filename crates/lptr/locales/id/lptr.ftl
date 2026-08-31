@@ -62,6 +62,7 @@ error-wrong-pick = pilihan verifikasi salah. Pemasangan tidak selesai.
 error-verification-timeout = jendela waktu verifikasi habis
 error-peer-binding-mismatch = identitas rekan tidak cocok dengan tujuan
 error-target-not-found = tidak ada tujuan ditemukan untuk "{ $prefix }" pada hasil penemuan
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = versi tidak cocok: klien v{ $client_v }, server v{ $server_v }. Mulai ulang layanan setelah pembaruan.
 error-unknown-command = perintah tidak dikenal "{ $cmd }". Layanan mungkin memakai versi lama. Mulai ulang setelah pembaruan.
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = bind gagal: { $detail }
 error-transport-unknown-network = jaringan tidak dikenal "{ $detail }"; hanya "local" yang tersedia
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = TERLIHAT TERAKHIR

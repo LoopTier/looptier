@@ -491,6 +491,11 @@ pub struct PairRequestUpdate {
     pub triple: Option<Vec<u8>>,
     /// Seconds remaining in the current window.
     pub remaining_secs: u64,
+    /// The short Device ID of the peer (learned from the handshake).
+    /// Present on overlay paths where the identity is discovered, not
+    /// known in advance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_short_id: Option<String>,
 }
 
 /// The result returned when the `pair_request` flow completes.

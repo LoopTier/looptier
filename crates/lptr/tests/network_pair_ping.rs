@@ -231,8 +231,16 @@ fn overlay_pair_and_ping() {
 
     let tmp_a = tempfile::TempDir::new().unwrap();
     let tmp_b = tempfile::TempDir::new().unwrap();
-    let _svc_a = ServiceProcess::start(tmp_a.path());
-    let _svc_b = ServiceProcess::start(tmp_b.path());
+
+    // Disable DNS-SD so the ping must use the overlay path. An invalid
+    // DBUS_SYSTEM_BUS_ADDRESS prevents avahi-daemon contact.
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+    let _svc_a = ServiceProcess::builder(tmp_a.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start();
+    let _svc_b = ServiceProcess::builder(tmp_b.path())
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start();
 
     join_tailnet(tmp_a.path(), tmp_b.path(), &hs.url, &hs.key1, &hs.key2);
 
@@ -340,13 +348,14 @@ fn overlay_pair_and_ping() {
     }
     assert_eq!(cards.len(), 3, "must read exactly 3 card lines from B");
 
-    // Read A's triple line from the pair request stdout.
+    // Read A's triple line from the pair request stdout. The overlay
+    // path prints a `peer: <id>` line before the emoji triple; skip it.
     let triple_line = {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
             match pair_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(l) if !l.trim().is_empty() => {
+                Ok(l) if !l.trim().is_empty() && !l.starts_with("peer:") => {
                     found = l;
                     break;
                 }
@@ -444,6 +453,25 @@ fn overlay_pair_and_ping() {
     assert!(
         ping_out.contains("ms") || ping_out.lines().count() >= 1,
         "ping must show at least one reply: {ping_out}"
+    );
+
+    // Verify that the dial used the overlay path, not Local. With
+    // DNS-SD disabled, `point paths` must list an overlay address
+    // (100.64.x.x) and must not list a local path.
+    let paths = lptr_cmd(tmp_a.path())
+        .args(["point", "paths", &short_b])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("point paths");
+    assert!(
+        paths.status.success(),
+        "point paths must succeed; stderr=[{}]",
+        String::from_utf8_lossy(&paths.stderr)
+    );
+    let paths_out = String::from_utf8_lossy(&paths.stdout);
+    assert!(
+        paths_out.contains("100.64"),
+        "point paths must list an overlay address: {paths_out}"
     );
 }
 

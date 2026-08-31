@@ -69,12 +69,12 @@ impl HintStore {
             .and_then(|m| m.get(profile_id))
     }
 
-    /// Update a hint (insert or refresh).
     /// Insert or update a hint.
     ///
-    /// `profile_added_utc` records when the profile was added so the
-    /// ordering puts later-added profiles first (spec rule 4), then
-    /// the most recent working hint within the same add time.
+    /// `profile_added_utc` is the timestamp from `FileProfile.added_utc`
+    /// in the registry. The ordering puts later-added profiles first
+    /// (spec rule 4), then the most recent working hint within the same
+    /// add time.
     pub fn put(
         &mut self,
         device_id: &str,
@@ -82,19 +82,13 @@ impl HintStore {
         address: &str,
         port: u16,
         timestamp_utc: u64,
+        profile_added_utc: u64,
     ) {
-        let existing_add_time = self
-            .data
-            .hints
-            .get(device_id)
-            .and_then(|m| m.get(profile_id))
-            .map(|h| h.profile_added_utc)
-            .unwrap_or(timestamp_utc);
         let hint = AddressHint {
             address: address.to_string(),
             port,
             last_success_utc: timestamp_utc,
-            profile_added_utc: existing_add_time,
+            profile_added_utc,
         };
         self.data
             .hints
@@ -151,18 +145,19 @@ mod tests {
     fn put_and_get() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut store = HintStore::load(tmp.path());
-        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000, 500);
         let hint = store.get("device-abc", "tailscale").unwrap();
         assert_eq!(hint.address, "100.64.0.1");
         assert_eq!(hint.port, 47100);
         assert_eq!(hint.last_success_utc, 1000);
+        assert_eq!(hint.profile_added_utc, 500);
     }
 
     #[test]
     fn save_and_reload() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut store = HintStore::load(tmp.path());
-        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000, 500);
         store.save().unwrap();
 
         // Check file permissions on unix.
@@ -177,18 +172,41 @@ mod tests {
         let store2 = HintStore::load(tmp.path());
         let hint = store2.get("device-abc", "tailscale").unwrap();
         assert_eq!(hint.address, "100.64.0.1");
+        assert_eq!(hint.profile_added_utc, 500);
     }
 
     #[test]
     fn hints_for_device_ordered() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut store = HintStore::load(tmp.path());
-        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000);
-        store.put("device-abc", "easytier", "10.0.0.1", 47100, 2000);
+        // tailscale added at t=100, easytier added at t=200.
+        store.put("device-abc", "tailscale", "100.64.0.1", 47100, 1000, 100);
+        store.put("device-abc", "easytier", "10.0.0.1", 47100, 2000, 200);
         let hints = store.hints_for_device("device-abc");
         assert_eq!(hints.len(), 2);
-        // Most recent first.
+        // Later-added profile first (easytier added at 200 > tailscale 100).
         assert_eq!(hints[0].0, "easytier");
         assert_eq!(hints[1].0, "tailscale");
+    }
+
+    /// When profile-add order and first-success order diverge, the
+    /// later-added profile ranks first regardless of success time.
+    ///
+    /// Falsification: sort by last_success_utc instead of
+    /// profile_added_utc -> the first entry changes.
+    #[test]
+    fn diverging_add_and_success_order() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        // Profile "alpha" added early (t=100) but succeeded late (t=5000).
+        store.put("dev-1", "alpha", "10.0.0.1", 47100, 5000, 100);
+        // Profile "beta" added late (t=900) but succeeded early (t=1000).
+        store.put("dev-1", "beta", "10.0.0.2", 47100, 1000, 900);
+        let hints = store.hints_for_device("dev-1");
+        assert_eq!(hints.len(), 2);
+        // beta ranks first: later-added (900 > 100) wins over alpha's
+        // later success time (5000 > 1000).
+        assert_eq!(hints[0].0, "beta");
+        assert_eq!(hints[1].0, "alpha");
     }
 }

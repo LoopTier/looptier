@@ -62,6 +62,7 @@ error-wrong-pick = 検証時の選択が誤っています。ペアリングは�
 error-verification-timeout = 検証時間の期限が切れました
 error-peer-binding-mismatch = 相手の ID が対象と一致しません
 error-target-not-found = 検出結果に「{ $prefix }」に一致する対象が見つかりません
+error-ambiguous-peer = multiple peers on the network; use --peer to select one
 error-version-mismatch = バージョンが一致しません: クライアント v{ $client_v }、サーバー v{ $server_v }。アップグレード後にサービスを再起動してください。
 error-unknown-command = 不明なコマンド「{ $cmd }」。サービスが古いバージョンの可能性があります。アップグレード後に再起動してください。
 
@@ -76,6 +77,7 @@ error-transport-bind-failed-no-port = バインドに失敗しました: { $deta
 error-transport-unknown-network = 不明なネットワーク「{ $detail }」。現在「local」のみ利用できます
 
 # -- Pairing messages --
+msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = ステータス
 header-last-seen = 最終確認

@@ -38,7 +38,7 @@ fn two_easytier_profiles_list() {
         .expect("add1 must run");
 
     let stdout1 = String::from_utf8_lossy(&add1.stdout);
-    let stderr1 = String::from_utf8_lossy(&add1.stderr);
+    let _stderr1 = String::from_utf8_lossy(&add1.stderr);
 
     if !add1.status.success() {
         eprintln!("EasyTier stack not functional in this environment; skip");
