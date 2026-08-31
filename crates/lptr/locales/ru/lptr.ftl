@@ -62,7 +62,7 @@ error-wrong-pick = неверный выбор при проверке. Сопр
 error-verification-timeout = истекло время окна проверки
 error-peer-binding-mismatch = идентификация узла не соответствует цели
 error-target-not-found = цель для "{ $prefix }" не найдена в результате обнаружения
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = в сети несколько узлов; используйте --peer, чтобы выбрать один
 error-version-mismatch = несовпадение версий: клиент v{ $client_v }, сервер v{ $server_v }. Перезапустите службу после обновления.
 error-unknown-command = неизвестная команда "{ $cmd }". Возможно, служба имеет более старую версию. Перезапустите её после обновления.
 
@@ -77,7 +77,7 @@ error-transport-bind-failed-no-port = не удалось выполнить п�
 error-transport-unknown-network = неизвестная сеть "{ $detail }"; доступна только "local"
 
 # -- Pairing messages --
-msg-overlay-peer-id = peer: { $peer }
+msg-overlay-peer-id = узел: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ПОСЛЕДНИЙ РАЗ

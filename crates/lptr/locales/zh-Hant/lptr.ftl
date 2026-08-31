@@ -62,7 +62,7 @@ error-wrong-pick = 驗證時選擇錯誤。配對未完成。
 error-verification-timeout = 驗證時間已過期
 error-peer-binding-mismatch = 對方的身分與目標不符
 error-target-not-found = 在探索結果中找不到符合「{ $prefix }」的目標
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = 網路中有多個對方；請使用 --peer 選擇一個
 error-version-mismatch = 版本不符: 用戶端 v{ $client_v }，伺服器 v{ $server_v }。請在升級後重新啟動服務。
 error-unknown-command = 未知的命令「{ $cmd }」。服務可能是較舊的版本。請在升級後重新啟動它。
 
@@ -77,7 +77,7 @@ error-transport-bind-failed-no-port = 繫結失敗: { $detail }
 error-transport-unknown-network = 未知的網路「{ $detail }」；目前僅支援「local」
 
 # -- Pairing messages --
-msg-overlay-peer-id = peer: { $peer }
+msg-overlay-peer-id = 對方: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = 狀態
 header-last-seen = 最後上線

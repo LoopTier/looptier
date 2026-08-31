@@ -62,7 +62,7 @@ error-wrong-pick = yanlış doğrulama seçimi. Eşleştirme tamamlanamadı.
 error-verification-timeout = doğrulama penceresinin süresi doldu
 error-peer-binding-mismatch = eşin kimliği hedefle eşleşmiyor
 error-target-not-found = keşif sonucunda "{ $prefix }" için hedef bulunamadı
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = ağda birden fazla eş var; birini seçmek için --peer kullanın
 error-version-mismatch = sürüm uyuşmazlığı: istemci v{ $client_v }, sunucu v{ $server_v }. Yükseltmeden sonra hizmeti yeniden başlatın.
 error-unknown-command = bilinmeyen komut "{ $cmd }". Hizmet daha eski bir sürüm olabilir. Yükseltmeden sonra yeniden başlatın.
 
@@ -77,7 +77,7 @@ error-transport-bind-failed-no-port = bağlanma başarısız oldu: { $detail }
 error-transport-unknown-network = bilinmeyen ağ "{ $detail }"; yalnızca "local" kullanılabilir
 
 # -- Pairing messages --
-msg-overlay-peer-id = peer: { $peer }
+msg-overlay-peer-id = eş: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } sn
 header-status = DURUM
 header-last-seen = SON GÖRÜLME

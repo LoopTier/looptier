@@ -62,7 +62,7 @@ error-wrong-pick = mauvais choix de vérification. L'appairage n'a pas abouti.
 error-verification-timeout = la fenêtre de vérification a expiré
 error-peer-binding-mismatch = l'identité du pair ne correspond pas à la cible
 error-target-not-found = aucune cible trouvée pour "{ $prefix }" dans le résultat de la découverte
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = plusieurs pairs sur le réseau ; utilisez --peer pour en sélectionner un
 error-version-mismatch = versions incompatibles : client v{ $client_v }, serveur v{ $server_v }. Redémarrez le service après une mise à niveau.
 error-unknown-command = commande inconnue "{ $cmd }". Le service a peut-être une version plus ancienne. Redémarrez-le après une mise à niveau.
 
@@ -77,7 +77,7 @@ error-transport-bind-failed-no-port = la liaison a échoué : { $detail }
 error-transport-unknown-network = réseau inconnu "{ $detail }" ; seul "local" est disponible
 
 # -- Pairing messages --
-msg-overlay-peer-id = peer: { $peer }
+msg-overlay-peer-id = pair : { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUT
 header-last-seen = DERNIÈRE ACTIVITÉ

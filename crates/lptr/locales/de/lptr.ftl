@@ -62,7 +62,7 @@ error-wrong-pick = falsche Auswahl bei der Verifizierung. Die Kopplung wurde nic
 error-verification-timeout = das Verifizierungsfenster ist abgelaufen
 error-peer-binding-mismatch = die Identität des Peers stimmt nicht mit dem Ziel überein
 error-target-not-found = für "{ $prefix }" wurde im Erkennungsergebnis kein Ziel gefunden
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = mehrere Peers im Netzwerk; verwende --peer, um einen auszuwählen
 error-version-mismatch = Versionskonflikt: Client v{ $client_v }, Server v{ $server_v }. Starte den Dienst nach einem Upgrade neu.
 error-unknown-command = unbekannter Befehl "{ $cmd }". Der Dienst hat möglicherweise eine ältere Version. Starte ihn nach einem Upgrade neu.
 
@@ -77,7 +77,7 @@ error-transport-bind-failed-no-port = die Bindung ist fehlgeschlagen: { $detail 
 error-transport-unknown-network = unbekanntes Netzwerk "{ $detail }"; nur "local" ist verfügbar
 
 # -- Pairing messages --
-msg-overlay-peer-id = peer: { $peer }
+msg-overlay-peer-id = Peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = ZULETZT GESEHEN

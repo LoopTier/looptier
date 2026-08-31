@@ -62,7 +62,7 @@ error-wrong-pick = seleção de verificação incorreta. O pareamento não foi c
 error-verification-timeout = a janela de verificação expirou
 error-peer-binding-mismatch = a identidade do peer não corresponde ao destino
 error-target-not-found = nenhum destino encontrado para "{ $prefix }" no resultado da descoberta
-error-ambiguous-peer = multiple peers on the network; use --peer to select one
+error-ambiguous-peer = há vários peers na rede; use --peer para selecionar um
 error-version-mismatch = incompatibilidade de versão: cliente v{ $client_v }, servidor v{ $server_v }. Reinicie o serviço após uma atualização.
 error-unknown-command = comando desconhecido "{ $cmd }". O serviço pode estar em uma versão mais antiga. Reinicie-o após uma atualização.
 
