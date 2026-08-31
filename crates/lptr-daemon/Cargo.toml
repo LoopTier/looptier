@@ -31,3 +31,4 @@ lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
+lptr-proto = { path = "../lptr-proto" }

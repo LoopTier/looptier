@@ -1206,6 +1206,7 @@ dependencies = [
  "libc",
  "lptr-identity",
  "lptr-ipc",
+ "lptr-proto",
  "lptr-secure",
  "lptr-transport",
  "lptr-trust",

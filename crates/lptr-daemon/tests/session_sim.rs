@@ -868,3 +868,99 @@ async fn all_probes_timeout_replacement_survives() {
         "replacement channel must survive the guarded teardown"
     );
 }
+
+/// A paired peer that sends a Rekey frame (a reserved protocol-
+/// violation type) causes the session loop to break. The session
+/// loop drops the stream (the peer reads EOF) and then removes the
+/// session table entry and the channel entry.
+///
+/// Violation type: Rekey (MessageType::Rekey on the control stream).
+/// The plaintext is built with `lptr_proto::encode_inner_header`
+/// directly -- no test-util builder needed because the function is
+/// public.
+///
+/// Falsification: change `Err(_) => break` to `Err(_) => continue`
+/// in the process_frame match in run_ik_session (lib.rs). The loop
+/// keeps the connection alive, so the EOF read times out (Elapsed)
+/// and "peer must read EOF after the violation" goes RED.
+#[tokio::test]
+async fn paired_session_violation_tears_down_session_and_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (client_stream, mut server_stream, init_session, mut resp_session, id_a, id_b) =
+        paired_ik_sessions(170, 171).await;
+
+    // Set up the initiator side as the VICTIM: insert session, wire
+    // the channel, and spawn the session loop.
+    let sessions = Arc::new(Mutex::new(SessionTable::new(id_a.clone())));
+    let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let established = init_session.established_at();
+    sessions.lock().unwrap().insert(init_session);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    channels.lock().unwrap().insert(id_b.clone(), cmd_tx);
+
+    let task_sessions = Arc::clone(&sessions);
+    let task_channels = Arc::clone(&channels);
+    let task_peer = id_b.clone();
+    tokio::spawn(async move {
+        run_ik_session(
+            client_stream,
+            task_peer,
+            established,
+            task_sessions,
+            task_channels,
+            cmd_rx,
+        )
+        .await;
+    });
+
+    // From the PEER side, build and send a Rekey violation frame.
+    // The plaintext is a 5-byte inner header with MessageType::Rekey
+    // on the control stream (stream_id = 0), no payload.
+    let rekey_plaintext =
+        lptr_proto::encode_inner_header(lptr_proto::MessageType::Rekey, lptr_proto::CONTROL_STREAM);
+    let ciphertext = resp_session
+        .encrypt(&rekey_plaintext)
+        .expect("encrypt must succeed");
+    let len = (ciphertext.len() as u16).to_be_bytes();
+    server_stream
+        .write_all(&len)
+        .await
+        .expect("write len must succeed");
+    server_stream
+        .write_all(&ciphertext)
+        .await
+        .expect("write ct must succeed");
+    server_stream.flush().await.expect("flush must succeed");
+
+    // Connection teardown: the peer's next read must return EOF.
+    // This is the race-free barrier: run_ik_session's cleanup
+    // (Mutex locks, no .await) runs strictly before the owned
+    // stream is dropped, so observing EOF proves cleanup already
+    // completed. No sleep needed.
+    let mut eof_buf = [0u8; 1];
+    let read_result =
+        tokio::time::timeout(Duration::from_secs(5), server_stream.read(&mut eof_buf)).await;
+    match read_result {
+        Ok(Ok(0)) => {}  // EOF: the connection closed
+        Ok(Err(_)) => {} // I/O error: also acceptable (broken pipe)
+        other => panic!("peer must read EOF after the violation, got: {other:?}"),
+    }
+
+    // Session teardown: the table and channel map must not hold
+    // the peer. These assertions are race-free because EOF above
+    // proves the session task already completed its cleanup.
+    let has_session = sessions.lock().unwrap().get(&id_b).is_some();
+    assert!(
+        !has_session,
+        "session must be removed after a protocol violation"
+    );
+    let has_channel = channels.lock().unwrap().contains_key(&id_b);
+    assert!(
+        !has_channel,
+        "channel must be removed after a protocol violation"
+    );
+}
