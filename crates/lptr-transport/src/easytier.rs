@@ -57,27 +57,31 @@ impl SessionState {
         op_id: u64,
         waker: &std::task::Waker,
     ) -> std::task::Poll<DataPlaneCompletion> {
-        // Check the closing flag first.
+        let error_comp = DataPlaneCompletion {
+            operation_id: op_id,
+            operation_kind: 0,
+            status: 1,
+        };
+        // Fast path: check the closing flag before the lock.
         if self.closing.load(std::sync::atomic::Ordering::Acquire) {
-            return std::task::Poll::Ready(DataPlaneCompletion {
-                operation_id: op_id,
-                operation_kind: 0,
-                status: 1,
-            });
+            return std::task::Poll::Ready(error_comp);
         }
-        if let Ok(mut map) = self.pending.lock()
-            && let Some(entry) = map.get_mut(&op_id)
-        {
-            if entry.done {
-                let comp = entry.result.unwrap_or(DataPlaneCompletion {
-                    operation_id: op_id,
-                    operation_kind: 0,
-                    status: 1,
-                });
-                map.remove(&op_id);
-                return std::task::Poll::Ready(comp);
+        if let Ok(mut map) = self.pending.lock() {
+            // Recheck closing while holding the lock. A drain in
+            // wake_all_pending runs under this same lock, so if the
+            // flag is set and the entry was drained, this branch
+            // catches it instead of returning Pending.
+            if self.closing.load(std::sync::atomic::Ordering::Acquire) {
+                return std::task::Poll::Ready(error_comp);
             }
-            entry.waker = Some(waker.clone());
+            if let Some(entry) = map.get_mut(&op_id) {
+                if entry.done {
+                    let comp = entry.result.unwrap_or(error_comp);
+                    map.remove(&op_id);
+                    return std::task::Poll::Ready(comp);
+                }
+                entry.waker = Some(waker.clone());
+            }
         }
         std::task::Poll::Pending
     }
@@ -424,6 +428,7 @@ impl NetworkStack for EasytierNode {
                 );
             }
 
+            let mut guard = OpGuard::new(session.handle, op_id);
             let comp = OpFuture::new(Arc::clone(&session), op_id).await;
             if comp.status != 0 {
                 return Err(TransportError::Io {
@@ -450,6 +455,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("result take failed"),
                 });
             }
+            guard.defuse();
 
             Ok(Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>)
         })
@@ -487,6 +493,7 @@ impl NetworkStack for EasytierNode {
                     },
                 );
             }
+            let mut bind_guard = OpGuard::new(session.handle, bind_op);
             let comp = OpFuture::new(Arc::clone(&session), bind_op).await;
             if comp.status != 0 {
                 return Err(TransportError::Io {
@@ -510,6 +517,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("bind result failed"),
                 });
             }
+            bind_guard.defuse();
 
             let mut accept_op: u64 = 0;
             {
@@ -542,6 +550,7 @@ impl NetworkStack for EasytierNode {
                     },
                 );
             }
+            let mut accept_guard = OpGuard::new(session.handle, accept_op);
             let comp = OpFuture::new(Arc::clone(&session), accept_op).await;
             easytier_ffi::data_plane_resource_close(session.handle, listener);
             if comp.status != 0 {
@@ -569,6 +578,7 @@ impl NetworkStack for EasytierNode {
                     source: std::io::Error::other("accept result failed"),
                 });
             }
+            accept_guard.defuse();
 
             Ok(Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>)
         })
@@ -596,6 +606,41 @@ impl Drop for EasytierNode {
         self.session.wake_all_pending();
         easytier_ffi::data_plane_session_close(self.session.handle);
         delete_instance_sync(&self.inst_name);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpGuard: RAII free for submitted operations
+// ---------------------------------------------------------------------------
+
+/// Frees the operation handle on drop. Call `defuse` after a
+/// successful result-take to prevent the double free.
+struct OpGuard {
+    session_handle: u64,
+    op_id: u64,
+    active: bool,
+}
+
+impl OpGuard {
+    fn new(session_handle: u64, op_id: u64) -> Self {
+        Self {
+            session_handle,
+            op_id,
+            active: true,
+        }
+    }
+
+    /// Prevent the destructor from freeing the operation.
+    fn defuse(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        if self.active {
+            easytier_ffi::data_plane_operation_free(self.session_handle, self.op_id);
+        }
     }
 }
 

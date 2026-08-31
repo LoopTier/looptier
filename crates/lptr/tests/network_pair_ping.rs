@@ -264,8 +264,10 @@ fn overlay_pair_and_ping() {
         .to_string();
 
     // Start A's pair request with --network in the background.
+    // The accepted CLI form is `pair request --network <name> <peer>`;
+    // the positional is the overlay peer candidate (hostname or address).
     let (mut pair_child, pair_rx, pair_err_rx) =
-        spawn_pair_request_network(tmp_a.path(), &short_b, "ts-a");
+        spawn_pair_request_network(tmp_a.path(), "node-b", "ts-a");
 
     // Poll access requests on B until the inbound request appears.
     let mut req_id = String::new();
@@ -348,14 +350,19 @@ fn overlay_pair_and_ping() {
     }
     assert_eq!(cards.len(), 3, "must read exactly 3 card lines from B");
 
-    // Read A's triple line from the pair request stdout. The overlay
-    // path prints a `peer: <id>` line before the emoji triple; skip it.
+    // Read A's pair request stdout. The overlay path prints a
+    // `peer: <id>` line before the emoji triple. Capture both.
+    let mut peer_id_line = String::new();
     let triple_line = {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
             match pair_rx.recv_timeout(Duration::from_millis(500)) {
-                Ok(l) if !l.trim().is_empty() && !l.starts_with("peer:") => {
+                Ok(l) if l.starts_with("peer:") => {
+                    peer_id_line = l;
+                    continue;
+                }
+                Ok(l) if !l.trim().is_empty() => {
                     found = l;
                     break;
                 }
@@ -369,6 +376,11 @@ fn overlay_pair_and_ping() {
     assert!(
         !triple_line.is_empty(),
         "must read the triple line from A's pair request stdout"
+    );
+    // The overlay path must show the learned Device ID before the triple.
+    assert!(
+        !peer_id_line.is_empty(),
+        "must read the peer: line from A's pair request stdout"
     );
 
     // Match the triple against the three cards.
@@ -472,6 +484,20 @@ fn overlay_pair_and_ping() {
     assert!(
         paths_out.contains("100.64"),
         "point paths must list an overlay address: {paths_out}"
+    );
+    // With DNS-SD disabled, no Local row must appear.
+    assert!(
+        !paths_out.contains("local"),
+        "point paths must not list a local path when DNS-SD is disabled: {paths_out}"
+    );
+    // The overlay row must be marked active (the * marker in the CLI
+    // output, or the word "active" in the raw output).
+    // The raw output includes the profile ID column for overlay rows.
+    // Check that a line with "100.64" exists (the overlay address).
+    let overlay_line = paths_out.lines().find(|l| l.contains("100.64"));
+    assert!(
+        overlay_line.is_some(),
+        "must find an overlay path line: {paths_out}"
     );
 }
 

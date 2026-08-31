@@ -370,6 +370,9 @@ pub struct Daemon {
     started_at: Instant,
     /// Whether discovery advertising is active.
     advertising: Arc<Mutex<bool>>,
+    /// Cooperative shutdown flag. When set, `rejoin_saved_profiles`
+    /// stops inserting stacks and spawning accept loops.
+    shutting_down: Arc<std::sync::atomic::AtomicBool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -444,6 +447,7 @@ impl Daemon {
             known_keys: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
+            shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -492,6 +496,7 @@ impl Daemon {
                     known_keys: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
+                    shutting_down: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 }))
             }
             None => Ok(None),
@@ -872,6 +877,16 @@ impl Daemon {
             };
             match result {
                 Ok(stack) => {
+                    // Check the shutdown flag before inserting. The
+                    // flag is set by shutdown before waiting for this
+                    // task, so a stack inserted after the flag is set
+                    // would start an accept loop that shutdown misses.
+                    if self
+                        .shutting_down
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        break;
+                    }
                     let stack_clone = Arc::clone(&stack);
                     if let Ok(mut stacks) = self.network_stacks().lock() {
                         stacks.insert(profile.id.clone(), stack);
@@ -927,6 +942,13 @@ impl Daemon {
         if let Ok(mut v) = self.advertising.lock() {
             *v = active;
         }
+    }
+
+    /// Signal the cooperative shutdown flag. After this call,
+    /// `rejoin_saved_profiles` will stop inserting new stacks.
+    pub fn signal_shutdown(&self) {
+        self.shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Return the set of paired Device IDs. When the set is non-empty, the
@@ -1338,7 +1360,14 @@ pub async fn dial_peer_by_id(
             })?;
 
     // Build the session (we are the initiator).
-    let session = lptr_secure::session::Session::new(peer_id.clone(), transport, true);
+    let mut session = lptr_secure::session::Session::new(peer_id.clone(), transport, true);
+    // Record which network profile and address the session connected
+    // through so `point paths` can mark the active row.
+    if let Some(ref profile) = connected_profile
+        && let Some((ref addr, port)) = connected_addr
+    {
+        session.set_connected_via(profile.clone(), addr.clone(), port);
+    }
     let established = session.established_at();
 
     // Update the trust store last-seen time.
@@ -1346,23 +1375,36 @@ pub async fn dial_peer_by_id(
         ts.touch(peer_id);
     }
 
-    // Record the address hint for overlay paths (M2).
+    // Record the address hint for overlay paths (M2). Clone data
+    // out of the lock and run the I/O on a blocking thread.
     if let Some(ref profile) = connected_profile
-        && let Some((ref addr, port)) = connected_addr
-        && let Ok(reg) = daemon.network_registry().lock()
+        && let Some((ref addr, dial_port)) = connected_addr
     {
-        let mut hints = network::hints::HintStore::load(reg.data_dir());
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let added = reg
-            .file_profile(profile)
-            .map(|fp| fp.added_utc)
-            .unwrap_or(now);
-        hints.put(&peer_id.full(), profile, addr, port, now, added);
-        if let Err(e) = hints.save() {
-            tracing::warn!("hint save: {e}");
+        let hint_data = daemon.network_registry().lock().ok().map(|reg| {
+            let data_dir = reg.data_dir().to_path_buf();
+            let added = reg
+                .file_profile(profile)
+                .map(|fp| fp.added_utc)
+                .unwrap_or(0);
+            (data_dir, added)
+        });
+        if let Some((data_dir, added)) = hint_data {
+            let dev = peer_id.full();
+            let pid = profile.clone();
+            let a = addr.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let mut hints = network::hints::HintStore::load(&data_dir);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                let add_t = if added == 0 { now } else { added };
+                hints.put(&dev, &pid, &a, dial_port, now, add_t);
+                if let Err(e) = hints.save() {
+                    tracing::warn!("hint save: {e}");
+                }
+            })
+            .await;
         }
     }
 

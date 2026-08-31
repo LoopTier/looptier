@@ -62,7 +62,6 @@ error-wrong-pick = pilihan verifikasi salah. Pemasangan tidak selesai.
 error-verification-timeout = jendela waktu verifikasi habis
 error-peer-binding-mismatch = identitas rekan tidak cocok dengan tujuan
 error-target-not-found = tidak ada tujuan ditemukan untuk "{ $prefix }" pada hasil penemuan
-error-ambiguous-peer = beberapa rekan di jaringan; gunakan --peer untuk memilih satu
 error-version-mismatch = versi tidak cocok: klien v{ $client_v }, server v{ $server_v }. Mulai ulang layanan setelah pembaruan.
 error-unknown-command = perintah tidak dikenal "{ $cmd }". Layanan mungkin memakai versi lama. Mulai ulang setelah pembaruan.
 

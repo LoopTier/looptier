@@ -62,7 +62,6 @@ error-wrong-pick = 验证时选择错误。配对未完成。
 error-verification-timeout = 验证时间已过期
 error-peer-binding-mismatch = 对方的身份与目标不符
 error-target-not-found = 在发现结果中找不到符合“{ $prefix }”的目标
-error-ambiguous-peer = 网络中有多个对方；请使用 --peer 选择一个
 error-version-mismatch = 版本不匹配: 客户端 v{ $client_v }，服务器 v{ $server_v }。请在升级后重新启动服务。
 error-unknown-command = 未知命令“{ $cmd }”。服务可能是较旧的版本。请在升级后重新启动它。
 

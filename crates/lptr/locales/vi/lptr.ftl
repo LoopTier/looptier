@@ -62,7 +62,6 @@ error-wrong-pick = lựa chọn xác minh sai. Việc ghép cặp chưa hoàn t�
 error-verification-timeout = cửa sổ xác minh đã hết hạn
 error-peer-binding-mismatch = danh tính của thiết bị ngang hàng không khớp với đích
 error-target-not-found = không tìm thấy đích nào cho "{ $prefix }" trong kết quả khám phá
-error-ambiguous-peer = có nhiều thiết bị ngang hàng trong mạng; dùng --peer để chọn một thiết bị
 error-version-mismatch = phiên bản không khớp: máy khách v{ $client_v }, máy chủ v{ $server_v }. Khởi động lại dịch vụ sau khi nâng cấp.
 error-unknown-command = lệnh không xác định "{ $cmd }". Dịch vụ có thể đang chạy phiên bản cũ hơn. Khởi động lại dịch vụ sau khi nâng cấp.
 

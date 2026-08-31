@@ -597,10 +597,19 @@ async fn handle_pair_request_flow(
                 return Ok(());
             }
         };
-        // Resolve the overlay peer address. When `--peer` names a
-        // candidate, match it against the stack's peer list. When the
-        // caller omits `--peer`, use the sole peer; reject when multiple
-        // peers exist.
+        // Resolve the overlay peer address. The CLI always sends the
+        // positional peer candidate in pp.peer on the overlay path.
+        let wanted = match pp.peer {
+            Some(ref w) => w.clone(),
+            None => {
+                let reply = ServerMsg::err(IpcError::simple(
+                    ERR_TARGET_NOT_FOUND,
+                    "error-target-not-found",
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
         let peer_addr = {
             let stack = daemon
                 .network_stacks()
@@ -621,39 +630,23 @@ async fn handle_pair_request_flow(
             let peers = tokio::task::spawn_blocking(move || stack.peers_sync())
                 .await
                 .unwrap_or_default();
-            if let Some(ref wanted) = pp.peer {
-                // Match by address or by hostname.
-                match peers
-                    .iter()
-                    .find(|p| p.address == *wanted || p.name == *wanted)
-                {
-                    Some(p) => p.address.clone(),
-                    None => {
-                        let mut args = BTreeMap::new();
-                        args.insert("peer".to_string(), wanted.clone());
-                        let reply = ServerMsg::err(IpcError::with_args(
-                            ERR_TARGET_NOT_FOUND,
-                            "error-target-not-found",
-                            args,
-                        ));
-                        timed_write_msg(writer, &reply).await?;
-                        return Ok(());
-                    }
+            // Match the candidate by address or hostname.
+            match peers
+                .iter()
+                .find(|p| p.address == wanted || p.name == wanted)
+            {
+                Some(p) => p.address.clone(),
+                None => {
+                    let mut args = BTreeMap::new();
+                    args.insert("prefix".to_string(), wanted);
+                    let reply = ServerMsg::err(IpcError::with_args(
+                        ERR_TARGET_NOT_FOUND,
+                        "error-target-not-found",
+                        args,
+                    ));
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
                 }
-            } else if peers.len() == 1 {
-                peers[0].address.clone()
-            } else if peers.is_empty() {
-                let reply = ServerMsg::err(IpcError::simple(
-                    ERR_TARGET_NOT_FOUND,
-                    "error-target-not-found",
-                ));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
-            } else {
-                let reply =
-                    ServerMsg::err(IpcError::simple("ambiguous_peer", "error-ambiguous-peer"));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
             }
         };
         // Dial through the overlay stack.
@@ -806,22 +799,36 @@ async fn handle_pair_request_flow(
         };
 
         // Record the address hint after a successful overlay pairing.
+        // Clone the needed data out of the lock, then run the I/O on
+        // a blocking thread.
         if let Ok(ref r) = initiator_result
             && r.paired
-            && let Ok(reg) = daemon.network_registry().lock()
         {
-            let mut hints = crate::network::hints::HintStore::load(reg.data_dir());
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let added = reg
-                .file_profile(&profile.id)
-                .map(|fp| fp.added_utc)
-                .unwrap_or(now);
-            hints.put(&target_id.full(), &profile.id, &peer_addr, port, now, added);
-            if let Err(e) = hints.save() {
-                tracing::warn!("overlay hint save: {e}");
+            let hint_data = daemon.network_registry().lock().ok().map(|reg| {
+                let data_dir = reg.data_dir().to_path_buf();
+                let added = reg
+                    .file_profile(&profile.id)
+                    .map(|fp| fp.added_utc)
+                    .unwrap_or(0);
+                (data_dir, added)
+            });
+            if let Some((data_dir, added)) = hint_data {
+                let dev = target_id.full();
+                let pid = profile.id.clone();
+                let addr = peer_addr.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut hints = crate::network::hints::HintStore::load(&data_dir);
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let a = if added == 0 { now } else { added };
+                    hints.put(&dev, &pid, &addr, port, now, a);
+                    if let Err(e) = hints.save() {
+                        tracing::warn!("overlay hint save: {e}");
+                    }
+                })
+                .await;
             }
         }
 

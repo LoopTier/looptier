@@ -161,15 +161,16 @@ enum PointAction {
 #[derive(Subcommand)]
 enum PairAction {
     /// Send a pairing request to a target Point.
+    ///
+    /// On the overlay path (`--network`), the positional argument is the
+    /// overlay peer address or hostname to dial.
     Request {
-        /// The target Point (prefix or full Device ID).
+        /// Target Point (Device ID prefix) or overlay peer (address /
+        /// hostname when `--network` is given).
         point: String,
         /// The overlay network to dial through.
         #[arg(long)]
         network: Option<String>,
-        /// The overlay peer address or hostname to dial.
-        #[arg(long, requires = "network")]
-        peer: Option<String>,
     },
     /// Show the status of a pairing request.
     Status {
@@ -327,11 +328,9 @@ fn main() {
             }
         },
         Command::Pair { action } => match action {
-            PairAction::Request {
-                point,
-                network,
-                peer,
-            } => cmd_pair_request_ipc(&cat, &data_dir, &point, network.as_deref(), peer.as_deref()),
+            PairAction::Request { point, network } => {
+                cmd_pair_request_ipc(&cat, &data_dir, &point, network.as_deref())
+            }
             PairAction::Status { id } => {
                 let params = encode_body(&PairStatusParams { id }).ok();
                 cmd_ipc_with_params(
@@ -897,9 +896,16 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
         }
 
-        // 1b. Abort the rejoin task so a mid-shutdown stack insert
-        //     does not start a new accept loop after shutdown.
-        _rejoin_handle.abort();
+        // 1b. Signal the cooperative shutdown flag so the rejoin task
+        //     stops inserting stacks, then wait for it with a bounded
+        //     timeout. JoinHandle::abort has no effect on a running
+        //     spawn_blocking task, so cooperative cancellation is used.
+        daemon.signal_shutdown();
+        let _ = tokio::time::timeout(
+            tokio::time::Duration::from_secs(10),
+            _rejoin_handle,
+        )
+        .await;
 
         // 1c. Shut down overlay stacks and join accept tasks.
         daemon.shutdown_overlays().await;
@@ -928,15 +934,20 @@ fn cmd_pair_request_ipc(
     data_dir: &Path,
     point: &str,
     network: Option<&str>,
-    peer: Option<&str>,
 ) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
     rt.block_on(async {
+        // On the overlay path the positional argument is the peer
+        // candidate, not a Device ID prefix.
         let params = lptr_ipc::encode_body(&PairRequestParams {
             point: point.to_string(),
             network: network.map(|s| s.to_string()),
-            peer: peer.map(|s| s.to_string()),
+            peer: if network.is_some() {
+                Some(point.to_string())
+            } else {
+                None
+            },
         })
         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
 

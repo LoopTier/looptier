@@ -62,7 +62,6 @@ error-wrong-pick = nieprawidłowy wybór podczas weryfikacji. Parowanie nie zost
 error-verification-timeout = okno weryfikacji wygasło
 error-peer-binding-mismatch = tożsamość węzła nie zgadza się z celem
 error-target-not-found = nie znaleziono celu dla „{ $prefix }” w wyniku wykrywania
-error-ambiguous-peer = w sieci jest wiele węzłów; użyj --peer, aby wybrać jeden
 error-version-mismatch = niezgodność wersji: klient v{ $client_v }, serwer v{ $server_v }. Uruchom usługę ponownie po aktualizacji.
 error-unknown-command = nieznane polecenie „{ $cmd }”. Usługa może mieć starszą wersję. Uruchom ją ponownie po aktualizacji.
 

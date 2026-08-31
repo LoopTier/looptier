@@ -62,7 +62,6 @@ error-wrong-pick = yanlış doğrulama seçimi. Eşleştirme tamamlanamadı.
 error-verification-timeout = doğrulama penceresinin süresi doldu
 error-peer-binding-mismatch = eşin kimliği hedefle eşleşmiyor
 error-target-not-found = keşif sonucunda "{ $prefix }" için hedef bulunamadı
-error-ambiguous-peer = ağda birden fazla eş var; birini seçmek için --peer kullanın
 error-version-mismatch = sürüm uyuşmazlığı: istemci v{ $client_v }, sunucu v{ $server_v }. Yükseltmeden sonra hizmeti yeniden başlatın.
 error-unknown-command = bilinmeyen komut "{ $cmd }". Hizmet daha eski bir sürüm olabilir. Yükseltmeden sonra yeniden başlatın.
 

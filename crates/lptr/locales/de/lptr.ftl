@@ -62,7 +62,6 @@ error-wrong-pick = falsche Auswahl bei der Verifizierung. Die Kopplung wurde nic
 error-verification-timeout = das Verifizierungsfenster ist abgelaufen
 error-peer-binding-mismatch = die Identität des Peers stimmt nicht mit dem Ziel überein
 error-target-not-found = für "{ $prefix }" wurde im Erkennungsergebnis kein Ziel gefunden
-error-ambiguous-peer = mehrere Peers im Netzwerk; verwende --peer, um einen auszuwählen
 error-version-mismatch = Versionskonflikt: Client v{ $client_v }, Server v{ $server_v }. Starte den Dienst nach einem Upgrade neu.
 error-unknown-command = unbekannter Befehl "{ $cmd }". Der Dienst hat möglicherweise eine ältere Version. Starte ihn nach einem Upgrade neu.
 

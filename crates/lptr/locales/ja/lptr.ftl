@@ -62,7 +62,6 @@ error-wrong-pick = 検証時の選択が誤っています。ペアリングは�
 error-verification-timeout = 検証時間の期限が切れました
 error-peer-binding-mismatch = 相手の ID が対象と一致しません
 error-target-not-found = 検出結果に「{ $prefix }」に一致する対象が見つかりません
-error-ambiguous-peer = ネットワーク上に複数の相手がいます。--peer で 1 つ選択してください
 error-version-mismatch = バージョンが一致しません: クライアント v{ $client_v }、サーバー v{ $server_v }。アップグレード後にサービスを再起動してください。
 error-unknown-command = 不明なコマンド「{ $cmd }」。サービスが古いバージョンの可能性があります。アップグレード後に再起動してください。
 

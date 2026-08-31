@@ -36,6 +36,11 @@ pub struct Session {
     /// Set to `true` after a decryption failure. Once set, both encrypt and
     /// decrypt refuse all operations.
     failed: bool,
+    /// The network profile ID used to connect (e.g. a Tailscale profile
+    /// ID). `None` for Local connections or inbound sessions.
+    connected_profile: Option<String>,
+    /// The overlay address and port used to connect.
+    connected_addr: Option<(String, u16)>,
 }
 
 impl Session {
@@ -48,6 +53,8 @@ impl Session {
             is_initiator,
             established_at: Instant::now(),
             failed: false,
+            connected_profile: None,
+            connected_addr: None,
         }
     }
 
@@ -65,7 +72,25 @@ impl Session {
             is_initiator,
             established_at: Instant::now(),
             failed: false,
+            connected_profile: None,
+            connected_addr: None,
         }
+    }
+
+    /// Record the network profile and address used to connect.
+    pub fn set_connected_via(&mut self, profile_id: String, address: String, port: u16) {
+        self.connected_profile = Some(profile_id);
+        self.connected_addr = Some((address, port));
+    }
+
+    /// The network profile ID used to connect, if any.
+    pub fn connected_profile(&self) -> Option<&str> {
+        self.connected_profile.as_deref()
+    }
+
+    /// The overlay address and port used to connect, if any.
+    pub fn connected_addr(&self) -> Option<(&str, u16)> {
+        self.connected_addr.as_ref().map(|(a, p)| (a.as_str(), *p))
     }
 
     /// Return `true` when the session is permanently closed.

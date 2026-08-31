@@ -422,44 +422,72 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     };
 
-    // Get the peer's address and port from the discovery cache.
-    let (address, port) = {
-        let cache = daemon.discovery_cache().lock().ok();
-        match cache.as_ref().and_then(|c| c.get(&peer_id)) {
-            Some(point) => {
-                let ordered = lptr_transport::local::order_addresses(&point.addrs);
-                let addr_str = ordered.first().map(|a| a.to_string()).unwrap_or_default();
-                (addr_str, point.port)
-            }
-            None => (String::new(), 0),
-        }
+    // Read the session's connected-via metadata to mark the active
+    // path. The session table is behind a std::sync::Mutex.
+    let (active_profile, _active_addr) = {
+        let st = daemon.sessions().lock().ok();
+        st.as_ref()
+            .and_then(|s| s.get(&peer_id))
+            .map(|s| {
+                (
+                    s.connected_profile().map(|p| p.to_string()),
+                    s.connected_addr().map(|(a, p)| (a.to_string(), p)),
+                )
+            })
+            .unwrap_or((None, None))
     };
 
-    // Build the paths list: local path from the discovery cache, plus
-    // overlay paths from the hint store.
-    let mut paths = vec![PathInfo {
-        network: "local".to_string(),
-        address,
-        port,
-        latency_us: latency,
-        active: true,
-    }];
+    let mut paths: Vec<PathInfo> = Vec::new();
 
-    if let Ok(reg) = daemon.network_registry().lock() {
-        let hints = crate::network::hints::HintStore::load(reg.data_dir());
-        for (profile_id, hint) in hints.hints_for_device(&peer_id.full()) {
-            let net_name = reg
-                .file_profile(profile_id)
-                .map(|fp| fp.display_name.clone())
-                .unwrap_or_else(|| profile_id.to_string());
+    // Local row: include only when a Local candidate exists.
+    {
+        let cache = daemon.discovery_cache().lock().ok();
+        if let Some(point) = cache.as_ref().and_then(|c| c.get(&peer_id)) {
+            let ordered = lptr_transport::local::order_addresses(&point.addrs);
+            let addr_str = ordered.first().map(|a| a.to_string()).unwrap_or_default();
             paths.push(PathInfo {
-                network: net_name,
-                address: hint.address.clone(),
-                port: hint.port,
-                latency_us: None,
-                active: false,
+                network: "local".to_string(),
+                address: addr_str,
+                port: point.port,
+                latency_us: latency,
+                active: active_profile.is_none(),
             });
         }
+    }
+
+    // Overlay rows from the hint store, using profile IDs. Clone the
+    // data directory out of the lock, then run the I/O on a blocking
+    // thread.
+    let hints_data = {
+        let data_dir = daemon
+            .network_registry()
+            .lock()
+            .ok()
+            .map(|reg| reg.data_dir().to_path_buf());
+        let dev_full = peer_id.full();
+        match data_dir {
+            Some(dir) => tokio::task::spawn_blocking(move || {
+                let hints = crate::network::hints::HintStore::load(&dir);
+                hints
+                    .hints_for_device(&dev_full)
+                    .iter()
+                    .map(|(pid, h)| (pid.to_string(), h.address.clone(), h.port))
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .ok(),
+            None => None,
+        }
+        .unwrap_or_default()
+    };
+    for (pid, addr, p) in &hints_data {
+        paths.push(PathInfo {
+            network: pid.clone(),
+            address: addr.clone(),
+            port: *p,
+            latency_us: None,
+            active: active_profile.as_deref() == Some(pid.as_str()),
+        });
     }
 
     let result = PathsResult { paths };

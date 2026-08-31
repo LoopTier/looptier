@@ -62,7 +62,6 @@ error-wrong-pick = неправильний вибір під час перев�
 error-verification-timeout = час вікна перевірки минув
 error-peer-binding-mismatch = ідентифікація вузла не відповідає цілі
 error-target-not-found = ціль для "{ $prefix }" не знайдено в результаті виявлення
-error-ambiguous-peer = у мережі є кілька вузлів; використовуйте --peer, щоб вибрати один
 error-version-mismatch = невідповідність версій: клієнт v{ $client_v }, сервер v{ $server_v }. Перезапустіть службу після оновлення.
 error-unknown-command = невідома команда "{ $cmd }". Можливо, служба має старішу версію. Перезапустіть її після оновлення.
 

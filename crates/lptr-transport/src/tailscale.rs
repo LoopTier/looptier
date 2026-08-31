@@ -462,10 +462,6 @@ impl Drop for OwnedRawFd {
     }
 }
 
-// SAFETY: a raw fd is a plain integer and safe to send across threads.
-#[cfg(unix)]
-unsafe impl Send for OwnedRawFd {}
-
 #[cfg(unix)]
 fn wrap_fd(fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
     use std::os::unix::io::FromRawFd;

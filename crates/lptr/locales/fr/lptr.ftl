@@ -62,7 +62,6 @@ error-wrong-pick = mauvais choix de vérification. L'appairage n'a pas abouti.
 error-verification-timeout = la fenêtre de vérification a expiré
 error-peer-binding-mismatch = l'identité du pair ne correspond pas à la cible
 error-target-not-found = aucune cible trouvée pour "{ $prefix }" dans le résultat de la découverte
-error-ambiguous-peer = plusieurs pairs sur le réseau ; utilisez --peer pour en sélectionner un
 error-version-mismatch = versions incompatibles : client v{ $client_v }, serveur v{ $server_v }. Redémarrez le service après une mise à niveau.
 error-unknown-command = commande inconnue "{ $cmd }". Le service a peut-être une version plus ancienne. Redémarrez-le après une mise à niveau.
 
