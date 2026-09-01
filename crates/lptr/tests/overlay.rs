@@ -166,6 +166,50 @@ fn join_tailnet(tmp1: &std::path::Path, tmp2: &std::path::Path, url: &str, key1:
     std::thread::sleep(Duration::from_secs(5));
 }
 
+/// Wait until the local browse of `data_dir` lists the Point
+/// `short_id`.
+///
+/// `point discover --network local` browses the local network. The
+/// first column of the table is POINT. That column holds the short
+/// Device ID. A Local candidate fills the column. An overlay candidate
+/// leaves it empty, because the overlay gives reachability, never
+/// identity. The helper therefore compares the first column with the
+/// short Device ID of the peer.
+///
+/// The helper repeats the command until the row appears, or until the
+/// budget of 30 s ends. A budget miss fails the test. It is never a
+/// skip.
+///
+/// The helper runs on macOS only. Bonjour keeps local discovery alive
+/// there.
+#[cfg(target_os = "macos")]
+fn wait_for_local_candidate(data_dir: &std::path::Path, short_id: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["point", "discover", "--network", "local"])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("point discover must run");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        // Skip the header row. Match the POINT column of each data row.
+        let found = stdout
+            .lines()
+            .skip(1)
+            .any(|line| line.split_whitespace().next() == Some(short_id));
+        if found {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Local candidate {short_id} must appear in 30 s; \
+             last discover output: {stdout}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -371,6 +415,15 @@ fn pair_ping_fixture_tailnet() {
         .and_then(|l| l.split_whitespace().next())
         .expect("must find a tailscale profile row in network list")
         .to_string();
+
+    // On macOS, Bonjour keeps local discovery alive. B's Local
+    // candidate can reach A at any moment. Wait for that candidate
+    // before the dial. The wait removes the race between Bonjour
+    // discovery and the dial. Without the wait, the active path
+    // depends on the arrival time of the mDNS record. Linux runs no
+    // wait, because the invalid D-Bus address stops Avahi there.
+    #[cfg(target_os = "macos")]
+    wait_for_local_candidate(tmp_a.path(), &short_b);
 
     // Start A's pair request with --network in the background.
     // The accepted CLI form is `pair request --network <name> <peer>`;
@@ -602,8 +655,10 @@ fn pair_ping_fixture_tailnet() {
     // DBUS_SYSTEM_BUS_ADDRESS silences Avahi, not Bonjour. On Linux
     // local discovery stops, so the overlay path is the only path. On
     // macOS local discovery stays alive, and the preferred Local
-    // candidate wins. Overlay discovery, pairing, and ping run the
-    // same way on both platforms.
+    // candidate wins. The wait before the pair step makes that winner
+    // deterministic: A holds B's Local candidate before the dial.
+    // Overlay discovery, pairing, and ping run the same way on both
+    // platforms.
     // Falsification: remove the active-marker logic in the paths
     // handler -> the * disappears and the assertion fails.
     #[cfg(target_os = "linux")]
