@@ -1,11 +1,14 @@
 //! Simulation tests for the candidate walk in dial_peer_by_id.
 //!
-//! These tests verify the transport ordering: Local wins first, then
-//! overlay fallback when Local is dead, and dead candidates are
-//! skipped to the next live one.
+//! Three scenarios:
+//! 1. Local succeeds first (overlay candidates are never tried).
+//! 2. Local is dead, the overlay candidate succeeds.
+//! 3. The first overlay candidate is dead, the walk skips to the next
+//!    live one.
 
 use lptr_daemon::Daemon;
 use lptr_identity::DeviceId;
+use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
 use lptr_trust::store::PeerRecord;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
@@ -22,23 +25,89 @@ fn gen_keypair(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
     (secret, pub_bytes, id)
 }
 
-/// Local candidate succeeds first: when a real TCP listener exists at
-/// the Local address, dial_peer_by_id connects to it before trying
-/// overlay candidates. When Local is dead and no overlay stack exists,
-/// the walk returns an error (dead candidate skip).
-///
-/// Falsification: remove the Local candidate from the walk -> the dial
-/// returns NoAddress (no overlay stacks or hints) and the test fails.
-#[tokio::test]
-async fn local_wins_then_overlay() {
-    let (_secret_a, _pub_a, _id_a) = gen_keypair(50);
+/// A fake overlay stack that dials by connecting to a loopback TCP
+/// listener. This lets the candidate walk reach and succeed through
+/// the overlay path without a real Tailscale or EasyTier node.
+struct LoopbackStack {
+    target_port: u16,
+}
+
+impl NetworkStack for LoopbackStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        vec![IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1))]
+    }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        let port = self.target_port;
+        Box::pin(async move {
+            let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
+                .await
+                .map_err(|e| lptr_transport::TransportError::Io {
+                    context: "loopback dial".into(),
+                    source: e,
+                })?;
+            Ok(Box::new(tcp) as Box<dyn lptr_transport::Connection>)
+        })
+    }
+    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "not implemented".into(),
+                source: std::io::Error::other("stub"),
+            })
+        })
+    }
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A fake overlay stack whose dial always fails.
+struct DeadStack;
+
+impl NetworkStack for DeadStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "dead".into(),
+                source: std::io::Error::other("dead"),
+            })
+        })
+    }
+    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "dead".into(),
+                source: std::io::Error::other("dead"),
+            })
+        })
+    }
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Helper: set up a Daemon with peer B in the trust store and the
+/// handshake materials ready. Returns (daemon, secret_b, id_b).
+async fn setup_daemon_with_peer(
+    tmp: &std::path::Path,
+) -> (Arc<Daemon>, [u8; 32], [u8; 32], DeviceId) {
     let (secret_b, pub_b, id_b) = gen_keypair(51);
-
-    let tmp = tempfile::TempDir::new().unwrap();
-    let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
-
-    // Insert a trust record for peer B so dial_peer_by_id can look up
-    // the public key.
+    let daemon = Arc::new(Daemon::start(tmp.to_path_buf()).unwrap());
     if let Ok(mut ts) = daemon.trust_store().lock() {
         let _ = ts.insert(PeerRecord {
             device_id: id_b.clone(),
@@ -49,66 +118,64 @@ async fn local_wins_then_overlay() {
             control_grant: None,
         });
     }
+    let secret_bytes = *daemon.identity().secret_key_bytes();
+    let gate: Arc<dyn lptr_secure::XxGate> = Arc::new(DenyAll);
+    let known: Arc<dyn lptr_secure::KnownKeys> = Arc::new(KnownAll);
+    daemon.set_handshake_materials(0, secret_bytes, gate, known);
+    (daemon, secret_b, secret_bytes, id_b)
+}
 
-    // Bind a local TCP listener for peer B's address.
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let local_port = listener.local_addr().unwrap().port();
+/// Helper: spawn an IK responder on the given listener.
+fn spawn_responder(
+    listener: tokio::net::TcpListener,
+    secret_b: [u8; 32],
+    initiator_pub: [u8; 32],
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (_kind, preamble) = lptr_secure::handshake::read_preamble(&mut stream)
+            .await
+            .unwrap();
+        let known = KnownKeySet(vec![initiator_pub]);
+        lptr_secure::handshake::ik_respond(&mut stream, &secret_b, &preamble, &known)
+            .await
+            .unwrap();
+    })
+}
 
-    // Insert a discovery cache entry pointing at the loopback listener.
+/// Scenario 1: Local succeeds first.
+/// Scenario 2: Local dead, overlay succeeds.
+/// Scenario 3: First overlay dead, walk skips to the next live one.
+///
+/// Falsification: remove the Local candidate insertion -> scenario 1
+/// returns NoAddress and the test fails.
+#[tokio::test]
+async fn local_wins_then_overlay() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let (daemon, secret_b, secret_bytes, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_pub = *daemon.identity().public_key_bytes();
+
+    // -- Scenario 1: Local wins. --
+    let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port1 = listener1.local_addr().unwrap().port();
     if let Ok(mut cache) = daemon.discovery_cache().lock() {
         cache.insert(lptr_transport::DiscoveredPoint {
             device_id: id_b.clone(),
             addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
-            port: local_port,
+            port: port1,
             target_capable: true,
             seen_at: Instant::now(),
         });
     }
-
-    // Also insert a hint so the overlay path is a candidate (it will
-    // be skipped because no stack exists).
-    if let Ok(reg) = daemon.network_registry().lock() {
-        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
-        hints.put(&id_b.full(), "fake-overlay", "10.99.0.1", 47100, 1000, 500);
-        let _ = hints.save();
-    }
-
-    // Set the handshake materials.
-    let secret_bytes = *daemon.identity().secret_key_bytes();
-    let gate: Arc<dyn lptr_secure::XxGate> = Arc::new(DenyAll);
-    let known: Arc<dyn lptr_secure::KnownKeys> = Arc::new(KnownAll);
-    daemon.set_handshake_materials(local_port, secret_bytes, gate, known);
-
-    // Spawn an IK responder on the listener to accept the connection.
-    let local_pub = *daemon.identity().public_key_bytes();
-    let responder_handle = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let (kind, preamble) = lptr_secure::handshake::read_preamble(&mut stream)
-            .await
-            .unwrap();
-        assert_eq!(kind, lptr_proto::HANDSHAKE_IK);
-        let known = KnownKeySet(vec![local_pub]);
-        lptr_secure::handshake::ik_respond(&mut stream, &secret_b, &preamble, &known)
-            .await
-            .unwrap();
-    });
-
-    // Call dial_peer_by_id. The Local candidate should succeed.
-    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    let r1 = spawn_responder(listener1, secret_b, local_pub);
+    let result1 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
     assert!(
-        result.is_ok(),
-        "dial must succeed via the Local candidate: {result:?}"
+        result1.is_ok(),
+        "scenario 1: Local must succeed: {result1:?}"
     );
+    r1.abort();
 
-    responder_handle.abort();
-
-    // Scenario 2: Local is dead. Remove the discovery cache entry and
-    // the existing session. The overlay hint exists but no stack is in
-    // the stack map, so the walk skips the dead candidate. The result
-    // is an error.
-    if let Ok(mut cache) = daemon.discovery_cache().lock() {
-        cache.remove(&id_b);
-    }
+    // Clean up session state for the next scenario.
     if let Ok(mut st) = daemon.sessions().lock() {
         st.remove(&id_b);
     }
@@ -116,11 +183,75 @@ async fn local_wins_then_overlay() {
         ch.remove(&id_b);
     }
 
+    // -- Scenario 2: Local dead, overlay succeeds. --
+    // Remove the discovery cache entry (Local is dead).
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.remove(&id_b);
+    }
+
+    // Bind a new listener for the overlay stack's dial target.
+    let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+
+    // Register a fake overlay stack that dials to the loopback listener.
+    let stack: Arc<dyn NetworkStack> = Arc::new(LoopbackStack { target_port: port2 });
+    if let Ok(mut os) = daemon.overlay_state().lock() {
+        os.stacks.insert("overlay-a".to_string(), stack);
+    }
+
+    // Insert a hint for the overlay profile.
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&id_b.full(), "overlay-a", "10.99.0.1", 47100, 2000, 500);
+        let _ = hints.save();
+    }
+
+    let r2 = spawn_responder(listener2, secret_b, local_pub);
     let result2 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
     assert!(
-        result2.is_err(),
-        "dial must fail when Local is dead and no overlay stack exists"
+        result2.is_ok(),
+        "scenario 2: overlay must succeed when Local is dead: {result2:?}"
     );
+    r2.abort();
+
+    // Clean up.
+    if let Ok(mut st) = daemon.sessions().lock() {
+        st.remove(&id_b);
+    }
+    if let Ok(mut ch) = daemon.session_channels().lock() {
+        ch.remove(&id_b);
+    }
+
+    // -- Scenario 3: First overlay dead, walk skips to the next. --
+    // Register a dead stack for the first overlay profile.
+    let dead: Arc<dyn NetworkStack> = Arc::new(DeadStack);
+    if let Ok(mut os) = daemon.overlay_state().lock() {
+        os.stacks.insert("dead-overlay".to_string(), dead);
+    }
+
+    // Insert a hint for the dead overlay (added later, so it ranks first).
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&id_b.full(), "dead-overlay", "10.99.0.99", 47100, 3000, 900);
+        let _ = hints.save();
+    }
+
+    // Bind a new listener for the live overlay stack.
+    let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port3 = listener3.local_addr().unwrap().port();
+    // Update the live overlay stack to point to the new port.
+    let live: Arc<dyn NetworkStack> = Arc::new(LoopbackStack { target_port: port3 });
+    if let Ok(mut os) = daemon.overlay_state().lock() {
+        os.stacks.insert("overlay-a".to_string(), live);
+    }
+
+    let r3 = spawn_responder(listener3, secret_b, local_pub);
+    let result3 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    assert!(
+        result3.is_ok(),
+        "scenario 3: walk must skip dead overlay to the next live one: {result3:?}"
+    );
+    r3.abort();
 }
 
 struct DenyAll;

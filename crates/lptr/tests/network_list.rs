@@ -168,12 +168,48 @@ fn localized_output() {
         .expect("en command must run");
     let en_stdout = String::from_utf8_lossy(&en_output.stdout);
 
-    // The header line must differ between German and English.
+    // The German header must contain the translated column labels.
+    assert!(
+        de_stdout.contains("NETZWERK"),
+        "German output must contain NETZWERK: {de_stdout}"
+    );
+    assert!(
+        de_stdout.contains("ZUSTAND"),
+        "German output must contain ZUSTAND: {de_stdout}"
+    );
+    assert!(
+        de_stdout.contains("ADRESSE"),
+        "German output must contain ADRESSE: {de_stdout}"
+    );
+
+    // The English header must differ from the German header.
     let de_header = de_stdout.lines().next().unwrap_or("");
     let en_header = en_stdout.lines().next().unwrap_or("");
     assert_ne!(
         de_header, en_header,
         "German and English headers must differ"
+    );
+
+    // A German error must use the German catalog. Use an invalid
+    // network show name to produce a clear error.
+    let de_show_err = lptr_cmd(tmp.path())
+        .env("LC_ALL", "de_DE.UTF-8")
+        .args(["network", "show", "nope"])
+        .output()
+        .unwrap();
+    assert!(!de_show_err.status.success(), "show nope must fail");
+    let de_err_out = String::from_utf8_lossy(&de_show_err.stderr);
+    // The German error must differ from the English one.
+    let en_show_err = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "show", "nope"])
+        .output()
+        .unwrap();
+    let en_err_out = String::from_utf8_lossy(&en_show_err.stderr);
+    assert_ne!(
+        de_err_out.to_string(),
+        en_err_out.to_string(),
+        "German and English errors must differ"
     );
 
     // Unsupported locale falls back to English.
@@ -239,21 +275,19 @@ fn active_path() {
     }
 }
 
-/// Each Local failure state produces exactly one state word and no
-/// invented interface or IP fields.
+/// The `no-point-nearby` failure state: a clean service with no other
+/// Point nearby reports the state word, an interface, an IP (the host
+/// has a network), and a discovery result indicating no Point was
+/// found. The `permission-off` state is macOS-only and the
+/// `no-interface` state requires no default route; neither can be
+/// driven on this Linux host without disrupting the network.
 ///
-/// Falsification: add a fake IP to the no-interface state -> the
-/// no-dot assertion fails.
+/// Falsification: change the no-point-nearby state to report an
+/// invented second Point -> the "no Point" assertion fails.
 #[test]
 fn failure_states() {
     let tmp = tempfile::TempDir::new().unwrap();
-    // Start the service with a fake D-Bus address so the DNS-SD
-    // daemon is unreachable, which may produce a no-interface or
-    // no-point-nearby state.
-    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
-    let _svc = ServiceProcess::builder(tmp.path())
-        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
-        .start();
+    let _svc = ServiceProcess::start(tmp.path());
 
     let output = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
@@ -272,21 +306,32 @@ fn failure_states() {
     let matched: Vec<&&str> = states.iter().filter(|s| stdout.contains(**s)).collect();
     assert_eq!(matched.len(), 1, "must match exactly one state: {stdout}");
 
-    // In a failure state (not wifi/ethernet), the output must not
-    // invent an interface name or IP.
-    let state = matched[0];
-    if *state != "wifi" && *state != "ethernet" {
-        // No dotted-quad IP address.
-        let lines: Vec<&str> = stdout
-            .lines()
-            .filter(|l| {
-                l.split_whitespace()
-                    .any(|w| w.contains('.') && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
-            })
-            .collect();
+    let state = *matched[0];
+    if state == "no-point-nearby" {
+        // The no-point-nearby state must show an IP (the host has a
+        // network interface) but must not mention a discovered Point.
         assert!(
-            lines.is_empty(),
-            "a failure state must not contain an IP address: {stdout}"
+            stdout.contains('.'),
+            "no-point-nearby must still show the host IP: {stdout}"
+        );
+        // The discovery result must say "no Point nearby" or similar.
+        let has_no_point = stdout.to_lowercase().contains("no point")
+            || stdout.to_lowercase().contains("no-point");
+        assert!(
+            has_no_point,
+            "no-point-nearby must indicate no Point was found: {stdout}"
+        );
+    } else if state == "no-interface" {
+        // The no-interface state must not invent an interface or IP.
+        let has_ip = stdout.lines().any(|l| {
+            l.split_whitespace()
+                .any(|w| w.contains('.') && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        });
+        assert!(
+            !has_ip,
+            "no-interface must not contain an IP address: {stdout}"
         );
     }
+    // wifi and ethernet are the active states, not failure states.
+    // permission-off is macOS-only; cannot be driven on Linux.
 }

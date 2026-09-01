@@ -337,13 +337,13 @@ impl OutboundCancelRegistry {
 /// never locks `overlay_state`, so holding the guard across
 /// `tokio::spawn` cannot deadlock. Shutdown sets the flag and
 /// snapshots stacks and tasks under the same lock.
-pub(crate) struct OverlayState {
+pub struct OverlayState {
     /// The cooperative shutdown flag.
-    pub(crate) shutting_down: bool,
+    pub shutting_down: bool,
     /// Running embedded network stacks, keyed by profile ID.
-    pub(crate) stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
+    pub stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
     /// Accept task handles for graceful shutdown.
-    pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// The daemon holds the identity, the trust store, the pairing manager,
@@ -578,7 +578,7 @@ impl Daemon {
     }
 
     /// Return the overlay state (stacks, tasks, shutdown flag).
-    pub(crate) fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
+    pub fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
         &self.overlay_state
     }
 
