@@ -5,9 +5,7 @@
 //! it. An entry with an unknown type stays in the file and renders with
 //! the state `unsupported`.
 
-use super::{
-    NetworkDetail, NetworkProfile, NetworkState, NetworkType, ProfileOrigin, local_status,
-};
+use super::{NetworkProfile, NetworkState, NetworkType, ProfileOrigin, local_status};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -226,20 +224,6 @@ impl Registry {
     /// Return the file profile entry by ID.
     pub fn file_profile(&self, id: &str) -> Option<&FileProfile> {
         self.file_profiles.iter().find(|fp| fp.id == id)
-    }
-
-    /// Return the detail view for `network show`.
-    ///
-    /// The `discovered_count` parameter is the number of Points
-    /// visible in the daemon's discovery cache.
-    pub fn detail(&self, name: &str, discovered_count: usize) -> Option<NetworkDetail> {
-        let profile = self.find_by_name(name)?;
-        match profile.network_type {
-            NetworkType::Local => Some(NetworkDetail::Local(local_status::local_view(
-                discovered_count,
-            ))),
-            _ => None, // Stack-specific details are filled by the stack.
-        }
     }
 
     /// Return the data directory path.

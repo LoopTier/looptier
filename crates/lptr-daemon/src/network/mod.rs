@@ -149,41 +149,6 @@ pub struct PeerEntry {
     pub presence: String,
 }
 
-/// Detail view for a Tailscale profile.
-#[derive(Debug, Clone, Default)]
-pub struct TailscaleDetail {
-    /// The Tailscale IP addresses assigned to this node.
-    pub ips: Vec<String>,
-    /// The tailnet name (MagicDNS suffix).
-    pub tailnet_name: String,
-    /// The authentication state word.
-    pub auth_state: String,
-}
-
-/// Detail view for an EasyTier profile.
-#[derive(Debug, Clone, Default)]
-pub struct EasytierDetail {
-    /// The virtual IPv4 address.
-    pub virtual_ipv4: String,
-    /// The hostname of this node.
-    pub hostname: String,
-    /// The network name.
-    pub network_name: String,
-    /// The stack version.
-    pub stack_version: String,
-}
-
-/// The detail of a network show result.
-#[derive(Debug, Clone)]
-pub enum NetworkDetail {
-    /// The Local network view.
-    Local(local_status::LocalView),
-    /// The Tailscale detail.
-    Tailscale(TailscaleDetail),
-    /// The EasyTier detail.
-    Easytier(EasytierDetail),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

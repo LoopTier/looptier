@@ -74,26 +74,13 @@ pub(crate) fn primary_ip() -> Option<String> {
     Some(addr.ip().to_string())
 }
 
-/// Build the local view.
-///
-/// This function inspects the system network state and returns exactly
-/// one of the five states. The `discovered_count` parameter is the
-/// number of Points visible in the daemon's discovery cache. The view
-/// carries the number itself, so the client can render the line in the
-/// user's language.
-///
-/// The function blocks, because `probe_local` blocks. An async caller
-/// probes on a blocking thread and calls `view_from_probe` instead.
-pub fn local_view(discovered_count: usize) -> LocalView {
-    view_from_probe(&probe_local(), discovered_count)
-}
-
 /// Build the local view from one probe reading.
 ///
-/// `local_view` reads the system state and calls this function. The
-/// split keeps the state selection and the field set testable for every
-/// state, also for a state that the host cannot produce. It also lets a
-/// caller reuse one reading for the registry state and for the view.
+/// The caller reads the system state with `probe_local` and then calls
+/// this function. The split keeps the state selection and the field set
+/// testable for every state, also for a state that the host cannot
+/// produce. It also lets a caller reuse one reading for the registry
+/// state and for the view.
 pub(crate) fn view_from_probe(probe: &LocalProbe, discovered_count: usize) -> LocalView {
     // Attempt to find the primary interface.
     if let Some(ip) = &probe.primary_ip {
