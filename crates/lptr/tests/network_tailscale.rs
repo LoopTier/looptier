@@ -1,6 +1,6 @@
-//! CLI tests for the embedded Tailscale stack against a headscale fixture.
-
+#![allow(missing_docs)]
 #![cfg(feature = "net-tailscale")]
+//! CLI tests for the embedded Tailscale stack against a headscale fixture.
 
 mod common;
 
@@ -74,9 +74,22 @@ fn add_join() {
         "show must contain a Tailscale IP: {show_out}"
     );
 
-    // Scan every file in the data directory for the auth key.
-    let hits = scan_dir_for_string(tmp.path(), &key);
+    // Scan every file in the data directory for the auth key (raw
+    // bytes, not just UTF-8 files).
+    let hits = scan_dir_for_bytes(tmp.path(), key.as_bytes());
     assert_eq!(hits, 0, "the auth key must not appear in any data-dir file");
+
+    // Also scan the service stdout and stderr for the key.
+    let svc_stdout = _svc.captured_stdout().join("\n");
+    let svc_stderr = _svc.captured_stderr().join("\n");
+    assert!(
+        !svc_stdout.contains(&key),
+        "the auth key must not appear in service stdout"
+    );
+    assert!(
+        !svc_stderr.contains(&key),
+        "the auth key must not appear in service stderr"
+    );
 
     // No new TUN device.
     let after_tun = count_tun_devices();
@@ -132,22 +145,30 @@ fn rejoin_and_errors() {
         std::thread::sleep(std::time::Duration::from_secs(3));
     }
 
-    // Second start: the profile must rejoin without a key.
+    // Second start: the profile must rejoin without a key. Verify the
+    // joined state and tailnet name through `network show`.
     {
         let _svc = ServiceProcess::start(tmp.path());
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        let list = lptr_cmd(tmp.path())
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        let show = lptr_cmd(tmp.path())
             .env("LC_ALL", "C")
-            .args(["network", "list"])
+            .args(["network", "show", "rejoin-ts"])
+            .timeout(std::time::Duration::from_secs(10))
             .output()
             .unwrap();
-        let list_out = String::from_utf8_lossy(&list.stdout);
+        assert!(show.status.success(), "show must succeed after rejoin");
+        let show_out = String::from_utf8_lossy(&show.stdout);
         assert!(
-            list_out.contains("tailscale"),
-            "the profile must survive a restart: {list_out}"
+            show_out.contains("joined") || show_out.contains("joining"),
+            "the rejoined profile must report joined or joining: {show_out}"
+        );
+        // The tailnet name must appear (or at least the state line).
+        assert!(
+            show_out.contains("100.64") || show_out.contains("test"),
+            "the rejoined profile must show an IP or tailnet info: {show_out}"
         );
 
-        // A used key yields a join error.
+        // An invalid key yields a join error and a clean rollback.
         let bad = lptr_cmd(tmp.path())
             .args([
                 "network",
@@ -159,24 +180,26 @@ fn rejoin_and_errors() {
                 "--control-server",
                 &hs.url,
             ])
-            .write_stdin(format!("{key}\n"))
+            .write_stdin("invalid-key-that-headscale-rejects\n")
             .timeout(std::time::Duration::from_secs(120))
             .output()
             .unwrap();
-        // The add may succeed or fail depending on whether the key
-        // is one-time. On failure, verify no half-written profile.
-        if !bad.status.success() {
-            let list2 = lptr_cmd(tmp.path())
-                .env("LC_ALL", "C")
-                .args(["network", "list"])
-                .output()
-                .unwrap();
-            let list2_out = String::from_utf8_lossy(&list2.stdout);
-            assert!(
-                !list2_out.contains("bad-ts"),
-                "a failed add must leave no half-written profile: {list2_out}"
-            );
-        }
+        assert!(
+            !bad.status.success(),
+            "an invalid key must fail: {}",
+            String::from_utf8_lossy(&bad.stdout)
+        );
+        // Verify no half-written profile.
+        let list2 = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .args(["network", "list"])
+            .output()
+            .unwrap();
+        let list2_out = String::from_utf8_lossy(&list2.stdout);
+        assert!(
+            !list2_out.contains("bad-ts"),
+            "a failed add must leave no half-written profile: {list2_out}"
+        );
 
         // A duplicate name errors.
         let dup = lptr_cmd(tmp.path())
@@ -215,16 +238,17 @@ fn count_tun_devices() -> usize {
         .count()
 }
 
-/// Recursively scan a directory for a string in any file.
-fn scan_dir_for_string(dir: &std::path::Path, needle: &str) -> usize {
+/// Recursively scan a directory for a byte pattern in any file (raw
+/// bytes, not just UTF-8 files).
+fn scan_dir_for_bytes(dir: &std::path::Path, needle: &[u8]) -> usize {
     let mut count = 0;
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.is_dir() {
-                count += scan_dir_for_string(&path, needle);
-            } else if let Ok(content) = std::fs::read_to_string(&path)
-                && content.contains(needle)
+                count += scan_dir_for_bytes(&path, needle);
+            } else if let Ok(content) = std::fs::read(&path)
+                && content.windows(needle.len()).any(|w| w == needle)
             {
                 count += 1;
             }

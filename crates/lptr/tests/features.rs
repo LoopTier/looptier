@@ -1,8 +1,8 @@
+#![allow(missing_docs)]
+#![cfg(not(any(feature = "net-tailscale", feature = "net-easytier")))]
 //! Tests for feature-gated behavior.
 //!
 //! These tests verify the build with overlay features disabled.
-
-#![cfg(not(any(feature = "net-tailscale", feature = "net-easytier")))]
 
 mod common;
 

@@ -22,14 +22,21 @@ fn single_local_row() {
         .expect("command must run");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Exactly one data row containing "local".
-    let data_lines: Vec<&str> = stdout.lines().filter(|l| l.contains("local")).collect();
+    // Data rows are all lines after the header. The header contains
+    // uppercase column titles.
+    let data_rows: Vec<&str> = stdout
+        .lines()
+        .skip(1) // skip header
+        .filter(|l| !l.trim().is_empty())
+        .collect();
     assert_eq!(
-        data_lines.len(),
+        data_rows.len(),
         1,
-        "must have exactly one local row: {stdout}"
+        "must have exactly one data row: {stdout}"
     );
-    let row = data_lines[0];
+    let row = data_rows[0];
+    // The sole row must be the Local profile.
+    assert!(row.contains("local"), "the sole row must be Local: {row}");
     // The row must contain a state word.
     let states = [
         "wifi",
@@ -91,13 +98,47 @@ fn unknown_type_unsupported() {
         "output must contain the unknown type: {stdout}"
     );
 
-    // Verify the unknown entry survives a registry rewrite by reading
-    // the file back.
+    // Trigger a registry rewrite by adding a second profile. The
+    // unknown entry must survive the rewrite. When no overlay feature
+    // is compiled in, the add step is skipped and the test verifies
+    // the entry survives the service startup read-back.
+    #[cfg(feature = "net-tailscale")]
+    {
+        // Add a real profile to trigger a file rewrite. The key is
+        // fake so the join will fail, but the add still writes.
+        let _ = lptr_cmd(tmp.path())
+            .args([
+                "network",
+                "add",
+                "tailscale",
+                "--name",
+                "rewrite-ts",
+                "--auth-key-stdin",
+                "--control-server",
+                "http://localhost:0",
+            ])
+            .write_stdin("fake-key-for-rewrite\n")
+            .timeout(std::time::Duration::from_secs(30))
+            .output();
+    }
+
+    // Re-read the file and verify the unknown entry survived.
     let content = std::fs::read_to_string(tmp.path().join("networks.json"))
         .expect("networks.json must exist");
     assert!(
         content.contains("frobnet"),
         "the frobnet entry must survive the registry rewrite: {content}"
+    );
+    // Also verify through the CLI.
+    let output2 = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .output()
+        .expect("command must run");
+    let stdout2 = String::from_utf8_lossy(&output2.stdout);
+    assert!(
+        stdout2.contains("frobnet"),
+        "the frobnet entry must still appear after rewrite: {stdout2}"
     );
 }
 

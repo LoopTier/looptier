@@ -1,10 +1,10 @@
+#![allow(missing_docs)]
+#![cfg(feature = "net-easytier")]
 //! CLI tests for the embedded EasyTier stack.
 //!
 //! Two services run with distinct EasyTier profiles peering over
 //! localhost. The test verifies that both instances start and that
 //! both reach the joined state with virtual IPv4 addresses.
-
-#![cfg(feature = "net-easytier")]
 
 mod common;
 

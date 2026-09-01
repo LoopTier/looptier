@@ -1,7 +1,7 @@
+#![allow(missing_docs)]
+#![cfg(feature = "net-tailscale")]
 //! CLI tests for `lptr network peers` and error flows for
 //! `lptr network show` and `lptr network peers`.
-
-#![cfg(feature = "net-tailscale")]
 
 mod common;
 

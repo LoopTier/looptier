@@ -1,3 +1,4 @@
+#![allow(missing_docs)]
 #![cfg(feature = "net-tailscale")]
 //! End-to-end tests for the overlay (headscale/tailscale) path.
 //!
@@ -216,14 +217,38 @@ fn overlay_discover_and_show() {
         disc_out.contains("100.64") || disc_out.lines().count() > 1,
         "discover must list the other node: {disc_out}"
     );
-    // Discovery candidates must not carry Device IDs. A Device ID is
-    // a 26-character base32 string; verify no data line has one.
+    // Discovery candidates must not carry Device IDs. Get both
+    // services' full and short IDs and assert they are absent.
+    let self1 = lptr_cmd(tmp1.path())
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(5))
+        .output()
+        .unwrap();
+    let self2 = lptr_cmd(tmp2.path())
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(5))
+        .output()
+        .unwrap();
+    let s1_out = String::from_utf8_lossy(&self1.stdout);
+    let s2_out = String::from_utf8_lossy(&self2.stdout);
+    let ids: Vec<String> = [&s1_out, &s2_out]
+        .iter()
+        .flat_map(|out| {
+            out.lines()
+                .filter(|l| l.contains("ID:"))
+                .filter_map(|l| l.split_whitespace().last())
+                .map(|s| s.to_string())
+        })
+        .collect();
+    // Each service has a short ID; verify the discover output
+    // does not contain any of them (data lines only, skip header).
     for line in disc_out.lines().skip(1) {
-        // Skip the header line.
-        for word in line.split_whitespace() {
+        for id in &ids {
             assert!(
-                word.len() < 20 || !word.chars().all(|c| c.is_ascii_alphanumeric()),
-                "discover candidates must not carry Device IDs; found: {word}"
+                !line.contains(id.as_str()),
+                "discover candidates must not carry Device IDs; found {id} in: {line}"
             );
         }
     }
