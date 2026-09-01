@@ -213,3 +213,5 @@ emoji-60 = anchor
 emoji-61 = headphones
 emoji-62 = folder
 emoji-63 = pin
+msg-discovery-no-point = no Point nearby
+msg-discovery-points-nearby = { $count } Point(s) nearby

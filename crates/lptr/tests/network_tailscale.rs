@@ -373,6 +373,33 @@ impl HeadscaleFixture {
 
 impl Drop for HeadscaleFixture {
     fn drop(&mut self) {
+        // Check whether the process already exited before sending a
+        // signal. This avoids killing a reused PID.
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Err(_) => return,
+            Ok(None) => {}
+        }
+        // Send SIGTERM for a clean shutdown.
+        let pid = self.child.id() as i32;
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        // Wait up to 2 seconds for the process to exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        // SIGKILL as a fallback.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }

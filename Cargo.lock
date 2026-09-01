@@ -3206,6 +3206,7 @@ dependencies = [
  "ciborium",
  "getrandom 0.4.3",
  "libc",
+ "lptr-daemon",
  "lptr-identity",
  "lptr-ipc",
  "lptr-proto",

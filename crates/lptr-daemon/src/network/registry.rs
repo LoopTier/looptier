@@ -224,10 +224,15 @@ impl Registry {
     }
 
     /// Return the detail view for `network show`.
-    pub fn detail(&self, name: &str) -> Option<NetworkDetail> {
+    ///
+    /// The `discovered_count` parameter is the number of Points
+    /// visible in the daemon's discovery cache.
+    pub fn detail(&self, name: &str, discovered_count: usize) -> Option<NetworkDetail> {
         let profile = self.find_by_name(name)?;
         match profile.network_type {
-            NetworkType::Local => Some(NetworkDetail::Local(local_status::local_view())),
+            NetworkType::Local => Some(NetworkDetail::Local(local_status::local_view(
+                discovered_count,
+            ))),
             _ => None, // Stack-specific details are filled by the stack.
         }
     }

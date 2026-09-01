@@ -214,3 +214,5 @@ msg-pair-cancelled-by-requester = el solicitante canceló la solicitud de vincul
 
 error-peer-rejected-ik = el peer rechazó la conexión. Es posible que el peer haya eliminado este dispositivo. Ejecuta `lptr point remove <point>` y envía una nueva `lptr pair request`.
 error-dial-failed = la conexión falló: { $detail }
+msg-discovery-no-point = no Point nearby
+msg-discovery-points-nearby = { $count } Point(s) nearby

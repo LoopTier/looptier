@@ -281,10 +281,23 @@ async fn local_wins_then_overlay() {
         "insert_test_stack must succeed"
     );
 
-    // Insert a hint for the dead overlay (added later, so it ranks first).
+    // Rebuild the hint file from scratch so the dial hint that
+    // scenario 2 wrote (with a wall-clock profile_added_utc) does
+    // not make overlay-a sort before dead-overlay. Use u64::MAX - 1
+    // for dead-overlay so it always ranks first.
     if let Ok(reg) = daemon.network_registry().lock() {
         let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
-        hints.put(&id_b.full(), "dead-overlay", "10.99.0.99", 47100, 3000, 900);
+        hints.put(
+            &id_b.full(),
+            "dead-overlay",
+            "10.99.0.99",
+            47100,
+            3000,
+            u64::MAX - 1,
+        );
+        // Re-insert overlay-a with a low profile_added_utc so it
+        // sorts second.
+        hints.put(&id_b.full(), "overlay-a", "10.99.0.1", 47100, 2000, 1);
         let _ = hints.save();
     }
 

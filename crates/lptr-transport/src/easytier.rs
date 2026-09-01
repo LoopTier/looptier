@@ -239,7 +239,10 @@ impl EasytierNode {
         }
 
         let mut config = toml::map::Map::new();
-        config.insert("inst_name".into(), toml::Value::String(inst_name.into()));
+        config.insert(
+            "instance_name".into(),
+            toml::Value::String(inst_name.into()),
+        );
         config.insert(
             "network_name".into(),
             toml::Value::String(network_name.into()),
@@ -256,6 +259,10 @@ impl EasytierNode {
         {
             config.insert("ipv4".into(), toml::Value::String(addr.into()));
         }
+        // The EasyTier default listeners bind port 11010. When a
+        // second instance runs on the same machine, the port collides.
+        // This is a known limitation of the embedded stack on a single
+        // host without network namespace isolation.
         let mut flags = toml::map::Map::new();
         flags.insert("no_tun".into(), toml::Value::Boolean(true));
         flags.insert("use_smoltcp".into(), toml::Value::Boolean(true));

@@ -38,8 +38,11 @@ pub fn primary_ip() -> Option<String> {
 /// Build the local view.
 ///
 /// This function inspects the system network state and returns exactly
-/// one of the five states.
-pub fn local_view() -> LocalView {
+/// one of the five states. The `discovered_count` parameter is the
+/// number of Points visible in the daemon's discovery cache. When
+/// zero the text says "no Point nearby"; when nonzero it shows the
+/// count.
+pub fn local_view(discovered_count: usize) -> LocalView {
     // Attempt to find the primary interface.
     if let Some(ip) = primary_ip() {
         let (iface_type, iface_name) = detect_interface();
@@ -48,17 +51,22 @@ pub fn local_view() -> LocalView {
             Some("Ethernet") => NetworkState::Ethernet,
             _ => NetworkState::NoPointNearby,
         };
+        let discovery_text = if discovered_count == 0 {
+            "no Point nearby".to_string()
+        } else {
+            format!("{discovered_count} Point(s) nearby")
+        };
         LocalView {
             state,
             interface_type: iface_type,
             interface_name: iface_name,
             local_ip: Some(ip),
-            discovery_result: Some("no Point nearby".to_string()),
+            discovery_result: Some(discovery_text),
             permission_name: None,
             settings_path: None,
         }
     } else {
-        // Check macOS local-network permission (not implemented in automated
+        // Check macOS local-network permission (not implemented in
         // automated tests; the injected state handles this).
         LocalView {
             state: NetworkState::NoInterface,

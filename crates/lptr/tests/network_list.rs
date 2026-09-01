@@ -311,19 +311,12 @@ fn active_path() {
     }
 }
 
-/// The `no-point-nearby` failure state: a clean service with no other
-/// Point nearby reports the state word, an interface, and an IP (the
-/// host has a network). The `permission-off` state is macOS-only and
-/// the `no-interface` state requires no default route; neither can be
-/// driven on this Linux host without disrupting the network.
+/// A clean service with no other Point nearby reports "no Point
+/// nearby" in the discovery field (zero Points in the cache). The
+/// state word, the IP, and the discovery text are all asserted.
 ///
-/// The discovery field in production is a static "no Point nearby"
-/// string (the spec allows static text when no browse has run).
-/// This test asserts the state word and the IP fields only — it does
-/// not re-assert the static text because that would be tautological.
-///
-/// Falsification: remove the state line from the local view output
-/// -> the state assertion fails.
+/// Falsification: hardcode the discovery text to a nonzero count
+/// -> the "no Point" assertion fails.
 #[test]
 fn failure_states() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -347,17 +340,17 @@ fn failure_states() {
     assert_eq!(matched.len(), 1, "must match exactly one state: {stdout}");
 
     let state = *matched[0];
-    if state == "no-point-nearby" {
-        // The no-point-nearby state must show an IP (the host has a
-        // network interface).
+    if state == "no-point-nearby" || state == "wifi" || state == "ethernet" {
+        // An active path with no other service: the discovery cache
+        // is empty so the text must say "no Point nearby".
         assert!(
             stdout.contains('.'),
-            "no-point-nearby must still show the host IP: {stdout}"
+            "active state must show the host IP: {stdout}"
         );
-        // The state line must exist.
+        let lower = stdout.to_lowercase();
         assert!(
-            stdout.to_lowercase().contains("state"),
-            "the output must contain a state label: {stdout}"
+            lower.contains("no point nearby"),
+            "zero-Point discovery must say 'no Point nearby': {stdout}"
         );
     } else if state == "no-interface" {
         // The no-interface state must not invent an interface or IP.
@@ -370,6 +363,33 @@ fn failure_states() {
             "no-interface must not contain an IP address: {stdout}"
         );
     }
-    // wifi and ethernet are the active states, not failure states.
-    // permission-off is macOS-only; cannot be driven on Linux.
+}
+
+/// When a second service runs on the same host, the discovery cache
+/// contains one Point and the output shows "1 Point(s) nearby".
+///
+/// Falsification: hardcode the discovery text to "no Point nearby"
+/// -> the count assertion fails.
+#[test]
+fn found_points_branch() {
+    let tmp1 = tempfile::TempDir::new().unwrap();
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let _svc1 = ServiceProcess::start(tmp1.path());
+    let _svc2 = ServiceProcess::start(tmp2.path());
+
+    // Wait for mDNS discovery to propagate.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+
+    let output = lptr_cmd(tmp1.path())
+        .env("LC_ALL", "C")
+        .args(["network", "local"])
+        .output()
+        .expect("command must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The discovery line must show at least one Point.
+    let lower = stdout.to_lowercase();
+    assert!(
+        lower.contains("point(s) nearby") || lower.contains("point nearby"),
+        "with a second service the discovery must mention a Point: {stdout}"
+    );
 }

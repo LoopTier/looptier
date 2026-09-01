@@ -1112,16 +1112,29 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 Err(e) => internal_error(&e),
             }
         }
-        Err(_e) => {
+        Err(e) => {
             // Rollback the registry entry and remove the profile
             // directory (including the secret file).
             let net_dir = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
             rollback_profile(daemon, &profile_id, net_dir.as_deref());
+
+            // Propagate the real error message with secret hygiene:
+            // scrub the join secret value so an error that echoes
+            // config content cannot leak it.
+            let raw = e.to_string();
+            let detail = if raw.is_empty() {
+                "the stack failed to start".to_string()
+            } else {
+                let mut scrubbed = raw;
+                if let Some(ref secret) = ap.secret
+                    && !secret.is_empty()
+                {
+                    scrubbed = scrubbed.replace(secret.as_str(), "***");
+                }
+                scrubbed
+            };
             let mut args = BTreeMap::new();
-            args.insert(
-                "detail".to_string(),
-                "the stack failed to start".to_string(),
-            );
+            args.insert("detail".to_string(), detail);
             ServerMsg::err(IpcError::with_args(
                 ERR_JOIN_FAILED,
                 "error-join-failed",
@@ -1211,7 +1224,13 @@ fn handle_network_local(daemon: &Daemon) -> ServerMsg {
         Err(_) => return internal_error("lock poisoned"),
     };
     reg.refresh_local();
-    let view = crate::network::local_status::local_view();
+    let discovered = daemon
+        .discovery_cache()
+        .lock()
+        .ok()
+        .map(|c| c.len())
+        .unwrap_or(0);
+    let view = crate::network::local_status::local_view(discovered);
     let result = lptr_ipc::NetworkLocalResult {
         state: view.state.to_string(),
         interface_type: view.interface_type,
@@ -1263,7 +1282,13 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
     let result = match profile.network_type {
         crate::network::NetworkType::Local => {
-            let view = crate::network::local_status::local_view();
+            let discovered = daemon
+                .discovery_cache()
+                .lock()
+                .ok()
+                .map(|c| c.len())
+                .unwrap_or(0);
+            let view = crate::network::local_status::local_view(discovered);
             lptr_ipc::NetworkShowResult::Local(lptr_ipc::NetworkLocalResult {
                 state: view.state.to_string(),
                 interface_type: view.interface_type,

@@ -214,3 +214,5 @@ msg-pair-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
 
 error-peer-rejected-ik = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
 error-dial-failed = koneksi gagal: { $detail }
+msg-discovery-no-point = no Point nearby
+msg-discovery-points-nearby = { $count } Point(s) nearby

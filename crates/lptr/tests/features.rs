@@ -100,16 +100,23 @@ fn planted_tailscale_shows_error() {
 
     let _svc = ServiceProcess::start(tmp.path());
 
-    // Wait for the rejoin path to run.
-    std::thread::sleep(std::time::Duration::from_secs(2));
-
-    let list = lptr_cmd(tmp.path())
-        .env("LC_ALL", "C")
-        .args(["network", "list"])
-        .output()
-        .expect("network list must run");
-    assert!(list.status.success(), "network list must succeed");
-    let list_out = String::from_utf8_lossy(&list.stdout);
+    // Poll until the rejoin path records the error state. The rejoin
+    // runs after the service ready line, so a short poll is needed
+    // under parallel test load.
+    let mut list_out = String::new();
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let list = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .args(["network", "list"])
+            .output()
+            .expect("network list must run");
+        assert!(list.status.success(), "network list must succeed");
+        list_out = String::from_utf8_lossy(&list.stdout).to_string();
+        if list_out.contains("error") {
+            break;
+        }
+    }
     assert!(
         list_out.contains("ts-planted-001"),
         "the planted profile must appear by ID: {list_out}"

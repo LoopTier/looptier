@@ -214,3 +214,5 @@ msg-pair-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
 
 error-peer-rejected-ik = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }
+msg-discovery-no-point = no Point nearby
+msg-discovery-points-nearby = { $count } Point(s) nearby

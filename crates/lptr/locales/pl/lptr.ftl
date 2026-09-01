@@ -214,3 +214,5 @@ msg-pair-cancelled-by-requester = żądający anulował żądanie parowania
 
 error-peer-rejected-ik = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
 error-dial-failed = połączenie nie powiodło się: { $detail }
+msg-discovery-no-point = no Point nearby
+msg-discovery-points-nearby = { $count } Point(s) nearby
