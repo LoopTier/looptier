@@ -54,6 +54,59 @@ unsafe extern "C" {
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
 
+/// Map one status snapshot to a stack state.
+///
+/// The vendored node reports the backend state as one of seven strings:
+/// "NoState", "InUseOtherUser", "NeedsLogin", "NeedsMachineAuth",
+/// "Stopped", "Starting", and "Running". Only "NoState" and "Starting"
+/// are transitional. The other states hold until the operator acts, so
+/// they map to an error with a reason.
+///
+/// Known gap: the node reports "Starting" both for a slow join and for
+/// an unreachable control server. The status offers no field that
+/// separates the two, so a dead control server keeps the join state.
+fn state_from_status(status: &serde_json::Value) -> StackState {
+    let backend = status
+        .get("BackendState")
+        .and_then(|v| v.as_str())
+        .unwrap_or("NoState");
+    match backend {
+        "Running" => StackState::Joined,
+        // "NoState" means the backend holds no profile yet. Both
+        // states can still become "Running".
+        "NoState" | "Starting" => StackState::Joining,
+        "NeedsLogin" | "NeedsMachineAuth" => StackState::NeedsAuth,
+        // The backend stopped. It does not retry by itself.
+        "Stopped" => StackState::Error(health_reason(status, "the node is stopped")),
+        // Another user account holds the backend.
+        "InUseOtherUser" => {
+            StackState::Error(health_reason(status, "another user account holds the node"))
+        }
+        // A state that this version does not know. Report it instead
+        // of hiding it behind a join state.
+        other => StackState::Error(health_reason(
+            status,
+            &format!("the node reports an unknown state: {other}"),
+        )),
+    }
+}
+
+/// Build the reason text for a failed backend state.
+///
+/// The status carries a health list. An empty list means the node
+/// found no known problem, so the caller's default text applies.
+fn health_reason(status: &serde_json::Value, default: &str) -> String {
+    let problems: Vec<&str> = status
+        .get("Health")
+        .and_then(|v| v.as_array())
+        .map(|items| items.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    if problems.is_empty() {
+        return default.to_string();
+    }
+    format!("{default}: {}", problems.join("; "))
+}
+
 fn errmsg(sd: TailscaleHandle) -> String {
     let mut buf = vec![0u8; 1024];
     let rc = unsafe { tailscale_errmsg(sd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -249,18 +302,7 @@ impl TailscaleNode {
 impl NetworkStack for TailscaleNode {
     fn state_sync(&self) -> StackState {
         match self.status_json() {
-            Some(json) => {
-                let backend = json
-                    .get("BackendState")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("NoState");
-                match backend {
-                    "Running" => StackState::Joined,
-                    "Starting" => StackState::Joining,
-                    "NeedsLogin" | "NeedsMachineAuth" => StackState::NeedsAuth,
-                    _ => StackState::Joining,
-                }
-            }
+            Some(json) => state_from_status(&json),
             None => StackState::Error("status unavailable".to_string()),
         }
     }
@@ -485,4 +527,97 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
         context: "fd wrap".into(),
         source: std::io::Error::other("not supported"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::state_from_status;
+    use crate::stack::StackState;
+
+    /// Build a status fixture with one backend state.
+    fn status(backend: &str) -> serde_json::Value {
+        serde_json::json!({ "BackendState": backend, "Health": [] })
+    }
+
+    /// A running node is joined; the two transitional states are joins.
+    #[test]
+    fn running_and_transitional_states_map_to_join_words() {
+        assert_eq!(state_from_status(&status("Running")), StackState::Joined);
+        assert_eq!(state_from_status(&status("Starting")), StackState::Joining);
+        assert_eq!(state_from_status(&status("NoState")), StackState::Joining);
+    }
+
+    /// The two login states ask the user for an auth key.
+    #[test]
+    fn login_states_map_to_needs_auth() {
+        assert_eq!(
+            state_from_status(&status("NeedsLogin")),
+            StackState::NeedsAuth
+        );
+        assert_eq!(
+            state_from_status(&status("NeedsMachineAuth")),
+            StackState::NeedsAuth
+        );
+    }
+
+    /// A hard state maps to an error, never to a join word.
+    ///
+    /// Falsification: map "Stopped" to the join state again -> the
+    /// state word changes and these assertions fail.
+    #[test]
+    fn hard_states_map_to_an_error_with_a_reason() {
+        match state_from_status(&status("Stopped")) {
+            StackState::Error(reason) => {
+                assert!(
+                    reason.contains("stopped"),
+                    "the reason must name the state: {reason}"
+                );
+            }
+            other => panic!("a stopped node must report an error, got {other}"),
+        }
+        match state_from_status(&status("InUseOtherUser")) {
+            StackState::Error(reason) => {
+                assert!(
+                    reason.contains("user"),
+                    "the reason must name the cause: {reason}"
+                );
+            }
+            other => panic!("a held node must report an error, got {other}"),
+        }
+    }
+
+    /// A state outside the vendored set becomes an error that names it.
+    #[test]
+    fn an_unknown_state_becomes_an_error() {
+        match state_from_status(&status("Frobnicating")) {
+            StackState::Error(reason) => {
+                assert!(
+                    reason.contains("Frobnicating"),
+                    "the reason must carry the raw state: {reason}"
+                );
+            }
+            other => panic!("an unknown state must report an error, got {other}"),
+        }
+    }
+
+    /// The health list gives the reason when the node reports one.
+    ///
+    /// Falsification: drop the health list from the reason -> the
+    /// message keeps the default text only and this assertion fails.
+    #[test]
+    fn the_health_list_feeds_the_error_reason() {
+        let json = serde_json::json!({
+            "BackendState": "Stopped",
+            "Health": ["control server unreachable"],
+        });
+        match state_from_status(&json) {
+            StackState::Error(reason) => {
+                assert!(
+                    reason.contains("control server unreachable"),
+                    "the reason must carry the health text: {reason}"
+                );
+            }
+            other => panic!("a stopped node must report an error, got {other}"),
+        }
+    }
 }
