@@ -451,9 +451,15 @@ fn easytier_peers() {
         3,
         "the peer row must carry a name, an address, and a presence hint: {row}"
     );
-    assert!(
-        !columns[0].is_empty(),
-        "the NAME column must carry the peer name: {row}"
+    // Both instances run on this host, so the NAME column must carry
+    // the host name.
+    let host_name = hostname::get()
+        .ok()
+        .and_then(|h| h.into_string().ok())
+        .expect("the test host must have a readable hostname");
+    assert_eq!(
+        columns[0], host_name,
+        "the NAME column must carry the peer host name: {row}"
     );
     assert_eq!(
         columns[1], JOIN_ADDR,
