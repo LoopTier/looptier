@@ -206,28 +206,30 @@ fn refuses_loose_permissions() {
 /// Port fallback: when the default port is taken, the service falls back to
 /// an ephemeral port. The advertised port matches the bound port.
 ///
-/// The test tries to bind the default port as a blocker. When the port is
-/// already in use (parallel tests or a leftover process), the test prints
-/// a visible skip message and returns without asserting anything.
+/// The test binds the default port itself and keeps the listener for the
+/// test body. When the bind reports `AddrInUse`, another process already
+/// holds the port. The precondition of the fallback path holds in both
+/// cases, so the test continues and always asserts. Any other bind error
+/// fails the test.
 #[test]
 fn port_fallback_when_taken() {
-    // Try to bind the default port as a blocker. Skip when another
-    // process already holds it.
+    // Take the default port, or accept that another process holds it.
     let blocker = match std::net::TcpListener::bind(("0.0.0.0", lptr_transport::DEFAULT_PORT)) {
-        Ok(l) => l,
-        Err(_) => {
-            eprintln!(
-                "SKIP: port {} is already in use by another process; \
-                 the fallback path cannot be tested",
-                lptr_transport::DEFAULT_PORT
+        Ok(listener) => {
+            let blocked_port = listener.local_addr().unwrap().port();
+            assert_eq!(
+                blocked_port,
+                lptr_transport::DEFAULT_PORT,
+                "the blocker must hold the default port"
             );
-            // Return without asserting. The skip is visible in the test
-            // output.
-            return;
+            Some(listener)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => None,
+        Err(e) => panic!(
+            "the bind of port {} must succeed or report AddrInUse, got: {e}",
+            lptr_transport::DEFAULT_PORT
+        ),
     };
-    let blocked_port = blocker.local_addr().unwrap().port();
-    assert_eq!(blocked_port, lptr_transport::DEFAULT_PORT);
 
     let tmp = TempDir::new().unwrap();
     let svc = ServiceProcess::start(tmp.path());
