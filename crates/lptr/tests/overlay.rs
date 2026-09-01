@@ -254,7 +254,8 @@ fn overlay_discover_and_show() {
     }
 }
 
-/// Two services on one tailnet: pair via `pair request --network`,
+/// Two services on one tailnet: list the overlay candidates with
+/// `point discover --network`, pair via `pair request --network`,
 /// complete the card verification, then ping the paired device.
 #[test]
 fn pair_ping_fixture_tailnet() {
@@ -315,6 +316,51 @@ fn pair_ping_fixture_tailnet() {
         .and_then(|l| l.split_whitespace().last())
         .expect("must find short ID for B")
         .to_string();
+
+    // Discover the overlay candidates through the joined profile. The
+    // result lists address candidates only: a candidate carries no
+    // Device ID, because the overlay gives reachability, never
+    // identity.
+    //
+    // Falsification: print the Device ID of a discovery candidate in
+    // `lptr/src/commands/point_discover.rs` -> the Device-ID assertion
+    // fails.
+    let discover = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["point", "discover", "--network", "ts-a"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("discover must run");
+    assert!(
+        discover.status.success(),
+        "discover must succeed: {}",
+        String::from_utf8_lossy(&discover.stderr)
+    );
+    let disc_out = String::from_utf8_lossy(&discover.stdout);
+    let disc_rows: Vec<&str> = disc_out
+        .lines()
+        .skip(1)
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert!(
+        !disc_rows.is_empty(),
+        "discover must list the other node: {disc_out}"
+    );
+    assert!(
+        disc_rows.iter().any(|l| l.contains("100.64.")),
+        "a candidate must carry an overlay address: {disc_out}"
+    );
+    // No candidate may carry a Device ID: neither the full ID nor its
+    // short form.
+    for id in [&short_a, &short_b] {
+        let short = &id[..id.len().min(12)];
+        for row in &disc_rows {
+            assert!(
+                !row.contains(id.as_str()) && !row.contains(short),
+                "a discovery candidate must carry no Device ID: [{row}]"
+            );
+        }
+    }
 
     // Capture the profile ID for ts-a from `network list`.
     let net_list = lptr_cmd(tmp_a.path())
