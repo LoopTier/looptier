@@ -4,15 +4,49 @@
 
 mod common;
 
-use common::{ServiceProcess, lptr_cmd};
+use common::{ServiceProcess, detail_field, lptr_cmd};
 use std::process::{Command, Stdio};
 
-/// Add a Tailscale profile, join the headscale fixture, and verify the
-/// full field set: state, IP, tailnet name. Scan the data directory for
-/// the auth key (zero hits). Verify no TUN device was created.
+/// Poll `network show` until the profile reports the joined state.
 ///
-/// Falsification: skip the key-on-stdin path -> the join fails and the
-/// state assertion fails.
+/// Returns the last output.
+fn wait_for_joined(dir: &std::path::Path, name: &str, secs: u64) -> String {
+    let mut last = String::new();
+    for _ in 0..secs {
+        let show = lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["network", "show", name])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("show must run");
+        last = String::from_utf8_lossy(&show.stdout).into_owned();
+        if detail_field(&last, "State").as_deref() == Some("joined") {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    last
+}
+
+/// Return the host part of a control-server URL.
+///
+/// The fixture reports that host as the tailnet name.
+fn control_server_host(url: &str) -> String {
+    url.trim_start_matches("http://")
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// Add a Tailscale profile, join the headscale fixture, and verify the
+/// full field set: the joined state word, the Tailscale address, and
+/// the tailnet name. Scan the data directory for the auth key (zero
+/// hits). Verify no TUN device was created.
+///
+/// Falsification: return the empty string for the tailnet name in the
+/// `network show` handler of `lptr-daemon/src/router.rs` -> the client
+/// prints no tailnet line and the tailnet assertion fails.
 #[test]
 fn add_join() {
     let hs_bin = match common::headscale_bin() {
@@ -53,25 +87,26 @@ fn add_join() {
     );
 
     // Wait for the node to reach the joined state.
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    let show_out = wait_for_joined(tmp.path(), "test-ts", 30);
 
-    // network show must report joined, IPs, and a tailnet identifier.
-    let show = lptr_cmd(tmp.path())
-        .env("LC_ALL", "C")
-        .args(["network", "show", "test-ts"])
-        .timeout(std::time::Duration::from_secs(10))
-        .output()
-        .expect("show must run");
-    assert!(show.status.success(), "show must succeed");
-    let show_out = String::from_utf8_lossy(&show.stdout);
-    assert!(
-        show_out.contains("joined") || show_out.contains("100.64"),
-        "show must report joined or an IP: {show_out}"
+    // `network show` must report the joined state word together with
+    // the Tailscale address and the tailnet name.
+    assert_eq!(
+        detail_field(&show_out, "State").as_deref(),
+        Some("joined"),
+        "show must report the joined state: {show_out}"
     );
-    // A Tailscale IP in the 100.64 range.
+    let ips = detail_field(&show_out, "IPs")
+        .unwrap_or_else(|| panic!("show must carry the address line: {show_out}"));
     assert!(
-        show_out.contains("100.64"),
-        "show must contain a Tailscale IP: {show_out}"
+        ips.contains("100.64."),
+        "the joined profile must carry a Tailscale address: {show_out}"
+    );
+    // The tailnet name must name the fixture control server.
+    assert_eq!(
+        detail_field(&show_out, "Tailnet"),
+        Some(control_server_host(&hs.url)),
+        "show must carry the tailnet name: {show_out}"
     );
 
     // Scan every file in the data directory for the auth key (raw
@@ -99,12 +134,12 @@ fn add_join() {
     );
 }
 
-/// Restart the service and verify the rejoin without a key. A used key
-/// yields a join error with a clean rollback. A duplicate name errors
-/// at the CLI.
+/// Restart the service and verify the rejoin without a key. The
+/// consumed single-use key yields a join error with the backend reason
+/// and a clean rollback. A duplicate name errors at the CLI.
 ///
 /// Falsification: remove the rejoin logic -> the profile vanishes after
-/// restart and the list assertion fails.
+/// restart and the show assertion fails.
 #[test]
 fn rejoin_and_errors() {
     let hs_bin = match common::headscale_bin() {
@@ -153,30 +188,25 @@ fn rejoin_and_errors() {
     // after restart and the show assertion fails.
     {
         let _svc = ServiceProcess::start(tmp.path());
-        std::thread::sleep(std::time::Duration::from_secs(8));
-        let show = lptr_cmd(tmp.path())
-            .env("LC_ALL", "C")
-            .args(["network", "show", "rejoin-ts"])
-            .timeout(std::time::Duration::from_secs(10))
-            .output()
-            .unwrap();
-        assert!(show.status.success(), "show must succeed after rejoin");
-        let show_out = String::from_utf8_lossy(&show.stdout);
-        assert!(
-            show_out.contains("joined"),
+        let show_out = wait_for_joined(tmp.path(), "rejoin-ts", 30);
+        assert_eq!(
+            detail_field(&show_out, "State").as_deref(),
+            Some("joined"),
             "the rejoined profile must report exactly the joined state: {show_out}"
         );
-        // The tailnet info (IP from the 100.64 range) must appear.
+        // The tailnet info (address from the 100.64 range) must appear.
+        let ips = detail_field(&show_out, "IPs")
+            .unwrap_or_else(|| panic!("the rejoined profile must carry an address: {show_out}"));
         assert!(
-            show_out.contains("100.64"),
-            "the rejoined profile must show a Tailscale IP: {show_out}"
+            ips.contains("100.64."),
+            "the rejoined profile must show a Tailscale address: {show_out}"
         );
 
-        // An invalid-format key that headscale definitively rejects.
-        // Headscale validates the key format before any network lookup,
-        // so an invalid-format string is a genuine rejection by the
-        // control server, not a timeout or network error.
+        // The first add consumed the single-use key. A second use must
+        // fail with the reason from the control server, not with a
+        // timeout and not with a format complaint.
         let bad = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
             .args([
                 "network",
                 "add",
@@ -187,14 +217,29 @@ fn rejoin_and_errors() {
                 "--control-server",
                 &hs.url,
             ])
-            .write_stdin("invalid-key-that-headscale-rejects\n")
+            .write_stdin(format!("{key}\n"))
             .timeout(std::time::Duration::from_secs(120))
             .output()
             .unwrap();
         assert!(
             !bad.status.success(),
-            "an invalid key must fail: {}",
-            String::from_utf8_lossy(&bad.stdout)
+            "a consumed key must fail the add; exit={:?}",
+            bad.status.code()
+        );
+        let bad_err = String::from_utf8_lossy(&bad.stderr).into_owned();
+        // The message must never carry the key itself. The assertion
+        // message names no output, so no artifact can hold the key.
+        assert!(
+            !bad_err.contains(&key),
+            "the add error must not carry the auth key"
+        );
+        assert!(
+            bad_err.contains("join failed"),
+            "the add error must name the failed join: {bad_err}"
+        );
+        assert!(
+            bad_err.contains("authkey already used"),
+            "the add error must carry the reason from the control server: {bad_err}"
         );
         // Verify no half-written profile.
         let list2 = lptr_cmd(tmp.path())
@@ -208,8 +253,9 @@ fn rejoin_and_errors() {
             "a failed add must leave no half-written profile: {list2_out}"
         );
 
-        // A duplicate name errors.
+        // A duplicate name errors at the CLI, before any join.
         let dup = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
             .args([
                 "network",
                 "add",
@@ -228,6 +274,11 @@ fn rejoin_and_errors() {
             !dup.status.success(),
             "a duplicate name must fail: {}",
             String::from_utf8_lossy(&dup.stdout)
+        );
+        let dup_err = String::from_utf8_lossy(&dup.stderr);
+        assert!(
+            dup_err.contains("a profile named \"rejoin-ts\" already exists"),
+            "the duplicate-name error must name the profile: {dup_err}"
         );
     }
 }
@@ -333,6 +384,10 @@ impl HeadscaleFixture {
         }
     }
 
+    /// Create a user and one single-use pre-auth key.
+    ///
+    /// The key is not reusable, so a second join with the same key must
+    /// fail with the reason from the control server.
     fn create_user_and_key(&self, bin: &std::path::Path, user: &str) -> String {
         let o = Command::new(bin)
             .args(["--config", &self.config_path, "users", "create", user])
@@ -351,7 +406,6 @@ impl HeadscaleFixture {
                 "create",
                 "-u",
                 "1",
-                "--reusable",
                 "--expiration",
                 "1h",
             ])
