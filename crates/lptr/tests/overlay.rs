@@ -260,7 +260,10 @@ fn pair_ping_fixture_tailnet() {
     let tmp_b = tempfile::TempDir::new().unwrap();
 
     // Disable DNS-SD so the ping must use the overlay path. An invalid
-    // DBUS_SYSTEM_BUS_ADDRESS prevents avahi-daemon contact.
+    // DBUS_SYSTEM_BUS_ADDRESS prevents avahi-daemon contact. This works
+    // on Linux only. Bonjour ignores the variable, so local discovery
+    // on macOS stays alive. The final path assertion holds the
+    // platform split.
     let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
     let _svc_a = ServiceProcess::builder(tmp_a.path())
         .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
@@ -584,27 +587,50 @@ fn pair_ping_fixture_tailnet() {
         paths_out.contains("100.64"),
         "point paths must list an overlay address: {paths_out}"
     );
-    // With DNS-SD disabled, no Local row must appear.
-    assert!(
-        !paths_out.contains("local"),
-        "point paths must not list a local path when DNS-SD is disabled: {paths_out}"
-    );
-    // The overlay row must carry the * active marker and contain the
-    // profile ID. Falsification: remove the active-marker logic in
-    // handle_paths -> the * disappears and this assertion fails.
+    // The overlay row must contain the profile ID captured from
+    // network list.
     let overlay_line = paths_out
         .lines()
         .find(|l| l.contains("100.64"))
         .unwrap_or_else(|| panic!("must find an overlay path line: {paths_out}"));
     assert!(
-        overlay_line.starts_with('*'),
-        "the overlay row must carry the * active marker: [{overlay_line}]"
-    );
-    // The profile ID captured from network list must appear in the row.
-    assert!(
         overlay_line.contains(&profile_id_a),
         "the overlay row must contain profile ID {profile_id_a}: [{overlay_line}]"
     );
+
+    // The active path is platform-dependent. The invalid
+    // DBUS_SYSTEM_BUS_ADDRESS silences Avahi, not Bonjour. On Linux
+    // local discovery stops, so the overlay path is the only path. On
+    // macOS local discovery stays alive, and the preferred Local
+    // candidate wins. Overlay discovery, pairing, and ping run the
+    // same way on both platforms.
+    // Falsification: remove the active-marker logic in the paths
+    // handler -> the * disappears and the assertion fails.
+    #[cfg(target_os = "linux")]
+    {
+        // With DNS-SD disabled, no Local row must appear.
+        assert!(
+            !paths_out.contains("local"),
+            "point paths must not list a local path when DNS-SD is disabled: {paths_out}"
+        );
+        // The overlay row must carry the * active marker.
+        assert!(
+            overlay_line.starts_with('*'),
+            "the overlay row must carry the * active marker: [{overlay_line}]"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // The Local path wins by the path preference rule.
+        let active_line = paths_out
+            .lines()
+            .find(|l| l.starts_with('*'))
+            .unwrap_or_else(|| panic!("must find an active path line: {paths_out}"));
+        assert!(
+            active_line.contains("local"),
+            "the local row must be the active path: [{active_line}]"
+        );
+    }
 
     // Query `point paths` on B (the acceptor) while the inbound session
     // from A is alive. This exercises the inbound set_connected_via path.
@@ -619,16 +645,33 @@ fn pair_ping_fixture_tailnet() {
         String::from_utf8_lossy(&paths_b.stderr)
     );
     let paths_b_out = String::from_utf8_lossy(&paths_b.stdout);
-    // The inbound session row carries the profile ID. Find the row
-    // that starts with * (active marker) and contains "tailscale".
-    let overlay_line_b = paths_b_out
-        .lines()
-        .find(|l| l.starts_with('*') && l.contains("tailscale"))
-        .unwrap_or_else(|| panic!("B must find an active overlay path line: {paths_b_out}"));
-    assert!(
-        overlay_line_b.starts_with('*'),
-        "B's overlay row must carry the * active marker: [{overlay_line_b}]"
-    );
+    // The active row on B follows the same platform rule as on A: the
+    // inbound session arrives on the path that A selected.
+    #[cfg(target_os = "linux")]
+    {
+        // The inbound session row carries the profile ID. Find the row
+        // that starts with * (active marker) and contains "tailscale".
+        let overlay_line_b = paths_b_out
+            .lines()
+            .find(|l| l.starts_with('*') && l.contains("tailscale"))
+            .unwrap_or_else(|| panic!("B must find an active overlay path line: {paths_b_out}"));
+        assert!(
+            overlay_line_b.starts_with('*'),
+            "B's overlay row must carry the * active marker: [{overlay_line_b}]"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // A dialed over the Local path, so B's Local row is active.
+        let active_line_b = paths_b_out
+            .lines()
+            .find(|l| l.starts_with('*'))
+            .unwrap_or_else(|| panic!("B must find an active path line: {paths_b_out}"));
+        assert!(
+            active_line_b.contains("local"),
+            "B's local row must be the active path: [{active_line_b}]"
+        );
+    }
 
     // Wait for the ping to finish.
     let ping_out = ping_child.wait_with_output().expect("ping wait");
