@@ -79,6 +79,25 @@ fn wait_for_address(dir: &std::path::Path, name: &str, secs: u64) -> String {
     String::new()
 }
 
+/// Poll `network peers` until the given address appears in the list.
+///
+/// Returns false when the address does not appear in time.
+fn wait_for_peer_address(dir: &std::path::Path, name: &str, address: &str, secs: u64) -> bool {
+    for _ in 0..secs {
+        let peers = lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["network", "peers", name])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("peers must run");
+        if String::from_utf8_lossy(&peers.stdout).contains(address) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
+}
+
 /// Two services with EasyTier profiles joined over localhost with a
 /// peer address: the seed listens on the overlay port; both nodes reach
 /// the joined state and report their virtual addresses; the secret file
@@ -237,7 +256,8 @@ fn two_profiles() {
     }
 
     // Both profiles must survive a service restart. After the restart
-    // the profiles must rejoin and report joined plus virtual addresses.
+    // the profiles must rejoin: each one reports the joined state with
+    // its virtual address, and the seed answers the joiner again.
     //
     // Falsification: remove the rejoin_saved_profiles call -> the
     // profiles show error or vanish after restart and the list assertion
@@ -270,6 +290,27 @@ fn two_profiles() {
         assert!(
             after_out.contains(SEED_ADDR),
             "node-1 must show the virtual address after a restart: {after_out}"
+        );
+
+        // Node 2 must rejoin too. A listed profile proves nothing on
+        // its own: the node must reach the joined state again and must
+        // report the same virtual address.
+        let after2_out = wait_for_joined(tmp2.path(), "et-node-2", 40);
+        assert!(
+            after2_out.contains("joined"),
+            "node-2 must report joined after a restart: {after2_out}"
+        );
+        assert_eq!(
+            virtual_address(&after2_out),
+            JOIN_ADDR,
+            "node-2 must show its virtual address after a restart: {after2_out}"
+        );
+
+        // The rejoin must reach the overlay, not only the local state:
+        // the address of node 2 must answer on node 1 again.
+        assert!(
+            wait_for_peer_address(tmp1.path(), "et-node-1", JOIN_ADDR, 40),
+            "the seed must list the rejoined virtual address {JOIN_ADDR} again"
         );
     }
 }
