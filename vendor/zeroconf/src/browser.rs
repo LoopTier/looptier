@@ -68,6 +68,12 @@ pub struct ServiceDiscovery {
     address: String,
     port: u16,
     txt: Option<TxtRecord>,
+    /// The network interface index that reported the service. The removal
+    /// event of the same service carries the same index, so a consumer can
+    /// match an add to its removal. The Avahi implementation leaves the
+    /// default value 0.
+    #[builder(default)]
+    interface_index: u32,
 }
 
 /// Represents a service that has been removed by a [`MdnsBrowser`].
@@ -84,5 +90,7 @@ pub struct ServiceRemoval {
     /// The network interface index that reported the removal. Bonjour
     /// fires one remove event per interface; the consumer should evict
     /// the cache entry only when the last interface withdraws the name.
+    /// The Avahi implementation leaves the default value 0.
+    #[builder(default)]
     interface_index: u32,
 }

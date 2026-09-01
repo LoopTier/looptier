@@ -95,3 +95,38 @@ race. The `sa_family` check stays as defence in depth.
 
 `read_select` now retries when `select()` returns -1 with `EINTR`
 instead of treating a signal interruption as a hard failure.
+
+## src/browser.rs: interface index on ServiceRemoval and ServiceDiscovery
+
+`ServiceRemoval` and `ServiceDiscovery` carry the network interface index
+of the event. Bonjour reports one add and one remove per interface. A
+consumer that counts network paths needs the index of both events; the
+upstream `ServiceDiscovery` carried no index, so an add could never match
+its removal. Both fields use `#[builder(default)]`, so the Avahi
+implementation, which does not set them, keeps its behaviour.
+
+## src/bonjour/browser.rs: resolve off the browse event loop
+
+The upstream `handle_browse_add` runs the whole resolve chain inside the
+browse callback: `DNSServiceResolve` and then `DNSServiceGetAddrInfo`,
+each with a bounded five-second wait. A service that vanishes between the
+add and the resolve (a ghost) uses the whole wait, so one ghost stalls the
+browse event loop for up to ten seconds and blocks every other add behind
+it.
+
+The patch copies the browse data and runs the chain on a worker thread.
+The browse callback returns at once. One failed add blocks no other add.
+
+The patch also splits the callback state. `BonjourBrowserContext` now
+holds only the shared callback and the user context. Each resolve gets its
+own `BonjourResolveContext` on its worker thread, so two resolves never
+share state. The callback moved from `Box` to `Arc`, so a worker can
+deliver its result after the browser is dropped.
+
+Two bounds protect the daemon and the process: at most 32 resolve workers
+run at the same time, and a worker gets a 256 KiB stack. Above the cap the
+browser reports an error for that add.
+
+Every failure of one add now starts with the instance name in brackets,
+for example `[ab12cd34ef56] resolve failed: ...`. A consumer reads the
+name to report a failure once per service.

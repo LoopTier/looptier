@@ -5,6 +5,7 @@ use super::service_ref::{
 };
 use super::txt_record_ref::ManagedTXTRecordRef;
 use super::{bonjour_util, constants};
+use crate::error::Error;
 use crate::ffi::{AsRaw, FromRaw, c_str};
 use crate::prelude::*;
 use crate::{BrowserEvent, ServiceBrowserCallback, ServiceDiscovery, ServiceRemoval};
@@ -16,11 +17,62 @@ use libc::{c_char, c_uchar, c_void};
 #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
 use libc::{sockaddr, sockaddr_in};
 use std::any::Any;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt::{self, Formatter};
 use std::net::IpAddr;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// The maximum number of resolve workers that run at the same time.
+///
+/// Each worker holds one connection to the daemon and lives at most ten
+/// seconds (two bounded five-second waits). The cap protects the daemon
+/// and the process against a flood of advertisements. Above the cap the
+/// browser reports an error for the add instead of starting a worker.
+const MAX_RESOLVES_IN_FLIGHT: usize = 32;
+
+/// The stack size of one resolve worker thread, in bytes.
+///
+/// The worker calls two C functions and builds one small struct. A small
+/// stack keeps the cost of a burst of workers low.
+const RESOLVE_STACK_BYTES: usize = 256 * 1024;
+
+/// The number of resolve workers that run now.
+static RESOLVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// One slot in the resolve worker budget.
+///
+/// [`ResolveSlot::acquire`] takes a slot. The `Drop` implementation gives
+/// the slot back when the worker ends.
+struct ResolveSlot;
+
+impl ResolveSlot {
+    /// Take one slot. Returns `None` when all slots are in use.
+    fn acquire() -> Option<Self> {
+        let mut current = RESOLVES_IN_FLIGHT.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_RESOLVES_IN_FLIGHT {
+                return None;
+            }
+            match RESOLVES_IN_FLIGHT.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+impl Drop for ResolveSlot {
+    fn drop(&mut self) {
+        RESOLVES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Debug)]
 pub struct BonjourMdnsBrowser {
@@ -52,7 +104,9 @@ impl TMdnsBrowser for BonjourMdnsBrowser {
     }
 
     fn set_service_callback(&mut self, service_discovered_callback: Box<ServiceBrowserCallback>) {
-        self.context.service_discovered_callback = Some(service_discovered_callback);
+        // Hold the callback behind an `Arc`. A resolve worker keeps its own
+        // clone, so it can deliver a result after the browser is dropped.
+        self.context.service_discovered_callback = Some(Arc::from(service_discovered_callback));
     }
 
     fn set_context(&mut self, context: Box<dyn Any + Send + Sync>) {
@@ -86,14 +140,14 @@ impl TMdnsBrowser for BonjourMdnsBrowser {
     }
 }
 
+/// The context of the browse callback.
+///
+/// The context holds only the shared callback and the user context. The
+/// state of one resolve lives in a [`BonjourResolveContext`] on the worker
+/// thread that runs the resolve.
 #[derive(Default, FromRaw, AsRaw)]
 struct BonjourBrowserContext {
-    service_discovered_callback: Option<Box<ServiceBrowserCallback>>,
-    resolved_name: Option<String>,
-    resolved_kind: Option<String>,
-    resolved_domain: Option<String>,
-    resolved_port: u16,
-    resolved_txt: Option<TxtRecord>,
+    service_discovered_callback: Option<Arc<ServiceBrowserCallback>>,
     user_context: Option<Arc<dyn Any + Send + Sync>>,
 }
 
@@ -109,17 +163,65 @@ impl BonjourBrowserContext {
 
 impl fmt::Debug for BonjourBrowserContext {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        f.debug_struct("BonjourResolverContext")
-            .field("resolved_name", &self.resolved_name)
-            .field("resolved_kind", &self.resolved_kind)
-            .field("resolved_domain", &self.resolved_domain)
-            .field("resolved_port", &self.resolved_port)
+        f.debug_struct("BonjourBrowserContext")
+            .field("has_callback", &self.service_discovered_callback.is_some())
             .finish()
     }
 }
 
 unsafe impl Send for BonjourBrowserContext {}
 unsafe impl Sync for BonjourBrowserContext {}
+
+/// The context of one resolve chain.
+///
+/// One browse add starts one resolve chain on one worker thread. The
+/// context lives on that thread, so two resolves never share state.
+#[derive(FromRaw, AsRaw)]
+struct BonjourResolveContext {
+    service_discovered_callback: Option<Arc<ServiceBrowserCallback>>,
+    user_context: Option<Arc<dyn Any + Send + Sync>>,
+    /// The instance name, the kind, and the domain of the browse add.
+    name: String,
+    kind: String,
+    domain: String,
+    /// The interface index that reported the browse add. The removal event
+    /// of the same service carries the same index.
+    interface_index: u32,
+    resolved_port: u16,
+    resolved_txt: Option<TxtRecord>,
+    /// True after the chain delivered its `Add` event. The address lookup
+    /// can call back more than once; only the first answer counts.
+    dispatched: bool,
+}
+
+impl BonjourResolveContext {
+    fn invoke_callback(&self, result: Result<BrowserEvent>) {
+        if let Some(f) = &self.service_discovered_callback {
+            f(result, self.user_context.clone());
+        } else {
+            warn!("attempted to invoke callback but none was set");
+        }
+    }
+
+    /// Report a failure of this resolve chain.
+    ///
+    /// The message starts with the instance name in brackets. A consumer
+    /// reads the name to report the failure once per service.
+    fn invoke_error(&self, detail: &Error) {
+        self.invoke_callback(Err(add_error(&self.name, &detail.to_string())));
+    }
+}
+
+unsafe impl Send for BonjourResolveContext {}
+unsafe impl Sync for BonjourResolveContext {}
+
+/// Build the error of a failed browse add.
+///
+/// Every failure of an add carries the instance name in brackets, so a
+/// consumer can report the failure once per service.
+fn add_error(name: &str, detail: &str) -> Error {
+    Error::from(format!("[{name}] {detail}"))
+}
 
 unsafe extern "system" fn browse_callback(
     _sd_ref: DNSServiceRef,
@@ -151,16 +253,83 @@ unsafe extern "system" fn browse_callback(
     }
 }
 
+/// Start the resolve of one browse add on a worker thread.
+///
+/// The resolve chain calls `DNSServiceResolve` and then
+/// `DNSServiceGetAddrInfo`. Each call waits up to five seconds for the
+/// daemon. A service that vanished between the add and the resolve (a
+/// ghost) uses the whole wait. Upstream runs the chain inside the browse
+/// callback, so one ghost stalls the browse event loop for up to ten
+/// seconds and blocks every other add behind it. This function copies the
+/// browse data and hands the chain to a worker thread instead. The browse
+/// event loop returns at once, and one failed add never blocks another.
 unsafe fn handle_browse_add(
-    ctx: &mut BonjourBrowserContext,
+    ctx: &BonjourBrowserContext,
     name: *const c_char,
     regtype: *const c_char,
     domain: *const c_char,
     interface_index: u32,
 ) -> Result<()> {
-    ctx.resolved_name = Some(unsafe { c_str::copy_raw(name) });
-    ctx.resolved_kind = Some(unsafe { c_str::copy_raw(regtype) });
-    ctx.resolved_domain = Some(unsafe { c_str::copy_raw(domain) });
+    // The daemon owns these strings for the length of this callback only.
+    // Copy them for the worker thread. Keep the C form for the resolve
+    // call and the Rust form for the event.
+    assert_not_null!(name);
+    assert_not_null!(regtype);
+    assert_not_null!(domain);
+    let name_c = unsafe { CStr::from_ptr(name) }.to_owned();
+    let regtype_c = unsafe { CStr::from_ptr(regtype) }.to_owned();
+    let domain_c = unsafe { CStr::from_ptr(domain) }.to_owned();
+    let name_s = name_c.to_string_lossy().into_owned();
+    let kind_s = regtype_c.to_string_lossy().into_owned();
+    let domain_s = domain_c.to_string_lossy().into_owned();
+
+    let Some(slot) = ResolveSlot::acquire() else {
+        return Err(add_error(
+            &name_s,
+            &format!("resolve skipped: {MAX_RESOLVES_IN_FLIGHT} resolves in flight"),
+        ));
+    };
+
+    let mut resolve_ctx = Box::new(BonjourResolveContext {
+        service_discovered_callback: ctx.service_discovered_callback.clone(),
+        user_context: ctx.user_context.clone(),
+        name: name_s.clone(),
+        kind: kind_s,
+        domain: domain_s,
+        interface_index,
+        resolved_port: 0,
+        resolved_txt: None,
+        dispatched: false,
+    });
+
+    std::thread::Builder::new()
+        .name("zeroconf-resolve".to_string())
+        .stack_size(RESOLVE_STACK_BYTES)
+        .spawn(move || {
+            // Hold the slot until the chain ends.
+            let _slot = slot;
+            let result =
+                unsafe { run_resolve(&mut resolve_ctx, &name_c, &regtype_c, &domain_c) };
+            if let Err(e) = result {
+                resolve_ctx.invoke_error(&e);
+            }
+        })
+        .map(|_handle| ())
+        .map_err(|e| add_error(&name_s, &format!("could not spawn resolve thread: {e}")))
+}
+
+/// Run the resolve chain of one browse add on the current thread.
+///
+/// # Safety
+/// The context must stay at the same address until this function returns.
+/// The C callbacks read it through a raw pointer.
+unsafe fn run_resolve(
+    ctx: &mut BonjourResolveContext,
+    name: &CStr,
+    regtype: &CStr,
+    domain: &CStr,
+) -> Result<()> {
+    let interface_index = ctx.interface_index;
 
     // Flags: 0 lets the daemon use cached data first and fall back to a
     // multicast query only when needed. The upstream kDNSServiceFlagsForceMulticast
@@ -172,9 +341,9 @@ unsafe fn handle_browse_add(
             ServiceResolveParams::builder()
                 .flags(0)
                 .interface_index(interface_index)
-                .name(name)
-                .regtype(regtype)
-                .domain(domain)
+                .name(name.as_ptr())
+                .regtype(regtype.as_ptr())
+                .domain(domain.as_ptr())
                 .callback(Some(resolve_callback))
                 .context(ctx.as_raw())
                 .build()?,
@@ -220,7 +389,7 @@ unsafe extern "system" fn resolve_callback(
     txt_record: *const c_uchar,
     context: *mut c_void,
 ) {
-    let ctx = unsafe { BonjourBrowserContext::from_raw(context) };
+    let ctx = unsafe { BonjourResolveContext::from_raw(context) };
 
     let result = unsafe {
         handle_resolve(
@@ -235,12 +404,12 @@ unsafe extern "system" fn resolve_callback(
     };
 
     if let Err(e) = result {
-        ctx.invoke_callback(Err(e));
+        ctx.invoke_error(&e);
     }
 }
 
 unsafe fn handle_resolve(
-    ctx: &mut BonjourBrowserContext,
+    ctx: &mut BonjourResolveContext,
     error: DNSServiceErrorType,
     port: u16,
     interface_index: u32,
@@ -287,22 +456,21 @@ unsafe extern "system" fn get_address_info_callback(
     _ttl: u32,
     context: *mut c_void,
 ) {
-    let ctx = unsafe { BonjourBrowserContext::from_raw(context) };
+    let ctx = unsafe { BonjourResolveContext::from_raw(context) };
     if let Err(e) = unsafe { handle_get_address_info(ctx, error, address, hostname) } {
-        ctx.invoke_callback(Err(e));
+        ctx.invoke_error(&e);
     }
 }
 
 unsafe fn handle_get_address_info(
-    ctx: &mut BonjourBrowserContext,
+    ctx: &mut BonjourResolveContext,
     error: DNSServiceErrorType,
     address: *const bonjour_sys::sockaddr,
     hostname: *const c_char,
 ) -> Result<()> {
-    // This callback runs once per address family (IPv4, IPv6). When
-    // resolved_name is already consumed by a previous call, this entry has
-    // already been dispatched.
-    if ctx.resolved_name.is_none() {
+    // This callback runs once per address family (IPv4, IPv6). When the
+    // chain already delivered its event, this entry is done.
+    if ctx.dispatched {
         return Ok(());
     }
 
@@ -316,8 +484,8 @@ unsafe fn handle_get_address_info(
 
     // Check the address family before casting to sockaddr_in. An IPv6
     // sockaddr_in6 cast to sockaddr_in reads sin6_flowinfo as sin_addr,
-    // which produces 0.0.0.0. Skip non-IPv4 answers WITHOUT consuming
-    // resolved_name so the later IPv4 callback can still produce a
+    // which produces 0.0.0.0. Skip non-IPv4 answers WITHOUT marking the
+    // chain as dispatched, so the later IPv4 callback can still produce a
     // correct result.
     assert_not_null!(address);
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
@@ -359,34 +527,22 @@ unsafe fn handle_get_address_info(
 
     let hostname = unsafe { c_str::copy_raw(hostname) };
 
-    let domain = bonjour_util::normalize_domain(
-        &ctx.resolved_domain
-            .take()
-            .ok_or("could not get domain from BonjourBrowserContext")?,
-    );
-
-    let kind = bonjour_util::normalize_domain(
-        &ctx.resolved_kind
-            .take()
-            .ok_or("could not get kind from BonjourBrowserContext")?,
-    );
-
-    let name = ctx
-        .resolved_name
-        .take()
-        .ok_or("could not get name from BonjourBrowserContext")?;
+    let domain = bonjour_util::normalize_domain(&ctx.domain);
+    let kind = bonjour_util::normalize_domain(&ctx.kind);
 
     let result = ServiceDiscovery::builder()
-        .name(name)
+        .name(ctx.name.clone())
         .service_type(bonjour_util::parse_regtype(&kind)?)
         .domain(domain)
         .host_name(hostname)
         .address(ip)
         .port(port)
         .txt(ctx.resolved_txt.take())
+        .interface_index(ctx.interface_index)
         .build()
         .expect("could not build ServiceResolution");
 
+    ctx.dispatched = true;
     ctx.invoke_callback(Ok(BrowserEvent::Add(result)));
 
     Ok(())
