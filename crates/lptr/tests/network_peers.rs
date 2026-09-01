@@ -312,8 +312,12 @@ const SEED_ADDR: &str = "198.51.100.1";
 #[cfg(feature = "net-easytier")]
 const JOIN_ADDR: &str = "198.51.100.2";
 /// The overlay port of a seed profile.
+///
+/// The value matches the listener port of the embedded stack. It is
+/// not the EasyTier default port 11010, which a local EasyTier tool
+/// can already own on a validation host.
 #[cfg(feature = "net-easytier")]
-const SEED_PORT: u16 = 11010;
+const SEED_PORT: u16 = 21010;
 
 /// Two EasyTier instances on localhost: `network peers` shows the
 /// Network Peers label, the NAME column, and the other peer with a
@@ -516,7 +520,7 @@ fn connecting_state_empty_peers() {
             "conn-net",
             "--secret-stdin",
             "--peer",
-            "tcp://192.0.2.1:11010",
+            "tcp://192.0.2.1:21010",
         ])
         .write_stdin("conn-secret\n")
         .timeout(std::time::Duration::from_secs(30))

@@ -25,7 +25,7 @@ filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_mi
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
-# EasyTier seed profiles bind the fixed overlay port 11010. Two seeds
+# EasyTier seed profiles bind the fixed overlay port 21010. Two seeds
 # on one host contend for that port, and the bind failure surfaces only
 # later, so the tests that start a seed must run one at a time.
 [test-groups.easytier-seed]

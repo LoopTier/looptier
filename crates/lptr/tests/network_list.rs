@@ -234,7 +234,7 @@ fn unknown_type_survives_rewrite() {
             "rewrite-net",
             "--secret-stdin",
             "--peer",
-            "tcp://192.0.2.1:11010",
+            "tcp://192.0.2.1:21010",
         ])
         .write_stdin("rewrite-secret\n")
         .timeout(std::time::Duration::from_secs(30))

@@ -11,7 +11,11 @@ const SEED_ADDR: &str = "198.51.100.1";
 /// The virtual address of the joiner profile.
 const JOIN_ADDR: &str = "198.51.100.2";
 /// The overlay port of a seed profile.
-const SEED_PORT: u16 = 11010;
+///
+/// The value matches the listener port of the embedded stack. It is
+/// not the EasyTier default port 11010, which a local EasyTier tool
+/// can already own on a validation host.
+const SEED_PORT: u16 = 21010;
 
 /// Wait until the seed listener accepts a connection.
 ///

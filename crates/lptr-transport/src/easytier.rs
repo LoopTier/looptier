@@ -178,9 +178,12 @@ const START_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(2
 
 /// The listener URL of a seed instance.
 ///
-/// A seed waits for the first connection, so it must listen. Port
-/// 11010 is the EasyTier default port.
-const SEED_LISTENER: &str = "tcp://0.0.0.0:11010";
+/// A seed waits for the first connection, so it must listen. The port
+/// is 21010, not the EasyTier default port 11010. A host can run an
+/// EasyTier tool of its own on the default port, and the two listeners
+/// contend for it. The embedded stack owns its port instead. A joiner
+/// dials the seed by URL, so the port choice breaks no interop.
+const SEED_LISTENER: &str = "tcp://0.0.0.0:21010";
 
 /// Read the last FFI error message.
 ///
@@ -439,7 +442,8 @@ impl EasytierNode {
                 // A seed has no peer to dial, so it must listen for the
                 // first connection. The config schema has no listener
                 // default; the port 11010 default belongs to the
-                // command-line launcher only.
+                // command-line launcher only, and the embedded stack
+                // uses its own port.
                 //
                 // Caveat: two seeds on one host contend for this port.
                 // The bind happens after the start call returns, so the
