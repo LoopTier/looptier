@@ -10,19 +10,22 @@ use std::sync::Arc;
 
 /// A shutdown signal stops the rejoin loop before the first join.
 ///
-/// The saved profile keeps its start state. The loop does not run the
-/// join, so it records no error state.
+/// The saved profile keeps its start state. The loop does not start the
+/// profile, so it records no error state.
 ///
 /// Falsification: remove the shutdown check at the top of the
-/// `rejoin_saved_profiles` loop -> the loop runs the join for the
-/// profile, the join fails, and the state becomes `Error`.
+/// `rejoin_saved_profiles` loop -> the loop starts the profile. In a
+/// build with EasyTier the secret read fails first. In a build without
+/// EasyTier the disabled type ends the profile first. Both branches set
+/// the state to `Error`.
 #[tokio::test]
 async fn shutdown_stops_the_rejoin_loop_before_the_first_join() {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    // Save one profile that cannot join: the state directory holds no
-    // secret file. A join attempt fails at once and records `Error`.
+    // Save one profile that cannot start: the state directory holds no
+    // secret file. Without the shutdown check the loop records `Error`
+    // before any join, at the secret read or at the disabled type.
     let profile_id = "ez-rejoin-shutdown".to_string();
     {
         let mut reg = daemon.network_registry().lock().unwrap();
