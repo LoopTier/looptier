@@ -204,6 +204,7 @@ msg-request-ended = yêu cầu { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = không có dịch vụ nào đang chạy. Bắt đầu bằng: lptr service run
+error-service-no-reply = dịch vụ không trả lời trong { $secs } giây. Khởi động lại bằng: lptr service run
 error-lost-connection = mất kết nối đến dịch vụ
 error-protocol = lỗi giao thức: { $detail }
 error-invalid-pick-number = số lựa chọn không hợp lệ

@@ -8,6 +8,15 @@ use std::path::Path;
 use tokio::net::UnixStream;
 use tokio::time::Duration;
 
+/// Reply deadline for a simple request/reply call, in seconds.
+///
+/// The deadline is a safety net against a service that accepts the
+/// connection and then stalls. It stays above every legitimate
+/// service-side bound: the 25-second network join deadline
+/// (`NETWORK_JOIN_DEADLINE` in `lptr-daemon`), and a dial candidate
+/// walk of several 3-second connects plus a 10-second handshake.
+pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 60;
+
 /// Errors from the IPC client.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -18,6 +27,11 @@ pub enum ClientError {
     /// The connection was lost while the client waited for a reply.
     #[error("lost connection to the service")]
     LostConnection,
+
+    /// The service accepted the connection and sent no reply before the
+    /// deadline. The value holds the deadline in seconds.
+    #[error("the service did not answer within {0} seconds. Restart it with: lptr service run")]
+    NoReply(u64),
 
     /// The service returned a protocol or codec error.
     #[error("protocol error: {0}")]
@@ -57,12 +71,31 @@ pub async fn call_simple(data_dir: &Path, cmd: &str) -> Result<Option<Vec<u8>>, 
 }
 
 /// Send a command with CBOR-encoded parameters and return the final result.
+///
+/// The wait for the reply is bounded by [`CLIENT_REPLY_TIMEOUT_SECS`].
+/// A service that accepts the connection and never answers produces
+/// [`ClientError::NoReply`].
 pub async fn call_with_params(
     data_dir: &Path,
     cmd: &str,
     params: &[u8],
 ) -> Result<Option<Vec<u8>>, ClientError> {
     let stream = connect(data_dir).await?;
+    let deadline = Duration::from_secs(CLIENT_REPLY_TIMEOUT_SECS);
+    match tokio::time::timeout(deadline, exchange(stream, cmd, params)).await {
+        Ok(result) => result,
+        Err(_) => Err(ClientError::NoReply(CLIENT_REPLY_TIMEOUT_SECS)),
+    }
+}
+
+/// Run one request/reply exchange on a connected stream.
+///
+/// The caller applies the reply deadline.
+async fn exchange(
+    stream: UnixStream,
+    cmd: &str,
+    params: &[u8],
+) -> Result<Option<Vec<u8>>, ClientError> {
     let (mut reader, mut writer) = stream.into_split();
 
     let request = ClientMsg::Request {
@@ -229,4 +262,24 @@ pub async fn read_server_msg(
         CodecError::ConnectionClosed => ClientError::LostConnection,
         other => ClientError::Protocol(other.to_string()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The simple call deadline must stay above the network join
+    /// deadline. A join is the longest legitimate service-side wait of
+    /// a simple command.
+    ///
+    /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
+    #[test]
+    fn reply_deadline_stays_above_the_join_deadline() {
+        let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
+        assert!(
+            CLIENT_REPLY_TIMEOUT_SECS > join,
+            "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
+             the network join deadline ({join} s)"
+        );
+    }
 }

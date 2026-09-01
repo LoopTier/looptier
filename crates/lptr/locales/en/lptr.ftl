@@ -107,6 +107,7 @@ error-ping-connection-failed = connection to the peer failed
 
 # -- Client connector errors --
 error-no-service = no service is running. Start one with: lptr service run
+error-service-no-reply = the service did not answer within { $secs } seconds. Restart it with: lptr service run
 error-lost-connection = lost connection to the service
 error-protocol = protocol error: { $detail }
 error-invalid-pick-number = invalid pick number

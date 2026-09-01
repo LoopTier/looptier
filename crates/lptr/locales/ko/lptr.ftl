@@ -204,6 +204,7 @@ msg-request-ended = 요청 { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = 서비스가 실행되고 있지 않습니다. 실행: lptr service run
+error-service-no-reply = 서비스가 { $secs }초 안에 응답하지 않았습니다. 다시 실행: lptr service run
 error-lost-connection = 서비스와의 연결이 끊어졌습니다
 error-protocol = 프로토콜 오류: { $detail }
 error-invalid-pick-number = 선택 번호가 유효하지 않습니다

@@ -204,6 +204,7 @@ msg-request-ended = permintaan { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = tidak ada layanan yang berjalan. Mulai dengan: lptr service run
+error-service-no-reply = layanan tidak menjawab dalam { $secs } detik. Mulai ulang dengan: lptr service run
 error-lost-connection = koneksi ke layanan terputus
 error-protocol = galat protokol: { $detail }
 error-invalid-pick-number = nomor pilihan tidak valid

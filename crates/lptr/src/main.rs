@@ -401,6 +401,7 @@ fn render_client_error(cat: &Catalog, err: &ClientError) -> String {
     match err {
         ClientError::NoService => cat.get("error-no-service"),
         ClientError::LostConnection => cat.get("error-lost-connection"),
+        ClientError::NoReply(secs) => cat.get1("error-service-no-reply", "secs", &secs.to_string()),
         ClientError::Protocol(detail) => cat.get1("error-protocol", "detail", detail),
         ClientError::IpcError(e) => cat.render_ipc_error(e),
         ClientError::Io(e) => e.to_string(),

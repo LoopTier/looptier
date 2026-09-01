@@ -204,6 +204,7 @@ msg-request-ended = demande { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = aucun service n'est en cours d'exécution. Démarrez-le avec : lptr service run
+error-service-no-reply = le service n'a pas répondu en { $secs } secondes. Redémarrez-le avec : lptr service run
 error-lost-connection = la connexion au service a été perdue
 error-protocol = erreur de protocole : { $detail }
 error-invalid-pick-number = numéro de choix invalide

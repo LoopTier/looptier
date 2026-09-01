@@ -204,6 +204,7 @@ msg-request-ended = 請求 { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = 沒有服務正在執行。請執行: lptr service run
+error-service-no-reply = 服務在 { $secs } 秒內沒有回應。請重新執行: lptr service run
 error-lost-connection = 與服務的連線已中斷
 error-protocol = 通訊協定錯誤: { $detail }
 error-invalid-pick-number = 選擇編號無效

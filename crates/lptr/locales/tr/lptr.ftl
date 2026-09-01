@@ -204,6 +204,7 @@ msg-request-ended = istek { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = çalışan hizmet yok. Başlatın: lptr service run
+error-service-no-reply = hizmet { $secs } saniye içinde yanıt vermedi. Yeniden başlatın: lptr service run
 error-lost-connection = hizmetle bağlantı kesildi
 error-protocol = protokol hatası: { $detail }
 error-invalid-pick-number = geçersiz seçim numarası
