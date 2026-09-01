@@ -457,7 +457,14 @@ fn browse_continuous_inner(
                     }
                 }
                 // One add failed. The session and the other peers stay.
-                Ok(BrowseEvent::Error(e)) => report_browse_error(&e.to_string(), reported),
+                Ok(BrowseEvent::Error(e)) => {
+                    let detail = e.to_string();
+                    // The daemon named this service in this session, so
+                    // the prune must keep its entry. A failed resolve is
+                    // no proof that the peer left the network.
+                    seen.insert(browse_error_key(&detail).to_string());
+                    report_browse_error(&detail, reported);
+                }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     poll_error = Some(TransportError::BrowseFailed {
