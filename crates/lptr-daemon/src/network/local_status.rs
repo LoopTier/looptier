@@ -47,9 +47,22 @@ pub fn primary_ip() -> Option<String> {
 /// carries the number itself, so the client can render the line in the
 /// user's language.
 pub fn local_view(discovered_count: usize) -> LocalView {
+    view_from_probe(primary_ip(), detect_interface(), discovered_count)
+}
+
+/// Build the local view from one probe result.
+///
+/// `local_view` reads the system state and calls this function. The
+/// split keeps the state selection and the field set testable for every
+/// state, also for a state that the host cannot produce.
+pub(crate) fn view_from_probe(
+    primary_ip: Option<String>,
+    interface: (Option<String>, Option<String>),
+    discovered_count: usize,
+) -> LocalView {
     // Attempt to find the primary interface.
-    if let Some(ip) = primary_ip() {
-        let (iface_type, iface_name) = detect_interface();
+    if let Some(ip) = primary_ip {
+        let (iface_type, iface_name) = interface;
         let state = match iface_type.as_deref() {
             Some("Wi-Fi") => NetworkState::Wifi,
             Some("Ethernet") => NetworkState::Ethernet,
@@ -65,8 +78,8 @@ pub fn local_view(discovered_count: usize) -> LocalView {
             settings_path: None,
         }
     } else {
-        // Check macOS local-network permission (not implemented in
-        // automated tests; the injected state handles this).
+        // No usable interface. The view carries no interface, no
+        // address, and no discovery result.
         LocalView {
             state: NetworkState::NoInterface,
             interface_type: None,
@@ -146,4 +159,89 @@ fn detect_interface_macos() -> (Option<String>, Option<String>) {
         }
     }
     (None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A Wi-Fi probe gives the Wi-Fi state with the full field set and
+    /// no permission fields.
+    ///
+    /// Falsification: return `NetworkState::Ethernet` for the "Wi-Fi"
+    /// interface type -> the state assertion fails.
+    #[test]
+    fn wifi_probe_gives_the_wifi_state() {
+        let view = view_from_probe(
+            Some("192.0.2.10".to_string()),
+            (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            0,
+        );
+        assert_eq!(view.state, NetworkState::Wifi);
+        assert_eq!(view.interface_type.as_deref(), Some("Wi-Fi"));
+        assert_eq!(view.interface_name.as_deref(), Some("wlan0"));
+        assert_eq!(view.local_ip.as_deref(), Some("192.0.2.10"));
+        assert_eq!(view.discovered_count, Some(0));
+        assert!(view.permission_name.is_none());
+        assert!(view.settings_path.is_none());
+    }
+
+    /// An Ethernet probe gives the Ethernet state and carries the
+    /// discovered count.
+    ///
+    /// Falsification: drop the discovered count from the active branch
+    /// -> the count assertion fails.
+    #[test]
+    fn ethernet_probe_gives_the_ethernet_state() {
+        let view = view_from_probe(
+            Some("192.0.2.11".to_string()),
+            (Some("Ethernet".to_string()), Some("eth0".to_string())),
+            3,
+        );
+        assert_eq!(view.state, NetworkState::Ethernet);
+        assert_eq!(view.interface_type.as_deref(), Some("Ethernet"));
+        assert_eq!(view.discovered_count, Some(3));
+        assert!(view.permission_name.is_none());
+        assert!(view.settings_path.is_none());
+    }
+
+    /// An address without an interface type gives the no-Point-nearby
+    /// state. The view keeps the address and invents no interface.
+    ///
+    /// Falsification: map the unknown interface type to
+    /// `NetworkState::Ethernet` -> the state assertion fails.
+    #[test]
+    fn probe_without_an_interface_type_gives_no_point_nearby() {
+        let view = view_from_probe(Some("192.0.2.12".to_string()), (None, None), 0);
+        assert_eq!(view.state, NetworkState::NoPointNearby);
+        assert!(view.interface_type.is_none());
+        assert!(view.interface_name.is_none());
+        assert_eq!(view.local_ip.as_deref(), Some("192.0.2.12"));
+    }
+
+    /// A probe without an address gives the no-interface state. Every
+    /// state-specific field stays absent: the view invents no interface,
+    /// no address, and no discovery result.
+    ///
+    /// Falsification: return `Some(discovered_count as u64)` in the
+    /// no-interface branch -> the discovery assertion fails.
+    #[test]
+    fn probe_without_an_address_gives_no_interface() {
+        let view = view_from_probe(
+            None,
+            (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            7,
+        );
+        assert_eq!(view.state, NetworkState::NoInterface);
+        assert!(view.interface_type.is_none());
+        assert!(view.interface_name.is_none());
+        assert!(view.local_ip.is_none());
+        assert!(view.discovered_count.is_none());
+        assert!(view.permission_name.is_none());
+        assert!(view.settings_path.is_none());
+    }
+
+    // Excluded state: `NetworkState::PermissionOff`. No code path
+    // builds it. The macOS local-network permission check is not
+    // implemented, so no probe input can reach that state.
 }
