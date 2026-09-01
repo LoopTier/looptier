@@ -95,13 +95,8 @@ fn single_local_row() {
         !host.is_empty(),
         "the host must expose at least one IPv4 interface address"
     );
-    let names: Vec<String> = host
-        .iter()
-        .filter(|h| h.address == address)
-        .map(|h| h.name.clone())
-        .collect();
     assert!(
-        !names.is_empty(),
+        host.iter().any(|h| h.address == address),
         "the shown address {address} must belong to a host interface; host addresses: {:?}",
         host.iter().map(|h| h.address.as_str()).collect::<Vec<_>>()
     );
