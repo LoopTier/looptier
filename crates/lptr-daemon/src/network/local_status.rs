@@ -148,6 +148,10 @@ fn detect_interface_linux() -> (Option<String>, Option<String>) {
 
 /// Read the interface type from the output of `ifconfig -v <name>`.
 ///
+/// The input is the output of one named interface. A multi-interface
+/// dump is out of scope: the parser reads the whole text as one
+/// interface, so the last `status:` line and the last `type:` line win.
+///
 /// macOS prints a `type:` line for every interface, for example
 /// `type: Ethernet` or `type: Wi-Fi`. The function returns the type
 /// only for an active interface. It returns `None` when the interface
@@ -160,8 +164,10 @@ fn detect_interface_linux() -> (Option<String>, Option<String>) {
 /// system's own answer.
 ///
 /// The function is pure. It takes the command output as text, so the
-/// unit tests run on every platform.
-pub fn parse_ifconfig_type(output: &str) -> Option<String> {
+/// unit tests run on every platform. Only the macOS probe calls it, so
+/// the build keeps it on macOS and in a test build.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_ifconfig_type(output: &str) -> Option<String> {
     let mut active = false;
     let mut kind: Option<&str> = None;
     for line in output.lines() {
@@ -189,8 +195,10 @@ pub fn parse_ifconfig_type(output: &str) -> Option<String> {
 /// holds no such line, for example when the host has no default route.
 ///
 /// The function is pure. It takes the command output as text, so the
-/// unit tests run on every platform.
-pub fn parse_default_route_interface(output: &str) -> Option<String> {
+/// unit tests run on every platform. Only the macOS probe calls it, so
+/// the build keeps it on macOS and in a test build.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn parse_default_route_interface(output: &str) -> Option<String> {
     output
         .lines()
         .find_map(|line| line.trim().strip_prefix("interface:"))
