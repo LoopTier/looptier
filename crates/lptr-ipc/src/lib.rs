@@ -1364,8 +1364,10 @@ mod tests {
     }
 
     /// The reply shape of an older daemon, before the state field
-    /// existed. The test encodes this shape to build the old payload.
-    #[derive(Serialize)]
+    /// existed. One test encodes this shape to build the old payload.
+    /// The other test decodes a new payload into this shape, in the
+    /// role of an old client.
+    #[derive(Serialize, Deserialize)]
     struct OldNetworkPeersResult {
         peers: Vec<NetworkPeerRow>,
     }
@@ -1417,5 +1419,33 @@ mod tests {
         assert_eq!(result.peers.len(), 1);
         assert_eq!(result.peers[0].address, "198.51.100.2");
         assert_eq!(result.peers[0].presence, "online");
+    }
+
+    /// An old client decodes the reply of a new daemon. The new payload
+    /// carries the state field. The old shape has no such field, and the
+    /// decode must drop it and keep the peers.
+    ///
+    /// This test is a contract pin. The protection comes from the
+    /// default unknown-field tolerance of serde, not from code in this
+    /// crate. There is no production mutation that removes it, so the
+    /// test records the contract instead of a falsification.
+    #[test]
+    fn old_client_decodes_result_with_state() {
+        let new = NetworkPeersResult {
+            peers: vec![NetworkPeerRow {
+                name: "node".to_string(),
+                address: "198.51.100.2".to_string(),
+                presence: "online".to_string(),
+            }],
+            state: "joined".to_string(),
+        };
+        let body = encode_body(&new).expect("the new payload must encode");
+
+        let old: OldNetworkPeersResult =
+            decode_body(&body).expect("an old client must decode a payload with the state field");
+        assert_eq!(old.peers.len(), 1);
+        assert_eq!(old.peers[0].name, "node");
+        assert_eq!(old.peers[0].address, "198.51.100.2");
+        assert_eq!(old.peers[0].presence, "online");
     }
 }
