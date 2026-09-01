@@ -65,11 +65,19 @@ impl NetworkStack for MixedPeerStack {
     }
 }
 
-/// The overlay discover reply lists only peers with an address.
+/// The overlay discover reply lists only peers with an address, and no
+/// candidate carries an identity.
+///
+/// An overlay peer is a node of the transport network, never a Point.
+/// The reply must therefore hold no Device ID. The CLI test reads the
+/// rendered rows, which never show the identity fields, so the check
+/// belongs here.
 ///
 /// Falsification: drop the address filter in the discover mapping ->
 /// the reply carries a second candidate with an empty address and the
-/// count assertion fails.
+/// count assertion fails. Fill `device_id` or `short_id` from the local
+/// identity in the overlay discover branch of the router -> the
+/// identity assertion fails.
 #[tokio::test]
 async fn overlay_discover_skips_a_peer_without_an_address() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -117,4 +125,14 @@ async fn overlay_discover_skips_a_peer_without_an_address() {
         vec![PEER_ADDR.to_string()],
         "the candidate must carry the peer address"
     );
+    for point in &result.points {
+        assert!(
+            point.device_id.is_empty(),
+            "an overlay candidate must carry no Device ID: {point:?}"
+        );
+        assert!(
+            point.short_id.is_empty(),
+            "an overlay candidate must carry no short Device ID: {point:?}"
+        );
+    }
 }
