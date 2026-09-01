@@ -3,13 +3,42 @@
 
 mod common;
 
-use common::{ServiceProcess, lptr_cmd};
+use common::{ServiceProcess, detail_field as view_field, host_ipv4_addresses, lptr_cmd};
 
-/// A clean service shows exactly one profile row with a state word and
-/// the host's own IP address.
+/// The five local state words that the service can print. The list
+/// mirrors the local arm of the production state enum.
+const LOCAL_STATES: [&str; 5] = [
+    "wifi",
+    "ethernet",
+    "no-point-nearby",
+    "permission-off",
+    "no-interface",
+];
+
+/// Return the single local state word in the output.
 ///
-/// Falsification: remove the Local profile from the registry builder
-/// -> the output has no `local` row and this test fails.
+/// Panics when zero or more than one state word appears.
+fn single_local_state(stdout: &str) -> &'static str {
+    let matched: Vec<&'static str> = LOCAL_STATES
+        .iter()
+        .copied()
+        .filter(|state| stdout.contains(state))
+        .collect();
+    assert_eq!(
+        matched.len(),
+        1,
+        "the view must carry exactly one local state word: {stdout}"
+    );
+    matched[0]
+}
+
+/// A clean service shows exactly one profile row. The row is the Local
+/// profile, it carries one state word, and its address is an address of
+/// a real host interface.
+///
+/// Falsification: return the string "1.2.3.4" from `primary_ip` in
+/// `lptr-daemon/src/network/local_status.rs` -> the shown address
+/// belongs to no host interface and the membership assertion fails.
 #[test]
 fn single_local_row() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -35,24 +64,46 @@ fn single_local_row() {
         "must have exactly one data row: {stdout}"
     );
     let row = data_rows[0];
-    // The sole row must be the Local profile.
-    assert!(row.contains("local"), "the sole row must be Local: {row}");
-    // The row must contain a state word.
-    let states = [
-        "wifi",
-        "ethernet",
-        "no-point-nearby",
-        "permission-off",
-        "no-interface",
-    ];
-    let has_state = states.iter().any(|s| row.contains(s));
-    assert!(has_state, "the local row must contain a state word: {row}");
-    // The row must contain an IP address or an empty address when
-    // no interface exists.
-    let has_ip = row.contains('.') || row.contains("no-interface");
+    let columns: Vec<&str> = row.split_whitespace().collect();
+    // The sole row must be the Local profile: the ID column and the
+    // type column both read "local".
+    assert_eq!(columns[0], "local", "the sole row must be Local: {row}");
+    assert_eq!(columns[1], "local", "the type column must be local: {row}");
+    // The row must contain one state word from the production set.
+    let state = columns[2];
     assert!(
-        has_ip,
-        "the local row must show an IP or the no-interface state: {row}"
+        LOCAL_STATES.contains(&state),
+        "the local row must carry a state word: {row}"
+    );
+
+    if state == "no-interface" {
+        // With no usable interface the row invents no address.
+        assert_eq!(
+            columns.len(),
+            3,
+            "the no-interface row must carry no address: {row}"
+        );
+        return;
+    }
+
+    // The address column must hold an address of a real host interface.
+    // The test reads the host interface table itself, so the service
+    // cannot pass with an invented address.
+    let address = columns[3];
+    let host = host_ipv4_addresses();
+    assert!(
+        !host.is_empty(),
+        "the host must expose at least one IPv4 interface address"
+    );
+    let names: Vec<String> = host
+        .iter()
+        .filter(|h| h.address == address)
+        .map(|h| h.name.clone())
+        .collect();
+    assert!(
+        !names.is_empty(),
+        "the shown address {address} must belong to a host interface; host addresses: {:?}",
+        host.iter().map(|h| h.address.as_str()).collect::<Vec<_>>()
     );
 }
 
@@ -109,13 +160,18 @@ fn unknown_type_unsupported() {
     );
 }
 
-/// An unknown-type entry survives a registry rewrite triggered by
-/// adding a second (real) profile. This test needs at least one
-/// overlay feature to trigger the write path.
+/// An unknown-type entry survives a registry rewrite. The rewrite is
+/// provable: the add command succeeds, and the registry file gains the
+/// new profile while it keeps the unknown entry.
 ///
-/// Falsification: filter out unknown types during registry add -> the
-/// frobnet row vanishes after the rewrite and this test fails.
-#[cfg(feature = "net-tailscale")]
+/// The added profile is an EasyTier joiner that dials an unreachable
+/// address in the documentation range. A joiner binds no listener, so
+/// the add returns in about a second and no port is taken.
+///
+/// Falsification: filter out unknown types during the registry save in
+/// `lptr-daemon/src/network/registry.rs` -> the frobnet entry vanishes
+/// from the rewritten file and this test fails.
+#[cfg(feature = "net-easytier")]
 #[test]
 fn unknown_type_survives_rewrite() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -129,38 +185,55 @@ fn unknown_type_survives_rewrite() {
             "added_utc": 1000
         }]
     });
+    let registry_path = tmp.path().join("networks.json");
     std::fs::write(
-        tmp.path().join("networks.json"),
+        &registry_path,
         serde_json::to_string_pretty(&registry).unwrap(),
     )
     .unwrap();
+    let before = std::fs::read_to_string(&registry_path).expect("networks.json must exist");
 
     let _svc = ServiceProcess::start(tmp.path());
 
-    // Add a real profile to trigger a file rewrite. The key is fake
-    // so the join fails, but the add still writes the file.
-    let _ = lptr_cmd(tmp.path())
+    // Add a real profile. The add must succeed, otherwise no rewrite
+    // happens and the test proves nothing.
+    let add = lptr_cmd(tmp.path())
         .args([
             "network",
             "add",
-            "tailscale",
+            "easytier",
             "--name",
-            "rewrite-ts",
-            "--auth-key-stdin",
-            "--control-server",
-            "http://localhost:0",
+            "rewrite-et",
+            "--network-id",
+            "rewrite-net",
+            "--secret-stdin",
+            "--peer",
+            "tcp://192.0.2.1:11010",
         ])
-        .write_stdin("fake-key-for-rewrite\n")
+        .write_stdin("rewrite-secret\n")
         .timeout(std::time::Duration::from_secs(30))
-        .output();
-
-    // Re-read the file and verify the unknown entry survived.
-    let content = std::fs::read_to_string(tmp.path().join("networks.json"))
-        .expect("networks.json must exist");
+        .output()
+        .expect("add must run");
     assert!(
-        content.contains("frobnet"),
-        "the frobnet entry must survive the registry rewrite: {content}"
+        add.status.success(),
+        "the add must succeed so that a rewrite happens; exit={:?}",
+        add.status.code()
     );
+
+    // Re-read the file. The content must change (the rewrite happened)
+    // and the unknown entry must survive it. The messages name no file
+    // content: the file must never carry the network secret.
+    let after = std::fs::read_to_string(&registry_path).expect("networks.json must exist");
+    assert_ne!(before, after, "the add must rewrite the registry file");
+    assert!(
+        after.contains("rewrite-et"),
+        "the rewritten file must carry the added profile"
+    );
+    assert!(
+        after.contains("frobnet"),
+        "the frobnet entry must survive the registry rewrite"
+    );
+
     // Verify through the CLI. The timeout keeps a regression fast: a
     // service that a failed join blocks never answers this call.
     let output = lptr_cmd(tmp.path())
@@ -174,13 +247,19 @@ fn unknown_type_survives_rewrite() {
         stdout.contains("frobnet"),
         "the frobnet entry must still appear after rewrite: {stdout}"
     );
+    assert!(
+        stdout.contains("unsupported"),
+        "the unknown type must still show unsupported: {stdout}"
+    );
 }
 
-/// Locale output: German locale shows translated text; an unsupported
-/// locale falls back to English.
+/// Locale output: the German locale shows translated text for the
+/// `network list` header and for a failing `network add`; an
+/// unsupported locale falls back to English word for word.
 ///
-/// Falsification: remove the German catalog -> the output matches
-/// English in both runs and the German assertion fails.
+/// Falsification: change `error-secret-empty` in the German catalog ->
+/// the German add-error assertion fails. Remove the German catalog ->
+/// the header assertions fail.
 #[test]
 fn localized_output() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -228,26 +307,39 @@ fn localized_output() {
         "German and English headers must differ"
     );
 
-    // A German error must use the German catalog. Use an invalid
-    // network show name to produce a clear error.
-    let de_show_err = lptr_cmd(tmp.path())
-        .env("LC_ALL", "de_DE.UTF-8")
-        .args(["network", "show", "nope"])
-        .output()
-        .unwrap();
-    assert!(!de_show_err.status.success(), "show nope must fail");
-    let de_err_out = String::from_utf8_lossy(&de_show_err.stderr);
-    // The German error must differ from the English one.
-    let en_show_err = lptr_cmd(tmp.path())
-        .env("LC_ALL", "C")
-        .args(["network", "show", "nope"])
-        .output()
-        .unwrap();
-    let en_err_out = String::from_utf8_lossy(&en_show_err.stderr);
+    // An add command that fails must use the German catalog. The
+    // empty secret on stdin fails the add in every build, with no
+    // network traffic and no feature dependency.
+    let de_add_err = failing_add(tmp.path(), "de_DE.UTF-8");
+    assert!(
+        de_add_err.contains("Fehler:"),
+        "the German add error must carry the German error prefix: {de_add_err}"
+    );
+    assert!(
+        de_add_err.contains("das Secret ist leer; leite es an stdin weiter"),
+        "the German add error must come from the German catalog: {de_add_err}"
+    );
+
+    // The same add under the C locale gives the English text.
+    let en_add_err = failing_add(tmp.path(), "C");
+    assert!(
+        en_add_err.contains("error:"),
+        "the English add error must carry the English error prefix: {en_add_err}"
+    );
+    assert!(
+        en_add_err.contains("the secret is empty; pipe it to stdin"),
+        "the English add error must come from the English catalog: {en_add_err}"
+    );
     assert_ne!(
-        de_err_out.to_string(),
-        en_err_out.to_string(),
-        "German and English errors must differ"
+        de_add_err, en_add_err,
+        "the German and the English add errors must differ"
+    );
+
+    // An unsupported locale falls back to English, word for word.
+    let xx_add_err = failing_add(tmp.path(), "xx_XX.UTF-8");
+    assert_eq!(
+        xx_add_err, en_add_err,
+        "an unsupported locale must fall back to the English add error"
     );
 
     // Unsupported locale falls back to English.
@@ -264,11 +356,44 @@ fn localized_output() {
     );
 }
 
-/// `network local` shows the interface type, name, IP, and discovery
-/// result when a network path is active.
+/// Run a `network add` that must fail, and return its stderr.
 ///
-/// Falsification: remove the state line from the local view output
-/// -> the state assertion fails.
+/// The command sends an empty line to stdin, so the client rejects the
+/// empty secret before it opens any connection. Every build reaches
+/// this path.
+fn failing_add(data_dir: &std::path::Path, locale: &str) -> String {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", locale)
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "locale-et",
+            "--network-id",
+            "locale-net",
+            "--secret-stdin",
+        ])
+        .write_stdin("\n")
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .expect("the add command must run");
+    assert!(
+        !output.status.success(),
+        "an empty secret must fail the add command"
+    );
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// `network local` on an active path shows the interface-type title,
+/// the interface name, the host address, the discovery result, and
+/// exactly one state word.
+///
+/// Falsification: print the interface name in place of the interface
+/// type in `lptr/src/commands/network.rs` -> the title line carries no
+/// interface type and the title assertion fails.
 #[test]
 fn active_path() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -281,44 +406,104 @@ fn active_path() {
         .expect("command must run");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // Must contain exactly one state word.
-    let states = [
-        "wifi",
-        "ethernet",
-        "no-point-nearby",
-        "permission-off",
-        "no-interface",
-    ];
-    let matched: Vec<&&str> = states.iter().filter(|s| stdout.contains(**s)).collect();
-    assert_eq!(
-        matched.len(),
-        1,
-        "must match exactly one local state: {stdout}"
+    let state = single_local_state(&stdout);
+    assert!(
+        matches!(state, "wifi" | "ethernet" | "no-point-nearby"),
+        "the case needs an active local path; the host reports {state}: {stdout}"
     );
-    let state = matched[0];
 
-    // When the interface is up (wifi or ethernet), the output must
-    // contain the interface name and IP address fields.
-    if *state == "wifi" || *state == "ethernet" {
-        // The output must have at least 3 lines (state + interface + IP).
+    let host = host_ipv4_addresses();
+    assert!(
+        !host.is_empty(),
+        "the host must expose at least one IPv4 interface address"
+    );
+
+    // The address line must hold an address of a real host interface.
+    let address = view_field(&stdout, "Local IP")
+        .unwrap_or_else(|| panic!("an active local view must carry the address line: {stdout}"));
+    assert!(
+        host.iter().any(|h| h.address == address),
+        "the shown address {address} must belong to a host interface"
+    );
+
+    if state == "no-point-nearby" {
+        // This state means the service found an address but no
+        // interface type. The view must then invent neither the type
+        // nor the name.
         assert!(
-            stdout.lines().count() >= 3,
-            "an active local view must have at least 3 lines: {stdout}"
+            view_field(&stdout, "Interface type").is_none(),
+            "the no-point-nearby view must invent no interface type: {stdout}"
         );
-        // Must contain a dotted-quad IP somewhere.
         assert!(
-            stdout.contains('.'),
-            "an active local view must contain an IP address: {stdout}"
+            view_field(&stdout, "Interface name").is_none(),
+            "the no-point-nearby view must invent no interface name: {stdout}"
+        );
+    } else {
+        // The title line carries the interface type, and the type must
+        // match the state word.
+        let interface_type = view_field(&stdout, "Interface type").unwrap_or_else(|| {
+            panic!("an active local view must carry the interface-type title: {stdout}")
+        });
+        let expected_type = if state == "wifi" { "Wi-Fi" } else { "Ethernet" };
+        assert_eq!(
+            interface_type, expected_type,
+            "the interface-type title must match the state word {state}: {stdout}"
+        );
+        // The name line must carry a real host interface name.
+        let interface_name = view_field(&stdout, "Interface name").unwrap_or_else(|| {
+            panic!("an active local view must carry the interface name: {stdout}")
+        });
+        assert!(
+            host.iter().any(|h| h.name == interface_name),
+            "the shown interface name {interface_name} must belong to a host interface"
         );
     }
+
+    // A clean host runs no second service, so the discovery line must
+    // report no Point.
+    let discovery = view_field(&stdout, "Discovery")
+        .unwrap_or_else(|| panic!("an active local view must carry the discovery line: {stdout}"));
+    assert_eq!(
+        discovery, "no Point nearby",
+        "a clean host must report no Point nearby: {stdout}"
+    );
+
+    // The permission fields belong to the permission-off state alone.
+    assert!(
+        view_field(&stdout, "Permission").is_none(),
+        "an active local view must carry no permission field: {stdout}"
+    );
+    assert!(
+        view_field(&stdout, "Settings").is_none(),
+        "an active local view must carry no settings field: {stdout}"
+    );
 }
 
-/// A clean service with no other Point nearby reports "no Point
-/// nearby" in the discovery field (zero Points in the cache). The
-/// state word, the IP, and the discovery text are all asserted.
+/// The local view reports exactly one state, and the fields that the
+/// state does not own stay absent.
 ///
-/// Falsification: hardcode the discovery text to a nonzero count
-/// -> the "no Point" assertion fails.
+/// The production enum defines five local states. The test drives the
+/// state that the host produces and asserts the full field set of that
+/// state. Reachable states on a test host: `wifi` and `ethernet` (a host
+/// with a route through a wireless or a wired interface) and
+/// `no-point-nearby` (a host whose route uses an interface that the
+/// detector does not classify).
+///
+/// Excluded states, with the reason:
+/// - `permission-off`: no code path builds it. The macOS local-network
+///   permission check is not implemented.
+/// - `no-interface`: it needs a host with no route at all. A test
+///   process cannot remove the host route.
+///
+/// The unit tests of `lptr-daemon/src/network/local_status.rs` drive
+/// every reachable state, including `no-interface`, through the view
+/// builder.
+///
+/// Falsification: return `Some(discovered_count as u64)` in the
+/// no-interface branch of `view_from_probe` -> the no-interface arm
+/// finds a discovery line and fails. For the active arms: return a
+/// fixed interface name from `detect_interface` -> the name belongs to
+/// no host interface and `active_path` fails.
 #[test]
 fn failure_states() {
     let tmp = tempfile::TempDir::new().unwrap();
@@ -331,39 +516,88 @@ fn failure_states() {
         .expect("command must run");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let states = [
-        "wifi",
-        "ethernet",
-        "no-point-nearby",
-        "permission-off",
-        "no-interface",
-    ];
-    let matched: Vec<&&str> = states.iter().filter(|s| stdout.contains(**s)).collect();
-    assert_eq!(matched.len(), 1, "must match exactly one state: {stdout}");
+    let state = single_local_state(&stdout);
 
-    let state = *matched[0];
-    if state == "no-point-nearby" || state == "wifi" || state == "ethernet" {
-        // An active path with no other service: the discovery cache
-        // is empty so the text must say "no Point nearby".
-        assert!(
-            stdout.contains('.'),
-            "active state must show the host IP: {stdout}"
-        );
-        let lower = stdout.to_lowercase();
-        assert!(
-            lower.contains("no point nearby"),
-            "zero-Point discovery must say 'no Point nearby': {stdout}"
-        );
-    } else if state == "no-interface" {
-        // The no-interface state must not invent an interface or IP.
-        let has_ip = stdout.lines().any(|l| {
-            l.split_whitespace()
-                .any(|w| w.contains('.') && w.chars().all(|c| c.is_ascii_digit() || c == '.'))
-        });
-        assert!(
-            !has_ip,
-            "no-interface must not contain an IP address: {stdout}"
-        );
+    match state {
+        "wifi" | "ethernet" => {
+            // An active path: address, interface, and discovery result
+            // are present; the permission fields stay absent.
+            assert!(
+                view_field(&stdout, "Local IP").is_some(),
+                "an active state must show the host address: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Interface name").is_some(),
+                "an active state must show the interface name: {stdout}"
+            );
+            assert_eq!(
+                view_field(&stdout, "Discovery").as_deref(),
+                Some("no Point nearby"),
+                "a clean host must report no Point nearby: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Permission").is_none(),
+                "an active state must carry no permission field: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Settings").is_none(),
+                "an active state must carry no settings field: {stdout}"
+            );
+        }
+        "no-point-nearby" => {
+            // The detector found no interface type, so the view keeps
+            // the address but invents no interface.
+            assert!(
+                view_field(&stdout, "Local IP").is_some(),
+                "the no-point-nearby state must show the host address: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Interface type").is_none(),
+                "the no-point-nearby state must invent no interface type: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Interface name").is_none(),
+                "the no-point-nearby state must invent no interface name: {stdout}"
+            );
+            assert_eq!(
+                view_field(&stdout, "Discovery").as_deref(),
+                Some("no Point nearby"),
+                "a clean host must report no Point nearby: {stdout}"
+            );
+        }
+        "permission-off" => {
+            // The permission state names the permission and the
+            // settings path, and invents no address.
+            assert!(
+                view_field(&stdout, "Permission").is_some(),
+                "the permission-off state must name the permission: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Local IP").is_none(),
+                "the permission-off state must invent no address: {stdout}"
+            );
+        }
+        "no-interface" => {
+            // The failure state invents no interface, no address, and
+            // no discovery result.
+            assert!(
+                view_field(&stdout, "Interface type").is_none(),
+                "the no-interface state must invent no interface type: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Interface name").is_none(),
+                "the no-interface state must invent no interface name: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Local IP").is_none(),
+                "the no-interface state must invent no address: {stdout}"
+            );
+            assert!(
+                view_field(&stdout, "Discovery").is_none(),
+                "the no-interface state must carry no discovery result: {stdout}"
+            );
+        }
+        other => panic!("unknown local state word {other}: {stdout}"),
     }
 }
 
