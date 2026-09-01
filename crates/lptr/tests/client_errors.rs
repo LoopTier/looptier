@@ -92,3 +92,64 @@ fn kill_mid_request() {
         }
     }
 }
+
+/// A service that accepts the connection and never answers must not
+/// hang the client. The client applies the reply deadline, names the
+/// deadline in seconds, shows the restart hint, and exits non-zero.
+///
+/// The wait is real, so the test runs for about 60 seconds. The nextest
+/// runner marks it SLOW. That mark is expected.
+///
+/// Falsification: remove the timeout wrap from `client::call_with_params`
+/// -> the client waits forever -> the 90-second command timeout fires.
+#[test]
+fn silent_service_reply_deadline() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("lptr.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind fixture socket");
+
+    // Accept every connection and hold it open. The fixture reads
+    // nothing and sends no reply.
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        while let Ok((stream, _addr)) = listener.accept() {
+            held.push(stream);
+        }
+    });
+
+    let deadline = std::time::Duration::from_secs(lptr::client::CLIENT_REPLY_TIMEOUT_SECS);
+    let margin = std::time::Duration::from_secs(10);
+    // The command timeout stands above the deadline plus the margin. A
+    // client without the deadline fails here.
+    let command_timeout = std::time::Duration::from_secs(90);
+
+    let start = std::time::Instant::now();
+    let output = lptr_cmd(tmp.path())
+        .args(["network", "list"])
+        .env("LC_ALL", "en_US.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .timeout(command_timeout)
+        .assert()
+        .failure();
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed >= deadline,
+        "the client must wait for the full deadline, got {elapsed:?}"
+    );
+    assert!(
+        elapsed < deadline + margin,
+        "the client must fail within the deadline plus {margin:?}, got {elapsed:?}"
+    );
+
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert!(
+        stderr.contains("did not answer within 60 seconds"),
+        "the error must name the deadline, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("lptr service run"),
+        "the error must show the restart hint, got: {stderr}"
+    );
+}
