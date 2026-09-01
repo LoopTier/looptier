@@ -11,6 +11,9 @@ use std::sync::Arc;
 pub enum BrowserEvent {
     Add(ServiceDiscovery),
     Remove(ServiceRemoval),
+    /// One browse add did not produce a service. The browse session stays
+    /// alive. The Avahi implementation never sends this event.
+    AddFailed(ServiceFailure),
 }
 
 /// Interface for interacting with underlying mDNS implementation service browsing capabilities.
@@ -93,4 +96,24 @@ pub struct ServiceRemoval {
     /// The Avahi implementation leaves the default value 0.
     #[builder(default)]
     interface_index: u32,
+}
+
+/// Represents a browse add that a [`MdnsBrowser`] could not turn into a
+/// service.
+///
+/// The browser sends this event when the resolve chain of one add fails.
+/// The browse session stays alive, and the other services keep their
+/// events. The consumer reads `name` and `interface_index` to hold the
+/// service in its cache, because a failed resolve is no proof that the
+/// service left the network.
+///
+/// [`MdnsBrowser`]: type.MdnsBrowser.html
+#[derive(Debug, Getters, Builder, BuilderDelegate, Clone, PartialEq, Eq)]
+pub struct ServiceFailure {
+    /// The "abc" part in "abc._http._udp.local"
+    name: String,
+    /// The network interface index that reported the add.
+    interface_index: u32,
+    /// A description of the failure.
+    detail: String,
 }

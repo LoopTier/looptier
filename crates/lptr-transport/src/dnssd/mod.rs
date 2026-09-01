@@ -14,10 +14,16 @@ mod avahi;
 #[cfg(target_os = "macos")]
 mod zeroconf_backend;
 
+// The rules of one browse session carry no platform detail, so they
+// build and test on every platform. Only the Bonjour backend uses them
+// today; on the other platforms the tests are the only reader.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod session;
+
 use crate::advert;
 use crate::{CACHE_CAP, DiscoveredPoint, TransportError};
 use lptr_identity::DeviceId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
@@ -139,16 +145,24 @@ impl DiscoveryCache {
         self.tuple_counts.clear();
     }
 
-    /// Keep only the entries whose short ID is in `keep`, and drop the
-    /// rest with their tuples.
+    /// Keep only the peers that `seen` names, and give each of them the
+    /// tuple set that `seen` holds.
     ///
     /// A new browse session replays the services that the daemon still
-    /// knows. The backend collects those short IDs and calls this method
-    /// to evict the entries that the replay did not repeat.
-    pub fn retain_short_ids(&mut self, keep: &std::collections::HashSet<String>) {
+    /// knows. The backend collects the short ID and the (interface,
+    /// protocol) tuples of that replay, then calls this method.
+    ///
+    /// The replacement of the tuple set matters. A tuple of the earlier
+    /// session that the replay did not repeat would hold the peer in the
+    /// cache after its last removal event, and the peer would never
+    /// leave.
+    pub fn retain_seen(&mut self, seen: &HashMap<String, HashSet<(i32, i32)>>) {
         self.entries
-            .retain(|_, p| keep.contains(&p.device_id.short()));
-        self.tuple_counts.retain(|short, _| keep.contains(short));
+            .retain(|_, p| seen.contains_key(&p.device_id.short()));
+        self.tuple_counts = seen
+            .iter()
+            .map(|(short, tuples)| (short.clone(), tuples.clone()))
+            .collect();
     }
 
     /// Register an (interface, protocol) tuple for the given instance name.
@@ -1034,9 +1048,58 @@ mod tests {
         assert_eq!(cache.len(), 0, "the cache must stay empty");
     }
 
-    /// `retain_short_ids` keeps the repeated peers and drops the rest.
+    /// `retain_seen` replaces the tuple set of a repeated peer with the
+    /// tuples of the replay.
+    ///
+    /// The earlier session saw the peer on the interfaces 2 and 3. The
+    /// replacement session saw it on interface 2 only. The removal event
+    /// for interface 2 must therefore evict the peer.
+    ///
+    /// Falsification: keep the tuple set of the earlier session (the
+    /// behaviour of the removed `retain_short_ids`). The stale tuple of
+    /// interface 3 then holds the peer, and the last assertion goes red.
     #[test]
-    fn retain_short_ids_keeps_the_repeated_peers() {
+    fn retain_seen_rebuilds_the_tuple_set() {
+        let mut cache = DiscoveryCache::new();
+        let peer = make_device_id(3);
+        let short = peer.short();
+        let now = Instant::now();
+
+        // The earlier session saw two interfaces.
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &short,
+            2,
+            0,
+            Some(make_point(&peer, now)),
+        );
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &short,
+            3,
+            0,
+            Some(make_point(&peer, now)),
+        );
+
+        // The replacement session repeated interface 2 only.
+        let mut seen: HashMap<String, HashSet<(i32, i32)>> = HashMap::new();
+        seen.insert(short.clone(), std::iter::once((2, 0)).collect());
+        cache.retain_seen(&seen);
+
+        assert!(cache.contains(&peer), "the repeated peer must stay");
+
+        apply_browse_event(&mut cache, BrowseEventKind::Remove, &short, 2, 0, None);
+        assert!(
+            !cache.contains(&peer),
+            "the last path of the replay must evict the peer"
+        );
+    }
+
+    /// `retain_seen` keeps the repeated peers and drops the rest.
+    #[test]
+    fn retain_seen_keeps_the_repeated_peers() {
         let mut cache = DiscoveryCache::new();
         let kept = make_device_id(1);
         let dropped = make_device_id(2);
@@ -1059,8 +1122,9 @@ mod tests {
         );
         assert_eq!(cache.len(), 2, "both peers must be in the cache");
 
-        let keep: std::collections::HashSet<String> = std::iter::once(kept.short()).collect();
-        cache.retain_short_ids(&keep);
+        let mut keep: HashMap<String, HashSet<(i32, i32)>> = HashMap::new();
+        keep.insert(kept.short(), std::iter::once((4, 0)).collect());
+        cache.retain_seen(&keep);
 
         assert!(cache.contains(&kept), "the repeated peer must stay");
         assert!(!cache.contains(&dropped), "the absent peer must go");

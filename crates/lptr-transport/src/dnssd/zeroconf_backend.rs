@@ -9,7 +9,6 @@
 use crate::advert;
 use crate::{CACHE_CAP, DiscoveredPoint, REGISTRATION_RETRY_BASE_SECS, TransportError};
 use lptr_identity::DeviceId;
-use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -17,6 +16,7 @@ use std::time::{Duration, Instant};
 use zeroconf::prelude::*;
 use zeroconf::{MdnsBrowser, MdnsService, ServiceType, TxtRecord};
 
+use super::session::{BrowseErrorLog, BrowseEvent, SessionReplay, apply_session_event};
 use super::{
     DiscoveryCache, REGISTRATION_RETRY_MAX_SECS, RegistrationHandle, should_stop,
     sleep_until_or_stop,
@@ -51,16 +51,40 @@ fn daemon_detail(msg: &str) -> String {
 
 // ---- Browse -----------------------------------------------------------------
 
-/// Internal event type for the browse channel.
-enum BrowseEvent {
-    /// A peer appeared or updated its advertisement. The u32 is the
-    /// interface index of the browse add.
-    Found(DiscoveredPoint, u32),
-    /// A peer disappeared. The string is the instance name (short Device ID).
-    /// The u32 is the interface index from the Bonjour callback.
-    Removed(String, u32),
-    /// One browse event failed. The session stays alive.
-    Error(TransportError),
+/// Map one zeroconf browser event to a session event.
+///
+/// This is the only classification of a browse failure. The patched
+/// zeroconf fork reports a failed add as `BrowserEvent::AddFailed`, with
+/// the instance name and the interface index of the add. Every `Err`
+/// from the callback is a dead session.
+///
+/// Returns `None` when the record is malformed or names the own device.
+fn to_session_event(
+    result: zeroconf::Result<zeroconf::BrowserEvent>,
+    own_full_id: &str,
+) -> Option<BrowseEvent> {
+    match result {
+        Ok(zeroconf::BrowserEvent::Add(discovery)) => {
+            // The interface index comes from the browse add. The removal
+            // event of the same service carries the same index, so the
+            // tuple of the add matches the tuple of the removal.
+            let interface = i32::try_from(*discovery.interface_index()).unwrap_or(0);
+            parse_discovery(&discovery, own_full_id)
+                .map(|point| BrowseEvent::Found { point, interface })
+        }
+        Ok(zeroconf::BrowserEvent::Remove(removal)) => Some(BrowseEvent::Removed {
+            short_id: removal.name().to_string(),
+            interface: i32::try_from(*removal.interface_index()).unwrap_or(0),
+        }),
+        Ok(zeroconf::BrowserEvent::AddFailed(failure)) => Some(BrowseEvent::AddFailed {
+            short_id: failure.name().to_string(),
+            interface: i32::try_from(*failure.interface_index()).unwrap_or(0),
+            detail: failure.detail().to_string(),
+        }),
+        Err(e) => Some(BrowseEvent::SessionFailed {
+            detail: e.to_string(),
+        }),
+    }
 }
 
 /// The retry interval after a failed browse session, in seconds.
@@ -108,28 +132,9 @@ pub(super) fn browse_once(
     browser.set_service_callback(Box::new(
         move |result: zeroconf::Result<zeroconf::BrowserEvent>,
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
-            match result {
-                Ok(zeroconf::BrowserEvent::Add(discovery)) => {
-                    match parse_discovery(&discovery, &own_full) {
-                        Some(point) => {
-                            let iface = *discovery.interface_index();
-                            let _ = tx.try_send(BrowseEvent::Found(point, iface));
-                        }
-                        None => {
-                            // Malformed or own device: silently discard.
-                        }
-                    }
-                }
-                Ok(zeroconf::BrowserEvent::Remove(removal)) => {
-                    let short_id = removal.name().to_string();
-                    let iface = *removal.interface_index();
-                    let _ = tx.try_send(BrowseEvent::Removed(short_id, iface));
-                }
-                Err(e) => {
-                    let _ = tx.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
-                        detail: e.to_string(),
-                    }));
-                }
+            // A malformed record or the own device produces no event.
+            if let Some(event) = to_session_event(result, &own_full) {
+                let _ = tx.try_send(event);
             }
         },
     ));
@@ -164,16 +169,16 @@ pub(super) fn browse_once(
 
     let mut cache = DiscoveryCache::new();
 
+    // The one-shot browse uses no tuple counting; its cache lives only
+    // for the browse window.
     let drain_event = |cache: &mut DiscoveryCache, event: BrowseEvent| match event {
-        BrowseEvent::Found(point, _iface) => {
+        BrowseEvent::Found { point, .. } => {
             cache.insert(point);
         }
-        BrowseEvent::Removed(short_id, _iface) => {
-            // The one-shot browse does not use tuple counting; the
-            // cache lives only for the browse window.
+        BrowseEvent::Removed { short_id, .. } => {
             cache.remove_by_short_id(&short_id);
         }
-        BrowseEvent::Error(_) => {}
+        BrowseEvent::AddFailed { .. } | BrowseEvent::SessionFailed { .. } => {}
     };
 
     // Collect until the deadline. The deadline is authoritative.
@@ -274,9 +279,8 @@ fn browse_continuous_loop(
     stop: &Mutex<bool>,
 ) {
     let mut retry_secs = BROWSE_RETRY_BASE_SECS;
-    // The services already named in a browse-add failure. One line per
-    // service is enough for the operator.
-    let mut reported: HashSet<String> = HashSet::new();
+    // The services already named in a browse-add failure.
+    let mut reported = BrowseErrorLog::new();
     // False for the first session: it has no earlier state to prune.
     let mut replaces_session = false;
 
@@ -314,33 +318,6 @@ fn browse_continuous_loop(
     }
 }
 
-/// Report a failed browse add once per service.
-///
-/// The patched zeroconf fork starts the message of a failed add with the
-/// instance name in brackets. The name is the key, so a peer that fails
-/// again produces no second line. The set is bounded by the cache
-/// capacity; it starts again when it is full.
-fn report_browse_error(detail: &str, reported: &mut HashSet<String>) {
-    let key = browse_error_key(detail);
-    if reported.len() >= CACHE_CAP {
-        reported.clear();
-    }
-    if reported.insert(key.to_string()) {
-        eprintln!("background browse: {detail}");
-    }
-}
-
-/// Return the key of a browse-add failure message.
-///
-/// The message of a failed add has the form `[<instance name>] <detail>`.
-/// The key is the instance name. A message in another form is its own key.
-fn browse_error_key(detail: &str) -> &str {
-    detail
-        .strip_prefix('[')
-        .and_then(|rest| rest.split(']').next())
-        .unwrap_or(detail)
-}
-
 /// One browse session. Returns when the Bonjour event loop reports an
 /// error or the stop flag is set.
 ///
@@ -353,7 +330,7 @@ fn browse_continuous_inner(
     cache: &Arc<Mutex<DiscoveryCache>>,
     stop: &Mutex<bool>,
     replaces_session: bool,
-    reported: &mut HashSet<String>,
+    reported: &mut BrowseErrorLog,
 ) -> Result<(), TransportError> {
     let svc_type = service_type()?;
 
@@ -370,27 +347,9 @@ fn browse_continuous_inner(
     browser.set_service_callback(Box::new(
         move |result: zeroconf::Result<zeroconf::BrowserEvent>,
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
-            match result {
-                Ok(zeroconf::BrowserEvent::Add(discovery)) => {
-                    // The interface index comes from the browse add. The
-                    // removal event of the same service carries the same
-                    // index, so the tuple of the add matches the tuple of
-                    // the removal.
-                    let iface = *discovery.interface_index();
-                    if let Some(point) = parse_discovery(&discovery, &own_full_clone) {
-                        let _ = tx.try_send(BrowseEvent::Found(point, iface));
-                    }
-                }
-                Ok(zeroconf::BrowserEvent::Remove(removal)) => {
-                    let short_id = removal.name().to_string();
-                    let iface = *removal.interface_index();
-                    let _ = tx.try_send(BrowseEvent::Removed(short_id, iface));
-                }
-                Err(e) => {
-                    let _ = tx.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
-                        detail: e.to_string(),
-                    }));
-                }
+            // A malformed record or the own device produces no event.
+            if let Some(event) = to_session_event(result, &own_full_clone) {
+                let _ = tx.try_send(event);
             }
         },
     ));
@@ -405,11 +364,11 @@ fn browse_continuous_inner(
     let poll_duration = Duration::from_millis(100);
     let mut poll_error: Option<TransportError> = None;
 
-    // The services that this session has seen. The prune keeps them.
-    let mut seen: HashSet<String> = HashSet::new();
-    let prune_at =
-        replaces_session.then(|| Instant::now() + Duration::from_secs(SESSION_REPLAY_GRACE_SECS));
-    let mut pruned = false;
+    // The record of the replay. Only a replacement session builds it,
+    // and the prune consumes it. A first session has no earlier state,
+    // so it holds no record at all.
+    let mut replay = replaces_session
+        .then(|| SessionReplay::new(Duration::from_secs(SESSION_REPLAY_GRACE_SECS)));
 
     loop {
         if should_stop(stop) {
@@ -427,43 +386,11 @@ fn browse_continuous_inner(
         // Drain all pending events from the channel.
         loop {
             match rx.try_recv() {
-                Ok(BrowseEvent::Found(point, iface)) => {
-                    let short = point.device_id.short();
-                    seen.insert(short.clone());
-                    if let Ok(mut c) = cache.lock() {
-                        // Bonjour reports one address family per
-                        // resolve; use protocol = 0 as a single slot
-                        // per interface.
-                        super::apply_browse_event(
-                            &mut c,
-                            super::BrowseEventKind::Add,
-                            &short,
-                            iface as i32,
-                            0,
-                            Some(point),
-                        );
+                Ok(event) => {
+                    if let Some(e) = apply_session_event(event, cache, replay.as_mut(), reported) {
+                        poll_error = Some(e);
+                        break;
                     }
-                }
-                Ok(BrowseEvent::Removed(short_id, iface)) => {
-                    if let Ok(mut c) = cache.lock() {
-                        super::apply_browse_event(
-                            &mut c,
-                            super::BrowseEventKind::Remove,
-                            &short_id,
-                            iface as i32,
-                            0,
-                            None,
-                        );
-                    }
-                }
-                // One add failed. The session and the other peers stay.
-                Ok(BrowseEvent::Error(e)) => {
-                    let detail = e.to_string();
-                    // The daemon named this service in this session, so
-                    // the prune must keep its entry. A failed resolve is
-                    // no proof that the peer left the network.
-                    seen.insert(browse_error_key(&detail).to_string());
-                    report_browse_error(&detail, reported);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -479,15 +406,15 @@ fn browse_continuous_inner(
             break;
         }
 
-        // Evict the entries that this session did not repeat.
-        if let Some(at) = prune_at
-            && !pruned
-            && Instant::now() >= at
+        // Evict the peers that this session did not repeat. The prune
+        // consumes the record, so it runs one time. The session takes
+        // the record only with the lock in hand: a failed lock must not
+        // lose the record.
+        if replay.as_ref().is_some_and(|r| r.due(Instant::now()))
+            && let Ok(mut c) = cache.lock()
+            && let Some(record) = replay.take()
         {
-            pruned = true;
-            if let Ok(mut c) = cache.lock() {
-                c.retain_short_ids(&seen);
-            }
+            record.prune(&mut c);
         }
     }
 

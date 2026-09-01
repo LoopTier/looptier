@@ -131,6 +131,25 @@ Every failure of one add now starts with the instance name in brackets,
 for example `[ab12cd34ef56] resolve failed: ...`. A consumer reads the
 name to report a failure once per service.
 
+## src/browser.rs and src/bonjour/browser.rs: a typed event for a failed add
+
+The patched browser runs the resolve of one add on a worker thread, so a
+failed add and a failed browse session both reached the consumer as
+`Err(Error)`. The consumer could only separate the two by the shape of
+the message, and the message carried no interface index.
+
+`BrowserEvent` now has a third variant, `AddFailed(ServiceFailure)`.
+`ServiceFailure` holds the instance name, the interface index, and the
+detail of the failure. Every failure of one add uses the new variant. An
+`Err` from the browse callback now always means a dead session. The
+Avahi implementation never sends the new variant.
+
+The earlier `[<instance name>] <detail>` message format is gone. The
+consumer reads the name from the event.
+
+`src/tests/service_test.rs` reads the new variant, because the match on
+`BrowserEvent` must stay exhaustive.
+
 ## src/bonjour/browser.rs: a removal cancels the resolve of the same service
 
 The browse thread can report the removal of a service before the resolve

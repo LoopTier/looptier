@@ -8,7 +8,9 @@ use super::{bonjour_util, constants};
 use crate::error::Error;
 use crate::ffi::{AsRaw, FromRaw, c_str};
 use crate::prelude::*;
-use crate::{BrowserEvent, ServiceBrowserCallback, ServiceDiscovery, ServiceRemoval};
+use crate::{
+    BrowserEvent, ServiceBrowserCallback, ServiceDiscovery, ServiceFailure, ServiceRemoval,
+};
 use crate::{EventLoop, NetworkInterface, Result, ServiceType, TxtRecord};
 #[cfg(target_vendor = "pc")]
 use bonjour_sys::sockaddr_in;
@@ -230,6 +232,11 @@ impl BonjourBrowserContext {
         }
     }
 
+    /// Report a browse add that produced no service.
+    fn invoke_add_failed(&self, name: &str, interface_index: u32, detail: String) {
+        self.invoke_callback(Ok(add_failed(name, interface_index, detail)));
+    }
+
     /// Cancel every resolve worker that runs for this name and interface.
     ///
     /// The daemon withdrew the service, so a later `Add` from such a
@@ -296,8 +303,9 @@ impl BonjourResolveContext {
 
     /// Report a failure of this resolve chain.
     ///
-    /// The message starts with the instance name in brackets. A consumer
-    /// reads the name to report the failure once per service.
+    /// The event carries the instance name and the interface index of the
+    /// add, so a consumer holds the service in its cache and reports the
+    /// failure once per service.
     ///
     /// A cancelled chain reports nothing: the daemon withdrew the service,
     /// so the failure says nothing new.
@@ -305,7 +313,11 @@ impl BonjourResolveContext {
         if self.ticket.is_cancelled() {
             return;
         }
-        self.invoke_callback(Err(add_error(&self.name, &detail.to_string())));
+        self.invoke_callback(Ok(add_failed(
+            &self.name,
+            self.interface_index,
+            detail.to_string(),
+        )));
     }
 }
 
@@ -316,12 +328,20 @@ impl BonjourResolveContext {
 // `Sync` impl, because no two threads ever share a reference to it.
 unsafe impl Send for BonjourResolveContext {}
 
-/// Build the error of a failed browse add.
+/// Build the event of a browse add that produced no service.
 ///
-/// Every failure of an add carries the instance name in brackets, so a
-/// consumer can report the failure once per service.
-fn add_error(name: &str, detail: &str) -> Error {
-    Error::from(format!("[{name}] {detail}"))
+/// The event carries the instance name and the interface index of the
+/// add. A consumer separates it from a session failure, which arrives as
+/// an `Err`.
+fn add_failed(name: &str, interface_index: u32, detail: String) -> BrowserEvent {
+    BrowserEvent::AddFailed(
+        ServiceFailure::builder()
+            .name(name.to_string())
+            .interface_index(interface_index)
+            .detail(detail)
+            .build()
+            .expect("could not build ServiceFailure"),
+    )
 }
 
 unsafe extern "system" fn browse_callback(
@@ -346,9 +366,7 @@ unsafe extern "system" fn browse_callback(
     }
 
     if flags & bonjour_sys::kDNSServiceFlagsAdd != 0 {
-        if let Err(e) = unsafe { handle_browse_add(ctx, name, regtype, domain, interface_index) } {
-            ctx.invoke_callback(Err(e));
-        }
+        unsafe { handle_browse_add(ctx, name, regtype, domain, interface_index) };
     } else {
         unsafe { handle_browse_remove(ctx, name, regtype, domain, interface_index) };
     }
@@ -364,13 +382,16 @@ unsafe extern "system" fn browse_callback(
 /// seconds and blocks every other add behind it. This function copies the
 /// browse data and hands the chain to a worker thread instead. The browse
 /// event loop returns at once, and one failed add never blocks another.
+///
+/// A failure of the start reports an `AddFailed` event for this add. The
+/// browse session stays alive.
 unsafe fn handle_browse_add(
     ctx: &BonjourBrowserContext,
     name: *const c_char,
     regtype: *const c_char,
     domain: *const c_char,
     interface_index: u32,
-) -> Result<()> {
+) {
     // The daemon owns these strings for the length of this callback only.
     // Copy them for the worker thread. Keep the C form for the resolve
     // call and the Rust form for the event.
@@ -388,10 +409,12 @@ unsafe fn handle_browse_add(
     // removal event that follows this add therefore always finds the
     // ticket of the worker and cancels it.
     let Some(slot) = ResolveSlot::acquire(&ctx.resolves, &name_s, interface_index) else {
-        return Err(add_error(
+        ctx.invoke_add_failed(
             &name_s,
-            &format!("resolve skipped: {MAX_RESOLVES_IN_FLIGHT} resolves in flight"),
-        ));
+            interface_index,
+            format!("resolve skipped: {MAX_RESOLVES_IN_FLIGHT} resolves in flight"),
+        );
+        return;
     };
 
     let mut resolve_ctx = Box::new(BonjourResolveContext {
@@ -407,7 +430,7 @@ unsafe fn handle_browse_add(
         ticket: slot.ticket(),
     });
 
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("zeroconf-resolve".to_string())
         .stack_size(RESOLVE_STACK_BYTES)
         .spawn(move || {
@@ -417,9 +440,15 @@ unsafe fn handle_browse_add(
             if let Err(e) = result {
                 resolve_ctx.invoke_error(&e);
             }
-        })
-        .map(|_handle| ())
-        .map_err(|e| add_error(&name_s, &format!("could not spawn resolve thread: {e}")))
+        });
+
+    if let Err(e) = spawned {
+        ctx.invoke_add_failed(
+            &name_s,
+            interface_index,
+            format!("could not spawn resolve thread: {e}"),
+        );
+    }
 }
 
 /// Run the resolve chain of one browse add on the current thread.

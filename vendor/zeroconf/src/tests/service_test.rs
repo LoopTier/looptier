@@ -71,6 +71,14 @@ fn service_register_is_browsable() {
                     service.domain()
                 );
             }
+            BrowserEvent::AddFailed(failure) => {
+                debug!(
+                    "Service add failed: {} on interface {}: {}",
+                    failure.name(),
+                    failure.interface_index(),
+                    failure.detail()
+                );
+            }
         }));
 
         let event_loop = browser.browse_services().unwrap();
