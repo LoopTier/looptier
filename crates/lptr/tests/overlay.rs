@@ -166,48 +166,190 @@ fn join_tailnet(tmp1: &std::path::Path, tmp2: &std::path::Path, url: &str, key1:
     std::thread::sleep(Duration::from_secs(5));
 }
 
-/// Wait until the local browse of `data_dir` lists the Point
-/// `short_id`.
+/// The budget of the pre-pair wait, in seconds.
+#[cfg(target_os = "macos")]
+const LOCAL_WAIT_BUDGET_SECS: u64 = 30;
+
+/// The cap on the timeout of one polled command, in seconds.
+#[cfg(target_os = "macos")]
+const LOCAL_WAIT_POLL_SECS: u64 = 20;
+
+/// The captured result of one polled command.
 ///
-/// `point discover --network local` browses the local network. The
-/// first column of the table is POINT. That column holds the short
-/// Device ID. A Local candidate fills the column. An overlay candidate
-/// leaves it empty, because the overlay gives reachability, never
-/// identity. The helper therefore compares the first column with the
-/// short Device ID of the peer.
+/// The wait keeps the stdout, the stderr, and the exit status. A
+/// command can fail for a real reason, such as an IPC error. The panic
+/// message then shows that reason, not an empty stdout.
+#[cfg(target_os = "macos")]
+struct PollOutput {
+    stdout: String,
+    stderr: String,
+    status: String,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for PollOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "status={} stdout={:?} stderr={:?}",
+            self.status, self.stdout, self.stderr
+        )
+    }
+}
+
+/// Run one poll command of the pre-pair wait.
 ///
-/// The helper repeats the command until the row appears, or until the
-/// budget of 30 s ends. A budget miss fails the test. It is never a
-/// skip.
+/// The timeout is the smaller of the poll cap and the time that is
+/// left in the budget. The command therefore never runs past the
+/// deadline. Returns `None` when the budget already ended.
+///
+/// `assert_cmd` kills the child on a timeout and reports the kill
+/// signal as the exit status. A spawn failure or a wait failure gives
+/// an error instead. Both cases become a `PollOutput` for the
+/// diagnostics.
+#[cfg(target_os = "macos")]
+fn poll_command(
+    data_dir: &std::path::Path,
+    args: &[&str],
+    deadline: std::time::Instant,
+) -> Option<PollOutput> {
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let timeout = remaining.min(Duration::from_secs(LOCAL_WAIT_POLL_SECS));
+    match lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(args)
+        .timeout(timeout)
+        .output()
+    {
+        Ok(out) => Some(PollOutput {
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            status: out.status.to_string(),
+        }),
+        Err(e) => Some(PollOutput {
+            stdout: String::new(),
+            stderr: e.to_string(),
+            status: format!("no exit status: {e}"),
+        }),
+    }
+}
+
+/// Read the discovery count from a `network local` view.
+///
+/// The English view prints `Discovery: <n> Point(s) nearby`, or
+/// `Discovery: no Point nearby` for an empty cache. The caller sets
+/// `LC_ALL=C` to get the English text. Returns `None` when the view
+/// holds no discovery line, or when the value starts with no number.
+#[cfg(target_os = "macos")]
+fn discovery_count(stdout: &str) -> Option<u64> {
+    let value = common::detail_field(stdout, "Discovery")?;
+    value.split_whitespace().next()?.parse().ok()
+}
+
+/// Render the short Device ID of a full Device ID string.
+///
+/// `point self` prints the full 52-character ID. The POINT column of
+/// `point discover` holds the short form. The daemon builds that
+/// column with `DeviceId::short`, so this helper parses the string and
+/// calls the same method. It panics when the string is no Device ID.
+#[cfg(target_os = "macos")]
+fn short_device_id(full_id: &str) -> String {
+    lptr_identity::DeviceId::parse(full_id)
+        .unwrap_or_else(|e| panic!("`point self` must print a full Device ID [{full_id}]: {e}"))
+        .short()
+}
+
+/// Wait until `data_dir` can dial the Point `short_id` over Local.
+///
+/// The wait needs two signals in the same round:
+///
+/// 1. The cache signal. `network local` prints a discovery count. The
+///    daemon builds that count from the length of its discovery cache,
+///    which only the continuous browser fills. The dial reads the same
+///    cache to build its Local candidates. A count of at least 1
+///    therefore proves that the cache holds a Local candidate. The
+///    count also holds unpaired Points, and this wait runs before the
+///    pair.
+/// 2. The identity signal. `point discover --network local` runs its
+///    own one-shot browse. The first column of the table is POINT.
+///    That column holds the short Device ID. A Local candidate fills
+///    the column. An overlay candidate leaves it empty, because the
+///    overlay gives reachability, never identity. The signal proves
+///    that the peer is the Point on the local network.
+///
+/// One signal alone is too weak. The browse of `point discover` never
+/// touches the daemon cache, so its row can appear before the dial can
+/// use the cache. The count alone cannot separate the peer from a
+/// stale record of another device.
+///
+/// The wait repeats both commands until both signals hold, or until
+/// the budget ends. A budget miss fails the test. It is never a skip.
+/// The panic message shows the last stdout, stderr, and exit status of
+/// both commands.
+///
+/// `short_id` must hold the short Device ID of the peer, not the full
+/// ID. A full ID never matches the POINT column, so the wait would
+/// burn the whole budget. The entry check therefore fails at once on a
+/// value of another length.
 ///
 /// The helper runs on macOS only. Bonjour keeps local discovery alive
 /// there.
 #[cfg(target_os = "macos")]
 fn wait_for_local_candidate(data_dir: &std::path::Path, short_id: &str) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
-        let output = lptr_cmd(data_dir)
-            .env("LC_ALL", "C")
-            .args(["point", "discover", "--network", "local"])
-            .timeout(Duration::from_secs(20))
-            .output()
-            .expect("point discover must run");
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        // Skip the header row. Match the POINT column of each data row.
-        let found = stdout
+    assert_eq!(
+        short_id.len(),
+        lptr_identity::device_id::SHORT_LEN,
+        "the wait needs the short Device ID, the form of the POINT \
+         column: [{short_id}]"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(LOCAL_WAIT_BUDGET_SECS);
+    let mut last_local: Option<PollOutput> = None;
+    let mut last_discover: Option<PollOutput> = None;
+
+    while std::time::Instant::now() < deadline {
+        // The cache signal.
+        let Some(local) = poll_command(data_dir, &["network", "local"], deadline) else {
+            break;
+        };
+        let cache_hit = discovery_count(&local.stdout).is_some_and(|count| count >= 1);
+        last_local = Some(local);
+
+        // The identity signal. Skip the header row. Match the POINT
+        // column of each data row.
+        let Some(discover) = poll_command(
+            data_dir,
+            &["point", "discover", "--network", "local"],
+            deadline,
+        ) else {
+            break;
+        };
+        let id_hit = discover
+            .stdout
             .lines()
             .skip(1)
             .any(|line| line.split_whitespace().next() == Some(short_id));
-        if found {
+        last_discover = Some(discover);
+
+        // Accept the two signals only inside the budget. A result that
+        // arrives after the deadline is too late.
+        if cache_hit && id_hit && std::time::Instant::now() < deadline {
             return;
         }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the Local candidate {short_id} must appear in 30 s; \
-             last discover output: {stdout}"
-        );
-        std::thread::sleep(Duration::from_millis(500));
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(left.min(Duration::from_millis(500)));
     }
+
+    let local_report = last_local.map_or_else(|| "not run".to_string(), |p| p.to_string());
+    let discover_report = last_discover.map_or_else(|| "not run".to_string(), |p| p.to_string());
+    panic!(
+        "the Local candidate {short_id} must reach the daemon discovery \
+         cache and the local browse in {LOCAL_WAIT_BUDGET_SECS} s; \
+         last network local: [{local_report}]; \
+         last point discover: [{discover_report}]"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -422,8 +564,10 @@ fn pair_ping_fixture_tailnet() {
     // discovery and the dial. Without the wait, the active path
     // depends on the arrival time of the mDNS record. Linux runs no
     // wait, because the invalid D-Bus address stops Avahi there.
+    // `short_b` holds the full ID that `point self` prints. The POINT
+    // column holds the short form, so render it first.
     #[cfg(target_os = "macos")]
-    wait_for_local_candidate(tmp_a.path(), &short_b);
+    wait_for_local_candidate(tmp_a.path(), &short_device_id(&short_b));
 
     // Start A's pair request with --network in the background.
     // The accepted CLI form is `pair request --network <name> <peer>`;
