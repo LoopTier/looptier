@@ -159,6 +159,55 @@ pub struct EasytierNode {
     session: Arc<SessionState>,
 }
 
+/// The listener URL of a seed instance.
+///
+/// A seed waits for the first connection, so it must listen. Port
+/// 11010 is the EasyTier default port.
+const SEED_LISTENER: &str = "tcp://0.0.0.0:11010";
+
+/// Read the last FFI error message.
+///
+/// The FFI keeps the message in thread-local storage. Call this on the
+/// thread that received the failed status code. Returns an empty
+/// string when the FFI holds no message.
+fn last_ffi_error() -> String {
+    let mut out: *const c_char = std::ptr::null();
+    unsafe { easytier_ffi::get_error_msg(&mut out) };
+    if out.is_null() {
+        return String::new();
+    }
+    let msg = unsafe { CStr::from_ptr(out) }
+        .to_string_lossy()
+        .into_owned();
+    easytier_ffi::free_string(out);
+    msg
+}
+
+/// Replace every copy of the network secret in a message.
+///
+/// A message from the stack can echo the config content, and the
+/// config carries the secret. Scrub the message before it reaches an
+/// error, a log, or the user.
+fn scrub_secret(msg: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return msg.to_string();
+    }
+    msg.replace(secret, "***")
+}
+
+/// Convert an EasyTier `Ipv4Inet` JSON value to an IP address.
+///
+/// The stack reports the address as a big-endian integer under
+/// `address.addr`. The key is absent when the address is zero.
+fn inet_to_ip(inet: &serde_json::Value) -> Option<IpAddr> {
+    let raw = inet.pointer("/address/addr").and_then(|v| v.as_u64())?;
+    let bits = u32::try_from(raw).ok()?;
+    if bits == 0 {
+        return None;
+    }
+    Some(IpAddr::V4(std::net::Ipv4Addr::from(bits)))
+}
+
 /// Delete an EasyTier instance on a plain OS thread (the FFI calls
 /// Runtime::block_on internally).
 fn delete_instance_sync(inst_name: &str) {
@@ -243,29 +292,59 @@ impl EasytierNode {
             "instance_name".into(),
             toml::Value::String(inst_name.into()),
         );
-        config.insert(
+        // The config schema keeps the network name and the secret in a
+        // `network_identity` table. The parser ignores an unknown
+        // top-level key, so a top-level name or secret makes the node
+        // join the default network with an empty secret.
+        let mut identity = toml::map::Map::new();
+        identity.insert(
             "network_name".into(),
             toml::Value::String(network_name.into()),
         );
-        config.insert("network_secret".into(), toml::Value::String(secret.into()));
-        if let Some(url) = peer_url {
-            config.insert(
-                "peer".into(),
-                toml::Value::Array(vec![toml::Value::String(url.into())]),
-            );
+        identity.insert("network_secret".into(), toml::Value::String(secret.into()));
+        config.insert("network_identity".into(), toml::Value::Table(identity));
+        match peer_url {
+            Some(url) => {
+                // The schema wants an array of peer tables, each with a
+                // `uri` key. An array of strings fails to parse.
+                let mut peer = toml::map::Map::new();
+                peer.insert("uri".into(), toml::Value::String(url.into()));
+                config.insert(
+                    "peer".into(),
+                    toml::Value::Array(vec![toml::Value::Table(peer)]),
+                );
+                // A joiner dials out only. It binds no listener, so a
+                // joiner and a seed can run on one host together.
+                config.insert("listeners".into(), toml::Value::Array(Vec::new()));
+            }
+            None => {
+                // A seed has no peer to dial, so it must listen for the
+                // first connection. The config schema has no listener
+                // default; the port 11010 default belongs to the
+                // command-line launcher only.
+                //
+                // Caveat: two seeds on one host contend for this port.
+                // The bind happens after the start call returns, so the
+                // second seed reports the failure only later, through
+                // its state.
+                config.insert(
+                    "listeners".into(),
+                    toml::Value::Array(vec![toml::Value::String(SEED_LISTENER.into())]),
+                );
+            }
         }
         if let Some(addr) = virtual_addr
             && addr != "auto"
         {
             config.insert("ipv4".into(), toml::Value::String(addr.into()));
         }
-        // The EasyTier default listeners bind port 11010. When a
-        // second instance runs on the same machine, the port collides.
-        // This is a known limitation of the embedded stack on a single
-        // host without network namespace isolation.
         let mut flags = toml::map::Map::new();
         flags.insert("no_tun".into(), toml::Value::Boolean(true));
         flags.insert("use_smoltcp".into(), toml::Value::Boolean(true));
+        // The stack binds every outgoing socket to the physical
+        // interface when this flag stays at its default. That bind
+        // makes a loopback dial time out.
+        flags.insert("bind_device".into(), toml::Value::Boolean(false));
         config.insert("flags".into(), toml::Value::Table(flags));
 
         let toml_str =
@@ -276,12 +355,13 @@ impl EasytierNode {
 
         // Run the instance start on a plain OS thread (the FFI calls
         // Runtime::block_on internally).
-        let toml_owned = toml_str.clone();
         let start_result = std::thread::spawn(move || {
-            let c_cfg = CString::new(toml_owned.as_str()).map_err(|_| "NUL in config")?;
+            let c_cfg = CString::new(toml_str).map_err(|_| "NUL in config".to_string())?;
             let rc = unsafe { easytier_ffi::run_network_instance(c_cfg.as_ptr()) };
             if rc != 0 {
-                Err("the instance failed to start".to_string())
+                // The FFI keeps the message on the failing thread, so
+                // read it here.
+                Err(last_ffi_error())
             } else {
                 Ok(())
             }
@@ -293,9 +373,16 @@ impl EasytierNode {
         })?;
 
         if let Err(msg) = start_result {
+            // The generic text applies only when the stack gave no
+            // message.
+            let detail = if msg.is_empty() {
+                "the instance failed to start".to_string()
+            } else {
+                scrub_secret(&msg, secret)
+            };
             return Err(TransportError::Io {
                 context: "start easytier instance".into(),
-                source: std::io::Error::other(msg),
+                source: std::io::Error::other(detail),
             });
         }
 
@@ -308,11 +395,19 @@ impl EasytierNode {
         let rc =
             unsafe { easytier_ffi::data_plane_session_open(c_name.as_ptr(), &mut session_handle) };
         if rc != 0 {
+            // Read the FFI message on this thread, before any other
+            // call replaces it.
+            let msg = last_ffi_error();
             // Delete the orphaned instance.
             delete_instance_sync(inst_name);
+            let detail = if msg.is_empty() {
+                "session open failed".to_string()
+            } else {
+                scrub_secret(&msg, secret)
+            };
             return Err(TransportError::Io {
                 context: "open data-plane session".into(),
-                source: std::io::Error::other("session open failed"),
+                source: std::io::Error::other(detail),
             });
         }
 
@@ -338,9 +433,20 @@ impl EasytierNode {
 
 impl NetworkStack for EasytierNode {
     fn state_sync(&self) -> StackState {
-        match collect_info_sync(&self.inst_name) {
-            Some(_) => StackState::Joined,
-            None => StackState::Connecting,
+        let info = match collect_info_sync(&self.inst_name) {
+            Some(v) => v,
+            None => return StackState::Connecting,
+        };
+        // The stack adds a route for every reachable peer. An empty
+        // route table means the node still looks for the network.
+        let routed = info
+            .get("routes")
+            .and_then(|v| v.as_array())
+            .is_some_and(|routes| !routes.is_empty());
+        if routed {
+            StackState::Joined
+        } else {
+            StackState::Connecting
         }
     }
 
@@ -349,13 +455,11 @@ impl NetworkStack for EasytierNode {
             Some(v) => v,
             None => return Vec::new(),
         };
-        let mut addrs = Vec::new();
-        if let Some(ip_str) = info.get("virtual_ipv4").and_then(|v| v.as_str())
-            && let Ok(ip) = ip_str.parse()
-        {
-            addrs.push(ip);
-        }
-        addrs
+        // The node reports its own address under my_node_info.
+        info.pointer("/my_node_info/virtual_ipv4")
+            .and_then(inet_to_ip)
+            .into_iter()
+            .collect()
     }
 
     fn peers_sync(&self) -> Vec<OverlayPeer> {
@@ -363,29 +467,45 @@ impl NetworkStack for EasytierNode {
             Some(v) => v,
             None => return Vec::new(),
         };
+        // The hostname, the address, and the cost live on the route,
+        // not on the peer. The stack publishes the join of the two
+        // tables as peer_route_pairs.
+        let pairs = match info.get("peer_route_pairs").and_then(|v| v.as_array()) {
+            Some(p) => p,
+            None => return Vec::new(),
+        };
         let mut result = Vec::new();
-        if let Some(peers) = info.get("peers").and_then(|v| v.as_array()) {
-            for peer in peers {
-                let name = peer
-                    .get("hostname")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let addr = peer
-                    .get("ipv4_addr")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let online = peer
-                    .get("cost")
-                    .and_then(|v| v.as_i64())
-                    .is_some_and(|c| c < 1000);
-                result.push(OverlayPeer {
-                    name,
-                    address: addr,
-                    presence: if online { "online" } else { "offline" }.to_string(),
-                });
-            }
+        for pair in pairs {
+            let route = match pair.get("route") {
+                Some(r) => r,
+                None => continue,
+            };
+            let name = route
+                .get("hostname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let address = route
+                .get("ipv4_addr")
+                .and_then(inet_to_ip)
+                .map(|ip| ip.to_string())
+                .unwrap_or_default();
+            // A pair carries a live route, so the peer is reachable.
+            // A direct connection or a relay hop both count as online.
+            let direct = pair
+                .pointer("/peer/conns")
+                .and_then(|v| v.as_array())
+                .is_some_and(|conns| !conns.is_empty());
+            let routed = route
+                .get("cost")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|cost| cost > 0);
+            let online = direct || routed;
+            result.push(OverlayPeer {
+                name,
+                address,
+                presence: if online { "online" } else { "offline" }.to_string(),
+            });
         }
         result
     }
@@ -990,4 +1110,30 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
         port,
         address,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::scrub_secret;
+
+    /// The scrub must remove every copy of the secret.
+    #[test]
+    fn scrub_removes_the_secret() {
+        let msg = "failed to parse config: network_secret = \"top-secret\" on line 4";
+        let out = scrub_secret(msg, "top-secret");
+        assert!(
+            !out.contains("top-secret"),
+            "the secret must not survive the scrub: {out}"
+        );
+        assert!(
+            out.contains("***"),
+            "the scrub must mark the removal: {out}"
+        );
+    }
+
+    /// An empty secret leaves the message unchanged.
+    #[test]
+    fn scrub_keeps_the_message_for_an_empty_secret() {
+        assert_eq!(scrub_secret("plain message", ""), "plain message");
+    }
 }

@@ -6,10 +6,53 @@ mod common;
 
 use common::{ServiceProcess, lptr_cmd};
 
+/// The virtual address of the seed profile.
+const SEED_ADDR: &str = "198.51.100.1";
+/// The virtual address of the joiner profile.
+const JOIN_ADDR: &str = "198.51.100.2";
+/// The overlay port of a seed profile.
+const SEED_PORT: u16 = 11010;
+
+/// Wait until the seed listener accepts a connection.
+///
+/// The stack binds the listener after the add command returns, so the
+/// check polls.
+fn wait_for_listener(secs: u64) -> bool {
+    for _ in 0..secs {
+        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
+}
+
+/// Poll `network show` until the profile reports the joined state.
+///
+/// Returns the last output.
+fn wait_for_joined(dir: &std::path::Path, name: &str, secs: u64) -> String {
+    let mut last = String::new();
+    for _ in 0..secs {
+        let show = lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["network", "show", name])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("show must run");
+        last = String::from_utf8_lossy(&show.stdout).into_owned();
+        if last.contains("joined") {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    last
+}
+
 /// Two services with EasyTier profiles joined over localhost with a
-/// peer address: both report a state; the secret file mode is exactly
-/// 0600; the registry content is correct; both profiles survive a
-/// service restart.
+/// peer address: the seed listens on the overlay port; both nodes reach
+/// the joined state and report their virtual addresses; the secret file
+/// mode is exactly 0600; the registry content is correct; both profiles
+/// survive a service restart.
 ///
 /// The environment check is the first add command. After it passes,
 /// every subsequent step asserts hard.
@@ -24,7 +67,7 @@ fn two_profiles() {
     let _svc1 = ServiceProcess::start(tmp1.path());
     let _svc2 = ServiceProcess::start(tmp2.path());
 
-    // The first add is a hard assertion. EasyTier is an embedded
+    // The first add is the environment check. EasyTier is an embedded
     // in-process stack. A "stack failed to start" error means the
     // runtime (e.g. missing kernel support) does not support the
     // embedded node and is an infrastructure limitation, not a code bug.
@@ -38,6 +81,8 @@ fn two_profiles() {
             "--network-id",
             "test-et-net",
             "--secret-stdin",
+            "--address",
+            SEED_ADDR,
         ])
         .write_stdin("test-secret\n")
         .timeout(std::time::Duration::from_secs(30))
@@ -58,9 +103,19 @@ fn two_profiles() {
         "add1 output must contain the profile name: {stdout1}"
     );
 
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // The seed profile has no peer to dial, so it must listen. The
+    // check reads the real OS listener, not the reported state.
+    //
+    // Falsification: drop the listeners key from the seed config ->
+    // no process binds the overlay port and this assertion fails.
+    assert!(
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
 
-    // Add service 2 WITH --peer pointing at service 1.
+    // Add service 2 WITH --peer pointing at service 1. A joiner binds
+    // no listener, so the two profiles coexist on one host.
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -72,74 +127,44 @@ fn two_profiles() {
             "test-et-net",
             "--secret-stdin",
             "--peer",
-            "tcp://127.0.0.1:11010",
+            &peer_url,
+            "--address",
+            JOIN_ADDR,
         ])
         .write_stdin("test-secret\n")
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add2 must run");
-    if !add2.status.success() {
-        let stderr = String::from_utf8_lossy(&add2.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("second EasyTier instance port collision; skip");
-            return;
-        }
-        panic!("add2 must succeed: {stderr}");
-    }
-
-    std::thread::sleep(std::time::Duration::from_secs(5));
-
-    // Poll until at least one side reports joined.
-    let mut joined_seen = false;
-    for _ in 0..20 {
-        let show1 = lptr_cmd(tmp1.path())
-            .env("LC_ALL", "C")
-            .args(["network", "show", "et-node-1"])
-            .timeout(std::time::Duration::from_secs(10))
-            .output()
-            .unwrap();
-        let show1_out = String::from_utf8_lossy(&show1.stdout);
-        if show1_out.contains("joined") {
-            joined_seen = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_secs(1));
-    }
     assert!(
-        joined_seen,
-        "at least one node must reach the joined state within 20 seconds"
+        add2.status.success(),
+        "add2 must succeed: {}",
+        String::from_utf8_lossy(&add2.stderr)
     );
 
-    // Both must report a state through network show.
-    let show1 = lptr_cmd(tmp1.path())
-        .env("LC_ALL", "C")
-        .args(["network", "show", "et-node-1"])
-        .timeout(std::time::Duration::from_secs(10))
-        .output()
-        .unwrap();
-    assert!(show1.status.success(), "show1 must succeed");
-    let show1_out = String::from_utf8_lossy(&show1.stdout);
+    // Both nodes must reach the joined state and report the virtual
+    // address of their own side.
+    //
+    // Falsification: emit the network name and the secret as top-level
+    // keys again -> the two nodes join different networks, no route
+    // appears, and the state stays connecting.
+    let show1_out = wait_for_joined(tmp1.path(), "et-node-1", 30);
     assert!(
         show1_out.contains("joined"),
         "node-1 must report joined: {show1_out}"
     );
-    // Assert a nonempty virtual address.
     assert!(
-        show1_out.contains("10.") || show1_out.contains("Virtual IP"),
-        "node-1 must show a virtual address: {show1_out}"
+        show1_out.contains(SEED_ADDR),
+        "node-1 must show the virtual address {SEED_ADDR}: {show1_out}"
     );
 
-    let show2 = lptr_cmd(tmp2.path())
-        .env("LC_ALL", "C")
-        .args(["network", "show", "et-node-2"])
-        .timeout(std::time::Duration::from_secs(10))
-        .output()
-        .unwrap();
-    assert!(show2.status.success(), "show2 must succeed");
-    let show2_out = String::from_utf8_lossy(&show2.stdout);
+    let show2_out = wait_for_joined(tmp2.path(), "et-node-2", 30);
     assert!(
-        show2_out.contains("join") || show2_out.contains("connecting"),
-        "node-2 must report a state: {show2_out}"
+        show2_out.contains("joined"),
+        "node-2 must report joined: {show2_out}"
+    );
+    assert!(
+        show2_out.contains(JOIN_ADDR),
+        "node-2 must show the virtual address {JOIN_ADDR}: {show2_out}"
     );
 
     // The secret file mode must be exactly 0600. The check must
@@ -201,7 +226,6 @@ fn two_profiles() {
     {
         let _svc1b = ServiceProcess::start(tmp1.path());
         let _svc2b = ServiceProcess::start(tmp2.path());
-        std::thread::sleep(std::time::Duration::from_secs(5));
 
         for (dir, name) in [(tmp1.path(), "et-node-1"), (tmp2.path(), "et-node-2")] {
             let list = lptr_cmd(dir)
@@ -216,21 +240,181 @@ fn two_profiles() {
             );
         }
 
-        // Re-assert joined plus addresses after restart on node-1.
-        let show_after = lptr_cmd(tmp1.path())
-            .env("LC_ALL", "C")
-            .args(["network", "show", "et-node-1"])
-            .timeout(std::time::Duration::from_secs(10))
-            .output()
-            .unwrap();
+        // Re-assert joined plus the address after restart on node-1.
+        let after_out = wait_for_joined(tmp1.path(), "et-node-1", 40);
         assert!(
-            show_after.status.success(),
-            "show after restart must succeed"
+            after_out.contains("joined"),
+            "node-1 must report joined after a restart: {after_out}"
         );
-        let show_after_out = String::from_utf8_lossy(&show_after.stdout);
         assert!(
-            show_after_out.contains("join") || show_after_out.contains("connecting"),
-            "node-1 must report a state after restart: {show_after_out}"
+            after_out.contains(SEED_ADDR),
+            "node-1 must show the virtual address after a restart: {after_out}"
         );
     }
+}
+
+/// A failed EasyTier add must report the real reason from the stack,
+/// and the reason must not carry the network secret.
+///
+/// Falsification: return the generic "the instance failed to start"
+/// text for every failure -> the error carries no reason and the first
+/// assertion fails.
+#[test]
+fn add_failure_reports_the_stack_reason() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+
+    // A peer value that is not a URL fails inside the config parser.
+    let add = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-bad-peer",
+            "--network-id",
+            "bad-net",
+            "--secret-stdin",
+            "--peer",
+            "not-a-url",
+        ])
+        .write_stdin("bad-net-secret\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add must run");
+    assert!(
+        !add.status.success(),
+        "an invalid peer URL must fail the add command"
+    );
+    let stderr = String::from_utf8_lossy(&add.stderr);
+    assert!(
+        stderr.contains("parse config"),
+        "the error must carry the reason from the stack: {stderr}"
+    );
+    assert!(
+        !stderr.contains("bad-net-secret"),
+        "the error must not carry the network secret: {stderr}"
+    );
+}
+
+/// Two profiles with different network IDs must stay isolated. The
+/// joiner reaches the seed port, but the network identity does not
+/// match, so no route appears on either side.
+///
+/// The first add is the environment check. After it passes, every
+/// subsequent step asserts hard.
+///
+/// Falsification: emit the network name and the secret as top-level
+/// keys -> the parser ignores both, the two profiles land in the same
+/// default network with an empty secret, the route appears, and the
+/// state assertions fail.
+#[test]
+fn different_networks_stay_isolated() {
+    let tmp1 = tempfile::TempDir::new().unwrap();
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let _svc1 = ServiceProcess::start(tmp1.path());
+    let _svc2 = ServiceProcess::start(tmp2.path());
+
+    let add1 = lptr_cmd(tmp1.path())
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-iso-1",
+            "--network-id",
+            "iso-net-one",
+            "--secret-stdin",
+            "--address",
+            SEED_ADDR,
+        ])
+        .write_stdin("iso-secret-one\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add1 must run");
+    if !add1.status.success() {
+        let stderr = String::from_utf8_lossy(&add1.stderr);
+        if stderr.contains("failed to start") {
+            eprintln!("EasyTier runtime not functional; skip");
+            return;
+        }
+        panic!("add1 must succeed: {stderr}");
+    }
+    assert!(
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
+
+    // The joiner dials the same port with a different network ID and a
+    // different secret.
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let add2 = lptr_cmd(tmp2.path())
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-iso-2",
+            "--network-id",
+            "iso-net-two",
+            "--secret-stdin",
+            "--peer",
+            &peer_url,
+            "--address",
+            JOIN_ADDR,
+        ])
+        .write_stdin("iso-secret-two\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add2 must run");
+    assert!(
+        add2.status.success(),
+        "add2 must succeed: {}",
+        String::from_utf8_lossy(&add2.stderr)
+    );
+
+    // Give the stack more time than a matching pair needs.
+    std::thread::sleep(std::time::Duration::from_secs(10));
+
+    // The seed keeps the joiner out of its network, so it gets no
+    // route and no peer.
+    let show1 = lptr_cmd(tmp1.path())
+        .env("LC_ALL", "C")
+        .args(["network", "show", "et-iso-1"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let show1_out = String::from_utf8_lossy(&show1.stdout);
+    assert!(
+        show1_out.contains("connecting"),
+        "the seed must stay connecting across network IDs: {show1_out}"
+    );
+    let peers1 = lptr_cmd(tmp1.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "et-iso-1"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let peers1_out = String::from_utf8_lossy(&peers1.stdout);
+    assert!(
+        peers1_out.contains("no network peers") || peers1_out.lines().count() <= 1,
+        "the seed must list no peer across network IDs: {peers1_out}"
+    );
+
+    // The joiner reaches the seed port, and the stack can use the
+    // remote node as a public relay for its own network. The two
+    // networks still share no member, so the seed address must not
+    // appear in the peer list.
+    let peers2 = lptr_cmd(tmp2.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "et-iso-2"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    let peers2_out = String::from_utf8_lossy(&peers2.stdout);
+    assert!(
+        !peers2_out.contains(SEED_ADDR),
+        "the joiner must not list the seed address across network IDs: {peers2_out}"
+    );
 }

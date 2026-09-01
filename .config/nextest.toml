@@ -22,6 +22,16 @@ filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_mi
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
+# EasyTier seed profiles bind the fixed overlay port 11010. Two seeds
+# on one host contend for that port, and the bind failure surfaces only
+# later, so the tests that start a seed must run one at a time.
+[test-groups.easytier-seed]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated)"
+test-group = "easytier-seed"
+
 [profile.evidence]
 fail-fast = false
 failure-output = "immediate-final"
@@ -34,6 +44,10 @@ threads-required = "num-test-threads"
 filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery)"
 test-group = "dnssd"
 threads-required = "num-test-threads"
+
+[[profile.evidence.overrides]]
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated)"
+test-group = "easytier-seed"
 
 [profile.evidence.junit]
 path = "junit.xml"

@@ -253,8 +253,18 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
 
 // -- EasyTier peers tests --------------------------------------------------
 
+/// The virtual address of the seed profile.
+#[cfg(feature = "net-easytier")]
+const SEED_ADDR: &str = "198.51.100.1";
+/// The virtual address of the joiner profile.
+#[cfg(feature = "net-easytier")]
+const JOIN_ADDR: &str = "198.51.100.2";
+/// The overlay port of a seed profile.
+#[cfg(feature = "net-easytier")]
+const SEED_PORT: u16 = 11010;
+
 /// Two EasyTier instances on localhost: `network peers` shows the other
-/// peer with a name, address, and presence hint.
+/// peer with a name, an address, and a presence hint.
 ///
 /// Falsification: route `network peers` to `network show` -> the output
 /// format changes and the assertion fails.
@@ -266,6 +276,8 @@ fn easytier_peers() {
     let _svc1 = ServiceProcess::start(tmp1.path());
     let _svc2 = ServiceProcess::start(tmp2.path());
 
+    // The first add is the environment check. A "stack failed to start"
+    // error means the runtime does not support the embedded node.
     let add1 = lptr_cmd(tmp1.path())
         .args([
             "network",
@@ -276,6 +288,8 @@ fn easytier_peers() {
             "--network-id",
             "peers-net",
             "--secret-stdin",
+            "--address",
+            SEED_ADDR,
         ])
         .write_stdin("peers-secret\n")
         .timeout(std::time::Duration::from_secs(30))
@@ -290,8 +304,24 @@ fn easytier_peers() {
         panic!("add1 must succeed: {stderr}");
     }
 
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    // The seed profile must open a listener before the joiner dials.
+    //
+    // Falsification: drop the listeners key from the seed config -> no
+    // process binds the overlay port and this assertion fails.
+    let mut listening = false;
+    for _ in 0..15 {
+        if std::net::TcpStream::connect(("127.0.0.1", SEED_PORT)).is_ok() {
+            listening = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    assert!(
+        listening,
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
 
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
     let add2 = lptr_cmd(tmp2.path())
         .args([
             "network",
@@ -303,36 +333,48 @@ fn easytier_peers() {
             "peers-net",
             "--secret-stdin",
             "--peer",
-            "tcp://127.0.0.1:11010",
+            &peer_url,
+            "--address",
+            JOIN_ADDR,
         ])
         .write_stdin("peers-secret\n")
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add2 must run");
-    if !add2.status.success() {
-        let stderr = String::from_utf8_lossy(&add2.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("second EasyTier instance port collision; skip");
-            return;
+    assert!(
+        add2.status.success(),
+        "add2 must succeed: {}",
+        String::from_utf8_lossy(&add2.stderr)
+    );
+
+    // Poll until the peer row appears. The link needs a few seconds.
+    let mut peers_out = String::new();
+    for _ in 0..30 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let peers = lptr_cmd(tmp1.path())
+            .env("LC_ALL", "C")
+            .args(["network", "peers", "et-peers-1"])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .unwrap();
+        assert!(
+            peers.status.success(),
+            "network peers must succeed: {}",
+            String::from_utf8_lossy(&peers.stderr)
+        );
+        peers_out = String::from_utf8_lossy(&peers.stdout).into_owned();
+        if peers_out.contains(JOIN_ADDR) {
+            break;
         }
-        panic!("add2 must succeed: {stderr}");
     }
 
-    std::thread::sleep(std::time::Duration::from_secs(8));
-
-    let peers = lptr_cmd(tmp1.path())
-        .env("LC_ALL", "C")
-        .args(["network", "peers", "et-peers-1"])
-        .timeout(std::time::Duration::from_secs(10))
-        .output()
-        .unwrap();
-    assert!(
-        peers.status.success(),
-        "network peers must succeed: {}",
-        String::from_utf8_lossy(&peers.stderr)
-    );
-    let peers_out = String::from_utf8_lossy(&peers.stdout);
-    // The output must contain the header and at least one data row.
+    // The output must contain the header and one data row with real
+    // peer data: a name, the peer's virtual address, and a presence
+    // hint.
+    //
+    // Falsification: read the name, the address, and the cost from the
+    // peers table again -> every field is absent, the row carries empty
+    // data, and these assertions fail.
     assert!(
         peers_out.contains("NAME"),
         "peers output must contain the NAME header: {peers_out}"
@@ -342,9 +384,39 @@ fn easytier_peers() {
         .skip(1)
         .filter(|l| !l.trim().is_empty())
         .collect();
+    assert_eq!(
+        data_lines.len(),
+        1,
+        "peers output must contain exactly one peer data row: {peers_out}"
+    );
+    let row = data_lines[0];
+    let columns: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(
+        columns.len(),
+        3,
+        "the peer row must carry a name, an address, and a presence hint: {row}"
+    );
+    assert_eq!(
+        columns[1], JOIN_ADDR,
+        "the peer row must carry the peer virtual address: {row}"
+    );
+    assert_eq!(
+        columns[2], "online",
+        "the peer row must report the peer as online: {row}"
+    );
+
+    // The other side must see the seed with the same detail.
+    let peers2 = lptr_cmd(tmp2.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "et-peers-2"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(peers2.status.success(), "network peers must succeed");
+    let peers2_out = String::from_utf8_lossy(&peers2.stdout);
     assert!(
-        !data_lines.is_empty(),
-        "peers output must contain at least one peer data row: {peers_out}"
+        peers2_out.contains(SEED_ADDR),
+        "the joiner must list the seed address: {peers2_out}"
     );
 }
 
@@ -359,7 +431,8 @@ fn connecting_state_empty_peers() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    // Join with an unreachable peer so the stack stays connecting.
+    // Join with an unreachable peer so the stack stays connecting. The
+    // profile dials out and binds no listener.
     let add = lptr_cmd(tmp.path())
         .args([
             "network",
@@ -389,6 +462,10 @@ fn connecting_state_empty_peers() {
     std::thread::sleep(std::time::Duration::from_secs(3));
 
     // The profile must show connecting state.
+    //
+    // Falsification: report the joined state for every running
+    // instance -> the state word changes to joined and this assertion
+    // fails.
     let show = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
         .args(["network", "show", "et-connecting"])
