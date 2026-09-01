@@ -29,7 +29,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated)"
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address)"
 test-group = "easytier-seed"
 
 [profile.evidence]
@@ -46,7 +46,7 @@ test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated)"
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address)"
 test-group = "easytier-seed"
 
 [profile.evidence.junit]

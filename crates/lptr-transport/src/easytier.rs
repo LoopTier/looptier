@@ -208,6 +208,61 @@ fn inet_to_ip(inet: &serde_json::Value) -> Option<IpAddr> {
     Some(IpAddr::V4(std::net::Ipv4Addr::from(bits)))
 }
 
+/// Map the collected instance info to overlay peer rows.
+///
+/// The hostname, the address, and the cost live on the route, not on
+/// the peer. The stack publishes the join of the two tables as
+/// `peer_route_pairs`.
+fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
+    let pairs = match info.get("peer_route_pairs").and_then(|v| v.as_array()) {
+        Some(p) => p,
+        None => return Vec::new(),
+    };
+    let mut result = Vec::new();
+    for pair in pairs {
+        let route = match pair.get("route") {
+            Some(r) => r,
+            None => continue,
+        };
+        // A public server relays a foreign network. It is no member of
+        // this network, so it is no overlay peer and no dial target.
+        // Skip it, and skip every other route without an address.
+        if route
+            .pointer("/feature_flag/is_public_server")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let address = match route.get("ipv4_addr").and_then(inet_to_ip) {
+            Some(ip) => ip.to_string(),
+            None => continue,
+        };
+        let name = route
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        // A pair carries a live route, so the peer is reachable. A
+        // direct connection or a relay hop both count as online.
+        let direct = pair
+            .pointer("/peer/conns")
+            .and_then(|v| v.as_array())
+            .is_some_and(|conns| !conns.is_empty());
+        let routed = route
+            .get("cost")
+            .and_then(|v| v.as_i64())
+            .is_some_and(|cost| cost > 0);
+        let online = direct || routed;
+        result.push(OverlayPeer {
+            name,
+            address,
+            presence: if online { "online" } else { "offline" }.to_string(),
+        });
+    }
+    result
+}
+
 /// Delete an EasyTier instance on a plain OS thread (the FFI calls
 /// Runtime::block_on internally).
 fn delete_instance_sync(inst_name: &str) {
@@ -333,10 +388,17 @@ impl EasytierNode {
                 );
             }
         }
-        if let Some(addr) = virtual_addr
-            && addr != "auto"
-        {
-            config.insert("ipv4".into(), toml::Value::String(addr.into()));
+        match virtual_addr {
+            // A CIDR or a plain address pins the virtual address.
+            Some(addr) if addr != "auto" => {
+                config.insert("ipv4".into(), toml::Value::String(addr.into()));
+            }
+            // "auto" asks for automatic assignment. The stack assigns
+            // an address through its own DHCP mechanism, which stays
+            // off by default.
+            _ => {
+                config.insert("dhcp".into(), toml::Value::Boolean(true));
+            }
         }
         let mut flags = toml::map::Map::new();
         flags.insert("no_tun".into(), toml::Value::Boolean(true));
@@ -463,51 +525,10 @@ impl NetworkStack for EasytierNode {
     }
 
     fn peers_sync(&self) -> Vec<OverlayPeer> {
-        let info = match collect_info_sync(&self.inst_name) {
-            Some(v) => v,
-            None => return Vec::new(),
-        };
-        // The hostname, the address, and the cost live on the route,
-        // not on the peer. The stack publishes the join of the two
-        // tables as peer_route_pairs.
-        let pairs = match info.get("peer_route_pairs").and_then(|v| v.as_array()) {
-            Some(p) => p,
-            None => return Vec::new(),
-        };
-        let mut result = Vec::new();
-        for pair in pairs {
-            let route = match pair.get("route") {
-                Some(r) => r,
-                None => continue,
-            };
-            let name = route
-                .get("hostname")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let address = route
-                .get("ipv4_addr")
-                .and_then(inet_to_ip)
-                .map(|ip| ip.to_string())
-                .unwrap_or_default();
-            // A pair carries a live route, so the peer is reachable.
-            // A direct connection or a relay hop both count as online.
-            let direct = pair
-                .pointer("/peer/conns")
-                .and_then(|v| v.as_array())
-                .is_some_and(|conns| !conns.is_empty());
-            let routed = route
-                .get("cost")
-                .and_then(|v| v.as_i64())
-                .is_some_and(|cost| cost > 0);
-            let online = direct || routed;
-            result.push(OverlayPeer {
-                name,
-                address,
-                presence: if online { "online" } else { "offline" }.to_string(),
-            });
+        match collect_info_sync(&self.inst_name) {
+            Some(info) => peers_from_info(&info),
+            None => Vec::new(),
         }
-        result
     }
 
     fn status_detail(&self) -> Option<serde_json::Value> {
@@ -1114,7 +1135,53 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 
 #[cfg(test)]
 mod tests {
-    use super::scrub_secret;
+    use super::{peers_from_info, scrub_secret};
+
+    /// Build one peer_route_pair fixture.
+    fn pair(hostname: &str, addr: Option<u32>, public_server: bool) -> serde_json::Value {
+        let mut route = serde_json::json!({
+            "hostname": hostname,
+            "cost": 1,
+            "feature_flag": { "is_public_server": public_server },
+        });
+        if let Some(bits) = addr {
+            route["ipv4_addr"] = serde_json::json!({
+                "address": { "addr": bits },
+                "network_length": 24,
+            });
+        }
+        serde_json::json!({ "route": route, "peer": { "conns": [ { "conn_id": "c" } ] } })
+    }
+
+    /// A route of a network member becomes one peer row.
+    #[test]
+    fn peer_row_carries_the_route_data() {
+        // 198.51.100.2 in big-endian integer form.
+        let info = serde_json::json!({
+            "peer_route_pairs": [pair("node-two", Some(3325256706), false)],
+        });
+        let rows = peers_from_info(&info);
+        assert_eq!(rows.len(), 1, "one route must give one row: {rows:?}");
+        assert_eq!(rows[0].name, "node-two");
+        assert_eq!(rows[0].address, "198.51.100.2");
+        assert_eq!(rows[0].presence, "online");
+    }
+
+    /// A public server relays a foreign network. It is no peer, even
+    /// with an address on the route.
+    #[test]
+    fn peer_rows_skip_a_public_server_and_a_route_without_an_address() {
+        let info = serde_json::json!({
+            "peer_route_pairs": [
+                pair("relay", Some(3325256705), true),
+                pair("no-address", None, false),
+                pair("node-two", Some(3325256706), false),
+            ],
+        });
+        let rows = peers_from_info(&info);
+        assert_eq!(rows.len(), 1, "only the member must remain: {rows:?}");
+        assert_eq!(rows[0].name, "node-two");
+    }
 
     /// The scrub must remove every copy of the secret.
     #[test]

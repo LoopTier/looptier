@@ -146,6 +146,8 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         };
         let points: Vec<DiscoveredPointInfo> = peers
             .into_iter()
+            // A peer without an overlay address is no dial candidate.
+            .filter(|p| !p.address.is_empty())
             .map(|p| DiscoveredPointInfo {
                 device_id: String::new(), // No Device ID for overlay peers.
                 short_id: String::new(),

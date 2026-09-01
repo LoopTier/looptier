@@ -27,25 +27,56 @@ fn wait_for_listener(secs: u64) -> bool {
     false
 }
 
+/// Run `network show` for one profile and return its output.
+fn show_output(dir: &std::path::Path, name: &str) -> String {
+    let show = lptr_cmd(dir)
+        .env("LC_ALL", "C")
+        .args(["network", "show", name])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("show must run");
+    String::from_utf8_lossy(&show.stdout).into_owned()
+}
+
+/// Read the virtual address from `network show` output.
+///
+/// Returns an empty string when the output holds no address line. The
+/// command prints the line only for a nonempty address.
+fn virtual_address(show_out: &str) -> String {
+    show_out
+        .lines()
+        .find_map(|line| line.strip_prefix("Virtual IP:"))
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
 /// Poll `network show` until the profile reports the joined state.
 ///
 /// Returns the last output.
 fn wait_for_joined(dir: &std::path::Path, name: &str, secs: u64) -> String {
     let mut last = String::new();
     for _ in 0..secs {
-        let show = lptr_cmd(dir)
-            .env("LC_ALL", "C")
-            .args(["network", "show", name])
-            .timeout(std::time::Duration::from_secs(10))
-            .output()
-            .expect("show must run");
-        last = String::from_utf8_lossy(&show.stdout).into_owned();
+        last = show_output(dir, name);
         if last.contains("joined") {
             return last;
         }
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     last
+}
+
+/// Poll `network show` until the profile reports a virtual address.
+///
+/// Returns an empty string when no address appears in time.
+fn wait_for_address(dir: &std::path::Path, name: &str, secs: u64) -> String {
+    for _ in 0..secs {
+        let address = virtual_address(&show_output(dir, name));
+        if !address.is_empty() {
+            return address;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    String::new()
 }
 
 /// Two services with EasyTier profiles joined over localhost with a
@@ -402,10 +433,13 @@ fn different_networks_stay_isolated() {
         "the seed must list no peer across network IDs: {peers1_out}"
     );
 
-    // The joiner reaches the seed port, and the stack can use the
-    // remote node as a public relay for its own network. The two
-    // networks still share no member, so the seed address must not
-    // appear in the peer list.
+    // The joiner reaches the seed port, and the stack uses the remote
+    // node as a public relay for its own network. A relay holds no
+    // address in this network, so it is no overlay peer: the peer list
+    // must stay empty and must not carry the relay row.
+    //
+    // Falsification: keep the public server route in peers_sync -> the
+    // relay row appears and the last two assertions fail.
     let peers2 = lptr_cmd(tmp2.path())
         .env("LC_ALL", "C")
         .args(["network", "peers", "et-iso-2"])
@@ -416,5 +450,109 @@ fn different_networks_stay_isolated() {
     assert!(
         !peers2_out.contains(SEED_ADDR),
         "the joiner must not list the seed address across network IDs: {peers2_out}"
+    );
+    assert!(
+        !peers2_out.contains("PublicServer"),
+        "the joiner must not list the relay as a peer: {peers2_out}"
+    );
+    assert!(
+        peers2_out.contains("no network peers") || peers2_out.lines().count() <= 1,
+        "the joiner must list no peer across network IDs: {peers2_out}"
+    );
+}
+
+/// A profile added with the automatic address gets a virtual address
+/// from the stack. Both sides join without an address flag, so the
+/// command uses its `auto` default.
+///
+/// The first add is the environment check. After it passes, every
+/// subsequent step asserts hard.
+///
+/// Falsification: drop the dhcp key for the auto value -> the stack
+/// assigns no address, `network show` prints no virtual address line,
+/// and the address assertions fail.
+#[test]
+fn auto_address_assigns_a_virtual_address() {
+    let tmp1 = tempfile::TempDir::new().unwrap();
+    let tmp2 = tempfile::TempDir::new().unwrap();
+    let _svc1 = ServiceProcess::start(tmp1.path());
+    let _svc2 = ServiceProcess::start(tmp2.path());
+
+    let add1 = lptr_cmd(tmp1.path())
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-auto-1",
+            "--network-id",
+            "auto-net",
+            "--secret-stdin",
+        ])
+        .write_stdin("auto-secret\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add1 must run");
+    if !add1.status.success() {
+        let stderr = String::from_utf8_lossy(&add1.stderr);
+        if stderr.contains("failed to start") {
+            eprintln!("EasyTier runtime not functional; skip");
+            return;
+        }
+        panic!("add1 must succeed: {stderr}");
+    }
+    assert!(
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
+
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let add2 = lptr_cmd(tmp2.path())
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-auto-2",
+            "--network-id",
+            "auto-net",
+            "--secret-stdin",
+            "--peer",
+            &peer_url,
+        ])
+        .write_stdin("auto-secret\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add2 must run");
+    assert!(
+        add2.status.success(),
+        "add2 must succeed: {}",
+        String::from_utf8_lossy(&add2.stderr)
+    );
+
+    // Each side must report an address that the stack assigned. The
+    // two addresses must differ.
+    let mut assigned = Vec::new();
+    for (dir, name) in [(tmp1.path(), "et-auto-1"), (tmp2.path(), "et-auto-2")] {
+        let joined = wait_for_joined(dir, name, 40);
+        assert!(
+            joined.contains("joined"),
+            "{name} must report joined: {joined}"
+        );
+        let address = wait_for_address(dir, name, 40);
+        assert!(
+            !address.is_empty(),
+            "{name} must report a virtual address with the auto default"
+        );
+        let parsed = address.parse::<std::net::Ipv4Addr>();
+        assert!(
+            parsed.is_ok_and(|ip| !ip.is_unspecified()),
+            "{name} must report a real IPv4 address, got {address}"
+        );
+        assigned.push(address);
+    }
+    assert_ne!(
+        assigned[0], assigned[1],
+        "the two profiles must get different addresses: {assigned:?}"
     );
 }
