@@ -308,8 +308,7 @@ unsafe fn handle_browse_add(
         .spawn(move || {
             // Hold the slot until the chain ends.
             let _slot = slot;
-            let result =
-                unsafe { run_resolve(&mut resolve_ctx, &name_c, &regtype_c, &domain_c) };
+            let result = unsafe { run_resolve(&mut resolve_ctx, &name_c, &regtype_c, &domain_c) };
             if let Err(e) = result {
                 resolve_ctx.invoke_error(&e);
             }
