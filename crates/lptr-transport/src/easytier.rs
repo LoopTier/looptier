@@ -157,7 +157,24 @@ fn spawn_completion_dispatcher(state: Arc<SessionState>) -> Result<(), Transport
 pub struct EasytierNode {
     inst_name: String,
     session: Arc<SessionState>,
+    /// The network secret of this instance.
+    ///
+    /// The node keeps the value to scrub it out of every stack message
+    /// before the message reaches an error, a log, or the user. The
+    /// node never writes the value and never prints it.
+    secret: String,
 }
+
+/// The bound for the start check in [`EasytierNode::join`].
+///
+/// The start call only spawns the startup task. A start failure shows
+/// up later, in the info snapshot. The check waits for a definite
+/// answer. After this time the join continues, and the state query
+/// reports the rest.
+const START_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The poll step of the start check.
+const START_CHECK_STEP: std::time::Duration = std::time::Duration::from_millis(200);
 
 /// The listener URL of a seed instance.
 ///
@@ -193,6 +210,52 @@ fn scrub_secret(msg: &str, secret: &str) -> String {
         return msg.to_string();
     }
     msg.replace(secret, "***")
+}
+
+/// Read the failure reason from an info snapshot.
+///
+/// The snapshot carries `error_msg` for the last start failure. The
+/// message is scrubbed before it leaves this function. Returns `None`
+/// when the instance reports no failure.
+fn error_from_info(info: &serde_json::Value, secret: &str) -> Option<String> {
+    let msg = info.get("error_msg").and_then(|v| v.as_str())?.trim();
+    if msg.is_empty() {
+        return None;
+    }
+    Some(scrub_secret(msg, secret))
+}
+
+/// Report whether an info snapshot comes from a started instance.
+///
+/// The snapshot carries the node info only after the instance reaches
+/// its running state. Before that the stack returns the default
+/// snapshot, which holds no node info.
+fn info_is_started(info: &serde_json::Value) -> bool {
+    info.get("my_node_info")
+        .and_then(|v| v.as_object())
+        .is_some()
+}
+
+/// Wait until the instance reports a start failure or a started state.
+///
+/// Returns the scrubbed failure reason. Returns `None` when the
+/// instance started, or when the wait ran out with no answer.
+fn wait_for_start(inst_name: &str, secret: &str) -> Option<String> {
+    let deadline = std::time::Instant::now() + START_CHECK_TIMEOUT;
+    loop {
+        if let Some(info) = collect_info_sync(inst_name) {
+            if let Some(reason) = error_from_info(&info, secret) {
+                return Some(reason);
+            }
+            if info_is_started(&info) {
+                return None;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(START_CHECK_STEP);
+    }
 }
 
 /// Convert an EasyTier `Ipv4Inet` JSON value to an IP address.
@@ -380,8 +443,8 @@ impl EasytierNode {
                 //
                 // Caveat: two seeds on one host contend for this port.
                 // The bind happens after the start call returns, so the
-                // second seed reports the failure only later, through
-                // its state.
+                // second seed fails later. The start check below reads
+                // that failure and turns it into a join error.
                 config.insert(
                     "listeners".into(),
                     toml::Value::Array(vec![toml::Value::String(SEED_LISTENER.into())]),
@@ -448,6 +511,19 @@ impl EasytierNode {
             });
         }
 
+        // The start call only spawns the startup task. A listener bind
+        // or a config error lands in the info snapshot, not in the
+        // return code. Wait for that answer before the session opens.
+        if let Some(reason) = wait_for_start(inst_name, secret) {
+            // Remove the failed instance so a later join can reuse the
+            // instance name.
+            delete_instance_sync(inst_name);
+            return Err(TransportError::Io {
+                context: "start easytier instance".into(),
+                source: std::io::Error::other(reason),
+            });
+        }
+
         // Open the data-plane session.
         let c_name = CString::new(inst_name).map_err(|_| TransportError::Io {
             context: "session open".into(),
@@ -489,6 +565,7 @@ impl EasytierNode {
         Ok(Self {
             inst_name: inst_name.to_string(),
             session,
+            secret: secret.to_string(),
         })
     }
 }
@@ -499,8 +576,15 @@ impl NetworkStack for EasytierNode {
             Some(v) => v,
             None => return StackState::Connecting,
         };
+        // The instance runs its start task after the start call
+        // returns, so a start failure reaches the caller only here.
+        if let Some(reason) = error_from_info(&info, &self.secret) {
+            return StackState::Error(reason);
+        }
         // The stack adds a route for every reachable peer. An empty
-        // route table means the node still looks for the network.
+        // route table means the node still looks for the network. A
+        // node that is not running yet reports no route either, so the
+        // run flag needs no branch of its own.
         let routed = info
             .get("routes")
             .and_then(|v| v.as_array())

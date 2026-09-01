@@ -329,6 +329,78 @@ fn add_failure_reports_the_stack_reason() {
     );
 }
 
+/// A seed profile whose listener port is already taken must fail the
+/// add command with the reason from the stack.
+///
+/// The start call only spawns the startup task, so the bind failure
+/// arrives later. The join must read it and report it.
+///
+/// Falsification: drop the error_msg branch from the start check in the
+/// EasyTier join -> the add reports success and the first assertion
+/// fails.
+#[test]
+fn occupied_listener_port_fails_the_add() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    // Hold the overlay port before the service starts, so the seed
+    // listener cannot bind it.
+    let blocker = std::net::TcpListener::bind(("0.0.0.0", SEED_PORT))
+        .expect("the test must hold the overlay port");
+
+    let _svc = ServiceProcess::start(tmp.path());
+
+    let add = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-busy-port",
+            "--network-id",
+            "busy-net",
+            "--secret-stdin",
+            "--address",
+            SEED_ADDR,
+        ])
+        .write_stdin("busy-port-secret\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("add must run");
+
+    assert!(
+        !add.status.success(),
+        "an occupied listener port must fail the add command: {}",
+        String::from_utf8_lossy(&add.stdout)
+    );
+    let stderr = String::from_utf8_lossy(&add.stderr);
+    assert!(
+        stderr.to_lowercase().contains("address")
+            || stderr.contains(&SEED_PORT.to_string())
+            || stderr.to_lowercase().contains("listener"),
+        "the error must carry the bind reason from the stack: {stderr}"
+    );
+    assert!(
+        !stderr.contains("busy-port-secret"),
+        "the error must not carry the network secret: {stderr}"
+    );
+
+    // The failed add must roll the profile back, so the list stays empty
+    // of the EasyTier row.
+    let list = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("list must run");
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        !list_out.contains("et-busy-port"),
+        "a failed add must leave no profile behind: {list_out}"
+    );
+
+    drop(blocker);
+}
+
 /// Two profiles with different network IDs must stay isolated. The
 /// joiner reaches the seed port, but the network identity does not
 /// match, so no route appears on either side.
