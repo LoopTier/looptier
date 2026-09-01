@@ -824,6 +824,10 @@ pub struct NetworkPeersResult {
     ///
     /// The client prints the state with the list. A profile that did not
     /// join yet has no peer, and the state tells the user why.
+    ///
+    /// The field is additive. An older daemon sends no state, so the
+    /// value defaults to an empty string and the client omits the line.
+    #[serde(default)]
     pub state: String,
 }
 
@@ -1357,5 +1361,61 @@ mod tests {
         safe.push(0x00);
         let ok = decode_body::<ciborium::Value>(&safe);
         assert!(ok.is_ok(), "depth within the limit must succeed");
+    }
+
+    /// The reply shape of an older daemon, before the state field
+    /// existed. The test encodes this shape to build the old payload.
+    #[derive(Serialize)]
+    struct OldNetworkPeersResult {
+        peers: Vec<NetworkPeerRow>,
+    }
+
+    /// A `network_peers` payload without the state field decodes. A new
+    /// client must read the reply of an old daemon in the upgrade
+    /// window. The state is then empty.
+    ///
+    /// Falsification: remove `#[serde(default)]` from
+    /// `NetworkPeersResult::state` -> the decode fails with a missing
+    /// field error.
+    #[test]
+    fn network_peers_result_decodes_without_state() {
+        let old = OldNetworkPeersResult {
+            peers: vec![NetworkPeerRow {
+                name: "node".to_string(),
+                address: "198.51.100.2".to_string(),
+                presence: "online".to_string(),
+            }],
+        };
+        let body = encode_body(&old).expect("the old payload must encode");
+
+        let result: NetworkPeersResult =
+            decode_body(&body).expect("a payload without the state field must decode");
+        assert_eq!(result.peers.len(), 1);
+        assert_eq!(result.peers[0].name, "node");
+        assert!(
+            result.state.is_empty(),
+            "a payload without the state field must leave the state empty"
+        );
+    }
+
+    /// A `network_peers` payload with the state field survives one
+    /// encode and decode cycle.
+    #[test]
+    fn network_peers_result_roundtrips_with_state() {
+        let value = NetworkPeersResult {
+            peers: vec![NetworkPeerRow {
+                name: "node".to_string(),
+                address: "198.51.100.2".to_string(),
+                presence: "online".to_string(),
+            }],
+            state: "joined".to_string(),
+        };
+        let body = encode_body(&value).expect("the payload must encode");
+
+        let result: NetworkPeersResult = decode_body(&body).expect("the payload must decode");
+        assert_eq!(result.state, "joined");
+        assert_eq!(result.peers.len(), 1);
+        assert_eq!(result.peers[0].address, "198.51.100.2");
+        assert_eq!(result.peers[0].presence, "online");
     }
 }
