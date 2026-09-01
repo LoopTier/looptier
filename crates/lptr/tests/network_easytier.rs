@@ -85,11 +85,8 @@ fn wait_for_address(dir: &std::path::Path, name: &str, secs: u64) -> String {
 /// mode is exactly 0600; the registry content is correct; both profiles
 /// survive a service restart.
 ///
-/// The environment check is the first add command. After it passes,
-/// every subsequent step asserts hard.
-///
 /// Falsification: remove the EasyTier join path -> the first add
-/// command fails and the environment check exits early.
+/// command fails.
 #[test]
 fn two_profiles() {
     let tmp1 = tempfile::TempDir::new().unwrap();
@@ -98,10 +95,6 @@ fn two_profiles() {
     let _svc1 = ServiceProcess::start(tmp1.path());
     let _svc2 = ServiceProcess::start(tmp2.path());
 
-    // The first add is the environment check. EasyTier is an embedded
-    // in-process stack. A "stack failed to start" error means the
-    // runtime (e.g. missing kernel support) does not support the
-    // embedded node and is an infrastructure limitation, not a code bug.
     let add1 = lptr_cmd(tmp1.path())
         .args([
             "network",
@@ -119,14 +112,11 @@ fn two_profiles() {
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add1 must run");
-    if !add1.status.success() {
-        let stderr = String::from_utf8_lossy(&add1.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("EasyTier runtime not functional; skip");
-            return;
-        }
-        panic!("add1 must succeed: {stderr}");
-    }
+    assert!(
+        add1.status.success(),
+        "add1 must succeed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
 
     let stdout1 = String::from_utf8_lossy(&add1.stdout);
     assert!(
@@ -401,19 +391,21 @@ fn occupied_listener_port_fails_the_add() {
     drop(blocker);
 }
 
-/// Two profiles with different network IDs must stay isolated. The
-/// joiner reaches the seed port, but the network identity does not
-/// match, so no route appears on either side.
+/// One isolation identity for a seed or a joiner profile.
+struct Identity<'a> {
+    /// The profile name.
+    name: &'a str,
+    /// The network ID.
+    network_id: &'a str,
+    /// The network secret.
+    secret: &'a str,
+}
+
+/// Run one isolation case: a seed and a joiner that must not meet.
 ///
-/// The first add is the environment check. After it passes, every
-/// subsequent step asserts hard.
-///
-/// Falsification: emit the network name and the secret as top-level
-/// keys -> the parser ignores both, the two profiles land in the same
-/// default network with an empty secret, the route appears, and the
-/// state assertions fail.
-#[test]
-fn different_networks_stay_isolated() {
+/// The joiner reaches the seed port. When the two identities differ,
+/// the handshake fails, so no route and no peer appear on either side.
+fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
     let tmp1 = tempfile::TempDir::new().unwrap();
     let tmp2 = tempfile::TempDir::new().unwrap();
     let _svc1 = ServiceProcess::start(tmp1.path());
@@ -425,32 +417,28 @@ fn different_networks_stay_isolated() {
             "add",
             "easytier",
             "--name",
-            "et-iso-1",
+            seed.name,
             "--network-id",
-            "iso-net-one",
+            seed.network_id,
             "--secret-stdin",
             "--address",
             SEED_ADDR,
         ])
-        .write_stdin("iso-secret-one\n")
+        .write_stdin(format!("{}\n", seed.secret))
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add1 must run");
-    if !add1.status.success() {
-        let stderr = String::from_utf8_lossy(&add1.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("EasyTier runtime not functional; skip");
-            return;
-        }
-        panic!("add1 must succeed: {stderr}");
-    }
+    assert!(
+        add1.status.success(),
+        "add1 must succeed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
     assert!(
         wait_for_listener(15),
         "the seed profile must open a listener on port {SEED_PORT}"
     );
 
-    // The joiner dials the same port with a different network ID and a
-    // different secret.
+    // The joiner dials the seed port with its own identity.
     let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
     let add2 = lptr_cmd(tmp2.path())
         .args([
@@ -458,16 +446,16 @@ fn different_networks_stay_isolated() {
             "add",
             "easytier",
             "--name",
-            "et-iso-2",
+            joiner.name,
             "--network-id",
-            "iso-net-two",
+            joiner.network_id,
             "--secret-stdin",
             "--peer",
             &peer_url,
             "--address",
             JOIN_ADDR,
         ])
-        .write_stdin("iso-secret-two\n")
+        .write_stdin(format!("{}\n", joiner.secret))
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add2 must run");
@@ -482,46 +470,40 @@ fn different_networks_stay_isolated() {
 
     // The seed keeps the joiner out of its network, so it gets no
     // route and no peer.
-    let show1 = lptr_cmd(tmp1.path())
-        .env("LC_ALL", "C")
-        .args(["network", "show", "et-iso-1"])
-        .timeout(std::time::Duration::from_secs(10))
-        .output()
-        .unwrap();
-    let show1_out = String::from_utf8_lossy(&show1.stdout);
+    let show1_out = show_output(tmp1.path(), seed.name);
     assert!(
         show1_out.contains("connecting"),
-        "the seed must stay connecting across network IDs: {show1_out}"
+        "the seed must stay connecting: {show1_out}"
     );
     let peers1 = lptr_cmd(tmp1.path())
         .env("LC_ALL", "C")
-        .args(["network", "peers", "et-iso-1"])
+        .args(["network", "peers", seed.name])
         .timeout(std::time::Duration::from_secs(10))
         .output()
         .unwrap();
     let peers1_out = String::from_utf8_lossy(&peers1.stdout);
     assert!(
         peers1_out.contains("no network peers") || peers1_out.lines().count() <= 1,
-        "the seed must list no peer across network IDs: {peers1_out}"
+        "the seed must list no peer: {peers1_out}"
     );
 
-    // The joiner reaches the seed port, and the stack uses the remote
-    // node as a public relay for its own network. A relay holds no
-    // address in this network, so it is no overlay peer: the peer list
-    // must stay empty and must not carry the relay row.
+    // The joiner reaches the seed port, and the stack can use the
+    // remote node as a public relay for its own network. A relay holds
+    // no address in this network, so it is no overlay peer: the peer
+    // list must stay empty and must not carry the relay row.
     //
     // Falsification: keep the public server route in peers_sync -> the
     // relay row appears and the last two assertions fail.
     let peers2 = lptr_cmd(tmp2.path())
         .env("LC_ALL", "C")
-        .args(["network", "peers", "et-iso-2"])
+        .args(["network", "peers", joiner.name])
         .timeout(std::time::Duration::from_secs(10))
         .output()
         .unwrap();
     let peers2_out = String::from_utf8_lossy(&peers2.stdout);
     assert!(
         !peers2_out.contains(SEED_ADDR),
-        "the joiner must not list the seed address across network IDs: {peers2_out}"
+        "the joiner must not list the seed address: {peers2_out}"
     );
     assert!(
         !peers2_out.contains("PublicServer"),
@@ -529,16 +511,82 @@ fn different_networks_stay_isolated() {
     );
     assert!(
         peers2_out.contains("no network peers") || peers2_out.lines().count() <= 1,
-        "the joiner must list no peer across network IDs: {peers2_out}"
+        "the joiner must list no peer: {peers2_out}"
+    );
+}
+
+/// Two profiles with a different network ID and a different secret must
+/// stay isolated.
+///
+/// Falsification: emit the network name and the secret as top-level
+/// keys -> the parser ignores both, the two profiles land in the same
+/// default network with an empty secret, the route appears, and the
+/// state assertions fail.
+#[test]
+fn different_networks_stay_isolated() {
+    assert_profiles_stay_isolated(
+        Identity {
+            name: "et-iso-1",
+            network_id: "iso-net-one",
+            secret: "iso-secret-one",
+        },
+        Identity {
+            name: "et-iso-2",
+            network_id: "iso-net-two",
+            secret: "iso-secret-two",
+        },
+    );
+}
+
+/// Two profiles that share the network ID but hold a different secret
+/// must stay isolated. This case gives the emitted network secret its
+/// own falsification.
+///
+/// Falsification: drop the network_secret key from the emitted config
+/// -> both nodes hold the empty secret, the identities match, a route
+/// appears, and the connecting assertion fails.
+#[test]
+fn same_network_id_with_different_secrets_stays_isolated() {
+    assert_profiles_stay_isolated(
+        Identity {
+            name: "et-sec-1",
+            network_id: "shared-id-net",
+            secret: "secret-side-one",
+        },
+        Identity {
+            name: "et-sec-2",
+            network_id: "shared-id-net",
+            secret: "secret-side-two",
+        },
+    );
+}
+
+/// Two profiles that share the secret but hold a different network ID
+/// must stay isolated. This case gives the emitted network name its own
+/// falsification.
+///
+/// Falsification: emit a constant network name in place of the profile
+/// network ID -> both nodes hold one name, the identities match, a
+/// route appears, and the connecting assertion fails.
+#[test]
+fn different_network_ids_with_one_secret_stays_isolated() {
+    assert_profiles_stay_isolated(
+        Identity {
+            name: "et-id-1",
+            network_id: "id-net-one",
+            secret: "shared-net-secret",
+        },
+        Identity {
+            name: "et-id-2",
+            network_id: "id-net-two",
+            secret: "shared-net-secret",
+        },
     );
 }
 
 /// A profile added with the automatic address gets a virtual address
 /// from the stack. Both sides join without an address flag, so the
 /// command uses its `auto` default.
-///
-/// The first add is the environment check. After it passes, every
-/// subsequent step asserts hard.
 ///
 /// Falsification: drop the dhcp key for the auto value -> the stack
 /// assigns no address, `network show` prints no virtual address line,
@@ -565,14 +613,11 @@ fn auto_address_assigns_a_virtual_address() {
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add1 must run");
-    if !add1.status.success() {
-        let stderr = String::from_utf8_lossy(&add1.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("EasyTier runtime not functional; skip");
-            return;
-        }
-        panic!("add1 must succeed: {stderr}");
-    }
+    assert!(
+        add1.status.success(),
+        "add1 must succeed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
     assert!(
         wait_for_listener(15),
         "the seed profile must open a listener on port {SEED_PORT}"

@@ -276,8 +276,6 @@ fn easytier_peers() {
     let _svc1 = ServiceProcess::start(tmp1.path());
     let _svc2 = ServiceProcess::start(tmp2.path());
 
-    // The first add is the environment check. A "stack failed to start"
-    // error means the runtime does not support the embedded node.
     let add1 = lptr_cmd(tmp1.path())
         .args([
             "network",
@@ -295,14 +293,11 @@ fn easytier_peers() {
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add1 must run");
-    if !add1.status.success() {
-        let stderr = String::from_utf8_lossy(&add1.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("EasyTier runtime not functional; skip");
-            return;
-        }
-        panic!("add1 must succeed: {stderr}");
-    }
+    assert!(
+        add1.status.success(),
+        "add1 must succeed: {}",
+        String::from_utf8_lossy(&add1.stderr)
+    );
 
     // The seed profile must open a listener before the joiner dials.
     //
@@ -423,8 +418,9 @@ fn easytier_peers() {
 /// A connecting-state EasyTier profile (unreachable --peer) must report
 /// an empty peer list plus the state.
 ///
-/// Falsification: remove the state check in handle_network_peers -> the
-/// peers command returns no state indicator and this assertion fails.
+/// Falsification: make EasytierNode::state_sync return
+/// `StackState::Joined` for every snapshot -> `network show` prints
+/// "joined" and the connecting assertion fails.
 #[cfg(feature = "net-easytier")]
 #[test]
 fn connecting_state_empty_peers() {
@@ -450,14 +446,11 @@ fn connecting_state_empty_peers() {
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add must run");
-    if !add.status.success() {
-        let stderr = String::from_utf8_lossy(&add.stderr);
-        if stderr.contains("failed to start") {
-            eprintln!("EasyTier runtime not functional; skip");
-            return;
-        }
-        panic!("add must succeed: {stderr}");
-    }
+    assert!(
+        add.status.success(),
+        "add must succeed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
 
     std::thread::sleep(std::time::Duration::from_secs(3));
 
