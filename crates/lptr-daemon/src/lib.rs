@@ -331,10 +331,12 @@ impl OutboundCancelRegistry {
 /// The running daemon state.
 ///
 /// Combined state for overlay stacks, accept tasks, and the shutdown
-/// flag. All three are under one mutex so that rejoin and shutdown
-/// cannot race: rejoin checks the flag, inserts a stack, and pushes
-/// a task handle atomically; shutdown sets the flag and snapshots the
-/// stacks and tasks atomically.
+/// flag. All four operations -- check the flag, spawn the accept task,
+/// insert the stack, and push the task handle -- run under one lock
+/// acquisition so that shutdown cannot race. The spawned task body
+/// never locks `overlay_state`, so holding the guard across
+/// `tokio::spawn` cannot deadlock. Shutdown sets the flag and
+/// snapshots stacks and tasks under the same lock.
 pub(crate) struct OverlayState {
     /// The cooperative shutdown flag.
     pub(crate) shutting_down: bool,
@@ -889,15 +891,15 @@ impl Daemon {
             };
             match result {
                 Ok(stack) => {
-                    // Spawn the accept loop first (it uses the stack
-                    // Arc directly, not the stacks map). Then check the
-                    // flag, insert the stack, and push the task handle
-                    // under one lock so shutdown cannot race.
-                    let handle = self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
+                    // Lock first, then check flag, spawn, insert, push
+                    // -- all under one guard. The spawned task body
+                    // never locks overlay_state, so no deadlock.
                     let inserted = if let Ok(mut os) = self.overlay_state.lock() {
                         if os.shutting_down {
                             false
                         } else {
+                            let handle =
+                                self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
                             os.stacks.insert(profile.id.clone(), stack);
                             if let Some(h) = handle {
                                 os.tasks.push(h);

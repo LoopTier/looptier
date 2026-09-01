@@ -1075,13 +1075,15 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     match join_result {
         Ok(stack) => {
-            // Spawn the accept loop, then check shutdown flag + insert
-            // stack + push handle under one lock.
-            let handle = daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
+            // Lock first, then check flag, spawn, insert, push -- all
+            // under one guard. The spawned task body never locks
+            // overlay_state, so no deadlock.
             let inserted = if let Ok(mut os) = daemon.overlay_state().lock() {
                 if os.shutting_down {
                     false
                 } else {
+                    let handle =
+                        daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
                     os.stacks.insert(profile_id.clone(), stack);
                     if let Some(h) = handle {
                         os.tasks.push(h);
