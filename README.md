@@ -21,6 +21,12 @@ cargo build --workspace
 cargo nextest run
 ```
 
+The integration tests need the headscale test fixture. The tests read the
+`HEADSCALE_PATH` environment variable first. They then look for
+`~/.cache/looptier-test/net-env/headscale`. The pinned version is v0.29.3. An
+absent fixture fails the test suite. The failure is loud by design, because a
+skip hides the overlay tests on a broken host.
+
 ## Data directory
 
 LoopTier stores the device identity under `$XDG_DATA_HOME/looptier/identity/` on
