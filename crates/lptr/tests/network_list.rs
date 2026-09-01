@@ -32,6 +32,37 @@ fn single_local_state(stdout: &str) -> &'static str {
     matched[0]
 }
 
+/// Run `network local` until the discovery cache settles, then return
+/// the output.
+///
+/// A service that stopped a moment ago still sits in the mDNS cache of
+/// the host. A fresh service therefore counts one Point for about one
+/// second, until the departure record reaches it. The helper repeats
+/// the command until the discovery line reports no Point, or until the
+/// budget ends. A live second Point holds the count above zero for the
+/// whole budget, so a caller that expects an empty view still fails.
+fn settled_local_view(data_dir: &std::path::Path) -> String {
+    let budget = std::time::Duration::from_secs(10);
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["network", "local"])
+            .output()
+            .expect("command must run");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        match view_field(&stdout, "Discovery").as_deref() {
+            // No discovery line, or an empty result: the view settled.
+            None | Some("no Point nearby") => return stdout,
+            Some(_) => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            return stdout;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+}
+
 /// A clean service shows exactly one profile row. The row is the Local
 /// profile, it carries one state word, and its address is an address of
 /// a real host interface.
@@ -394,13 +425,7 @@ fn active_path() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let output = lptr_cmd(tmp.path())
-        .env("LC_ALL", "C")
-        .args(["network", "local"])
-        .output()
-        .expect("command must run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = settled_local_view(tmp.path());
     let state = single_local_state(&stdout);
     assert!(
         matches!(state, "wifi" | "ethernet" | "no-point-nearby"),
@@ -504,13 +529,7 @@ fn failure_states() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let output = lptr_cmd(tmp.path())
-        .env("LC_ALL", "C")
-        .args(["network", "local"])
-        .output()
-        .expect("command must run");
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = settled_local_view(tmp.path());
     let state = single_local_state(&stdout);
 
     match state {

@@ -13,12 +13,15 @@ threads-required = "num-test-threads"
 # or start pairing flows that depend on a shared system daemon
 # (mDNSResponder on macOS, avahi-daemon on Linux). Under parallel
 # load the daemon can fall behind and the browse window times out.
-# Serialise these tests so only one DNS-SD user runs at a time.
+# The `network local` tests read the Point count of the same daemon.
+# A parallel test that advertises a service changes that count, so
+# they join the group. Serialise these tests so only one DNS-SD user
+# runs at a time.
 [test-groups.dnssd]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery)"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(=active_path) | test(=failure_states) | test(=found_points_branch)"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
@@ -41,7 +44,7 @@ filter = "test(=port_fallback_when_taken)"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery)"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_pairing) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(=active_path) | test(=failure_states) | test(=found_points_branch)"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
