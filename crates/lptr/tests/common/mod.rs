@@ -277,3 +277,73 @@ pub fn headscale_bin() -> Option<std::path::PathBuf> {
     }
     None
 }
+
+/// One IPv4 address of a host interface.
+#[allow(dead_code)]
+pub struct HostAddress {
+    /// The interface name, for example "eth0".
+    pub name: String,
+    /// The IPv4 address in dotted form.
+    pub address: String,
+}
+
+/// Enumerate the IPv4 addresses of the host interfaces.
+///
+/// The list comes from the operating system interface table, not from
+/// the service under test. A test uses it to require that a shown
+/// address and a shown interface name belong to a real host interface.
+#[allow(dead_code)]
+pub fn host_ipv4_addresses() -> Vec<HostAddress> {
+    let mut out = Vec::new();
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: getifaddrs writes one owned list head into `head` on
+    // success. The list stays valid until freeifaddrs below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return out;
+    }
+    let mut cursor = head;
+    while !cursor.is_null() {
+        // SAFETY: the cursor points to a list node of the list that
+        // getifaddrs returned.
+        let node = unsafe { &*cursor };
+        if !node.ifa_addr.is_null() {
+            // SAFETY: ifa_addr points to a sockaddr. The read is
+            // unaligned because the node buffer has sockaddr alignment.
+            let family = unsafe { std::ptr::read_unaligned(node.ifa_addr) }.sa_family;
+            if i32::from(family) == libc::AF_INET {
+                // SAFETY: the AF_INET family tag says the sockaddr is a
+                // sockaddr_in. The read is unaligned for the same reason.
+                let sin =
+                    unsafe { std::ptr::read_unaligned(node.ifa_addr as *const libc::sockaddr_in) };
+                let address = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                // SAFETY: ifa_name points to a NUL-terminated C string.
+                let name = unsafe { std::ffi::CStr::from_ptr(node.ifa_name) }
+                    .to_string_lossy()
+                    .into_owned();
+                out.push(HostAddress {
+                    name,
+                    address: address.to_string(),
+                });
+            }
+        }
+        cursor = node.ifa_next;
+    }
+    // SAFETY: the head came from getifaddrs and is freed exactly once.
+    unsafe { libc::freeifaddrs(head) };
+    out
+}
+
+/// Read one labeled line from a detail view such as `network show` or
+/// `network local`.
+///
+/// Returns `None` when the view holds no line with that label. A view
+/// prints a field only when the value exists, so an absent line means
+/// an absent field.
+#[allow(dead_code)]
+pub fn detail_field(stdout: &str, label: &str) -> Option<String> {
+    let prefix = format!("{label}: ");
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix(prefix.as_str()))
+        .map(|value| value.trim().to_string())
+}
