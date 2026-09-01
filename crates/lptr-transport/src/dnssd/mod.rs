@@ -89,6 +89,27 @@ impl DiscoveryCache {
         }
     }
 
+    /// Drop every entry and every tuple, and keep the configuration.
+    ///
+    /// A backend calls this when a new browse session replaces the old
+    /// one and the daemon has replayed the services it still knows.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.tuple_counts.clear();
+    }
+
+    /// Keep only the entries whose short ID is in `keep`, and drop the
+    /// rest with their tuples.
+    ///
+    /// A new browse session replays the services that the daemon still
+    /// knows. The backend collects those short IDs and calls this method
+    /// to evict the entries that the replay did not repeat.
+    pub fn retain_short_ids(&mut self, keep: &std::collections::HashSet<String>) {
+        self.entries
+            .retain(|_, p| keep.contains(&p.device_id.short()));
+        self.tuple_counts.retain(|short, _| keep.contains(short));
+    }
+
     /// Register an (interface, protocol) tuple for the given instance name.
     ///
     /// Call this on each `ItemNew` event before inserting the point. The
@@ -939,5 +960,73 @@ mod tests {
             !cache.contains(&id),
             "peer must be evicted when no interface advertises it"
         );
+    }
+
+    /// `clear` drops the entries and the tuples of a browse session.
+    #[test]
+    fn clear_drops_entries_and_tuples() {
+        let mut cache = DiscoveryCache::new();
+        let id = make_device_id(7);
+        let short = id.short();
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &short,
+            4,
+            0,
+            Some(make_point(&id, Instant::now())),
+        );
+        assert!(cache.contains(&id), "the peer must be in the cache");
+
+        cache.clear();
+        assert_eq!(cache.len(), 0, "clear must drop every entry");
+
+        // The tuple set is empty too, so a later removal finds nothing.
+        apply_browse_event(&mut cache, BrowseEventKind::Remove, &short, 4, 0, None);
+        assert_eq!(cache.len(), 0, "the cache must stay empty");
+    }
+
+    /// `retain_short_ids` keeps the repeated peers and drops the rest.
+    #[test]
+    fn retain_short_ids_keeps_the_repeated_peers() {
+        let mut cache = DiscoveryCache::new();
+        let kept = make_device_id(1);
+        let dropped = make_device_id(2);
+        let now = Instant::now();
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &kept.short(),
+            4,
+            0,
+            Some(make_point(&kept, now)),
+        );
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Add,
+            &dropped.short(),
+            4,
+            0,
+            Some(make_point(&dropped, now)),
+        );
+        assert_eq!(cache.len(), 2, "both peers must be in the cache");
+
+        let keep: std::collections::HashSet<String> = std::iter::once(kept.short()).collect();
+        cache.retain_short_ids(&keep);
+
+        assert!(cache.contains(&kept), "the repeated peer must stay");
+        assert!(!cache.contains(&dropped), "the absent peer must go");
+
+        // The tuple of the dropped peer is gone, so its removal event
+        // cannot evict the peer that stayed.
+        apply_browse_event(
+            &mut cache,
+            BrowseEventKind::Remove,
+            &dropped.short(),
+            4,
+            0,
+            None,
+        );
+        assert!(cache.contains(&kept), "the repeated peer must still stay");
     }
 }

@@ -9,6 +9,7 @@
 use crate::advert;
 use crate::{CACHE_CAP, DiscoveredPoint, REGISTRATION_RETRY_BASE_SECS, TransportError};
 use lptr_identity::DeviceId;
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -52,21 +53,44 @@ fn daemon_detail(msg: &str) -> String {
 
 /// Internal event type for the browse channel.
 enum BrowseEvent {
-    /// A peer appeared or updated its advertisement.
+    /// A peer appeared or updated its advertisement. The u32 is the
+    /// interface index of the browse add.
     Found(DiscoveredPoint, u32),
     /// A peer disappeared. The string is the instance name (short Device ID).
     /// The u32 is the interface index from the Bonjour callback.
     Removed(String, u32),
-    /// The backend hit an error.
-    #[allow(dead_code)]
+    /// One browse event failed. The session stays alive.
     Error(TransportError),
 }
+
+/// The retry interval after a failed browse session, in seconds.
+///
+/// A browse session dies on a daemon error. The peer list is the base of
+/// the online status, so the browse must come back fast. This base is far
+/// below [`REGISTRATION_RETRY_BASE_SECS`], which paces a re-registration.
+const BROWSE_RETRY_BASE_SECS: u64 = 1;
+
+/// The maximum retry interval after a failed browse session, in seconds.
+const BROWSE_RETRY_MAX_SECS: u64 = 8;
+
+/// The time a new browse session gets to repeat the services that the
+/// daemon still knows, in seconds.
+///
+/// The daemon replays its service list to a new session. The backend
+/// evicts the entries that the replay does not repeat only after this
+/// time, so a session change never empties the cache.
+const SESSION_REPLAY_GRACE_SECS: u64 = 5;
 
 /// Browse the local network for peers for the given duration.
 ///
 /// Returns discovered points that are not the own device. Deduplicates by
 /// Device ID across interfaces and address families. Malformed advertisements
 /// are silently discarded.
+///
+/// The duration is the whole budget. The function stops collecting at the
+/// deadline and returns what it holds. It never waits for the event loop:
+/// the loop thread owns the browser and ends by itself one poll step after
+/// the deadline. A slow resolve therefore delays no caller.
 pub(super) fn browse_once(
     own_id: &DeviceId,
     duration: Duration,
@@ -78,16 +102,17 @@ pub(super) fn browse_once(
 
     let mut browser = MdnsBrowser::new(svc_type);
 
-    let tx_clone = tx.clone();
-    let own_full_clone = own_full.clone();
+    // The callback uses try_send. It runs on the event loop thread and on
+    // the resolve worker threads of the zeroconf crate. A blocking send
+    // would hold such a thread after this function dropped the receiver.
     browser.set_service_callback(Box::new(
         move |result: zeroconf::Result<zeroconf::BrowserEvent>,
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
             match result {
                 Ok(zeroconf::BrowserEvent::Add(discovery)) => {
-                    match parse_discovery(&discovery, &own_full_clone) {
+                    match parse_discovery(&discovery, &own_full) {
                         Some(point) => {
-                            let _ = tx_clone.send(BrowseEvent::Found(point, 0));
+                            let _ = tx.try_send(BrowseEvent::Found(point, 0));
                         }
                         None => {
                             // Malformed or own device: silently discard.
@@ -97,10 +122,10 @@ pub(super) fn browse_once(
                 Ok(zeroconf::BrowserEvent::Remove(removal)) => {
                     let short_id = removal.name().to_string();
                     let iface = *removal.interface_index();
-                    let _ = tx_clone.send(BrowseEvent::Removed(short_id, iface));
+                    let _ = tx.try_send(BrowseEvent::Removed(short_id, iface));
                 }
                 Err(e) => {
-                    let _ = tx_clone.send(BrowseEvent::Error(TransportError::BrowseFailed {
+                    let _ = tx.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
                         detail: e.to_string(),
                     }));
                 }
@@ -114,29 +139,29 @@ pub(super) fn browse_once(
             detail: daemon_detail(&e.to_string()),
         })?;
 
-    // Run the event loop on a dedicated thread.
-    let poll_duration = Duration::from_millis(100);
-    let browse_thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + duration;
-        while Instant::now() < deadline {
-            if let Err(e) = event_loop.poll(poll_duration) {
-                let _ = tx.send(BrowseEvent::Error(TransportError::BrowseFailed {
-                    detail: e.to_string(),
-                }));
-                break;
-            }
-        }
-    });
+    let deadline = Instant::now() + duration;
 
-    // Collect results from the channel until the thread finishes.
-    //
-    // The channel is a sync_channel(256). The browse thread's send()
-    // blocks when the channel is full. If the main thread stops receiving
-    // and then join()s, the browse thread cannot finish — deadlock.
-    // Alternate between receiving events and checking whether the thread
-    // has finished to prevent that.
+    // Run the event loop on a dedicated thread. The thread owns the
+    // browser, because the Bonjour callback reads the browser context on
+    // every poll. The thread is not joined; it ends at the deadline.
+    let poll_duration = Duration::from_millis(100);
+    std::thread::Builder::new()
+        .name("lptr-dnssd-browse-once".to_string())
+        .spawn(move || {
+            let browser = browser;
+            while Instant::now() < deadline {
+                if event_loop.poll(poll_duration).is_err() {
+                    break;
+                }
+            }
+            drop(event_loop);
+            drop(browser);
+        })
+        .map_err(|e| TransportError::BrowseFailed {
+            detail: format!("spawn browse thread: {e}"),
+        })?;
+
     let mut cache = DiscoveryCache::new();
-    let deadline = Instant::now() + duration + Duration::from_millis(500);
 
     let drain_event = |cache: &mut DiscoveryCache, event: BrowseEvent| match event {
         BrowseEvent::Found(point, _iface) => {
@@ -150,34 +175,20 @@ pub(super) fn browse_once(
         BrowseEvent::Error(_) => {}
     };
 
+    // Collect until the deadline. The deadline is authoritative.
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let step = remaining
-            .min(Duration::from_millis(100))
-            .max(Duration::from_millis(5));
-
-        if remaining.is_zero() && browse_thread.is_finished() {
+        if remaining.is_zero() {
             break;
         }
-
-        match rx.recv_timeout(step) {
+        match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(event) => drain_event(&mut cache, event),
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Past the deadline and the thread is done: stop.
-                // Past the deadline but the thread is still running: keep
-                // draining so the thread can make progress on send().
-                if remaining.is_zero() && browse_thread.is_finished() {
-                    break;
-                }
-            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    let _ = browse_thread.join();
-
-    // Final drain for events that arrived between the last recv and the
-    // join completion.
+    // Final drain of the events that arrived before the deadline.
     while let Ok(event) = rx.try_recv() {
         drain_event(&mut cache, event);
     }
@@ -243,17 +254,30 @@ pub(super) fn browse_continuous(
     Ok(super::BrowseHandle::from_thread(thread, stop))
 }
 
-/// The supervised browse loop. Runs one browse session at a time. On
-/// failure it clears the cache and retries with exponential backoff
-/// up to 5 minutes. Resets the backoff after a session that outlived
-/// the previous backoff interval.
+/// The supervised browse loop. Runs one browse session at a time.
+///
+/// A failed browse add never ends the session: the loop reports it once
+/// per service and keeps the other peers. A dead session ends the run of
+/// [`browse_continuous_inner`]. The loop then retries after
+/// [`BROWSE_RETRY_BASE_SECS`] and doubles the interval up to
+/// [`BROWSE_RETRY_MAX_SECS`]. It resets the interval after a session that
+/// outlived it.
+///
+/// The loop never empties the cache on a failure. A session failure says
+/// nothing about the peers, and an empty cache would drop every dial
+/// candidate. The new session prunes the entries that the daemon does not
+/// repeat; see [`SESSION_REPLAY_GRACE_SECS`].
 fn browse_continuous_loop(
     own_full_id: &str,
     cache: &Arc<Mutex<DiscoveryCache>>,
     stop: &Mutex<bool>,
 ) {
-    let mut retry_secs = REGISTRATION_RETRY_BASE_SECS;
-    let max_retry_secs: u64 = 300;
+    let mut retry_secs = BROWSE_RETRY_BASE_SECS;
+    // The services already named in a browse-add failure. One line per
+    // service is enough for the operator.
+    let mut reported: HashSet<String> = HashSet::new();
+    // False for the first session: it has no earlier state to prune.
+    let mut replaces_session = false;
 
     loop {
         if should_stop(stop) {
@@ -261,7 +285,8 @@ fn browse_continuous_loop(
         }
 
         let session_start = Instant::now();
-        let result = browse_continuous_inner(own_full_id, cache, stop);
+        let result =
+            browse_continuous_inner(own_full_id, cache, stop, replaces_session, &mut reported);
 
         if should_stop(stop) {
             return;
@@ -271,15 +296,12 @@ fn browse_continuous_loop(
             eprintln!("background browse: {e}; retry in {retry_secs}s");
         }
 
-        // Clear the cache on disconnect so stale entries do not persist.
-        if let Ok(mut c) = cache.lock() {
-            *c = DiscoveryCache::new();
-        }
+        replaces_session = true;
 
         // Reset backoff when the session ran longer than the backoff
         // interval (the daemon was healthy for a while).
         if session_start.elapsed() > Duration::from_secs(retry_secs) {
-            retry_secs = REGISTRATION_RETRY_BASE_SECS;
+            retry_secs = BROWSE_RETRY_BASE_SECS;
         }
 
         // Backoff.
@@ -287,16 +309,50 @@ fn browse_continuous_loop(
         if sleep_until_or_stop(deadline, stop) {
             return;
         }
-        retry_secs = (retry_secs * 2).min(max_retry_secs);
+        retry_secs = (retry_secs * 2).min(BROWSE_RETRY_MAX_SECS);
     }
+}
+
+/// Report a failed browse add once per service.
+///
+/// The patched zeroconf fork starts the message of a failed add with the
+/// instance name in brackets. The name is the key, so a peer that fails
+/// again produces no second line. The set is bounded by the cache
+/// capacity; it starts again when it is full.
+fn report_browse_error(detail: &str, reported: &mut HashSet<String>) {
+    let key = browse_error_key(detail);
+    if reported.len() >= CACHE_CAP {
+        reported.clear();
+    }
+    if reported.insert(key.to_string()) {
+        eprintln!("background browse: {detail}");
+    }
+}
+
+/// Return the key of a browse-add failure message.
+///
+/// The message of a failed add has the form `[<instance name>] <detail>`.
+/// The key is the instance name. A message in another form is its own key.
+fn browse_error_key(detail: &str) -> &str {
+    detail
+        .strip_prefix('[')
+        .and_then(|rest| rest.split(']').next())
+        .unwrap_or(detail)
 }
 
 /// One browse session. Returns when the Bonjour event loop reports an
 /// error or the stop flag is set.
+///
+/// `replaces_session` marks a session that follows an earlier one. Such a
+/// session prunes the cache once, [`SESSION_REPLAY_GRACE_SECS`] after its
+/// start: the daemon has repeated the services it still knows by then,
+/// and the entries that stayed away are gone from the network.
 fn browse_continuous_inner(
     own_full_id: &str,
     cache: &Arc<Mutex<DiscoveryCache>>,
     stop: &Mutex<bool>,
+    replaces_session: bool,
+    reported: &mut HashSet<String>,
 ) -> Result<(), TransportError> {
     let svc_type = service_type()?;
 
@@ -305,11 +361,11 @@ fn browse_continuous_inner(
 
     let mut browser = MdnsBrowser::new(svc_type);
 
-    let tx_clone = tx.clone();
     // The callback uses try_send so a burst above the channel capacity
-    // drops events instead of blocking the browse thread. A blocking
-    // send would wedge the thread inside the channel mutex and prevent
-    // the stop-flag check from running.
+    // drops events instead of blocking. The callback runs on the browse
+    // thread and on the resolve worker threads of the zeroconf crate. A
+    // blocking send would hold such a thread and prevent the stop-flag
+    // check from running.
     browser.set_service_callback(Box::new(
         move |result: zeroconf::Result<zeroconf::BrowserEvent>,
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
@@ -320,16 +376,16 @@ fn browse_continuous_inner(
                         // index through ServiceDiscovery. Use the
                         // resolve callback's interface_index (already
                         // part of the resolved address family).
-                        let _ = tx_clone.try_send(BrowseEvent::Found(point, 0));
+                        let _ = tx.try_send(BrowseEvent::Found(point, 0));
                     }
                 }
                 Ok(zeroconf::BrowserEvent::Remove(removal)) => {
                     let short_id = removal.name().to_string();
                     let iface = *removal.interface_index();
-                    let _ = tx_clone.try_send(BrowseEvent::Removed(short_id, iface));
+                    let _ = tx.try_send(BrowseEvent::Removed(short_id, iface));
                 }
                 Err(e) => {
-                    let _ = tx_clone.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
+                    let _ = tx.try_send(BrowseEvent::Error(TransportError::BrowseFailed {
                         detail: e.to_string(),
                     }));
                 }
@@ -343,13 +399,15 @@ fn browse_continuous_inner(
             detail: daemon_detail(&e.to_string()),
         })?;
 
-    // Poll the event loop until the stop flag fires or an error occurs.
+    // Poll the event loop until the stop flag fires or the session dies.
     let poll_duration = Duration::from_millis(100);
     let mut poll_error: Option<TransportError> = None;
 
-    // Drop the sender clone so the channel closes when the callback
-    // sender drops (which happens when `browser` drops).
-    drop(tx);
+    // The services that this session has seen. The prune keeps them.
+    let mut seen: HashSet<String> = HashSet::new();
+    let prune_at =
+        replaces_session.then(|| Instant::now() + Duration::from_secs(SESSION_REPLAY_GRACE_SECS));
+    let mut pruned = false;
 
     loop {
         if should_stop(stop) {
@@ -368,11 +426,12 @@ fn browse_continuous_inner(
         loop {
             match rx.try_recv() {
                 Ok(BrowseEvent::Found(point, iface)) => {
+                    let short = point.device_id.short();
+                    seen.insert(short.clone());
                     if let Ok(mut c) = cache.lock() {
                         // Bonjour reports one address family per
                         // resolve; use protocol = 0 as a single slot
                         // per interface.
-                        let short = point.device_id.short();
                         super::apply_browse_event(
                             &mut c,
                             super::BrowseEventKind::Add,
@@ -395,10 +454,8 @@ fn browse_continuous_inner(
                         );
                     }
                 }
-                Ok(BrowseEvent::Error(e)) => {
-                    poll_error = Some(e);
-                    break;
-                }
+                // One add failed. The session and the other peers stay.
+                Ok(BrowseEvent::Error(e)) => report_browse_error(&e.to_string(), reported),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
                     poll_error = Some(TransportError::BrowseFailed {
@@ -411,6 +468,17 @@ fn browse_continuous_inner(
 
         if poll_error.is_some() {
             break;
+        }
+
+        // Evict the entries that this session did not repeat.
+        if let Some(at) = prune_at
+            && !pruned
+            && Instant::now() >= at
+        {
+            pruned = true;
+            if let Ok(mut c) = cache.lock() {
+                c.retain_short_ids(&seen);
+            }
         }
     }
 

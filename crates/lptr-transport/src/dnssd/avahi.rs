@@ -610,8 +610,10 @@ async fn browse_continuous_async(
         }
 
         // Clear the cache on disconnect so stale entries do not persist.
+        // Keep the cache object: it holds the announce state of the
+        // service process.
         if let Ok(mut c) = cache.lock() {
-            *c = DiscoveryCache::new();
+            c.clear();
         }
 
         // Reset backoff when the session outlived the current interval
