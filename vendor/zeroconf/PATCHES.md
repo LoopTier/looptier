@@ -130,3 +130,21 @@ browser reports an error for that add.
 Every failure of one add now starts with the instance name in brackets,
 for example `[ab12cd34ef56] resolve failed: ...`. A consumer reads the
 name to report a failure once per service.
+
+## src/bonjour/browser.rs: a removal cancels the resolve of the same service
+
+The browse thread can report the removal of a service before the resolve
+worker of the same service delivers its `Add`. The consumer then removes
+the service and puts it back one moment later, and a departed peer stays
+in the cache for the life of the session.
+
+Each worker now holds a `ResolveTicket` in a per-browser registry. The
+registry is bounded by the resolve budget, because a worker enters it
+only with a slot. `handle_browse_remove` cancels every ticket with the
+same instance name and interface index before it reports the removal. A
+cancelled worker delivers neither its `Add` nor its failure.
+
+The worker delivers the `Add` while it holds the lock of its ticket, so
+a cancel that runs at the same time either wins the lock, and the worker
+drops the event, or waits for the delivery, and its `Remove` follows the
+`Add`.

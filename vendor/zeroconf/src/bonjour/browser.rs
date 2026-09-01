@@ -41,15 +41,57 @@ const RESOLVE_STACK_BYTES: usize = 256 * 1024;
 /// The number of resolve workers that run now.
 static RESOLVES_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
-/// One slot in the resolve worker budget.
+/// The state of one resolve worker that the browse thread can reach.
 ///
-/// [`ResolveSlot::acquire`] takes a slot. The `Drop` implementation gives
-/// the slot back when the worker ends.
-struct ResolveSlot;
+/// The browse thread cancels a worker when the daemon withdraws the
+/// service that the worker resolves. A cancelled worker delivers no
+/// event.
+struct ResolveTicket {
+    /// The instance name of the browse add.
+    name: String,
+    /// The interface index of the browse add.
+    interface_index: u32,
+    /// True after a removal event for the same name and interface.
+    ///
+    /// The mutex also orders the cancel against the delivery of the
+    /// `Add`: the worker holds it while it delivers the event. A cancel
+    /// therefore either wins the lock, and the worker drops its event, or
+    /// waits for the delivery, and its `Remove` event follows the `Add`.
+    cancelled: Mutex<bool>,
+}
+
+impl ResolveTicket {
+    /// Return true when a removal event cancelled this worker.
+    fn is_cancelled(&self) -> bool {
+        // A poisoned lock cannot happen: no code panics while it holds
+        // this mutex. Treat it as a cancel, which drops one event and
+        // never invents a peer.
+        self.cancelled.lock().map(|c| *c).unwrap_or(true)
+    }
+}
+
+/// The resolve workers of one browser that run now.
+///
+/// The registry is bounded by [`MAX_RESOLVES_IN_FLIGHT`], because a
+/// worker enters it only with a slot of the resolve budget.
+type ResolveRegistry = Mutex<Vec<Arc<ResolveTicket>>>;
+
+/// One slot in the resolve worker budget and one entry in the registry
+/// of the browser.
+///
+/// [`ResolveSlot::acquire`] takes a slot and registers the worker. The
+/// `Drop` implementation gives the slot back and removes the entry when
+/// the worker ends.
+struct ResolveSlot {
+    registry: Arc<ResolveRegistry>,
+    ticket: Arc<ResolveTicket>,
+}
 
 impl ResolveSlot {
-    /// Take one slot. Returns `None` when all slots are in use.
-    fn acquire() -> Option<Self> {
+    /// Take one slot for the browse add of `name` on `interface_index`.
+    ///
+    /// Returns `None` when all slots are in use.
+    fn acquire(registry: &Arc<ResolveRegistry>, name: &str, interface_index: u32) -> Option<Self> {
         let mut current = RESOLVES_IN_FLIGHT.load(Ordering::Acquire);
         loop {
             if current >= MAX_RESOLVES_IN_FLIGHT {
@@ -61,15 +103,41 @@ impl ResolveSlot {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return Some(Self),
+                Ok(_) => break,
                 Err(actual) => current = actual,
             }
         }
+
+        let ticket = Arc::new(ResolveTicket {
+            name: name.to_string(),
+            interface_index,
+            cancelled: Mutex::new(false),
+        });
+
+        let Ok(mut list) = registry.lock() else {
+            RESOLVES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        };
+        list.push(Arc::clone(&ticket));
+        drop(list);
+
+        Some(Self {
+            registry: Arc::clone(registry),
+            ticket,
+        })
+    }
+
+    /// Return the ticket of this worker.
+    fn ticket(&self) -> Arc<ResolveTicket> {
+        Arc::clone(&self.ticket)
     }
 }
 
 impl Drop for ResolveSlot {
     fn drop(&mut self) {
+        if let Ok(mut list) = self.registry.lock() {
+            list.retain(|t| !Arc::ptr_eq(t, &self.ticket));
+        }
         RESOLVES_IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -149,6 +217,8 @@ impl TMdnsBrowser for BonjourMdnsBrowser {
 struct BonjourBrowserContext {
     service_discovered_callback: Option<Arc<ServiceBrowserCallback>>,
     user_context: Option<Arc<dyn Any + Send + Sync>>,
+    /// The resolve workers of this browser that run now.
+    resolves: Arc<ResolveRegistry>,
 }
 
 impl BonjourBrowserContext {
@@ -157,6 +227,24 @@ impl BonjourBrowserContext {
             f(result, self.user_context.clone());
         } else {
             warn!("attempted to invoke callback but none was set");
+        }
+    }
+
+    /// Cancel every resolve worker that runs for this name and interface.
+    ///
+    /// The daemon withdrew the service, so a later `Add` from such a
+    /// worker would put a departed service back in the consumer's cache.
+    fn cancel_resolves(&self, name: &str, interface_index: u32) {
+        let Ok(list) = self.resolves.lock() else {
+            return;
+        };
+        for ticket in list
+            .iter()
+            .filter(|t| t.name == name && t.interface_index == interface_index)
+        {
+            if let Ok(mut cancelled) = ticket.cancelled.lock() {
+                *cancelled = true;
+            }
         }
     }
 }
@@ -192,6 +280,9 @@ struct BonjourResolveContext {
     /// True after the chain delivered its `Add` event. The address lookup
     /// can call back more than once; only the first answer counts.
     dispatched: bool,
+    /// The ticket of this worker. The browse thread cancels the ticket
+    /// when the daemon withdraws the service.
+    ticket: Arc<ResolveTicket>,
 }
 
 impl BonjourResolveContext {
@@ -207,7 +298,13 @@ impl BonjourResolveContext {
     ///
     /// The message starts with the instance name in brackets. A consumer
     /// reads the name to report the failure once per service.
+    ///
+    /// A cancelled chain reports nothing: the daemon withdrew the service,
+    /// so the failure says nothing new.
     fn invoke_error(&self, detail: &Error) {
+        if self.ticket.is_cancelled() {
+            return;
+        }
         self.invoke_callback(Err(add_error(&self.name, &detail.to_string())));
     }
 }
@@ -287,7 +384,10 @@ unsafe fn handle_browse_add(
     let kind_s = regtype_c.to_string_lossy().into_owned();
     let domain_s = domain_c.to_string_lossy().into_owned();
 
-    let Some(slot) = ResolveSlot::acquire() else {
+    // Take the slot on the browse thread, before the worker starts. A
+    // removal event that follows this add therefore always finds the
+    // ticket of the worker and cancels it.
+    let Some(slot) = ResolveSlot::acquire(&ctx.resolves, &name_s, interface_index) else {
         return Err(add_error(
             &name_s,
             &format!("resolve skipped: {MAX_RESOLVES_IN_FLIGHT} resolves in flight"),
@@ -304,6 +404,7 @@ unsafe fn handle_browse_add(
         resolved_port: 0,
         resolved_txt: None,
         dispatched: false,
+        ticket: slot.ticket(),
     });
 
     std::thread::Builder::new()
@@ -368,6 +469,11 @@ unsafe fn handle_browse_remove(
     // Remove the "." suffix to be consistent with the Avahi implementation.
     let regtype_s = regtype.strip_suffix('.').unwrap_or(&domain).to_string();
     let domain_s = domain.strip_suffix('.').unwrap_or(&domain).to_string();
+
+    // Stop the resolve of this service first. A worker that still runs
+    // would otherwise deliver its `Add` after this `Remove`, and the
+    // consumer would hold a service that left the network.
+    ctx.cancel_resolves(&name, interface_index);
 
     ctx.invoke_callback(Ok(BrowserEvent::Remove(
         ServiceRemoval::builder()
@@ -545,8 +651,100 @@ unsafe fn handle_get_address_info(
         .build()
         .expect("could not build ServiceResolution");
 
+    // Deliver under the ticket lock. A removal event that runs now either
+    // wins the lock, and this chain drops its event, or it waits for the
+    // delivery, and its `Remove` follows this `Add`. Without the lock the
+    // `Add` could pass the check and reach the consumer after the
+    // `Remove`, which would put a departed service back in the cache.
+    let ticket = Arc::clone(&ctx.ticket);
+    let Ok(cancelled) = ticket.cancelled.lock() else {
+        ctx.dispatched = true;
+        return Ok(());
+    };
+    if *cancelled {
+        ctx.dispatched = true;
+        return Ok(());
+    }
+
     ctx.dispatched = true;
     ctx.invoke_callback(Ok(BrowserEvent::Add(result)));
+    drop(cancelled);
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A removal cancels only the resolve worker of the same name and
+    /// interface. A worker leaves the registry when its slot drops, and
+    /// the resolve budget bounds the registry.
+    ///
+    /// The two parts share the process-wide resolve budget, so they run
+    /// in one test.
+    ///
+    /// Falsification: make `cancel_resolves` ignore the interface index.
+    /// The assertion "must not cancel another interface" then goes red.
+    /// `handle_browse_remove` reaches `cancel_resolves` through the C
+    /// callback of the daemon, so only a live browse covers that call.
+    #[test]
+    fn removal_cancels_the_matching_resolve() {
+        let ctx = BonjourBrowserContext::default();
+
+        let slot = ResolveSlot::acquire(&ctx.resolves, "peer-a", 3).expect("a slot must be free");
+        let other = ResolveSlot::acquire(&ctx.resolves, "peer-b", 3).expect("a slot must be free");
+        let other_interface =
+            ResolveSlot::acquire(&ctx.resolves, "peer-a", 7).expect("a slot must be free");
+
+        assert!(!slot.ticket().is_cancelled(), "a new worker runs");
+
+        ctx.cancel_resolves("peer-a", 3);
+
+        assert!(
+            slot.ticket().is_cancelled(),
+            "the removal must cancel the worker of the same name and interface"
+        );
+        assert!(
+            !other.ticket().is_cancelled(),
+            "the removal must not cancel another name"
+        );
+        assert!(
+            !other_interface.ticket().is_cancelled(),
+            "the removal must not cancel another interface"
+        );
+
+        assert_eq!(
+            ctx.resolves.lock().expect("lock").len(),
+            3,
+            "every running worker must be in the registry"
+        );
+        drop(slot);
+        drop(other);
+        drop(other_interface);
+        assert_eq!(
+            ctx.resolves.lock().expect("lock").len(),
+            0,
+            "a worker must leave the registry when it ends"
+        );
+
+        // The resolve budget bounds the registry. Above the cap the
+        // browser takes no slot and reports a failed add instead.
+        let mut slots = Vec::new();
+        for i in 0..MAX_RESOLVES_IN_FLIGHT {
+            slots.push(
+                ResolveSlot::acquire(&ctx.resolves, &format!("peer-{i}"), 1)
+                    .expect("the budget must hold the first workers"),
+            );
+        }
+        assert!(
+            ResolveSlot::acquire(&ctx.resolves, "one-too-many", 1).is_none(),
+            "the budget must refuse a worker above the cap"
+        );
+        assert_eq!(
+            ctx.resolves.lock().expect("lock").len(),
+            MAX_RESOLVES_IN_FLIGHT,
+            "the registry must hold one entry per running worker"
+        );
+    }
 }
