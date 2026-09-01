@@ -12,6 +12,7 @@ use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, Stack
 use lptr_trust::store::PeerRecord;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 use x25519_dalek::{PublicKey, StaticSecret};
 
@@ -26,10 +27,24 @@ fn gen_keypair(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
 }
 
 /// A fake overlay stack that dials by connecting to a loopback TCP
-/// listener. This lets the candidate walk reach and succeed through
-/// the overlay path without a real Tailscale or EasyTier node.
+/// listener and counts dial calls. The counter proves whether the
+/// candidate walk reached this stack.
 struct LoopbackStack {
     target_port: u16,
+    dial_count: AtomicUsize,
+}
+
+impl LoopbackStack {
+    fn new(target_port: u16) -> Self {
+        Self {
+            target_port,
+            dial_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn dials(&self) -> usize {
+        self.dial_count.load(Ordering::SeqCst)
+    }
 }
 
 impl NetworkStack for LoopbackStack {
@@ -43,6 +58,7 @@ impl NetworkStack for LoopbackStack {
         Vec::new()
     }
     fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        self.dial_count.fetch_add(1, Ordering::SeqCst);
         let port = self.target_port;
         Box::pin(async move {
             let tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{port}"))
@@ -67,8 +83,23 @@ impl NetworkStack for LoopbackStack {
     }
 }
 
-/// A fake overlay stack whose dial always fails.
-struct DeadStack;
+/// A fake overlay stack whose dial always fails and counts dial calls.
+/// The counter proves whether the candidate walk reached this stack.
+struct DeadStack {
+    dial_count: AtomicUsize,
+}
+
+impl DeadStack {
+    fn new() -> Self {
+        Self {
+            dial_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn dials(&self) -> usize {
+        self.dial_count.load(Ordering::SeqCst)
+    }
+}
 
 impl NetworkStack for DeadStack {
     fn state_sync(&self) -> StackState {
@@ -81,6 +112,7 @@ impl NetworkStack for DeadStack {
         Vec::new()
     }
     fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        self.dial_count.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "dead".into(),
@@ -143,9 +175,10 @@ fn spawn_responder(
     })
 }
 
-/// Scenario 1: Local succeeds first.
+/// Scenario 1: Local succeeds first — overlay must not be dialed.
 /// Scenario 2: Local dead, overlay succeeds.
-/// Scenario 3: First overlay dead, walk skips to the next live one.
+/// Scenario 3: First overlay dead, walk skips to the next live one;
+///   both stacks get exactly one dial.
 ///
 /// Falsification: remove the Local candidate insertion -> scenario 1
 /// returns NoAddress and the test fails.
@@ -155,7 +188,7 @@ async fn local_wins_then_overlay() {
     let (daemon, secret_b, secret_bytes, id_b) = setup_daemon_with_peer(tmp.path()).await;
     let local_pub = *daemon.identity().public_key_bytes();
 
-    // -- Scenario 1: Local wins. --
+    // -- Scenario 1: Local wins; overlay is never dialed. --
     let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port1 = listener1.local_addr().unwrap().port();
     if let Ok(mut cache) = daemon.discovery_cache().lock() {
@@ -167,11 +200,28 @@ async fn local_wins_then_overlay() {
             seen_at: Instant::now(),
         });
     }
+    // Register an overlay stack with a dial counter — it must stay at 0.
+    let overlay_for_s1 = Arc::new(LoopbackStack::new(0));
+    assert!(
+        daemon.insert_test_stack("overlay-s1".to_string(), Arc::clone(&overlay_for_s1) as _),
+        "insert_test_stack must succeed"
+    );
+    if let Ok(reg) = daemon.network_registry().lock() {
+        let mut hints = lptr_daemon::network::hints::HintStore::load(reg.data_dir());
+        hints.put(&id_b.full(), "overlay-s1", "10.99.0.1", 47100, 2000, 500);
+        let _ = hints.save();
+    }
+
     let r1 = spawn_responder(listener1, secret_b, local_pub);
     let result1 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
     assert!(
         result1.is_ok(),
         "scenario 1: Local must succeed: {result1:?}"
+    );
+    assert_eq!(
+        overlay_for_s1.dials(),
+        0,
+        "scenario 1: overlay must not be dialed when Local succeeds"
     );
     r1.abort();
 
@@ -194,10 +244,11 @@ async fn local_wins_then_overlay() {
     let port2 = listener2.local_addr().unwrap().port();
 
     // Register a fake overlay stack that dials to the loopback listener.
-    let stack: Arc<dyn NetworkStack> = Arc::new(LoopbackStack { target_port: port2 });
-    if let Ok(mut os) = daemon.overlay_state().lock() {
-        os.stacks.insert("overlay-a".to_string(), stack);
-    }
+    let stack = Arc::new(LoopbackStack::new(port2));
+    assert!(
+        daemon.insert_test_stack("overlay-a".to_string(), Arc::clone(&stack) as _),
+        "insert_test_stack must succeed"
+    );
 
     // Insert a hint for the overlay profile.
     if let Ok(reg) = daemon.network_registry().lock() {
@@ -223,11 +274,12 @@ async fn local_wins_then_overlay() {
     }
 
     // -- Scenario 3: First overlay dead, walk skips to the next. --
-    // Register a dead stack for the first overlay profile.
-    let dead: Arc<dyn NetworkStack> = Arc::new(DeadStack);
-    if let Ok(mut os) = daemon.overlay_state().lock() {
-        os.stacks.insert("dead-overlay".to_string(), dead);
-    }
+    // Register a dead stack with a dial counter for the first overlay profile.
+    let dead = Arc::new(DeadStack::new());
+    assert!(
+        daemon.insert_test_stack("dead-overlay".to_string(), Arc::clone(&dead) as _),
+        "insert_test_stack must succeed"
+    );
 
     // Insert a hint for the dead overlay (added later, so it ranks first).
     if let Ok(reg) = daemon.network_registry().lock() {
@@ -240,16 +292,27 @@ async fn local_wins_then_overlay() {
     let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port3 = listener3.local_addr().unwrap().port();
     // Update the live overlay stack to point to the new port.
-    let live: Arc<dyn NetworkStack> = Arc::new(LoopbackStack { target_port: port3 });
-    if let Ok(mut os) = daemon.overlay_state().lock() {
-        os.stacks.insert("overlay-a".to_string(), live);
-    }
+    let live = Arc::new(LoopbackStack::new(port3));
+    assert!(
+        daemon.insert_test_stack("overlay-a".to_string(), Arc::clone(&live) as _),
+        "insert_test_stack must succeed"
+    );
 
     let r3 = spawn_responder(listener3, secret_b, local_pub);
     let result3 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
     assert!(
         result3.is_ok(),
         "scenario 3: walk must skip dead overlay to the next live one: {result3:?}"
+    );
+    assert_eq!(
+        dead.dials(),
+        1,
+        "scenario 3: the dead stack must have been tried exactly once"
+    );
+    assert_eq!(
+        live.dials(),
+        1,
+        "scenario 3: the live stack must have been tried exactly once"
     );
     r3.abort();
 }

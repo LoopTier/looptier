@@ -99,6 +99,7 @@ error-handshake = erro de handshake: { $detail }
 error-invalid-params = parâmetros de comando inválidos
 
 # -- Network output --
+header-type = TIPO
 header-state = ESTADO
 header-peer-name = NOME
 header-presence = PRESENÇA

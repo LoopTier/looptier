@@ -99,6 +99,7 @@ error-handshake = galat jabat tangan: { $detail }
 error-invalid-params = parameter perintah tidak valid
 
 # -- Network output --
+header-type = TIPE
 header-state = STATUS
 header-peer-name = NAMA
 header-presence = KEHADIRAN

@@ -62,3 +62,60 @@ fn local_only_build() {
         "the error must reference the absent feature: {add_err}"
     );
 }
+
+/// A planted tailscale profile in the Local-only build shows the error
+/// state after rejoin. The service records the feature-absent condition
+/// as an error so the user sees a clear state instead of a silent
+/// joining.
+///
+/// Falsification: remove the type_enabled guard in rejoin_saved_profiles
+/// -> the profile stays in the joining state and this test fails.
+#[test]
+fn planted_tailscale_shows_error() {
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Plant a tailscale profile in the registry file before the service
+    // starts.
+    let registry = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": "ts-planted-001",
+            "type": "tailscale",
+            "display_name": "planted-ts",
+            "origin": "configured",
+            "params": {
+                "control_server": "http://localhost:0",
+                "hostname": "test"
+            },
+            "added_utc": 1000
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("networks.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+    // Create the state directory so the service finds a valid profile.
+    std::fs::create_dir_all(tmp.path().join("net").join("ts-planted-001")).unwrap();
+
+    let _svc = ServiceProcess::start(tmp.path());
+
+    // Wait for the rejoin path to run.
+    std::thread::sleep(std::time::Duration::from_secs(2));
+
+    let list = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .output()
+        .expect("network list must run");
+    assert!(list.status.success(), "network list must succeed");
+    let list_out = String::from_utf8_lossy(&list.stdout);
+    assert!(
+        list_out.contains("ts-planted-001"),
+        "the planted profile must appear by ID: {list_out}"
+    );
+    assert!(
+        list_out.contains("error"),
+        "the planted profile must show the error state in a Local-only build: {list_out}"
+    );
+}

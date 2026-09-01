@@ -339,11 +339,11 @@ impl OutboundCancelRegistry {
 /// snapshots stacks and tasks under the same lock.
 pub struct OverlayState {
     /// The cooperative shutdown flag.
-    pub shutting_down: bool,
+    pub(crate) shutting_down: bool,
     /// Running embedded network stacks, keyed by profile ID.
-    pub stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
+    pub(crate) stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
     /// Accept task handles for graceful shutdown.
-    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// The daemon holds the identity, the trust store, the pairing manager,
@@ -578,7 +578,7 @@ impl Daemon {
     }
 
     /// Return the overlay state (stacks, tasks, shutdown flag).
-    pub fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
+    pub(crate) fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
         &self.overlay_state
     }
 
@@ -823,77 +823,109 @@ impl Daemon {
             Err(_) => return,
         };
 
-        #[cfg(not(any(feature = "net-tailscale", feature = "net-easytier")))]
-        {
-            let _ = &profiles;
-            let _ = &data_dir;
-        }
-        #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
         for profile in profiles {
-            let state_dir = data_dir.join("net").join(&profile.id);
-            let fp = match self.network_registry().lock() {
-                Ok(r) => r.file_profile(&profile.id).cloned(),
-                Err(_) => continue,
+            // When the profile type is not compiled in, record an error
+            // state and move on. The profile data stays in the registry
+            // so it survives until a build with the feature is used.
+            let type_enabled = match &profile.network_type {
+                network::NetworkType::Tailscale => cfg!(feature = "net-tailscale"),
+                network::NetworkType::Easytier => cfg!(feature = "net-easytier"),
+                network::NetworkType::Local => true,
+                // Unknown types get Unsupported from the registry;
+                // skip them here without overriding to Error.
+                network::NetworkType::Unknown(_) => {
+                    continue;
+                }
             };
-            let fp = match fp {
-                Some(fp) => fp,
-                None => continue,
-            };
-            let params = fp.params.clone().unwrap_or_default();
-            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> = match profile
-                .network_type
+            if !type_enabled {
+                if let Ok(mut reg) = self.network_registry().lock() {
+                    reg.set_state(&profile.id, network::NetworkState::Error, None);
+                }
+                eprintln!(
+                    "profile {} skipped: {} support is not compiled in",
+                    profile.display_name, profile.network_type
+                );
+                continue;
+            }
+
+            // The join attempt only compiles when at least one overlay
+            // feature is enabled. The type_enabled guard above already
+            // recorded Error for compiled-out types.
+            #[cfg(not(any(feature = "net-tailscale", feature = "net-easytier")))]
             {
-                #[cfg(feature = "net-tailscale")]
-                network::NetworkType::Tailscale => {
-                    let url = params
-                        .get("control_server")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let host = params
-                        .get("hostname")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("looptier");
-                    lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
+                let _ = &data_dir;
+                continue;
+            }
+            #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
+            let result: Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> = {
+                let state_dir = data_dir.join("net").join(&profile.id);
+                let fp = match self.network_registry().lock() {
+                    Ok(r) => r.file_profile(&profile.id).cloned(),
+                    Err(_) => continue,
+                };
+                let fp = match fp {
+                    Some(fp) => fp,
+                    None => continue,
+                };
+                let params = fp.params.clone().unwrap_or_default();
+                match profile.network_type {
+                    #[cfg(feature = "net-tailscale")]
+                    network::NetworkType::Tailscale => {
+                        let url = params
+                            .get("control_server")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let host = params
+                            .get("hostname")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("looptier");
+                        lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
+                            .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                            .map_err(|e| e.to_string())
+                    }
+                    #[cfg(feature = "net-easytier")]
+                    network::NetworkType::Easytier => {
+                        let net_id = params
+                            .get("network_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let secret_path = data_dir.join("net").join(&profile.id).join("secret");
+                        let secret = match std::fs::read_to_string(&secret_path) {
+                            Ok(s) => s,
+                            Err(e) => {
+                                if let Ok(mut reg) = self.network_registry().lock() {
+                                    reg.set_state(&profile.id, network::NetworkState::Error, None);
+                                }
+                                eprintln!(
+                                    "profile {} secret read failed: {e}",
+                                    profile.display_name
+                                );
+                                continue;
+                            }
+                        };
+                        let peer = params.get("peer").and_then(|v| {
+                            v.as_str().or_else(|| {
+                                v.as_array()
+                                    .and_then(|a| a.first())
+                                    .and_then(|v| v.as_str())
+                            })
+                        });
+                        let addr = params.get("address").and_then(|v| v.as_str());
+                        lptr_transport::easytier::EasytierNode::join(
+                            &profile.id,
+                            net_id,
+                            &secret,
+                            peer,
+                            addr,
+                        )
                         .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
                         .map_err(|e| e.to_string())
+                    }
+                    // The type_enabled guard above already rejected these.
+                    _ => continue,
                 }
-                #[cfg(feature = "net-easytier")]
-                network::NetworkType::Easytier => {
-                    let net_id = params
-                        .get("network_id")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let secret_path = data_dir.join("net").join(&profile.id).join("secret");
-                    let secret = match std::fs::read_to_string(&secret_path) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            if let Ok(mut reg) = self.network_registry().lock() {
-                                reg.set_state(&profile.id, network::NetworkState::Error, None);
-                            }
-                            eprintln!("profile {} secret read failed: {e}", profile.display_name);
-                            continue;
-                        }
-                    };
-                    let peer = params.get("peer").and_then(|v| {
-                        v.as_str().or_else(|| {
-                            v.as_array()
-                                .and_then(|a| a.first())
-                                .and_then(|v| v.as_str())
-                        })
-                    });
-                    let addr = params.get("address").and_then(|v| v.as_str());
-                    lptr_transport::easytier::EasytierNode::join(
-                        &profile.id,
-                        net_id,
-                        &secret,
-                        peer,
-                        addr,
-                    )
-                    .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                    .map_err(|e| e.to_string())
-                }
-                _ => continue,
             };
+            #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
             match result {
                 Ok(stack) => {
                     // Lock first, then check flag, spawn, insert, push
@@ -966,6 +998,40 @@ impl Daemon {
         if let Ok(mut v) = self.advertising.lock() {
             *v = active;
         }
+    }
+
+    /// Insert a test stack into the overlay state.
+    ///
+    /// Checks the shutdown flag under the same lock acquisition so
+    /// tests respect the shutdown invariant. Returns `true` when the
+    /// stack was inserted.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn insert_test_stack(
+        &self,
+        profile_id: String,
+        stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+    ) -> bool {
+        if let Ok(mut os) = self.overlay_state.lock() {
+            if os.shutting_down {
+                return false;
+            }
+            os.stacks.insert(profile_id, stack);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Return a clone of the overlay stack for a profile (test path).
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn get_test_stack(
+        &self,
+        profile_id: &str,
+    ) -> Option<Arc<dyn lptr_transport::stack::NetworkStack>> {
+        self.overlay_state
+            .lock()
+            .ok()
+            .and_then(|os| os.stacks.get(profile_id).cloned())
     }
 
     /// Signal the cooperative shutdown flag. After this call,

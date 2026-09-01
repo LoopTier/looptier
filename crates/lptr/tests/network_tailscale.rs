@@ -145,8 +145,12 @@ fn rejoin_and_errors() {
         std::thread::sleep(std::time::Duration::from_secs(3));
     }
 
-    // Second start: the profile must rejoin without a key. Verify the
-    // joined state and tailnet name through `network show`.
+    // Second start: the profile must rejoin without a key. Require the
+    // exact joined state and explicit tailnet info. No joining-only or
+    // IP-or-test disjunction.
+    //
+    // Falsification: remove the rejoin logic -> the profile vanishes
+    // after restart and the show assertion fails.
     {
         let _svc = ServiceProcess::start(tmp.path());
         std::thread::sleep(std::time::Duration::from_secs(8));
@@ -159,16 +163,19 @@ fn rejoin_and_errors() {
         assert!(show.status.success(), "show must succeed after rejoin");
         let show_out = String::from_utf8_lossy(&show.stdout);
         assert!(
-            show_out.contains("joined") || show_out.contains("joining"),
-            "the rejoined profile must report joined or joining: {show_out}"
+            show_out.contains("joined"),
+            "the rejoined profile must report exactly the joined state: {show_out}"
         );
-        // The tailnet name must appear (or at least the state line).
+        // The tailnet info (IP from the 100.64 range) must appear.
         assert!(
-            show_out.contains("100.64") || show_out.contains("test"),
-            "the rejoined profile must show an IP or tailnet info: {show_out}"
+            show_out.contains("100.64"),
+            "the rejoined profile must show a Tailscale IP: {show_out}"
         );
 
-        // An invalid key yields a join error and a clean rollback.
+        // An invalid-format key that headscale definitively rejects.
+        // Headscale validates the key format before any network lookup,
+        // so an invalid-format string is a genuine rejection by the
+        // control server, not a timeout or network error.
         let bad = lptr_cmd(tmp.path())
             .args([
                 "network",

@@ -99,6 +99,7 @@ error-handshake = 핸드셰이크 오류: { $detail }
 error-invalid-params = 명령 매개변수가 유효하지 않습니다
 
 # -- Network output --
+header-type = 유형
 header-state = 상태
 header-peer-name = 이름
 header-presence = 접속 여부

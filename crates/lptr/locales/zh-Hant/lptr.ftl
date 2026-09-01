@@ -99,6 +99,7 @@ error-handshake = 交握錯誤: { $detail }
 error-invalid-params = 命令參數無效
 
 # -- Network output --
+header-type = 類型
 header-state = 狀態
 header-peer-name = 名稱
 header-presence = 上線狀態

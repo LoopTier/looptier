@@ -99,6 +99,7 @@ error-handshake = ハンドシェイクエラー: { $detail }
 error-invalid-params = コマンドパラメータが無効です
 
 # -- Network output --
+header-type = タイプ
 header-state = 状態
 header-peer-name = 名前
 header-presence = プレゼンス

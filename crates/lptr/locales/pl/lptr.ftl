@@ -99,6 +99,7 @@ error-handshake = błąd uzgadniania: { $detail }
 error-invalid-params = nieprawidłowe parametry polecenia
 
 # -- Network output --
+header-type = TYP
 header-state = STAN
 header-peer-name = NAZWA
 header-presence = OBECNOŚĆ

@@ -10,7 +10,7 @@ pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
     println!(
         "{:<16} {:<12} {:<24} {}",
         cat.header_network(),
-        "TYPE",
+        cat.get("header-type"),
         cat.get("header-state"),
         cat.header_address()
     );

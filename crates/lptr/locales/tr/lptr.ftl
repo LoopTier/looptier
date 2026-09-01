@@ -99,6 +99,7 @@ error-handshake = el sıkışma hatası: { $detail }
 error-invalid-params = geçersiz komut parametreleri
 
 # -- Network output --
+header-type = TÜR
 header-state = DURUM
 header-peer-name = AD
 header-presence = MEVCUDİYET

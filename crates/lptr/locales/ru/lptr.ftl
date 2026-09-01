@@ -99,6 +99,7 @@ error-handshake = ошибка рукопожатия: { $detail }
 error-invalid-params = недопустимые параметры команды
 
 # -- Network output --
+header-type = ТИП
 header-state = СОСТОЯНИЕ
 header-peer-name = ИМЯ
 header-presence = ПРИСУТСТВИЕ

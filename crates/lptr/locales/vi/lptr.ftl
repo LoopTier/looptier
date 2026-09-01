@@ -99,6 +99,7 @@ error-handshake = lỗi bắt tay: { $detail }
 error-invalid-params = tham số lệnh không hợp lệ
 
 # -- Network output --
+header-type = LOẠI
 header-state = TRẠNG THÁI
 header-peer-name = TÊN
 header-presence = HIỆN DIỆN

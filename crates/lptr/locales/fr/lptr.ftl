@@ -99,6 +99,7 @@ error-handshake = erreur de négociation : { $detail }
 error-invalid-params = paramètres de commande invalides
 
 # -- Network output --
+header-type = TYPE
 header-state = ÉTAT
 header-peer-name = NOM
 header-presence = PRÉSENCE

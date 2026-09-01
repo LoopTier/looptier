@@ -121,6 +121,7 @@ error-peer-rejected-ik = the peer rejected the connection. The peer may have rem
 error-dial-failed = dial failed: { $detail }
 
 # -- Network output --
+header-type = TYPE
 header-state = STATE
 header-peer-name = NAME
 header-presence = PRESENCE
