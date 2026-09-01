@@ -118,6 +118,7 @@ label-virtual-ip = 가상 IP
 label-hostname = 호스트 이름
 label-network-name = 네트워크 이름
 label-version = 버전
+msg-network-peers-title = 네트워크 상대방
 msg-no-network-peers = 네트워크 상대방이 없습니다
 msg-network-added = "{ $name }" 네트워크를 추가했습니다 ({ $state })
 error-unknown-network-name = 알 수 없는 네트워크 "{ $name }"입니다. 알려진 프로필: { $known }

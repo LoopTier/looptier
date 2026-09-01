@@ -118,6 +118,7 @@ label-virtual-ip = Virtuelle IP
 label-hostname = Hostname
 label-network-name = Netzwerkname
 label-version = Version
+msg-network-peers-title = Netzwerk-Peers
 msg-no-network-peers = keine Netzwerk-Peers
 msg-network-added = Netzwerk "{ $name }" hinzugefügt ({ $state })
 error-unknown-network-name = unbekanntes Netzwerk "{ $name }"; bekannte Profile: { $known }

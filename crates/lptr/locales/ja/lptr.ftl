@@ -118,6 +118,7 @@ label-virtual-ip = 仮想 IP
 label-hostname = ホスト名
 label-network-name = ネットワーク名
 label-version = バージョン
+msg-network-peers-title = ネットワークの相手
 msg-no-network-peers = ネットワーク上に相手がいません
 msg-network-added = 「{ $name }」を追加しました（{ $state }）
 error-unknown-network-name = 不明なネットワーク「{ $name }」。既知のプロファイル: { $known }

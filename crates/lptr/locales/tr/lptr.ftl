@@ -118,6 +118,7 @@ label-virtual-ip = Sanal IP
 label-hostname = Ana makine adı
 label-network-name = Ağ adı
 label-version = Sürüm
+msg-network-peers-title = Ağ eşleri
 msg-no-network-peers = ağ eşi yok
 msg-network-added = "{ $name }" eklendi ({ $state })
 error-unknown-network-name = bilinmeyen ağ "{ $name }"; bilinen profiller: { $known }

@@ -118,6 +118,7 @@ label-virtual-ip = IP virtual
 label-hostname = Nama host
 label-network-name = Nama jaringan
 label-version = Versi
+msg-network-peers-title = Rekan Jaringan
 msg-no-network-peers = tidak ada rekan jaringan
 msg-network-added = ditambahkan "{ $name }" ({ $state })
 error-unknown-network-name = jaringan tidak dikenal "{ $name }"; profil yang dikenal: { $known }

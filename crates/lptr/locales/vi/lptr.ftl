@@ -118,6 +118,7 @@ label-virtual-ip = IP ảo
 label-hostname = Tên máy chủ
 label-network-name = Tên mạng
 label-version = Phiên bản
+msg-network-peers-title = Thiết bị ngang hàng trong mạng
 msg-no-network-peers = không có thiết bị ngang hàng trong mạng
 msg-network-added = đã thêm "{ $name }" ({ $state })
 error-unknown-network-name = mạng không xác định "{ $name }"; các hồ sơ đã biết: { $known }

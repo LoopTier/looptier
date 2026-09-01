@@ -118,6 +118,7 @@ label-virtual-ip = Віртуальна IP-адреса
 label-hostname = Ім'я хоста
 label-network-name = Назва мережі
 label-version = Версія
+msg-network-peers-title = Вузли мережі
 msg-no-network-peers = немає вузлів у мережі
 msg-network-added = додано "{ $name }" ({ $state })
 error-unknown-network-name = невідома мережа "{ $name }"; відомі профілі: { $known }

@@ -118,6 +118,7 @@ label-virtual-ip = 虛擬 IP
 label-hostname = 主機名稱
 label-network-name = 網路名稱
 label-version = 版本
+msg-network-peers-title = 網路對方
 msg-no-network-peers = 沒有網路對方
 msg-network-added = 已新增「{ $name }」（{ $state }）
 error-unknown-network-name = 未知的網路「{ $name }」；已知的設定檔: { $known }
