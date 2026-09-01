@@ -30,8 +30,43 @@ pub struct LocalView {
     pub settings_path: Option<String>,
 }
 
+/// One reading of the host network state.
+///
+/// The reading feeds two consumers: the Local profile state in the
+/// registry, and the view that `network local` renders. One reading
+/// serves both, so the two consumers always report the same interface.
+#[derive(Debug, Clone)]
+pub struct LocalProbe {
+    /// The primary local IP address.
+    pub primary_ip: Option<String>,
+    /// The type and the name of the primary interface, in that order.
+    /// An example pair is `(Some("Wi-Fi"), Some("wlan0"))`.
+    pub interface: (Option<String>, Option<String>),
+}
+
+/// Read the host network state once.
+///
+/// The function blocks. It reads the system network tables, and on
+/// macOS it starts the `route` and `ifconfig` commands. An async
+/// caller runs it through `tokio::task::spawn_blocking`.
+///
+/// The interface probe runs only when the host has an address. Without
+/// an address the reading carries no interface.
+pub fn probe_local() -> LocalProbe {
+    let primary_ip = primary_ip();
+    let interface = if primary_ip.is_some() {
+        detect_interface()
+    } else {
+        (None, None)
+    };
+    LocalProbe {
+        primary_ip,
+        interface,
+    }
+}
+
 /// Return the primary local IP address as a string, or `None`.
-pub fn primary_ip() -> Option<String> {
+pub(crate) fn primary_ip() -> Option<String> {
     // Use a UDP connect trick to find the default route address.
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
@@ -46,32 +81,23 @@ pub fn primary_ip() -> Option<String> {
 /// number of Points visible in the daemon's discovery cache. The view
 /// carries the number itself, so the client can render the line in the
 /// user's language.
+///
+/// The function blocks, because `probe_local` blocks. An async caller
+/// probes on a blocking thread and calls `view_from_probe` instead.
 pub fn local_view(discovered_count: usize) -> LocalView {
-    // Find the address first. The interface probe reads the system
-    // network tables, so it runs only when the host has an address.
-    // Without an address the view carries no interface.
-    let address = primary_ip();
-    let interface = if address.is_some() {
-        detect_interface()
-    } else {
-        (None, None)
-    };
-    view_from_probe(address, interface, discovered_count)
+    view_from_probe(&probe_local(), discovered_count)
 }
 
-/// Build the local view from one probe result.
+/// Build the local view from one probe reading.
 ///
 /// `local_view` reads the system state and calls this function. The
 /// split keeps the state selection and the field set testable for every
-/// state, also for a state that the host cannot produce.
-pub(crate) fn view_from_probe(
-    primary_ip: Option<String>,
-    interface: (Option<String>, Option<String>),
-    discovered_count: usize,
-) -> LocalView {
+/// state, also for a state that the host cannot produce. It also lets a
+/// caller reuse one reading for the registry state and for the view.
+pub(crate) fn view_from_probe(probe: &LocalProbe, discovered_count: usize) -> LocalView {
     // Attempt to find the primary interface.
-    if let Some(ip) = primary_ip {
-        let (iface_type, iface_name) = interface;
+    if let Some(ip) = &probe.primary_ip {
+        let (iface_type, iface_name) = &probe.interface;
         let state = match iface_type.as_deref() {
             Some("Wi-Fi") => NetworkState::Wifi,
             Some("Ethernet") => NetworkState::Ethernet,
@@ -79,9 +105,9 @@ pub(crate) fn view_from_probe(
         };
         LocalView {
             state,
-            interface_type: iface_type,
-            interface_name: iface_name,
-            local_ip: Some(ip),
+            interface_type: iface_type.clone(),
+            interface_name: iface_name.clone(),
+            local_ip: Some(ip.clone()),
             discovered_count: Some(discovered_count as u64),
             permission_name: None,
             settings_path: None,
@@ -104,8 +130,8 @@ pub(crate) fn view_from_probe(
 /// Detect the primary interface type and name.
 ///
 /// Returns (type, name) where type is "Wi-Fi" or "Ethernet". Uses
-/// platform-specific logic. Public so the registry can call it.
-pub fn detect_interface() -> (Option<String>, Option<String>) {
+/// platform-specific logic. `probe_local` calls it.
+pub(crate) fn detect_interface() -> (Option<String>, Option<String>) {
     #[cfg(target_os = "linux")]
     {
         detect_interface_linux()
@@ -253,8 +279,10 @@ mod tests {
     #[test]
     fn wifi_probe_gives_the_wifi_state() {
         let view = view_from_probe(
-            Some("192.0.2.10".to_string()),
-            (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            &LocalProbe {
+                primary_ip: Some("192.0.2.10".to_string()),
+                interface: (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            },
             0,
         );
         assert_eq!(view.state, NetworkState::Wifi);
@@ -274,8 +302,10 @@ mod tests {
     #[test]
     fn ethernet_probe_gives_the_ethernet_state() {
         let view = view_from_probe(
-            Some("192.0.2.11".to_string()),
-            (Some("Ethernet".to_string()), Some("eth0".to_string())),
+            &LocalProbe {
+                primary_ip: Some("192.0.2.11".to_string()),
+                interface: (Some("Ethernet".to_string()), Some("eth0".to_string())),
+            },
             3,
         );
         assert_eq!(view.state, NetworkState::Ethernet);
@@ -292,7 +322,13 @@ mod tests {
     /// `NetworkState::Ethernet` -> the state assertion fails.
     #[test]
     fn probe_without_an_interface_type_gives_no_point_nearby() {
-        let view = view_from_probe(Some("192.0.2.12".to_string()), (None, None), 0);
+        let view = view_from_probe(
+            &LocalProbe {
+                primary_ip: Some("192.0.2.12".to_string()),
+                interface: (None, None),
+            },
+            0,
+        );
         assert_eq!(view.state, NetworkState::NoPointNearby);
         assert!(view.interface_type.is_none());
         assert!(view.interface_name.is_none());
@@ -308,8 +344,10 @@ mod tests {
     #[test]
     fn probe_without_an_address_gives_no_interface() {
         let view = view_from_probe(
-            None,
-            (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            &LocalProbe {
+                primary_ip: None,
+                interface: (Some("Wi-Fi".to_string()), Some("wlan0".to_string())),
+            },
             7,
         );
         assert_eq!(view.state, NetworkState::NoInterface);

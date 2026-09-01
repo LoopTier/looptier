@@ -102,20 +102,25 @@ impl Registry {
         }
     }
 
-    /// Refresh the Local profile address.
-    pub fn refresh_local(&mut self) {
-        let ip = local_status::primary_ip();
-        if ip.is_some() {
-            let (iface_type, _) = local_status::detect_interface();
-            self.local.state = match iface_type.as_deref() {
+    /// Refresh the Local profile state and address from one probe
+    /// reading.
+    ///
+    /// The caller reads the host state with `local_status::probe_local`.
+    /// That probe blocks, so an async caller runs it on a blocking
+    /// thread and takes the registry lock only for this update. The
+    /// same reading also builds the `network local` view, so both
+    /// consumers report the same interface.
+    pub fn refresh_local(&mut self, probe: &local_status::LocalProbe) {
+        self.local.state = if probe.primary_ip.is_some() {
+            match probe.interface.0.as_deref() {
                 Some("Wi-Fi") => NetworkState::Wifi,
                 Some("Ethernet") => NetworkState::Ethernet,
                 _ => NetworkState::NoPointNearby,
-            };
+            }
         } else {
-            self.local.state = NetworkState::NoInterface;
-        }
-        self.local.self_addr = ip;
+            NetworkState::NoInterface
+        };
+        self.local.self_addr = probe.primary_ip.clone();
     }
 
     /// Add a new profile to the registry and save.

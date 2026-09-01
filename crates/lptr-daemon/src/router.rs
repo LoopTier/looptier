@@ -38,7 +38,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_POINT_REMOVE => handle_point_remove(daemon, params),
         CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
         CMD_NETWORK_LIST => handle_network_list(daemon).await,
-        CMD_NETWORK_LOCAL => handle_network_local(daemon),
+        CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
         _ => {
@@ -1187,15 +1187,32 @@ fn rollback_profile(daemon: &Daemon, profile_id: &str, net_dir: Option<&std::pat
     }
 }
 
+/// Read the host network state on a blocking thread.
+///
+/// `probe_local` reads the system network tables, and on macOS it
+/// starts the `route` and `ifconfig` commands. The async worker must
+/// not block, so the probe runs through `spawn_blocking`. The caller
+/// probes once, outside the registry lock, and feeds the one reading
+/// to every consumer.
+async fn probe_local_network() -> Result<crate::network::local_status::LocalProbe, ServerMsg> {
+    tokio::task::spawn_blocking(crate::network::local_status::probe_local)
+        .await
+        .map_err(|e| internal_error(&format!("local network probe: {e}")))
+}
+
 /// Handle the `network_list` command.
 async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
+    let probe = match probe_local_network().await {
+        Ok(p) => p,
+        Err(msg) => return msg,
+    };
     // Collect all data under the lock, then drop the guard before await.
     let (profiles, stack_map) = {
         let mut reg = match daemon.network_registry().lock() {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local();
+        reg.refresh_local(&probe);
         let profiles = reg.profiles();
         let overlay = daemon.overlay_state().lock().ok();
         let smap: Vec<(usize, Arc<dyn lptr_transport::stack::NetworkStack>)> = profiles
@@ -1247,19 +1264,27 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
 }
 
 /// Handle the `network_local` command.
-fn handle_network_local(daemon: &Daemon) -> ServerMsg {
-    let mut reg = match daemon.network_registry().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
+async fn handle_network_local(daemon: &Daemon) -> ServerMsg {
+    // Probe once, outside the lock. The reading updates the registry
+    // state and builds the rendered view.
+    let probe = match probe_local_network().await {
+        Ok(p) => p,
+        Err(msg) => return msg,
     };
-    reg.refresh_local();
+    {
+        let mut reg = match daemon.network_registry().lock() {
+            Ok(g) => g,
+            Err(_) => return internal_error("lock poisoned"),
+        };
+        reg.refresh_local(&probe);
+    }
     let discovered = daemon
         .discovery_cache()
         .lock()
         .ok()
         .map(|c| c.len())
         .unwrap_or(0);
-    let view = crate::network::local_status::local_view(discovered);
+    let view = crate::network::local_status::view_from_probe(&probe, discovered);
     let result = lptr_ipc::NetworkLocalResult {
         state: view.state.to_string(),
         interface_type: view.interface_type,
@@ -1282,6 +1307,10 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
+    let probe = match probe_local_network().await {
+        Ok(p) => p,
+        Err(msg) => return msg,
+    };
     // Clone the profile data under the lock, then drop the guard
     // before any .await point.
     let (profile, file_profile_params) = {
@@ -1289,7 +1318,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             Ok(g) => g,
             Err(_) => return internal_error("lock poisoned"),
         };
-        reg.refresh_local();
+        reg.refresh_local(&probe);
         match reg.find_by_name(&sp.network) {
             Some(p) => {
                 let fp_params = reg.file_profile(&p.id).and_then(|fp| fp.params.clone());
@@ -1317,7 +1346,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 .ok()
                 .map(|c| c.len())
                 .unwrap_or(0);
-            let view = crate::network::local_status::local_view(discovered);
+            let view = crate::network::local_status::view_from_probe(&probe, discovered);
             lptr_ipc::NetworkShowResult::Local(lptr_ipc::NetworkLocalResult {
                 state: view.state.to_string(),
                 interface_type: view.interface_type,
