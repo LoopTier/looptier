@@ -617,16 +617,15 @@ impl Daemon {
         }
     }
 
-    /// Spawn an overlay accept loop for one stack.
-    ///
-    /// The task listens on the service port through the overlay stack and
-    /// feeds each accepted connection into the existing inbound handshake
-    /// flow. The task exits when the stack closes or the service shuts
-    /// down.
     /// Spawn an overlay accept loop for one stack and return the task
-    /// handle. The caller must push the handle into
-    /// `overlay_state.tasks` under the same lock that holds the stack
-    /// insert.
+    /// handle. The caller must call this function, insert the stack
+    /// into `overlay_state.stacks`, and push the returned handle into
+    /// `overlay_state.tasks` all inside one `overlay_state` lock
+    /// acquisition. The spawned task body never locks `overlay_state`,
+    /// so holding the guard across the spawn cannot deadlock. The task
+    /// listens on the service port through the overlay stack and feeds
+    /// each accepted connection into the inbound handshake flow. It
+    /// exits when the stack closes or the service shuts down.
     pub fn spawn_overlay_accept(
         self: &Arc<Self>,
         stack: Arc<dyn lptr_transport::stack::NetworkStack>,
