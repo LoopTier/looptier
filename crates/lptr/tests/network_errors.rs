@@ -7,14 +7,35 @@ mod common;
 
 use common::{ServiceProcess, lptr_cmd};
 
-/// Error flows: unknown name, peers on local, and an empty peers
-/// result (no connected profile has peers).
+/// Error flows: an unknown name names every known profile, and
+/// `network peers local` points to `point discover`.
 ///
-/// Falsification: accept "local" in the peers handler -> the error
-/// message does not appear and the assertion fails.
+/// The registry holds a planted second profile, so the known list must
+/// carry more than the built-in entry.
+///
+/// Falsification: send an empty string in place of the known names in
+/// the `network show` handler of `lptr-daemon/src/router.rs` -> the
+/// error carries no known profile and the list assertions fail.
 #[test]
 fn errors() {
     let tmp = tempfile::TempDir::new().unwrap();
+    // Plant a second profile so the known list is not a constant.
+    let registry = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": "frobnet-001",
+            "type": "frobnet",
+            "display_name": "FrobNet",
+            "origin": "configured",
+            "added_utc": 1000
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("networks.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+
     let _svc = ServiceProcess::start(tmp.path());
 
     // Unknown name for network show.
@@ -26,17 +47,40 @@ fn errors() {
     assert!(!show_nope.status.success(), "show nope must fail");
     let show_err = String::from_utf8_lossy(&show_nope.stderr);
     assert!(
-        show_err.contains("nope") || show_err.contains("unknown"),
-        "show error must name the unknown network: {show_err}"
+        show_err.contains("unknown network \"nope\""),
+        "the show error must name the unknown network: {show_err}"
+    );
+    // The error must list the known profiles: the built-in one and the
+    // planted one.
+    let known = show_err
+        .split_once("known profiles: ")
+        .map(|(_, rest)| rest.trim().to_string())
+        .unwrap_or_else(|| panic!("the show error must list the known profiles: {show_err}"));
+    assert!(
+        known.contains("Local"),
+        "the known list must carry the built-in profile: {show_err}"
+    );
+    assert!(
+        known.contains("FrobNet"),
+        "the known list must carry the planted profile: {show_err}"
     );
 
-    // Unknown name for network peers.
+    // Unknown name for network peers: the same known list.
     let peers_nope = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
         .args(["network", "peers", "nope"])
         .output()
         .unwrap();
     assert!(!peers_nope.status.success(), "peers nope must fail");
+    let peers_nope_err = String::from_utf8_lossy(&peers_nope.stderr);
+    assert!(
+        peers_nope_err.contains("unknown network \"nope\""),
+        "the peers error must name the unknown network: {peers_nope_err}"
+    );
+    assert!(
+        peers_nope_err.contains("Local") && peers_nope_err.contains("FrobNet"),
+        "the peers error must list the known profiles: {peers_nope_err}"
+    );
 
     // peers local is rejected with a pointer to discover.
     let peers_local = lptr_cmd(tmp.path())
@@ -50,7 +94,7 @@ fn errors() {
     );
     let peers_err = String::from_utf8_lossy(&peers_local.stderr);
     assert!(
-        peers_err.contains("discover") || peers_err.contains("local"),
-        "the peers-local error must point to discover: {peers_err}"
+        peers_err.contains("point discover"),
+        "the peers-local error must point to point discover: {peers_err}"
     );
 }
