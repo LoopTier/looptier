@@ -618,17 +618,40 @@ fn failure_states() {
 /// When a second service runs on the same host, the discovery cache
 /// contains one Point and the output shows "1 Point(s) nearby".
 ///
+/// The test also holds the peer-scoped discovery signal. The service
+/// prints one `discovered: <short id>` line on stderr the first time an
+/// identity enters its discovery cache. A test waits for that line
+/// instead of an aggregate count, because the line names the peer.
+///
 /// Falsification: hardcode the discovery text to "no Point nearby"
-/// -> the count assertion fails.
+/// -> the count assertion fails. Delete the discovery line in the
+/// production insert path -> the stderr assertion fails.
 #[test]
 fn found_points_branch() {
     let tmp1 = tempfile::TempDir::new().unwrap();
     let tmp2 = tempfile::TempDir::new().unwrap();
-    let _svc1 = ServiceProcess::start(tmp1.path());
+    let svc1 = ServiceProcess::start(tmp1.path());
     let _svc2 = ServiceProcess::start(tmp2.path());
 
-    // Wait for mDNS discovery to propagate.
-    std::thread::sleep(std::time::Duration::from_secs(5));
+    // The second service is the peer. Read its short Device ID: the
+    // discovery line of the first service must name it.
+    let short2 = short_device_id(tmp2.path());
+    let line = format!("discovered: {short2}");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut announced = false;
+    while std::time::Instant::now() < deadline {
+        if svc1.captured_stderr().iter().any(|l| l.contains(&line)) {
+            announced = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    assert!(
+        announced,
+        "the first service must print [{line}] when the peer enters its \
+         discovery cache; stderr: {:?}",
+        svc1.captured_stderr()
+    );
 
     let output = lptr_cmd(tmp1.path())
         .env("LC_ALL", "C")
@@ -643,6 +666,29 @@ fn found_points_branch() {
         count >= 1,
         "with a second service the discovery must count at least one Point: {stdout}"
     );
+}
+
+/// Return the short Device ID of the service in `data_dir`.
+///
+/// `point self` prints the full 52-character ID on the "Point ID" line.
+/// The discovery line and the POINT column hold the short form, so the
+/// helper parses the ID and calls `DeviceId::short`.
+fn short_device_id(data_dir: &std::path::Path) -> String {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("point self must run");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let full = stdout
+        .lines()
+        .find(|l| l.contains("ID:"))
+        .and_then(|l| l.split_whitespace().last())
+        .unwrap_or_else(|| panic!("`point self` must print a Point ID: {stdout}"));
+    lptr_identity::DeviceId::parse(full)
+        .unwrap_or_else(|e| panic!("`point self` must print a full Device ID [{full}]: {e}"))
+        .short()
 }
 
 /// Read the Point count from the discovery line of `network local`.

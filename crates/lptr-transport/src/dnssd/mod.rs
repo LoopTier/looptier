@@ -41,6 +41,10 @@ pub struct DiscoveryCache {
     cap: usize,
     /// Count of silently discarded malformed advertisements.
     pub discarded: u64,
+    /// True when the cache prints one line per new identity on stderr.
+    announce_enabled: bool,
+    /// The short IDs already announced. Bounded by `cap`.
+    announced: std::collections::HashSet<String>,
 }
 
 impl DiscoveryCache {
@@ -51,6 +55,8 @@ impl DiscoveryCache {
             tuple_counts: HashMap::new(),
             cap: CACHE_CAP,
             discarded: 0,
+            announce_enabled: false,
+            announced: std::collections::HashSet::new(),
         }
     }
 
@@ -62,6 +68,38 @@ impl DiscoveryCache {
             tuple_counts: HashMap::new(),
             cap,
             discarded: 0,
+            announce_enabled: false,
+            announced: std::collections::HashSet::new(),
+        }
+    }
+
+    /// Print one `discovered: <short id>` line on stderr the first time
+    /// each identity enters the cache.
+    ///
+    /// [`browse_continuous`] turns this on for the cache of the service
+    /// process. The line is an operator diagnostic: it names the moment a
+    /// peer becomes a dial candidate. The cache prints one line per
+    /// identity for its whole life, even when the peer leaves and comes
+    /// back.
+    pub fn announce_discoveries(&mut self) {
+        self.announce_enabled = true;
+    }
+
+    /// Print the discovery line for a new identity, once.
+    ///
+    /// The set of announced IDs is bounded by the cache capacity. It
+    /// starts again when it reaches the cap, so a long run with heavy
+    /// churn cannot grow it without a bound.
+    fn announce(&mut self, id: &DeviceId) {
+        if !self.announce_enabled {
+            return;
+        }
+        let short = id.short();
+        if self.announced.len() >= self.cap {
+            self.announced.clear();
+        }
+        if self.announced.insert(short.clone()) {
+            eprintln!("discovered: {short}");
         }
     }
 
@@ -85,6 +123,7 @@ impl DiscoveryCache {
             if self.entries.len() >= self.cap {
                 self.evict_oldest();
             }
+            self.announce(&point.device_id);
             self.entries.insert(key, point);
         }
     }
@@ -92,7 +131,9 @@ impl DiscoveryCache {
     /// Drop every entry and every tuple, and keep the configuration.
     ///
     /// A backend calls this when a new browse session replaces the old
-    /// one and the daemon has replayed the services it still knows.
+    /// one and the daemon has replayed the services it still knows. The
+    /// announce state survives, so a peer that stays visible across the
+    /// session change does not produce a second discovery line.
     pub fn clear(&mut self) {
         self.entries.clear();
         self.tuple_counts.clear();
@@ -503,10 +544,17 @@ pub fn register(
 ///
 /// Returns a [`BrowseHandle`] that keeps the browse alive. Drop the handle
 /// to stop the thread.
+///
+/// The cache prints one `discovered: <short id>` line on stderr for each
+/// new identity. Only the continuous browse announces; a one-shot browse
+/// stays silent.
 pub fn browse_continuous(
     device_id: &DeviceId,
     cache: std::sync::Arc<std::sync::Mutex<DiscoveryCache>>,
 ) -> Result<BrowseHandle, TransportError> {
+    if let Ok(mut c) = cache.lock() {
+        c.announce_discoveries();
+    }
     #[cfg(target_os = "linux")]
     {
         avahi::browse_continuous(device_id, cache)
