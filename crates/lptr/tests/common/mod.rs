@@ -255,15 +255,22 @@ impl Drop for ServiceProcess {
 
 /// Resolve the headscale test binary path.
 ///
-/// Checks `HEADSCALE_PATH` first. Falls back to `$HOME` with a fixed
-/// relative path. Returns `None` when the binary is absent.
+/// The lookup reads `HEADSCALE_PATH` first. It then falls back to
+/// `$HOME/.cache/looptier-test/net-env/headscale`.
+///
+/// The function panics when the binary is absent. Every test host
+/// carries the fixture, so an absent binary is a broken host. A skip
+/// would hide the overlay tests and turn a broken host into a green
+/// run.
 #[allow(dead_code)]
-pub fn headscale_bin() -> Option<std::path::PathBuf> {
+pub fn headscale_bin() -> std::path::PathBuf {
+    let mut checked: Vec<String> = Vec::new();
     if let Ok(p) = std::env::var("HEADSCALE_PATH") {
         let path = std::path::PathBuf::from(p);
         if path.exists() {
-            return Some(path);
+            return path;
         }
+        checked.push(format!("HEADSCALE_PATH={}", path.display()));
     }
     if let Ok(home) = std::env::var("HOME") {
         let path = std::path::PathBuf::from(home)
@@ -272,10 +279,16 @@ pub fn headscale_bin() -> Option<std::path::PathBuf> {
             .join("net-env")
             .join("headscale");
         if path.exists() {
-            return Some(path);
+            return path;
         }
+        checked.push(path.display().to_string());
     }
-    None
+    panic!(
+        "the headscale test fixture is absent. Set HEADSCALE_PATH to \
+         the binary, or install it at \
+         $HOME/.cache/looptier-test/net-env/headscale. Checked: {}",
+        checked.join(", ")
+    );
 }
 
 /// One IPv4 address of a host interface.

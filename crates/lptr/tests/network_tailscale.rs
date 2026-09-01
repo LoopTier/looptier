@@ -49,13 +49,7 @@ fn control_server_host(url: &str) -> String {
 /// prints no tailnet line and the tailnet assertion fails.
 #[test]
 fn add_join() {
-    let hs_bin = match common::headscale_bin() {
-        Some(p) => p,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
-        }
-    };
+    let hs_bin = common::headscale_bin();
     let before_tun = count_tun_devices();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "testuser");
@@ -142,13 +136,7 @@ fn add_join() {
 /// restart and the show assertion fails.
 #[test]
 fn rejoin_and_errors() {
-    let hs_bin = match common::headscale_bin() {
-        Some(p) => p,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
-        }
-    };
+    let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "rejoinuser");
 

@@ -41,13 +41,7 @@ fn peer_rows(peers_out: &str) -> Vec<&str> {
 #[cfg(feature = "net-tailscale")]
 #[test]
 fn tailscale_peers() {
-    let hs_bin = match common::headscale_bin() {
-        Some(p) => p,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
-        }
-    };
+    let hs_bin = common::headscale_bin();
 
     let dir = tempfile::TempDir::new().unwrap();
     let hs = start_headscale(&hs_bin, dir.path());

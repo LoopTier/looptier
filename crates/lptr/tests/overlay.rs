@@ -34,9 +34,10 @@ struct HeadscaleFixture {
 impl HeadscaleFixture {
     /// Start a headscale server and create two pre-auth keys.
     ///
-    /// Returns `None` when the headscale binary is absent.
-    fn start() -> Option<Self> {
-        let hs_bin = common::headscale_bin()?;
+    /// Panics when the headscale binary is absent. See
+    /// [`common::headscale_bin`] for the lookup rule.
+    fn start() -> Self {
+        let hs_bin = common::headscale_bin();
 
         let dir = tempfile::TempDir::new().unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -96,13 +97,13 @@ impl HeadscaleFixture {
         let key1 = create_key(&hs_bin, cfg);
         let key2 = create_key(&hs_bin, cfg);
 
-        Some(HeadscaleFixture {
+        HeadscaleFixture {
             child,
             url,
             key1,
             key2,
             _dir: dir,
-        })
+        }
     }
 }
 
@@ -172,13 +173,7 @@ fn join_tailnet(tmp1: &std::path::Path, tmp2: &std::path::Path, url: &str, key1:
 /// Two services on one tailnet: verify overlay discover and show.
 #[test]
 fn overlay_discover_and_show() {
-    let hs = match HeadscaleFixture::start() {
-        Some(h) => h,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
-        }
-    };
+    let hs = HeadscaleFixture::start();
 
     let tmp1 = tempfile::TempDir::new().unwrap();
     let tmp2 = tempfile::TempDir::new().unwrap();
@@ -259,13 +254,7 @@ fn overlay_discover_and_show() {
 /// complete the card verification, then ping the paired device.
 #[test]
 fn pair_ping_fixture_tailnet() {
-    let hs = match HeadscaleFixture::start() {
-        Some(h) => h,
-        None => {
-            eprintln!("headscale binary absent; skip");
-            return;
-        }
-    };
+    let hs = HeadscaleFixture::start();
 
     let tmp_a = tempfile::TempDir::new().unwrap();
     let tmp_b = tempfile::TempDir::new().unwrap();
