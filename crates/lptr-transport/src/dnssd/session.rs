@@ -55,6 +55,70 @@ pub(crate) enum BrowseEvent {
     },
 }
 
+/// A browse event with the time when the callback created it.
+///
+/// The one-shot browse ends at a deadline. The event loop thread outlives
+/// that deadline by one poll step, so the channel can still receive an
+/// event that belongs to no browse window. The stamp separates the two.
+#[derive(Debug)]
+pub(crate) struct StampedEvent {
+    /// The time when the callback created the event.
+    pub(crate) at: Instant,
+    /// The event.
+    pub(crate) event: BrowseEvent,
+}
+
+impl StampedEvent {
+    /// Stamp one event with the current time.
+    pub(crate) fn now(event: BrowseEvent) -> Self {
+        Self {
+            at: Instant::now(),
+            event,
+        }
+    }
+}
+
+/// What the one-shot browse did with one event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OnceOutcome {
+    /// The cache took the event.
+    Applied,
+    /// The callback created the event at or after the deadline. The
+    /// browse window is over, so the cache drops it.
+    Late,
+    /// The event carries no peer for a one-shot browse.
+    Ignored,
+}
+
+/// Apply one event of the one-shot browse to its cache.
+///
+/// The deadline is authoritative: the caller returns its result at the
+/// deadline, so an event that the callback created at or after that time
+/// belongs to no browse window.
+///
+/// The one-shot browse uses no tuple counting. Its cache lives only for
+/// the browse window.
+pub(crate) fn apply_once_event(
+    cache: &mut DiscoveryCache,
+    stamped: StampedEvent,
+    deadline: Instant,
+) -> OnceOutcome {
+    if stamped.at >= deadline {
+        return OnceOutcome::Late;
+    }
+    match stamped.event {
+        BrowseEvent::Found { point, .. } => {
+            cache.insert(point);
+            OnceOutcome::Applied
+        }
+        BrowseEvent::Removed { short_id, .. } => {
+            cache.remove_by_short_id(&short_id);
+            OnceOutcome::Applied
+        }
+        BrowseEvent::AddFailed { .. } | BrowseEvent::SessionFailed { .. } => OnceOutcome::Ignored,
+    }
+}
+
 /// The failed adds that the browse already reported.
 ///
 /// One line per service is enough for the operator. A peer that fails
@@ -470,6 +534,51 @@ mod tests {
         assert!(
             cache.lock().expect("lock").contains(&stale),
             "an overflowed record must evict no peer"
+        );
+    }
+
+    /// The one-shot browse drops an event that the callback created at
+    /// or after the deadline.
+    ///
+    /// Falsification: drop the deadline check in `apply_once_event`. The
+    /// late event then enters the cache and the assertion goes red.
+    #[test]
+    fn the_one_shot_browse_drops_a_late_event() {
+        let peer = make_device_id(31);
+        let late_peer = make_device_id(32);
+        let mut cache = DiscoveryCache::new();
+        let deadline = Instant::now() + Duration::from_secs(1);
+
+        let in_time = StampedEvent {
+            at: deadline - Duration::from_millis(1),
+            event: BrowseEvent::Found {
+                point: make_point(&peer),
+                interface: 2,
+            },
+        };
+        assert_eq!(
+            apply_once_event(&mut cache, in_time, deadline),
+            OnceOutcome::Applied,
+            "an event of the browse window must reach the cache"
+        );
+
+        let late = StampedEvent {
+            at: deadline,
+            event: BrowseEvent::Found {
+                point: make_point(&late_peer),
+                interface: 2,
+            },
+        };
+        assert_eq!(
+            apply_once_event(&mut cache, late, deadline),
+            OnceOutcome::Late,
+            "an event of the deadline must not reach the cache"
+        );
+
+        assert!(cache.contains(&peer), "the peer of the window must stay");
+        assert!(
+            !cache.contains(&late_peer),
+            "the late peer must not enter the cache"
         );
     }
 }

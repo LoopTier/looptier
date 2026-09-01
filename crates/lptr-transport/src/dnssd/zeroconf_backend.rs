@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 use zeroconf::prelude::*;
 use zeroconf::{MdnsBrowser, MdnsService, ServiceType, TxtRecord};
 
-use super::session::{BrowseErrorLog, BrowseEvent, SessionReplay, apply_session_event};
+use super::session::{
+    BrowseErrorLog, BrowseEvent, SessionReplay, StampedEvent, apply_once_event, apply_session_event,
+};
 use super::{
     DiscoveryCache, REGISTRATION_RETRY_MAX_SECS, RegistrationHandle, should_stop,
     sleep_until_or_stop,
@@ -121,7 +123,7 @@ pub(super) fn browse_once(
 ) -> Result<Vec<DiscoveredPoint>, TransportError> {
     let svc_type = service_type()?;
 
-    let (tx, rx) = mpsc::sync_channel::<BrowseEvent>(CACHE_CAP);
+    let (tx, rx) = mpsc::sync_channel::<StampedEvent>(CACHE_CAP);
     let own_full = own_id.full();
 
     let mut browser = MdnsBrowser::new(svc_type);
@@ -129,12 +131,17 @@ pub(super) fn browse_once(
     // The callback uses try_send. It runs on the event loop thread and on
     // the resolve worker threads of the zeroconf crate. A blocking send
     // would hold such a thread after this function dropped the receiver.
+    //
+    // The callback stamps every event with its creation time. The event
+    // loop thread outlives the deadline by one poll step, so the channel
+    // can still receive an event of a later moment. The drain drops such
+    // an event.
     browser.set_service_callback(Box::new(
         move |result: zeroconf::Result<zeroconf::BrowserEvent>,
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
             // A malformed record or the own device produces no event.
             if let Some(event) = to_session_event(result, &own_full) {
-                let _ = tx.try_send(event);
+                let _ = tx.try_send(StampedEvent::now(event));
             }
         },
     ));
@@ -169,18 +176,6 @@ pub(super) fn browse_once(
 
     let mut cache = DiscoveryCache::new();
 
-    // The one-shot browse uses no tuple counting; its cache lives only
-    // for the browse window.
-    let drain_event = |cache: &mut DiscoveryCache, event: BrowseEvent| match event {
-        BrowseEvent::Found { point, .. } => {
-            cache.insert(point);
-        }
-        BrowseEvent::Removed { short_id, .. } => {
-            cache.remove_by_short_id(&short_id);
-        }
-        BrowseEvent::AddFailed { .. } | BrowseEvent::SessionFailed { .. } => {}
-    };
-
     // Collect until the deadline. The deadline is authoritative.
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -188,15 +183,21 @@ pub(super) fn browse_once(
             break;
         }
         match rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
-            Ok(event) => drain_event(&mut cache, event),
+            Ok(stamped) => {
+                apply_once_event(&mut cache, stamped, deadline);
+            }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
 
-    // Final drain of the events that arrived before the deadline.
-    while let Ok(event) = rx.try_recv() {
-        drain_event(&mut cache, event);
+    // Final drain. The callback still runs after the deadline, and the
+    // resolve workers send from their own threads, so a late event can
+    // stand before an event of the window. The drain therefore reads
+    // every pending event and keeps the events of the window only. The
+    // channel capacity bounds the loop.
+    while let Ok(stamped) = rx.try_recv() {
+        apply_once_event(&mut cache, stamped, deadline);
     }
 
     Ok(cache.all())
