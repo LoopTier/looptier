@@ -1265,7 +1265,7 @@ fn handle_network_local(daemon: &Daemon) -> ServerMsg {
         interface_type: view.interface_type,
         interface_name: view.interface_name,
         local_ip: view.local_ip,
-        discovery_result: view.discovery_result,
+        discovered_count: view.discovered_count,
         permission_name: view.permission_name,
         settings_path: view.settings_path,
     };
@@ -1323,7 +1323,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 interface_type: view.interface_type,
                 interface_name: view.interface_name,
                 local_ip: view.local_ip,
-                discovery_result: view.discovery_result,
+                discovered_count: view.discovered_count,
                 permission_name: view.permission_name,
                 settings_path: view.settings_path,
             })
@@ -1434,7 +1434,7 @@ async fn handle_network_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 interface_type: None,
                 interface_name: None,
                 local_ip: None,
-                discovery_result: None,
+                discovered_count: None,
                 permission_name: None,
                 settings_path: None,
             })

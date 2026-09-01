@@ -18,8 +18,12 @@ pub struct LocalView {
     pub interface_name: Option<String>,
     /// The local IP address.
     pub local_ip: Option<String>,
-    /// The discovery result text.
-    pub discovery_result: Option<String>,
+    /// The number of Points that discovery found nearby.
+    ///
+    /// `None` means the view carries no discovery result, for example
+    /// when no interface is usable. The client renders the count in the
+    /// user's language.
+    pub discovered_count: Option<u64>,
     /// The permission name (macOS only, when state is PermissionOff).
     pub permission_name: Option<String>,
     /// The system settings path (macOS only).
@@ -39,9 +43,9 @@ pub fn primary_ip() -> Option<String> {
 ///
 /// This function inspects the system network state and returns exactly
 /// one of the five states. The `discovered_count` parameter is the
-/// number of Points visible in the daemon's discovery cache. When
-/// zero the text says "no Point nearby"; when nonzero it shows the
-/// count.
+/// number of Points visible in the daemon's discovery cache. The view
+/// carries the number itself, so the client can render the line in the
+/// user's language.
 pub fn local_view(discovered_count: usize) -> LocalView {
     // Attempt to find the primary interface.
     if let Some(ip) = primary_ip() {
@@ -51,17 +55,12 @@ pub fn local_view(discovered_count: usize) -> LocalView {
             Some("Ethernet") => NetworkState::Ethernet,
             _ => NetworkState::NoPointNearby,
         };
-        let discovery_text = if discovered_count == 0 {
-            "no Point nearby".to_string()
-        } else {
-            format!("{discovered_count} Point(s) nearby")
-        };
         LocalView {
             state,
             interface_type: iface_type,
             interface_name: iface_name,
             local_ip: Some(ip),
-            discovery_result: Some(discovery_text),
+            discovered_count: Some(discovered_count as u64),
             permission_name: None,
             settings_path: None,
         }
@@ -73,7 +72,7 @@ pub fn local_view(discovered_count: usize) -> LocalView {
             interface_type: None,
             interface_name: None,
             local_ip: None,
-            discovery_result: None,
+            discovered_count: None,
             permission_name: None,
             settings_path: None,
         }

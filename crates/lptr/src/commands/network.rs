@@ -34,8 +34,15 @@ pub fn print_network_local(cat: &Catalog, result: &NetworkLocalResult) {
     if let Some(ref ip) = result.local_ip {
         println!("{}: {}", cat.get("label-local-ip"), ip);
     }
-    if let Some(ref disc) = result.discovery_result {
-        println!("{}: {}", cat.get("label-discovery"), disc);
+    if let Some(count) = result.discovered_count {
+        // The daemon sends the number. The client renders the line in
+        // the user's language.
+        let text = if count == 0 {
+            cat.get("msg-discovery-no-point")
+        } else {
+            cat.getn1("msg-discovery-points-nearby", "count", count as i64)
+        };
+        println!("{}: {text}", cat.get("label-discovery"));
     }
     if let Some(ref perm) = result.permission_name {
         println!("{}: {}", cat.get("label-permission"), perm);

@@ -741,9 +741,12 @@ pub struct NetworkLocalResult {
     /// The local IP address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_ip: Option<String>,
-    /// The discovery result text.
+    /// The number of Points that discovery found nearby.
+    ///
+    /// Absent when the view carries no discovery result. The client
+    /// renders the count in the user's language.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub discovery_result: Option<String>,
+    pub discovered_count: Option<u64>,
     /// The permission name (macOS, when state is "permission-off").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_name: Option<String>,

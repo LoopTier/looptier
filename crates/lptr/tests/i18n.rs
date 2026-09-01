@@ -338,21 +338,13 @@ fn no_dead_keys_in_en_catalog() {
     let catalog = en_catalog_keys();
     let source = source_key_references();
 
-    // Allow-list: keys built at runtime or reserved for a pending
-    // translation pass. Each entry names the construction site or
-    // the reservation reason.
-    let mut allowed: std::collections::HashSet<String> = (0..64)
+    // Allow-list: keys built at runtime. Each entry names the
+    // construction site.
+    let allowed: std::collections::HashSet<String> = (0..64)
         // emoji-00..emoji-63: format!("emoji-{index:02}") in
         // Catalog::emoji_name (i18n.rs:443).
         .map(|i| format!("emoji-{i:02}"))
         .collect();
-    // msg-discovery-no-point and msg-discovery-points-nearby: added
-    // for the discovery field translation pass (pending). The
-    // production code in local_status.rs uses the English text
-    // directly until the IPC carries a structured count.
-    allowed.insert("msg-discovery-no-point".to_string());
-    allowed.insert("msg-discovery-points-nearby".to_string());
-
     let mut dead: Vec<&str> = catalog
         .iter()
         .filter(|k| !source.contains(k.as_str()))

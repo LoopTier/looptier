@@ -388,10 +388,28 @@ fn found_points_branch() {
         .output()
         .expect("command must run");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    // The discovery line must show at least one Point.
-    let lower = stdout.to_lowercase();
+    // Read the count from the discovery line. The zero text says "no
+    // Point nearby" and carries no number, so a zero report fails here.
+    let count = discovered_count(&stdout);
     assert!(
-        lower.contains("point(s) nearby") || lower.contains("point nearby"),
-        "with a second service the discovery must mention a Point: {stdout}"
+        count >= 1,
+        "with a second service the discovery must count at least one Point: {stdout}"
     );
+}
+
+/// Read the Point count from the discovery line of `network local`.
+///
+/// Returns zero when the line is absent or carries no number.
+fn discovered_count(stdout: &str) -> u32 {
+    stdout
+        .lines()
+        .find_map(|line| {
+            let value = line.split_once(": ")?.1.trim();
+            let (number, rest) = value.split_once(' ')?;
+            if !rest.contains("nearby") {
+                return None;
+            }
+            number.parse::<u32>().ok()
+        })
+        .unwrap_or(0)
 }
