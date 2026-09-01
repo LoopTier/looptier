@@ -212,8 +212,12 @@ impl BonjourResolveContext {
     }
 }
 
+// SAFETY: the context moves from the browse callback to one worker thread,
+// and only that thread reads it afterwards. Every field is `Send` at that
+// moment: `resolved_txt` is `None` until the worker fills it, and the
+// `TxtRecord` it then holds never leaves that thread. The context needs no
+// `Sync` impl, because no two threads ever share a reference to it.
 unsafe impl Send for BonjourResolveContext {}
-unsafe impl Sync for BonjourResolveContext {}
 
 /// Build the error of a failed browse add.
 ///
