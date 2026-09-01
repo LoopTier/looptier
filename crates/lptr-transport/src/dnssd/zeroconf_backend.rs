@@ -320,7 +320,8 @@ fn browse_continuous_loop(
 }
 
 /// One browse session. Returns when the Bonjour event loop reports an
-/// error or the stop flag is set.
+/// error, when the callback reports a dead session, or when the stop
+/// flag is set. A failed add keeps the session.
 ///
 /// `replaces_session` marks a session that follows an earlier one. Such a
 /// session prunes the cache once, [`SESSION_REPLAY_GRACE_SECS`] after its
