@@ -17,6 +17,14 @@ use tokio::time::Duration;
 /// walk of several 3-second connects plus a 10-second handshake.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 60;
 
+/// Read deadline for one message of the pairing stream, in seconds.
+///
+/// The value comes from the pending window (120 seconds) plus the
+/// verification window (30 seconds) plus a margin. The service-side
+/// windows stay the primary guards. This deadline only stops a client
+/// that waits forever on a service that never answers.
+pub const PAIR_STREAM_READ_TIMEOUT_SECS: u64 = 180;
+
 /// Errors from the IPC client.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -170,11 +178,9 @@ pub async fn call_with_input(
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
-    // Read messages until we get the first update (cards) or a final.
-    let msg: ServerMsg = read_msg(&mut reader).await.map_err(|e| match e {
-        CodecError::ConnectionClosed => ClientError::LostConnection,
-        other => ClientError::Protocol(other.to_string()),
-    })?;
+    // Read the first update (cards) or the final. The wait carries the
+    // pairing stream deadline.
+    let msg: ServerMsg = read_bounded(&mut reader).await?;
 
     match msg {
         ServerMsg::Update { body } => Ok((Some(body), None)),
@@ -203,11 +209,8 @@ pub async fn send_input_and_read_final(
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
-    // Read the final.
-    let msg: ServerMsg = read_msg(reader).await.map_err(|e| match e {
-        CodecError::ConnectionClosed => ClientError::LostConnection,
-        other => ClientError::Protocol(other.to_string()),
-    })?;
+    // Read the final. The wait carries the pairing stream deadline.
+    let msg: ServerMsg = read_bounded(reader).await?;
 
     match msg {
         ServerMsg::Final {
@@ -255,18 +258,49 @@ pub async fn send_request(
 }
 
 /// Read one server message from an open connection.
+///
+/// The wait is bounded by [`PAIR_STREAM_READ_TIMEOUT_SECS`]. A service
+/// that holds the connection open and never answers produces
+/// [`ClientError::NoReply`].
 pub async fn read_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<ServerMsg, ClientError> {
-    read_msg(reader).await.map_err(|e| match e {
-        CodecError::ConnectionClosed => ClientError::LostConnection,
-        other => ClientError::Protocol(other.to_string()),
-    })
+    read_bounded(reader).await
+}
+
+/// Read one server message with the pairing stream deadline.
+async fn read_bounded(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+) -> Result<ServerMsg, ClientError> {
+    let deadline = Duration::from_secs(PAIR_STREAM_READ_TIMEOUT_SECS);
+    match tokio::time::timeout(deadline, read_msg(reader)).await {
+        Ok(result) => result.map_err(|e| match e {
+            CodecError::ConnectionClosed => ClientError::LostConnection,
+            other => ClientError::Protocol(other.to_string()),
+        }),
+        Err(_) => Err(ClientError::NoReply(PAIR_STREAM_READ_TIMEOUT_SECS)),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pairing stream deadline must stay at or above the sum of the
+    /// two service-side windows. A shorter deadline would cut a
+    /// legitimate pairing flow before the service closes it.
+    ///
+    /// Falsification: set `PAIR_STREAM_READ_TIMEOUT_SECS` to 120 -> RED.
+    #[test]
+    fn pair_stream_deadline_covers_the_service_windows() {
+        let windows = lptr_trust::pairing::PENDING_WINDOW_SECS
+            + lptr_trust::pairing::VERIFICATION_WINDOW_SECS;
+        assert!(
+            PAIR_STREAM_READ_TIMEOUT_SECS >= windows,
+            "the pairing stream deadline ({PAIR_STREAM_READ_TIMEOUT_SECS} s) must cover \
+             the pending window plus the verification window ({windows} s)"
+        );
+    }
 
     /// The simple call deadline must stay above the network join
     /// deadline. A join is the longest legitimate service-side wait of
