@@ -112,7 +112,8 @@ pub(super) fn browse_once(
                 Ok(zeroconf::BrowserEvent::Add(discovery)) => {
                     match parse_discovery(&discovery, &own_full) {
                         Some(point) => {
-                            let _ = tx.try_send(BrowseEvent::Found(point, 0));
+                            let iface = *discovery.interface_index();
+                            let _ = tx.try_send(BrowseEvent::Found(point, iface));
                         }
                         None => {
                             // Malformed or own device: silently discard.
@@ -371,12 +372,13 @@ fn browse_continuous_inner(
               _context: Option<Arc<dyn std::any::Any + Send + Sync>>| {
             match result {
                 Ok(zeroconf::BrowserEvent::Add(discovery)) => {
+                    // The interface index comes from the browse add. The
+                    // removal event of the same service carries the same
+                    // index, so the tuple of the add matches the tuple of
+                    // the removal.
+                    let iface = *discovery.interface_index();
                     if let Some(point) = parse_discovery(&discovery, &own_full_clone) {
-                        // Bonjour does not expose a per-add interface
-                        // index through ServiceDiscovery. Use the
-                        // resolve callback's interface_index (already
-                        // part of the resolved address family).
-                        let _ = tx.try_send(BrowseEvent::Found(point, 0));
+                        let _ = tx.try_send(BrowseEvent::Found(point, iface));
                     }
                 }
                 Ok(zeroconf::BrowserEvent::Remove(removal)) => {
