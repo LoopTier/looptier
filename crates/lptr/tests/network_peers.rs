@@ -1,13 +1,21 @@
-//! CLI test for `lptr network peers` with two services on one tailnet.
+//! CLI tests for `lptr network peers` and error flows for
+//! `lptr network show` and `lptr network peers`.
+
+#![cfg(feature = "net-tailscale")]
 
 mod common;
 
 use common::{ServiceProcess, lptr_cmd};
 use std::process::{Command, Stdio};
 
-/// Two services on one headscale tailnet can see each other as peers.
+/// Two services on one headscale tailnet can see each other through
+/// `network peers` (not `network show`). The output contains the
+/// peer name, address, and a presence hint.
+///
+/// Falsification: route `network peers` to `network show` -> the
+/// output format changes and the assertion fails.
 #[test]
-fn two_services_see_each_other_as_peers() {
+fn both_types() {
     let hs_bin = match common::headscale_bin() {
         Some(p) => p,
         None => {
@@ -75,18 +83,83 @@ fn two_services_see_each_other_as_peers() {
 
     std::thread::sleep(std::time::Duration::from_secs(5));
 
-    let show = lptr_cmd(tmp1.path())
-        .args(["network", "show", "ts-peer-1"])
+    // Run `network peers` (NOT `network show`).
+    let peers = lptr_cmd(tmp1.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "ts-peer-1"])
         .timeout(std::time::Duration::from_secs(10))
         .output()
         .unwrap();
-    let show_out = String::from_utf8_lossy(&show.stdout);
     assert!(
-        show_out.contains("joined") || show_out.contains("100.64"),
-        "network show must have joined or an IP: {show_out}"
+        peers.status.success(),
+        "network peers must succeed: {}",
+        String::from_utf8_lossy(&peers.stderr)
     );
+    let peers_out = String::from_utf8_lossy(&peers.stdout);
+    // Must contain the other peer's hostname.
+    assert!(
+        peers_out.contains("peer2"),
+        "peers must list the other host: {peers_out}"
+    );
+    // Must contain an overlay address.
+    assert!(
+        peers_out.contains("100.64"),
+        "peers must show an overlay address: {peers_out}"
+    );
+    // Must contain a presence hint.
+    assert!(
+        peers_out.contains("online") || peers_out.contains("offline"),
+        "peers must show a presence hint: {peers_out}"
+    );
+    // The output must not contain the word "Point".
+    assert!(
+        !peers_out.to_lowercase().contains("point"),
+        "peers output must not mention Point: {peers_out}"
+    );
+
     let _ = hs_child.kill();
     let _ = hs_child.wait();
+}
+
+/// Error flows for `network show` and `network peers`:
+/// - Unknown name returns a known-IDs error.
+/// - `network peers local` returns a "discover" pointer.
+///
+/// Falsification: accept "local" in the peers handler -> the error
+/// message does not appear and the assertion fails.
+#[test]
+fn errors() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+
+    // Unknown name.
+    let show_nope = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "show", "nope"])
+        .output()
+        .unwrap();
+    assert!(!show_nope.status.success(), "show nope must fail");
+    let show_err = String::from_utf8_lossy(&show_nope.stderr);
+    assert!(
+        show_err.contains("nope") || show_err.contains("unknown"),
+        "show error must name the unknown network: {show_err}"
+    );
+
+    // peers local is rejected.
+    let peers_local = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "peers", "local"])
+        .output()
+        .unwrap();
+    assert!(
+        !peers_local.status.success(),
+        "network peers local must fail"
+    );
+    let peers_err = String::from_utf8_lossy(&peers_local.stderr);
+    assert!(
+        peers_err.contains("discover") || peers_err.contains("local"),
+        "the peers-local error must point to discover: {peers_err}"
+    );
 }
 
 // -- Fixture helpers -------------------------------------------------------
@@ -164,7 +237,7 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
         ])
         .output()
         .unwrap();
-    assert!(o.status.success());
+    assert!(o.status.success(), "create key failed");
     String::from_utf8_lossy(&o.stdout)
         .lines()
         .last()

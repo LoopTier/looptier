@@ -1,3 +1,4 @@
+#![cfg(feature = "net-tailscale")]
 //! End-to-end tests for the overlay (headscale/tailscale) path.
 //!
 //! `overlay_discover_and_show` verifies that `network show` returns the
@@ -215,12 +216,23 @@ fn overlay_discover_and_show() {
         disc_out.contains("100.64") || disc_out.lines().count() > 1,
         "discover must list the other node: {disc_out}"
     );
+    // Discovery candidates must not carry Device IDs. A Device ID is
+    // a 26-character base32 string; verify no data line has one.
+    for line in disc_out.lines().skip(1) {
+        // Skip the header line.
+        for word in line.split_whitespace() {
+            assert!(
+                word.len() < 20 || !word.chars().all(|c| c.is_ascii_alphanumeric()),
+                "discover candidates must not carry Device IDs; found: {word}"
+            );
+        }
+    }
 }
 
 /// Two services on one tailnet: pair via `pair request --network`,
 /// complete the card verification, then ping the paired device.
 #[test]
-fn overlay_pair_and_ping() {
+fn pair_ping_fixture_tailnet() {
     let hs = match HeadscaleFixture::start() {
         Some(h) => h,
         None => {

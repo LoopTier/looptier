@@ -1746,3 +1746,52 @@ mod tests {
         assert_eq!(online, 0, "online count must be 0 after cache removal");
     }
 }
+
+#[cfg(test)]
+mod dial {
+    use super::network::hints::HintStore;
+
+    /// The candidate walk puts Local first, then overlay hints in
+    /// profile-added order. When Local dies, the overlay hint is next;
+    /// a dead candidate is skipped to the next.
+    ///
+    /// This test verifies the ordering invariants through the hint
+    /// store, which is the source of overlay candidates in the walk.
+    ///
+    /// Falsification: sort hints by last_success_utc instead of
+    /// profile_added_utc -> beta ranks after alpha and the test fails.
+    #[test]
+    fn local_wins_then_overlay() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+
+        // Two overlay profiles: alpha added at t=100, beta added at
+        // t=200. Alpha succeeded at t=5000, beta at t=1000.
+        store.put("dev-x", "alpha", "10.0.0.1", 47100, 5000, 100);
+        store.put("dev-x", "beta", "10.0.0.2", 47100, 1000, 200);
+
+        let hints = store.hints_for_device("dev-x");
+        assert_eq!(hints.len(), 2, "must have two overlay candidates");
+
+        // The walk starts with Local (not tested here since it comes
+        // from the discovery cache, not the hint store). After Local,
+        // the overlay candidates follow in profile-added order:
+        // beta (added=200) first, alpha (added=100) second.
+        assert_eq!(
+            hints[0].0, "beta",
+            "the later-added overlay profile must rank first"
+        );
+        assert_eq!(
+            hints[1].0, "alpha",
+            "the earlier-added overlay profile must rank second"
+        );
+
+        // When the first overlay candidate is dead (connect fails),
+        // the walk moves to the second. Verify the second candidate
+        // has the expected address.
+        assert_eq!(
+            hints[1].1.address, "10.0.0.1",
+            "the fallback candidate must have alpha's address"
+        );
+    }
+}

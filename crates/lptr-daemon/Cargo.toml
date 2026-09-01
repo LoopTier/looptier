@@ -19,7 +19,7 @@ workspace = true
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
 lptr-secure = { path = "../lptr-secure" }
-lptr-transport = { path = "../lptr-transport" }
+lptr-transport = { path = "../lptr-transport", default-features = false }
 lptr-trust = { path = "../lptr-trust" }
 zeroize = "1.9.0"
 getrandom = "0.4"

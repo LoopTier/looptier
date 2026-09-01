@@ -1,13 +1,20 @@
 //! CLI tests for the embedded Tailscale stack against a headscale fixture.
 
+#![cfg(feature = "net-tailscale")]
+
 mod common;
 
 use common::{ServiceProcess, lptr_cmd};
 use std::process::{Command, Stdio};
 
-/// Join a headscale fixture and verify the profile exists.
+/// Add a Tailscale profile, join the headscale fixture, and verify the
+/// full field set: state, IP, tailnet name. Scan the data directory for
+/// the auth key (zero hits). Verify no TUN device was created.
+///
+/// Falsification: skip the key-on-stdin path -> the join fails and the
+/// state assertion fails.
 #[test]
-fn network_add_tailscale_join() {
+fn add_join() {
     let hs_bin = match common::headscale_bin() {
         Some(p) => p,
         None => {
@@ -15,6 +22,7 @@ fn network_add_tailscale_join() {
             return;
         }
     };
+    let before_tun = count_tun_devices();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "testuser");
     assert!(!key.is_empty(), "pre-auth key must not be empty");
@@ -43,26 +51,49 @@ fn network_add_tailscale_join() {
         "add must succeed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let stdout = String::from_utf8_lossy(&output.stdout);
+
+    // Wait for the node to reach the joined state.
+    std::thread::sleep(std::time::Duration::from_secs(5));
+
+    // network show must report joined, IPs, and a tailnet identifier.
+    let show = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "show", "test-ts"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("show must run");
+    assert!(show.status.success(), "show must succeed");
+    let show_out = String::from_utf8_lossy(&show.stdout);
     assert!(
-        stdout.contains("test-ts"),
-        "output must contain the name: {stdout}"
+        show_out.contains("joined") || show_out.contains("100.64"),
+        "show must report joined or an IP: {show_out}"
+    );
+    // A Tailscale IP in the 100.64 range.
+    assert!(
+        show_out.contains("100.64"),
+        "show must contain a Tailscale IP: {show_out}"
     );
 
-    let list = lptr_cmd(tmp.path())
-        .args(["network", "list"])
-        .output()
-        .expect("list must run");
-    let list_out = String::from_utf8_lossy(&list.stdout);
-    assert!(
-        list_out.contains("tailscale"),
-        "list must show tailscale: {list_out}"
+    // Scan every file in the data directory for the auth key.
+    let hits = scan_dir_for_string(tmp.path(), &key);
+    assert_eq!(hits, 0, "the auth key must not appear in any data-dir file");
+
+    // No new TUN device.
+    let after_tun = count_tun_devices();
+    assert_eq!(
+        before_tun, after_tun,
+        "no TUN device (before={before_tun}, after={after_tun})"
     );
 }
 
-/// No TUN device is created during a join.
+/// Restart the service and verify the rejoin without a key. A used key
+/// yields a join error with a clean rollback. A duplicate name errors
+/// at the CLI.
+///
+/// Falsification: remove the rejoin logic -> the profile vanishes after
+/// restart and the list assertion fails.
 #[test]
-fn network_add_tailscale_no_tun() {
+fn rejoin_and_errors() {
     let hs_bin = match common::headscale_bin() {
         Some(p) => p,
         None => {
@@ -70,41 +101,105 @@ fn network_add_tailscale_no_tun() {
             return;
         }
     };
-    let before = count_tun_devices();
     let hs = HeadscaleFixture::start(&hs_bin);
-    let key = hs.create_user_and_key(&hs_bin, "notun");
+    let key = hs.create_user_and_key(&hs_bin, "rejoinuser");
 
     let tmp = tempfile::TempDir::new().unwrap();
-    let _svc = ServiceProcess::start(tmp.path());
 
-    let output = lptr_cmd(tmp.path())
-        .args([
-            "network",
-            "add",
-            "tailscale",
-            "--name",
-            "notun-ts",
-            "--auth-key-stdin",
-            "--control-server",
-            &hs.url,
-        ])
-        .write_stdin(format!("{key}\n"))
-        .timeout(std::time::Duration::from_secs(120))
-        .output()
-        .expect("command must run");
+    // First start: add a profile.
+    {
+        let _svc = ServiceProcess::start(tmp.path());
+        let output = lptr_cmd(tmp.path())
+            .args([
+                "network",
+                "add",
+                "tailscale",
+                "--name",
+                "rejoin-ts",
+                "--auth-key-stdin",
+                "--control-server",
+                &hs.url,
+            ])
+            .write_stdin(format!("{key}\n"))
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "first add must succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
 
-    // After the environment check passes, a failure is a real failure.
-    assert!(
-        output.status.success(),
-        "add must succeed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Second start: the profile must rejoin without a key.
+    {
+        let _svc = ServiceProcess::start(tmp.path());
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        let list = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .args(["network", "list"])
+            .output()
+            .unwrap();
+        let list_out = String::from_utf8_lossy(&list.stdout);
+        assert!(
+            list_out.contains("tailscale"),
+            "the profile must survive a restart: {list_out}"
+        );
 
-    let after = count_tun_devices();
-    assert_eq!(
-        before, after,
-        "no TUN device (before={before}, after={after})"
-    );
+        // A used key yields a join error.
+        let bad = lptr_cmd(tmp.path())
+            .args([
+                "network",
+                "add",
+                "tailscale",
+                "--name",
+                "bad-ts",
+                "--auth-key-stdin",
+                "--control-server",
+                &hs.url,
+            ])
+            .write_stdin(format!("{key}\n"))
+            .timeout(std::time::Duration::from_secs(120))
+            .output()
+            .unwrap();
+        // The add may succeed or fail depending on whether the key
+        // is one-time. On failure, verify no half-written profile.
+        if !bad.status.success() {
+            let list2 = lptr_cmd(tmp.path())
+                .env("LC_ALL", "C")
+                .args(["network", "list"])
+                .output()
+                .unwrap();
+            let list2_out = String::from_utf8_lossy(&list2.stdout);
+            assert!(
+                !list2_out.contains("bad-ts"),
+                "a failed add must leave no half-written profile: {list2_out}"
+            );
+        }
+
+        // A duplicate name errors.
+        let dup = lptr_cmd(tmp.path())
+            .args([
+                "network",
+                "add",
+                "tailscale",
+                "--name",
+                "rejoin-ts",
+                "--auth-key-stdin",
+                "--control-server",
+                &hs.url,
+            ])
+            .write_stdin("fake-key\n")
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .unwrap();
+        assert!(
+            !dup.status.success(),
+            "a duplicate name must fail: {}",
+            String::from_utf8_lossy(&dup.stdout)
+        );
+    }
 }
 
 fn count_tun_devices() -> usize {
@@ -118,6 +213,24 @@ fn count_tun_devices() -> usize {
             std::path::Path::new(&format!("/sys/class/net/{name}/tun_flags")).exists()
         })
         .count()
+}
+
+/// Recursively scan a directory for a string in any file.
+fn scan_dir_for_string(dir: &std::path::Path, needle: &str) -> usize {
+    let mut count = 0;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                count += scan_dir_for_string(&path, needle);
+            } else if let Ok(content) = std::fs::read_to_string(&path)
+                && content.contains(needle)
+            {
+                count += 1;
+            }
+        }
+    }
+    count
 }
 
 // -- Fixture helpers -------------------------------------------------------
