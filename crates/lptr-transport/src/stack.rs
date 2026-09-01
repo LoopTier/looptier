@@ -10,11 +10,17 @@ use std::net::IpAddr;
 /// A peer visible on the overlay network.
 ///
 /// Overlay peers carry no Device ID and must not appear as Points.
+///
+/// Invariant: the address is never empty. Every producer of this type
+/// drops a route that carries no address, so a consumer needs no
+/// second filter.
 #[derive(Debug, Clone)]
 pub struct OverlayPeer {
     /// The peer's hostname or display name.
     pub name: String,
     /// The overlay address.
+    ///
+    /// Never empty. See the type invariant.
     pub address: String,
     /// A presence hint word (e.g. "online", "offline").
     pub presence: String,

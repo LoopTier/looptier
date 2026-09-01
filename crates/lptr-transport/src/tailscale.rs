@@ -91,6 +91,49 @@ fn state_from_status(status: &serde_json::Value) -> StackState {
     }
 }
 
+/// Map the peer table of one status snapshot to overlay peer rows.
+///
+/// A peer without a tailnet address is no dial candidate, so it gets no
+/// row. That rule holds the `OverlayPeer` address invariant at the
+/// source.
+fn peers_from_status(status: &serde_json::Value) -> Vec<OverlayPeer> {
+    let peer_map = match status.get("Peer").and_then(|v| v.as_object()) {
+        Some(m) => m,
+        None => return Vec::new(),
+    };
+    peer_map
+        .values()
+        .filter_map(|peer| {
+            let address = peer
+                .get("TailscaleIPs")
+                .and_then(|v| v.as_array())
+                .and_then(|a| a.first())
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if address.is_empty() {
+                return None;
+            }
+            let name = peer
+                .get("HostName")
+                .and_then(|v| v.as_str())
+                .or_else(|| peer.get("DNSName").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .trim_end_matches('.')
+                .to_string();
+            let online = peer
+                .get("Online")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            Some(OverlayPeer {
+                name,
+                address,
+                presence: if online { "online" } else { "offline" }.to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Build the reason text for a failed backend state.
 ///
 /// The status carries a health list. An empty list means the node
@@ -315,42 +358,10 @@ impl NetworkStack for TailscaleNode {
     }
 
     fn peers_sync(&self) -> Vec<OverlayPeer> {
-        let json = match self.status_json() {
-            Some(j) => j,
-            None => return Vec::new(),
-        };
-        let peer_map = match json.get("Peer").and_then(|v| v.as_object()) {
-            Some(m) => m,
-            None => return Vec::new(),
-        };
-        peer_map
-            .values()
-            .map(|peer| {
-                let name = peer
-                    .get("HostName")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| peer.get("DNSName").and_then(|v| v.as_str()))
-                    .unwrap_or("")
-                    .trim_end_matches('.')
-                    .to_string();
-                let addr = peer
-                    .get("TailscaleIPs")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let online = peer
-                    .get("Online")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-                OverlayPeer {
-                    name,
-                    address: addr,
-                    presence: if online { "online" } else { "offline" }.to_string(),
-                }
-            })
-            .collect()
+        match self.status_json() {
+            Some(json) => peers_from_status(&json),
+            None => Vec::new(),
+        }
     }
 
     fn status_detail(&self) -> Option<serde_json::Value> {
@@ -531,7 +542,7 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 
 #[cfg(test)]
 mod tests {
-    use super::state_from_status;
+    use super::{peers_from_status, state_from_status};
     use crate::stack::StackState;
 
     /// Build a status fixture with one backend state.
@@ -619,5 +630,51 @@ mod tests {
             }
             other => panic!("a stopped node must report an error, got {other}"),
         }
+    }
+
+    /// A peer with a tailnet address becomes one row.
+    #[test]
+    fn a_peer_row_carries_the_status_data() {
+        let status = serde_json::json!({
+            "Peer": {
+                "key-one": {
+                    "HostName": "node-two",
+                    "TailscaleIPs": ["100.64.0.2"],
+                    "Online": true,
+                },
+            },
+        });
+        let rows = peers_from_status(&status);
+        assert_eq!(rows.len(), 1, "one peer must give one row: {rows:?}");
+        assert_eq!(rows[0].name, "node-two");
+        assert_eq!(rows[0].address, "100.64.0.2");
+        assert_eq!(rows[0].presence, "online");
+    }
+
+    /// A peer without a tailnet address is no dial candidate, so it
+    /// gets no row. This rule holds the OverlayPeer address invariant.
+    ///
+    /// Falsification: map an address-less peer to an empty address
+    /// again -> the row count rises and this assertion fails.
+    #[test]
+    fn a_peer_without_an_address_gets_no_row() {
+        let status = serde_json::json!({
+            "Peer": {
+                "key-one": { "HostName": "no-address", "Online": true },
+                "key-two": {
+                    "HostName": "node-two",
+                    "TailscaleIPs": ["100.64.0.2"],
+                    "Online": false,
+                },
+            },
+        });
+        let rows = peers_from_status(&status);
+        assert_eq!(rows.len(), 1, "only the addressed peer must stay: {rows:?}");
+        assert_eq!(rows[0].name, "node-two");
+        assert_eq!(rows[0].presence, "offline");
+        assert!(
+            rows.iter().all(|row| !row.address.is_empty()),
+            "no row may carry an empty address: {rows:?}"
+        );
     }
 }
