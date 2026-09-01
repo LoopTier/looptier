@@ -146,25 +146,88 @@ fn detect_interface_linux() -> (Option<String>, Option<String>) {
     (None, None)
 }
 
-#[cfg(target_os = "macos")]
-fn detect_interface_macos() -> (Option<String>, Option<String>) {
-    // On macOS, en0 is typically Wi-Fi, en* with link type ethernet are wired.
-    // A minimal heuristic: check if en0 is up and assume Wi-Fi.
-    use std::process::Command;
-    if let Ok(output) = Command::new("ifconfig").arg("en0").output() {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        if stdout.contains("status: active") {
-            return (Some("Wi-Fi".to_string()), Some("en0".to_string()));
+/// Read the interface type from the output of `ifconfig -v <name>`.
+///
+/// macOS prints a `type:` line for every interface, for example
+/// `type: Ethernet` or `type: Wi-Fi`. The function returns the type
+/// only for an active interface. It returns `None` when the interface
+/// is not active, when the output holds no type line, or when the type
+/// is neither Wi-Fi nor Ethernet.
+///
+/// The interface name gives no reliable type. A Mac with a built-in
+/// Ethernet port names that port `en0`, and names Wi-Fi `en1`. A Mac
+/// without an Ethernet port names Wi-Fi `en0`. The `type:` line is the
+/// system's own answer.
+///
+/// The function is pure. It takes the command output as text, so the
+/// unit tests run on every platform.
+pub fn parse_ifconfig_type(output: &str) -> Option<String> {
+    let mut active = false;
+    let mut kind: Option<&str> = None;
+    for line in output.lines() {
+        let line = line.trim();
+        if let Some(value) = line.strip_prefix("status:") {
+            active = value.trim() == "active";
+        } else if let Some(value) = line.strip_prefix("type:") {
+            kind = Some(value.trim());
         }
     }
-    // Check other en* interfaces for Ethernet.
-    for i in 1..=8 {
-        let name = format!("en{i}");
-        if let Ok(output) = Command::new("ifconfig").arg(&name).output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if stdout.contains("status: active") {
-                return (Some("Ethernet".to_string()), Some(name));
-            }
+    if !active {
+        return None;
+    }
+    match kind {
+        Some("Wi-Fi") => Some("Wi-Fi".to_string()),
+        Some("Ethernet") => Some("Ethernet".to_string()),
+        _ => None,
+    }
+}
+
+/// Read the interface name from the output of `route -n get default`.
+///
+/// The command prints an `interface:` line that names the interface of
+/// the default route. The function returns `None` when the output
+/// holds no such line, for example when the host has no default route.
+///
+/// The function is pure. It takes the command output as text, so the
+/// unit tests run on every platform.
+pub fn parse_default_route_interface(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("interface:"))
+        .map(|value| value.trim().to_string())
+        .filter(|name| !name.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+fn detect_interface_macos() -> (Option<String>, Option<String>) {
+    use std::process::Command;
+
+    /// Read the type of one interface with `ifconfig -v`.
+    fn probe(name: &str) -> Option<String> {
+        let output = Command::new("ifconfig").arg("-v").arg(name).output().ok()?;
+        parse_ifconfig_type(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    // The default route names the interface that carries the traffic.
+    let from_route = Command::new("route")
+        .args(["-n", "get", "default"])
+        .output()
+        .ok()
+        .and_then(|out| parse_default_route_interface(&String::from_utf8_lossy(&out.stdout)));
+    if let Some(name) = from_route {
+        return match probe(&name) {
+            Some(kind) => (Some(kind), Some(name)),
+            // The route names an interface of another type, for
+            // example a tunnel. The view reports no interface.
+            None => (None, None),
+        };
+    }
+    // Without a default route, scan the built-in interface slots. The
+    // first active interface with a known type wins.
+    for index in 0..=8 {
+        let name = format!("en{index}");
+        if let Some(kind) = probe(&name) {
+            return (Some(kind), Some(name));
         }
     }
     (None, None)
@@ -248,6 +311,146 @@ mod tests {
         assert!(view.discovered_count.is_none());
         assert!(view.permission_name.is_none());
         assert!(view.settings_path.is_none());
+    }
+
+    /// Captured `ifconfig -v en0` output of a Mac mini. The wired port
+    /// is `en0` on that model. The host address and the hardware
+    /// address carry documentation values.
+    const ETHERNET_ACTIVE: &str = "\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500 index 17
+\tether 02:00:5e:10:00:00
+\tinet 192.0.2.11 netmask 0xffffff00 broadcast 192.0.2.255
+\tnd6 options=201<PERFORMNUD,DAD>
+\tmedia: autoselect (1000baseT <full-duplex,energy-efficient-ethernet>)
+\tstatus: active
+\tmax mtu: 16000
+\tgeneration id: 17
+\ttype: Ethernet
+\tagent domain:Skywalk type:NetIf flags:0xa443 desc:\"Userspace Networking\"
+\tagent domain:Skywalk type:FlowSwitch flags:0x4483 desc:\"Userspace Networking\"
+\tlink rate: 1.00 Gbps
+";
+
+    /// Captured `ifconfig -v en1` output of the same Mac mini, with the
+    /// status line set to `active`. The Wi-Fi radio of the validation
+    /// host stays off, so the capture of an active radio is not
+    /// available. Every other line comes from the host.
+    const WIFI_ACTIVE: &str = "\
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500 index 14
+\tether 02:00:5e:10:00:01
+\tinet 192.0.2.12 netmask 0xffffff00 broadcast 192.0.2.255
+\tnd6 options=201<PERFORMNUD,DAD>
+\tmedia: autoselect
+\tstatus: active
+\tmax mtu: 1500
+\tgeneration id: 14
+\ttype: Wi-Fi
+\tagent domain:Skywalk type:NetIf flags:0xa443 desc:\"Userspace Networking\"
+\tagent domain:WiFiManager type:CallInProgress flags:0x3d desc:\"WiFi\"
+";
+
+    /// Captured `ifconfig -v en1` output of the same Mac mini. The
+    /// Wi-Fi radio is off, so the status line reads `inactive`.
+    const WIFI_INACTIVE: &str = "\
+en1: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500 index 14
+\tether 02:00:5e:10:00:01
+\tnd6 options=201<PERFORMNUD,DAD>
+\tmedia: autoselect
+\tstatus: inactive
+\tmax mtu: 1500
+\tgeneration id: 14
+\ttype: Wi-Fi
+\tlink quality: -2 (off)
+";
+
+    /// Captured `ifconfig en0` output of the same Mac mini, without the
+    /// `-v` flag. The plain form prints no type line.
+    const NO_TYPE_LINE: &str = "\
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
+\tether 02:00:5e:10:00:00
+\tinet 192.0.2.11 netmask 0xffffff00 broadcast 192.0.2.255
+\tnd6 options=201<PERFORMNUD,DAD>
+\tmedia: autoselect (1000baseT <full-duplex,energy-efficient-ethernet>)
+\tstatus: active
+";
+
+    /// Captured `route -n get default` output of the same Mac mini.
+    const DEFAULT_ROUTE: &str = "\
+   route to: default
+destination: default
+       mask: default
+    gateway: 192.0.2.1
+  interface: en0
+      flags: <UP,GATEWAY,DONE,STATIC,PRCLONING,GLOBAL>
+";
+
+    /// The parser reads the Ethernet type of an active wired port, also
+    /// when that port is `en0`. The old code read the name and called
+    /// every active `en0` a Wi-Fi interface.
+    ///
+    /// Falsification: return the fixed "Wi-Fi" label from the parser
+    /// -> this test fails.
+    #[test]
+    fn ifconfig_parser_reads_the_ethernet_type() {
+        assert_eq!(
+            parse_ifconfig_type(ETHERNET_ACTIVE).as_deref(),
+            Some("Ethernet")
+        );
+    }
+
+    /// The parser reads the Wi-Fi type of an active radio, also when
+    /// the radio is `en1`.
+    ///
+    /// Falsification: return the fixed "Ethernet" label from the parser
+    /// -> this test fails.
+    #[test]
+    fn ifconfig_parser_reads_the_wifi_type() {
+        assert_eq!(parse_ifconfig_type(WIFI_ACTIVE).as_deref(), Some("Wi-Fi"));
+    }
+
+    /// An inactive interface gives no type. The probe must skip a
+    /// present but unused interface.
+    ///
+    /// Falsification: drop the status check from the parser -> the
+    /// parser returns "Wi-Fi" and this test fails.
+    #[test]
+    fn ifconfig_parser_skips_an_inactive_interface() {
+        assert_eq!(parse_ifconfig_type(WIFI_INACTIVE), None);
+    }
+
+    /// Output without a type line gives no type. The `type:` line
+    /// needs the `-v` flag, so the parser must not guess without it.
+    ///
+    /// Falsification: return "Ethernet" for a missing type line -> this
+    /// test fails.
+    #[test]
+    fn ifconfig_parser_needs_the_type_line() {
+        assert_eq!(parse_ifconfig_type(NO_TYPE_LINE), None);
+    }
+
+    /// The route parser reads the interface name of the default route.
+    ///
+    /// Falsification: read the `gateway:` line instead -> the name
+    /// assertion fails.
+    #[test]
+    fn route_parser_reads_the_default_interface() {
+        assert_eq!(
+            parse_default_route_interface(DEFAULT_ROUTE).as_deref(),
+            Some("en0")
+        );
+    }
+
+    /// A host without a default route gives no interface name. The
+    /// command prints an error line only.
+    ///
+    /// Falsification: return `Some(String::new())` for missing output
+    /// -> the assertion fails.
+    #[test]
+    fn route_parser_without_a_default_route_gives_no_name() {
+        assert_eq!(
+            parse_default_route_interface("route: writing to routing socket: not in table"),
+            None
+        );
     }
 
     // Excluded state: `NetworkState::PermissionOff`. No code path
