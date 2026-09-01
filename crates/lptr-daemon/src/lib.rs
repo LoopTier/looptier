@@ -34,6 +34,15 @@ pub use lptr_transport::TransportError as TransportErr;
 // Re-export the trust gate types so the CLI wires them.
 pub use lptr_trust::{TrustKnownKeys, TrustXxGate};
 
+/// The time bound for one embedded stack join.
+///
+/// Both vendored stacks block the calling thread during a join. The
+/// Tailscale up call retries an unreachable control server and offers
+/// no cancel point. The daemon runs every join on a blocking thread and
+/// stops waiting after this time. The value stays below the client
+/// command timeout, so the user sees the daemon reason.
+pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
+
 /// Errors from the daemon startup path.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -809,7 +818,11 @@ impl Daemon {
     /// For each registered profile, loads its config and secret, starts
     /// the embedded stack, and spawns an overlay accept loop. A profile
     /// that fails does not stop the service; its error state is recorded.
-    pub fn rejoin_saved_profiles(self: &Arc<Self>) {
+    ///
+    /// Each join runs on its own blocking thread under
+    /// [`NETWORK_JOIN_DEADLINE`]. A profile that never answers records
+    /// the error state, and the next profile starts.
+    pub async fn rejoin_saved_profiles(self: &Arc<Self>) {
         let profiles = match self.network_registry().lock() {
             Ok(r) => r
                 .profiles()
@@ -868,61 +881,96 @@ impl Daemon {
                     None => continue,
                 };
                 let params = fp.params.clone().unwrap_or_default();
-                match profile.network_type {
-                    #[cfg(feature = "net-tailscale")]
-                    network::NetworkType::Tailscale => {
-                        let url = params
-                            .get("control_server")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let host = params
-                            .get("hostname")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("looptier");
-                        lptr_transport::tailscale::TailscaleNode::rejoin(state_dir, url, host)
-                            .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                            .map_err(|e| e.to_string())
-                    }
-                    #[cfg(feature = "net-easytier")]
-                    network::NetworkType::Easytier => {
-                        let net_id = params
-                            .get("network_id")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        let secret_path = data_dir.join("net").join(&profile.id).join("secret");
-                        let secret = match std::fs::read_to_string(&secret_path) {
-                            Ok(s) => s,
-                            Err(e) => {
-                                if let Ok(mut reg) = self.network_registry().lock() {
-                                    reg.set_state(&profile.id, network::NetworkState::Error, None);
-                                }
-                                eprintln!(
-                                    "profile {} secret read failed: {e}",
-                                    profile.display_name
-                                );
-                                continue;
+                // Read the EasyTier secret before the blocking task
+                // starts. A read failure ends this profile.
+                #[cfg(feature = "net-easytier")]
+                let secret = if profile.network_type == network::NetworkType::Easytier {
+                    let secret_path = data_dir.join("net").join(&profile.id).join("secret");
+                    match std::fs::read_to_string(&secret_path) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            if let Ok(mut reg) = self.network_registry().lock() {
+                                reg.set_state(&profile.id, network::NetworkState::Error, None);
                             }
-                        };
-                        let peer = params.get("peer").and_then(|v| {
-                            v.as_str().or_else(|| {
-                                v.as_array()
-                                    .and_then(|a| a.first())
-                                    .and_then(|v| v.as_str())
-                            })
-                        });
-                        let addr = params.get("address").and_then(|v| v.as_str());
-                        lptr_transport::easytier::EasytierNode::join(
-                            &profile.id,
-                            net_id,
-                            &secret,
-                            peer,
-                            addr,
-                        )
-                        .map(|n| Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>)
-                        .map_err(|e| e.to_string())
+                            eprintln!("profile {} secret read failed: {e}", profile.display_name);
+                            continue;
+                        }
                     }
-                    // The type_enabled guard above already rejected these.
-                    _ => continue,
+                } else {
+                    String::new()
+                };
+                let network_type = profile.network_type.clone();
+                let profile_id = profile.id.clone();
+                // Both join calls block the calling thread. Give each
+                // profile its own blocking thread and its own deadline,
+                // so one dead profile cannot hold back the next one.
+                let handle = tokio::task::spawn_blocking(
+                    move || -> Result<Arc<dyn lptr_transport::stack::NetworkStack>, String> {
+                        match network_type {
+                            #[cfg(feature = "net-tailscale")]
+                            network::NetworkType::Tailscale => {
+                                let url = params
+                                    .get("control_server")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let host = params
+                                    .get("hostname")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("looptier");
+                                lptr_transport::tailscale::TailscaleNode::rejoin(
+                                    state_dir, url, host,
+                                )
+                                .map(|n| {
+                                    Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>
+                                })
+                                .map_err(|e| e.to_string())
+                            }
+                            #[cfg(feature = "net-easytier")]
+                            network::NetworkType::Easytier => {
+                                let net_id = params
+                                    .get("network_id")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                let peer = params.get("peer").and_then(|v| {
+                                    v.as_str().or_else(|| {
+                                        v.as_array()
+                                            .and_then(|a| a.first())
+                                            .and_then(|v| v.as_str())
+                                    })
+                                });
+                                let addr = params.get("address").and_then(|v| v.as_str());
+                                lptr_transport::easytier::EasytierNode::join(
+                                    &profile_id,
+                                    net_id,
+                                    &secret,
+                                    peer,
+                                    addr,
+                                )
+                                .map(|n| {
+                                    Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>
+                                })
+                                .map_err(|e| e.to_string())
+                            }
+                            // The type_enabled guard above already
+                            // rejected these. The discard keeps the
+                            // captures live in a build that enables one
+                            // overlay feature only.
+                            other => {
+                                let _ = (&state_dir, &profile_id);
+                                Err(format!("{other} has no embedded stack"))
+                            }
+                        }
+                    },
+                );
+                // On a timeout the blocking thread stays alive: the
+                // vendored Tailscale up call offers no cancel point.
+                match tokio::time::timeout(NETWORK_JOIN_DEADLINE, handle).await {
+                    Ok(Ok(r)) => r,
+                    Ok(Err(e)) => Err(format!("the join task stopped: {e}")),
+                    Err(_) => Err(format!(
+                        "the network did not answer within {} seconds",
+                        NETWORK_JOIN_DEADLINE.as_secs()
+                    )),
                 }
             };
             #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]

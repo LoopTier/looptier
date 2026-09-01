@@ -617,8 +617,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // accept loop starts immediately. Retain the handle so
         // shutdown can abort it.
         let rejoin_daemon = Arc::clone(&daemon);
-        let _rejoin_handle =
-            tokio::task::spawn_blocking(move || rejoin_daemon.rejoin_saved_profiles());
+        let _rejoin_handle = tokio::spawn(async move {
+            rejoin_daemon.rejoin_saved_profiles().await;
+        });
 
         // The catalog for service log lines is English (operator diagnostics).
         let svc_cat = Catalog::english();

@@ -161,10 +161,12 @@ fn unknown_type_survives_rewrite() {
         content.contains("frobnet"),
         "the frobnet entry must survive the registry rewrite: {content}"
     );
-    // Verify through the CLI.
+    // Verify through the CLI. The timeout keeps a regression fast: a
+    // service that a failed join blocks never answers this call.
     let output = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
         .args(["network", "list"])
+        .timeout(std::time::Duration::from_secs(20))
         .output()
         .expect("command must run");
     let stdout = String::from_utf8_lossy(&output.stdout);

@@ -1019,60 +1019,87 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     }
 
     // Start the embedded stack.
-    #[allow(unused_variables)]
     let state_dir = data_dir
         .as_ref()
         .map(|d| d.join("net").join(&profile_id))
         .unwrap_or_default();
 
-    let join_result = match ap.network_type.as_str() {
-        #[cfg(feature = "net-tailscale")]
-        "tailscale" => {
-            let control_url = ap
-                .params
-                .as_ref()
-                .and_then(|p| p.control_server.as_deref())
-                .unwrap_or("");
-            let hostname = ap
-                .params
-                .as_ref()
-                .and_then(|p| p.hostname.as_deref())
-                .unwrap_or("looptier");
-            let auth_key = ap.secret.as_deref().unwrap_or("");
-            lptr_transport::tailscale::TailscaleNode::join(
-                state_dir,
-                control_url,
-                auth_key,
-                hostname,
-            )
-            .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
-        }
-        #[cfg(feature = "net-easytier")]
-        "easytier" => {
-            let network_id = ap
-                .params
-                .as_ref()
-                .and_then(|p| p.network_id.as_deref())
-                .unwrap_or("");
-            let secret = ap.secret.as_deref().unwrap_or("");
-            let peer = ap.params.as_ref().and_then(|p| p.peer.as_deref());
-            let address = ap.params.as_ref().and_then(|p| p.address.as_deref());
-            lptr_transport::easytier::EasytierNode::join(
-                &profile_id,
-                network_id,
-                secret,
-                peer,
-                address,
-            )
-            .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
-        }
-        _ => {
-            // The type was validated earlier; this arm handles the
-            // case when the feature is compiled out.
-            Err(lptr_transport::TransportError::UnknownNetwork {
-                name: ap.network_type.clone(),
-            })
-        }
+    // Both join calls block the calling thread. Run them on a blocking
+    // thread and bound the wait. A join that never returns must not
+    // stop the IPC accept loop.
+    let join_type = ap.network_type.clone();
+    let join_params = ap.params.clone();
+    let join_secret = ap.secret.clone();
+    let join_id = profile_id.clone();
+    let join_task = tokio::task::spawn_blocking(
+        move || -> Result<
+            Arc<dyn lptr_transport::stack::NetworkStack>,
+            lptr_transport::TransportError,
+        > {
+            match join_type.as_str() {
+                #[cfg(feature = "net-tailscale")]
+                "tailscale" => {
+                    let control_url = join_params
+                        .as_ref()
+                        .and_then(|p| p.control_server.as_deref())
+                        .unwrap_or("");
+                    let hostname = join_params
+                        .as_ref()
+                        .and_then(|p| p.hostname.as_deref())
+                        .unwrap_or("looptier");
+                    let auth_key = join_secret.as_deref().unwrap_or("");
+                    lptr_transport::tailscale::TailscaleNode::join(
+                        state_dir,
+                        control_url,
+                        auth_key,
+                        hostname,
+                    )
+                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                }
+                #[cfg(feature = "net-easytier")]
+                "easytier" => {
+                    let network_id = join_params
+                        .as_ref()
+                        .and_then(|p| p.network_id.as_deref())
+                        .unwrap_or("");
+                    let secret = join_secret.as_deref().unwrap_or("");
+                    let peer = join_params.as_ref().and_then(|p| p.peer.as_deref());
+                    let address = join_params.as_ref().and_then(|p| p.address.as_deref());
+                    lptr_transport::easytier::EasytierNode::join(
+                        &join_id, network_id, secret, peer, address,
+                    )
+                    .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
+                }
+                _ => {
+                    // The type was validated earlier; this arm handles
+                    // the case when the feature is compiled out. The
+                    // discard keeps the captures live in that build.
+                    let _ = (&join_params, &join_secret, &join_id, &state_dir);
+                    Err(lptr_transport::TransportError::UnknownNetwork {
+                        name: join_type.clone(),
+                    })
+                }
+            }
+        },
+    );
+
+    // On a timeout the blocking thread stays alive: the vendored
+    // Tailscale up call retries the control server and offers no
+    // cancel point. The task result drops when the call returns, and
+    // the stack Drop impl closes the node.
+    let join_result = match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(e)) => Err(lptr_transport::TransportError::Io {
+            context: "join task".into(),
+            source: std::io::Error::other(format!("the join task stopped: {e}")),
+        }),
+        Err(_) => Err(lptr_transport::TransportError::Io {
+            context: "join".into(),
+            source: std::io::Error::other(format!(
+                "the network did not answer within {} seconds",
+                crate::NETWORK_JOIN_DEADLINE.as_secs()
+            )),
+        }),
     };
 
     match join_result {
