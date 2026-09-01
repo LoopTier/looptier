@@ -1488,9 +1488,12 @@ async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         .lock()
         .ok()
         .and_then(|os| os.stacks.get(&profile.id).cloned());
-    let peer_rows: Vec<lptr_ipc::NetworkPeerRow> = match peer_stack {
+    // The list carries the profile state. A profile that did not join
+    // yet reports an empty list, and the state gives the reason.
+    let fallback_state = profile.state.to_string();
+    let (peer_rows, state): (Vec<lptr_ipc::NetworkPeerRow>, String) = match peer_stack {
         Some(stack) => tokio::task::spawn_blocking(move || {
-            stack
+            let rows = stack
                 .peers_sync()
                 .into_iter()
                 .map(|p| lptr_ipc::NetworkPeerRow {
@@ -1498,13 +1501,17 @@ async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                     address: p.address,
                     presence: p.presence,
                 })
-                .collect()
+                .collect();
+            (rows, stack.state_sync().to_string())
         })
         .await
-        .unwrap_or_default(),
-        None => Vec::new(),
+        .unwrap_or_else(|_| (Vec::new(), fallback_state)),
+        None => (Vec::new(), fallback_state),
     };
-    let result = lptr_ipc::NetworkPeersResult { peers: peer_rows };
+    let result = lptr_ipc::NetworkPeersResult {
+        peers: peer_rows,
+        state,
+    };
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),

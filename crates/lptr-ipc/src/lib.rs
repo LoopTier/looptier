@@ -820,6 +820,11 @@ pub struct NetworkPeerRow {
 pub struct NetworkPeersResult {
     /// The overlay peers.
     pub peers: Vec<NetworkPeerRow>,
+    /// The state word of the profile that the peers belong to.
+    ///
+    /// The client prints the state with the list. A profile that did not
+    /// join yet has no peer, and the state tells the user why.
+    pub state: String,
 }
 
 // ---------------------------------------------------------------------------

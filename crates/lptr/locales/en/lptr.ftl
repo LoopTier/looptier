@@ -140,6 +140,7 @@ label-virtual-ip = Virtual IP
 label-hostname = Hostname
 label-network-name = Network name
 label-version = Version
+msg-network-peers-title = Network Peers
 msg-no-network-peers = no network peers
 msg-network-added = added "{ $name }" ({ $state })
 error-unknown-network-name = unknown network "{ $name }"; known profiles: { $known }

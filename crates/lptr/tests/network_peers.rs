@@ -5,17 +5,39 @@
 
 mod common;
 
-use common::{ServiceProcess, lptr_cmd};
+use common::{ServiceProcess, detail_field, lptr_cmd};
 
 #[cfg(feature = "net-tailscale")]
 use std::process::{Command, Stdio};
 
-/// Two services on one headscale tailnet can see each other through
-/// `network peers` (not `network show`). The output contains the
-/// peer name, address, and a presence hint.
+/// The label that names the rows of the peers list.
+const PEERS_LABEL: &str = "Network Peers";
+
+/// Return the data rows of a peers table.
 ///
-/// Falsification: route `network peers` to `network show` -> the
-/// output format changes and the assertion fails.
+/// The rows follow the column header, which starts with the NAME
+/// column. Returns an empty list when the output holds no header.
+fn peer_rows(peers_out: &str) -> Vec<&str> {
+    let lines: Vec<&str> = peers_out.lines().collect();
+    let Some(header) = lines.iter().position(|l| l.starts_with("NAME")) else {
+        return Vec::new();
+    };
+    lines[header + 1..]
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect()
+}
+
+/// Two services on one headscale tailnet can see each other through
+/// `network peers` (not `network show`). The list carries the Network
+/// Peers label, the NAME column, and one row with the peer name, the
+/// overlay address, and a presence hint. The word Point appears
+/// nowhere.
+///
+/// Falsification: print the Point label in place of the Network Peers
+/// label in `lptr/src/commands/network.rs` -> the label assertion and
+/// the no-Point assertion both fail.
 #[cfg(feature = "net-tailscale")]
 #[test]
 fn tailscale_peers() {
@@ -99,22 +121,52 @@ fn tailscale_peers() {
         String::from_utf8_lossy(&peers.stderr)
     );
     let peers_out = String::from_utf8_lossy(&peers.stdout);
-    // Must contain the other peer's hostname.
+    // The list must carry the Network Peers label and the NAME column.
     assert!(
-        peers_out.contains("peer2"),
-        "peers must list the other host: {peers_out}"
+        peers_out.contains(PEERS_LABEL),
+        "the peers list must carry the {PEERS_LABEL} label: {peers_out}"
     );
-    // Must contain an overlay address.
     assert!(
-        peers_out.contains("100.64"),
-        "peers must show an overlay address: {peers_out}"
+        peers_out.contains("NAME"),
+        "the peers list must carry the NAME column: {peers_out}"
     );
-    // Must contain a presence hint.
+    // The state line must report the joined profile.
+    assert_eq!(
+        detail_field(&peers_out, "State").as_deref(),
+        Some("joined"),
+        "the peers list must carry the profile state: {peers_out}"
+    );
+    // Exactly one row, with the peer name, the overlay address, and a
+    // presence hint.
+    let rows = peer_rows(&peers_out);
+    assert_eq!(
+        rows.len(),
+        1,
+        "the peers list must hold exactly one row: {peers_out}"
+    );
+    let columns: Vec<&str> = rows[0].split_whitespace().collect();
+    assert_eq!(
+        columns.len(),
+        3,
+        "the peer row must carry a name, an address, and a presence hint: {}",
+        rows[0]
+    );
+    assert_eq!(
+        columns[0], "peer2",
+        "the NAME column must carry the peer hostname: {}",
+        rows[0]
+    );
     assert!(
-        peers_out.contains("online") || peers_out.contains("offline"),
-        "peers must show a presence hint: {peers_out}"
+        columns[1].starts_with("100.64."),
+        "the peer row must carry the overlay address: {}",
+        rows[0]
     );
-    // The output must not contain the word "Point".
+    assert!(
+        matches!(columns[2], "online" | "idle" | "offline"),
+        "the peer row must carry a presence hint: {}",
+        rows[0]
+    );
+    // A Network Peer is no Point: the word must appear nowhere.
     assert!(
         !peers_out.to_lowercase().contains("point"),
         "peers output must not mention Point: {peers_out}"
@@ -263,11 +315,14 @@ const JOIN_ADDR: &str = "198.51.100.2";
 #[cfg(feature = "net-easytier")]
 const SEED_PORT: u16 = 11010;
 
-/// Two EasyTier instances on localhost: `network peers` shows the other
-/// peer with a name, an address, and a presence hint.
+/// Two EasyTier instances on localhost: `network peers` shows the
+/// Network Peers label, the NAME column, and the other peer with a
+/// name, an address, and a presence hint. The word Point appears
+/// nowhere.
 ///
-/// Falsification: route `network peers` to `network show` -> the output
-/// format changes and the assertion fails.
+/// Falsification: print the Point label in place of the Network Peers
+/// label in `lptr/src/commands/network.rs` -> the label assertion and
+/// the no-Point assertion both fail.
 #[cfg(feature = "net-easytier")]
 #[test]
 fn easytier_peers() {
@@ -363,22 +418,27 @@ fn easytier_peers() {
         }
     }
 
-    // The output must contain the header and one data row with real
-    // peer data: a name, the peer's virtual address, and a presence
-    // hint.
+    // The output must carry the Network Peers label, the state, the
+    // column header, and one data row with real peer data: a name, the
+    // peer's virtual address, and a presence hint.
     //
     // Falsification: read the name, the address, and the cost from the
     // peers table again -> every field is absent, the row carries empty
     // data, and these assertions fail.
     assert!(
+        peers_out.contains(PEERS_LABEL),
+        "the peers list must carry the {PEERS_LABEL} label: {peers_out}"
+    );
+    assert!(
         peers_out.contains("NAME"),
         "peers output must contain the NAME header: {peers_out}"
     );
-    let data_lines: Vec<&str> = peers_out
-        .lines()
-        .skip(1)
-        .filter(|l| !l.trim().is_empty())
-        .collect();
+    assert_eq!(
+        detail_field(&peers_out, "State").as_deref(),
+        Some("joined"),
+        "the peers list must carry the profile state: {peers_out}"
+    );
+    let data_lines = peer_rows(&peers_out);
     assert_eq!(
         data_lines.len(),
         1,
@@ -391,6 +451,10 @@ fn easytier_peers() {
         3,
         "the peer row must carry a name, an address, and a presence hint: {row}"
     );
+    assert!(
+        !columns[0].is_empty(),
+        "the NAME column must carry the peer name: {row}"
+    );
     assert_eq!(
         columns[1], JOIN_ADDR,
         "the peer row must carry the peer virtual address: {row}"
@@ -398,6 +462,11 @@ fn easytier_peers() {
     assert_eq!(
         columns[2], "online",
         "the peer row must report the peer as online: {row}"
+    );
+    // A Network Peer is no Point: the word must appear nowhere.
+    assert!(
+        !peers_out.to_lowercase().contains("point"),
+        "peers output must not mention Point: {peers_out}"
     );
 
     // The other side must see the seed with the same detail.
@@ -416,11 +485,12 @@ fn easytier_peers() {
 }
 
 /// A connecting-state EasyTier profile (unreachable --peer) must report
-/// an empty peer list plus the state.
+/// an empty peer list plus the connecting state, in `network show` and
+/// in the peers output itself.
 ///
 /// Falsification: make EasytierNode::state_sync return
-/// `StackState::Joined` for every snapshot -> `network show` prints
-/// "joined" and the connecting assertion fails.
+/// `StackState::Joined` for every snapshot -> both outputs print
+/// "joined" and the connecting assertions fail.
 #[cfg(feature = "net-easytier")]
 #[test]
 fn connecting_state_empty_peers() {
@@ -474,7 +544,7 @@ fn connecting_state_empty_peers() {
         "profile with unreachable peer must show connecting: {show_out}"
     );
 
-    // network peers must return an empty list.
+    // network peers must return an empty list together with the state.
     let peers = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
         .args(["network", "peers", "et-connecting"])
@@ -487,9 +557,23 @@ fn connecting_state_empty_peers() {
         String::from_utf8_lossy(&peers.stderr)
     );
     let peers_out = String::from_utf8_lossy(&peers.stdout);
-    // The output must indicate no peers or show the empty-peers message.
     assert!(
-        peers_out.contains("no network peers") || peers_out.lines().count() <= 1,
+        peers_out.contains(PEERS_LABEL),
+        "the peers list must carry the {PEERS_LABEL} label: {peers_out}"
+    );
+    // The empty list must carry the state, so the user reads the
+    // reason for the empty list in the same output.
+    assert_eq!(
+        detail_field(&peers_out, "State").as_deref(),
+        Some("connecting"),
+        "the empty peer list must carry the connecting state: {peers_out}"
+    );
+    assert!(
+        peers_out.contains("no network peers"),
         "connecting profile must report an empty peer list: {peers_out}"
+    );
+    assert!(
+        peer_rows(&peers_out).is_empty(),
+        "connecting profile must show no peer row: {peers_out}"
     );
 }

@@ -87,7 +87,13 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 }
 
 /// Print the `network peers` output.
+///
+/// The first line labels the rows as Network Peers. A Network Peer is a
+/// node of the transport network, never a Point. The state line follows,
+/// so an empty list still tells the user why no peer appears.
 pub fn print_network_peers(cat: &Catalog, result: &NetworkPeersResult) {
+    println!("{}", cat.get("msg-network-peers-title"));
+    println!("{}: {}", cat.get("label-state"), result.state);
     if result.peers.is_empty() {
         println!("{}", cat.get("msg-no-network-peers"));
         return;
