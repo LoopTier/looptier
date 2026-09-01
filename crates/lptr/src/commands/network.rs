@@ -4,6 +4,7 @@ use lptr::i18n::Catalog;
 use lptr_ipc::{
     NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult, NetworkShowResult,
 };
+use std::fmt::Write;
 
 /// Print the `network list` output.
 pub fn print_network_list(cat: &Catalog, result: &NetworkListResult) {
@@ -94,23 +95,38 @@ pub fn print_network_show(cat: &Catalog, result: &NetworkShowResult) {
 /// daemon sends no state. The state is then empty and the line stays
 /// away.
 pub fn print_network_peers(cat: &Catalog, result: &NetworkPeersResult) {
-    println!("{}", cat.get("msg-network-peers-title"));
+    print!("{}", format_network_peers(cat, result));
+}
+
+/// Format the `network peers` output as a displayable string.
+///
+/// The state line stays away when the state is empty. Every other line
+/// always appears.
+pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> String {
+    let mut buf = String::new();
+    let _ = writeln!(buf, "{}", cat.get("msg-network-peers-title"));
     if !result.state.is_empty() {
-        println!("{}: {}", cat.get("label-state"), result.state);
+        let _ = writeln!(buf, "{}: {}", cat.get("label-state"), result.state);
     }
     if result.peers.is_empty() {
-        println!("{}", cat.get("msg-no-network-peers"));
-        return;
+        let _ = writeln!(buf, "{}", cat.get("msg-no-network-peers"));
+        return buf;
     }
-    println!(
+    let _ = writeln!(
+        buf,
         "{:<24} {:<20} {}",
         cat.get("header-peer-name"),
         cat.header_address(),
         cat.get("header-presence")
     );
     for peer in &result.peers {
-        println!("{:<24} {:<20} {}", peer.name, peer.address, peer.presence);
+        let _ = writeln!(
+            buf,
+            "{:<24} {:<20} {}",
+            peer.name, peer.address, peer.presence
+        );
     }
+    buf
 }
 
 /// Print the `network add` result.
@@ -125,4 +141,57 @@ pub fn print_network_add(cat: &Catalog, result: &NetworkAddResult) {
             &result.state
         )
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lptr_ipc::NetworkPeerRow;
+
+    /// Build a peers result with one peer and the given state.
+    fn peers_result(state: &str) -> NetworkPeersResult {
+        NetworkPeersResult {
+            peers: vec![NetworkPeerRow {
+                name: "node".to_string(),
+                address: "198.51.100.2".to_string(),
+                presence: "online".to_string(),
+            }],
+            state: state.to_string(),
+        }
+    }
+
+    /// An older daemon sends no state. The state is then empty, and the
+    /// output holds no state line.
+    ///
+    /// Falsification: remove the emptiness condition in
+    /// `format_network_peers`, so the state line always renders -> this
+    /// test fails.
+    #[test]
+    fn format_peers_omits_the_empty_state() {
+        let cat = Catalog::english();
+
+        let text = format_network_peers(&cat, &peers_result(""));
+
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("Network Peers"), "got: {text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("State:")),
+            "an empty state must render no state line, got: {text}"
+        );
+        assert!(text.contains("198.51.100.2"), "got: {text}");
+    }
+
+    /// A new daemon sends the state. The output holds the state line
+    /// after the title.
+    #[test]
+    fn format_peers_renders_the_state() {
+        let cat = Catalog::english();
+
+        let text = format_network_peers(&cat, &peers_result("joined"));
+
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("Network Peers"), "got: {text}");
+        assert_eq!(lines.next(), Some("State: joined"), "got: {text}");
+        assert!(text.contains("198.51.100.2"), "got: {text}");
+    }
 }
