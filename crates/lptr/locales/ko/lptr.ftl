@@ -214,5 +214,5 @@ msg-pair-cancelled-by-requester = 요청자가 페어링 요청을 취소했습�
 
 error-peer-rejected-ik = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
 error-dial-failed = 연결에 실패했습니다: { $detail }
-msg-discovery-no-point = no Point nearby
-msg-discovery-points-nearby = { $count } Point(s) nearby
+msg-discovery-no-point = 근처에 포인트가 없습니다
+msg-discovery-points-nearby = 근처에 포인트가 { $count }개 있습니다

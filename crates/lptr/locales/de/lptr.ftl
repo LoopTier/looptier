@@ -214,5 +214,5 @@ msg-pair-cancelled-by-requester = der Anfragende hat die Kopplungsanfrage abgebr
 
 error-peer-rejected-ik = der Peer hat die Verbindung abgelehnt. Der Peer hat dieses Gerät möglicherweise entfernt. Führe `lptr point remove <point>` aus und sende eine neue `lptr pair request`.
 error-dial-failed = die Verbindung ist fehlgeschlagen: { $detail }
-msg-discovery-no-point = no Point nearby
-msg-discovery-points-nearby = { $count } Point(s) nearby
+msg-discovery-no-point = kein Punkt in der Nähe
+msg-discovery-points-nearby = { $count } Punkte in der Nähe

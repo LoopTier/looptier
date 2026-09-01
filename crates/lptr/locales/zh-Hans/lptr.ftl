@@ -214,5 +214,5 @@ msg-pair-cancelled-by-requester = 请求方取消了配对请求
 
 error-peer-rejected-ik = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr pair request`。
 error-dial-failed = 连接失败: { $detail }
-msg-discovery-no-point = no Point nearby
-msg-discovery-points-nearby = { $count } Point(s) nearby
+msg-discovery-no-point = 附近没有节点
+msg-discovery-points-nearby = 附近有 { $count } 个节点

@@ -214,5 +214,5 @@ msg-pair-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép c�
 
 error-peer-rejected-ik = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr pair request` mới.
 error-dial-failed = kết nối thất bại: { $detail }
-msg-discovery-no-point = no Point nearby
-msg-discovery-points-nearby = { $count } Point(s) nearby
+msg-discovery-no-point = không có điểm nào ở gần
+msg-discovery-points-nearby = { $count } điểm ở gần
