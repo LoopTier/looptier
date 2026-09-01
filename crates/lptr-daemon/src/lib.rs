@@ -822,6 +822,8 @@ impl Daemon {
     /// Each join runs on its own blocking thread under
     /// [`NETWORK_JOIN_DEADLINE`]. A profile that never answers records
     /// the error state, and the next profile starts.
+    ///
+    /// A shutdown signal ends the loop before the next profile starts.
     pub async fn rejoin_saved_profiles(self: &Arc<Self>) {
         let profiles = match self.network_registry().lock() {
             Ok(r) => r
@@ -837,6 +839,19 @@ impl Daemon {
         };
 
         for profile in profiles {
+            // A shutdown ends the loop before the next join starts. A
+            // queue of failing profiles must not hold the shutdown for
+            // one join deadline each. The guard drops before the first
+            // await below. A poisoned lock also ends the loop.
+            if self
+                .overlay_state
+                .lock()
+                .map(|os| os.shutting_down)
+                .unwrap_or(true)
+            {
+                break;
+            }
+
             // When the profile type is not compiled in, record an error
             // state and move on. The profile data stays in the registry
             // so it survives until a build with the feature is used.
