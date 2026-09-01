@@ -425,11 +425,18 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // Read the session's connected-via metadata to mark the active
     // path. Outer Option: whether a session exists. Inner Option:
     // the profile ID (None means the session used the Local path).
-    let session_profile: Option<Option<String>> = {
+    let (session_profile, session_addr): (Option<Option<String>>, Option<(String, u16)>) = {
         let st = daemon.sessions().lock().ok();
         st.as_ref()
             .and_then(|s| s.get(&peer_id))
-            .map(|s| s.connected_profile().map(|p| p.to_string()))
+            .map(|s| {
+                (
+                    s.connected_profile().map(|p| p.to_string()),
+                    s.connected_addr().map(|(a, p)| (a.to_string(), p)),
+                )
+            })
+            .map(|(p, a)| (Some(p), a))
+            .unwrap_or((None, None))
     };
 
     let mut paths: Vec<PathInfo> = Vec::new();
@@ -485,6 +492,26 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             latency_us: None,
             active: session_profile.as_ref().and_then(|sp| sp.as_deref()) == Some(pid.as_str()),
         });
+    }
+
+    // When the session connected via an overlay profile that has no
+    // hint-store entry (e.g. inbound sessions), add a row from the
+    // session metadata so the path is visible.
+    if let Some(Some(ref active_pid)) = session_profile {
+        let already_listed = hints_data.iter().any(|(pid, _, _)| pid == active_pid);
+        if !already_listed {
+            let (addr, port) = session_addr
+                .as_ref()
+                .map(|(a, p)| (a.clone(), *p))
+                .unwrap_or_default();
+            paths.push(PathInfo {
+                network: active_pid.clone(),
+                address: addr,
+                port,
+                latency_us: None,
+                active: true,
+            });
+        }
     }
 
     let result = PathsResult { paths };
@@ -1048,22 +1075,35 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     match join_result {
         Ok(stack) => {
-            // Update the state from the stack.
-            let state_word = "joining".to_string();
+            // Spawn the accept loop, then check shutdown flag + insert
+            // stack + push handle under one lock.
+            let handle = daemon.spawn_overlay_accept(Arc::clone(&stack), profile_id.clone());
+            let inserted = if let Ok(mut os) = daemon.overlay_state().lock() {
+                if os.shutting_down {
+                    false
+                } else {
+                    os.stacks.insert(profile_id.clone(), stack);
+                    if let Some(h) = handle {
+                        os.tasks.push(h);
+                    }
+                    true
+                }
+            } else {
+                false
+            };
+            if !inserted {
+                let nd = data_dir.as_ref().map(|d| d.join("net").join(&profile_id));
+                rollback_profile(daemon, &profile_id, nd.as_deref());
+                return ServerMsg::err(IpcError::simple("shutdown_in_progress", "error-internal"));
+            }
             if let Ok(mut reg) = daemon.network_registry().lock() {
                 reg.set_state(&profile_id, crate::network::NetworkState::Joining, None);
             }
-            // Store the stack instance and start an overlay accept loop.
-            let stack_for_accept = Arc::clone(&stack);
-            if let Ok(mut os) = daemon.overlay_state().lock() {
-                os.stacks.insert(profile_id.clone(), stack);
-            }
-            daemon.spawn_overlay_accept(stack_for_accept, profile_id.clone());
 
             let result = lptr_ipc::NetworkAddResult {
                 id: profile_id,
                 name: ap.name,
-                state: state_word,
+                state: "joining".to_string(),
             };
             match encode_result(&result) {
                 Ok(body) => ServerMsg::ok_result(body),

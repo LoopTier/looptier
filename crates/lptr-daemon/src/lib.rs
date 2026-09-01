@@ -335,13 +335,13 @@ impl OutboundCancelRegistry {
 /// cannot race: rejoin checks the flag, inserts a stack, and pushes
 /// a task handle atomically; shutdown sets the flag and snapshots the
 /// stacks and tasks atomically.
-pub struct OverlayState {
+pub(crate) struct OverlayState {
     /// The cooperative shutdown flag.
-    pub shutting_down: bool,
+    pub(crate) shutting_down: bool,
     /// Running embedded network stacks, keyed by profile ID.
-    pub stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
+    pub(crate) stacks: HashMap<String, Arc<dyn lptr_transport::stack::NetworkStack>>,
     /// Accept task handles for graceful shutdown.
-    pub tasks: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 /// The daemon holds the identity, the trust store, the pairing manager,
@@ -576,7 +576,7 @@ impl Daemon {
     }
 
     /// Return the overlay state (stacks, tasks, shutdown flag).
-    pub fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
+    pub(crate) fn overlay_state(&self) -> &Arc<Mutex<OverlayState>> {
         &self.overlay_state
     }
 
@@ -621,28 +621,23 @@ impl Daemon {
     /// feeds each accepted connection into the existing inbound handshake
     /// flow. The task exits when the stack closes or the service shuts
     /// down.
+    /// Spawn an overlay accept loop for one stack and return the task
+    /// handle. The caller must push the handle into
+    /// `overlay_state.tasks` under the same lock that holds the stack
+    /// insert.
     pub fn spawn_overlay_accept(
         self: &Arc<Self>,
         stack: Arc<dyn lptr_transport::stack::NetworkStack>,
         profile_id: String,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let daemon = Arc::clone(self);
         // The overlay port is always DEFAULT_PORT. Each overlay node has
         // its own virtual IP, so the port does not conflict with the LAN
         // listener even when both run on the same machine.
         let port = lptr_transport::DEFAULT_PORT;
-        let secret = match self.local_secret.lock().ok().and_then(|s| *s) {
-            Some(s) => s,
-            None => return, // Not ready yet.
-        };
-        let gate = match self.xx_gate.lock().ok().and_then(|g| g.clone()) {
-            Some(g) => g,
-            None => return,
-        };
-        let known = match self.known_keys.lock().ok().and_then(|k| k.clone()) {
-            Some(k) => k,
-            None => return,
-        };
+        let secret = self.local_secret.lock().ok().and_then(|s| *s)?;
+        let gate = self.xx_gate.lock().ok().and_then(|g| g.clone())?;
+        let known = self.known_keys.lock().ok().and_then(|k| k.clone())?;
         let display_name = self.identity.display_name().to_string();
         let public_key = *self.identity.public_key_bytes();
 
@@ -805,9 +800,7 @@ impl Daemon {
                 });
             }
         });
-        if let Ok(mut os) = self.overlay_state.lock() {
-            os.tasks.push(handle);
-        }
+        Some(handle)
     }
 
     /// Rejoin saved profiles at service start.
@@ -896,14 +889,19 @@ impl Daemon {
             };
             match result {
                 Ok(stack) => {
-                    // Check the shutdown flag, insert the stack, and
-                    // register the accept task under the overlay_state
-                    // lock so shutdown cannot race.
+                    // Spawn the accept loop first (it uses the stack
+                    // Arc directly, not the stacks map). Then check the
+                    // flag, insert the stack, and push the task handle
+                    // under one lock so shutdown cannot race.
+                    let handle = self.spawn_overlay_accept(Arc::clone(&stack), profile.id.clone());
                     let inserted = if let Ok(mut os) = self.overlay_state.lock() {
                         if os.shutting_down {
                             false
                         } else {
-                            os.stacks.insert(profile.id.clone(), Arc::clone(&stack));
+                            os.stacks.insert(profile.id.clone(), stack);
+                            if let Some(h) = handle {
+                                os.tasks.push(h);
+                            }
                             true
                         }
                     } else {
@@ -915,9 +913,6 @@ impl Daemon {
                     if let Ok(mut reg) = self.network_registry().lock() {
                         reg.set_state(&profile.id, network::NetworkState::Joining, None);
                     }
-                    // spawn_overlay_accept locks overlay_state to push
-                    // the task handle.
-                    self.spawn_overlay_accept(stack, profile.id.clone());
                     eprintln!("rejoined profile: {}", profile.display_name);
                 }
                 Err(e) => {

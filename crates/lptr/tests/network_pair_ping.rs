@@ -244,8 +244,24 @@ fn overlay_pair_and_ping() {
 
     join_tailnet(tmp_a.path(), tmp_b.path(), &hs.url, &hs.key1, &hs.key2);
 
-    // Get device B's short ID from `point self`.
+    // Get device IDs from `point self` with LC_ALL=C to fix the label.
+    let self_a = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(self_a.status.success(), "point self A must succeed");
+    let self_a_out = String::from_utf8_lossy(&self_a.stdout);
+    let short_a = self_a_out
+        .lines()
+        .find(|l| l.contains("ID:"))
+        .and_then(|l| l.split_whitespace().last())
+        .expect("must find short ID for A")
+        .to_string();
+
     let self_b = lptr_cmd(tmp_b.path())
+        .env("LC_ALL", "C")
         .args(["point", "self"])
         .timeout(Duration::from_secs(10))
         .output()
@@ -261,6 +277,24 @@ fn overlay_pair_and_ping() {
         .find(|l| l.contains("ID:"))
         .and_then(|l| l.split_whitespace().last())
         .expect("must find short ID for B")
+        .to_string();
+
+    // Capture the profile ID for ts-a from `network list`.
+    let net_list = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .unwrap();
+    assert!(net_list.status.success(), "network list must succeed");
+    let net_list_out = String::from_utf8_lossy(&net_list.stdout);
+    // The profile ID is the first column on the row that contains
+    // "tailscale" (skip the header and the "local" row).
+    let profile_id_a = net_list_out
+        .lines()
+        .find(|l| l.contains("tailscale"))
+        .and_then(|l| l.split_whitespace().next())
+        .expect("must find a tailscale profile row in network list")
         .to_string();
 
     // Start A's pair request with --network in the background.
@@ -449,28 +483,20 @@ fn overlay_pair_and_ping() {
         "B must show paired 1; got: {sb}"
     );
 
-    // Ping B from A over the paired channel.
-    let ping = lptr_cmd(tmp_a.path())
+    // Ping B from A over the paired channel. Run in the background so
+    // the session stays alive while we query `point paths` on both.
+    let ping_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp_a.path())
         .args(["point", "ping", &short_b])
-        .timeout(Duration::from_secs(30))
-        .output()
-        .expect("point ping");
-    assert!(
-        ping.status.success(),
-        "ping must succeed; stdout=[{}] stderr=[{}]",
-        String::from_utf8_lossy(&ping.stdout),
-        String::from_utf8_lossy(&ping.stderr)
-    );
-    let ping_out = String::from_utf8_lossy(&ping.stdout);
-    // The ping output must contain at least one reply line.
-    assert!(
-        ping_out.contains("ms") || ping_out.lines().count() >= 1,
-        "ping must show at least one reply: {ping_out}"
-    );
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn point ping");
 
-    // Verify that the dial used the overlay path, not Local. With
-    // DNS-SD disabled, `point paths` must list an overlay address
-    // (100.64.x.x) and must not list a local path.
+    // Wait for the first probe to arrive so the session is established.
+    std::thread::sleep(Duration::from_secs(3));
+
+    // Query `point paths` on A (initiator) while the session is live.
     let paths = lptr_cmd(tmp_a.path())
         .args(["point", "paths", &short_b])
         .timeout(Duration::from_secs(10))
@@ -502,13 +528,43 @@ fn overlay_pair_and_ping() {
         overlay_line.starts_with('*'),
         "the overlay row must carry the * active marker: [{overlay_line}]"
     );
-    // The profile ID (a hex string from the network add) must appear
-    // in the row. The test network is named ts-a; the profile ID is a
-    // generated hex string. Just verify the row is non-empty beyond
-    // the address.
+    // The profile ID captured from network list must appear in the row.
     assert!(
-        overlay_line.len() > 20,
-        "the overlay row must contain the profile ID: [{overlay_line}]"
+        overlay_line.contains(&profile_id_a),
+        "the overlay row must contain profile ID {profile_id_a}: [{overlay_line}]"
+    );
+
+    // Query `point paths` on B (the acceptor) while the inbound session
+    // from A is alive. This exercises the inbound set_connected_via path.
+    let paths_b = lptr_cmd(tmp_b.path())
+        .args(["point", "paths", &short_a])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("point paths B");
+    assert!(
+        paths_b.status.success(),
+        "point paths B must succeed; stderr=[{}]",
+        String::from_utf8_lossy(&paths_b.stderr)
+    );
+    let paths_b_out = String::from_utf8_lossy(&paths_b.stdout);
+    // The inbound session row carries the profile ID. Find the row
+    // that starts with * (active marker) and contains "tailscale".
+    let overlay_line_b = paths_b_out
+        .lines()
+        .find(|l| l.starts_with('*') && l.contains("tailscale"))
+        .unwrap_or_else(|| panic!("B must find an active overlay path line: {paths_b_out}"));
+    assert!(
+        overlay_line_b.starts_with('*'),
+        "B's overlay row must carry the * active marker: [{overlay_line_b}]"
+    );
+
+    // Wait for the ping to finish.
+    let ping_out = ping_child.wait_with_output().expect("ping wait");
+    assert!(
+        ping_out.status.success(),
+        "ping must succeed; stdout=[{}] stderr=[{}]",
+        String::from_utf8_lossy(&ping_out.stdout),
+        String::from_utf8_lossy(&ping_out.stderr)
     );
 }
 

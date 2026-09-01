@@ -519,6 +519,10 @@ impl NetworkStack for EasytierNode {
             }
             bind_oc.guard.defuse();
 
+            // Guard the listener immediately so a poisoned lock or a
+            // cancelled future closes it.
+            let mut lg = ListenerGuard::new(session.handle, listener);
+
             let mut accept_op: u64 = 0;
             {
                 let mut map = session.pending.lock().map_err(|_| TransportError::Io {
@@ -534,8 +538,6 @@ impl NetworkStack for EasytierNode {
                     )
                 };
                 if rc != 0 {
-                    drop(map);
-                    easytier_ffi::data_plane_resource_close(session.handle, listener);
                     return Err(TransportError::Io {
                         context: "tcp accept submit".into(),
                         source: std::io::Error::other("accept submit failed"),
@@ -551,11 +553,8 @@ impl NetworkStack for EasytierNode {
                 );
             }
             let accept_guard = OpGuard::new(session.handle, accept_op);
-            // The listener guard closes the listener on cancel or error.
-            let mut lg = ListenerGuard::new(session.handle, listener);
             let mut accept_oc = OpFuture::new(Arc::clone(&session), accept_guard).await;
-            // The listener is consumed; close it (or let the guard close
-            // it on error).
+            // Close the listener now that accept completed.
             lg.defuse();
             easytier_ffi::data_plane_resource_close(session.handle, listener);
             if accept_oc.comp.status != 0 {

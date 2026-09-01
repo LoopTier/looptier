@@ -562,8 +562,7 @@ async fn handle_pair_request_flow(
 
     // Check if the target is already paired. The overlay path sends a
     // hostname or address in pp.point, not a Device ID prefix, so the
-    // precheck applies only to the LAN form. The overlay path checks
-    // the learned identity after the handshake.
+    // precheck applies only to the LAN form.
     if pp.network.is_none() {
         let already_paired = {
             daemon
