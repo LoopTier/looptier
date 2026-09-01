@@ -47,7 +47,16 @@ pub fn primary_ip() -> Option<String> {
 /// carries the number itself, so the client can render the line in the
 /// user's language.
 pub fn local_view(discovered_count: usize) -> LocalView {
-    view_from_probe(primary_ip(), detect_interface(), discovered_count)
+    // Find the address first. The interface probe reads the system
+    // network tables, so it runs only when the host has an address.
+    // Without an address the view carries no interface.
+    let address = primary_ip();
+    let interface = if address.is_some() {
+        detect_interface()
+    } else {
+        (None, None)
+    };
+    view_from_probe(address, interface, discovered_count)
 }
 
 /// Build the local view from one probe result.
