@@ -603,6 +603,54 @@ impl Catalog {
 }
 
 // ---------------------------------------------------------------------------
+// Catalog scan (pure function, testable)
+// ---------------------------------------------------------------------------
+
+/// Collect the message keys of one Fluent catalog.
+///
+/// A Fluent message key starts at column zero. A single-line message
+/// reads `key = value`. A multi-line message, such as a plural select
+/// expression, reads `key =` with the value on the indented lines
+/// below.
+///
+/// A line that starts with a space or a tab is a continuation line, an
+/// attribute line, or part of a select expression. Such a line carries
+/// no key, even when it holds an equals sign. A comment line and a
+/// blank line carry no key either.
+///
+/// A key starts with a lowercase ASCII letter. After the first letter
+/// it holds only lowercase ASCII letters, digits, and hyphens. The
+/// function drops every other candidate, so a Fluent term (`-term`) and
+/// a comment never enter the set.
+///
+/// Every catalog scan in the project uses this function. Two scanners
+/// with two grammars would report two different key sets for the same
+/// file.
+pub fn catalog_keys(content: &str) -> std::collections::BTreeSet<String> {
+    content
+        .lines()
+        .filter_map(|line| {
+            // A key exists only at column zero.
+            if line.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let key = line
+                .split_once(" = ")
+                .map(|(key, _)| key)
+                .or_else(|| line.strip_suffix(" ="))?;
+            if !key.starts_with(|c: char| c.is_ascii_lowercase())
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            {
+                return None;
+            }
+            Some(key.to_string())
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
 // Locale resolution (pure function, testable)
 // ---------------------------------------------------------------------------
 
@@ -1116,27 +1164,6 @@ mod tests {
     /// missing or extra key in any locale causes this test to fail.
     #[test]
     fn all_locales_have_identical_key_set() {
-        use std::collections::BTreeSet;
-
-        /// Extract sorted key names from FTL content.
-        ///
-        /// A single-line message reads "key = value". A multi-line
-        /// message, such as a plural select expression, reads "key ="
-        /// with the value on the indented lines below. A comment line
-        /// and an indented continuation line carry no key.
-        fn keys_from_ftl(content: &str) -> BTreeSet<String> {
-            content
-                .lines()
-                .filter(|l| !l.starts_with('#') && !l.starts_with(' '))
-                .filter_map(|l| {
-                    l.split_once(" = ")
-                        .map(|(key, _)| key)
-                        .or_else(|| l.strip_suffix(" ="))
-                })
-                .map(|k| k.to_string())
-                .collect()
-        }
-
         let langs = discover_languages();
         assert!(
             langs.len() >= 16,
@@ -1148,7 +1175,7 @@ mod tests {
         let en_bytes = <Localizations as rust_embed::RustEmbed>::get("en/lptr.ftl")
             .expect("en/lptr.ftl must exist");
         let en_content = std::str::from_utf8(&en_bytes.data).expect("en must be UTF-8");
-        let en_keys = keys_from_ftl(en_content);
+        let en_keys = catalog_keys(en_content);
 
         for lang in &langs {
             if lang == "en" {
@@ -1159,7 +1186,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{path} must exist"));
             let content =
                 std::str::from_utf8(&bytes.data).unwrap_or_else(|_| panic!("{path} must be UTF-8"));
-            let keys = keys_from_ftl(content);
+            let keys = catalog_keys(content);
 
             let missing: Vec<_> = en_keys.difference(&keys).collect();
             let extra: Vec<_> = keys.difference(&en_keys).collect();
@@ -1168,6 +1195,46 @@ mod tests {
                 "{lang}: missing keys: {missing:?}, extra keys: {extra:?}"
             );
         }
+    }
+
+    /// The catalog scanner reads a key at column zero only.
+    ///
+    /// A plural select expression puts an indented variant line under
+    /// the key. A variant line can hold an equals sign, so a scanner
+    /// that trims the indentation first reports the variant as a key.
+    /// Two scanners with two grammars then report two key sets for the
+    /// same file, and one of the two catalog tests goes blind.
+    ///
+    /// Falsification: trim each line before the column-zero check, the
+    /// way the earlier test-side scanner did. The indented
+    /// `fake-key = x` then enters the set and the test goes red.
+    #[test]
+    fn catalog_scan_reads_a_key_at_column_zero_only() {
+        // The fixture uses "demo-" keys. A real key prefix would enter
+        // the source-reference scan of the integration test.
+        let fixture = "\
+# A comment line = not a key
+demo-count = { $n ->
+    [one] one item
+   *[other] { $n } items
+  }
+demo-plain = plain text
+    fake-key = x
+\tfake-tab-key = x
+-term-name = a term
+demo-multi =
+    the value on the next line
+";
+        let keys = catalog_keys(fixture);
+        let expected: std::collections::BTreeSet<String> =
+            ["demo-count", "demo-plain", "demo-multi"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+        assert_eq!(
+            keys, expected,
+            "only a line at column zero with the key grammar carries a key"
+        );
     }
 
     /// A language folder whose .ftl file fails to parse is skipped.
