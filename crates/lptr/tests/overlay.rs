@@ -767,10 +767,11 @@ fn pair_ping_fixture_tailnet() {
 /// export `TsnetDialTimeout` bounds the dial with
 /// `TAILSCALE_DIAL_TIMEOUT_SECS`.
 ///
-/// The test waits for the whole dial deadline, so the nextest runner
-/// marks it SLOW at 30 seconds. That mark is expected. The test runs in
-/// the evidence suite, like the 90-second silent-service test, because
-/// the headscale fixture is a hard requirement on every host.
+/// The test waits for the whole dial deadline, so it costs about 38
+/// seconds. That cost stays below the 60-second slow mark of the
+/// runner. The test runs in the evidence suite, like the 90-second
+/// silent-service test, because the headscale fixture is a hard
+/// requirement on every host.
 ///
 /// Falsification: bind the dial to the upstream `tailscale_dial` again.
 /// The call then never returns and the test hangs.
