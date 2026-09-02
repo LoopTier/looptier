@@ -469,8 +469,10 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 }
 
 /// Status read timeout in seconds. An accepting-but-silent socket must
-/// not hang `lptr status` indefinitely. Long-running flows (pair,
-/// access) stay unbounded.
+/// not hang `lptr status` indefinitely. The long-running flows (pair,
+/// access) carry their own, longer deadlines:
+/// `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` for the first message of the
+/// pairing stream and `PAIR_STREAM_READ_TIMEOUT_SECS` for a later one.
 const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
 /// `lptr status [--json]`: show the full status overview over IPC.
@@ -967,10 +969,19 @@ fn cmd_pair_request_ipc(
             .await
             .map_err(CliError::Client)?;
 
+        // The first message arrives only after the service walks the
+        // dial candidates, runs the handshake, and waits out the
+        // pending window on the target. It carries a longer deadline
+        // than the later messages of the stream.
+        let mut first_read = true;
         loop {
-            let msg = client::read_server_msg(&mut reader)
-                .await
-                .map_err(CliError::Client)?;
+            let msg = if first_read {
+                first_read = false;
+                client::read_first_server_msg(&mut reader).await
+            } else {
+                client::read_server_msg(&mut reader).await
+            }
+            .map_err(CliError::Client)?;
 
             match msg {
                 ServerMsg::Update { body } => {

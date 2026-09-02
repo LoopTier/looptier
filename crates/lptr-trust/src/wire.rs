@@ -281,7 +281,11 @@ where
 
 /// Per-read timeout for individual reads inside the pairing stream.
 /// Prevents a silent-after-XX peer from holding the slot indefinitely.
-const READ_TIMEOUT_SECS: u64 = 30;
+///
+/// The initiator applies this bound to the first read of the flow: the
+/// `pair_info` message from the target. The client uses the value to
+/// derive its own first-read deadline.
+pub const READ_TIMEOUT_SECS: u64 = 30;
 
 /// Wait for one DATA event on the pairing stream and decode it.
 ///

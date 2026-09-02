@@ -12,12 +12,24 @@ use tokio::time::Duration;
 ///
 /// The deadline is a safety net against a service that accepts the
 /// connection and then stalls. It stays above every legitimate
-/// service-side bound: the 25-second network join deadline
-/// (`NETWORK_JOIN_DEADLINE` in `lptr-daemon`), and a dial candidate
-/// walk of several 3-second connects plus a 10-second handshake.
+/// service-side bound: the 45-second dial walk budget
+/// (`DIAL_WALK_DEADLINE` in `lptr-daemon`) plus the 10-second
+/// handshake, and the 25-second network join deadline
+/// (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 60;
 
-/// Read deadline for one message of the pairing stream, in seconds.
+/// Read deadline for the first message of the pairing stream, in
+/// seconds.
+///
+/// The first message arrives only after the service completes the whole
+/// outbound flow: the 45-second dial walk, the 10-second XX handshake,
+/// the 30-second read of the target `pair_info`, and the 120-second
+/// pending window in which the human on the target runs
+/// `lptr access allow`. The remainder is the margin.
+pub const PAIR_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
+
+/// Read deadline for one later message of the pairing stream, in
+/// seconds.
 ///
 /// The value comes from the pending window (120 seconds) plus the
 /// verification window (30 seconds) plus a margin. The service-side
@@ -180,7 +192,7 @@ pub async fn call_with_input(
 
     // Read the first update (cards) or the final. The wait carries the
     // pairing stream deadline.
-    let msg: ServerMsg = read_bounded(&mut reader).await?;
+    let msg: ServerMsg = read_bounded(&mut reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
         ServerMsg::Update { body } => Ok((Some(body), None)),
@@ -210,7 +222,7 @@ pub async fn send_input_and_read_final(
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
     // Read the final. The wait carries the pairing stream deadline.
-    let msg: ServerMsg = read_bounded(reader).await?;
+    let msg: ServerMsg = read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
         ServerMsg::Final {
@@ -261,24 +273,36 @@ pub async fn send_request(
 ///
 /// The wait is bounded by [`PAIR_STREAM_READ_TIMEOUT_SECS`]. A service
 /// that holds the connection open and never answers produces
-/// [`ClientError::NoReply`].
+/// [`ClientError::NoReply`]. Use [`read_first_server_msg`] for the
+/// first message of the pairing stream: that one waits for the whole
+/// outbound flow and carries a longer deadline.
 pub async fn read_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<ServerMsg, ClientError> {
-    read_bounded(reader).await
+    read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await
 }
 
-/// Read one server message with the pairing stream deadline.
-async fn read_bounded(
+/// Read the first server message of the pairing stream.
+///
+/// The wait is bounded by [`PAIR_STREAM_FIRST_READ_TIMEOUT_SECS`].
+pub async fn read_first_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<ServerMsg, ClientError> {
-    let deadline = Duration::from_secs(PAIR_STREAM_READ_TIMEOUT_SECS);
+    read_bounded(reader, PAIR_STREAM_FIRST_READ_TIMEOUT_SECS).await
+}
+
+/// Read one server message with the given deadline in seconds.
+async fn read_bounded(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    deadline_secs: u64,
+) -> Result<ServerMsg, ClientError> {
+    let deadline = Duration::from_secs(deadline_secs);
     match tokio::time::timeout(deadline, read_msg(reader)).await {
         Ok(result) => result.map_err(|e| match e {
             CodecError::ConnectionClosed => ClientError::LostConnection,
             other => ClientError::Protocol(other.to_string()),
         }),
-        Err(_) => Err(ClientError::NoReply(PAIR_STREAM_READ_TIMEOUT_SECS)),
+        Err(_) => Err(ClientError::NoReply(deadline_secs)),
     }
 }
 
@@ -302,18 +326,46 @@ mod tests {
         );
     }
 
-    /// The simple call deadline must stay above the network join
-    /// deadline. A join is the longest legitimate service-side wait of
-    /// a simple command.
+    /// The first read of the pairing stream waits for the whole
+    /// outbound flow. Its deadline must cover the dial walk, the XX
+    /// handshake, the read of the target `pair_info`, and the pending
+    /// window. A shorter deadline would blame the service while the
+    /// human on the target still decides.
+    ///
+    /// Falsification: set `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` to the
+    /// later-read value (180) -> RED.
+    #[test]
+    fn pair_stream_first_read_deadline_covers_the_whole_flow() {
+        let flow = lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
+            + lptr_secure::HANDSHAKE_TIMEOUT_SECS
+            + lptr_trust::wire::READ_TIMEOUT_SECS
+            + lptr_trust::pairing::PENDING_WINDOW_SECS;
+        assert!(
+            PAIR_STREAM_FIRST_READ_TIMEOUT_SECS >= flow,
+            "the first-read deadline ({PAIR_STREAM_FIRST_READ_TIMEOUT_SECS} s) must cover \
+             the dial walk, the handshake, the first pair_info read, and the \
+             pending window ({flow} s)"
+        );
+    }
+
+    /// The simple call deadline must stay above the longest legitimate
+    /// service-side wait of a simple command: the dial walk budget and
+    /// the network join deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
     #[test]
-    fn reply_deadline_stays_above_the_join_deadline() {
+    fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
         assert!(
             CLIENT_REPLY_TIMEOUT_SECS > join,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the network join deadline ({join} s)"
+        );
+        let walk = lptr_daemon::DIAL_WALK_DEADLINE.as_secs();
+        assert!(
+            CLIENT_REPLY_TIMEOUT_SECS > walk,
+            "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
+             the dial walk budget ({walk} s)"
         );
     }
 }
