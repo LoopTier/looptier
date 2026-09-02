@@ -767,18 +767,14 @@ fn pair_ping_fixture_tailnet() {
 /// export `TsnetDialTimeout` bounds the dial with
 /// `TAILSCALE_DIAL_TIMEOUT_SECS`.
 ///
-/// The test carries the `ignore` attribute because it can cost the
-/// whole deadline. Run it by name:
-///
-/// ```text
-/// cargo nextest run -p lptr --test overlay --run-ignored only \
-///     unrouted_tailnet_dial_returns_within_the_deadline
-/// ```
+/// The test waits for the whole dial deadline, so the nextest runner
+/// marks it SLOW at 30 seconds. That mark is expected. The test runs in
+/// the evidence suite, like the 90-second silent-service test, because
+/// the headscale fixture is a hard requirement on every host.
 ///
 /// Falsification: bind the dial to the upstream `tailscale_dial` again.
 /// The call then never returns and the test hangs.
 #[test]
-#[ignore = "timing probe: one dial can cost the whole deadline"]
 fn unrouted_tailnet_dial_returns_within_the_deadline() {
     use lptr_transport::stack::NetworkStack;
 
