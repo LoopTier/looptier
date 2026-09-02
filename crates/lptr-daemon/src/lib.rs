@@ -43,6 +43,18 @@ pub use lptr_trust::{TrustKnownKeys, TrustXxGate};
 /// command timeout, so the user sees the daemon reason.
 pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
 
+/// The time bound for one outbound dial candidate walk.
+///
+/// The walk tries three Local candidates at three seconds each, then
+/// one EasyTier candidate at the 30 seconds that the vendored FFI
+/// applies. The budget covers that sequence. The handshake that follows
+/// the walk keeps its own bound. A dial that needs more time than the
+/// budget is a failed experience: the user waits with no output. The
+/// budget plus the handshake bound stays below the client reply
+/// deadline, so the user sees the daemon reason and not a client
+/// timeout.
+pub const DIAL_WALK_DEADLINE: Duration = Duration::from_secs(45);
+
 /// Errors from the daemon startup path.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -395,6 +407,11 @@ pub struct Daemon {
     started_at: Instant,
     /// Whether discovery advertising is active.
     advertising: Arc<Mutex<bool>>,
+    /// The dial candidate walk budget in milliseconds.
+    ///
+    /// Production keeps [`DIAL_WALK_DEADLINE`]. A simulation test
+    /// shortens the budget through `set_dial_walk_deadline`.
+    dial_walk_deadline_ms: std::sync::atomic::AtomicU64,
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +489,9 @@ impl Daemon {
             known_keys: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
+            dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
+                DIAL_WALK_DEADLINE.as_millis() as u64,
+            ),
         })
     }
 
@@ -523,6 +543,9 @@ impl Daemon {
                     known_keys: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
+                    dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
+                        DIAL_WALK_DEADLINE.as_millis() as u64,
+                    ),
                 }))
             }
             None => Ok(None),
@@ -1063,6 +1086,30 @@ impl Daemon {
         }
     }
 
+    /// Return the dial candidate walk budget.
+    ///
+    /// Production returns [`DIAL_WALK_DEADLINE`]. A simulation test can
+    /// shorten the budget with `set_dial_walk_deadline`.
+    pub fn dial_walk_deadline(&self) -> Duration {
+        Duration::from_millis(
+            self.dial_walk_deadline_ms
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    /// Shorten or extend the dial candidate walk budget (test path).
+    ///
+    /// A simulation test uses a budget of a few hundred milliseconds so
+    /// the walk stops inside the test run time. Production never calls
+    /// this method.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_dial_walk_deadline(&self, deadline: Duration) {
+        self.dial_walk_deadline_ms.store(
+            deadline.as_millis() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
     /// Insert a test stack into the overlay state.
     ///
     /// Checks the shutdown flag under the same lock acquisition so
@@ -1387,6 +1434,9 @@ pub enum DialError {
     PeerRejectedIk,
     /// The IK handshake failed for another reason.
     HandshakeFailed(String),
+    /// No candidate answered inside the walk budget. The value holds
+    /// the budget in seconds.
+    WalkTimeout(u64),
     /// A lock was poisoned.
     LockPoisoned,
 }
@@ -1399,6 +1449,9 @@ impl std::fmt::Display for DialError {
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
             Self::PeerRejectedIk => write!(f, "the peer rejected the IK handshake"),
             Self::HandshakeFailed(d) => write!(f, "handshake failed: {d}"),
+            Self::WalkTimeout(secs) => {
+                write!(f, "no candidate answered within {secs} seconds")
+            }
             Self::LockPoisoned => write!(f, "lock poisoned"),
         }
     }
@@ -1459,44 +1512,60 @@ pub async fn dial_peer_by_id(
         }
     }
 
-    // Try each candidate in order until one connects.
-    let mut stream: Option<Box<dyn lptr_transport::Connection>> = None;
-    let mut connected_profile: Option<String> = None;
-    let mut connected_addr: Option<(String, u16)> = None;
+    // Try each candidate in order until one connects. The whole walk
+    // carries one budget: an offline peer must not hold the caller
+    // past the client reply deadline. On expiry the walk future is
+    // dropped. A Tailscale dial that already runs on the blocking pool
+    // stays alive there and closes its socket when it returns, the same
+    // way as a timed-out network join.
+    let walk = async {
+        let mut stream: Option<Box<dyn lptr_transport::Connection>> = None;
+        let mut connected_profile: Option<String> = None;
+        let mut connected_addr: Option<(String, u16)> = None;
 
-    for candidate in &candidates {
-        match candidate {
-            Candidate::Local(addr, port) => {
-                use std::net::SocketAddr;
-                use tokio::net::TcpStream;
-                let sock_addr = SocketAddr::new(*addr, *port);
-                let timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
-                if let Ok(Ok(tcp)) =
-                    tokio::time::timeout(timeout, TcpStream::connect(sock_addr)).await
-                {
-                    let _ = tcp.set_nodelay(true);
-                    stream = Some(Box::new(tcp));
-                    break;
+        for candidate in &candidates {
+            match candidate {
+                Candidate::Local(addr, port) => {
+                    use std::net::SocketAddr;
+                    use tokio::net::TcpStream;
+                    let sock_addr = SocketAddr::new(*addr, *port);
+                    let timeout = Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
+                    if let Ok(Ok(tcp)) =
+                        tokio::time::timeout(timeout, TcpStream::connect(sock_addr)).await
+                    {
+                        let _ = tcp.set_nodelay(true);
+                        stream = Some(Box::new(tcp));
+                        break;
+                    }
+                    // Local failed; fall through to overlay candidates.
                 }
-                // Local failed; fall through to overlay candidates.
-            }
-            Candidate::Overlay(profile_id, addr, port) => {
-                let stack = daemon
-                    .overlay_state()
-                    .lock()
-                    .ok()
-                    .and_then(|os| os.stacks.get(profile_id.as_str()).cloned());
-                if let Some(stack) = stack
-                    && let Ok(conn) = stack.dial(addr, *port).await
-                {
-                    connected_profile = Some(profile_id.clone());
-                    connected_addr = Some((addr.clone(), *port));
-                    stream = Some(conn);
-                    break;
+                Candidate::Overlay(profile_id, addr, port) => {
+                    let stack = daemon
+                        .overlay_state()
+                        .lock()
+                        .ok()
+                        .and_then(|os| os.stacks.get(profile_id.as_str()).cloned());
+                    if let Some(stack) = stack
+                        && let Ok(conn) = stack.dial(addr, *port).await
+                    {
+                        connected_profile = Some(profile_id.clone());
+                        connected_addr = Some((addr.clone(), *port));
+                        stream = Some(conn);
+                        break;
+                    }
                 }
             }
         }
-    }
+
+        (stream, connected_profile, connected_addr)
+    };
+
+    let budget = daemon.dial_walk_deadline();
+    let (stream, connected_profile, connected_addr) = match tokio::time::timeout(budget, walk).await
+    {
+        Ok(v) => v,
+        Err(_) => return Err(DialError::WalkTimeout(budget.as_secs())),
+    };
 
     let mut stream = stream.ok_or(DialError::NoAddress)?;
 

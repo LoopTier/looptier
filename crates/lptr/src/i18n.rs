@@ -885,6 +885,56 @@ mod tests {
         );
     }
 
+    /// The dial walk timeout message also carries a plural selector.
+    /// The service sends the budget as an IPC argument string, so
+    /// `render_ipc_error` must convert a numeric argument to a number
+    /// before Fluent selects the branch.
+    ///
+    /// Falsification: drop the `parse::<i64>()` branch in
+    /// `render_ipc_error` and always build `FluentValue::String` ->
+    /// the German case at 1 renders "Sekunden" -> RED.
+    #[test]
+    fn dial_walk_timeout_message_selects_the_plural_form() {
+        fn render(lang: &str, secs: u64) -> String {
+            let lid: LanguageIdentifier = lang.parse().expect("a valid language tag");
+            let cat = Catalog::load(&[lid]);
+            let mut args = std::collections::BTreeMap::new();
+            args.insert("secs".to_string(), secs.to_string());
+            let err = lptr_ipc::IpcError::with_args(
+                lptr_ipc::ERR_DIAL_WALK_TIMEOUT,
+                "error-dial-walk-timeout",
+                args,
+            );
+            cat.render_ipc_error(&err)
+        }
+
+        let en_one = render("en", 1);
+        assert!(
+            en_one.contains("within 1 second"),
+            "en at 1 must use the singular form, got: {en_one}"
+        );
+        assert!(
+            !en_one.contains("seconds"),
+            "en at 1 must not use the plural form, got: {en_one}"
+        );
+        let en_many = render("en", 45);
+        assert!(
+            en_many.contains("within 45 seconds"),
+            "en at 45 must use the plural form, got: {en_many}"
+        );
+
+        let de_one = render("de", 1);
+        assert!(
+            de_one.contains("von 1 Sekunde geantwortet"),
+            "de at 1 must use Sekunde, got: {de_one}"
+        );
+        let de_many = render("de", 45);
+        assert!(
+            de_many.contains("von 45 Sekunden geantwortet"),
+            "de at 45 must use Sekunden, got: {de_many}"
+        );
+    }
+
     /// The status screen output goes through the catalog. Hardcoding
     /// the English text must make this test fail.
     ///
@@ -992,11 +1042,20 @@ mod tests {
         use std::collections::BTreeSet;
 
         /// Extract sorted key names from FTL content.
+        ///
+        /// A single-line message reads "key = value". A multi-line
+        /// message, such as a plural select expression, reads "key ="
+        /// with the value on the indented lines below. A comment line
+        /// and an indented continuation line carry no key.
         fn keys_from_ftl(content: &str) -> BTreeSet<String> {
             content
                 .lines()
-                .filter(|l| !l.starts_with('#') && !l.starts_with(' ') && l.contains(" = "))
-                .filter_map(|l| l.split(" = ").next())
+                .filter(|l| !l.starts_with('#') && !l.starts_with(' '))
+                .filter_map(|l| {
+                    l.split_once(" = ")
+                        .map(|(key, _)| key)
+                        .or_else(|| l.strip_suffix(" ="))
+                })
                 .map(|k| k.to_string())
                 .collect()
         }

@@ -217,5 +217,11 @@ msg-pair-cancelled-by-requester = инициатор отменил запрос
 
 error-peer-rejected-ik = узел отклонил соединение. Возможно, узел удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr pair request`.
 error-dial-failed = не удалось подключиться: { $detail }
+error-dial-walk-timeout =
+    { $secs ->
+        [one] ни один кандидат не ответил за { $secs } секунду
+        [few] ни один кандидат не ответил за { $secs } секунды
+       *[other] ни один кандидат не ответил за { $secs } секунд
+    }
 msg-discovery-no-point = поблизости нет точек
 msg-discovery-points-nearby = точек поблизости: { $count }

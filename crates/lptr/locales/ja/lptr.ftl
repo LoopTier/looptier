@@ -216,5 +216,6 @@ msg-pair-cancelled-by-requester = リクエスト元がペアリングリクエ�
 
 error-peer-rejected-ik = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }
+error-dial-walk-timeout = { $secs } 秒以内に応答した候補はありませんでした
 msg-discovery-no-point = 近くにポイントはありません
 msg-discovery-points-nearby = { $count } 個のポイントが近くにあります

@@ -207,17 +207,24 @@ fn en_catalog_keys() -> std::collections::HashSet<String> {
     let mut keys = std::collections::HashSet::new();
     for line in content.lines() {
         let trimmed = line.trim();
-        // A Fluent message key is at the start of a line, before ` = `.
-        if let Some(eq_pos) = trimmed.find(" = ") {
-            let candidate = &trimmed[..eq_pos];
-            // Keys contain only lowercase ASCII, digits, and hyphens.
-            if !candidate.is_empty()
-                && candidate
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            {
-                keys.insert(candidate.to_string());
-            }
+        // A Fluent message key is at the start of a line. A single-line
+        // message reads "key = value". A multi-line message, such as a
+        // plural select expression, reads "key =" with the value on the
+        // indented lines below.
+        let candidate = match trimmed.find(" = ") {
+            Some(eq_pos) => &trimmed[..eq_pos],
+            None => match trimmed.strip_suffix(" =") {
+                Some(key) => key,
+                None => continue,
+            },
+        };
+        // Keys contain only lowercase ASCII, digits, and hyphens.
+        if !candidate.is_empty()
+            && candidate
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            keys.insert(candidate.to_string());
         }
     }
     keys

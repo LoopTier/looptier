@@ -854,6 +854,15 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
                 args,
             ))
         }
+        DialError::WalkTimeout(secs) => {
+            let mut args = BTreeMap::new();
+            args.insert("secs".to_string(), secs.to_string());
+            ServerMsg::err(IpcError::with_args(
+                ERR_DIAL_WALK_TIMEOUT,
+                "error-dial-walk-timeout",
+                args,
+            ))
+        }
         DialError::HandshakeFailed(detail) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);

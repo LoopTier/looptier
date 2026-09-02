@@ -337,6 +337,8 @@ pub const ERR_VERSION_MISMATCH: &str = "version_mismatch";
 pub const ERR_UNKNOWN_COMMAND: &str = "unknown_command";
 /// Error code: the outbound dial to the peer failed.
 pub const ERR_DIAL_FAILED: &str = "dial_failed";
+/// Error code: no dial candidate answered inside the walk budget.
+pub const ERR_DIAL_WALK_TIMEOUT: &str = "dial_walk_timeout";
 /// Error code: the network name is not in the registry.
 pub const ERR_UNKNOWN_NETWORK: &str = "unknown_network";
 /// Error code: `network peers` was called with `local`.

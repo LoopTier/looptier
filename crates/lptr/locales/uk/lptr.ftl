@@ -216,5 +216,11 @@ msg-pair-cancelled-by-requester = ініціатор скасував запит
 
 error-peer-rejected-ik = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
 error-dial-failed = не вдалося з'єднатися: { $detail }
+error-dial-walk-timeout =
+    { $secs ->
+        [one] жоден кандидат не відповів за { $secs } секунду
+        [few] жоден кандидат не відповів за { $secs } секунди
+       *[other] жоден кандидат не відповів за { $secs } секунд
+    }
 msg-discovery-no-point = поблизу немає точок
 msg-discovery-points-nearby = точок поблизу: { $count }

@@ -217,5 +217,10 @@ msg-pair-cancelled-by-requester = il richiedente ha annullato la richiesta di ab
 
 error-peer-rejected-ik = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr pair request`.
 error-dial-failed = connessione non riuscita: { $detail }
+error-dial-walk-timeout =
+    { $secs ->
+        [one] nessun candidato ha risposto entro { $secs } secondo
+       *[other] nessun candidato ha risposto entro { $secs } secondi
+    }
 msg-discovery-no-point = nessun punto nelle vicinanze
 msg-discovery-points-nearby = { $count } punti nelle vicinanze

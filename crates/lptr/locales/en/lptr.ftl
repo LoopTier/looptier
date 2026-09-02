@@ -120,6 +120,11 @@ error-expected-input = expected a pick input message
 error-wire-responder-exited = the pairing responder exited before the exchange completed
 error-peer-rejected-ik = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
 error-dial-failed = dial failed: { $detail }
+error-dial-walk-timeout =
+    { $secs ->
+        [one] no candidate answered within { $secs } second
+       *[other] no candidate answered within { $secs } seconds
+    }
 
 # -- Network output --
 header-type = TYPE
