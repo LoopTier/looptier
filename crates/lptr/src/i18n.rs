@@ -209,6 +209,24 @@ impl Catalog {
 
     // -- Error rendering --
 
+    /// Render a client error as user-facing text.
+    pub fn render_client_error(&self, err: &crate::client::ClientError) -> String {
+        use crate::client::ClientError;
+        match err {
+            ClientError::NoService => self.get("error-no-service"),
+            ClientError::LostConnection => self.get("error-lost-connection"),
+            // The message carries a plural selector. The second count
+            // must reach Fluent as a number, not as a string, or every
+            // count selects the default branch.
+            ClientError::NoReply(secs) => {
+                self.getn1("error-service-no-reply", "secs", *secs as i64)
+            }
+            ClientError::Protocol(detail) => self.get1("error-protocol", "detail", detail),
+            ClientError::IpcError(e) => self.render_ipc_error(e),
+            ClientError::Io(e) => e.to_string(),
+        }
+    }
+
     /// Render a daemon error as user-facing text.
     pub fn render_daemon_error(&self, err: &DaemonError) -> String {
         match err {
@@ -882,6 +900,65 @@ mod tests {
         assert!(
             result_five.contains("5") && result_five.contains("items"),
             "getn1 with 5 must select [other], got: {result_five}"
+        );
+    }
+
+    /// The no-reply message carries a Fluent plural selector in the
+    /// English, German, and Russian catalogs. The production render
+    /// path must pass the second count as a number, so CLDR plural
+    /// rules select the branch. German has two forms. Russian has
+    /// three.
+    ///
+    /// Falsification: change `Catalog::getn1` to wrap the value in
+    /// `FluentValue::String` -> every count falls to the default
+    /// branch and the German case at 1 renders "Sekunden" -> RED.
+    #[test]
+    fn no_reply_message_selects_the_plural_form() {
+        fn render(lang: &str, secs: u64) -> String {
+            let lid: LanguageIdentifier = lang.parse().expect("a valid language tag");
+            let cat = Catalog::load(&[lid]);
+            cat.render_client_error(&crate::client::ClientError::NoReply(secs))
+        }
+
+        // English: singular at 1, plural at 60.
+        let en_one = render("en", 1);
+        assert!(
+            en_one.contains("within 1 second."),
+            "en at 1 must use the singular form, got: {en_one}"
+        );
+        let en_many = render("en", 60);
+        assert!(
+            en_many.contains("within 60 seconds."),
+            "en at 60 must use the plural form, got: {en_many}"
+        );
+
+        // German: Sekunde at 1, Sekunden at 60.
+        let de_one = render("de", 1);
+        assert!(
+            de_one.contains("von 1 Sekunde geantwortet"),
+            "de at 1 must use Sekunde, got: {de_one}"
+        );
+        let de_many = render("de", 60);
+        assert!(
+            de_many.contains("von 60 Sekunden geantwortet"),
+            "de at 60 must use Sekunden, got: {de_many}"
+        );
+
+        // Russian: one, few, and other forms.
+        let ru_one = render("ru", 1);
+        assert!(
+            ru_one.contains("\u{437}\u{430} 1 \u{441}\u{435}\u{43a}\u{443}\u{43d}\u{434}\u{443}"), // за 1 секунду
+            "ru at 1 must use the one form, got: {ru_one}"
+        );
+        let ru_few = render("ru", 3);
+        assert!(
+            ru_few.contains("\u{437}\u{430} 3 \u{441}\u{435}\u{43a}\u{443}\u{43d}\u{434}\u{44b}"), // за 3 секунды
+            "ru at 3 must use the few form, got: {ru_few}"
+        );
+        let ru_many = render("ru", 60);
+        assert!(
+            ru_many.contains("\u{437}\u{430} 60 \u{441}\u{435}\u{43a}\u{443}\u{43d}\u{434}."), // за 60 секунд.
+            "ru at 60 must use the other form, got: {ru_many}"
         );
     }
 

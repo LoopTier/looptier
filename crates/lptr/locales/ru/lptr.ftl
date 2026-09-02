@@ -205,7 +205,12 @@ msg-request-ended = запрос { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = служба не работает. Запустите её: lptr service run
-error-service-no-reply = служба не ответила за { $secs } секунд. Перезапустите её: lptr service run
+error-service-no-reply =
+    { $secs ->
+        [one] служба не ответила за { $secs } секунду. Перезапустите её: lptr service run
+        [few] служба не ответила за { $secs } секунды. Перезапустите её: lptr service run
+       *[other] служба не ответила за { $secs } секунд. Перезапустите её: lptr service run
+    }
 error-lost-connection = соединение со службой потеряно
 error-protocol = ошибка протокола: { $detail }
 error-invalid-pick-number = недопустимый номер выбора
