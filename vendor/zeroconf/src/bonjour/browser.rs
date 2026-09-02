@@ -55,20 +55,45 @@ struct ResolveTicket {
     interface_index: u32,
     /// True after a removal event for the same name and interface.
     ///
-    /// The mutex also orders the cancel against the delivery of the
-    /// `Add`: the worker holds it while it delivers the event. A cancel
-    /// therefore either wins the lock, and the worker drops its event, or
-    /// waits for the delivery, and its `Remove` event follows the `Add`.
+    /// The mutex also orders the cancel against the delivery of an
+    /// event: the worker holds it while it delivers. A cancel therefore
+    /// either wins the lock, and the worker drops its event, or waits
+    /// for the delivery, and its `Remove` event follows.
     cancelled: Mutex<bool>,
 }
 
 impl ResolveTicket {
-    /// Return true when a removal event cancelled this worker.
-    fn is_cancelled(&self) -> bool {
+    /// Deliver one event of this worker, unless a removal cancelled it.
+    ///
+    /// The worker holds the cancel lock while `deliver` runs. A removal
+    /// event that runs at the same time either wins the lock, and this
+    /// worker drops its event, or waits for the delivery, and its
+    /// `Remove` follows this event. Without the lock a cancel could pass
+    /// between the check and the delivery, and the late event would put
+    /// a departed service back in the cache of the consumer.
+    ///
+    /// Every event of a resolve worker goes through this method: the
+    /// `Add` of a resolved service and the `AddFailed` of a failed
+    /// chain.
+    ///
+    /// # Invariant
+    ///
+    /// `deliver` runs while this thread holds the ticket mutex. It must
+    /// build one event and hand it to the consumer callback, and no
+    /// more. It must not block. It must not re-enter the cancel path or
+    /// the slot registry of the same browser, because
+    /// `cancel_resolves` takes the registry lock and then this mutex.
+    fn deliver_unless_cancelled(&self, deliver: impl FnOnce()) {
         // A poisoned lock cannot happen: no code panics while it holds
         // this mutex. Treat it as a cancel, which drops one event and
         // never invents a peer.
-        self.cancelled.lock().map(|c| *c).unwrap_or(true)
+        let Ok(cancelled) = self.cancelled.lock() else {
+            return;
+        };
+        if *cancelled {
+            return;
+        }
+        deliver();
     }
 }
 
@@ -309,15 +334,16 @@ impl BonjourResolveContext {
     ///
     /// A cancelled chain reports nothing: the daemon withdrew the service,
     /// so the failure says nothing new.
+    ///
+    /// The delivery runs under the ticket lock, exactly like the `Add`
+    /// path. [`ResolveTicket::deliver_unless_cancelled`] holds the
+    /// order against a removal that runs at the same time.
     fn invoke_error(&self, detail: &Error) {
-        if self.ticket.is_cancelled() {
-            return;
-        }
-        self.invoke_callback(Ok(add_failed(
-            &self.name,
-            self.interface_index,
-            detail.to_string(),
-        )));
+        // Build the event before the lock. The delivery under the lock
+        // must stay short.
+        let event = add_failed(&self.name, self.interface_index, detail.to_string());
+        self.ticket
+            .deliver_unless_cancelled(|| self.invoke_callback(Ok(event)));
     }
 }
 
@@ -680,24 +706,24 @@ unsafe fn handle_get_address_info(
         .build()
         .expect("could not build ServiceResolution");
 
-    // Deliver under the ticket lock. A removal event that runs now either
-    // wins the lock, and this chain drops its event, or it waits for the
-    // delivery, and its `Remove` follows this `Add`. Without the lock the
-    // `Add` could pass the check and reach the consumer after the
-    // `Remove`, which would put a departed service back in the cache.
+    // Deliver under the ticket lock. A removal event that runs now
+    // either wins the lock, and this chain drops its event, or it waits
+    // for the delivery, and its `Remove` follows this `Add`. Without the
+    // lock the `Add` could pass the check and reach the consumer after
+    // the `Remove`, which would put a departed service back in the
+    // cache.
+    //
+    // The closure runs with the ticket mutex held. It must keep the
+    // invariant of `ResolveTicket::deliver_unless_cancelled`: build one
+    // event, hand it to the consumer callback, and nothing more. It must
+    // not block, and it must not re-enter the cancel path or the slot
+    // registry of the same browser.
+    //
+    // The chain counts as dispatched in every case. A cancelled chain
+    // must not try the next address family either.
     let ticket = Arc::clone(&ctx.ticket);
-    let Ok(cancelled) = ticket.cancelled.lock() else {
-        ctx.dispatched = true;
-        return Ok(());
-    };
-    if *cancelled {
-        ctx.dispatched = true;
-        return Ok(());
-    }
-
     ctx.dispatched = true;
-    ctx.invoke_callback(Ok(BrowserEvent::Add(result)));
-    drop(cancelled);
+    ticket.deliver_unless_cancelled(|| ctx.invoke_callback(Ok(BrowserEvent::Add(result))));
 
     Ok(())
 }
@@ -705,6 +731,29 @@ unsafe fn handle_get_address_info(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    /// Serializes every test that takes a slot of the resolve budget.
+    ///
+    /// [`RESOLVES_IN_FLIGHT`] is process-wide. Two such tests in
+    /// parallel share the 32 slots, so the test that fills the budget
+    /// would refuse the worker of the other test.
+    static BUDGET: Mutex<()> = Mutex::new(());
+
+    /// Take the budget lock.
+    ///
+    /// A failed assertion in an earlier test poisons the lock. The guard
+    /// stays valid, so recover it instead of failing every later test.
+    fn budget_lock() -> std::sync::MutexGuard<'static, ()> {
+        BUDGET.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Report whether the ticket delivers one event now.
+    fn delivers(ticket: &ResolveTicket) -> bool {
+        let delivered = Cell::new(false);
+        ticket.deliver_unless_cancelled(|| delivered.set(true));
+        delivered.get()
+    }
 
     /// A removal cancels only the resolve worker of the same name and
     /// interface. A worker leaves the registry when its slot drops, and
@@ -719,6 +768,7 @@ mod tests {
     /// callback of the daemon, so only a live browse covers that call.
     #[test]
     fn removal_cancels_the_matching_resolve() {
+        let _budget = budget_lock();
         let ctx = BonjourBrowserContext::default();
 
         let slot = ResolveSlot::acquire(&ctx.resolves, "peer-a", 3).expect("a slot must be free");
@@ -726,20 +776,20 @@ mod tests {
         let other_interface =
             ResolveSlot::acquire(&ctx.resolves, "peer-a", 7).expect("a slot must be free");
 
-        assert!(!slot.ticket().is_cancelled(), "a new worker runs");
+        assert!(delivers(&slot.ticket()), "a new worker delivers its event");
 
         ctx.cancel_resolves("peer-a", 3);
 
         assert!(
-            slot.ticket().is_cancelled(),
+            !delivers(&slot.ticket()),
             "the removal must cancel the worker of the same name and interface"
         );
         assert!(
-            !other.ticket().is_cancelled(),
+            delivers(&other.ticket()),
             "the removal must not cancel another name"
         );
         assert!(
-            !other_interface.ticket().is_cancelled(),
+            delivers(&other_interface.ticket()),
             "the removal must not cancel another interface"
         );
 
@@ -774,6 +824,86 @@ mod tests {
             ctx.resolves.lock().expect("lock").len(),
             MAX_RESOLVES_IN_FLIGHT,
             "the registry must hold one entry per running worker"
+        );
+    }
+
+    /// A cancel that starts during a delivery waits for that delivery.
+    ///
+    /// The browse thread cancels the worker and then reports the
+    /// `Remove`. The worker delivers its failed add. The consumer must
+    /// see the failed add first and the `Remove` second. The other
+    /// order puts a departed service back in the cache, because
+    /// `apply_session_event` keeps the peer of a failed add.
+    ///
+    /// The test widens the race window: the delivery of the worker
+    /// sleeps while it holds the ticket lock. Production code must not
+    /// do this. The invariant of `deliver_unless_cancelled` forbids it.
+    ///
+    /// Falsification: revert `invoke_error` to the unlocked form, which
+    /// reads the cancel state, releases the lock, and only then calls
+    /// `invoke_callback`. The cancel then wins the gap, the `Remove`
+    /// reaches the log first, and the order assertion goes red.
+    #[test]
+    fn a_cancel_during_a_failed_delivery_waits_for_it() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let _budget = budget_lock();
+        let ctx = BonjourBrowserContext::default();
+
+        // The log records the order the consumer sees.
+        let log: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        // The browse thread starts the cancel only after the delivery
+        // of the worker reached the consumer callback.
+        let in_delivery = Arc::new(Barrier::new(2));
+
+        let slot = ResolveSlot::acquire(&ctx.resolves, "peer-a", 3).expect("a slot must be free");
+        let ticket = slot.ticket();
+
+        let callback_log = Arc::clone(&log);
+        let callback_gate = Arc::clone(&in_delivery);
+        let callback: Arc<ServiceBrowserCallback> =
+            Arc::new(move |result: Result<BrowserEvent>, _user| {
+                assert!(
+                    matches!(result, Ok(BrowserEvent::AddFailed(_))),
+                    "a failed chain must report a failed add"
+                );
+                callback_gate.wait();
+                // Widen the race window. The ticket lock must hold the
+                // cancel back for this time.
+                std::thread::sleep(Duration::from_millis(100));
+                callback_log.lock().expect("lock").push("add-failed");
+            });
+
+        let worker = std::thread::spawn(move || {
+            // Hold the slot until the chain ends, as a real worker does.
+            let _slot = slot;
+            let resolve_ctx = BonjourResolveContext {
+                service_discovered_callback: Some(callback),
+                user_context: None,
+                name: "peer-a".to_string(),
+                kind: "_looptier._tcp".to_string(),
+                domain: "local".to_string(),
+                interface_index: 3,
+                resolved_port: 0,
+                resolved_txt: None,
+                dispatched: false,
+                ticket,
+            };
+            let detail: Error = "resolve failed".to_string().into();
+            resolve_ctx.invoke_error(&detail);
+        });
+
+        in_delivery.wait();
+        ctx.cancel_resolves("peer-a", 3);
+        log.lock().expect("lock").push("remove");
+
+        worker.join().expect("the worker thread must end");
+
+        assert_eq!(
+            *log.lock().expect("lock"),
+            vec!["add-failed", "remove"],
+            "the cancel must wait for the delivery, so the removal follows the failed add"
         );
     }
 }

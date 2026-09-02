@@ -167,3 +167,23 @@ The worker delivers the `Add` while it holds the lock of its ticket, so
 a cancel that runs at the same time either wins the lock, and the worker
 drops the event, or waits for the delivery, and its `Remove` follows the
 `Add`.
+
+## src/bonjour/browser.rs: the failed add delivers under the ticket lock
+
+The first version of the cancel guard delivered the `Add` under the
+ticket lock, but the failure path read the cancel state, released the
+lock, and only then delivered the `AddFailed`. A removal that ran in
+that gap set the cancel flag and reported its `Remove` first. The late
+`AddFailed` then reached the consumer after the `Remove`, and
+`apply_session_event` in LoopTier keeps the peer of a failed add. A
+departed service came back into the cache.
+
+`ResolveTicket::deliver_unless_cancelled` now holds the lock over the
+whole delivery. Both events of a worker, the `Add` and the `AddFailed`,
+go through it. The method documents the invariant of the closure: build
+one event, hand it to the consumer callback, do not block, and do not
+re-enter the cancel path or the slot registry of the same browser.
+
+The unit tests of the module now take a lock over the process-wide
+resolve budget, because a test that fills the budget would otherwise
+refuse the worker of a test that runs in parallel.
