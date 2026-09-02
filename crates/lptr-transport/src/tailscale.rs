@@ -4,6 +4,11 @@
 //! (dial, listen, accept) run on a dedicated thread via
 //! `spawn_blocking`. The node runs entirely in userspace: no TUN
 //! device, no root, no external daemon.
+//!
+//! The dial uses `TsnetDialTimeout` from the overlay Go file
+//! `go/looptier_dial.go`, not the upstream `tailscale_dial`. The
+//! upstream form dials with `context.Background()`, so a peer that
+//! never answers holds the FFI call and its blocking thread forever.
 
 #![cfg(feature = "net-tailscale")]
 
@@ -37,10 +42,20 @@ unsafe extern "C" {
     fn tailscale_set_ephemeral(sd: TailscaleHandle, ephemeral: c_int) -> c_int;
     fn tailscale_set_logfd(sd: TailscaleHandle, fd: c_int) -> c_int;
     fn tailscale_getips(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
-    fn tailscale_dial(
+    /// The bounded dial from the overlay file `go/looptier_dial.go`.
+    ///
+    /// The upstream `tailscale_dial` dials with `context.Background()`,
+    /// so the call never returns while the node retries a peer. This
+    /// function takes a deadline. The upstream `tailscale.c` has no
+    /// wrapper for it, so the binding uses the name of the Go export.
+    /// The archive exports the symbol with C linkage, the same way as
+    /// every other `//export` function of the package.
+    #[link_name = "TsnetDialTimeout"]
+    fn tailscale_dial_timeout(
         sd: TailscaleHandle,
         network: *const c_char,
         addr: *const c_char,
+        timeout_ms: c_int,
         conn_out: *mut TailscaleConn,
     ) -> c_int;
     fn tailscale_listen(
@@ -375,6 +390,12 @@ impl NetworkStack for TailscaleNode {
             let target = format!("{addr}:{port}");
             // Run the blocking dial on a dedicated thread. The fd is
             // wrapped in OwnedRawFd so a cancelled future closes it.
+            //
+            // The dial carries its own deadline. A tokio timeout would
+            // only drop the future: the blocking thread would stay in
+            // the FFI call, and the thread would leak for the life of
+            // the process. The Go side cancels the dial context
+            // instead, so the call returns and the thread ends.
             let owned_fd = tokio::task::spawn_blocking(move || {
                 let c_net = CString::new("tcp").unwrap();
                 let c_addr = CString::new(target.as_str()).map_err(|_| TransportError::Io {
@@ -382,7 +403,16 @@ impl NetworkStack for TailscaleNode {
                     source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
                 })?;
                 let mut conn: TailscaleConn = 0;
-                let rc = unsafe { tailscale_dial(sd, c_net.as_ptr(), c_addr.as_ptr(), &mut conn) };
+                let timeout_ms = (crate::TAILSCALE_DIAL_TIMEOUT_SECS * 1000) as c_int;
+                let rc = unsafe {
+                    tailscale_dial_timeout(
+                        sd,
+                        c_net.as_ptr(),
+                        c_addr.as_ptr(),
+                        timeout_ms,
+                        &mut conn,
+                    )
+                };
                 if rc != 0 {
                     return Err(TransportError::Io {
                         context: format!("dial {target}"),

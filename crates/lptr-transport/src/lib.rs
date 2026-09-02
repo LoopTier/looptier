@@ -45,6 +45,24 @@ pub const PRE_HANDSHAKE_IDLE_SECS: u64 = 15;
 /// Per-address connect timeout (seconds).
 pub const CONNECT_TIMEOUT_SECS: u64 = 3;
 
+/// Deadline for one Tailscale overlay dial (seconds).
+///
+/// A tailnet dial can cross a DERP relay, so it needs much more time
+/// than the LAN connect timeout. The Tailscale stack passes this value
+/// into the Go dial context, so the FFI call returns at the deadline
+/// instead of waiting for a peer that never answers.
+///
+/// The value comes from a measurement. The first dial between two nodes
+/// of the headscale fixture took 10.2 to 10.4 seconds in three runs, so
+/// a healthy cold dial costs about ten seconds. The deadline is three
+/// times that cost. It also matches the connect deadline that the
+/// EasyTier stack passes to its own dial.
+///
+/// A caller that awaits one overlay dial of any stack kind applies the
+/// same deadline from the outside. The value is the upper bound of one
+/// overlay dial attempt.
+pub const TAILSCALE_DIAL_TIMEOUT_SECS: u64 = 30;
+
 /// Browse window for `point discover` (seconds).
 pub const BROWSE_WINDOW_SECS: u64 = 3;
 

@@ -3,6 +3,20 @@
 //! When the `net-tailscale` feature is enabled, this script compiles
 //! the libtailscale Go source into a C archive (`libtailscale.a`) and
 //! tells cargo to link it. The Go toolchain must be on PATH.
+//!
+//! # The overlay
+//!
+//! `third_party/libtailscale` is a submodule that points at the
+//! upstream commit, so the build never writes into that tree. The Go
+//! files in `go/` are the overlay of this crate. The script copies the
+//! submodule source into `OUT_DIR`, copies the overlay files over it,
+//! and builds the archive from the result. An overlay file declares
+//! `package main`, the package of the submodule, so it can use the
+//! server table and the helper functions of the upstream source.
+//!
+//! An overlay file must not replace an upstream file. The copy would
+//! then hide an upstream change without a build error. Add a new file
+//! name instead.
 
 fn main() {
     #[cfg(feature = "net-tailscale")]
@@ -46,11 +60,17 @@ fn build_libtailscale() {
     let local_src = out_dir.join("libtailscale-src");
     copy_dir_recursive(&libtailscale_dir, &local_src);
 
+    // Add the overlay files of this crate. They join the same Go
+    // package as the submodule source.
+    let overlay_dir = manifest_dir.join("go");
+    copy_overlay(&overlay_dir, &local_src);
+
     // Read the Go version from go.mod so a submodule bump keeps
     // working. Prefer a `toolchain` directive; fall back to `go`.
     let toolchain_version = read_go_version(&local_src.join("go.mod"));
 
     println!("cargo::rerun-if-changed={}", libtailscale_dir.display());
+    println!("cargo::rerun-if-changed={}", overlay_dir.display());
 
     let mut cmd = Command::new(&go);
     cmd.args([
@@ -138,6 +158,34 @@ fn which_go() -> Option<String> {
         }
     }
     None
+}
+
+/// Copy the overlay files of this crate into the staged Go package.
+///
+/// The function fails the build when an overlay file would replace a
+/// file of the submodule. A silent replacement would hide an upstream
+/// change.
+#[cfg(feature = "net-tailscale")]
+fn copy_overlay(src: &std::path::Path, dst: &std::path::Path) {
+    let entries = std::fs::read_dir(src)
+        .unwrap_or_else(|e| panic!("read overlay dir {}: {e}", src.display()));
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| panic!("read overlay entry: {e}"));
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let dest = dst.join(entry.file_name());
+        if dest.exists() {
+            panic!(
+                "the overlay file {} would replace a file of the libtailscale submodule. \
+                 Give the overlay file another name.",
+                dest.display()
+            );
+        }
+        std::fs::copy(&path, &dest)
+            .unwrap_or_else(|e| panic!("copy {} to {}: {e}", path.display(), dest.display()));
+    }
 }
 
 #[cfg(feature = "net-tailscale")]

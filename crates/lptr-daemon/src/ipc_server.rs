@@ -672,7 +672,34 @@ async fn handle_pair_request_flow(
             }
         };
         let port = lptr_transport::DEFAULT_PORT;
-        let mut overlay_stream = match stack.dial(&peer_addr, port).await {
+        // Bound the dial. The pair request walks no candidate list, so
+        // this one dial carries the whole wait of the client. The
+        // Tailscale stack also bounds the dial inside the FFI call;
+        // this timeout covers every stack kind.
+        let dial_deadline =
+            tokio::time::Duration::from_secs(lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS);
+        let dial_result =
+            match tokio::time::timeout(dial_deadline, stack.dial(&peer_addr, port)).await {
+                Ok(r) => r,
+                Err(_) => {
+                    let mut args = BTreeMap::new();
+                    args.insert(
+                        "detail".to_string(),
+                        format!(
+                            "dial {peer_addr}:{port}: timed out after {}s",
+                            lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS
+                        ),
+                    );
+                    let reply = ServerMsg::err(IpcError::with_args(
+                        "transport_error",
+                        "error-transport",
+                        args,
+                    ));
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
+                }
+            };
+        let mut overlay_stream = match dial_result {
             Ok(s) => s,
             Err(e) => {
                 let mut args = BTreeMap::new();

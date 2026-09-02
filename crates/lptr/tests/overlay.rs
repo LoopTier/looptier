@@ -759,6 +759,61 @@ fn pair_ping_fixture_tailnet() {
     );
 }
 
+/// Probe: a dial to a tailnet address that no node owns returns.
+///
+/// The upstream `TsnetDial` dials with `context.Background()`, so a
+/// dial to an address that answers nothing never returns, and its
+/// blocking thread stays for the life of the process. The overlay
+/// export `TsnetDialTimeout` bounds the dial with
+/// `TAILSCALE_DIAL_TIMEOUT_SECS`.
+///
+/// The test carries the `ignore` attribute because it can cost the
+/// whole deadline. Run it by name:
+///
+/// ```text
+/// cargo nextest run -p lptr --test overlay --run-ignored only \
+///     unrouted_tailnet_dial_returns_within_the_deadline
+/// ```
+///
+/// Falsification: bind the dial to the upstream `tailscale_dial` again.
+/// The call then never returns and the test hangs.
+#[test]
+#[ignore = "timing probe: one dial can cost the whole deadline"]
+fn unrouted_tailnet_dial_returns_within_the_deadline() {
+    use lptr_transport::stack::NetworkStack;
+
+    let hs = HeadscaleFixture::start();
+    let dir = tempfile::TempDir::new().unwrap();
+    let node = lptr_transport::tailscale::TailscaleNode::join(
+        dir.path().join("ts"),
+        &hs.url,
+        &hs.key1,
+        "probe-node",
+    )
+    .expect("the probe node must join the fixture tailnet");
+
+    // 100.64.0.99 lies inside the prefix of the fixture, and no node
+    // owns it. Nothing answers the dial.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the probe needs a runtime");
+    let start = std::time::Instant::now();
+    let result = runtime.block_on(node.dial("100.64.0.99", lptr_transport::DEFAULT_PORT));
+    let elapsed = start.elapsed();
+    println!("unrouted tailnet dial returned after {elapsed:?}");
+
+    assert!(
+        result.is_err(),
+        "a dial to an address that no node owns must fail"
+    );
+    let budget = Duration::from_secs(lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS + 5);
+    assert!(
+        elapsed < budget,
+        "the dial must return within {budget:?}; it took {elapsed:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
