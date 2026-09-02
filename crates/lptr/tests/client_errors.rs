@@ -97,11 +97,11 @@ fn kill_mid_request() {
 /// hang the client. The client applies the reply deadline, names the
 /// deadline in seconds, shows the restart hint, and exits non-zero.
 ///
-/// The wait is real, so the test runs for about 60 seconds. The nextest
+/// The wait is real, so the test runs for about 90 seconds. The nextest
 /// runner marks it SLOW. That mark is expected.
 ///
 /// Falsification: remove the timeout wrap from `client::call_with_params`
-/// -> the client waits forever -> the 90-second command timeout fires.
+/// -> the client waits forever -> the 120-second command timeout fires.
 #[test]
 fn silent_service_reply_deadline() {
     let tmp = TempDir::new().unwrap();
@@ -121,7 +121,7 @@ fn silent_service_reply_deadline() {
     let margin = std::time::Duration::from_secs(10);
     // The command timeout stands above the deadline plus the margin. A
     // client without the deadline fails here.
-    let command_timeout = std::time::Duration::from_secs(90);
+    let command_timeout = std::time::Duration::from_secs(120);
 
     let start = std::time::Instant::now();
     let output = lptr_cmd(tmp.path())
@@ -145,7 +145,7 @@ fn silent_service_reply_deadline() {
 
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
     assert!(
-        stderr.contains("did not answer within 60 seconds"),
+        stderr.contains("did not answer within 90 seconds"),
         "the error must name the deadline, got: {stderr}"
     );
     assert!(

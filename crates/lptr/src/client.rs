@@ -12,12 +12,23 @@ use tokio::time::Duration;
 ///
 /// The deadline is a safety net against a service that accepts the
 /// connection and then stalls. It stays above every legitimate
-/// service-side bound of a simple call: the 45-second dial walk budget
-/// (`DIAL_WALK_DEADLINE` in `lptr-daemon`) plus the 10-second handshake
-/// that follows the walk, which is 55 seconds together, and the
-/// 25-second network join deadline (`NETWORK_JOIN_DEADLINE`). The
-/// remainder is the margin.
-pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 60;
+/// service-side bound of a simple call. `point ping` holds the longest
+/// bound, because it dials and then measures:
+///
+/// - the 45-second dial walk budget (`DIAL_WALK_DEADLINE` in
+///   `lptr-daemon`),
+/// - the 10-second handshake that follows the walk
+///   (`HANDSHAKE_TIMEOUT_SECS` in `lptr-secure`),
+/// - 4 probes (`PING_PROBE_COUNT`) with a 5-second reply timeout each
+///   (`PING_PROBE_TIMEOUT_SECS` in `lptr-daemon`), which is 20 seconds,
+/// - the 3 intervals between the 4 probes, 1000 ms each
+///   (`PING_INTERVAL_MS`), which is 3 seconds.
+///
+/// That is 78 seconds. The other simple calls stay below it:
+/// `point paths` dials, handshakes, and sends one latency probe, which
+/// is 60 seconds; `network add` runs alone under the 25-second join
+/// deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
+pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
 /// Read deadline for the first message of the pairing stream, in
 /// seconds.
@@ -376,13 +387,16 @@ mod tests {
     /// The simple call deadline must stay above the longest legitimate
     /// service-side wait of a simple command.
     ///
-    /// A `point connect` runs the dial walk and then the XX handshake
-    /// on the connected stream, so the two bounds add up. A network
-    /// join runs alone under its own deadline.
+    /// `point ping` holds the longest path. It runs the dial walk, then
+    /// the XX handshake on the connected stream, then the ping probes.
+    /// Each probe carries its own reply timeout, and the handler waits
+    /// one interval between two probes. All four bounds add up.
+    /// `point paths` runs the same dial path with one probe, so the ping
+    /// path covers it. A network join runs alone under its own deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
-    /// Raise `lptr_secure::HANDSHAKE_TIMEOUT_SECS` to 15, so the walk
-    /// and the handshake sum to 60 -> RED.
+    /// Raise `lptr_daemon::PING_PROBE_TIMEOUT_SECS` to 9, so the ping
+    /// path sums to 94 -> RED.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -391,11 +405,19 @@ mod tests {
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the network join deadline ({join} s)"
         );
-        let dial = lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS;
+        let probes =
+            u64::from(lptr_secure::PING_PROBE_COUNT) * lptr_daemon::PING_PROBE_TIMEOUT_SECS;
+        let intervals =
+            u64::from(lptr_secure::PING_PROBE_COUNT - 1) * lptr_secure::PING_INTERVAL_MS / 1000;
+        let ping = lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
+            + lptr_secure::HANDSHAKE_TIMEOUT_SECS
+            + probes
+            + intervals;
         assert!(
-            CLIENT_REPLY_TIMEOUT_SECS > dial,
+            CLIENT_REPLY_TIMEOUT_SECS > ping,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
-             the dial walk budget plus the handshake ({dial} s)"
+             the complete ping path: the dial walk budget, the handshake, \
+             the probe timeouts, and the probe intervals ({ping} s)"
         );
     }
 }

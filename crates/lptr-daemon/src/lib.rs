@@ -1257,8 +1257,14 @@ impl Daemon {
 // Shared IK session task
 // ---------------------------------------------------------------------------
 
-/// Timeout for a single ping probe reply (seconds).
-const PING_PROBE_TIMEOUT_SECS: u64 = 5;
+/// Timeout for a single ping probe reply, in seconds.
+///
+/// The `point ping` handler applies this timeout to each of the
+/// `lptr_secure::PING_PROBE_COUNT` probes. The `point paths` handler
+/// applies it to the one latency probe. The client reply deadline
+/// (`CLIENT_REPLY_TIMEOUT_SECS` in the `lptr` crate) covers the sum, so
+/// the constant is public.
+pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
 /// Run the read/write loop for an established IK session.
 ///
