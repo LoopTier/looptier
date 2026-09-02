@@ -72,11 +72,15 @@ fn build_libtailscale() {
     println!("cargo::rerun-if-changed={}", libtailscale_dir.display());
     println!("cargo::rerun-if-changed={}", overlay_dir.display());
 
+    // `-trimpath` keeps the absolute paths of the build machine out of
+    // the archive. Without it the archive records the `OUT_DIR` path
+    // and the module cache path of the builder.
     let mut cmd = Command::new(&go);
     cmd.args([
         "build",
         "-buildmode=c-archive",
         "-buildvcs=false",
+        "-trimpath",
         "-o",
         archive.to_str().unwrap(),
         ".",
