@@ -12,20 +12,31 @@ use tokio::time::Duration;
 ///
 /// The deadline is a safety net against a service that accepts the
 /// connection and then stalls. It stays above every legitimate
-/// service-side bound: the 45-second dial walk budget
-/// (`DIAL_WALK_DEADLINE` in `lptr-daemon`) plus the 10-second
-/// handshake, and the 25-second network join deadline
-/// (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
+/// service-side bound of a simple call: the 45-second dial walk budget
+/// (`DIAL_WALK_DEADLINE` in `lptr-daemon`) plus the 10-second handshake
+/// that follows the walk, which is 55 seconds together, and the
+/// 25-second network join deadline (`NETWORK_JOIN_DEADLINE`). The
+/// remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 60;
 
 /// Read deadline for the first message of the pairing stream, in
 /// seconds.
 ///
 /// The first message arrives only after the service completes the whole
-/// outbound flow: the 45-second dial walk, the 10-second XX handshake,
-/// the 30-second read of the target `pair_info`, and the 120-second
-/// pending window in which the human on the target runs
-/// `lptr access allow`. The remainder is the margin.
+/// outbound pair flow. The pair request walks no candidate list, so the
+/// dial walk budget does not apply. The flow bounds are the ones of the
+/// pair handler:
+///
+/// - The overlay path: the 30-second overlay dial
+///   (`TAILSCALE_DIAL_TIMEOUT_SECS`), the 10-second XX handshake, the
+///   30-second read of the target `pair_info`, and the 120-second
+///   pending window in which the human on the target runs
+///   `lptr access allow`. That is 190 seconds.
+/// - The local path: the 3-second browse window, the 3-second TCP
+///   connect, and the same handshake, read, and pending window. That is
+///   166 seconds.
+///
+/// The remainder is the margin.
 pub const PAIR_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 
 /// Read deadline for one later message of the pairing stream, in
@@ -327,32 +338,51 @@ mod tests {
     }
 
     /// The first read of the pairing stream waits for the whole
-    /// outbound flow. Its deadline must cover the dial walk, the XX
-    /// handshake, the read of the target `pair_info`, and the pending
-    /// window. A shorter deadline would blame the service while the
+    /// outbound pair flow. The pair handler walks no candidate list, so
+    /// the deadline follows the bounds of the pair paths, not the dial
+    /// walk budget.
+    ///
+    /// The overlay path bounds are the overlay dial, the XX handshake,
+    /// the read of the target `pair_info`, and the pending window. The
+    /// local path replaces the overlay dial with the browse window plus
+    /// the TCP connect timeout. The deadline must cover the longer of
+    /// the two. A shorter deadline would blame the service while the
     /// human on the target still decides.
     ///
     /// Falsification: set `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` to the
-    /// later-read value (180) -> RED.
+    /// later-read value (180) -> RED. Raise
+    /// `lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS` to 90 -> RED.
     #[test]
     fn pair_stream_first_read_deadline_covers_the_whole_flow() {
-        let flow = lptr_daemon::DIAL_WALK_DEADLINE.as_secs()
-            + lptr_secure::HANDSHAKE_TIMEOUT_SECS
+        // The part that both pair paths share: the handshake, the first
+        // read of the target `pair_info`, and the pending window.
+        let after_dial = lptr_secure::HANDSHAKE_TIMEOUT_SECS
             + lptr_trust::wire::READ_TIMEOUT_SECS
             + lptr_trust::pairing::PENDING_WINDOW_SECS;
+        // The overlay path: one bounded dial through the stack.
+        let overlay = lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS + after_dial;
+        // The local path: one browse window, then one TCP connect.
+        let local =
+            lptr_transport::BROWSE_WINDOW_SECS + lptr_transport::CONNECT_TIMEOUT_SECS + after_dial;
+        let flow = overlay.max(local);
         assert!(
             PAIR_STREAM_FIRST_READ_TIMEOUT_SECS >= flow,
             "the first-read deadline ({PAIR_STREAM_FIRST_READ_TIMEOUT_SECS} s) must cover \
-             the dial walk, the handshake, the first pair_info read, and the \
-             pending window ({flow} s)"
+             the longer pair path: the overlay path ({overlay} s) and the local path \
+             ({local} s)"
         );
     }
 
     /// The simple call deadline must stay above the longest legitimate
-    /// service-side wait of a simple command: the dial walk budget and
-    /// the network join deadline.
+    /// service-side wait of a simple command.
+    ///
+    /// A `point connect` runs the dial walk and then the XX handshake
+    /// on the connected stream, so the two bounds add up. A network
+    /// join runs alone under its own deadline.
     ///
     /// Falsification: set `CLIENT_REPLY_TIMEOUT_SECS` to 20 -> RED.
+    /// Raise `lptr_secure::HANDSHAKE_TIMEOUT_SECS` to 15, so the walk
+    /// and the handshake sum to 60 -> RED.
     #[test]
     fn reply_deadline_stays_above_the_service_bounds() {
         let join = lptr_daemon::NETWORK_JOIN_DEADLINE.as_secs();
@@ -361,11 +391,11 @@ mod tests {
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
              the network join deadline ({join} s)"
         );
-        let walk = lptr_daemon::DIAL_WALK_DEADLINE.as_secs();
+        let dial = lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + lptr_secure::HANDSHAKE_TIMEOUT_SECS;
         assert!(
-            CLIENT_REPLY_TIMEOUT_SECS > walk,
+            CLIENT_REPLY_TIMEOUT_SECS > dial,
             "the reply deadline ({CLIENT_REPLY_TIMEOUT_SECS} s) must stay above \
-             the dial walk budget ({walk} s)"
+             the dial walk budget plus the handshake ({dial} s)"
         );
     }
 }
