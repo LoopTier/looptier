@@ -37,6 +37,26 @@ On Linux, exclude the `looptier/identity/` directory from system backups. The
 directory holds private key material that must not be duplicated. On macOS, the
 service sets the Time Machine exclusion attribute automatically.
 
+## macOS local network permission
+
+The embedded networks send unicast traffic on the local network. macOS holds
+that traffic behind the Local Network permission. macOS gives the permission to
+an application, and the service binary carries no bundle identity of its own. It
+therefore runs under the permission of the application that starts it.
+
+Start the service in one of these two ways:
+
+1. Run `lptr service run` in Terminal.app. Terminal.app holds the grant, and the
+   service works under it.
+2. Ship the binary inside an application bundle. The bundle declares
+   `NSLocalNetworkUsageDescription` in its `Info.plist`, and macOS then asks the
+   user for the permission.
+
+An ssh session and a launch agent carry no grant. macOS shows no prompt in that
+case. It drops the LAN unicast traffic of the service in silence. The embedded
+network then fails to reach a control server on the local network, and the join
+reports a dial failure.
+
 ## License
 
 Licensed under either of

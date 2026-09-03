@@ -1033,6 +1033,19 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         .map(|d| d.join("net").join(&profile_id))
         .unwrap_or_default();
 
+    // Give the Tailscale join its own node log record. The blocking
+    // join thread stays alive after the deadline, so this handle, not
+    // the thread result, carries the cause of a failed join.
+    #[cfg(feature = "net-tailscale")]
+    let node_log = (ap.network_type == "tailscale").then(|| {
+        let control_url = ap
+            .params
+            .as_ref()
+            .and_then(|p| p.control_server.as_deref())
+            .unwrap_or("");
+        Arc::new(lptr_transport::tailscale::NodeLog::new(control_url))
+    });
+
     // Both join calls block the calling thread. Run them on a blocking
     // thread and bound the wait. A join that never returns must not
     // stop the IPC accept loop.
@@ -1040,6 +1053,8 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let join_params = ap.params.clone();
     let join_secret = ap.secret.clone();
     let join_id = profile_id.clone();
+    #[cfg(feature = "net-tailscale")]
+    let join_log = node_log.clone();
     let join_task = tokio::task::spawn_blocking(
         move || -> Result<
             Arc<dyn lptr_transport::stack::NetworkStack>,
@@ -1057,11 +1072,15 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                         .and_then(|p| p.hostname.as_deref())
                         .unwrap_or("looptier");
                     let auth_key = join_secret.as_deref().unwrap_or("");
-                    lptr_transport::tailscale::TailscaleNode::join(
+                    let log = join_log.unwrap_or_else(|| {
+                        Arc::new(lptr_transport::tailscale::NodeLog::new(control_url))
+                    });
+                    lptr_transport::tailscale::TailscaleNode::join_with_log(
                         state_dir,
                         control_url,
                         auth_key,
                         hostname,
+                        log,
                     )
                     .map(|node| Arc::new(node) as Arc<dyn lptr_transport::stack::NetworkStack>)
                 }
@@ -1102,13 +1121,24 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             context: "join task".into(),
             source: std::io::Error::other(format!("the join task stopped: {e}")),
         }),
-        Err(_) => Err(lptr_transport::TransportError::Io {
-            context: "join".into(),
-            source: std::io::Error::other(format!(
+        Err(_) => {
+            let detail = format!(
                 "the network did not answer within {} seconds",
                 crate::NETWORK_JOIN_DEADLINE.as_secs()
-            )),
-        }),
+            );
+            // The join thread still runs: the vendored up call offers
+            // no cancel point. Read the shared node log record for the
+            // cause instead of waiting for the thread.
+            #[cfg(feature = "net-tailscale")]
+            let detail = match node_log.as_ref().and_then(|log| log.cause()) {
+                Some(cause) => format!("{detail}; the node log shows: {cause}"),
+                None => detail,
+            };
+            Err(lptr_transport::TransportError::Io {
+                context: "join".into(),
+                source: std::io::Error::other(detail),
+            })
+        }
     };
 
     match join_result {

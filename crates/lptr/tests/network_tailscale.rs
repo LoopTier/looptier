@@ -271,6 +271,100 @@ fn rejoin_and_errors() {
     }
 }
 
+/// A control server on a closed port must fail the add with a cause.
+///
+/// The join runs into the service deadline. The error must name the
+/// control endpoint and the connect failure from the node log. The
+/// failed add must leave no profile and no copy of the key on disk.
+///
+/// The test needs no control server: it takes a loopback port, drops
+/// the listener, and leaves the port closed.
+///
+/// Falsification: drop the cause append from the join deadline arm of
+/// the daemon router -> the message names the deadline only, and the
+/// endpoint assertion fails.
+#[test]
+fn unreachable_control_names_cause() {
+    // Take a port from the OS, then close it again. Nothing answers on
+    // that port after the drop.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let control = format!("http://127.0.0.1:{port}");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+
+    // A fake key with the shape of a Tailscale auth key. The join
+    // never reaches the control server, so no server checks it.
+    let key = "tskey-auth-kNOTAREALKEYCNTRL-0123456789abcdef";
+
+    // The margin covers the IPC round trip and the process start.
+    let margin = std::time::Duration::from_secs(15);
+    let started = std::time::Instant::now();
+    let output = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args([
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            "closed-ts",
+            "--auth-key-stdin",
+            "--control-server",
+            &control,
+        ])
+        .write_stdin(format!("{key}\n"))
+        .timeout(lptr_daemon::NETWORK_JOIN_DEADLINE + margin + std::time::Duration::from_secs(10))
+        .output()
+        .expect("command must run");
+    let elapsed = started.elapsed();
+
+    assert!(
+        !output.status.success(),
+        "an unreachable control server must fail the add: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        elapsed <= lptr_daemon::NETWORK_JOIN_DEADLINE + margin,
+        "the add must fail within the join deadline plus the margin: {elapsed:?}"
+    );
+
+    let err = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        err.contains(&format!("127.0.0.1:{port}")),
+        "the error must name the control endpoint: {err}"
+    );
+    assert!(
+        err.contains("refused") || err.contains("connect"),
+        "the error must name the connect failure: {err}"
+    );
+    assert!(
+        !err.contains(key),
+        "the error must not carry the auth key: {err}"
+    );
+
+    // The failed add must leave no profile. Only the built-in local
+    // network stays.
+    let list = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("list must run");
+    let list_out = String::from_utf8_lossy(&list.stdout).into_owned();
+    let rows: Vec<&str> = list_out.lines().skip(1).filter(|l| !l.is_empty()).collect();
+    assert_eq!(rows.len(), 1, "only the local network may stay: {list_out}");
+    assert!(
+        rows[0].contains("local"),
+        "the one row must be the local network: {list_out}"
+    );
+
+    // The key must reach no file under the data directory.
+    let hits = scan_dir_for_bytes(tmp.path(), key.as_bytes());
+    assert_eq!(hits, 0, "the auth key must not appear in any data-dir file");
+}
+
 fn count_tun_devices() -> usize {
     let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
         return 0;
