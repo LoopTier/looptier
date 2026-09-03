@@ -43,6 +43,14 @@ pub use lptr_trust::{TrustKnownKeys, TrustXxGate};
 /// command timeout, so the user sees the daemon reason.
 pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
 
+/// The time bound for the close of a join that ran into its deadline.
+///
+/// The close cancels the join call, stops the node, and closes the log
+/// route. The node shutdown carries its own five-second bound, so this
+/// value stays above it. The user already has the join answer, so the
+/// close runs after the answer text is ready.
+pub const NETWORK_ABANDON_DEADLINE: Duration = Duration::from_secs(10);
+
 /// The time bound for one outbound dial candidate walk.
 ///
 /// The walk tries three Local candidates at three seconds each, then

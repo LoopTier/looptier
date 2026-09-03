@@ -37,6 +37,27 @@ On Linux, exclude the `looptier/identity/` directory from system backups. The
 directory holds private key material that must not be duplicated. On macOS, the
 service sets the Time Machine exclusion attribute automatically.
 
+## Embedded network state and logs
+
+Each embedded network keeps its own state directory under the data
+directory. The embedded Tailscale node makes its own directory
+private: the mode is 0700, so only the user of the service can read
+it.
+
+The node writes its own log ring into that directory. The ring holds a
+bounded amount of text and stays on the device. LoopTier turns the log
+upload off, so no node sends its log to the log service of Tailscale.
+
+The node also sends each log line to the service. The service removes
+the auth key and the join secret from the line, keeps the last lines
+in memory, and writes the line to its own tracing at debug level. It
+writes no node log file of its own.
+
+A `TS_DEBUG_*` environment variable on the service raises the detail
+of the node log. It is a debugging choice of the operator. The extra
+detail goes into the local ring in the state directory. Remove the
+variable after the debugging session.
+
 ## macOS local network permission
 
 The embedded networks send unicast traffic on the local network. macOS holds

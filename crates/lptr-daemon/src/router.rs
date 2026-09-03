@@ -1035,7 +1035,8 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
     // Give the Tailscale join its own node log record. The blocking
     // join thread stays alive after the deadline, so this handle, not
-    // the thread result, carries the cause of a failed join.
+    // the thread result, carries the cause of a failed join. The
+    // record also holds the join secret, so no log line can carry it.
     #[cfg(feature = "net-tailscale")]
     let node_log = (ap.network_type == "tailscale").then(|| {
         let control_url = ap
@@ -1043,7 +1044,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             .as_ref()
             .and_then(|p| p.control_server.as_deref())
             .unwrap_or("");
-        Arc::new(lptr_transport::tailscale::NodeLog::new(control_url))
+        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
+            control_url,
+            ap.secret.as_deref().unwrap_or(""),
+        ))
     });
 
     // Both join calls block the calling thread. Run them on a blocking
@@ -1073,7 +1077,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                         .unwrap_or("looptier");
                     let auth_key = join_secret.as_deref().unwrap_or("");
                     let log = join_log.unwrap_or_else(|| {
-                        Arc::new(lptr_transport::tailscale::NodeLog::new(control_url))
+                        Arc::new(lptr_transport::tailscale::NodeLog::with_secret(
+                            control_url,
+                            auth_key,
+                        ))
                     });
                     lptr_transport::tailscale::TailscaleNode::join_with_log(
                         state_dir,
@@ -1127,13 +1134,28 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 crate::NETWORK_JOIN_DEADLINE.as_secs()
             );
             // The join thread still runs: the vendored up call offers
-            // no cancel point. Read the shared node log record for the
-            // cause instead of waiting for the thread.
+            // no cancel point of its own. Read the shared node log
+            // record for the cause instead of waiting for the thread.
             #[cfg(feature = "net-tailscale")]
             let detail = match node_log.as_ref().and_then(|log| log.cause()) {
                 Some(cause) => format!("{detail}; the node log shows: {cause}"),
                 None => detail,
             };
+            // Close the node of the abandoned join. The overlay
+            // cancels the join call, so the blocking thread and its
+            // log reader end. The close talks to the Go runtime and
+            // waits for the shutdown, so it runs on a blocking thread
+            // under its own bound.
+            #[cfg(feature = "net-tailscale")]
+            if let Some(log) = node_log.clone() {
+                let closer = tokio::task::spawn_blocking(move || log.abandon_join());
+                if tokio::time::timeout(crate::NETWORK_ABANDON_DEADLINE, closer)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("the abandoned join did not close within the deadline");
+                }
+            }
             Err(lptr_transport::TransportError::Io {
                 context: "join".into(),
                 source: std::io::Error::other(detail),

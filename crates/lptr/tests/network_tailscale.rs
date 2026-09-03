@@ -229,6 +229,17 @@ fn rejoin_and_errors() {
             bad_err.contains("authkey already used"),
             "the add error must carry the reason from the control server: {bad_err}"
         );
+        // The node named its own reason, so the message carries no
+        // node log tail. The control server answered the node here:
+        // the log holds no failed control dial.
+        //
+        // Falsification: read the endpoint lines in the up error arm
+        // of the transport -> the message grows a node log tail and
+        // this assertion fails.
+        assert!(
+            !bad_err.contains("; the node log shows:"),
+            "the exact reason must carry no node log tail: {bad_err}"
+        );
         // Verify no half-written profile.
         let list2 = lptr_cmd(tmp.path())
             .env("LC_ALL", "C")
@@ -277,19 +288,32 @@ fn rejoin_and_errors() {
 /// control endpoint and the connect failure from the node log. The
 /// failed add must leave no profile and no copy of the key on disk.
 ///
-/// The test needs no control server: it takes a loopback port, drops
-/// the listener, and leaves the port closed.
+/// The test needs no control server: it holds a loopback port with a
+/// socket that never listens. Every connection to that port gets a
+/// refusal, and no other process can take the port while the test
+/// runs.
 ///
 /// Falsification: drop the cause append from the join deadline arm of
 /// the daemon router -> the message names the deadline only, and the
 /// endpoint assertion fails.
 #[test]
 fn unreachable_control_names_cause() {
-    // Take a port from the OS, then close it again. Nothing answers on
-    // that port after the drop.
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    // Hold the port for the whole test. The socket binds and never
+    // listens, so a connection gets a refusal.
+    let closed = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .expect("the socket must open");
+    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    closed.bind(&bind.into()).expect("the bind must work");
+    let port = closed
+        .local_addr()
+        .expect("the socket must carry an address")
+        .as_socket_ipv4()
+        .expect("the address must be IPv4")
+        .port();
     let control = format!("http://127.0.0.1:{port}");
 
     let tmp = tempfile::TempDir::new().unwrap();
@@ -363,6 +387,53 @@ fn unreachable_control_names_cause() {
     // The key must reach no file under the data directory.
     let hits = scan_dir_for_bytes(tmp.path(), key.as_bytes());
     assert_eq!(hits, 0, "the auth key must not appear in any data-dir file");
+
+    // The service must let the node of the abandoned join go. The log
+    // route of the node ends with the node, so its two threads end.
+    //
+    // Falsification: drop the close of the abandoned join from the
+    // deadline arm of the daemon router -> the threads stay and this
+    // assertion fails.
+    if let Some(left) = node_log_threads(_svc.pid()) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut count = left;
+        while count > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            count = node_log_threads(_svc.pid()).unwrap_or(0);
+        }
+        assert_eq!(
+            count, 0,
+            "the service must hold no node log thread after the failed add"
+        );
+    }
+
+    // The port stays held until the end of the test.
+    drop(closed);
+}
+
+/// Count the node log threads of one process.
+///
+/// Linux names each thread in `/proc/<pid>/task/<tid>/comm`. Another
+/// platform gives `None`, and the caller then skips the count.
+fn node_log_threads(pid: i32) -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        let dir = std::fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+        let count = dir
+            .flatten()
+            .filter(|task| {
+                std::fs::read_to_string(task.path().join("comm"))
+                    .map(|comm| comm.trim_end().starts_with("tsnet-log"))
+                    .unwrap_or(false)
+            })
+            .count();
+        Some(count)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
 }
 
 fn count_tun_devices() -> usize {

@@ -47,6 +47,7 @@ hostname = "0.4.2"
 lptr-identity = { path = "../lptr-identity" }
 lptr-proto = { path = "../lptr-proto" }
 sha2 = "0.11.0"
+socket2 = "0.6.5"
 snow = { version = "0.10.0", default-features = false, features = ["default-resolver", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 tempfile = "3"
 toml = "1.1.4"
