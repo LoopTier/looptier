@@ -92,6 +92,15 @@ unsafe extern "C" {
     /// behind.
     #[link_name = "TsnetTrackedCount"]
     fn tailscale_tracked_count() -> c_int;
+    /// The server close count from the overlay file
+    /// `go/looptier_node.go`.
+    ///
+    /// The close of the tsnet server itself leaves no other mark on
+    /// this side: the node table, the cancel of the join, and the
+    /// close of the log route all happen without it. The count names
+    /// the calls that returned.
+    #[link_name = "TsnetServerCloseCount"]
+    fn tailscale_server_close_count() -> c_int;
     /// The bounded dial from the overlay file `go/looptier_dial.go`.
     ///
     /// The upstream `tailscale_dial` dials with `context.Background()`,
@@ -118,6 +127,15 @@ unsafe extern "C" {
     fn tailscale_status_json(sd: TailscaleHandle, json_out: *mut *mut c_char) -> c_int;
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
+
+/// The return code of an abandoned join from the overlay.
+///
+/// `TsnetUpTracked` gives this code when the caller closed the node
+/// before the join or during it. The node is then closed or closing,
+/// and it holds no failure of its own. Every other failure code names
+/// a node error, and the caller reads that text with
+/// `tailscale_errmsg`.
+const JOIN_ABANDONED_CODE: c_int = libc::ECANCELED;
 
 /// Map one status snapshot to a stack state.
 ///
@@ -279,6 +297,23 @@ pub fn tracked_nodes() -> usize {
     count.max(0) as usize
 }
 
+/// Return the count of tsnet server closes that this process made.
+///
+/// The overlay counts each call of the server close that returned. A
+/// close of a node that never started makes no such call, so it leaves
+/// the count as it is.
+///
+/// The close of the server frees the netstack, the WireGuard engine,
+/// the magic socket, and the local API listener of the node. Nothing
+/// else on this side shows that the call ran, so a test reads the
+/// count.
+pub fn server_closes() -> usize {
+    // SAFETY: the function takes no argument and reads one atomic
+    // counter of the Go runtime.
+    let count = unsafe { tailscale_server_close_count() };
+    count.max(0) as usize
+}
+
 fn errmsg(sd: TailscaleHandle) -> String {
     let mut buf = vec![0u8; 1024];
     let rc = unsafe { tailscale_errmsg(sd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -394,13 +429,18 @@ pub struct NodeLog {
     /// scrub covers the known key forms only, so a control server with
     /// another form needs the exact text.
     secret: String,
-    /// The JSON string form of the secret, without the quotes.
+    /// The JSON string forms of the secret, without the quotes.
     ///
     /// A control server can answer with JSON, and the node then logs
     /// the escaped form of the secret. The escaped form differs from
-    /// the exact secret when the secret holds a quote, a backslash, or
-    /// a control character.
-    secret_json: String,
+    /// the exact secret when the secret holds a quote, a backslash, a
+    /// control character, or a code point of [`GO_JSON_ESCAPES`]. The
+    /// two encoders differ on the last group, so the record holds one
+    /// form for each of them.
+    ///
+    /// A form that repeats the exact secret stays out: the first pass
+    /// of the scrub already removes it.
+    secret_json: Vec<String>,
     /// The line rings behind one lock.
     lines: Mutex<LogLines>,
     /// The count of lines that the queue to the log sink could not
@@ -462,7 +502,10 @@ impl NodeLog {
         Self {
             endpoint: control_endpoint(control_url),
             secret: secret.to_string(),
-            secret_json: json_string_body(secret),
+            secret_json: json_string_forms(secret)
+                .into_iter()
+                .filter(|form| !form.is_empty() && form != secret)
+                .collect(),
             lines: Mutex::new(LogLines::default()),
             dropped: AtomicUsize::new(0),
             join: Mutex::new(JoinState::default()),
@@ -471,7 +514,7 @@ impl NodeLog {
 
     /// Remove every secret from one raw log line.
     ///
-    /// The line loses the exact join secret first, then the JSON
+    /// The line loses the exact join secret first, then every JSON
     /// string form of that secret, then every text with the shape of
     /// an auth key. The reader thread calls this function before the
     /// line reaches a ring, the queue, or the tracing sink.
@@ -480,8 +523,8 @@ impl NodeLog {
             return scrub_auth_keys(raw);
         }
         let mut text = raw.replace(self.secret.as_str(), SECRET_MARK);
-        if !self.secret_json.is_empty() && self.secret_json != self.secret {
-            text = text.replace(self.secret_json.as_str(), SECRET_MARK);
+        for form in &self.secret_json {
+            text = text.replace(form.as_str(), SECRET_MARK);
         }
         scrub_auth_keys(&text)
     }
@@ -556,11 +599,21 @@ impl NodeLog {
         false
     }
 
-    /// Take the node handle of the join in flight.
+    /// End the join in flight and report the abandon mark.
     ///
     /// The handle leaves the record, so the node closes one time only.
-    fn take_join_handle(&self) -> Option<TailscaleHandle> {
-        self.join_state().handle.take()
+    /// The read of the mark and the take of the handle stand in one
+    /// critical section, so a close cannot pass between them: it stays
+    /// either before this call, and then the mark is set, or after it,
+    /// and then it finds no handle.
+    ///
+    /// It returns `true` when the caller gave the join up. The node is
+    /// then closed or closing, so the join must report an error even
+    /// when the call itself succeeded.
+    fn finish_join(&self) -> bool {
+        let mut join = self.join_state();
+        join.handle = None;
+        join.abandoned
     }
 
     /// Close the node of a join that the caller gave up.
@@ -574,12 +627,17 @@ impl NodeLog {
     /// caller at a short deadline can arrive first. The handle
     /// publication then reads the mark and closes the node itself.
     ///
-    /// It returns `true` when it closed a node. It returns `false`
-    /// when the record held no handle: the join already returned, or
-    /// it did not reach the publication yet.
+    /// It returns `true` when it gave a node to the overlay close. It
+    /// returns `false` when the record held no handle: the join
+    /// already returned, or it did not reach the publication yet.
     ///
-    /// The call blocks for the shutdown of the node, so a caller on an
-    /// async runtime runs it on a blocking thread.
+    /// A `true` result names the close of a started node as done. For
+    /// a node in its start the overlay records the close instead: the
+    /// upstream forbids a close before or with the start of a server.
+    /// The join call then performs that close right after the start.
+    ///
+    /// The call blocks for the shutdown of a started node, so a caller
+    /// on an async runtime runs it on a blocking thread.
     pub fn abandon_join(&self) -> bool {
         let taken = {
             let mut join = self.join_state();
@@ -858,22 +916,83 @@ fn scrub_auth_keys(text: &str) -> String {
     out
 }
 
-/// Return the JSON string form of one text, without the quotes.
+/// The code points that the Go JSON encoder escapes and `serde_json`
+/// keeps.
+///
+/// The Go encoder writes `<`, `>`, and `&` in the numeric form, so a
+/// JSON body stays safe inside an HTML script element
+/// (`encoding/json/encode.go`, `appendString` with `htmlSafeSet`). It
+/// writes U+2028 and U+2029 in the numeric form as well, and that pass
+/// runs whatever the HTML setting says.
+const GO_JSON_ESCAPES: [(char, &str); 5] = [
+    ('<', "\\u003c"),
+    ('>', "\\u003e"),
+    ('&', "\\u0026"),
+    ('\u{2028}', "\\u2028"),
+    ('\u{2029}', "\\u2029"),
+];
+
+/// Return the JSON string form of one text, without the quotes, in the
+/// form of the Go encoder.
 ///
 /// A control server can answer with JSON, and the node then logs the
 /// escaped form of a secret. The escaped form differs from the exact
-/// text when the text holds a quote, a backslash, or a control
-/// character. The scrub of the record removes both forms.
+/// text when the text holds a quote, a backslash, a control character,
+/// or one of [`GO_JSON_ESCAPES`].
+///
+/// The control server of the node is a Go program, so its form is the
+/// first candidate. [`json_string_forms`] adds the form of
+/// `serde_json` when the two differ.
 ///
 /// An empty text gives an empty result, and the caller then skips the
 /// second pass.
 fn json_string_body(text: &str) -> String {
+    escape_go_json(&serde_json_string_body(text))
+}
+
+/// Return the JSON string form of one text from `serde_json`, without
+/// the quotes.
+fn serde_json_string_body(text: &str) -> String {
     let quoted = serde_json::to_string(text).unwrap_or_default();
     quoted
         .strip_prefix('"')
         .and_then(|body| body.strip_suffix('"'))
         .unwrap_or_default()
         .to_string()
+}
+
+/// Add the escapes of the Go encoder to one JSON string body.
+///
+/// `serde_json` keeps the five code points of [`GO_JSON_ESCAPES`] as
+/// they are. The pass runs on the body of a JSON string, so no escape
+/// of the body can hold one of those characters: the body carries them
+/// as themselves.
+fn escape_go_json(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for character in body.chars() {
+        match GO_JSON_ESCAPES.iter().find(|(from, _)| *from == character) {
+            Some((_, escape)) => out.push_str(escape),
+            None => out.push(character),
+        }
+    }
+    out
+}
+
+/// Return every JSON string form of one text, without the quotes.
+///
+/// The result holds the form of the Go encoder first, and the form of
+/// `serde_json` after it when the two differ. The scrub of the record
+/// removes each form, so a control server with either encoder loses
+/// its echo of the secret.
+///
+/// An empty text gives an empty list.
+fn json_string_forms(text: &str) -> Vec<String> {
+    let serde_form = serde_json_string_body(text);
+    let go_form = json_string_body(text);
+    if go_form == serde_form {
+        return vec![go_form];
+    }
+    vec![go_form, serde_form]
 }
 
 /// Cut a text at a byte limit on a character boundary.
@@ -1210,11 +1329,14 @@ impl Drop for NodeGuard {
 ///
 /// A failed join leaves the close to the guard of the caller. The
 /// message carries the cause of a failed control dial.
+///
+/// The function is the single reader of the node error text. Every
+/// failure message of a join goes through [`join_failure_text`], which
+/// removes the join secret from it.
 fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(), TransportError> {
     if !log.set_join_handle(sd) {
-        return Err(TransportError::Io {
+        return Err(TransportError::JoinAbandoned {
             context: context.into(),
-            source: std::io::Error::other("the caller gave the join up before it started"),
         });
     }
     // SAFETY: the handle comes from tailscale_new, and the node holds
@@ -1222,7 +1344,18 @@ fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(),
     let rc = unsafe { tailscale_up_tracked(sd) };
     // The join is over, so no other thread may close through the
     // record. The guard of the caller closes a failed node.
-    log.take_join_handle();
+    //
+    // The take of the handle and the read of the abandon mark stand in
+    // one critical section. A close that arrives at this point
+    // therefore stands before the take, and the mark then names the
+    // node as closed or closing. The call must not hand a closed node
+    // back to the caller.
+    let abandoned = log.finish_join();
+    if abandoned || rc == JOIN_ABANDONED_CODE {
+        return Err(TransportError::JoinAbandoned {
+            context: context.into(),
+        });
+    }
     if rc != 0 {
         return Err(TransportError::Io {
             context: context.into(),
@@ -1589,8 +1722,9 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
-        control_endpoint, join_failure_text, json_string_body, log_upload_disabled,
-        peers_from_status, scrub_auth_keys, state_from_status, with_failure_cause,
+        control_endpoint, join_failure_text, json_string_body, json_string_forms,
+        log_upload_disabled, peers_from_status, scrub_auth_keys, state_from_status,
+        with_failure_cause,
     };
     use crate::stack::StackState;
 
@@ -2161,6 +2295,97 @@ mod tests {
         );
     }
 
+    /// The JSON form of a text matches the form of the Go encoder.
+    ///
+    /// The control server of a node is a Go program, and the standard
+    /// Go encoder escapes five code points that `serde_json` keeps:
+    /// `<`, `>`, `&`, U+2028, and U+2029
+    /// (`encoding/json/encode.go`, `appendString` with `htmlSafeSet`;
+    /// the two separators leave through the pass at the same
+    /// function). A secret that holds one of them therefore reaches
+    /// the log in a form that the serde escape does not name.
+    ///
+    /// Falsification: return the `serde_json` body from
+    /// `json_string_body` -> the first three assertions fail.
+    #[test]
+    fn the_json_form_matches_the_go_encoder() {
+        // Each expected text is the output of json.Marshal from Go
+        // 1.24.5 for that input, without the two quotes.
+        let cases: [(&str, &str); 9] = [
+            ("a<b", r"a\u003cb"),
+            ("a>b", r"a\u003eb"),
+            ("a&b", r"a\u0026b"),
+            ("a\u{2028}b", r"a\u2028b"),
+            ("a\u{2029}b", r"a\u2029b"),
+            ("a\"b", r#"a\"b"#),
+            ("a\\b", r"a\\b"),
+            ("a\tb", r"a\tb"),
+            ("aüb", "aüb"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(
+                json_string_body(raw),
+                expected,
+                "the Go form of {raw:?} must match the Go encoder"
+            );
+        }
+        // The two encoders differ on the five code points, so the
+        // record keeps one form for each of them.
+        assert_eq!(
+            json_string_forms("a<b"),
+            vec![r"a\u003cb".to_string(), "a<b".to_string()],
+            "the record must keep the Go form and the serde form"
+        );
+        // The two encoders agree on every other text, so one form
+        // stays.
+        assert_eq!(json_string_forms("a\"b"), vec![r#"a\"b"#.to_string()]);
+        assert_eq!(json_string_forms(""), vec![String::new()]);
+    }
+
+    /// The record removes the Go escaped form of the secret.
+    ///
+    /// A control server that answers with JSON writes `<`, `>`, and
+    /// `&` in the numeric form. The exact secret and the serde form
+    /// both miss that text.
+    ///
+    /// Falsification: return the `serde_json` body from
+    /// `json_string_body` -> the Go form of the fixture secret comes
+    /// back as the secret itself, and the first assertion fails.
+    #[test]
+    fn the_ring_holds_no_go_escaped_secret() {
+        let secret = "aJoinSecretWithMarks-<&>9f8e7d";
+        let go_form = json_string_body(secret);
+        assert_ne!(go_form, secret, "the fixture secret must need an escape");
+        let log = NodeLog::with_secret(TEST_CONTROL_URL, secret);
+        log.record(&format!(
+            "control: register body {{\"authkey\":\"{go_form}\"}}"
+        ));
+        let lines = log.recent();
+        assert!(
+            !lines[0].contains(secret),
+            "the ring must hold no plain secret: {lines:?}"
+        );
+        assert!(
+            !lines[0].contains(go_form.as_str()),
+            "the ring must hold no Go escaped secret: {lines:?}"
+        );
+        // A secret that needs both escapes loses both forms. The Go
+        // form and the serde form differ here.
+        let both = "aJoinSecret-\"<9f8e7d";
+        let both_log = NodeLog::with_secret(TEST_CONTROL_URL, both);
+        let forms = json_string_forms(both);
+        assert_eq!(forms.len(), 2, "the fixture must need two forms: {forms:?}");
+        for form in &forms {
+            both_log.record(&format!("control: register body \"{form}\""));
+        }
+        for line in both_log.recent() {
+            assert!(
+                forms.iter().all(|form| !line.contains(form.as_str())),
+                "the ring must hold no escaped secret: {line}"
+            );
+        }
+    }
+
     /// The primary error of a failed join carries no join secret.
     ///
     /// The text comes from the control server. `RegisterResponse.Error`
@@ -2169,6 +2394,15 @@ mod tests {
     /// `ipn/ipnlocal/local.go:1574`, so the server chooses the words.
     /// A server can echo the key back, in the plain form or in the
     /// JSON form.
+    ///
+    /// The test calls the helper, not the production call site. The
+    /// call site stands behind the FFI seam: `up_node` reads the node
+    /// error text with `tailscale_errmsg` and gives it to this helper.
+    /// No fixture can drive that path, because the headscale fixture
+    /// never echoes the key. `up_node` therefore holds one reader of
+    /// that text only, and this test covers what the reader does with
+    /// it. The service adds a second scrub on the final IPC text
+    /// (`join_failure_detail` of the daemon router).
     ///
     /// Falsification: give `join_failure_text` the raw message -> the
     /// key survives in the error of the caller and the first assertion
@@ -2217,6 +2451,248 @@ mod tests {
             !lines[0].contains(escaped.as_str()),
             "the ring must hold no escaped secret: {lines:?}"
         );
+    }
+
+    /// A close at the end of the join never hands a closed node back.
+    ///
+    /// The join call ends with one critical section: it takes the node
+    /// handle and reads the abandon mark together. A close that took
+    /// the handle therefore always shows in the mark, and `up_node`
+    /// turns that mark into an error. The caller can never receive a
+    /// node that a close already took.
+    ///
+    /// The test drives the record, not the join call: the call of a
+    /// live node offers no stop point at its end. The loop runs the
+    /// close against that end.
+    ///
+    /// Falsification: let `finish_join` take the handle and give
+    /// `false`, the form of the call before it -> the closed node
+    /// passes as a live one, and the first assertion fails.
+    #[test]
+    fn a_close_at_the_end_of_the_join_reports_the_abandon() {
+        // The close runs first: the join must see the mark.
+        let log = NodeLog::new(TEST_CONTROL_URL);
+        // SAFETY: the call takes no argument and gives one node handle
+        // of the Go package.
+        let sd = unsafe { super::tailscale_new() };
+        assert!(log.set_join_handle(sd), "the record must take the handle");
+        assert!(log.abandon_join(), "the close must find the handle");
+        assert!(
+            log.finish_join(),
+            "the join must see the mark of a close that took the node"
+        );
+
+        // The close and the end of the join run together. The
+        // forbidden result is a close that took the node while the
+        // join reports no abandon.
+        for _ in 0..64 {
+            let log = std::sync::Arc::new(NodeLog::new(TEST_CONTROL_URL));
+            // SAFETY: as above.
+            let sd = unsafe { super::tailscale_new() };
+            assert!(log.set_join_handle(sd), "the record must take the handle");
+            let closer_log = std::sync::Arc::clone(&log);
+            let closer = std::thread::spawn(move || closer_log.abandon_join());
+            let ended = log.finish_join();
+            let closed = closer.join().expect("the close thread must not panic");
+            assert!(
+                !closed || ended,
+                "a close that took the node must show in the mark"
+            );
+            // The node leaves the table on either path. A second close
+            // finds nothing.
+            // SAFETY: the handle comes from tailscale_new.
+            unsafe { super::tailscale_close_always(sd) };
+        }
+    }
+
+    /// The overlay answers an abandoned join with its own code.
+    ///
+    /// A join that the caller gave up carries no failure of the node:
+    /// the close ended the wait. The overlay therefore answers with
+    /// `ECANCELED`, and `up_node` maps that code to the abandon error.
+    /// Every other failure code names an error of the node itself, and
+    /// the caller reads that text.
+    ///
+    /// The test drives the FFI seam directly. A close through the
+    /// record sets the abandon mark as well, so the record alone would
+    /// answer the question there. This close takes the mark out of the
+    /// picture and leaves the code.
+    ///
+    /// Falsification: give the recorded error back from
+    /// `closeAbandoned` in the overlay file `go/looptier_node.go` ->
+    /// the call answers -1 and the code assertion fails.
+    #[cfg(unix)]
+    #[test]
+    fn an_abandoned_join_answers_with_its_own_code() {
+        /// The wait for the first log line of the node.
+        const START_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+        let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+        let log = std::sync::Arc::new(NodeLog::new(TEST_CONTROL_URL));
+        // SAFETY: the call takes no argument and gives one node handle
+        // of the Go package.
+        let sd = unsafe { super::tailscale_new() };
+        super::setup_node(
+            sd,
+            &dir.path().join("node"),
+            TEST_CONTROL_URL,
+            "code-test",
+            &log,
+        )
+        .expect("the node setup must work");
+        let joiner = std::thread::Builder::new()
+            .name("code-test-join".to_string())
+            // SAFETY: the handle comes from tailscale_new, and the
+            // node holds its full configuration.
+            .spawn(move || unsafe { super::tailscale_up_tracked(sd) })
+            .expect("the join thread must start");
+
+        // The node writes its first line at the start of its backend.
+        // The close then meets a node in its start or after it.
+        let deadline = std::time::Instant::now() + START_WAIT;
+        while log.recent().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // SAFETY: the handle comes from tailscale_new. The overlay
+        // close takes the node out of the table.
+        assert_eq!(
+            unsafe { super::tailscale_close_always(sd) },
+            0,
+            "the close of the node must work"
+        );
+        let rc = joiner.join().expect("the join thread must not panic");
+        assert_eq!(
+            rc,
+            super::JOIN_ABANDONED_CODE,
+            "the overlay must answer an abandoned join with its own code"
+        );
+    }
+
+    /// A second log route closes the file of the first one, and a
+    /// route on a closed node makes no file.
+    ///
+    /// `TsnetSetLogFDTracked` tests the server table and installs the
+    /// file under both table locks, so a close of the node stands
+    /// either before the install or after it. The two calls of this
+    /// test name the two ends of that rule: the second call must close
+    /// the file of the first one under the lock, and a call after the
+    /// close must report EBADF and make no file of its own. A file
+    /// that no record owns would stay open for the life of the
+    /// process.
+    ///
+    /// The test drives the FFI seam directly. The join path attaches
+    /// the route inside the constructor, before any other thread can
+    /// hold the node handle, so no fixture can call the function twice
+    /// or call it after a close.
+    ///
+    /// Falsification: remove the close of the earlier file from
+    /// `installLogFile` in the overlay file `go/looptier_node.go` ->
+    /// the first reader waits for the end of file and the first
+    /// assertion fails at its bound.
+    #[cfg(unix)]
+    #[test]
+    fn a_second_log_route_closes_the_first_file() {
+        use std::io::Read;
+        use std::os::fd::{IntoRawFd, OwnedFd};
+
+        /// Give the write end of one pipe away and keep the reader.
+        fn route_pipe() -> (std::io::PipeReader, super::c_int) {
+            let (reader, writer) = std::io::pipe().expect("the pipe must open");
+            (reader, OwnedFd::from(writer).into_raw_fd())
+        }
+
+        /// Read one pipe to its end on its own thread.
+        ///
+        /// The read ends when the last write end closes. The caller
+        /// bounds the wait, so a file that stays open fails the test
+        /// instead of holding it.
+        fn read_to_end(reader: std::io::PipeReader) -> std::thread::JoinHandle<String> {
+            std::thread::Builder::new()
+                .name("logfd-test".to_string())
+                .spawn(move || {
+                    let mut text = String::new();
+                    let mut reader = reader;
+                    let _ = reader.read_to_string(&mut text);
+                    text
+                })
+                .expect("the reader thread must start")
+        }
+
+        /// The wait for the end of file after a close.
+        const END_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+        // SAFETY: the call takes no argument and gives one node handle
+        // of the Go package.
+        let sd = unsafe { super::tailscale_new() };
+        let (first_reader, first_fd) = route_pipe();
+        // SAFETY: the handle comes from tailscale_new, and the
+        // descriptor is open. The Go side takes it.
+        assert_eq!(
+            unsafe { super::tailscale_set_logfd_tracked(sd, first_fd) },
+            0,
+            "the first route must reach the node"
+        );
+        let first = read_to_end(first_reader);
+
+        let (second_reader, second_fd) = route_pipe();
+        // SAFETY: the same node handle, and a second open descriptor.
+        assert_eq!(
+            unsafe { super::tailscale_set_logfd_tracked(sd, second_fd) },
+            0,
+            "the second route must reach the node"
+        );
+        let deadline = std::time::Instant::now() + END_WAIT;
+        while !first.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            first.is_finished(),
+            "the second route must close the file of the first one"
+        );
+        assert_eq!(
+            first.join().expect("the reader thread must not panic"),
+            "",
+            "the first route carried no line"
+        );
+
+        // The close takes the node out of both tables and closes the
+        // file of the second route.
+        // SAFETY: the handle comes from tailscale_new. A second close
+        // finds no node.
+        assert_eq!(
+            unsafe { super::tailscale_close_always(sd) },
+            0,
+            "the close of a node that never started must work"
+        );
+        let second = read_to_end(second_reader);
+        let deadline = std::time::Instant::now() + END_WAIT;
+        while !second.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            second.is_finished(),
+            "the close of the node must close its log file"
+        );
+        second.join().expect("the reader thread must not panic");
+
+        // A route on a closed node reports EBADF and makes no file, so
+        // this side still owns its descriptor.
+        let (third_reader, third_fd) = route_pipe();
+        // SAFETY: the handle names no node any more. The call reads
+        // the node table and gives EBADF.
+        assert_eq!(
+            unsafe { super::tailscale_set_logfd_tracked(sd, third_fd) },
+            libc::EBADF,
+            "a route on a closed node must report EBADF"
+        );
+        // SAFETY: the Go side made no file, so this side owns the
+        // descriptor.
+        assert_eq!(
+            unsafe { libc::close(third_fd) },
+            0,
+            "the caller must still own the descriptor"
+        );
+        drop(third_reader);
     }
 
     /// A blocked log sink does not delay the cause.

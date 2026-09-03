@@ -26,7 +26,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 // nodePhase names the lifecycle position of one embedded node.
@@ -37,6 +40,9 @@ import (
 // Start"), and that close reads the subsystem table that the start
 // fills (tsnet.go:648: s.sys = sys). The phase therefore decides what
 // TsnetCloseAlways may do.
+//
+// The set holds no closed phase. A close takes the record out of the
+// record table, and that removal retires the record.
 type nodePhase int
 
 const (
@@ -49,14 +55,54 @@ const (
 	// phaseStarted: the start of the server returned without an error.
 	// A close closes the server.
 	phaseStarted
-	// phaseClosed: the close of the node ran, and the record left the
-	// record table.
-	phaseClosed
 )
 
 // errNodeAbandoned names a join that the host program gave up before
 // the wait for the tailnet started.
 var errNodeAbandoned = errors.New("the host program closed the node before the tailnet wait")
+
+// serverCloses counts the calls of Server.Close that this overlay
+// made and that returned.
+//
+// The host program reads the count with TsnetServerCloseCount. A close
+// of a started node must raise it by one. The count is the only
+// evidence of that call from the other side of the FFI: the node
+// table, the cancel, and the log file all change without it.
+var serverCloses atomic.Int64
+
+// testStartDelayEnv names the test-only start delay knob.
+const testStartDelayEnv = "LOOPTIER_TSNET_TEST_START_DELAY_MS"
+
+// testStartDelay holds the node in the starting phase for a test.
+//
+// The value comes from the environment variable
+// LOOPTIER_TSNET_TEST_START_DELAY_MS, and the package reads it one
+// time at its initialization. A value above zero makes TsnetUpTracked
+// wait for that many milliseconds before it starts the server. A test
+// of the close of a node in the starting phase then needs no timing
+// sweep.
+//
+// The knob is for a test only. Without the variable the delay is zero,
+// and the start runs at once. The Go runtime copies the process
+// environment when the c-archive loads, so only a value from the
+// process start counts.
+var testStartDelay = readTestStartDelay()
+
+// readTestStartDelay reads the test-only start delay knob.
+//
+// It gives zero for an absent variable, for a value that is no whole
+// number, and for a value of zero or below.
+func readTestStartDelay() time.Duration {
+	raw, ok := os.LookupEnv(testStartDelayEnv)
+	if !ok {
+		return 0
+	}
+	ms, err := strconv.Atoi(raw)
+	if err != nil || ms <= 0 {
+		return 0
+	}
+	return time.Duration(ms) * time.Millisecond
+}
 
 // trackedNode holds the overlay state of one embedded node.
 type trackedNode struct {
@@ -65,7 +111,8 @@ type trackedNode struct {
 	logFile *os.File
 	// cancel ends the context of the up call in flight, or nil.
 	cancel context.CancelFunc
-	// phase is the lifecycle position of the node.
+	// phase is the lifecycle position of the node. A close reads it
+	// under the record lock and then retires the record.
 	phase nodePhase
 	// closeRequested holds the close of a node that the host program
 	// gave up while the start of the server ran. TsnetUpTracked reads
@@ -104,15 +151,43 @@ func serverPresent(sd C.int) bool {
 	return servers.m[sd] != nil
 }
 
-// trackLogFile records the log file of sd and returns the file of the
-// call before, or nil. The caller closes the returned file.
-func trackLogFile(sd C.int, f *os.File) *os.File {
+// installLogFile gives the node of sd a log route and keeps the file
+// for the close of the node.
+//
+// The function holds both table locks for the whole install, in the
+// documented order: the record table first, the server table second. A
+// close of the node therefore stands either before the install or
+// after it. It cannot take the server between the test of the server
+// table and the write of the record, so no log file stays without an
+// owner.
+//
+// open builds the log file, and route installs the loggers of the
+// server. The function calls open only when the server table still
+// holds sd, so the descriptor of a closed node never becomes a file.
+// A nil result of open means "no file": route then installs the
+// discard logger.
+//
+// The function closes the log file of an earlier call under the same
+// two locks, so a second call on one node leaves one file only.
+//
+// It reports whether the server table holds sd.
+func installLogFile(sd C.int, open func() *os.File, route func(*server, *os.File)) bool {
 	trackedNodes.mu.Lock()
 	defer trackedNodes.mu.Unlock()
+	servers.mu.Lock()
+	defer servers.mu.Unlock()
+	s := servers.m[sd]
+	if s == nil {
+		return false
+	}
+	f := open()
+	route(s, f)
 	t := trackedLocked(sd)
-	old := t.logFile
+	if t.logFile != nil {
+		t.logFile.Close()
+	}
 	t.logFile = f
-	return old
+	return true
 }
 
 // beginStart marks the node of sd as starting.
@@ -164,18 +239,23 @@ func finishStart(sd C.int, started bool, cancel context.CancelFunc) bool {
 // records the close in that case, and it reports the close as pending.
 // TsnetUpTracked performs the close after the start.
 //
+// The function returns the phase that it read under the lock. The
+// record leaves the record table, so the phase field of that record
+// tells the caller nothing after the return. closeNode takes the
+// returned value instead.
+//
 // The caller then holds the two values alone, so it reads the record
 // fields without the lock.
-func takeNodeForClose(sd C.int) (s *server, t *trackedNode, pending bool) {
+func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pending bool) {
 	trackedNodes.mu.Lock()
 	defer trackedNodes.mu.Unlock()
 	t = trackedNodes.m[sd]
-	if t != nil && t.phase == phaseStarting {
-		t.closeRequested = true
-		return nil, nil, true
-	}
 	if t != nil {
-		t.phase = phaseClosed
+		phase = t.phase
+		if phase == phaseStarting {
+			t.closeRequested = true
+			return nil, nil, phase, true
+		}
 		delete(trackedNodes.m, sd)
 	}
 	servers.mu.Lock()
@@ -184,7 +264,7 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, pending bool) {
 	if s != nil {
 		delete(servers.m, sd)
 	}
-	return s, t, false
+	return s, t, phase, false
 }
 
 // closeNode closes one embedded node and its overlay state.
@@ -194,9 +274,13 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, pending bool) {
 // thread of the host program ends. The close of the log file gives the
 // reader of the host program the end of file.
 //
-// The function closes the server only when the start of the server
-// returned without an error. A close of a server that never started
-// reads an empty subsystem table.
+// The function closes the server only when phase says that the start
+// of the server returned without an error. A close of a server that
+// never started reads an empty subsystem table. The phase comes from
+// takeNodeForClose, which read it under the record lock.
+//
+// The function counts a close of the server that returned. The host
+// program reads the count with TsnetServerCloseCount.
 //
 // Known upstream gap: a start that fails after the netstack creation
 // leaves the netstack open (tsnet.go:679-885). The error pool of the
@@ -207,7 +291,7 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, pending bool) {
 // package, and this file does not try to fix it.
 //
 // It returns 0 on success and -1 when the close of the server failed.
-func closeNode(s *server, t *trackedNode) C.int {
+func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 	if t == nil {
 		return 0
 	}
@@ -215,8 +299,10 @@ func closeNode(s *server, t *trackedNode) C.int {
 	if t.cancel != nil {
 		t.cancel()
 	}
-	if s != nil && t.phase == phaseStarted {
-		if err := s.s.Close(); err != nil {
+	if s != nil && phase == phaseStarted {
+		err := s.s.Close()
+		serverCloses.Add(1)
+		if err != nil {
 			rc = -1
 		}
 	}
@@ -245,8 +331,12 @@ func closeNode(s *server, t *trackedNode) C.int {
 // after the start. The function then reports an error and never calls
 // the up call.
 //
-// It returns 0 on success, EBADF for an unknown server, and -1 for an
-// error. A caller reads the detail with tsnet_errmsg.
+// It returns 0 on success, EBADF for an unknown server, ECANCELED for
+// a join that the host program gave up, and -1 for another error. A
+// caller reads the detail with tsnet_errmsg. The ECANCELED code tells
+// the abandoned join from a join that the node itself ended: the node
+// of an abandoned join is closed or closing, and it holds no failure
+// of its own.
 //
 //export TsnetUpTracked
 func TsnetUpTracked(sd C.int) C.int {
@@ -257,9 +347,11 @@ func TsnetUpTracked(sd C.int) C.int {
 	if !beginStart(sd) {
 		// The host program gave the node up before the start. The
 		// close of TsnetCloseAlways did nothing, so it runs here.
-		left, record, _ := takeNodeForClose(sd)
-		closeNode(left, record)
-		return s.recErr(errNodeAbandoned)
+		return closeAbandoned(sd, s)
+	}
+	if testStartDelay > 0 {
+		// The test knob holds the node in the starting phase.
+		time.Sleep(testStartDelay)
 	}
 
 	startErr := s.s.Start()
@@ -271,13 +363,15 @@ func TsnetUpTracked(sd C.int) C.int {
 		// close waited for this point, so it runs here.
 		if startErr == nil {
 			s.started = true
+			return closeAbandoned(sd, s)
 		}
-		left, record, _ := takeNodeForClose(sd)
-		closeNode(left, record)
-		if startErr != nil {
-			return s.recErr(startErr)
-		}
-		return s.recErr(errNodeAbandoned)
+		// The start failed, and its error names the cause. The record
+		// of that error stands before the close, so tsnet_errmsg still
+		// reads it while the node leaves the tables.
+		rc := s.recErr(startErr)
+		left, record, phase, _ := takeNodeForClose(sd)
+		closeNode(left, record, phase)
+		return rc
 	}
 	if startErr != nil {
 		return s.recErr(startErr)
@@ -285,7 +379,31 @@ func TsnetUpTracked(sd C.int) C.int {
 	s.started = true
 
 	_, err := s.s.Up(ctx)
+	if err != nil && ctx.Err() != nil {
+		// TsnetCloseAlways cancelled the wait, so the node is closed
+		// or closing. The wait ended for that close, not for a failure
+		// of the node.
+		s.recErr(errNodeAbandoned)
+		return C.ECANCELED
+	}
 	return s.recErr(err)
+}
+
+// closeAbandoned closes what is left of the node of sd and reports the
+// abandoned join.
+//
+// The record of the error stands before the close. The close takes the
+// server out of the server table, and tsnet_errmsg finds no server
+// after that point, so a caller between the two calls still reads the
+// text.
+//
+// It returns ECANCELED. The host program tells that code from the
+// error of a join that the node itself ended.
+func closeAbandoned(sd C.int, s *server) C.int {
+	s.recErr(errNodeAbandoned)
+	left, record, phase, _ := takeNodeForClose(sd)
+	closeNode(left, record, phase)
+	return C.ECANCELED
 }
 
 // TsnetCloseAlways closes the node of sd whatever the up call does.
@@ -305,14 +423,14 @@ func TsnetUpTracked(sd C.int) C.int {
 //
 //export TsnetCloseAlways
 func TsnetCloseAlways(sd C.int) C.int {
-	s, t, pending := takeNodeForClose(sd)
+	s, t, phase, pending := takeNodeForClose(sd)
 	if pending {
 		return 0
 	}
 	if s == nil && t == nil {
 		return C.EBADF
 	}
-	return closeNode(s, t)
+	return closeNode(s, t, phase)
 }
 
 // TsnetTrackedCount reports the count of embedded nodes in the server
@@ -328,4 +446,21 @@ func TsnetTrackedCount() C.int {
 	servers.mu.Lock()
 	defer servers.mu.Unlock()
 	return C.int(len(servers.m))
+}
+
+// TsnetServerCloseCount reports the count of tsnet server closes that
+// this overlay made.
+//
+// The count rises by one for each call of Server.Close that returned.
+// A close of a node that never started makes no such call, so it
+// leaves the count as it is.
+//
+// The close of the server is invisible from the host program: the
+// node table, the cancel of the up call, and the close of the log file
+// all happen without it. The host program therefore asserts this count
+// in its tests.
+//
+//export TsnetServerCloseCount
+func TsnetServerCloseCount() C.int {
+	return C.int(serverCloses.Load())
 }

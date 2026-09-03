@@ -78,37 +78,51 @@ func TsnetLogUploadDisabled() C.int {
 // closes the file, so the reader of the other pipe end sees the end of
 // file.
 //
-// A descriptor of -1 makes the node discard both logs. The function
-// closes a file from an earlier call in that case.
+// A descriptor below zero makes the node discard both logs. The
+// function closes a file from an earlier call in that case.
 //
-// It returns 0 on success and EBADF for an unknown server.
+// The test of the server and the install of the file stand under both
+// table locks: installLogFile holds them for the whole step. A close
+// of the node therefore stands either before this call or after it,
+// and no log file stays without an owner.
+//
+// It returns 0 on success. It returns EBADF for an unknown server, and
+// EBADF for a descriptor that gives no file.
 //
 //export TsnetSetLogFDTracked
 func TsnetSetLogFDTracked(sd, fd C.int) C.int {
-	s := getServer(sd)
-	if s == nil {
-		return C.EBADF
-	}
-	if fd == -1 {
-		s.s.Logf = logger.Discard
-		s.s.UserLogf = logger.Discard
-		if old := trackLogFile(sd, nil); old != nil {
-			old.Close()
+	// The file comes into being under the table locks only. A
+	// descriptor of a node that a close already took must never become
+	// a Go file: the caller owns that descriptor and closes it itself.
+	made := false
+	open := func() *os.File {
+		if fd < 0 {
+			return nil
 		}
-		return 0
+		f := os.NewFile(uintptr(fd), "logfd")
+		made = f != nil
+		return f
 	}
-	f := os.NewFile(uintptr(fd), "logfd")
-	if f == nil {
+	route := func(s *server, f *os.File) {
+		if f == nil {
+			s.s.Logf = logger.Discard
+			s.s.UserLogf = logger.Discard
+			return
+		}
+		write := func(format string, args ...any) {
+			line := strings.TrimRight(fmt.Sprintf(format, args...), "\r\n")
+			io.WriteString(f, line+"\n")
+		}
+		s.s.Logf = write
+		s.s.UserLogf = write
+	}
+	if !installLogFile(sd, open, route) {
 		return C.EBADF
 	}
-	write := func(format string, args ...any) {
-		line := strings.TrimRight(fmt.Sprintf(format, args...), "\r\n")
-		io.WriteString(f, line+"\n")
-	}
-	s.s.Logf = write
-	s.s.UserLogf = write
-	if old := trackLogFile(sd, f); old != nil {
-		old.Close()
+	if fd >= 0 && !made {
+		// The node kept no file, so the caller still owns the
+		// descriptor.
+		return C.EBADF
 	}
 	return 0
 }

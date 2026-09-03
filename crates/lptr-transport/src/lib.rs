@@ -193,4 +193,15 @@ pub enum TransportError {
         /// The unsupported network name.
         name: String,
     },
+
+    /// The caller gave the join up before it finished.
+    ///
+    /// The node of such a join is closed or closing. The join reports
+    /// no failure of the node: the caller ended the wait, and the
+    /// caller already holds its own reason.
+    #[error("{context}: the caller gave the join up")]
+    JoinAbandoned {
+        /// What the operation tried to do.
+        context: String,
+    },
 }

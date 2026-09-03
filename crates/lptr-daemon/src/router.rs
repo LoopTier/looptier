@@ -1212,18 +1212,7 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             // Propagate the real error message with secret hygiene:
             // scrub the join secret value so an error that echoes
             // config content cannot leak it.
-            let raw = e.to_string();
-            let detail = if raw.is_empty() {
-                "the stack failed to start".to_string()
-            } else {
-                let mut scrubbed = raw;
-                if let Some(ref secret) = ap.secret
-                    && !secret.is_empty()
-                {
-                    scrubbed = scrubbed.replace(secret.as_str(), "***");
-                }
-                scrubbed
-            };
+            let detail = join_failure_detail(e.to_string(), ap.secret.as_deref());
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);
             ServerMsg::err(IpcError::with_args(
@@ -1232,6 +1221,25 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                 args,
             ))
         }
+    }
+}
+
+/// Build the detail text of a failed network join.
+///
+/// The text comes from the stack, and a stack can echo the content of
+/// its own configuration. This is the last scrub before the text
+/// leaves the service: it removes the exact join secret of the
+/// request. The node log record of the Tailscale stack holds the first
+/// scrub, which also covers the escaped forms and the key shapes.
+///
+/// An empty message gives the general text of a failed start.
+fn join_failure_detail(raw: String, secret: Option<&str>) -> String {
+    if raw.is_empty() {
+        return "the stack failed to start".to_string();
+    }
+    match secret {
+        Some(secret) if !secret.is_empty() => raw.replace(secret, "***"),
+        _ => raw,
     }
 }
 
@@ -1680,6 +1688,53 @@ mod tests {
     fn version_match_passes() {
         let result = check_version(PROTOCOL_VERSION);
         assert!(result.is_none(), "correct version must pass");
+    }
+
+    /// The final error text of a failed join carries no join secret.
+    ///
+    /// This is the second scrub layer. The node log record removes the
+    /// secret from every node log line and from the node error text.
+    /// This layer covers the text of any stack, whatever its source,
+    /// on the way to the IPC reply.
+    ///
+    /// Falsification: give the raw message back from
+    /// `join_failure_detail` -> the secret survives and the first
+    /// assertion fails.
+    #[test]
+    fn the_join_failure_detail_removes_the_secret() {
+        let secret = "aUniqueJoinSecret-9f8e7d";
+        let raw = format!("join: the server refused the key {secret}");
+        let detail = join_failure_detail(raw, Some(secret));
+        assert!(
+            !detail.contains(secret),
+            "the detail must carry no secret: {detail}"
+        );
+        assert!(
+            detail.contains("***"),
+            "the scrub must mark the secret: {detail}"
+        );
+        assert!(
+            detail.starts_with("join: the server refused the key "),
+            "the scrub must keep the rest of the text: {detail}"
+        );
+        // The secret can stand more than one time in one text.
+        let twice = join_failure_detail(format!("{secret} and {secret}"), Some(secret));
+        assert_eq!(twice, "*** and ***");
+        // A profile without a secret keeps its text.
+        assert_eq!(
+            join_failure_detail("the network did not answer".to_string(), None),
+            "the network did not answer"
+        );
+        // An empty secret removes nothing.
+        assert_eq!(
+            join_failure_detail("plain text".to_string(), Some("")),
+            "plain text"
+        );
+        // An empty message gives the general text.
+        assert_eq!(
+            join_failure_detail(String::new(), Some(secret)),
+            "the stack failed to start"
+        );
     }
 
     /// An unknown command returns an error naming the command.

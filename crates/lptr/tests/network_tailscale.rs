@@ -323,6 +323,12 @@ fn unreachable_control_names_cause() {
     // never reaches the control server, so no server checks it.
     let key = "tskey-auth-kNOTAREALKEYCNTRL-0123456789abcdef";
 
+    // Watch the log threads of the service while the add runs. The
+    // count must reach one: a node with a live log route holds a
+    // reader thread. Without that observation the zero count after the
+    // add would pass on a reader that never counted.
+    let watcher = watch_node_log_threads(_svc.pid(), std::time::Duration::from_secs(60));
+
     // The margin covers the IPC round trip and the process start.
     let margin = std::time::Duration::from_secs(15);
     let started = std::time::Instant::now();
@@ -387,6 +393,14 @@ fn unreachable_control_names_cause() {
     // The key must reach no file under the data directory.
     let hits = scan_dir_for_bytes(tmp.path(), key.as_bytes());
     assert_eq!(hits, 0, "the auth key must not appear in any data-dir file");
+
+    // The positive control of the thread count: the service held a
+    // node log thread while the join ran.
+    let live_threads = watcher.join().expect("the watch thread must not panic");
+    assert!(
+        live_threads > 0,
+        "the service must hold a node log thread while the join runs"
+    );
 
     // The service must let the node of the abandoned join go. The log
     // route of the node ends with the node, so its two threads end.
@@ -474,6 +488,12 @@ fn rejoin_of_unreachable_control_closes_node() {
 
     let svc = ServiceProcess::start(tmp.path());
 
+    // Watch the log threads of the service while the rejoin runs. The
+    // count must reach one: a node with a live log route holds a
+    // reader thread. Without that observation the zero count after the
+    // rejoin would pass on a reader that never counted.
+    let watcher = watch_node_log_threads(svc.pid(), std::time::Duration::from_secs(60));
+
     // The rejoin starts after the ready line. Poll until the profile
     // records the error state. The margin covers the close of the
     // abandoned rejoin and the load of a parallel test run.
@@ -521,6 +541,14 @@ fn rejoin_of_unreachable_control_closes_node() {
         "the rejoin error must name the connect failure: {line}"
     );
 
+    // The positive control of the thread count: the service held a
+    // node log thread while the rejoin ran.
+    let live_threads = watcher.join().expect("the watch thread must not panic");
+    assert!(
+        live_threads > 0,
+        "the service must hold a node log thread while the rejoin runs"
+    );
+
     // The service must let the node of the abandoned rejoin go. The log
     // route of the node ends with the node, so its two threads end.
     let thread_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -549,6 +577,31 @@ const LOG_THREAD_PREFIX: &str = "tsnet-log";
 /// cut away from a leaked log thread.
 #[cfg(target_os = "macos")]
 const THREAD_LIST_MARGIN: usize = 32;
+
+/// Watch the node log threads of one process and report the count.
+///
+/// A count of zero after a close proves nothing by itself: a reader
+/// that never started leaves the same count. The watcher therefore
+/// names the count that the service reached while its join ran, and
+/// the test asserts that count before it asserts the zero.
+///
+/// The thread stops at the first count above zero, or at the bound.
+/// Both platform branches of [`node_log_threads`] serve it.
+fn watch_node_log_threads(pid: i32, bound: std::time::Duration) -> std::thread::JoinHandle<usize> {
+    std::thread::Builder::new()
+        .name("log-thread-watch".to_string())
+        .spawn(move || {
+            let deadline = std::time::Instant::now() + bound;
+            loop {
+                let count = node_log_threads(pid);
+                if count > 0 || std::time::Instant::now() >= deadline {
+                    return count;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        })
+        .expect("the watch thread must start")
+}
 
 /// Count the node log threads of one process.
 ///

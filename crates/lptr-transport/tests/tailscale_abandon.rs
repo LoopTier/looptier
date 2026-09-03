@@ -12,7 +12,8 @@
 //! port gets a refusal. The bound socket also keeps the port: no other
 //! process can take it while the test runs.
 
-use lptr_transport::tailscale::{NodeLog, TailscaleNode};
+use lptr_transport::TransportError;
+use lptr_transport::tailscale::{NodeLog, TailscaleNode, server_closes};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,11 +26,18 @@ const END_WAIT: Duration = Duration::from_secs(20);
 /// The wait for the user log line of the node.
 const USER_LOG_WAIT: Duration = Duration::from_secs(15);
 
-/// The steps of the close sweep over the start window of a node.
-const CLOSE_SWEEP_STEPS: u32 = 20;
+/// The test-only knob that widens the start window of a node.
+///
+/// The overlay file `go/looptier_node.go` reads the value one time, at
+/// the initialization of its package. A value above zero holds each
+/// node in the starting phase for that many milliseconds.
+const START_DELAY_KNOB: &str = "LOOPTIER_TSNET_TEST_START_DELAY_MS";
 
-/// The delay that one step of the close sweep adds.
-const CLOSE_SWEEP_STEP: Duration = Duration::from_millis(2);
+/// The start delay of the child run of the close test.
+///
+/// The value must carry the thread start, the node setup, and the
+/// close call of the test inside the start window.
+const START_DELAY: Duration = Duration::from_millis(600);
 
 /// The wait for a join of an abandoned record to return.
 ///
@@ -114,6 +122,44 @@ fn watch_for_user_log(log: Arc<NodeLog>) -> std::thread::JoinHandle<bool> {
         .expect("the watch thread must start")
 }
 
+/// Run one test of this binary again, with the start delay knob set.
+///
+/// The Go runtime copies the process environment when the c-archive
+/// loads. A set from this process therefore stays invisible to the
+/// overlay, and only a child process can carry the knob.
+///
+/// The function fails the test when the child run fails, and it shows
+/// the output of the child.
+fn rerun_with_start_delay(test_name: &str) {
+    let exe = std::env::current_exe().expect("the test binary must have a path");
+    let output = std::process::Command::new(exe)
+        .args(["--exact", test_name, "--nocapture", "--test-threads", "1"])
+        .env(START_DELAY_KNOB, START_DELAY.as_millis().to_string())
+        .output()
+        .expect("the child test run must start");
+    assert!(
+        output.status.success(),
+        "the child run of {test_name} failed: {}\n--- stdout ---\n{}\n--- stderr ---\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+/// Report the error of one abandoned join as an abandoned join.
+///
+/// The overlay gives its own return code for a join that the caller
+/// gave up, and the transport maps that code to one error. A join that
+/// the node itself ended carries another error, so this test tells the
+/// two apart.
+fn assert_abandoned(result: Result<TailscaleNode, TransportError>, case: &str) {
+    match result {
+        Ok(_) => panic!("an abandoned join must report an error: {case}"),
+        Err(TransportError::JoinAbandoned { .. }) => {}
+        Err(other) => panic!("an abandoned join must name the abandon: {case}: {other}"),
+    }
+}
+
 /// Wait until `ready` answers true, or until the bound passes.
 fn wait_until(bound: Duration, ready: impl Fn() -> bool) -> bool {
     let deadline = Instant::now() + bound;
@@ -196,18 +242,37 @@ fn abandon_one_join(control_url: &str, name: &str) -> u32 {
 
     // Give the join up. The close cancels the join call, closes the
     // node, and closes the log route.
+    //
+    // The node reached its control retry, so its server started. The
+    // close must therefore close that server one time.
+    //
+    // Falsification: write the closed phase into the record inside
+    // `takeNodeForClose` in the overlay file `go/looptier_node.go`
+    // again -> `closeNode` finds no started node, the server close
+    // never runs, and the close count assertion fails.
+    let closes_before = server_closes();
     assert!(log.abandon_join(), "the close must find the node");
+    assert_eq!(
+        server_closes() - closes_before,
+        1,
+        "the close of a started node must close its server one time"
+    );
 
     assert!(
         wait_until(END_WAIT, || joiner.is_finished()),
         "the abandoned join thread must end after the close"
     );
     let result = joiner.join().expect("the join thread must not panic");
-    assert!(
-        result.is_err(),
-        "an abandoned join must report an error, not a node"
-    );
-    let message = result.err().expect("the join must fail").to_string();
+    let message = match result {
+        Ok(_) => panic!("an abandoned join must report an error, not a node"),
+        Err(e) => {
+            assert!(
+                matches!(e, TransportError::JoinAbandoned { .. }),
+                "an abandoned join must name the abandon: {e}"
+            );
+            e.to_string()
+        }
+    };
     assert!(
         !message.contains(FAKE_KEY),
         "the join error must carry no key: {message}"
@@ -232,6 +297,7 @@ fn an_abandoned_join_leaves_no_thread() {
     let closed = ClosedPort::take();
     let control_url = closed.control_url();
     let baseline = lptr_transport::tailscale::live_log_readers();
+    let closes_baseline = server_closes();
 
     let first_mode = abandon_one_join(&control_url, "first");
     assert!(
@@ -264,6 +330,13 @@ fn an_abandoned_join_leaves_no_thread() {
         second_mode, 0o700,
         "the node state directory must be private"
     );
+
+    // Two joins started a node, so the two closes closed two servers.
+    assert_eq!(
+        server_closes() - closes_baseline,
+        2,
+        "each started node must close its server one time"
+    );
 }
 
 /// A setup that fails after the node exists leaves no node behind.
@@ -282,6 +355,7 @@ fn a_failed_setup_leaves_no_node() {
     let control_url = closed.control_url();
     let reader_baseline = lptr_transport::tailscale::live_log_readers();
     let node_baseline = lptr_transport::tailscale::tracked_nodes();
+    let closes_baseline = server_closes();
 
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
@@ -328,6 +402,15 @@ fn a_failed_setup_leaves_no_node() {
         lptr_transport::tailscale::live_log_readers()
     );
 
+    // The setup failed before the join, so no server started. A close
+    // of such a node must not call the close of the server: the
+    // subsystem table of that server is empty.
+    assert_eq!(
+        server_closes(),
+        closes_baseline,
+        "a node that never started must close no server"
+    );
+
     // The port stays held until the end of the test.
     drop(closed);
 }
@@ -350,6 +433,7 @@ fn a_close_before_the_join_leaves_no_node() {
     let control_url = closed.control_url();
     let node_baseline = lptr_transport::tailscale::tracked_nodes();
     let reader_baseline = lptr_transport::tailscale::live_log_readers();
+    let closes_baseline = server_closes();
 
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let state_dir = dir.path().join("early");
@@ -374,10 +458,16 @@ fn a_close_before_the_join_leaves_no_node() {
         "a join of an abandoned record must return without a start"
     );
     let result = joiner.join().expect("the join thread must not panic");
-    let message = result
-        .err()
-        .expect("an abandoned record must fail the join")
-        .to_string();
+    let message = match result {
+        Ok(_) => panic!("an abandoned record must fail the join"),
+        Err(e) => {
+            assert!(
+                matches!(e, TransportError::JoinAbandoned { .. }),
+                "an abandoned record must name the abandon: {e}"
+            );
+            e.to_string()
+        }
+    };
     assert!(
         !message.contains(FAKE_KEY),
         "the join error must carry no key: {message}"
@@ -398,6 +488,15 @@ fn a_close_before_the_join_leaves_no_node() {
         lptr_transport::tailscale::live_log_readers()
     );
 
+    // The join never started the node, so the close of that node must
+    // leave the server close out. The count is the negative control of
+    // the close count in `an_abandoned_join_leaves_no_thread`.
+    assert_eq!(
+        server_closes(),
+        closes_baseline,
+        "a node that never started must close no server"
+    );
+
     // The port stays held until the end of the test.
     drop(closed);
 }
@@ -410,9 +509,14 @@ fn a_close_before_the_join_leaves_no_node() {
 /// the overlay holds the close of the middle point until the start
 /// ends.
 ///
-/// The sweep walks the delay of the close over the start window, so it
-/// covers every phase. The invariant is the same at each phase: the
-/// join returns an error, and the node leaves the table.
+/// The test knob `LOOPTIER_TSNET_TEST_START_DELAY_MS` holds the node
+/// in the starting phase, so each case picks its phase without a
+/// timing sweep. The Go runtime reads that knob at its own start, so
+/// the work runs in a child process.
+///
+/// The invariant is the same at each phase: the join reports the
+/// abandon, and the node leaves the table. A close of a started server
+/// closes that server one time.
 ///
 /// Falsification: remove the starting branch of `takeNodeForClose` in
 /// the overlay file `go/looptier_node.go` -> the close runs with the
@@ -421,19 +525,42 @@ fn a_close_before_the_join_leaves_no_node() {
 /// server, and the return assertion fails.
 #[test]
 fn a_close_at_any_point_of_the_join_leaves_no_node() {
+    let Ok(raw_delay) = std::env::var(START_DELAY_KNOB) else {
+        // The overlay reads the knob one time, at the load of the
+        // c-archive. The deterministic run therefore needs its own
+        // process.
+        rerun_with_start_delay("a_close_at_any_point_of_the_join_leaves_no_node");
+        return;
+    };
+    let delay = Duration::from_millis(raw_delay.parse().expect("the knob must hold a number"));
+
     let closed = ClosedPort::take();
     let control_url = closed.control_url();
     let node_baseline = lptr_transport::tailscale::tracked_nodes();
     let reader_baseline = lptr_transport::tailscale::live_log_readers();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
 
-    for step in 0..=CLOSE_SWEEP_STEPS {
+    // The wait before the close, and the count of server closes that
+    // the case must add.
+    //
+    // A close in the starting phase waits for the start, and the
+    // overlay then closes a started server. A close after the start
+    // closes that server at once. A close at the join start races the
+    // publication of the node handle, so its count stays open.
+    let cases: [(&str, Duration, Option<usize>); 3] = [
+        ("at the join start", Duration::ZERO, None),
+        ("in the starting phase", delay / 2, Some(1)),
+        ("after the start", delay * 2, Some(1)),
+    ];
+
+    for (case, wait, expected_closes) in cases {
         let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
         let join_log = Arc::clone(&log);
         let join_url = control_url.clone();
-        let state_dir = dir.path().join(format!("sweep-{step}"));
+        let state_dir = dir.path().join(case.replace(' ', "-"));
+        let closes_before = server_closes();
         let joiner = std::thread::Builder::new()
-            .name("sweep-join-test".to_string())
+            .name("phase-join-test".to_string())
             .spawn(move || {
                 TailscaleNode::join_with_log(
                     state_dir,
@@ -445,32 +572,36 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
             })
             .expect("the join thread must start");
 
-        std::thread::sleep(CLOSE_SWEEP_STEP * step);
+        std::thread::sleep(wait);
         log.abandon_join();
 
         assert!(
             wait_until(END_WAIT, || joiner.is_finished()),
-            "the join must return after the close of step {step}"
+            "the join must return after the close {case}"
         );
         let result = joiner.join().expect("the join thread must not panic");
-        assert!(
-            result.is_err(),
-            "a closed node must fail the join of step {step}"
-        );
+        assert_abandoned(result, case);
+        if let Some(expected) = expected_closes {
+            assert_eq!(
+                server_closes() - closes_before,
+                expected,
+                "the close {case} must close the server of the node"
+            );
+        }
     }
 
     assert!(
         wait_until(END_WAIT, || {
             lptr_transport::tailscale::tracked_nodes() <= node_baseline
         }),
-        "the sweep must leave no node: {} nodes",
+        "the closes must leave no node: {} nodes",
         lptr_transport::tailscale::tracked_nodes()
     );
     assert!(
         wait_until(END_WAIT, || {
             lptr_transport::tailscale::live_log_readers() <= reader_baseline
         }),
-        "the sweep must leave no log reader: {} readers",
+        "the closes must leave no log reader: {} readers",
         lptr_transport::tailscale::live_log_readers()
     );
 

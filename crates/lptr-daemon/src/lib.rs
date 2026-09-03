@@ -1838,6 +1838,10 @@ pub fn transport_error_to_info(err: &TransportError) -> TransportErrorInfo {
         TransportError::UnknownNetwork { name } => {
             (TransportErrorKind::UnknownNetwork, name.clone())
         }
+        // The caller of the join holds its own reason, and it reports
+        // that reason itself. The error carries no node failure, so it
+        // needs no kind of its own on the wire.
+        TransportError::JoinAbandoned { .. } => (TransportErrorKind::Io, err.to_string()),
     };
     TransportErrorInfo {
         kind,
