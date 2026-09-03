@@ -57,6 +57,27 @@ pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
 /// close runs after the answer text is ready.
 pub const NETWORK_ABANDON_DEADLINE: Duration = Duration::from_secs(10);
 
+/// The time bound for the close of one embedded stack at shutdown.
+///
+/// The service closes every stack at the same time. It waits for each
+/// close under this bound. A stack that runs past the bound gets a
+/// warning, and the shutdown goes on without it.
+///
+/// The derivation of the value: the tsnet close bounds its log flush
+/// and its local API shutdown with two five-second contexts
+/// (`tsnet.go:435-493`). The other steps of that close carry no bound.
+/// This value gives the two bounded steps their full time. It adds
+/// three seconds for the steps without a bound.
+pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
+
+/// The time bound for one overlay accept task at shutdown.
+///
+/// The task holds the accept call of one stack. The close of that
+/// stack ends the call, and the task then stops by itself. A task that
+/// stays past this bound gets an abort. The tasks wait at the same
+/// time, so the bound covers all of them.
+const OVERLAY_TASK_DEADLINE: Duration = Duration::from_secs(2);
+
 /// The time bound for one outbound dial candidate walk.
 ///
 /// The walk tries three Local candidates at three seconds each, then
@@ -1146,6 +1167,17 @@ impl Daemon {
     }
 
     /// Shut down all overlay stacks and join their accept tasks.
+    ///
+    /// The stacks close at the same time. Each close runs under
+    /// [`NETWORK_CLOSE_DEADLINE`]. A stack that runs past that bound
+    /// gets a warning, and the shutdown leaves it. Its close then runs
+    /// on by itself. The accept tasks join at the same time in the
+    /// same way. This step therefore costs one bound, and not one
+    /// bound for each stack.
+    ///
+    /// The bound holds for a stack whose close gives its thread back
+    /// while it waits. The Tailscale stack runs its close on a
+    /// blocking thread for that reason.
     pub async fn shutdown_overlays(&self) {
         // Set the shutdown flag and snapshot stacks + tasks under one
         // lock, then close and join outside the lock.
@@ -1155,23 +1187,43 @@ impl Daemon {
                 Err(_) => return,
             };
             os.shutting_down = true;
-            let s: Vec<Arc<dyn lptr_transport::stack::NetworkStack>> =
-                os.stacks.values().cloned().collect();
+            let s: Vec<(String, Arc<dyn lptr_transport::stack::NetworkStack>)> = os
+                .stacks
+                .iter()
+                .map(|(id, stack)| (id.clone(), Arc::clone(stack)))
+                .collect();
             let t = std::mem::take(&mut os.tasks);
             (s, t)
         };
-        for stack in &stacks {
-            stack.close().await;
+        let mut closes = tokio::task::JoinSet::new();
+        for (profile_id, stack) in stacks {
+            closes.spawn(async move {
+                let bounded = tokio::time::timeout(NETWORK_CLOSE_DEADLINE, stack.close()).await;
+                (profile_id, bounded.is_ok())
+            });
         }
-        for mut handle in tasks {
-            // Try a short wait; abort survivors.
-            if tokio::time::timeout(Duration::from_secs(2), &mut handle)
-                .await
-                .is_err()
-            {
-                handle.abort();
+        while let Some(closed) = closes.join_next().await {
+            match closed {
+                Ok((_, true)) => {}
+                Ok((profile_id, false)) => tracing::warn!(
+                    "the overlay stack of profile {profile_id} did not close within the deadline"
+                ),
+                Err(e) => tracing::warn!("the close of an overlay stack stopped: {e}"),
             }
         }
+        let mut joins = tokio::task::JoinSet::new();
+        for mut handle in tasks {
+            joins.spawn(async move {
+                // Try a short wait; abort survivors.
+                if tokio::time::timeout(OVERLAY_TASK_DEADLINE, &mut handle)
+                    .await
+                    .is_err()
+                {
+                    handle.abort();
+                }
+            });
+        }
+        while joins.join_next().await.is_some() {}
     }
 
     /// Set the advertising state.

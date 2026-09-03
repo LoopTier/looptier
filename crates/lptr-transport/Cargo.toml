@@ -11,6 +11,12 @@ build = "build.rs"
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = []
 net-easytier = ["dep:easytier-ffi", "dep:toml"]
+# The test hooks of the Tailscale overlay: the start delay knob, the
+# phase observer, the log file counter, and the join return hook. The
+# build script passes the Go build tag `looptier_testhooks` with this
+# feature. The dev dependency below turns the feature on for the tests
+# of this crate, and for no other build.
+tsnet-test-hooks = []
 
 [lints]
 workspace = true
@@ -37,5 +43,6 @@ zeroconf = { path = "../../vendor/zeroconf" }
 [build-dependencies]
 
 [dev-dependencies]
+lptr-transport = { path = ".", features = ["tsnet-test-hooks"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }

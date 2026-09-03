@@ -1,0 +1,25 @@
+//go:build !looptier_testhooks
+
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+// The empty test hooks of the libtailscale overlay.
+//
+// A build without the Go build tag looptier_testhooks takes this file
+// instead of `looptier_testhooks.go`. Each function here does
+// nothing, and the Go compiler removes the call. The shipped archive
+// therefore carries no knob, no observer, and no counter of the test
+// build.
+//
+// The file declares package main, the package of the submodule.
+package main
+
+import "C"
+
+// holdStart does nothing without the test hooks.
+func holdStart() {}
+
+// noteUpCode does nothing without the test hooks.
+func noteUpCode(_ C.int) {}
+
+// noteLogFileCreated does nothing without the test hooks.
+func noteLogFileCreated() {}

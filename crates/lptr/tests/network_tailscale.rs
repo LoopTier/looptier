@@ -566,6 +566,80 @@ fn rejoin_of_unreachable_control_closes_node() {
     drop(closed);
 }
 
+/// The service stops inside the close bound with one joined profile.
+///
+/// The close of an embedded node talks to the Go runtime, and it waits
+/// for the shutdown of that node. The service runs the close on a
+/// blocking thread. It waits for every stack at the same time, and each
+/// close runs under [`lptr_daemon::NETWORK_CLOSE_DEADLINE`]. A stop
+/// after SIGTERM must therefore stay inside that bound and a margin.
+///
+/// Falsification: give `closeNode` in the overlay file
+/// `go/looptier_node.go` a sleep of 30 seconds. Take the per-stack
+/// timeout out of `shutdown_overlays` as well. The stop then waits for
+/// the sleep, and the time assertion fails.
+#[test]
+fn stop_bound_with_one_joined_profile() {
+    let hs_bin = common::headscale_bin();
+    let hs = HeadscaleFixture::start(&hs_bin);
+    let key = hs.create_user_and_key(&hs_bin, "stopuser");
+    assert!(!key.is_empty(), "the pre-auth key must not be empty");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut svc = ServiceProcess::start(tmp.path());
+
+    let output = lptr_cmd(tmp.path())
+        .args([
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            "test-stop",
+            "--auth-key-stdin",
+            "--control-server",
+            &hs.url,
+        ])
+        .write_stdin(format!("{key}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("the add must run");
+    assert!(
+        output.status.success(),
+        "the add must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The node must hold a live tailnet, so the close has real work.
+    let show_out = wait_for_joined(tmp.path(), "test-stop", 30);
+    assert_eq!(
+        detail_field(&show_out, "State").as_deref(),
+        Some("joined"),
+        "the profile must join before the stop: {show_out}"
+    );
+
+    // The margin covers the fixed tail of the stop: the join of the
+    // accept tasks, the discovery unregister, and the shutdown of the
+    // runtime. Each one of the three carries its own bound.
+    let margin = std::time::Duration::from_secs(3);
+    let bound = lptr_daemon::NETWORK_CLOSE_DEADLINE + margin;
+    let start = std::time::Instant::now();
+    // SAFETY: the process is alive, and the service handle reaps it.
+    unsafe { libc::kill(svc.pid(), libc::SIGTERM) };
+    let status = svc.wait(bound + std::time::Duration::from_secs(30));
+    let elapsed = start.elapsed();
+    println!("the stop with one joined profile took {elapsed:?}");
+    let status =
+        status.unwrap_or_else(|| panic!("the service must exit after SIGTERM, waited {elapsed:?}"));
+    assert!(
+        status.success(),
+        "the service must exit without an error: {status}"
+    );
+    assert!(
+        elapsed <= bound,
+        "the stop must stay inside {bound:?}, it took {elapsed:?}"
+    );
+}
+
 /// The name prefix of the two log threads of one embedded node.
 const LOG_THREAD_PREFIX: &str = "tsnet-log";
 

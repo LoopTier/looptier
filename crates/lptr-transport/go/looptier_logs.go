@@ -86,8 +86,10 @@ func TsnetLogUploadDisabled() C.int {
 // of the node therefore stands either before this call or after it,
 // and no log file stays without an owner.
 //
-// It returns 0 on success. It returns EBADF for an unknown server, and
-// EBADF for a descriptor that gives no file.
+// It returns 0 on success. It returns EBUSY for a node that already
+// left its created phase. The install belongs to the setup of the
+// node. It returns EBADF for an unknown server, and EBADF for a
+// descriptor that gives no file.
 //
 //export TsnetSetLogFDTracked
 func TsnetSetLogFDTracked(sd, fd C.int) C.int {
@@ -101,6 +103,11 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 		}
 		f := os.NewFile(uintptr(fd), "logfd")
 		made = f != nil
+		if made {
+			// The test build counts the files of the overlay. A test
+			// of a rejected install asserts that the count stands.
+			noteLogFileCreated()
+		}
 		return f
 	}
 	route := func(s *server, f *os.File) {
@@ -116,8 +123,8 @@ func TsnetSetLogFDTracked(sd, fd C.int) C.int {
 		s.s.Logf = write
 		s.s.UserLogf = write
 	}
-	if !installLogFile(sd, open, route) {
-		return C.EBADF
+	if rc := installLogFile(sd, open, route); rc != 0 {
+		return rc
 	}
 	if fd >= 0 && !made {
 		// The node kept no file, so the caller still owns the

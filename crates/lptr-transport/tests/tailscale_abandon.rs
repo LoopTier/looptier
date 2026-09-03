@@ -13,7 +13,10 @@
 //! process can take it while the test runs.
 
 use lptr_transport::TransportError;
-use lptr_transport::tailscale::{NodeLog, TailscaleNode, server_closes};
+use lptr_transport::tailscale::{
+    NodeLog, NodePhase, TailscaleNode, join_return_hook, last_join_code, log_files_created,
+    server_closes,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,10 +36,11 @@ const USER_LOG_WAIT: Duration = Duration::from_secs(15);
 /// node in the starting phase for that many milliseconds.
 const START_DELAY_KNOB: &str = "LOOPTIER_TSNET_TEST_START_DELAY_MS";
 
-/// The start delay of the child run of the close test.
+/// The start delay of the child run of a close test.
 ///
-/// The value must carry the thread start, the node setup, and the
-/// close call of the test inside the start window.
+/// The test waits for the starting phase of the node, and it then
+/// works inside that phase. The value must carry that work: a close
+/// call, or a state directory that the test takes away.
 const START_DELAY: Duration = Duration::from_millis(600);
 
 /// The wait for a join of an abandoned record to return.
@@ -170,6 +174,52 @@ fn wait_until(bound: Duration, ready: impl Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     ready()
+}
+
+/// Wait until the node of `log` reports the phase `phase`.
+///
+/// The overlay names the phase of each node, so a test acts at the
+/// exact point of the lifecycle. A wait on a timer would pick the
+/// phase by luck.
+fn wait_for_phase(log: &NodeLog, phase: NodePhase, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if log.node_phase() == Some(phase) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    log.node_phase() == Some(phase)
+}
+
+/// Start one join against `control_url` on its own thread.
+///
+/// The join needs no control server: it waits for a server that never
+/// answers. The caller ends the call through the log record.
+fn spawn_join(
+    control_url: &str,
+    state_dir: std::path::PathBuf,
+    log: &Arc<NodeLog>,
+) -> std::thread::JoinHandle<Result<TailscaleNode, TransportError>> {
+    let join_log = Arc::clone(log);
+    let join_url = control_url.to_string();
+    std::thread::Builder::new()
+        .name("join-test".to_string())
+        .spawn(move || {
+            TailscaleNode::join_with_log(state_dir, &join_url, FAKE_KEY, "abandon-test", join_log)
+        })
+        .expect("the join thread must start")
+}
+
+/// Take the write end of a new pipe as a raw descriptor.
+///
+/// The caller gives the descriptor to the overlay. A rejected install
+/// leaves the descriptor with the caller, so the caller closes it.
+fn pipe_write_fd() -> (std::io::PipeReader, std::os::raw::c_int) {
+    use std::os::fd::{IntoRawFd, OwnedFd};
+
+    let (reader, writer) = std::io::pipe().expect("the pipe must open");
+    (reader, OwnedFd::from(writer).into_raw_fd())
 }
 
 /// Give up one join against a closed control port and close the node.
@@ -509,10 +559,11 @@ fn a_close_before_the_join_leaves_no_node() {
 /// the overlay holds the close of the middle point until the start
 /// ends.
 ///
-/// The test knob `LOOPTIER_TSNET_TEST_START_DELAY_MS` holds the node
-/// in the starting phase, so each case picks its phase without a
-/// timing sweep. The Go runtime reads that knob at its own start, so
-/// the work runs in a child process.
+/// The test knob `LOOPTIER_TSNET_TEST_START_DELAY_MS` widens the
+/// starting phase of the node. Each case then waits for its exact
+/// phase through the phase observer of the overlay. The Go runtime
+/// reads that knob at its own start, so the work runs in a child
+/// process.
 ///
 /// The invariant is the same at each phase: the join reports the
 /// abandon, and the node leaves the table. A close of a started server
@@ -533,6 +584,8 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
         return;
     };
     let delay = Duration::from_millis(raw_delay.parse().expect("the knob must hold a number"));
+    // The phase wait must outlast the start delay of the knob.
+    let phase_wait = delay + END_WAIT;
 
     let closed = ClosedPort::take();
     let control_url = closed.control_url();
@@ -540,39 +593,32 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
     let reader_baseline = lptr_transport::tailscale::live_log_readers();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
 
-    // The wait before the close, and the count of server closes that
-    // the case must add.
+    // The phase of the close, and the count of server closes that the
+    // case must add.
     //
     // A close in the starting phase waits for the start, and the
     // overlay then closes a started server. A close after the start
     // closes that server at once. A close at the join start races the
-    // publication of the node handle, so its count stays open.
-    let cases: [(&str, Duration, Option<usize>); 3] = [
-        ("at the join start", Duration::ZERO, None),
-        ("in the starting phase", delay / 2, Some(1)),
-        ("after the start", delay * 2, Some(1)),
+    // publication of the node handle, so it waits for no phase and its
+    // count stays open.
+    let cases: [(&str, Option<NodePhase>, Option<usize>); 3] = [
+        ("at the join start", None, None),
+        ("in the starting phase", Some(NodePhase::Starting), Some(1)),
+        ("after the start", Some(NodePhase::Started), Some(1)),
     ];
 
-    for (case, wait, expected_closes) in cases {
+    for (case, phase, expected_closes) in cases {
         let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
-        let join_log = Arc::clone(&log);
-        let join_url = control_url.clone();
         let state_dir = dir.path().join(case.replace(' ', "-"));
         let closes_before = server_closes();
-        let joiner = std::thread::Builder::new()
-            .name("phase-join-test".to_string())
-            .spawn(move || {
-                TailscaleNode::join_with_log(
-                    state_dir,
-                    &join_url,
-                    FAKE_KEY,
-                    "abandon-test",
-                    join_log,
-                )
-            })
-            .expect("the join thread must start");
+        let joiner = spawn_join(&control_url, state_dir, &log);
 
-        std::thread::sleep(wait);
+        if let Some(phase) = phase {
+            assert!(
+                wait_for_phase(&log, phase, phase_wait),
+                "the node must reach the {phase:?} phase for the close {case}"
+            );
+        }
         log.abandon_join();
 
         assert!(
@@ -603,6 +649,277 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
         }),
         "the closes must leave no log reader: {} readers",
         lptr_transport::tailscale::live_log_readers()
+    );
+
+    // The port stays held until the end of the test.
+    drop(closed);
+}
+
+/// A log route after the start of the node fails, and it makes no
+/// file.
+///
+/// The install of a log route writes the two logger fields of the
+/// server. The start of that server reads the same fields, and a live
+/// node writes its log through them. An install after the created
+/// phase would therefore race the start. It would also take the route
+/// of a live node away. The overlay must reject it.
+///
+/// A closed node must reject the same call, and it must make no file
+/// of the descriptor: the caller still owns that descriptor.
+///
+/// Falsification: drop the phase test from `installLogFile` in the
+/// overlay file `go/looptier_node.go`. The install then returns 0,
+/// and the overlay makes a file. Both assertions of the first call
+/// fail.
+#[test]
+fn a_late_log_route_is_rejected() {
+    let closed = ClosedPort::take();
+    let control_url = closed.control_url();
+    let node_baseline = lptr_transport::tailscale::tracked_nodes();
+    let reader_baseline = lptr_transport::tailscale::live_log_readers();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
+    let joiner = spawn_join(&control_url, dir.path().join("late-route"), &log);
+
+    assert!(
+        wait_for_phase(&log, NodePhase::Started, END_WAIT),
+        "the node must start before the second log route"
+    );
+
+    let files_before = log_files_created();
+    let (reader, write_fd) = pipe_write_fd();
+    assert_eq!(
+        log.install_log_route(write_fd),
+        Some(libc::EBUSY),
+        "a log route after the start must report the busy node"
+    );
+    assert_eq!(
+        log_files_created(),
+        files_before,
+        "a rejected log route must make no file"
+    );
+    // The overlay kept the descriptor out, so this side closes it.
+    // SAFETY: this side owns the descriptor.
+    unsafe { libc::close(write_fd) };
+    drop(reader);
+
+    // The node keeps its own route: the record still takes lines.
+    // The reader of that route runs on its own thread, so the wait
+    // covers the hand of one line from the node to the record.
+    assert!(
+        wait_until(END_WAIT, || !log.recent().is_empty()),
+        "the node must keep the log route of its setup"
+    );
+
+    // Close the node. The same call must then name the unknown node.
+    assert!(log.abandon_join(), "the close must find the node");
+    assert!(
+        wait_until(END_WAIT, || joiner.is_finished()),
+        "the abandoned join must return after the close"
+    );
+    assert_abandoned(
+        joiner.join().expect("the join thread must not panic"),
+        "after the late log route",
+    );
+    assert_eq!(
+        log.node_phase(),
+        Some(NodePhase::Gone),
+        "the close must retire the record of the node"
+    );
+
+    let (closed_reader, closed_fd) = pipe_write_fd();
+    assert_eq!(
+        log.install_log_route(closed_fd),
+        Some(libc::EBADF),
+        "a log route of a closed node must report the unknown node"
+    );
+    assert_eq!(
+        log_files_created(),
+        files_before,
+        "a log route of a closed node must make no file"
+    );
+    // SAFETY: this side owns the descriptor.
+    unsafe { libc::close(closed_fd) };
+    drop(closed_reader);
+
+    assert!(
+        wait_until(END_WAIT, || {
+            lptr_transport::tailscale::tracked_nodes() <= node_baseline
+        }),
+        "the close must leave no node: {} nodes",
+        lptr_transport::tailscale::tracked_nodes()
+    );
+    assert!(
+        wait_until(END_WAIT, || {
+            lptr_transport::tailscale::live_log_readers() <= reader_baseline
+        }),
+        "the close must leave no log reader: {} readers",
+        lptr_transport::tailscale::live_log_readers()
+    );
+
+    // The port stays held until the end of the test.
+    drop(closed);
+}
+
+/// A start that fails after a close reports the close.
+///
+/// The host program gives the join up while the start of the node
+/// runs. The overlay records that close and performs it after the
+/// start. A start that failed as well changes nothing: the host
+/// program asked for the close, and the node is gone. The join must
+/// name the close.
+///
+/// The test holds the node in the starting phase with the knob. It
+/// then puts a file at the path of the state directory. The start of
+/// the node then fails with a directory error.
+///
+/// Falsification: return the code of the start error from that branch
+/// of `upTracked` in the overlay file `go/looptier_node.go`. The join
+/// call then reports -1, and the code assertion fails.
+#[test]
+fn a_failed_start_after_a_close_reports_the_close() {
+    let Ok(raw_delay) = std::env::var(START_DELAY_KNOB) else {
+        // The overlay reads the knob one time, at the load of the
+        // c-archive. The deterministic run therefore needs its own
+        // process.
+        rerun_with_start_delay("a_failed_start_after_a_close_reports_the_close");
+        return;
+    };
+    let delay = Duration::from_millis(raw_delay.parse().expect("the knob must hold a number"));
+    // The phase wait must outlast the start delay of the knob.
+    let phase_wait = delay + END_WAIT;
+
+    let closed = ClosedPort::take();
+    let control_url = closed.control_url();
+    let node_baseline = lptr_transport::tailscale::tracked_nodes();
+    let closes_baseline = server_closes();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let state_dir = dir.path().join("failed-start");
+    let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
+    let joiner = spawn_join(&control_url, state_dir.clone(), &log);
+
+    assert!(
+        wait_for_phase(&log, NodePhase::Starting, phase_wait),
+        "the node must reach the starting phase"
+    );
+
+    // The node makes its state directory at its start. A file at that
+    // path fails that step.
+    std::fs::remove_dir_all(&state_dir).expect("the state directory must go");
+    std::fs::write(&state_dir, b"").expect("the file must take the path of the directory");
+
+    // The close arrives in the starting phase. The overlay records it,
+    // and the join call performs it after the start.
+    assert!(log.abandon_join(), "the close must find the node");
+
+    assert!(
+        wait_until(END_WAIT, || joiner.is_finished()),
+        "the join must return after the failed start"
+    );
+    assert_abandoned(
+        joiner.join().expect("the join thread must not panic"),
+        "a failed start after a close",
+    );
+    assert_eq!(
+        last_join_code(),
+        libc::ECANCELED,
+        "a join that the host program gave up must report the cancel"
+    );
+    assert_eq!(
+        server_closes(),
+        closes_baseline,
+        "a node that never started must close no server"
+    );
+    assert!(
+        wait_until(END_WAIT, || {
+            lptr_transport::tailscale::tracked_nodes() <= node_baseline
+        }),
+        "the close must leave no node: {} nodes",
+        lptr_transport::tailscale::tracked_nodes()
+    );
+
+    // The port stays held until the end of the test.
+    drop(closed);
+}
+
+/// A close at the end of the join call still reports the abandon.
+///
+/// The join call returns from the FFI, and the decision that follows
+/// reads the abandon mark of the record. A close in that window must
+/// still make the join report the abandon: the node is closed, so the
+/// call must hand no node back.
+///
+/// The test hook holds the join call in that window. The start delay
+/// knob widens the starting phase. A file at the path of the state
+/// directory then fails the start, so the join call returns by
+/// itself. The abandon mark therefore comes after that return.
+///
+/// Falsification: drop the `abandoned` test from the decision of
+/// `up_node` in `crates/lptr-transport/src/tailscale.rs`. The join
+/// then reports the start error instead of the abandon, and
+/// `assert_abandoned` fails.
+#[test]
+fn a_close_at_the_end_of_the_join_reports_the_abandon() {
+    let Ok(raw_delay) = std::env::var(START_DELAY_KNOB) else {
+        // The overlay reads the knob one time, at the load of the
+        // c-archive. The deterministic run therefore needs its own
+        // process.
+        rerun_with_start_delay("a_close_at_the_end_of_the_join_reports_the_abandon");
+        return;
+    };
+    let delay = Duration::from_millis(raw_delay.parse().expect("the knob must hold a number"));
+    // The phase wait must outlast the start delay of the knob.
+    let phase_wait = delay + END_WAIT;
+
+    let closed = ClosedPort::take();
+    let control_url = closed.control_url();
+    let node_baseline = lptr_transport::tailscale::tracked_nodes();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let state_dir = dir.path().join("join-end");
+    let log = Arc::new(NodeLog::with_secret(&control_url, FAKE_KEY));
+
+    join_return_hook().arm();
+    let joiner = spawn_join(&control_url, state_dir.clone(), &log);
+
+    assert!(
+        wait_for_phase(&log, NodePhase::Starting, phase_wait),
+        "the node must reach the starting phase"
+    );
+    // The node makes its state directory at its start. A file at that
+    // path fails that step, so the join call returns by itself.
+    std::fs::remove_dir_all(&state_dir).expect("the state directory must go");
+    std::fs::write(&state_dir, b"").expect("the file must take the path of the directory");
+
+    assert!(
+        join_return_hook().wait_for_join(phase_wait),
+        "the join call must reach the hook"
+    );
+    // The close lands between the join call and the decision.
+    assert!(log.abandon_join(), "the close must find the node");
+    join_return_hook().release();
+
+    assert!(
+        wait_until(END_WAIT, || joiner.is_finished()),
+        "the join must return after the release"
+    );
+    assert_abandoned(
+        joiner.join().expect("the join thread must not panic"),
+        "a close at the end of the join",
+    );
+    // The join call of the overlay named the failed start. Only the
+    // record of the host program names the abandon. The decision of
+    // the caller is therefore the one under test.
+    assert_eq!(
+        last_join_code(),
+        -1,
+        "the join call must report the failed start"
+    );
+    assert!(
+        wait_until(END_WAIT, || {
+            lptr_transport::tailscale::tracked_nodes() <= node_baseline
+        }),
+        "the close must leave no node: {} nodes",
+        lptr_transport::tailscale::tracked_nodes()
     );
 
     // The port stays held until the end of the test.

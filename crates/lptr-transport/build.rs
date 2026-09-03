@@ -17,6 +17,14 @@
 //! An overlay file must not replace an upstream file. The copy would
 //! then hide an upstream change without a build error. Add a new file
 //! name instead.
+//!
+//! # The test hooks
+//!
+//! The overlay holds one knob and three observers for the tests of
+//! this crate. They stand behind the Go build tag
+//! `looptier_testhooks`. This script passes the tag when the cargo
+//! feature `tsnet-test-hooks` is on. A build without that feature
+//! links an archive without those symbols.
 
 fn main() {
     #[cfg(feature = "net-tailscale")]
@@ -81,12 +89,17 @@ fn build_libtailscale() {
         "-buildmode=c-archive",
         "-buildvcs=false",
         "-trimpath",
-        "-o",
-        archive.to_str().unwrap(),
-        ".",
-    ])
-    .current_dir(&local_src)
-    .env("CGO_ENABLED", "1");
+    ]);
+
+    // The test hooks of the overlay stand behind a Go build tag. The
+    // cargo feature of this crate turns them on for the tests of the
+    // crate, and for no other build.
+    #[cfg(feature = "tsnet-test-hooks")]
+    cmd.args(["-tags", "looptier_testhooks"]);
+
+    cmd.args(["-o", archive.to_str().unwrap(), "."])
+        .current_dir(&local_src)
+        .env("CGO_ENABLED", "1");
 
     // Pin the toolchain to the version declared in go.mod. Go
     // auto-downloads the exact toolchain on first use.

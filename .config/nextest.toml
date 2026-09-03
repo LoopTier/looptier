@@ -41,18 +41,20 @@ max-threads = 1
 filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=occupied_listener_port_fails_the_add) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated)"
 test-group = "easytier-seed"
 
-# The abandon tests read three process-wide counters of the embedded
-# Tailscale stack: the node count, the log reader count, and the server
-# close count. Each test asserts a delta of those counters, and a node
-# of a parallel test moves them. The tests also start a full node, so
-# a parallel run makes their timing bounds tight. Run them one at a
-# time.
-[test-groups.tsnet-counters]
+# Each abandon test starts a real embedded Tailscale node. The node
+# brings up a netstack, a WireGuard engine, and a magic socket. Two
+# nodes at one time load the host, and they make the timing bounds of
+# these tests tight. Run one node at a time.
+#
+# The counters of the overlay need no group. The test runner gives each
+# test its own process, so a counter of one test cannot reach another
+# test.
+[test-groups.tsnet-node]
 max-threads = 1
 
 [[profile.default.overrides]]
 filter = "binary_id(=lptr-transport::tailscale_abandon)"
-test-group = "tsnet-counters"
+test-group = "tsnet-node"
 
 [profile.evidence]
 fail-fast = false
@@ -60,7 +62,7 @@ failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
 filter = "binary_id(=lptr-transport::tailscale_abandon)"
-test-group = "tsnet-counters"
+test-group = "tsnet-node"
 
 [[profile.evidence.overrides]]
 filter = "test(=port_fallback_when_taken)"
