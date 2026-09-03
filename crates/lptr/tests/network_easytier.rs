@@ -718,3 +718,74 @@ fn auto_address_assigns_a_virtual_address() {
         "the two profiles must get different addresses: {assigned:?}"
     );
 }
+
+/// The service stops inside the close bound with one joined EasyTier
+/// profile.
+///
+/// The close of an embedded EasyTier node ends the data-plane session
+/// and then deletes the network instance. The instance delete runs a
+/// blocking FFI call, so the service runs the whole close on a
+/// blocking thread. It waits for each stack under
+/// [`lptr_daemon::NETWORK_CLOSE_DEADLINE`]. A stop after SIGTERM must
+/// stay inside that bound and a margin.
+///
+/// Falsification: give the delete thread of `delete_instance_sync` a
+/// sleep of 30 seconds. The close of the node then runs past the wait
+/// of the test, and the exit assertion fails.
+#[test]
+fn stop_bound_with_one_joined_profile() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut svc = ServiceProcess::start(tmp.path());
+
+    let add = lptr_cmd(tmp.path())
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-stop",
+            "--network-id",
+            "stop-net",
+            "--secret-stdin",
+            "--address",
+            SEED_ADDR,
+        ])
+        .write_stdin("stop-secret\n")
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("the add must run");
+    assert!(
+        add.status.success(),
+        "the add must succeed: {}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+
+    // The node must run a live instance, so the close has real work.
+    // The listener proves the instance and its data plane are up.
+    assert!(
+        wait_for_listener(15),
+        "the profile must open a listener on port {SEED_PORT} before the stop"
+    );
+
+    // The margin covers the fixed tail of the stop: the join of the
+    // accept tasks, the discovery unregister, and the shutdown of the
+    // runtime. Each one of the three carries its own bound.
+    let margin = std::time::Duration::from_secs(3);
+    let bound = lptr_daemon::NETWORK_CLOSE_DEADLINE + margin;
+    let start = std::time::Instant::now();
+    // SAFETY: the process is alive, and the service handle reaps it.
+    unsafe { libc::kill(svc.pid(), libc::SIGTERM) };
+    let status = svc.wait(bound + std::time::Duration::from_secs(30));
+    let elapsed = start.elapsed();
+    println!("the stop with one joined EasyTier profile took {elapsed:?}");
+    let status =
+        status.unwrap_or_else(|| panic!("the service must exit after SIGTERM, waited {elapsed:?}"));
+    assert!(
+        status.success(),
+        "the service must exit without an error: {status}"
+    );
+    assert!(
+        elapsed <= bound,
+        "the stop must stay inside {bound:?}, it took {elapsed:?}"
+    );
+}

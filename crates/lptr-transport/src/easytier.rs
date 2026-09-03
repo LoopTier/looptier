@@ -824,29 +824,58 @@ impl NetworkStack for EasytierNode {
         })
     }
 
+    /// Close the node on a blocking thread.
+    ///
+    /// The instance delete waits for the shutdown of the instance. It
+    /// runs on a plain OS thread, and this call waits for that thread.
+    /// The call therefore blocks its own thread for as long as the
+    /// shutdown needs. A tokio worker must not carry it, so the call
+    /// runs on a blocking thread. The caller can then bound its wait
+    /// with a timeout.
     fn close(&self) -> crate::stack::BoxFut<'_, ()> {
         let inst_name = self.inst_name.clone();
         let session = Arc::clone(&self.session);
         Box::pin(async move {
-            session
-                .closing
-                .store(true, std::sync::atomic::Ordering::Release);
-            session.wake_all_pending();
-            easytier_ffi::data_plane_session_close(session.handle);
-            delete_instance_sync(&inst_name);
+            let closed =
+                tokio::task::spawn_blocking(move || close_node_resources(&inst_name, &session))
+                    .await;
+            if let Err(e) = closed {
+                tracing::warn!(target: "easytier", "the close of the node stopped: {e}");
+            }
         })
     }
 }
 
 impl Drop for EasytierNode {
+    /// Close a node that the close call never reached.
+    ///
+    /// [`NetworkStack::close`] is the ordinary path of a node of the
+    /// service. This drop is the backstop for every other path: a node
+    /// that no registry took, and a node of a startup that failed. It
+    /// runs the close on the thread of the drop. A drop cannot wait
+    /// for a blocking task, so it takes the block itself.
     fn drop(&mut self) {
-        self.session
-            .closing
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.session.wake_all_pending();
-        easytier_ffi::data_plane_session_close(self.session.handle);
-        delete_instance_sync(&self.inst_name);
+        close_node_resources(&self.inst_name, &self.session);
     }
+}
+
+/// Close the data-plane session of one node, then delete its instance.
+///
+/// The closing flag stops the completion dispatcher and every stream.
+/// The wake call then gives every pending operation an error, so no
+/// future waits for a completion that the session will never send.
+///
+/// The function blocks its thread. The instance delete runs on a plain
+/// OS thread, and this function waits for that thread. A second call
+/// for the same node finds no session and no instance, and it leaves
+/// both.
+fn close_node_resources(inst_name: &str, session: &SessionState) {
+    session
+        .closing
+        .store(true, std::sync::atomic::Ordering::Release);
+    session.wake_all_pending();
+    easytier_ffi::data_plane_session_close(session.handle);
+    delete_instance_sync(inst_name);
 }
 
 // ---------------------------------------------------------------------------

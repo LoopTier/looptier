@@ -1176,8 +1176,9 @@ impl Daemon {
     /// bound for each stack.
     ///
     /// The bound holds for a stack whose close gives its thread back
-    /// while it waits. The Tailscale stack runs its close on a
-    /// blocking thread for that reason.
+    /// while it waits. Both stack types answer the bound: the
+    /// Tailscale stack and the EasyTier stack each run their blocking
+    /// close on a blocking thread.
     pub async fn shutdown_overlays(&self) {
         // Set the shutdown flag and snapshot stacks + tasks under one
         // lock, then close and join outside the lock.
