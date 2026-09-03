@@ -73,8 +73,12 @@ var errNodeAbandoned = errors.New("the host program closed the node before the t
 // that exit, so no dial stands inside Server.Close.
 //
 // The bound covers a dial that does not answer the cancel. The close
-// then runs anyway: a node that never closes would hold the shutdown
-// of the whole service.
+// of the node then leaves its wait. A node that never closes would
+// hold the shutdown of the whole service.
+//
+// The close of the server still waits for that dial. The last dial of
+// the node runs that close. The call of the host program therefore stays bounded,
+// and no dial stands inside Server.Close.
 const dialDrainBound = 2 * time.Second
 
 // serverCloses counts the calls of Server.Close that this overlay
@@ -114,6 +118,10 @@ type trackedNode struct {
 	drained chan struct{}
 	// drainedClosed keeps the close of drained to one call.
 	drainedClosed bool
+	// pendingClose holds the tsnet server of a close that waits for
+	// the last dial of the node, or nil. closeNode writes it when the
+	// drain bound passed, and endDial closes that server.
+	pendingClose *server
 }
 
 // beginClosing marks the record as closing and ends every dial of the
@@ -172,13 +180,14 @@ func trackedLocked(sd C.int) *trackedNode {
 
 // beginDial admits one dial of the node of sd.
 //
-// The gate holds two rules. The dial needs the started phase: the
-// upstream Server.Dial calls Server.Start, and the upstream forbids a
-// start before or with the close (tsnet.go:214 and tsnet.go:434). The
-// dial also needs a record that no close marked. A late endpoint of
-// such a dial would escape the stack close of the node
-// (gvisor stack.go:1903: "Endpoints created or modified during this
-// call may not get closed").
+// The gate holds two rules. The dial needs the started phase. The
+// upstream Server.Dial calls Server.Start (tsnet.go:214). The upstream
+// forbids a start before or with the close (tsnet.go:434).
+//
+// The dial also needs a record that no close marked. A late endpoint
+// of such a dial would escape the stack close of the node. gVisor
+// states the rule at stack.go:1903: "Endpoints created or modified
+// during this call may not get closed".
 //
 // The function raises the dial count of the record under the record
 // lock. The close of the node then waits for that dial. The caller
@@ -202,12 +211,29 @@ func beginDial(sd C.int) (*trackedNode, context.Context, bool) {
 //
 // The last dial of a closing node closes the drained channel. The
 // close of that node then leaves its wait.
+//
+// That last dial also takes a pending close of the server. closeNode
+// leaves such a close behind when the drain bound passed. The dial
+// count is zero at this point, and the gate admits no new dial. The
+// stack close of the node therefore reaches every endpoint.
+//
+// The close of the server runs one time: the record gives the server
+// away under the lock. It also runs outside that lock, because the
+// close of a live server takes time.
 func endDial(t *trackedNode) {
 	trackedNodes.mu.Lock()
-	defer trackedNodes.mu.Unlock()
 	t.dials--
+	var pending *server
 	if t.closing && t.dials == 0 {
 		t.closeDrained()
+		pending = t.pendingClose
+		t.pendingClose = nil
+	}
+	trackedNodes.mu.Unlock()
+	if pending != nil {
+		// The call of the host program returned long before this
+		// point. No caller reads the error of this close.
+		closeServer(pending)
 	}
 }
 
@@ -217,17 +243,65 @@ func endDial(t *trackedNode) {
 // call. Each dial in flight therefore leaves the tsnet server by
 // itself. The wait carries dialDrainBound, so a dial that ignores the
 // cancel holds the close for that time only.
-func waitForDials(t *trackedNode) {
+//
+// It returns true when every dial of the node returned. It returns
+// false when the bound passed with a dial in flight. The caller must
+// not close the server on the second answer.
+func waitForDials(t *trackedNode) bool {
 	trackedNodes.mu.Lock()
 	done := t.drained
 	trackedNodes.mu.Unlock()
 	if done == nil {
-		return
+		return true
 	}
 	select {
 	case <-done:
+		return true
 	case <-time.After(dialDrainBound):
+		return false
 	}
+}
+
+// deferServerClose gives the close of the server s to the last dial of
+// the record t.
+//
+// The caller reached the drain bound with a dial in flight. A close of
+// the server would then stand beside that dial. An endpoint of such a
+// call can escape the stack close. gVisor states the rule at
+// stack.go:1903: "Endpoints created or modified during this call may
+// not get closed". The close of the server therefore waits.
+//
+// The function reads the dial count under the record lock. A count of
+// zero names a dial that returned between the bound and this call. The
+// function then reports false, and the caller closes the server
+// itself. endDial closes the server in every other case.
+//
+// It returns true when the last dial of the node takes the close.
+func deferServerClose(t *trackedNode, s *server) bool {
+	trackedNodes.mu.Lock()
+	defer trackedNodes.mu.Unlock()
+	if t.dials == 0 {
+		return false
+	}
+	t.pendingClose = s
+	return true
+}
+
+// closeServer closes the tsnet server of s and counts the call.
+//
+// The close frees the netstack, the WireGuard engine, the magic
+// socket, and the local API listener of the node.
+//
+// The counter rises after the call returned. The test build also marks
+// the entry of the call. A test then tells a close in flight from a
+// close that never ran.
+//
+// It returns the error of the close.
+func closeServer(s *server) error {
+	noteServerCloseStart()
+	err := s.s.Close()
+	serverCloses.Add(1)
+	return err
 }
 
 // serverPresent reports whether the server table still holds sd.
@@ -387,8 +461,16 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // The function waits for the dials of the node before it closes the
 // server. beginClosing cancelled the dial context, so each dial in
 // flight leaves the server by itself. The wait carries dialDrainBound.
-// No dial therefore stands inside Server.Close, and the stack close of
-// the node reaches every endpoint of that node.
+//
+// A dial that stands past that bound takes the close of the server.
+// The function gives the server to the record of the node, and the
+// last endDial of that record closes it. The call of the host program
+// therefore stays bounded. No dial stands inside Server.Close on
+// either path, so the stack close reaches every endpoint of the node.
+//
+// The rest of the close runs here on both paths. It cancels the up
+// call, and it closes the log file. The two tables gave the node up in
+// takeNodeForClose already.
 //
 // The function counts a close of the server that returned. The host
 // program reads the count with TsnetServerCloseCount.
@@ -402,6 +484,8 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // package, and this file does not try to fix it.
 //
 // It returns 0 on success and -1 when the close of the server failed.
+// A close that the last dial of the node takes returns 0. The close of
+// the server did not run at that point.
 func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 	if t == nil {
 		return 0
@@ -411,10 +495,13 @@ func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 		t.cancel()
 	}
 	if s != nil && phase == phaseStarted {
-		waitForDials(t)
-		err := s.s.Close()
-		serverCloses.Add(1)
-		if err != nil {
+		closeHere := true
+		if !waitForDials(t) {
+			// A dial stands past the drain bound. The last dial of the
+			// node closes the server instead.
+			closeHere = !deferServerClose(t, s)
+		}
+		if closeHere && closeServer(s) != nil {
 			rc = -1
 		}
 	}

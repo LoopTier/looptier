@@ -25,8 +25,8 @@ use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::NetworkStack;
 use lptr_transport::tailscale::{
     TailscaleNode, accept_test_conn, arm_dial_hold, conn_cleanup_total, conn_copy_exit_total,
-    open_test_conn, release_held_dial, reuse_test_conn_number, test_conn_cleanups, tracked_conns,
-    wait_for_held_dial,
+    open_test_conn, release_held_dial, reuse_test_conn_number, server_close_starts, server_closes,
+    test_conn_cleanups, tracked_conns, wait_for_held_dial,
 };
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -62,6 +62,15 @@ const CLOSE_WAIT: Duration = Duration::from_secs(30);
 /// the node cancels it. The bound still covers the whole dial
 /// deadline, so a build without the gate reports its own result.
 const DIAL_WAIT: Duration = Duration::from_secs(60);
+
+/// The wait for a node close that gives the close of its server away.
+///
+/// The dial of that test stands in its gate for the whole drain bound
+/// of the overlay, two seconds. The close leaves that wait, and it
+/// returns without the close of the server. The bound covers the drain
+/// bound and a loaded host. It stays under the hold bound of the
+/// overlay, thirty seconds.
+const DRAIN_CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// The time that a step of another thread needs to finish.
 ///
@@ -344,7 +353,7 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     let exits = conn_copy_exit_total();
     let runtime = test_runtime();
 
-    // The accept side runs on its own task: the listen call parks in
+    // The accept side runs on its own task. The listen call parks in
     // the accept of the overlay until the dial arrives.
     let accept_node = std::sync::Arc::clone(&listen_node);
     let accept = runtime.spawn(async move { accept_node.listen(PORT).await });
@@ -509,11 +518,20 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
 /// The hold puts the dial inside the gate. A wait on a timer would
 /// pick that point by luck.
 ///
-/// Falsification: take the gate out of `TsnetDialTimeout` in
-/// `go/looptier_dial.go`. Drop the `beginDial` call, the `endDial`
+/// The mark of the overlay names a close of the server that began. It
+/// must stand at its own value while the dial holds the close. The
+/// close counter alone leaves that rule open. It rises after the call,
+/// so a close in flight leaves it as it is.
+///
+/// Falsification (the gate): take the gate out of `TsnetDialTimeout`
+/// in `go/looptier_dial.go`. Drop the `beginDial` call, the `endDial`
 /// call, and the node context. The dial then carries
 /// `context.Background()`, the close waits for nothing, and the dial
 /// runs against the closed node.
+///
+/// Falsification (the wait): drop the `waitForDials` call from
+/// `closeNode` in `go/looptier_node.go`. The close of the server then
+/// begins while the dial stands in its gate, and the mark rises.
 #[test]
 fn a_dial_in_flight_holds_the_close_of_its_node() {
     let control = ControlFixture::start();
@@ -529,7 +547,8 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
     );
 
     let runtime = test_runtime();
-    let (held, close_waited, dial_result, closed) = runtime.block_on(async {
+    let starts = server_close_starts();
+    let (held, close_waited, starts_held, dial_result, closed) = runtime.block_on(async {
         arm_dial_hold();
         let dial_node = std::sync::Arc::clone(&node);
         let dial = tokio::spawn(async move { dial_node.dial(UNROUTED_ADDRESS, PORT).await });
@@ -541,15 +560,21 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
         let close = tokio::spawn(async move { close_node.close().await });
         tokio::time::sleep(SETTLE).await;
         let close_waited = !close.is_finished();
+        // The dial still stands in its gate here.
+        let starts_held = server_close_starts();
 
         release_held_dial();
         let dial_result = tokio::time::timeout(DIAL_WAIT, dial).await;
         let closed = tokio::time::timeout(CLOSE_WAIT, close).await.is_ok();
-        (held, close_waited, dial_result, closed)
+        (held, close_waited, starts_held, dial_result, closed)
     });
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
 
     assert!(held, "the dial must reach the window of its gate");
+    assert_eq!(
+        starts_held, starts,
+        "the close of the server must not begin beside the dial of the gate"
+    );
     assert!(
         close_waited,
         "the close of the node must wait for the dial in flight"
@@ -565,4 +590,107 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
         "the dial must report the close of its node, not a node failure: {error}"
     );
     assert!(closed, "the close must return inside its bound");
+    assert_eq!(
+        server_close_starts(),
+        starts + 1,
+        "the close of the node must close the server after the dial"
+    );
+}
+
+/// A dial past the drain bound takes the close of the server.
+///
+/// The close of a node cancels the dial context. It then waits for the
+/// dials of that node, and the wait carries `dialDrainBound`. A dial
+/// can stand past that bound. The rule of the stack close still holds.
+/// gVisor states that an endpoint of a call beside the stack close can
+/// escape it (`stack.go:1901-1903`).
+///
+/// The close therefore leaves its wait without the close of the
+/// server. It gives that close to the last dial of the node. The call
+/// of the host program stays bounded. `Server.Close` then runs one
+/// time, right after the dial.
+///
+/// The hold keeps the dial in its gate for the whole drain bound. The
+/// mark of the overlay names a close of the server that began. The
+/// test therefore tells a close in flight from a close that never
+/// ran.
+///
+/// Falsification: close the server after the drain bound in `closeNode`
+/// of `go/looptier_node.go`, whatever `waitForDials` reports. The mark
+/// then rises while the dial stands in its gate.
+#[test]
+fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let node = std::sync::Arc::new(
+        TailscaleNode::join(
+            dir.path().join("drain-node"),
+            &control.url,
+            &control.key1,
+            "drain-node",
+        )
+        .expect("the node must join the fixture tailnet"),
+    );
+
+    let runtime = test_runtime();
+    let starts = server_close_starts();
+    let closes = server_closes();
+    let (held, closed, starts_held, closes_held, dial_result) = runtime.block_on(async {
+        arm_dial_hold();
+        let dial_node = std::sync::Arc::clone(&node);
+        let dial = tokio::spawn(async move { dial_node.dial(UNROUTED_ADDRESS, PORT).await });
+        let held = tokio::task::spawn_blocking(|| wait_for_held_dial(DIAL_WAIT))
+            .await
+            .unwrap_or(false);
+
+        // The dial keeps its place in the gate. The close of the node
+        // therefore reaches the drain bound of the overlay.
+        let close_node = std::sync::Arc::clone(&node);
+        let close = tokio::spawn(async move { close_node.close().await });
+        let closed = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await.is_ok();
+
+        // The dial still stands in its gate here.
+        let starts_held = server_close_starts();
+        let closes_held = server_closes();
+
+        release_held_dial();
+        let dial_result = tokio::time::timeout(DIAL_WAIT, dial).await;
+        (held, closed, starts_held, closes_held, dial_result)
+    });
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+
+    assert!(held, "the dial must reach the window of its gate");
+    assert!(
+        closed,
+        "the close of the node must return inside the drain bound"
+    );
+    assert_eq!(
+        starts_held, starts,
+        "the close of the server must not begin beside the dial of the gate"
+    );
+    assert_eq!(
+        closes_held, closes,
+        "the close of the server must not return beside the dial of the gate"
+    );
+
+    let outcome = dial_result
+        .expect("the dial must return inside the bound")
+        .expect("the dial task must not panic");
+    let Err(error) = outcome else {
+        panic!("a dial against the close of its node must fail");
+    };
+    assert!(
+        error.to_string().contains("the node closed"),
+        "the dial must report the close of its node, not a node failure: {error}"
+    );
+    assert_eq!(
+        server_close_starts(),
+        starts + 1,
+        "the last dial of the node must close the server"
+    );
+    assert_eq!(
+        server_closes(),
+        closes + 1,
+        "the close of the server must run one time and return"
+    );
 }

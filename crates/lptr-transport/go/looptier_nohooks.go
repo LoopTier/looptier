@@ -33,6 +33,9 @@ func noteUpCode(_ C.int) {}
 // noteLogFileCreated does nothing without the test hooks.
 func noteLogFileCreated() {}
 
+// noteServerCloseStart does nothing without the test hooks.
+func noteServerCloseStart() {}
+
 // noteConnCleanup does nothing without the test hooks.
 func noteConnCleanup(_ uint64) {}
 

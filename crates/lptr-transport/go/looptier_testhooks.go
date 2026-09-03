@@ -263,6 +263,32 @@ func TsnetDialHoldRelease() C.int {
 	return dialHold.release()
 }
 
+// serverCloseStarts counts the calls of Server.Close of the overlay
+// that began.
+var serverCloseStarts atomic.Int64
+
+// noteServerCloseStart marks the entry of one call of Server.Close.
+//
+// closeServer calls it before the close itself. The mark therefore
+// stands for a close in flight as well.
+func noteServerCloseStart() {
+	serverCloseStarts.Add(1)
+}
+
+// TsnetServerCloseStarts reports the count of tsnet server closes that
+// began.
+//
+// TsnetServerCloseCount counts the calls that returned. A call in
+// flight leaves that count as it is. This count rises before the call.
+//
+// A test of the drain path reads both counts. The close of the server
+// must not begin while a dial of that node stands in its gate.
+//
+//export TsnetServerCloseStarts
+func TsnetServerCloseStarts() C.int {
+	return C.int(serverCloseStarts.Load())
+}
+
 // forwardHold holds one forwarding step between the record of a
 // connection and the send of its descriptor.
 //
@@ -426,8 +452,8 @@ func TsnetTestConnCopyExits(id C.ulonglong) C.int {
 // TsnetTestConnCleanupTotal reports the cleanup count of every
 // connection record of the process.
 //
-// A live test of the accept path or the dial path holds no record id:
-// the production entry points give the host program a descriptor
+// A live test of the accept path or the dial path holds no record id.
+// The production entry points give the host program a descriptor
 // alone. Such a test reads the total instead, against a value from
 // before its own connections.
 //
@@ -704,8 +730,8 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 //
 // The forwarding step closes its own copy of the number after the
 // send. A later socket pair can therefore take that number. This
-// function mirrors that order: it holds every lower number, so the
-// socket pair of the second connection takes the number of the first
+// function mirrors that order. It holds every lower number. The socket
+// pair of the second connection then takes the number of the first
 // one. The two connections then carry the same number. The record of
 // the first one must stay its own.
 //
@@ -716,7 +742,7 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 // It returns 0 on success and -1 for a failed step. It returns EBADF
 // for an unknown listener, and for a listener without a forwarded
 // connection. It also returns -1 when the second connection took
-// another number: the test then fails on the number, and it reports
+// another number. The test then fails on the number, and it reports
 // the state of the process.
 //
 //export TsnetTestReuseConnNumber
@@ -808,8 +834,8 @@ func TsnetTestDialConn(peerOut *C.int, connOut *C.int, idOut *C.ulonglong) C.int
 // and it closes both.
 //
 // It returns 0 on success and -1 for a failed pair or a failed step.
-// It also returns -1 when the second connection took another number:
-// the test then fails on the number, and it reports the state of the
+// It also returns -1 when the second connection took another number.
+// The test then fails on the number, and it reports the state of the
 // process.
 //
 //export TsnetTestReuseDialConn

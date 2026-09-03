@@ -265,6 +265,9 @@ unsafe extern "C" {
     /// Let the held dial go on.
     #[link_name = "TsnetDialHoldRelease"]
     fn tailscale_dial_hold_release() -> c_int;
+    /// The count of tsnet server closes of the overlay that began.
+    #[link_name = "TsnetServerCloseStarts"]
+    fn tailscale_server_close_starts() -> c_int;
     /// Hold the next forwarding step before its send.
     #[link_name = "TsnetForwardHoldArm"]
     fn tailscale_forward_hold_arm() -> c_int;
@@ -826,6 +829,23 @@ pub fn release_held_dial() {
     // SAFETY: the function takes no argument and closes one channel
     // of the Go package under the lock of that package.
     unsafe { tailscale_dial_hold_release() };
+}
+
+/// Return the count of tsnet server closes that began (test hook).
+///
+/// [`server_closes`] counts the calls that returned. A call in flight
+/// leaves that count as it is. This count rises before the call.
+///
+/// A test of the drain path reads both counts. The close of the server
+/// must not begin while a dial of that node stands in its gate.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn server_close_starts() -> usize {
+    // SAFETY: the function takes no argument and reads one atomic
+    // counter of the Go runtime.
+    let count = unsafe { tailscale_server_close_starts() };
+    count.max(0) as usize
 }
 
 /// Hold the next forwarding step before its send (test hook).
