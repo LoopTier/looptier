@@ -24,15 +24,36 @@
 // down first. A parked accept call and a blocked send call then both
 // return.
 //
+// The file also owns the connections of the accept path. The upstream
+// newConn keys its record by the descriptor number that it gives to
+// the host program. The accept loop closes that number after the
+// send, so the number is free. A later socket pair can take it, and
+// the second record then hides the first one. The cleanup of the
+// first connection finds the second record. It closes neither the Go
+// end nor the accepted connection.
+//
+// The record of this file carries its own id instead. A counter gives
+// the id, so no later connection can take it. The cleanup runs one
+// time for one record, from the goroutine that ends first.
+//
+// The dial path keeps the upstream record. The host program owns the
+// descriptor number of a dialed connection for the life of that
+// connection. That number therefore names one record only.
+//
 // The submodule points at the upstream commit, so this package adds
 // these functions here instead. The file declares package main, the
-// package of the submodule. It therefore uses the server table, the
-// error record, and the connection helper of the upstream file.
+// package of the submodule. It therefore uses the server table and
+// the error record of the upstream file.
 //
-// The record of this file stays out of the upstream listener table.
-// The upstream TsnetGetRemoteAddr reads that table, so it reports
-// EBADF for a tracked listener. The Rust crate binds no such call: it
-// reads the peer address from the connection itself.
+// The listener record of this file stays out of the upstream listener
+// table. The upstream TsnetGetRemoteAddr reads that table, so it
+// reports EBADF for a tracked listener. The Rust crate binds no such
+// call: it reads the peer address from the connection itself.
+//
+// The connection record of this file stays out of the upstream
+// connection table in the same way. No exported function of the
+// upstream file reads that table: the upstream cleanup of newConn is
+// its only reader.
 package main
 
 //#include "errno.h"
@@ -41,7 +62,9 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -189,6 +212,108 @@ func (l *trackedListener) recErr(err error) C.int {
 	return l.s.recErr(err)
 }
 
+// connCopyBuffer is the buffer of one copy direction of a connection.
+// The size is the one of the upstream newConn.
+const connCopyBuffer = 1 << 16
+
+// trackedConn holds the overlay state of one accepted connection.
+//
+// The id names the record. A counter gives it, so no later connection
+// can take the id of this one.
+type trackedConn struct {
+	// id is the key of the record in the table.
+	id uint64
+	// goEnd is the Go end of the socket pair of the connection. The
+	// two copy goroutines work on it.
+	goEnd *os.File
+	// netConn is the accepted connection of the tailnet.
+	netConn net.Conn
+	// once keeps the cleanup of this record to one run.
+	once sync.Once
+}
+
+// trackedConns holds one record for each connection of the accept
+// path.
+//
+// The mutex covers the counter and the map. A copy goroutine takes
+// the mutex at the end of its record only.
+var trackedConns struct {
+	mu   sync.Mutex
+	next uint64
+	m    map[uint64]*trackedConn
+}
+
+// newTrackedConn makes the socket pair of one accepted connection.
+//
+// The function mirrors the upstream newConn. It makes a socket pair
+// and starts two goroutines. One goroutine copies the bytes of the
+// connection into the Go end. The other one copies the bytes of the
+// Go end into the connection. The goroutine that ends first cleans
+// the record up.
+//
+// The caller gives the C end of the pair to the host program. It then
+// closes its own copy of that number. A later socket pair can take
+// the free number. Such a socket reaches no record of this file.
+//
+// It returns the record and nil on success, and it writes the C end
+// of the pair into connOut. It returns nil and the error of the
+// socket pair on a failure. The caller closes netConn on that path.
+func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
+	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, err
+	}
+	goEnd := os.NewFile(uintptr(fds[1]), "looptier-conn")
+
+	trackedConns.mu.Lock()
+	if trackedConns.m == nil {
+		trackedConns.m = map[uint64]*trackedConn{}
+	}
+	trackedConns.next++
+	c := &trackedConn{id: trackedConns.next, goEnd: goEnd, netConn: netConn}
+	trackedConns.m[c.id] = c
+	trackedConns.mu.Unlock()
+
+	go func() {
+		defer c.cleanup()
+		var b [connCopyBuffer]byte
+		io.CopyBuffer(goEnd, netConn, b[:])
+		syscall.Shutdown(int(goEnd.Fd()), syscall.SHUT_WR)
+		if cr, ok := netConn.(interface{ CloseRead() error }); ok {
+			cr.CloseRead()
+		}
+	}()
+	go func() {
+		defer c.cleanup()
+		var b [connCopyBuffer]byte
+		io.CopyBuffer(netConn, goEnd, b[:])
+		syscall.Shutdown(int(goEnd.Fd()), syscall.SHUT_RD)
+		if cw, ok := netConn.(interface{ CloseWrite() error }); ok {
+			cw.CloseWrite()
+		}
+	}()
+
+	*connOut = C.int(fds[0])
+	return c, nil
+}
+
+// cleanup closes the Go end and the connection one time.
+//
+// Both copy goroutines call it, and the first call does the work. The
+// record leaves the table in that call. The id of the record names
+// it, so a connection with the same descriptor number keeps its own
+// record.
+func (c *trackedConn) cleanup() {
+	c.once.Do(func() {
+		trackedConns.mu.Lock()
+		delete(trackedConns.m, c.id)
+		trackedConns.mu.Unlock()
+		c.goEnd.Close()
+		c.netConn.Close()
+		noteConnCleanup(c.id)
+	})
+}
+
 // forwardAccepts takes each connection of the listener and sends its
 // descriptor to the host program.
 //
@@ -204,8 +329,8 @@ func forwardAccepts(ld C.int, l *trackedListener) {
 			return
 		}
 		var connFd C.int
-		if err := newConn(l.s, netConn, &connFd); err != nil {
-			l.logf("looptier.accept: newConn: %v", err)
+		if _, err := newTrackedConn(netConn, &connFd); err != nil {
+			l.logf("looptier.accept: newTrackedConn: %v", err)
 			netConn.Close()
 			continue
 		}

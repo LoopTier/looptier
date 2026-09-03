@@ -17,7 +17,8 @@
 //! to keep a feature out of `--all-features`. A workspace build with
 //! that flag turns them on. Build a release artifact with the default
 //! features. The review gate of this crate reads the built binary. It
-//! asserts that the binary holds no knob name.
+//! asserts that the binary holds no knob name. The README of the
+//! repository holds the same rule for a build.
 
 pub mod advert;
 pub mod dnssd;

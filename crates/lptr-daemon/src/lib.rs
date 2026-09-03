@@ -748,6 +748,11 @@ impl Daemon {
                 let conn = match stack.listen(port).await {
                     Ok(c) => c,
                     Err(e) => {
+                        // A failed listen ends the loop. The close of
+                        // the stack takes its listener, and every
+                        // later listen of that stack then fails. The
+                        // loop therefore ends at the close of the
+                        // node, and it leaves no listener behind.
                         tracing::warn!("overlay accept error: {e}");
                         break;
                     }

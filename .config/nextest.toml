@@ -47,8 +47,8 @@ test-group = "easytier-seed"
 # these tests tight. Run one node at a time.
 #
 # The `network_tailscale` tests of the `lptr` crate start a service
-# with such a node, and their stop bounds are tight in the same way.
-# They join the group for that reason.
+# with such a node. Their stop bounds are tight in the same way, so
+# they join the group.
 #
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another

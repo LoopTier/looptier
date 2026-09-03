@@ -13,13 +13,14 @@ net-tailscale = []
 net-easytier = ["dep:easytier-ffi", "dep:toml"]
 # Test only. Never turn this feature on for a shipped build.
 #
-# The test hooks of the Tailscale overlay: the start delay knob, the
-# accept hold knob, the phase observer, the log file counter, the join
-# return hook, and the listener record of a test. The build script
-# passes the Go build tag `looptier_testhooks` with this feature, and
-# it sets the cfg flag `looptier_test_hooks` for the Rust sources. The
-# dev dependency below turns the feature on for the tests of this
-# crate, and for no other build.
+# The test hooks of the Tailscale overlay. The set holds the start
+# delay knob, the accept hold knob, and the phase observer. It also
+# holds the log file counter, the join return hook, and the records of
+# a test. The build script passes the Go build tag
+# `looptier_testhooks` with this feature. It also sets the cfg flag
+# `looptier_test_hooks` for the Rust sources. The dev dependency below
+# turns the feature on for the tests of this crate, and for no other
+# build.
 #
 # Cargo has no way to keep a feature out of `--all-features`. A
 # workspace build with that flag therefore turns this feature on. The

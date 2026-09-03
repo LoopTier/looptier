@@ -84,11 +84,12 @@ impl NetworkStack for SlowStack {
 ///
 /// Falsification 1: replace the close `JoinSet` of
 /// `Daemon::shutdown_overlays` with a loop that awaits each close in
-/// turn -> the stop costs two close holds, and it passes the bound.
+/// turn. The stop then costs two close holds. It runs past the bound,
+/// and the assertion fails.
 ///
 /// Falsification 2: replace the join `JoinSet` of the same function
-/// with a loop that awaits each task in turn -> the stop costs two
-/// task bounds, and it passes the bound.
+/// with a loop that awaits each task in turn. The stop then costs two
+/// task bounds. It runs past the bound, and the assertion fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_shutdown_closes_and_joins_at_the_same_time() {
     let tmp = tempfile::TempDir::new().expect("the temporary directory must open");
