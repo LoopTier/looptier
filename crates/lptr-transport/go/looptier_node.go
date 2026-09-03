@@ -34,6 +34,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 // nodePhase names the lifecycle position of one embedded node.
@@ -65,6 +66,17 @@ const (
 // the wait for the tailnet started.
 var errNodeAbandoned = errors.New("the host program closed the node before the tailnet wait")
 
+// dialDrainBound is the longest wait for the dials of one node.
+//
+// The close of a node cancels the dial context of that node first. A
+// dial in flight then leaves the tsnet server. The close waits for
+// that exit, so no dial stands inside Server.Close.
+//
+// The bound covers a dial that does not answer the cancel. The close
+// then runs anyway: a node that never closes would hold the shutdown
+// of the whole service.
+const dialDrainBound = 2 * time.Second
+
 // serverCloses counts the calls of Server.Close that this overlay
 // made and that returned.
 //
@@ -88,6 +100,45 @@ type trackedNode struct {
 	// gave up while the start of the server ran. TsnetUpTracked reads
 	// the flag after the start and performs the close itself.
 	closeRequested bool
+	// dialCtx is the context of every dial of this node. The close of
+	// the node cancels it, so each dial in flight leaves the server.
+	dialCtx context.Context
+	// dialCancel ends dialCtx.
+	dialCancel context.CancelFunc
+	// dials counts the dials of this node in flight. A dial raises
+	// the count at the gate and lowers it at its return.
+	dials int
+	// closing marks a close that began. The gate then admits no dial.
+	closing bool
+	// drained closes when the last dial of a closing node returned.
+	drained chan struct{}
+	// drainedClosed keeps the close of drained to one call.
+	drainedClosed bool
+}
+
+// beginClosing marks the record as closing and ends every dial of the
+// node. The caller holds the record lock.
+//
+// The cancel reaches each dial in flight. The dial leaves the tsnet
+// server, and it lowers the dial count. The last such dial closes the
+// drained channel. A record without a dial closes that channel here.
+func (t *trackedNode) beginClosing() {
+	t.closing = true
+	if t.dialCancel != nil {
+		t.dialCancel()
+	}
+	if t.dials == 0 {
+		t.closeDrained()
+	}
+}
+
+// closeDrained closes the drained channel one time. The caller holds
+// the record lock.
+func (t *trackedNode) closeDrained() {
+	if t.drained != nil && !t.drainedClosed {
+		t.drainedClosed = true
+		close(t.drained)
+	}
 }
 
 // trackedNodes holds one record for each node with overlay state.
@@ -108,10 +159,75 @@ func trackedLocked(sd C.int) *trackedNode {
 	}
 	t := trackedNodes.m[sd]
 	if t == nil {
-		t = &trackedNode{}
+		ctx, cancel := context.WithCancel(context.Background())
+		t = &trackedNode{
+			dialCtx:    ctx,
+			dialCancel: cancel,
+			drained:    make(chan struct{}),
+		}
 		trackedNodes.m[sd] = t
 	}
 	return t
+}
+
+// beginDial admits one dial of the node of sd.
+//
+// The gate holds two rules. The dial needs the started phase: the
+// upstream Server.Dial calls Server.Start, and the upstream forbids a
+// start before or with the close (tsnet.go:214 and tsnet.go:434). The
+// dial also needs a record that no close marked. A late endpoint of
+// such a dial would escape the stack close of the node
+// (gvisor stack.go:1903: "Endpoints created or modified during this
+// call may not get closed").
+//
+// The function raises the dial count of the record under the record
+// lock. The close of the node then waits for that dial. The caller
+// calls endDial at every exit of the dial.
+//
+// It returns the record, the dial context of the node, and true on
+// success. It returns nil, nil, and false for a node that the gate
+// refuses.
+func beginDial(sd C.int) (*trackedNode, context.Context, bool) {
+	trackedNodes.mu.Lock()
+	defer trackedNodes.mu.Unlock()
+	t := trackedNodes.m[sd]
+	if t == nil || t.closing || t.phase != phaseStarted {
+		return nil, nil, false
+	}
+	t.dials++
+	return t, t.dialCtx, true
+}
+
+// endDial reports the return of one dial of the record t.
+//
+// The last dial of a closing node closes the drained channel. The
+// close of that node then leaves its wait.
+func endDial(t *trackedNode) {
+	trackedNodes.mu.Lock()
+	defer trackedNodes.mu.Unlock()
+	t.dials--
+	if t.closing && t.dials == 0 {
+		t.closeDrained()
+	}
+}
+
+// waitForDials waits for the dials of the record t to return.
+//
+// beginClosing cancelled the dial context of the node before this
+// call. Each dial in flight therefore leaves the tsnet server by
+// itself. The wait carries dialDrainBound, so a dial that ignores the
+// cancel holds the close for that time only.
+func waitForDials(t *trackedNode) {
+	trackedNodes.mu.Lock()
+	done := t.drained
+	trackedNodes.mu.Unlock()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(dialDrainBound):
+	}
 }
 
 // serverPresent reports whether the server table still holds sd.
@@ -215,6 +331,12 @@ func finishStart(sd C.int, started bool, cancel context.CancelFunc) bool {
 // takeNodeForClose removes the node of sd from both tables for a
 // close.
 //
+// The function marks the record as closing first. The dial gate then
+// admits no dial of this node. Each dial in flight takes the cancel
+// of the dial context. The mark stands on both branches below. A node
+// in the starting phase keeps its record. A dial after that start must
+// therefore find the mark as well.
+//
 // A node in the starting phase stays in both tables: the upstream
 // forbids a close before or with the start of the server. The function
 // records the close in that case, and it reports the close as pending.
@@ -226,13 +348,15 @@ func finishStart(sd C.int, started bool, cancel context.CancelFunc) bool {
 // returned value instead.
 //
 // The caller then holds the two values alone, so it reads the record
-// fields without the lock.
+// fields without the lock. The dial count of that record still needs
+// the lock: a dial in flight lowers it from another goroutine.
 func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pending bool) {
 	trackedNodes.mu.Lock()
 	defer trackedNodes.mu.Unlock()
 	t = trackedNodes.m[sd]
 	if t != nil {
 		phase = t.phase
+		t.beginClosing()
 		if phase == phaseStarting {
 			t.closeRequested = true
 			return nil, nil, phase, true
@@ -260,6 +384,12 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // never started reads an empty subsystem table. The phase comes from
 // takeNodeForClose, which read it under the record lock.
 //
+// The function waits for the dials of the node before it closes the
+// server. beginClosing cancelled the dial context, so each dial in
+// flight leaves the server by itself. The wait carries dialDrainBound.
+// No dial therefore stands inside Server.Close, and the stack close of
+// the node reaches every endpoint of that node.
+//
 // The function counts a close of the server that returned. The host
 // program reads the count with TsnetServerCloseCount.
 //
@@ -281,6 +411,7 @@ func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 		t.cancel()
 	}
 	if s != nil && phase == phaseStarted {
+		waitForDials(t)
 		err := s.s.Close()
 		serverCloses.Add(1)
 		if err != nil {

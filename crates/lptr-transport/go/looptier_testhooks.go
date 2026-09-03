@@ -76,73 +76,135 @@ func holdStart() {
 	}
 }
 
-// acceptHold holds one accept call inside the window between the
-// duplicate of the receive end and the receive call.
+// heldCall is one call of the overlay that a hold keeps.
 //
-// The upstream accept path leaves that window open on the descriptor
-// number of the host program. A test of the window needs the accept
-// call at that exact point. A wait on a timer would pick the point by
-// luck.
-type acceptHold struct {
-	// reached closes when an accept call enters the hold.
+// The id names the record that the call works on. A zero id matches
+// every call of the hold point.
+type heldCall struct {
+	// id is the record of the call, or zero for every call.
+	id uint64
+	// reached closes when a call enters the hold.
 	reached chan struct{}
-	// release closes when the test lets the accept call go on.
+	// release closes when the test lets the call go on.
 	release chan struct{}
 	// once keeps the close of release to one call.
 	once sync.Once
 }
 
-// acceptHoldBound is the longest time that the hold keeps one accept
-// call.
+// testHoldBound is the longest time that a hold keeps one call.
 //
-// A test that fails between the arm and the release leaves the accept
-// call in the hold. The bound gives that call its thread back, so the
-// test binary ends.
-const acceptHoldBound = 30 * time.Second
+// A test that fails between the arm and the release leaves the call
+// in the hold. The bound gives that call its thread back, so the test
+// binary ends.
+const testHoldBound = 30 * time.Second
 
-// acceptHoldState holds the armed hold of the process.
-var acceptHoldState struct {
+// testHold holds one call of the overlay at one point of the code.
+//
+// A hold point stands inside a window that no timer can reach. The
+// accept window, the dial window, the forward window, and the cleanup
+// entry are such points. A test arms the hold, waits for the call,
+// acts, and then releases the call.
+//
+// The mutex covers both fields. A blocking wait never holds it.
+type testHold struct {
 	mu sync.Mutex
-	// hold is the hold of the last arm, or nil.
-	hold *acceptHold
-	// armed reports that the hold still waits for an accept call.
+	// call is the call of the last arm, or nil.
+	call *heldCall
+	// armed reports that the hold still waits for a call.
 	armed bool
 }
 
-// holdAccept holds one accept call until the test releases it.
+// arm holds the next call of the hold point.
 //
-// The call goes on at once while no test holds the hook. The first
-// accept call takes the arm away, so a test that fails after the arm
-// holds no later call.
-func holdAccept() {
-	acceptHoldState.mu.Lock()
-	if !acceptHoldState.armed {
-		acceptHoldState.mu.Unlock()
+// An id of zero matches every call. Another value matches the call of
+// that record alone.
+func (h *testHold) arm(id uint64) C.int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.call = &heldCall{
+		id:      id,
+		reached: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	h.armed = true
+	return 0
+}
+
+// enter holds the call of the record id until the test releases it.
+//
+// The call goes on at once while no test armed the hold for it. The
+// first matching call takes the arm away. A test that fails after the
+// arm therefore holds no later call.
+func (h *testHold) enter(id uint64) {
+	h.mu.Lock()
+	c := h.call
+	if !h.armed || c == nil || (c.id != 0 && c.id != id) {
+		h.mu.Unlock()
 		return
 	}
-	acceptHoldState.armed = false
-	h := acceptHoldState.hold
-	acceptHoldState.mu.Unlock()
+	h.armed = false
+	h.mu.Unlock()
 
-	close(h.reached)
+	close(c.reached)
 	select {
-	case <-h.release:
-	case <-time.After(acceptHoldBound):
+	case <-c.release:
+	case <-time.After(testHoldBound):
 	}
+}
+
+// wait waits until a call enters the hold.
+//
+// It returns 1 when the call arrived inside boundMs milliseconds, and
+// 0 when it did not.
+func (h *testHold) wait(boundMs C.int) C.int {
+	h.mu.Lock()
+	c := h.call
+	h.mu.Unlock()
+	if c == nil {
+		return 0
+	}
+	select {
+	case <-c.reached:
+		return 1
+	case <-time.After(time.Duration(boundMs) * time.Millisecond):
+		return 0
+	}
+}
+
+// release lets the held call go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+func (h *testHold) release() C.int {
+	h.mu.Lock()
+	c := h.call
+	h.call = nil
+	h.armed = false
+	h.mu.Unlock()
+	if c == nil {
+		return C.EBADF
+	}
+	c.once.Do(func() { close(c.release) })
+	return 0
+}
+
+// acceptHold holds one accept call inside the window between the
+// duplicate of the receive end and the receive call.
+//
+// The upstream accept path leaves that window open on the descriptor
+// number of the host program. A test of the window needs the accept
+// call at that exact point.
+var acceptHold testHold
+
+// holdAccept holds one accept call until the test releases it.
+func holdAccept() {
+	acceptHold.enter(0)
 }
 
 // TsnetAcceptHoldArm holds the next accept call in the window.
 //
 //export TsnetAcceptHoldArm
 func TsnetAcceptHoldArm() C.int {
-	acceptHoldState.mu.Lock()
-	defer acceptHoldState.mu.Unlock()
-	acceptHoldState.hold = &acceptHold{
-		reached: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	acceptHoldState.armed = true
-	return 0
+	return acceptHold.arm(0)
 }
 
 // TsnetAcceptHoldWait waits until an accept call enters the hold.
@@ -152,18 +214,7 @@ func TsnetAcceptHoldArm() C.int {
 //
 //export TsnetAcceptHoldWait
 func TsnetAcceptHoldWait(boundMs C.int) C.int {
-	acceptHoldState.mu.Lock()
-	h := acceptHoldState.hold
-	acceptHoldState.mu.Unlock()
-	if h == nil {
-		return 0
-	}
-	select {
-	case <-h.reached:
-		return 1
-	case <-time.After(time.Duration(boundMs) * time.Millisecond):
-		return 0
-	}
+	return acceptHold.wait(boundMs)
 }
 
 // TsnetAcceptHoldRelease lets the held accept call go on.
@@ -172,16 +223,82 @@ func TsnetAcceptHoldWait(boundMs C.int) C.int {
 //
 //export TsnetAcceptHoldRelease
 func TsnetAcceptHoldRelease() C.int {
-	acceptHoldState.mu.Lock()
-	h := acceptHoldState.hold
-	acceptHoldState.hold = nil
-	acceptHoldState.armed = false
-	acceptHoldState.mu.Unlock()
-	if h == nil {
-		return C.EBADF
-	}
-	h.once.Do(func() { close(h.release) })
-	return 0
+	return acceptHold.release()
+}
+
+// dialHold holds one dial inside the window of its lifecycle gate.
+//
+// The window stands between the gate and the call of Server.Dial. A
+// test of the gate closes the node while a dial stands there.
+var dialHold testHold
+
+// holdDial holds one dial until the test releases it.
+func holdDial() {
+	dialHold.enter(0)
+}
+
+// TsnetDialHoldArm holds the next dial inside its gate.
+//
+//export TsnetDialHoldArm
+func TsnetDialHoldArm() C.int {
+	return dialHold.arm(0)
+}
+
+// TsnetDialHoldWait waits until a dial enters the hold.
+//
+// It returns 1 when the dial arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TsnetDialHoldWait
+func TsnetDialHoldWait(boundMs C.int) C.int {
+	return dialHold.wait(boundMs)
+}
+
+// TsnetDialHoldRelease lets the held dial go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetDialHoldRelease
+func TsnetDialHoldRelease() C.int {
+	return dialHold.release()
+}
+
+// forwardHold holds one forwarding step between the record of a
+// connection and the send of its descriptor.
+//
+// A test of a failed send retires the listener at that point. The
+// send then finds the closed flag of the record.
+var forwardHold testHold
+
+// holdForward holds one forwarding step until the test releases it.
+func holdForward() {
+	forwardHold.enter(0)
+}
+
+// TsnetForwardHoldArm holds the next forwarding step before its send.
+//
+//export TsnetForwardHoldArm
+func TsnetForwardHoldArm() C.int {
+	return forwardHold.arm(0)
+}
+
+// TsnetForwardHoldWait waits until a forwarding step enters the hold.
+//
+// It returns 1 when the step arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TsnetForwardHoldWait
+func TsnetForwardHoldWait(boundMs C.int) C.int {
+	return forwardHold.wait(boundMs)
+}
+
+// TsnetForwardHoldRelease lets the held forwarding step go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetForwardHoldRelease
+func TsnetForwardHoldRelease() C.int {
+	return forwardHold.release()
 }
 
 // TsnetListenTestRecord builds one listener record without a tailnet
@@ -306,6 +423,42 @@ func TsnetTestConnCopyExits(id C.ulonglong) C.int {
 	return C.int(connMarks.copyExits[uint64(id)])
 }
 
+// TsnetTestConnCleanupTotal reports the cleanup count of every
+// connection record of the process.
+//
+// A live test of the accept path or the dial path holds no record id:
+// the production entry points give the host program a descriptor
+// alone. Such a test reads the total instead, against a value from
+// before its own connections.
+//
+//export TsnetTestConnCleanupTotal
+func TsnetTestConnCleanupTotal() C.int {
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	total := 0
+	for _, n := range connMarks.cleanups {
+		total += n
+	}
+	return C.int(total)
+}
+
+// TsnetTestConnCopyExitTotal reports the count of copy goroutines of
+// the process that reached their end.
+//
+// One connection carries two copy goroutines. A live test reads this
+// total the same way as TsnetTestConnCleanupTotal.
+//
+//export TsnetTestConnCopyExitTotal
+func TsnetTestConnCopyExitTotal() C.int {
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	total := 0
+	for _, n := range connMarks.copyExits {
+		total += n
+	}
+	return C.int(total)
+}
+
 // TsnetTrackedConnCount reports the count of connection records of
 // the overlay.
 //
@@ -324,8 +477,8 @@ func TsnetTrackedConnCount() C.int {
 // last connection that forwardOne gave to the host program.
 //
 // The forwarding step closes its own copy of that number after the
-// send, so the number is free after the step. A test of a reused
-// number gives the number to a second connection.
+// send. The number is therefore free after the step. A test of a
+// reused number gives the number to a second connection.
 var lastForwarded struct {
 	mu sync.Mutex
 	// id is the record of the connection.
@@ -370,75 +523,27 @@ func lastForwardedConn() (uint64, C.int, bool) {
 
 // connCleanupHold holds the cleanup of one connection record.
 //
-// The cleanup of a record must find its own record, even after a
-// second connection took the descriptor number of the first one. The
-// close of that number and the start of the cleanup are one event, so
-// a test cannot reach the window between them with a timer. The hold
+// The cleanup of a record must find its own record. That rule holds
+// after a second connection took the descriptor number of the first
+// one. The close of that number and the start of the cleanup are one
+// event. A
+// test cannot reach the window between them with a timer. The hold
 // puts the cleanup at that exact point instead.
-type connCleanupHold struct {
-	// id names the record whose cleanup the hold waits for.
-	id uint64
-	// reached closes when the cleanup of that record enters the hold.
-	reached chan struct{}
-	// release closes when the test lets the cleanup go on.
-	release chan struct{}
-	// once keeps the close of release to one call.
-	once sync.Once
-}
-
-// connCleanupHoldBound is the longest time that the hold keeps one
-// cleanup.
-//
-// A test that fails between the arm and the release leaves the
-// cleanup in the hold. The bound gives that goroutine its thread
-// back, so the test binary ends.
-const connCleanupHoldBound = 30 * time.Second
-
-// connCleanupHoldState holds the armed hold of the process.
-var connCleanupHoldState struct {
-	mu sync.Mutex
-	// hold is the hold of the last arm, or nil.
-	hold *connCleanupHold
-	// armed reports that the hold still waits for a cleanup.
-	armed bool
-}
+var connCleanupHold testHold
 
 // holdConnCleanup holds the cleanup of the record id until the test
 // releases it.
-//
-// The cleanup goes on at once while no test armed the hold for this
-// record. The first cleanup of that record takes the arm away, so a
-// test that fails after the arm holds no later cleanup.
 func holdConnCleanup(id uint64) {
-	connCleanupHoldState.mu.Lock()
-	h := connCleanupHoldState.hold
-	if !connCleanupHoldState.armed || h == nil || h.id != id {
-		connCleanupHoldState.mu.Unlock()
-		return
-	}
-	connCleanupHoldState.armed = false
-	connCleanupHoldState.mu.Unlock()
-
-	close(h.reached)
-	select {
-	case <-h.release:
-	case <-time.After(connCleanupHoldBound):
-	}
+	connCleanupHold.enter(id)
 }
 
 // TsnetConnCleanupHoldArm holds the next cleanup of the record id.
 //
+// An id of zero holds the next cleanup of any record.
+//
 //export TsnetConnCleanupHoldArm
 func TsnetConnCleanupHoldArm(id C.ulonglong) C.int {
-	connCleanupHoldState.mu.Lock()
-	defer connCleanupHoldState.mu.Unlock()
-	connCleanupHoldState.hold = &connCleanupHold{
-		id:      uint64(id),
-		reached: make(chan struct{}),
-		release: make(chan struct{}),
-	}
-	connCleanupHoldState.armed = true
-	return 0
+	return connCleanupHold.arm(uint64(id))
 }
 
 // TsnetConnCleanupHoldWait waits until the cleanup enters the hold.
@@ -448,18 +553,7 @@ func TsnetConnCleanupHoldArm(id C.ulonglong) C.int {
 //
 //export TsnetConnCleanupHoldWait
 func TsnetConnCleanupHoldWait(boundMs C.int) C.int {
-	connCleanupHoldState.mu.Lock()
-	h := connCleanupHoldState.hold
-	connCleanupHoldState.mu.Unlock()
-	if h == nil {
-		return 0
-	}
-	select {
-	case <-h.reached:
-		return 1
-	case <-time.After(time.Duration(boundMs) * time.Millisecond):
-		return 0
-	}
+	return connCleanupHold.wait(boundMs)
 }
 
 // TsnetConnCleanupHoldRelease lets the held cleanup go on.
@@ -468,20 +562,15 @@ func TsnetConnCleanupHoldWait(boundMs C.int) C.int {
 //
 //export TsnetConnCleanupHoldRelease
 func TsnetConnCleanupHoldRelease() C.int {
-	connCleanupHoldState.mu.Lock()
-	h := connCleanupHoldState.hold
-	connCleanupHoldState.hold = nil
-	connCleanupHoldState.armed = false
-	connCleanupHoldState.mu.Unlock()
-	if h == nil {
-		return C.EBADF
-	}
-	h.once.Do(func() { close(h.release) })
-	return 0
+	return connCleanupHold.release()
 }
 
 // testReuseTries bounds the search for the free descriptor number.
-const testReuseTries = 64
+//
+// A live node holds many descriptors. The free number of a connection
+// can then stand far above the lowest free number. The search walks
+// one number at a time, so the bound must carry that distance.
+const testReuseTries = 4096
 
 // newTestConnPair makes one socket pair that stands for a connection
 // of the tailnet.
@@ -514,6 +603,10 @@ func newTestConnPair() (net.Conn, C.int, error) {
 // duplicates back to the caller. The caller closes them after its own
 // socket call.
 //
+// The duplicate of a descriptor takes the lowest free number, so the
+// search walks upwards. A duplicate above the target number therefore
+// names an occupied target, and the search stops there.
+//
 // The number must be free at the call. It is free, and it is the
 // lowest free number, when the function reports true.
 func holdNumber(number C.int) ([]int, bool) {
@@ -544,6 +637,10 @@ func holdNumber(number C.int) ([]int, bool) {
 			return spare, true
 		}
 		spare = append(spare, got)
+		if C.int(got) > number {
+			// Another descriptor holds the target number.
+			return spare, false
+		}
 	}
 	return spare, false
 }
@@ -559,9 +656,10 @@ func closeAll(fds []int) {
 // forwards it through the listener ld.
 //
 // The function calls forwardOne, the forwarding step of the accept
-// loop. That step builds the record of the connection, sends the C
-// end of its socket pair, and closes its own copy of that number. A
-// change of the step therefore reaches every test of this export.
+// loop. That step builds the record of the connection first. It then
+// sends the C end of its socket pair, and it closes its own copy of
+// that number. A change of the step therefore reaches every test of
+// this export.
 //
 // A socket pair stands for the connection of the tailnet. The
 // function gives the far end of that pair to the caller. A read of
@@ -605,20 +703,21 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 // connection to a second forwarded connection.
 //
 // The forwarding step closes its own copy of the number after the
-// send, so a later socket pair can take that number. This function
-// mirrors that order: it holds every lower number, so the socket pair
-// of the second connection takes the number of the first one. The two
-// connections then carry the same number, and the record of the first
-// one must stay its own.
+// send. A later socket pair can therefore take that number. This
+// function mirrors that order: it holds every lower number, so the
+// socket pair of the second connection takes the number of the first
+// one. The two connections then carry the same number. The record of
+// the first one must stay its own.
 //
 // The function writes the far end of the second connection into
 // peerOut, and its record id into idOut. The caller closes the far
 // end.
 //
-// It returns 0 on success, EBADF for an unknown listener or without a
-// forwarded connection, and -1 for a failed step. It also returns -1
-// when the second connection took another number: the test then fails
-// on the number, and it reports the state of the process.
+// It returns 0 on success and -1 for a failed step. It returns EBADF
+// for an unknown listener, and for a listener without a forwarded
+// connection. It also returns -1 when the second connection took
+// another number: the test then fails on the number, and it reports
+// the state of the process.
 //
 //export TsnetTestReuseConnNumber
 func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
@@ -668,9 +767,10 @@ func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.in
 // tailnet, so the call needs no control server and no tailnet. A
 // change of the step therefore reaches every test of this export.
 //
-// The C end of the connection goes to the caller, exactly as it goes
-// to the host program after a dial. The caller owns that number. The
-// far end of the stand-in pair goes to the caller as well.
+// The C end of the connection goes to the caller. It goes there
+// exactly as it goes to the host program after a dial. The caller
+// owns that number. The far end of the stand-in pair goes to the
+// caller as well.
 //
 // It returns 0 on success and -1 for a failed pair or a failed step.
 //
@@ -695,10 +795,10 @@ func TsnetTestDialConn(peerOut *C.int, connOut *C.int, idOut *C.ulonglong) C.int
 // TsnetTestReuseDialConn gives the number of one dialed connection to
 // a second dialed connection.
 //
-// The host program owns the number of a dialed connection, and it
-// closes that number at the end of the connection. A second dial can
-// then take the free number. The upstream record carries that number
-// as its key, so the second record hides the first one.
+// The host program owns the number of a dialed connection. It closes
+// that number at the end of the connection. A second dial can then
+// take the free number. The upstream record carries that number as its
+// key, so the second record hides the first one.
 //
 // The caller gives the number away with the call: the function closes
 // it. The function then holds every lower number, so the socket pair
@@ -720,8 +820,8 @@ func TsnetTestReuseDialConn(number C.int, peerOut *C.int, connOut *C.int, idOut 
 	if err != nil {
 		return -1
 	}
-	// The caller holds the number until this point, so no other
-	// socket of the process can take it before the search below.
+	// The caller holds the number until this point. No other socket
+	// of the process can therefore take it before the search below.
 	syscall.Close(int(number))
 	spare, held := holdNumber(number)
 	defer closeAll(spare)

@@ -221,7 +221,11 @@ func (l *trackedListener) recErr(err error) C.int {
 // The size is the one of the upstream newConn.
 const connCopyBuffer = 1 << 16
 
-// trackedConn holds the overlay state of one accepted connection.
+// trackedConn holds the overlay state of one connection of a node.
+//
+// Both paths of a node build such a record. forwardOne builds the
+// record of an accepted connection. trackDialedConn builds the record
+// of a dialed connection.
 //
 // The id names the record. A counter gives it, so no later connection
 // can take the id of this one.
@@ -239,8 +243,10 @@ type trackedConn struct {
 	once sync.Once
 }
 
-// trackedConns holds one record for each connection of the accept
-// path.
+// trackedConns holds one record for each connection of a node.
+//
+// The table covers both paths. It holds the accepted connections and
+// the dialed connections of every node of the process.
 //
 // The mutex covers the counter and the map. A copy goroutine takes
 // the mutex at the end of its record only.
@@ -261,9 +267,9 @@ var trackedConns struct {
 // The Go end of the pair becomes a net.Conn of the runtime. The
 // runtime then owns that descriptor for the life of the record. Two
 // properties follow. A close of the Go end cancels the parked read of
-// the other goroutine, so a close on one side ends both directions. A
-// half-close names the socket of the runtime, so no reused number can
-// receive it.
+// the other goroutine. A close on one side therefore ends both
+// directions. A half-close names the socket of the runtime, so no
+// reused number can receive it.
 //
 // The caller gives the C end of the pair to the host program. The
 // accept path sends that number and closes its own copy. The dial
@@ -365,19 +371,19 @@ var errSendRefused = errors.New("the host program took no connection of the list
 // program.
 //
 // The function is the whole forwarding step of the accept path. It
-// builds the record of the connection, it sends the C end of the
-// socket pair through the socket pair of the listener, and it then
-// closes its own copy of that number. The receiver holds its own copy
-// after the send.
+// builds the record of the connection first. It then sends the C end
+// of the socket pair through the socket pair of the listener. It
+// closes its own copy of that number last. The receiver holds its own
+// copy after the send.
 //
 // One record covers every close. A failed socket pair leaves the
 // close of netConn to this function. A failed send leaves it to the
-// cleanup of the record, so the Go end and the connection each close
-// one time.
+// cleanup of the record. The Go end and the connection each close one
+// time.
 //
 // The accept loop calls it for each connection. A test drives the
-// same step through a test export, so a change of this step reaches
-// that test.
+// same step through a test export. A live test of the accept path
+// drives it through the accept loop itself.
 //
 // It returns nil when the connection reached the host program.
 func forwardOne(l *trackedListener, netConn net.Conn) error {
@@ -388,6 +394,10 @@ func forwardOne(l *trackedListener, netConn net.Conn) error {
 		return err
 	}
 	noteForwardedConn(c.id, connFd)
+	// The test build holds the step here, between the record and the
+	// send. A test of a failed send retires the listener at that
+	// point.
+	holdForward()
 	// The receiver owns its own copy of the descriptor after the
 	// send. This side closes its copy on both paths.
 	defer syscall.Close(int(connFd))

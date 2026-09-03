@@ -21,6 +21,12 @@ func holdStart() {}
 // holdAccept does nothing without the test hooks.
 func holdAccept() {}
 
+// holdDial does nothing without the test hooks.
+func holdDial() {}
+
+// holdForward does nothing without the test hooks.
+func holdForward() {}
+
 // noteUpCode does nothing without the test hooks.
 func noteUpCode(_ C.int) {}
 

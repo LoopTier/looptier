@@ -10,14 +10,15 @@
 //! submodule source.
 //!
 //! * `go/looptier_dial.go` gives the dial a deadline. The upstream
-//!   `tailscale_dial` dials with `context.Background()`, so a peer
-//!   that never answers holds the FFI call and its blocking thread
-//!   forever. The file also puts the dialed connection under the
-//!   connection record of the overlay.
+//!   `tailscale_dial` dials with `context.Background()`. A peer that
+//!   never answers therefore holds the FFI call and its blocking
+//!   thread forever. The file also puts the dialed connection under
+//!   the connection record of the overlay. It holds the dial under
+//!   the lifecycle gate of the node as well.
 //! * `go/looptier_listener.go` owns the accept path and the
 //!   connections of a node. The upstream accept path borrows the
-//!   descriptor number of this side, and the upstream connection
-//!   record carries that number as its key.
+//!   descriptor number of this side. The upstream connection record
+//!   carries that number as its key.
 //! * `go/looptier_logs.go` turns the log upload of every node off, and
 //!   routes both node loggers to one file descriptor.
 //! * `go/looptier_node.go` gives the join a cancel point, and closes a
@@ -118,8 +119,8 @@ unsafe extern "C" {
     /// The connection of the call also takes the connection record of
     /// the overlay. The upstream record carries the descriptor number
     /// of this side as its key. This side closes that number at the
-    /// end of the connection, and a second dial can then take the
-    /// number before the upstream cleanup runs.
+    /// end of the connection. A second dial can then take the number
+    /// before the upstream cleanup runs.
     #[link_name = "TsnetDialTimeout"]
     fn tailscale_dial_timeout(
         sd: TailscaleHandle,
@@ -255,6 +256,30 @@ unsafe extern "C" {
     /// Let the held cleanup go on.
     #[link_name = "TsnetConnCleanupHoldRelease"]
     fn tailscale_conn_cleanup_hold_release() -> c_int;
+    /// Hold the next dial inside its lifecycle gate.
+    #[link_name = "TsnetDialHoldArm"]
+    fn tailscale_dial_hold_arm() -> c_int;
+    /// Wait for a dial to enter the hold.
+    #[link_name = "TsnetDialHoldWait"]
+    fn tailscale_dial_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held dial go on.
+    #[link_name = "TsnetDialHoldRelease"]
+    fn tailscale_dial_hold_release() -> c_int;
+    /// Hold the next forwarding step before its send.
+    #[link_name = "TsnetForwardHoldArm"]
+    fn tailscale_forward_hold_arm() -> c_int;
+    /// Wait for a forwarding step to enter the hold.
+    #[link_name = "TsnetForwardHoldWait"]
+    fn tailscale_forward_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held forwarding step go on.
+    #[link_name = "TsnetForwardHoldRelease"]
+    fn tailscale_forward_hold_release() -> c_int;
+    /// The cleanup count of every connection record of the process.
+    #[link_name = "TsnetTestConnCleanupTotal"]
+    fn tailscale_test_conn_cleanup_total() -> c_int;
+    /// The count of copy goroutines of the process that ended.
+    #[link_name = "TsnetTestConnCopyExitTotal"]
+    fn tailscale_test_conn_copy_exit_total() -> c_int;
 }
 
 /// The return code of an abandoned join from the overlay.
@@ -592,9 +617,10 @@ pub struct TestDialConn {
 /// Build one connection of the accept path on the listener `ld`.
 ///
 /// The overlay calls the forwarding step of its accept loop. That
-/// step builds the record, sends the descriptor of the connection
-/// through the listener, and closes its own copy of that number. This
-/// side takes the descriptor with [`accept_test_conn`].
+/// step builds the record first. It then sends the descriptor of the
+/// connection through the listener, and it closes its own copy of
+/// that number. This side takes the descriptor with
+/// [`accept_test_conn`].
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]
@@ -614,7 +640,7 @@ pub fn open_test_conn(ld: c_int) -> Option<TestConn> {
 /// forwarded connection.
 ///
 /// The forwarding step of the overlay closes its own copy of the
-/// number after the send, so a later socket pair can take that
+/// number after the send. A later socket pair can then take that
 /// number. The overlay holds every lower number, so the second
 /// connection takes the number of the first one.
 ///
@@ -736,11 +762,14 @@ pub fn tracked_conns() -> usize {
 
 /// Hold the next cleanup of the connection record `id` (test hook).
 ///
-/// The cleanup of a record must find its own record, even after a
-/// second connection took the descriptor number of the first one. A
-/// test of that order arms the hold, waits with
+/// The cleanup of a record must find its own record. That rule holds
+/// after a second connection took the descriptor number of the first
+/// one. A test of that order arms the hold, waits with
 /// [`wait_for_held_conn_cleanup`], and releases the cleanup with
 /// [`release_held_conn_cleanup`].
+///
+/// An `id` of zero holds the next cleanup of any record. A test that
+/// cannot name the record takes that form.
 #[cfg(looptier_test_hooks)]
 pub fn arm_conn_cleanup_hold(id: u64) {
     // SAFETY: the function takes one id and writes one field of the
@@ -765,6 +794,101 @@ pub fn release_held_conn_cleanup() {
     // SAFETY: the function takes no argument and closes one channel
     // of the Go package under the lock of that package.
     unsafe { tailscale_conn_cleanup_hold_release() };
+}
+
+/// Hold the next dial inside its lifecycle gate (test hook).
+///
+/// The window stands between the gate of the node and the dial call
+/// of the tsnet server. A test of the gate arms the hold, waits with
+/// [`wait_for_held_dial`], and closes the node. It then releases the
+/// dial with [`release_held_dial`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_dial_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_dial_hold_arm() };
+}
+
+/// Wait until a dial enters its gate window (test hook).
+///
+/// It reports whether the dial arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_dial(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_dial_hold_wait(ms) == 1 }
+}
+
+/// Let the held dial go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_dial() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_dial_hold_release() };
+}
+
+/// Hold the next forwarding step before its send (test hook).
+///
+/// The window stands between the record of a connection and the send
+/// of its descriptor. A test of a failed send arms the hold, waits
+/// with [`wait_for_held_forward`], and retires the listener. It then
+/// releases the step with [`release_held_forward`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_forward_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_forward_hold_arm() };
+}
+
+/// Wait until a forwarding step enters its window (test hook).
+///
+/// It reports whether the step arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_forward(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_forward_hold_wait(ms) == 1 }
+}
+
+/// Let the held forwarding step go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_forward() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_forward_hold_release() };
+}
+
+/// Return the cleanup count of every connection record of the
+/// process.
+///
+/// A live test drives the accept path or the dial path through its
+/// production entry point. That path hands the host program a
+/// descriptor alone, so the test holds no record id. The test reads
+/// this total against a value from before its own connections.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn conn_cleanup_total() -> usize {
+    // SAFETY: the function takes no argument and sums one Go map
+    // under the lock of that map.
+    let count = unsafe { tailscale_test_conn_cleanup_total() };
+    count.max(0) as usize
+}
+
+/// Return the count of copy goroutines of the process that ended.
+///
+/// One connection carries two copy goroutines. A live test reads this
+/// total the same way as [`conn_cleanup_total`].
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn conn_copy_exit_total() -> usize {
+    // SAFETY: the function takes no argument and sums one Go map
+    // under the lock of that map.
+    let count = unsafe { tailscale_test_conn_copy_exit_total() };
+    count.max(0) as usize
 }
 
 /// Retire the listener `ld` inside the overlay.
@@ -2390,6 +2514,22 @@ impl TailscaleNode {
         }
     }
 
+    /// Return the descriptor of the listener of the node (test hook).
+    ///
+    /// The first listen builds the listener, and the close of the node
+    /// retires it. A live test of the accept path reads the descriptor
+    /// and drives the listener record of the overlay through it.
+    ///
+    /// It returns `None` while the node holds no open listener.
+    #[cfg(looptier_test_hooks)]
+    pub fn listener_fd(&self) -> Option<c_int> {
+        let guard = self.persistent_listener.lock().ok()?;
+        match *guard {
+            ListenerState::Open(l) => Some(l),
+            _ => None,
+        }
+    }
+
     /// Return the Tailscale IPs as strings.
     pub fn get_ips(&self) -> Vec<String> {
         let mut buf = vec![0u8; 256];
@@ -2459,6 +2599,12 @@ impl NetworkStack for TailscaleNode {
             // the FFI call, and the thread would leak for the life of
             // the process. The Go side cancels the dial context
             // instead, so the call returns and the thread ends.
+            //
+            // The overlay also holds the dial under the lifecycle gate
+            // of the node. A dial of a node that never started gives
+            // the abandoned code. A dial that the close of the node
+            // ended gives the same code. The node is then closed or
+            // closing, and it holds no failure of its own.
             let owned_fd = tokio::task::spawn_blocking(move || {
                 let c_net = CString::new("tcp").unwrap();
                 let c_addr = CString::new(target.as_str()).map_err(|_| TransportError::Io {
@@ -2476,6 +2622,12 @@ impl NetworkStack for TailscaleNode {
                         &mut conn,
                     )
                 };
+                if rc == JOIN_ABANDONED_CODE {
+                    return Err(TransportError::Io {
+                        context: format!("dial {target}"),
+                        source: std::io::Error::other("the node closed"),
+                    });
+                }
                 if rc != 0 {
                     return Err(TransportError::Io {
                         context: format!("dial {target}"),
@@ -2666,6 +2818,11 @@ impl Drop for TailscaleNode {
 /// The retirement shuts the socket of the listener down, so a parked
 /// accept call returns with an error. The accept loop of the caller
 /// then stops.
+///
+/// The overlay close also holds the dials of the node. It cancels the
+/// dial context of the node, and it then waits for every dial in
+/// flight. No dial therefore stands inside the close of the tsnet
+/// server. The wait carries its own bound inside the overlay.
 ///
 /// The function blocks its thread. The close of the node waits for the
 /// shutdown of the netstack, the engine, and the message bus.

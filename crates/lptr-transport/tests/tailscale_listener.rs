@@ -3,9 +3,9 @@
 //! The ownership of the listener and the connections of a node.
 //!
 //! The overlay owns the accept path. Each accept call receives on a
-//! duplicate of the Go side, so a close of the descriptor of this side
-//! cannot reach it. A socket that takes the free number cannot reach
-//! it either.
+//! duplicate of the Go side. A close of the descriptor of this side
+//! therefore cannot reach it. A socket that takes the free number
+//! cannot reach it either.
 //!
 //! The overlay also owns each connection of a node, on the accept
 //! path and on the dial path. The record of a connection carries its
@@ -26,11 +26,13 @@
 
 use lptr_transport::stack::NetworkStack;
 use lptr_transport::tailscale::{
-    TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold, close_test_listener,
-    open_test_conn, open_test_dial_conn, open_test_listener, release_held_accept,
-    release_held_conn_cleanup, reuse_test_conn_number, reuse_test_dial_number, send_test_conn,
+    TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold, arm_forward_hold,
+    close_test_listener, conn_cleanup_total, conn_copy_exit_total, open_test_conn,
+    open_test_dial_conn, open_test_listener, release_held_accept, release_held_conn_cleanup,
+    release_held_forward, reuse_test_conn_number, reuse_test_dial_number, send_test_conn,
     test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
     use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
+    wait_for_held_forward,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -282,7 +284,7 @@ fn a_closed_listener_leaves_a_reused_number_alone() {
     write_mark(peer);
 
     release_held_accept();
-    let result = wait_for_accept(accept);
+    let result = join_within(accept, "the accept call must return after the release");
     assert!(
         result.is_err(),
         "the accept of a retired listener must report an error"
@@ -298,26 +300,23 @@ fn a_closed_listener_leaves_a_reused_number_alone() {
     close_fd(peer);
 }
 
-/// Wait for the accept thread and return its result.
+/// Wait for one test thread and return its result.
 ///
-/// The wait carries a bound: a held accept call that never returns
-/// would otherwise hold the test binary.
-fn wait_for_accept(handle: std::thread::JoinHandle<Result<i32, i32>>) -> Result<i32, i32> {
+/// The wait carries a bound. A held call that never returns would
+/// otherwise hold the test binary.
+fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
     let deadline = Instant::now() + ACCEPT_WAIT;
     while !handle.is_finished() {
-        assert!(
-            Instant::now() < deadline,
-            "the accept call must return after the release"
-        );
+        assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(10));
     }
-    handle.join().expect("the accept thread must not panic")
+    handle.join().expect("the test thread must not panic")
 }
 
 /// The overlay closes one accepted connection one time.
 ///
 /// The forwarding step of the accept loop sends the descriptor of a
-/// connection, and it then closes its own copy of that number. A
+/// connection. It then closes its own copy of that number. A
 /// later socket pair can take the free number. The record of the
 /// first connection must stay its own. Its cleanup must still close
 /// the Go end and the connection of the tailnet.
@@ -390,16 +389,16 @@ fn a_reused_connection_number_leaves_the_first_connection_alone() {
 
 /// The overlay closes one dialed connection one time.
 ///
-/// This side owns the descriptor number of a dialed connection, and
-/// it closes that number at the end of the connection. A second dial
+/// This side owns the descriptor number of a dialed connection. It
+/// closes that number at the end of the connection. A second dial
 /// can take the free number before the cleanup of the first record
-/// runs. That record must stay its own, and its cleanup must still
-/// close the Go end and the connection of the tailnet.
+/// runs. That record must stay its own. Its cleanup must still close
+/// the Go end and the connection of the tailnet.
 ///
 /// The test holds the cleanup of the first record at its entry. The
 /// second dial then lands inside the window of the fault. The
-/// placeholder takes the number in the same step as the close, so no
-/// other thread can take the number first.
+/// placeholder takes the number in the same step as the close. No
+/// other thread can therefore take the number first.
 ///
 /// Falsification: give the dialed connection the upstream record
 /// again. Call `newConn` from `trackDialedConn` in
@@ -470,6 +469,99 @@ fn a_reused_dial_number_leaves_the_first_connection_alone() {
     close_fd(first.peer_fd);
     close_fd(second.peer_fd);
     close_fd(second.host_fd);
+}
+
+/// A failed send closes the connection through its own record.
+///
+/// The forwarding step of the accept loop builds the record of a
+/// connection first. It then sends the descriptor of that connection.
+/// A retirement of the listener between those two steps makes the
+/// send fail. The host program then serves no connection.
+///
+/// One record must still cover every close of that connection. The
+/// step therefore calls the cleanup of the record. The Go end and the
+/// connection each close one time, both copy goroutines end, and the
+/// record leaves the table.
+///
+/// The hold puts the step between the record and the send. A wait on
+/// a timer would pick that point by luck.
+///
+/// The cleanup hold proves the owner of the close. The step itself
+/// must run the cleanup, so the step stands in that hold. A cleanup
+/// from a copy goroutine would let the step return instead.
+///
+/// Falsification: close the connection directly in `forwardOne` of
+/// `go/looptier_listener.go`. Put `netConn.Close()` in the place of
+/// `c.cleanup()` on the failed-send path. The step then returns at
+/// once, and a copy goroutine reaches the cleanup. The thread
+/// assertion below fails.
+#[test]
+fn a_failed_send_closes_the_connection_through_its_record() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let records = tracked_conns();
+    let cleanups = conn_cleanup_total();
+    let exits = conn_copy_exit_total();
+
+    arm_forward_hold();
+    let forward = std::thread::Builder::new()
+        .name("forward-test".to_string())
+        .spawn(move || open_test_conn(ld).is_some())
+        .expect("the forward thread must start");
+    assert!(
+        wait_for_held_forward(HOLD_WAIT),
+        "the forwarding step must reach the window of the hold"
+    );
+    assert_eq!(
+        tracked_conns(),
+        records + 1,
+        "the step must build the record before the send"
+    );
+
+    // The cleanup of the failed send must run inside the forwarding
+    // step. The hold of the next cleanup therefore holds that step.
+    arm_conn_cleanup_hold(0);
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    release_held_forward();
+
+    assert!(
+        wait_for_held_conn_cleanup(HOLD_WAIT),
+        "the failed send must reach the cleanup of its record"
+    );
+    std::thread::sleep(SETTLE);
+    assert!(
+        !forward.is_finished(),
+        "the forwarding step must run the cleanup itself"
+    );
+
+    release_held_conn_cleanup();
+    let sent = join_within(forward, "the forwarding step must return after the release");
+    assert!(!sent, "the send of a retired listener must fail");
+    assert!(
+        wait_until(CLEANUP_WAIT, || conn_copy_exit_total() == exits + 2),
+        "both copy goroutines must end after the failed send"
+    );
+    std::thread::sleep(SETTLE);
+    assert_eq!(
+        conn_cleanup_total(),
+        cleanups + 1,
+        "the cleanup of one connection must run one time"
+    );
+    assert_eq!(
+        conn_copy_exit_total(),
+        exits + 2,
+        "the connection must carry two copy goroutines"
+    );
+    assert_eq!(
+        tracked_conns(),
+        records,
+        "the cleanup must take the record out of the table"
+    );
+
+    close_fd(ld);
 }
 
 /// A close of this side ends both copy goroutines of a connection.
@@ -544,7 +636,7 @@ fn a_host_first_close_ends_both_copies_of_a_connection() {
 /// that end must reach this side without a step of this side. The
 /// forward copy ends, the cleanup runs, and this side reads the end
 /// of file. The reverse copy stands in a read of the Go end at that
-/// point, and the close of that end must end it as well.
+/// point. The close of that end must end it as well.
 ///
 /// The round trip below puts the reverse copy inside that read. The
 /// copy carries one mark of this side, and it then waits for the next
