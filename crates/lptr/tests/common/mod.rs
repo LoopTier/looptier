@@ -191,6 +191,34 @@ impl ServiceProcess {
             .clone()
     }
 
+    /// Wait for one line of the service log.
+    ///
+    /// The check reads both streams. The service prints its operator
+    /// diagnostics on stderr, and the tracing subscriber writes its
+    /// records on stdout.
+    ///
+    /// Returns the first line that holds the text, or `None` at the
+    /// bound. The reader threads buffer the lines, and they can lag
+    /// the exit of the process, so the check polls.
+    #[allow(dead_code)]
+    pub fn wait_for_log_line(&self, needle: &str, bound: std::time::Duration) -> Option<String> {
+        let deadline = std::time::Instant::now() + bound;
+        loop {
+            if let Some(line) = self
+                .captured_stdout()
+                .into_iter()
+                .chain(self.captured_stderr())
+                .find(|line| line.contains(needle))
+            {
+                return Some(line);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// Return the child process ID.
     #[allow(dead_code)]
     pub fn pid(&self) -> i32 {

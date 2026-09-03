@@ -574,10 +574,16 @@ fn rejoin_of_unreachable_control_closes_node() {
 /// close runs under [`lptr_daemon::NETWORK_CLOSE_DEADLINE`]. A stop
 /// after SIGTERM must therefore stay inside that bound and a margin.
 ///
-/// Falsification: give `closeNode` in the overlay file
-/// `go/looptier_node.go` a sleep of 30 seconds. Take the per-stack
-/// timeout out of `shutdown_overlays` as well. The stop then waits for
-/// the sleep, and the time assertion fails.
+/// This case measures the ordinary stop. The close of a live node ends
+/// well inside the bound, so the pass proves the healthy path only. It
+/// does not prove the bound for a close that overruns the deadline.
+/// [`stop_bound_with_a_slow_close`] holds that positive control.
+///
+/// Falsification: give the service the slow-close hook
+/// (`LPTR_TEST_SLOW_CLOSE_SECS=30`) and take the per-stack timeout out
+/// of `shutdown_overlays`. The stop then waits for the whole close,
+/// and the time assertion fails. The hook alone leaves this case
+/// green: the service abandons the close at the deadline.
 #[test]
 fn stop_bound_with_one_joined_profile() {
     let hs_bin = common::headscale_bin();
@@ -637,6 +643,108 @@ fn stop_bound_with_one_joined_profile() {
     assert!(
         elapsed <= bound,
         "the stop must stay inside {bound:?}, it took {elapsed:?}"
+    );
+}
+
+/// The seconds that the slow-close hook holds one node close.
+///
+/// The value is far past [`lptr_daemon::NETWORK_CLOSE_DEADLINE`], so
+/// the service must abandon the close.
+const SLOW_CLOSE_SECS: &str = "30";
+
+/// The service stops inside the close bound when a close overruns it.
+///
+/// This case is the positive control of the bound. The service runs
+/// with the slow-close hook of the transport crate, so the close of
+/// the node holds its blocking thread for 30 seconds. The service must
+/// abandon that close at [`lptr_daemon::NETWORK_CLOSE_DEADLINE`], name
+/// the profile in a warning, and exit inside the bound and the margin.
+/// No later step may wait for the abandoned close: the drop of the
+/// stack must leave it, and the runtime shutdown must leave its
+/// thread.
+///
+/// The warning assertion is the control of the hook. A build without
+/// the hook closes the node in about one second, and it prints no such
+/// warning.
+///
+/// Falsification: take the `close_started` check out of
+/// `impl Drop for TailscaleNode` -> the drop of the abandoned stack
+/// runs the close a second time on the thread of the drop, the
+/// shutdown waits for that thread, and the time assertion fails.
+#[test]
+fn stop_bound_with_a_slow_close() {
+    let hs_bin = common::headscale_bin();
+    let hs = HeadscaleFixture::start(&hs_bin);
+    let key = hs.create_user_and_key(&hs_bin, "slowuser");
+    assert!(!key.is_empty(), "the pre-auth key must not be empty");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .env("LPTR_TEST_SLOW_CLOSE_SECS", SLOW_CLOSE_SECS)
+        .start();
+
+    let output = lptr_cmd(tmp.path())
+        .args([
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            "test-slow-stop",
+            "--auth-key-stdin",
+            "--control-server",
+            &hs.url,
+        ])
+        .write_stdin(format!("{key}\n"))
+        .timeout(std::time::Duration::from_secs(120))
+        .output()
+        .expect("the add must run");
+    assert!(
+        output.status.success(),
+        "the add must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The node must hold a live tailnet, so the close has real work.
+    let show_out = wait_for_joined(tmp.path(), "test-slow-stop", 30);
+    assert_eq!(
+        detail_field(&show_out, "State").as_deref(),
+        Some("joined"),
+        "the profile must join before the stop: {show_out}"
+    );
+
+    // The margin covers the tail of the stop after the deadline: the
+    // join of the accept tasks and the shutdown of the runtime. Each
+    // one of the two carries its own bound. The discovery teardown
+    // runs beside the close, so it adds no time here.
+    let margin = std::time::Duration::from_secs(3);
+    let bound = lptr_daemon::NETWORK_CLOSE_DEADLINE + margin;
+    // The wait covers the whole hook time, so a failed run reports the
+    // time that the stop took.
+    let wait = bound + std::time::Duration::from_secs(60);
+    let start = std::time::Instant::now();
+    // SAFETY: the process is alive, and the service handle reaps it.
+    unsafe { libc::kill(svc.pid(), libc::SIGTERM) };
+    let status = svc.wait(wait);
+    let elapsed = start.elapsed();
+    println!("the stop with a slow Tailscale close took {elapsed:?}");
+    let status =
+        status.unwrap_or_else(|| panic!("the service must exit after SIGTERM, waited {elapsed:?}"));
+    assert!(
+        status.success(),
+        "the service must exit without an error: {status}"
+    );
+    assert!(
+        elapsed <= bound,
+        "the stop must stay inside {bound:?}, it took {elapsed:?}"
+    );
+
+    // The control of the hook: the service abandoned a close that ran
+    // past the deadline, and it named the profile.
+    let warning = svc.wait_for_log_line("did not close within the deadline", margin);
+    assert!(
+        warning.is_some(),
+        "the service must warn about the abandoned close: {}",
+        svc.captured_stdout().join("\n")
     );
 }
 

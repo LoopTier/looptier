@@ -1179,8 +1179,14 @@ impl Daemon {
     /// while it waits. Both stack types answer the bound: the
     /// Tailscale stack and the EasyTier stack each run their blocking
     /// close on a blocking thread.
+    ///
+    /// This step takes the stacks out of the overlay state. The daemon
+    /// then holds no stack, so the drop of the daemon runs no close.
+    /// The close call of each stack marks the stack, so the drop of an
+    /// abandoned stack runs no close either. The bound therefore also
+    /// holds at the end of the process.
     pub async fn shutdown_overlays(&self) {
-        // Set the shutdown flag and snapshot stacks + tasks under one
+        // Set the shutdown flag and take stacks + tasks under one
         // lock, then close and join outside the lock.
         let (stacks, tasks) = {
             let mut os = match self.overlay_state.lock() {
@@ -1188,11 +1194,7 @@ impl Daemon {
                 Err(_) => return,
             };
             os.shutting_down = true;
-            let s: Vec<(String, Arc<dyn lptr_transport::stack::NetworkStack>)> = os
-                .stacks
-                .iter()
-                .map(|(id, stack)| (id.clone(), Arc::clone(stack)))
-                .collect();
+            let s = std::mem::take(&mut os.stacks);
             let t = std::mem::take(&mut os.tasks);
             (s, t)
         };

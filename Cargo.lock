@@ -3188,6 +3188,7 @@ dependencies = [
  "i18n-embed",
  "libc",
  "libproc",
+ "lptr",
  "lptr-daemon",
  "lptr-identity",
  "lptr-ipc",

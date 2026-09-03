@@ -10,6 +10,14 @@ description = "LoopTier CLI: device connection and remote control."
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = ["lptr-daemon/net-tailscale"]
 net-easytier = ["lptr-daemon/net-easytier"]
+# Pass the slow-close test hook of the transport crate through. The
+# dev dependency below turns the feature on for the tests of this
+# crate, and for no other build. The `lptr` binary of a release build
+# therefore never reads `LPTR_TEST_SLOW_CLOSE_SECS`.
+close-test-hooks = [
+    "lptr-daemon/close-test-hooks",
+    "lptr-transport/close-test-hooks",
+]
 
 [lints]
 workspace = true
@@ -41,6 +49,7 @@ zeroize = "1.9.0"
 
 [dev-dependencies]
 assert_cmd = "2"
+lptr = { path = ".", default-features = false, features = ["close-test-hooks"] }
 data-encoding = "2.11.1"
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"

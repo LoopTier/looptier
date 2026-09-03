@@ -463,6 +463,21 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 /// pairing stream and `PAIR_STREAM_READ_TIMEOUT_SECS` for a later one.
 const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
+/// The bound for the runtime shutdown at the end of `service run`.
+///
+/// Every step of the stop before this point carries its own bound: the
+/// rejoin task, the discovery teardown, the close of each overlay
+/// stack, and the join of each accept task. A blocking task that still
+/// runs here is one the service gave up on. `spawn_blocking` has no
+/// cancel, so the runtime cannot end such a task.
+///
+/// The runtime waits this long for its threads, and it then leaves the
+/// threads that still run. The process exits after that, and the
+/// kernel takes such a thread with it. The value is short for that
+/// reason: a longer wait buys nothing, and it holds the stop of the
+/// service.
+const RUNTIME_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// `lptr status [--json]`: show the full status overview over IPC.
 fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
@@ -876,7 +891,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         }
 
         // Shutdown order per spec: close sessions, drop discovery
-        // registration, remove socket, exit 0.
+        // registration, remove socket, exit 0. The close of the
+        // overlay stacks runs beside the discovery teardown.
 
         // 1. Close open sessions and drop command channels.
         if let Ok(mut ch) = daemon.session_channels().lock() {
@@ -899,30 +915,55 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         )
         .await;
 
-        // 1c. Shut down overlay stacks and join accept tasks.
+        // 2. Stop the background browse and drop the discovery
+        //    registration (unregister the DNS-SD advertisement). Each
+        //    handle is an Option; the drop of a handle stops its
+        //    thread and joins it under a bound of two seconds.
+        //
+        //    The two drops run beside the close of the overlay stacks
+        //    below. They block their thread, and they need nothing
+        //    from the overlay, so a thread of their own carries them.
+        //    A close that runs to its deadline would otherwise add
+        //    its time to theirs. A spawn that fails drops the closure
+        //    at once, and the two drops then run on this thread.
+        let discovery_stop = std::thread::Builder::new()
+            .name("lptr-stop-discovery".to_string())
+            .spawn(move || {
+                drop(_browse);
+                drop(_registration);
+            });
+
+        // 3. Shut down overlay stacks and join accept tasks.
         daemon.shutdown_overlays().await;
 
-        // 2. Stop the background browse.
-        drop(_browse);
+        // 4. Join the discovery teardown. Both drops carry their own
+        //    bound, so this join is bounded as well.
+        if let Ok(handle) = discovery_stop {
+            let _ = handle.join();
+        }
 
-        // 3. Drop the discovery registration (unregister the DNS-SD
-        //    advertisement). The handle is an Option; dropping it
-        //    triggers unregistration.
-        drop(_registration);
-
-        // 3. Drop the TCP listener.
+        // 5. Drop the TCP listener.
         drop(listener);
 
-        // 4. Remove the socket file.
+        // 6. Remove the socket file.
         ipc_server::remove_socket(data_dir);
 
         Ok::<(), CliError>(())
     })?;
 
-    // Consume the runtime with a bounded timeout so a stuck
-    // spawn_blocking thread does not block the process exit forever.
-    // Leaking the thread at process exit is acceptable.
-    rt.shutdown_timeout(std::time::Duration::from_secs(5));
+    // The exit path of the service:
+    //   1. `shutdown_overlays` above closes every stack under
+    //      `NETWORK_CLOSE_DEADLINE`. It takes the stacks out of the
+    //      daemon, and each close marks its stack. A stack that runs
+    //      past the deadline stays on its own blocking thread.
+    //   2. This call consumes the runtime. It waits
+    //      `RUNTIME_SHUTDOWN_TIMEOUT` for the threads of the runtime,
+    //      and it then leaves the threads that still run. The service
+    //      waits for such a thread nowhere else.
+    //   3. The `daemon` handle drops. It holds no stack, so the drop
+    //      runs no close.
+    //   4. `main` returns, and the process exits.
+    rt.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
     Ok(())
 }
 

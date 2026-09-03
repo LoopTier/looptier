@@ -50,6 +50,34 @@ pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> +
 /// The result type for connection operations.
 pub type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
 
+/// Hold the close of an embedded node (test hook).
+///
+/// The positive control of the shutdown bound needs a close that runs
+/// past the deadline of the service. This hook reads the number of
+/// seconds from `LPTR_TEST_SLOW_CLOSE_SECS` and blocks its thread for
+/// that time. The close of the node then follows.
+///
+/// The hook stands behind the cargo feature `close-test-hooks`. A
+/// build without that feature holds the empty function below, so it
+/// never reads the variable.
+#[cfg(any(test, feature = "close-test-hooks"))]
+pub(crate) fn hold_close_for_test() {
+    let Ok(value) = std::env::var("LPTR_TEST_SLOW_CLOSE_SECS") else {
+        return;
+    };
+    let Ok(secs) = value.parse::<u64>() else {
+        return;
+    };
+    if secs == 0 {
+        return;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(secs));
+}
+
+/// The close hook of a build without the test feature: no operation.
+#[cfg(not(any(test, feature = "close-test-hooks")))]
+pub(crate) fn hold_close_for_test() {}
+
 impl std::fmt::Display for StackState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

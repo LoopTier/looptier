@@ -11,6 +11,8 @@ default = ["net-tailscale", "net-easytier"]
 net-tailscale = ["lptr-transport/net-tailscale"]
 net-easytier = ["lptr-transport/net-easytier"]
 test-util = []
+# Pass the slow-close test hook of the transport crate through.
+close-test-hooks = ["lptr-transport/close-test-hooks"]
 
 [lints]
 workspace = true

@@ -17,6 +17,12 @@ net-easytier = ["dep:easytier-ffi", "dep:toml"]
 # feature. The dev dependency below turns the feature on for the tests
 # of this crate, and for no other build.
 tsnet-test-hooks = []
+# The slow-close test hook of both embedded stacks. The close of a node
+# then waits for the seconds in `LPTR_TEST_SLOW_CLOSE_SECS` before it
+# runs. A build without this feature never reads that variable. The
+# `lptr` crate turns the feature on for its own CLI tests, so the
+# service process of a test can hold its close.
+close-test-hooks = []
 
 [lints]
 workspace = true

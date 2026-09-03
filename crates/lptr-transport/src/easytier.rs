@@ -163,6 +163,15 @@ pub struct EasytierNode {
     /// before the message reaches an error, a log, or the user. The
     /// node never writes the value and never prints it.
     secret: String,
+    /// The mark of a close call that is in flight.
+    ///
+    /// [`crate::stack::NetworkStack::close`] sets the mark before it
+    /// starts the close, and the drop of the node then leaves the
+    /// close alone. Without the mark, a caller that abandons the close
+    /// at its own deadline drops the node, and the drop runs the same
+    /// close a second time on its own thread. The service would then
+    /// wait for the full close at the end of the process.
+    close_started: std::sync::atomic::AtomicBool,
 }
 
 /// The bound for the start check in [`EasytierNode::join`].
@@ -570,6 +579,7 @@ impl EasytierNode {
             inst_name: inst_name.to_string(),
             session,
             secret: secret.to_string(),
+            close_started: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -832,14 +842,25 @@ impl NetworkStack for EasytierNode {
     /// shutdown needs. A tokio worker must not carry it, so the call
     /// runs on a blocking thread. The caller can then bound its wait
     /// with a timeout.
+    ///
+    /// The call marks the node before it starts the blocking close. A
+    /// caller that gives up at its own deadline then drops the node,
+    /// and the drop leaves the close to the blocking thread.
     fn close(&self) -> crate::stack::BoxFut<'_, ()> {
         let inst_name = self.inst_name.clone();
         let session = Arc::clone(&self.session);
+        self.close_started
+            .store(true, std::sync::atomic::Ordering::Release);
         Box::pin(async move {
             let closed =
                 tokio::task::spawn_blocking(move || close_node_resources(&inst_name, &session))
                     .await;
             if let Err(e) = closed {
+                // The blocking task did not finish the close: it
+                // panicked, or the runtime stopped before it ran. Take
+                // the mark off, so the drop of the node closes it.
+                self.close_started
+                    .store(false, std::sync::atomic::Ordering::Release);
                 tracing::warn!(target: "easytier", "the close of the node stopped: {e}");
             }
         })
@@ -854,7 +875,18 @@ impl Drop for EasytierNode {
     /// that no registry took, and a node of a startup that failed. It
     /// runs the close on the thread of the drop. A drop cannot wait
     /// for a blocking task, so it takes the block itself.
+    ///
+    /// A close that is in flight owns the node. The drop then returns
+    /// at once. A second close would otherwise block the thread of the
+    /// drop for the full close, and the deadline of the caller would
+    /// count for nothing.
     fn drop(&mut self) {
+        if self
+            .close_started
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
         close_node_resources(&self.inst_name, &self.session);
     }
 }
@@ -875,6 +907,9 @@ fn close_node_resources(inst_name: &str, session: &SessionState) {
         .store(true, std::sync::atomic::Ordering::Release);
     session.wake_all_pending();
     easytier_ffi::data_plane_session_close(session.handle);
+    // The test hook of the shutdown bound. It holds this thread, so
+    // the close of the node runs past the deadline of the service.
+    crate::stack::hold_close_for_test();
     delete_instance_sync(inst_name);
 }
 
