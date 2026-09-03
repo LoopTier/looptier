@@ -27,6 +27,9 @@ func holdDial() {}
 // holdForward does nothing without the test hooks.
 func holdForward() {}
 
+// holdDrainRecheck does nothing without the test hooks.
+func holdDrainRecheck() {}
+
 // noteUpCode does nothing without the test hooks.
 func noteUpCode(_ C.int) {}
 
@@ -35,6 +38,9 @@ func noteLogFileCreated() {}
 
 // noteServerCloseStart does nothing without the test hooks.
 func noteServerCloseStart() {}
+
+// noteDeferredServerClose does nothing without the test hooks.
+func noteDeferredServerClose() {}
 
 // noteConnCleanup does nothing without the test hooks.
 func noteConnCleanup(_ uint64) {}

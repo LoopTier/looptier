@@ -98,51 +98,69 @@ type heldCall struct {
 // binary ends.
 const testHoldBound = 30 * time.Second
 
-// testHold holds one call of the overlay at one point of the code.
+// testHold holds calls of the overlay at one point of the code.
 //
 // A hold point stands inside a window that no timer can reach. The
-// accept window, the dial window, the forward window, and the cleanup
-// entry are such points. A test arms the hold, waits for the call,
-// acts, and then releases the call.
+// accept window, the dial window, the forward window, the cleanup
+// entry, and the drain recheck are such points. A test arms the hold,
+// waits for the call, acts, and then releases the call.
+//
+// One arm holds one call. A test that needs two calls in the window at
+// one time arms the hold two times. Each release then lets one call go
+// on, in the order of arrival.
 //
 // The mutex covers both fields. A blocking wait never holds it.
 type testHold struct {
 	mu sync.Mutex
-	// call is the call of the last arm, or nil.
-	call *heldCall
-	// armed reports that the hold still waits for a call.
-	armed bool
+	// arms holds the calls that the hold still waits for, in the order
+	// of the arm calls.
+	arms []*heldCall
+	// held holds the calls inside the hold, in the order of arrival.
+	held []*heldCall
 }
 
 // arm holds the next call of the hold point.
 //
 // An id of zero matches every call. Another value matches the call of
-// that record alone.
+// that record alone. A second arm holds a second call.
 func (h *testHold) arm(id uint64) C.int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.call = &heldCall{
+	h.arms = append(h.arms, &heldCall{
 		id:      id,
 		reached: make(chan struct{}),
 		release: make(chan struct{}),
-	}
-	h.armed = true
+	})
 	return 0
+}
+
+// takeArmLocked takes the first arm of the hold that matches the
+// record id. The caller holds the mutex.
+//
+// It returns nil when no arm matches.
+func (h *testHold) takeArmLocked(id uint64) *heldCall {
+	for i, c := range h.arms {
+		if c.id == 0 || c.id == id {
+			h.arms = append(h.arms[:i], h.arms[i+1:]...)
+			return c
+		}
+	}
+	return nil
 }
 
 // enter holds the call of the record id until the test releases it.
 //
-// The call goes on at once while no test armed the hold for it. The
-// first matching call takes the arm away. A test that fails after the
-// arm therefore holds no later call.
+// The call goes on at once while no arm of the hold matches it. The
+// call takes its arm away. A test that fails after the arm therefore
+// holds one later call at most.
 func (h *testHold) enter(id uint64) {
 	h.mu.Lock()
-	c := h.call
-	if !h.armed || c == nil || (c.id != 0 && c.id != id) {
+	c := h.takeArmLocked(id)
+	if c == nil {
 		h.mu.Unlock()
 		return
 	}
-	h.armed = false
+	h.held = append(h.held, c)
 	h.mu.Unlock()
 
 	close(c.reached)
@@ -152,33 +170,50 @@ func (h *testHold) enter(id uint64) {
 	}
 }
 
-// wait waits until a call enters the hold.
+// wait waits until every armed call entered the hold.
 //
-// It returns 1 when the call arrived inside boundMs milliseconds, and
-// 0 when it did not.
+// It returns 1 when the calls arrived inside boundMs milliseconds. It
+// returns 0 when the bound passed first. It also returns 0 when the
+// hold waits for no call and holds none.
 func (h *testHold) wait(boundMs C.int) C.int {
 	h.mu.Lock()
-	c := h.call
+	waiting := append([]*heldCall(nil), h.arms...)
+	inside := len(h.held)
 	h.mu.Unlock()
-	if c == nil {
-		return 0
-	}
-	select {
-	case <-c.reached:
+	if len(waiting) == 0 {
+		if inside == 0 {
+			return 0
+		}
 		return 1
-	case <-time.After(time.Duration(boundMs) * time.Millisecond):
-		return 0
 	}
+	bound := time.After(time.Duration(boundMs) * time.Millisecond)
+	for _, c := range waiting {
+		select {
+		case <-c.reached:
+		case <-bound:
+			return 0
+		}
+	}
+	return 1
 }
 
-// release lets the held call go on.
+// release lets one held call go on.
 //
-// It returns 0 on success and EBADF when no test armed the hold.
+// The oldest call of the hold goes first. The function takes an arm
+// away instead while the hold keeps no call. The call of that arm then
+// never waits.
+//
+// It returns 0 on success. It returns EBADF when the hold holds no
+// call and waits for none.
 func (h *testHold) release() C.int {
 	h.mu.Lock()
-	c := h.call
-	h.call = nil
-	h.armed = false
+	var c *heldCall
+	switch {
+	case len(h.held) > 0:
+		c, h.held = h.held[0], h.held[1:]
+	case len(h.arms) > 0:
+		c, h.arms = h.arms[0], h.arms[1:]
+	}
 	h.mu.Unlock()
 	if c == nil {
 		return C.EBADF
@@ -261,6 +296,77 @@ func TsnetDialHoldWait(boundMs C.int) C.int {
 //export TsnetDialHoldRelease
 func TsnetDialHoldRelease() C.int {
 	return dialHold.release()
+}
+
+// drainRecheckHold holds one node close between the drain bound and
+// the recheck of the dial count.
+//
+// closeNode reaches that point when a dial stands past the drain
+// bound. A dial can return inside that window. The close then finds a
+// dial count of zero, and it closes the server itself. No timer of a
+// test can reach that window, so the hold puts the close at the exact
+// point.
+var drainRecheckHold testHold
+
+// holdDrainRecheck holds one node close until the test releases it.
+func holdDrainRecheck() {
+	drainRecheckHold.enter(0)
+}
+
+// TsnetDrainRecheckHoldArm holds the next node close at the recheck.
+//
+//export TsnetDrainRecheckHoldArm
+func TsnetDrainRecheckHoldArm() C.int {
+	return drainRecheckHold.arm(0)
+}
+
+// TsnetDrainRecheckHoldWait waits until a close enters the hold.
+//
+// It returns 1 when the close arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TsnetDrainRecheckHoldWait
+func TsnetDrainRecheckHoldWait(boundMs C.int) C.int {
+	return drainRecheckHold.wait(boundMs)
+}
+
+// TsnetDrainRecheckHoldRelease lets the held close go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetDrainRecheckHoldRelease
+func TsnetDrainRecheckHoldRelease() C.int {
+	return drainRecheckHold.release()
+}
+
+// deferredServerCloses counts the server closes that the overlay gave
+// to the last dial of a node.
+var deferredServerCloses atomic.Int64
+
+// noteDeferredServerClose counts one server close that the overlay
+// gave away.
+//
+// deferServerClose calls it under the record lock, for each close that
+// the last dial of a node takes.
+func noteDeferredServerClose() {
+	deferredServerCloses.Add(1)
+}
+
+// TsnetDeferredServerCloses reports the count of server closes that
+// the overlay gave to the last dial of a node.
+//
+// The close of a node can give that close away. It gives it away when
+// the drain bound passed with a dial in flight. A dial can still
+// return inside the window of the recheck. The close then runs in the
+// call of the host program, and this count stands.
+//
+// The record of the node leaves the record table with the close, so no
+// observer can read its pending close. A test reads this count
+// instead.
+//
+//export TsnetDeferredServerCloses
+func TsnetDeferredServerCloses() C.int {
+	return C.int(deferredServerCloses.Load())
 }
 
 // serverCloseStarts counts the calls of Server.Close of the overlay

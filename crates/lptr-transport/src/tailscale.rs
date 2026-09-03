@@ -268,6 +268,19 @@ unsafe extern "C" {
     /// The count of tsnet server closes of the overlay that began.
     #[link_name = "TsnetServerCloseStarts"]
     fn tailscale_server_close_starts() -> c_int;
+    /// Hold the next node close at the recheck of the dial count.
+    #[link_name = "TsnetDrainRecheckHoldArm"]
+    fn tailscale_drain_recheck_hold_arm() -> c_int;
+    /// Wait for a node close to enter the hold.
+    #[link_name = "TsnetDrainRecheckHoldWait"]
+    fn tailscale_drain_recheck_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held node close go on.
+    #[link_name = "TsnetDrainRecheckHoldRelease"]
+    fn tailscale_drain_recheck_hold_release() -> c_int;
+    /// The count of server closes that the overlay gave to the last
+    /// dial of a node.
+    #[link_name = "TsnetDeferredServerCloses"]
+    fn tailscale_deferred_server_closes() -> c_int;
     /// Hold the next forwarding step before its send.
     #[link_name = "TsnetForwardHoldArm"]
     fn tailscale_forward_hold_arm() -> c_int;
@@ -845,6 +858,61 @@ pub fn server_close_starts() -> usize {
     // SAFETY: the function takes no argument and reads one atomic
     // counter of the Go runtime.
     let count = unsafe { tailscale_server_close_starts() };
+    count.max(0) as usize
+}
+
+/// Hold the next node close at the drain recheck (test hook).
+///
+/// The window stands between the drain bound of the close and the
+/// recheck of the dial count. A dial can return inside that window.
+/// The close of the server then stays in the call of the host
+/// program. A test arms the hold, waits with
+/// [`wait_for_held_drain_recheck`], and releases the dial. It then
+/// releases the close with [`release_held_drain_recheck`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_drain_recheck_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_drain_recheck_hold_arm() };
+}
+
+/// Wait until a node close enters the recheck window (test hook).
+///
+/// It reports whether the close arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_drain_recheck(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_drain_recheck_hold_wait(ms) == 1 }
+}
+
+/// Let the held node close go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_drain_recheck() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_drain_recheck_hold_release() };
+}
+
+/// Return the count of deferred server closes (test hook).
+///
+/// The close of a node can give the close of its server away. That
+/// happens when the drain bound passed with a dial in flight. The last
+/// dial of the node then takes it. The overlay counts each such
+/// answer.
+///
+/// The record of a node leaves the record table with its close. No
+/// observer can therefore read the pending close of that record. A
+/// test of the immediate path reads this count instead: the count must
+/// stand.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn deferred_server_closes() -> usize {
+    // SAFETY: the function takes no argument and reads one atomic
+    // counter of the Go runtime.
+    let count = unsafe { tailscale_deferred_server_closes() };
     count.max(0) as usize
 }
 

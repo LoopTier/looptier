@@ -77,8 +77,9 @@ var errNodeAbandoned = errors.New("the host program closed the node before the t
 // hold the shutdown of the whole service.
 //
 // The close of the server still waits for that dial. The last dial of
-// the node runs that close. The call of the host program therefore stays bounded,
-// and no dial stands inside Server.Close.
+// the node starts that close on a goroutine of its own. The call of
+// the host program therefore stays bounded, and no dial stands inside
+// Server.Close.
 const dialDrainBound = 2 * time.Second
 
 // serverCloses counts the calls of Server.Close that this overlay
@@ -218,8 +219,9 @@ func beginDial(sd C.int) (*trackedNode, context.Context, bool) {
 // stack close of the node therefore reaches every endpoint.
 //
 // The close of the server runs one time: the record gives the server
-// away under the lock. It also runs outside that lock, because the
-// close of a live server takes time.
+// away under the lock. It runs on its own goroutine, because the close
+// of a live server takes time. The thread of this dial belongs to the
+// host program, so that dial returns at once.
 func endDial(t *trackedNode) {
 	trackedNodes.mu.Lock()
 	t.dials--
@@ -231,9 +233,31 @@ func endDial(t *trackedNode) {
 	}
 	trackedNodes.mu.Unlock()
 	if pending != nil {
-		// The call of the host program returned long before this
-		// point. No caller reads the error of this close.
-		closeServer(pending)
+		go finishDeferredClose(t, pending)
+	}
+}
+
+// finishDeferredClose closes the server s of the record t and ends the
+// log route of that node.
+//
+// closeNode left both steps behind: the drain bound passed with a dial
+// in flight. The last dial of the node reached endDial, and this
+// function runs on its own goroutine from that call.
+//
+// The close of the server writes its last lines through the log route
+// of the node. The log file therefore closes after that call. The
+// reader of the host program then reads the whole teardown. It reaches
+// the end of file at this point.
+//
+// The call of the host program returned long before this point, so no
+// caller reads the error of the close. A failed close goes to the node
+// log instead, through the log route of that node.
+func finishDeferredClose(t *trackedNode, s *server) {
+	if err := closeServer(s); err != nil && s.s.Logf != nil {
+		s.s.Logf("looptier: the close of the node after its last dial failed: %v", err)
+	}
+	if t.logFile != nil {
+		t.logFile.Close()
 	}
 }
 
@@ -274,9 +298,10 @@ func waitForDials(t *trackedNode) bool {
 // The function reads the dial count under the record lock. A count of
 // zero names a dial that returned between the bound and this call. The
 // function then reports false, and the caller closes the server
-// itself. endDial closes the server in every other case.
+// itself. endDial gives that close away in every other case.
 //
-// It returns true when the last dial of the node takes the close.
+// It returns true when the last dial of the node takes the close. The
+// test build counts that answer.
 func deferServerClose(t *trackedNode, s *server) bool {
 	trackedNodes.mu.Lock()
 	defer trackedNodes.mu.Unlock()
@@ -284,6 +309,7 @@ func deferServerClose(t *trackedNode, s *server) bool {
 		return false
 	}
 	t.pendingClose = s
+	noteDeferredServerClose()
 	return true
 }
 
@@ -468,9 +494,15 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // therefore stays bounded. No dial stands inside Server.Close on
 // either path, so the stack close reaches every endpoint of the node.
 //
-// The rest of the close runs here on both paths. It cancels the up
-// call, and it closes the log file. The two tables gave the node up in
-// takeNodeForClose already.
+// The cancel of the up call runs here on both paths. The two tables
+// gave the node up in takeNodeForClose already.
+//
+// The log file of the node closes here on the immediate path alone. On
+// the deferred path the goroutine of that close closes the file, after
+// the close of the server returned. The last lines of the teardown
+// therefore reach the log route of the node. The log reader of the
+// host program ends when the last dial of the node returns. It does
+// not end with this call.
 //
 // The function counts a close of the server that returned. The host
 // program reads the count with TsnetServerCloseCount.
@@ -483,6 +515,15 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // subsystem table is already closed. The gap belongs to the upstream
 // package, and this file does not try to fix it.
 //
+// Known gap of this overlay: a dial can ignore the cancel of its
+// context. The close of the server then waits for the life of the
+// process. The last dial of the node takes that close, and that dial
+// never comes. The design takes safety over cleanup here. A close of
+// the server beside such a dial can leave an endpoint of the netstack
+// open (gvisor stack.go:1903). The call of the host program still
+// stays bounded. The drain bound ends the wait of this function. The
+// close deadline of the daemon bounds the whole FFI call.
+//
 // It returns 0 on success and -1 when the close of the server failed.
 // A close that the last dial of the node takes returns 0. The close of
 // the server did not run at that point.
@@ -494,18 +535,23 @@ func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 	if t.cancel != nil {
 		t.cancel()
 	}
+	deferred := false
 	if s != nil && phase == phaseStarted {
-		closeHere := true
 		if !waitForDials(t) {
+			// The test build holds the close here, between the drain
+			// bound and the recheck of the dial count below.
+			holdDrainRecheck()
 			// A dial stands past the drain bound. The last dial of the
 			// node closes the server instead.
-			closeHere = !deferServerClose(t, s)
+			deferred = deferServerClose(t, s)
 		}
-		if closeHere && closeServer(s) != nil {
+		if !deferred && closeServer(s) != nil {
 			rc = -1
 		}
 	}
-	if t.logFile != nil {
+	if !deferred && t.logFile != nil {
+		// The deferred close writes its own lines into the log file.
+		// The goroutine of that close therefore closes the file.
 		t.logFile.Close()
 	}
 	return rc
