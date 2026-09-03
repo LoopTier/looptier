@@ -85,6 +85,13 @@ unsafe extern "C" {
     /// It returns 1 when no embedded node uploads its log.
     #[link_name = "TsnetLogUploadDisabled"]
     fn tailscale_log_upload_disabled() -> c_int;
+    /// The node count from the overlay file `go/looptier_node.go`.
+    ///
+    /// The node table of the Go package is otherwise invisible from
+    /// this side. The count names a node that a failed setup left
+    /// behind.
+    #[link_name = "TsnetTrackedCount"]
+    fn tailscale_tracked_count() -> c_int;
     /// The bounded dial from the overlay file `go/looptier_dial.go`.
     ///
     /// The upstream `tailscale_dial` dials with `context.Background()`,
@@ -257,6 +264,21 @@ pub fn log_upload_disabled() -> bool {
     unsafe { tailscale_log_upload_disabled() == 1 }
 }
 
+/// Return the count of embedded nodes that this process holds.
+///
+/// One node enters the node table of the Go package at its creation
+/// and leaves the table at its close. A count above the value from
+/// before a failed setup names a node without an owner.
+///
+/// The table is otherwise invisible from this side, so a test reads
+/// the count to assert that no setup path leaks a node.
+pub fn tracked_nodes() -> usize {
+    // SAFETY: the function takes no argument and reads the length of
+    // one Go map under the lock of that map.
+    let count = unsafe { tailscale_tracked_count() };
+    count.max(0) as usize
+}
+
 fn errmsg(sd: TailscaleHandle) -> String {
     let mut buf = vec![0u8; 1024];
     let rc = unsafe { tailscale_errmsg(sd, buf.as_mut_ptr() as *mut c_char, buf.len()) };
@@ -322,17 +344,28 @@ const DIAL_FAILURE_WORDS: [&str; 6] = [
     "unreachable",
 ];
 
-/// The words that name the control connection in a node log line.
+/// The log prefix of the control client of the node.
+///
+/// The node writes the control client lines with this prefix
+/// (`ipn/ipnlocal/local.go`). The test reads the prefix at the start
+/// of the line, so a host name that holds the same text does not
+/// qualify.
+const CONTROL_PREFIX: &str = "control: ";
+
+/// The whole tokens that name the control connection.
+///
+/// Both come from the control client itself
+/// (`control/controlclient/direct.go`). A token inside a longer word
+/// names another thing, so the test asks for word bounds.
+const CONTROL_TOKENS: [&str; 2] = ["fetch control key", "TryLogin:"];
+
+/// The line prefixes that never name a failed control dial.
 ///
 /// The node dials the control server, the DERP servers, and the peers.
-/// A failure of a DERP dial or a peer dial is no cause of a failed
-/// join, so a failure line counts only with one of these words.
-///
-/// `control: ` is the log prefix of the control client
-/// (`ipn/ipnlocal/local.go`). `fetch control key` and `TryLogin` come
-/// from the control client itself
-/// (`control/controlclient/direct.go`).
-const CONTROL_MARKERS: [&str; 4] = ["control:", "controlclient", "TryLogin", "fetch control key"];
+/// A failure of a DERP dial, of a peer dial, or of a network probe is
+/// no cause of a failed join. Each of those lines carries its own
+/// source prefix.
+const NON_CONTROL_PREFIXES: [&str; 4] = ["derphttp:", "derp:", "magicsock:", "netcheck:"];
 
 /// The key prefixes that the shape scrub knows.
 ///
@@ -361,17 +394,40 @@ pub struct NodeLog {
     /// scrub covers the known key forms only, so a control server with
     /// another form needs the exact text.
     secret: String,
+    /// The JSON string form of the secret, without the quotes.
+    ///
+    /// A control server can answer with JSON, and the node then logs
+    /// the escaped form of the secret. The escaped form differs from
+    /// the exact secret when the secret holds a quote, a backslash, or
+    /// a control character.
+    secret_json: String,
     /// The line rings behind one lock.
     lines: Mutex<LogLines>,
     /// The count of lines that the queue to the log sink could not
     /// take.
     dropped: AtomicUsize,
+    /// The state of the join in flight.
+    join: Mutex<JoinState>,
+}
+
+/// The join state of one node log record.
+///
+/// The handle and the abandon mark stand behind one lock, so a close
+/// and the handle publication of the join cannot pass each other.
+#[derive(Default)]
+struct JoinState {
     /// The node handle of the join in flight, or `None`.
     ///
     /// A caller that gives up its join closes the node through this
     /// handle. The handle leaves the record when the join call
     /// returns, so no caller can close a live node.
-    join_handle: Mutex<Option<TailscaleHandle>>,
+    handle: Option<TailscaleHandle>,
+    /// The caller gave the join up.
+    ///
+    /// The mark is sticky. A handle publication that finds it set
+    /// closes the node at once, so a close before the publication
+    /// leaves no node behind.
+    abandoned: bool,
 }
 
 /// The bounded line rings of one node log.
@@ -406,23 +462,28 @@ impl NodeLog {
         Self {
             endpoint: control_endpoint(control_url),
             secret: secret.to_string(),
+            secret_json: json_string_body(secret),
             lines: Mutex::new(LogLines::default()),
             dropped: AtomicUsize::new(0),
-            join_handle: Mutex::new(None),
+            join: Mutex::new(JoinState::default()),
         }
     }
 
     /// Remove every secret from one raw log line.
     ///
-    /// The line loses the exact join secret first, then every text
-    /// with the shape of an auth key. The reader thread calls this
-    /// function before the line reaches the queue, the tracing sink,
-    /// or a ring.
+    /// The line loses the exact join secret first, then the JSON
+    /// string form of that secret, then every text with the shape of
+    /// an auth key. The reader thread calls this function before the
+    /// line reaches a ring, the queue, or the tracing sink.
     fn scrub(&self, raw: &str) -> String {
         if self.secret.is_empty() {
             return scrub_auth_keys(raw);
         }
-        scrub_auth_keys(&raw.replace(self.secret.as_str(), SECRET_MARK))
+        let mut text = raw.replace(self.secret.as_str(), SECRET_MARK);
+        if !self.secret_json.is_empty() && self.secret_json != self.secret {
+            text = text.replace(self.secret_json.as_str(), SECRET_MARK);
+        }
+        scrub_auth_keys(&text)
     }
 
     /// Record one raw log line from the node.
@@ -431,15 +492,17 @@ impl NodeLog {
     /// rings and goes to the tracing sink at debug level. A line
     /// longer than 256 bytes enters the rings cut.
     pub fn record(&self, raw: &str) {
-        self.record_scrubbed(&self.scrub(raw));
+        let line = self.scrub(raw);
+        self.push_rings(&line);
+        tracing::debug!(target: "tsnet", "{line}");
     }
 
-    /// Record one log line that carries no secret.
+    /// Put one scrubbed log line into the bounded rings.
     ///
-    /// The line enters the rings first and the tracing sink second. A
-    /// slow sink therefore holds back the tracing of the line in hand
-    /// only: the cause of the failure is already in the ring.
-    fn record_scrubbed(&self, line: &str) {
+    /// The reader thread calls this function before it offers the line
+    /// to the log sink. The rings therefore hold the cause of a failed
+    /// join even while the tracing sink takes nothing.
+    fn push_rings(&self, line: &str) {
         let kept = cut_bytes(line, LOG_LINE_BYTES).to_string();
         if let Ok(mut lines) = self.lines.lock() {
             push_bounded(&mut lines.recent, kept.clone(), LOG_RING_LINES);
@@ -449,7 +512,6 @@ impl NodeLog {
                 push_cause(&mut lines.failure_hits, kept);
             }
         }
-        tracing::debug!(target: "tsnet", "{line}");
     }
 
     /// Count one line that the queue to the log sink could not take.
@@ -462,21 +524,43 @@ impl NodeLog {
         self.dropped.load(Ordering::Relaxed)
     }
 
+    /// Lock the join state and recover from a poisoned lock.
+    ///
+    /// The lock guards two plain fields, and no code inside it can
+    /// panic. A poisoned lock therefore still holds valid data, and
+    /// the recovery keeps the close path of the node alive.
+    fn join_state(&self) -> std::sync::MutexGuard<'_, JoinState> {
+        self.join
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// Record the node handle of the join in flight.
-    fn set_join_handle(&self, sd: TailscaleHandle) {
-        if let Ok(mut handle) = self.join_handle.lock() {
-            *handle = Some(sd);
+    ///
+    /// It returns `false` when the caller already gave the join up. It
+    /// then closes the node itself, because no later close can find
+    /// the handle. The join call must report an error in that case,
+    /// and it must not start the node.
+    fn set_join_handle(&self, sd: TailscaleHandle) -> bool {
+        {
+            let mut join = self.join_state();
+            if !join.abandoned {
+                join.handle = Some(sd);
+                return true;
+            }
         }
+        // SAFETY: the handle comes from tailscale_new. The overlay
+        // close takes the node out of the table, so a second close
+        // finds nothing.
+        unsafe { tailscale_close_always(sd) };
+        false
     }
 
     /// Take the node handle of the join in flight.
     ///
     /// The handle leaves the record, so the node closes one time only.
     fn take_join_handle(&self) -> Option<TailscaleHandle> {
-        match self.join_handle.lock() {
-            Ok(mut handle) => handle.take(),
-            Err(_) => None,
-        }
+        self.join_state().handle.take()
     }
 
     /// Close the node of a join that the caller gave up.
@@ -485,13 +569,24 @@ impl NodeLog {
     /// its own. This function closes the node, so the join call
     /// returns and its thread ends. The log reader ends with it.
     ///
-    /// The call does nothing when the join already returned. It
-    /// returns `true` when it closed a node.
+    /// The call marks the record as abandoned, and that mark stays.
+    /// The join call publishes its node handle inside the call, so a
+    /// caller at a short deadline can arrive first. The handle
+    /// publication then reads the mark and closes the node itself.
+    ///
+    /// It returns `true` when it closed a node. It returns `false`
+    /// when the record held no handle: the join already returned, or
+    /// it did not reach the publication yet.
     ///
     /// The call blocks for the shutdown of the node, so a caller on an
     /// async runtime runs it on a blocking thread.
     pub fn abandon_join(&self) -> bool {
-        let Some(sd) = self.take_join_handle() else {
+        let taken = {
+            let mut join = self.join_state();
+            join.abandoned = true;
+            join.handle.take()
+        };
+        let Some(sd) = taken else {
             return false;
         };
         // SAFETY: the handle comes from tailscale_new. The overlay
@@ -570,12 +665,91 @@ fn pick_cause(ring: &VecDeque<String>) -> Option<String> {
 
 /// Report whether one line names a failed dial of the control server.
 ///
-/// A line qualifies with a dial failure word and a control word. A
-/// line that names the control endpoint needs no word: the record
+/// A line qualifies with a dial failure word and a control source. The
+/// control source is the line prefix [`CONTROL_PREFIX`], or one whole
+/// token of [`CONTROL_TOKENS`]. A line with a source prefix of
+/// [`NON_CONTROL_PREFIXES`] never qualifies.
+///
+/// A line that names the control endpoint needs no word: the record
 /// keeps it in the endpoint ring.
 fn names_control_failure(line: &str) -> bool {
-    DIAL_FAILURE_WORDS.iter().any(|word| line.contains(word))
-        && CONTROL_MARKERS.iter().any(|mark| line.contains(mark))
+    if !DIAL_FAILURE_WORDS.iter().any(|word| line.contains(word)) {
+        return false;
+    }
+    let body = strip_log_fragments(line);
+    if NON_CONTROL_PREFIXES
+        .iter()
+        .any(|prefix| body.starts_with(prefix))
+    {
+        return false;
+    }
+    body.starts_with(CONTROL_PREFIX)
+        || CONTROL_TOKENS
+            .iter()
+            .any(|token| holds_whole_token(line, token))
+}
+
+/// Remove the leading fragments from one node log line.
+///
+/// A line can start with a verbosity mark (`[v1] `) or with a
+/// timestamp. Both stand before the source prefix of the line, so the
+/// caller reads the source prefix at the start of the result.
+fn strip_log_fragments(line: &str) -> &str {
+    let mut rest = line.trim_start();
+    loop {
+        if let Some(after) = rest.strip_prefix("[v1] ") {
+            rest = after.trim_start();
+            continue;
+        }
+        match strip_timestamp(rest) {
+            Some(after) => rest = after.trim_start(),
+            None => return rest,
+        }
+    }
+}
+
+/// Remove one leading timestamp word from a log line, or give `None`.
+///
+/// A timestamp word holds a digit, and it holds the characters of a
+/// date or a clock time only. The date form and the clock form of the
+/// Go standard logger stand in two words, so the caller repeats the
+/// call.
+fn strip_timestamp(line: &str) -> Option<&str> {
+    let (word, rest) = line.split_once(' ')?;
+    if !word.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let stamp = word
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '-' | ':' | '.' | '/' | 'T' | 'Z' | '+'));
+    if stamp { Some(rest) } else { None }
+}
+
+/// Report whether one line holds a token with a bound on both sides.
+///
+/// A token inside a longer word names another thing. The bound test
+/// keeps a host name such as a DERP target out of the control set.
+fn holds_whole_token(line: &str, token: &str) -> bool {
+    let mut from = 0;
+    while let Some(at) = line[from..].find(token) {
+        let start = from + at;
+        let end = start + token.len();
+        let open = !line[..start].ends_with(is_token_char);
+        let close = !line[end..].starts_with(is_token_char);
+        if open && close {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Report whether one character belongs to a log token.
+///
+/// The set holds the characters of a word, of a host name, and of a
+/// path, so a token inside one of those keeps its neighbour.
+fn is_token_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/')
 }
 
 /// Add the cause of a failed control dial to a join failure message.
@@ -590,6 +764,18 @@ fn with_failure_cause(message: &str, log: &NodeLog) -> String {
         Some(cause) => cause_text(message, &cause),
         None => message.to_string(),
     }
+}
+
+/// Build the error text of a join that the node itself ended.
+///
+/// The message comes from the node. Its primary form is the error text
+/// of the control server: `RegisterResponse.Error` reaches the caller
+/// through `control/controlclient/direct.go:745` and
+/// `ipn/ipnlocal/local.go:1574`. That text is free, so a control
+/// server can echo the join secret in it. The scrub of the record
+/// therefore runs on the message before the cause joins it.
+fn join_failure_text(message: &str, log: &NodeLog) -> String {
+    with_failure_cause(&log.scrub(message), log)
 }
 
 /// Add the cause from the node log to the message of a join that ran
@@ -672,6 +858,24 @@ fn scrub_auth_keys(text: &str) -> String {
     out
 }
 
+/// Return the JSON string form of one text, without the quotes.
+///
+/// A control server can answer with JSON, and the node then logs the
+/// escaped form of a secret. The escaped form differs from the exact
+/// text when the text holds a quote, a backslash, or a control
+/// character. The scrub of the record removes both forms.
+///
+/// An empty text gives an empty result, and the caller then skips the
+/// second pass.
+fn json_string_body(text: &str) -> String {
+    let quoted = serde_json::to_string(text).unwrap_or_default();
+    quoted
+        .strip_prefix('"')
+        .and_then(|body| body.strip_suffix('"'))
+        .unwrap_or_default()
+        .to_string()
+}
+
 /// Cut a text at a byte limit on a character boundary.
 fn cut_bytes(text: &str, max: usize) -> &str {
     if text.len() <= max {
@@ -717,10 +921,15 @@ fn push_cause(ring: &mut VecDeque<String>, line: String) {
 /// Two threads carry the lines:
 ///
 /// 1. The reader drains the pipe, removes every secret from the line,
-///    and puts the line into a bounded queue. It drops a line when the
-///    queue is full, and counts the drop.
-/// 2. The sink thread takes each line from the queue, puts it into the
-///    rings of the record, and writes it to the tracing sink.
+///    puts the line into the rings of the record, and offers it to a
+///    bounded queue. It drops a line when the queue is full, and
+///    counts the drop.
+/// 2. The sink thread takes each line from the queue and writes it to
+///    the tracing sink.
+///
+/// The rings therefore hold the cause of a failed join even while the
+/// tracing sink takes nothing. A blocked sink cannot delay the cause
+/// past the deadline of the caller.
 ///
 /// The route never blocks the node:
 ///
@@ -798,9 +1007,11 @@ fn attach_log_route(sd: TailscaleHandle, _log: Arc<NodeLog>) {
 
 /// Drain the node log pipe until the write end closes.
 ///
-/// The reader removes every secret from the line, and then hands the
-/// line to the sink thread. A full queue costs the line: the node must
-/// never wait for the tracing sink of the service.
+/// The reader removes every secret from the line, puts the line into
+/// the rings of the record, and then hands the line to the sink
+/// thread. A full queue costs the tracing of the line: the node must
+/// never wait for the tracing sink of the service. The rings still
+/// hold the line.
 #[cfg(unix)]
 fn drain_node_log(
     reader: std::io::PipeReader,
@@ -830,18 +1041,23 @@ fn drain_node_log(
             continue;
         }
         let text = log.scrub(&String::from_utf8_lossy(&line));
+        log.push_rings(&text);
         if sink.try_send(text).is_err() {
             log.note_dropped_line();
         }
     }
 }
 
-/// Write each queued log line into the record and the tracing sink.
+/// Write each queued log line to the tracing sink.
+///
+/// The rings of the record already hold the line: the reader thread
+/// puts it there. This thread therefore carries the tracing call
+/// alone, and a slow sink delays nothing else.
 ///
 /// The thread ends when the reader drops the other end of the queue.
 fn forward_node_log(lines: &std::sync::mpsc::Receiver<String>, log: &NodeLog) {
     while let Ok(line) = lines.recv() {
-        log.record_scrubbed(&line);
+        tracing::debug!(target: "tsnet", "{line}");
     }
     let dropped = log.dropped_lines();
     if dropped > 0 {
@@ -872,6 +1088,11 @@ pub struct TailscaleNode {
     listen_port: Arc<std::sync::Mutex<Option<u16>>>,
 }
 
+/// Configure one new node handle.
+///
+/// Every error path returns without a close. The caller holds the
+/// handle in a [`NodeGuard`], and the guard closes the node on that
+/// path.
 fn setup_node(
     sd: TailscaleHandle,
     state_dir: &std::path::Path,
@@ -903,11 +1124,9 @@ fn setup_node(
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
         })?;
     if unsafe { tailscale_set_dir(sd, c_dir.as_ptr()) } != 0 {
-        let m = errmsg(sd);
-        unsafe { tailscale_close_always(sd) };
         return Err(TransportError::Io {
             context: "set dir".into(),
-            source: std::io::Error::other(m),
+            source: std::io::Error::other(errmsg(sd)),
         });
     }
 
@@ -916,11 +1135,9 @@ fn setup_node(
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
     })?;
     if unsafe { tailscale_set_control_url(sd, c_url.as_ptr()) } != 0 {
-        let m = errmsg(sd);
-        unsafe { tailscale_close_always(sd) };
         return Err(TransportError::Io {
             context: "set URL".into(),
-            source: std::io::Error::other(m),
+            source: std::io::Error::other(errmsg(sd)),
         });
     }
 
@@ -929,16 +1146,55 @@ fn setup_node(
         source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
     })?;
     if unsafe { tailscale_set_hostname(sd, c_host.as_ptr()) } != 0 {
-        let m = errmsg(sd);
-        unsafe { tailscale_close_always(sd) };
         return Err(TransportError::Io {
             context: "set hostname".into(),
-            source: std::io::Error::other(m),
+            source: std::io::Error::other(errmsg(sd)),
         });
     }
 
     unsafe { tailscale_set_ephemeral(sd, 0) };
     Ok(())
+}
+
+/// The owner of one node handle before the node record takes it.
+///
+/// Every setup step after `tailscale_new` can fail. The guard closes
+/// the node on such a path, so no node stays in the table of the Go
+/// package without an owner. The caller disarms the guard with
+/// [`NodeGuard::release`] when [`TailscaleNode`] takes the handle.
+struct NodeGuard {
+    /// The node handle from `tailscale_new`.
+    sd: TailscaleHandle,
+    /// The guard still owns the handle.
+    armed: bool,
+}
+
+impl NodeGuard {
+    /// Take one new node handle from the Go package.
+    fn new() -> Self {
+        // SAFETY: the call takes no argument. It returns a handle of
+        // the node table of the Go package.
+        let sd = unsafe { tailscale_new() };
+        Self { sd, armed: true }
+    }
+
+    /// Give the handle away without a close.
+    fn release(mut self) -> TailscaleHandle {
+        self.armed = false;
+        self.sd
+    }
+}
+
+impl Drop for NodeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        // SAFETY: the handle comes from tailscale_new. The overlay
+        // close takes the node out of the table, so a later close
+        // finds nothing and reports EBADF.
+        unsafe { tailscale_close_always(self.sd) };
+    }
 }
 
 /// Join the tailnet with one node and wait for the result.
@@ -948,28 +1204,31 @@ fn setup_node(
 /// [`NodeLog::abandon_join`]. The handle leaves the record when the
 /// call returns.
 ///
-/// A failed join closes the node and carries the cause of a failed
-/// control dial in the message. A join that another thread gave up
-/// also ends here, with the message of the cancelled call.
+/// A caller that gave the join up before this point leaves the abandon
+/// mark in the record. The handle publication then closes the node,
+/// and this function reports an error without a start.
+///
+/// A failed join leaves the close to the guard of the caller. The
+/// message carries the cause of a failed control dial.
 fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(), TransportError> {
-    log.set_join_handle(sd);
+    if !log.set_join_handle(sd) {
+        return Err(TransportError::Io {
+            context: context.into(),
+            source: std::io::Error::other("the caller gave the join up before it started"),
+        });
+    }
     // SAFETY: the handle comes from tailscale_new, and the node holds
     // its full configuration.
     let rc = unsafe { tailscale_up_tracked(sd) };
+    // The join is over, so no other thread may close through the
+    // record. The guard of the caller closes a failed node.
+    log.take_join_handle();
     if rc != 0 {
-        let message = errmsg(sd);
-        // The join is over. A close from this side is the only close
-        // left, and it runs one time.
-        log.take_join_handle();
-        // SAFETY: the handle comes from tailscale_new. A node that
-        // another thread already closed gives EBADF.
-        unsafe { tailscale_close_always(sd) };
         return Err(TransportError::Io {
             context: context.into(),
-            source: std::io::Error::other(with_failure_cause(&message, log)),
+            source: std::io::Error::other(join_failure_text(&errmsg(sd), log)),
         });
     }
-    log.take_join_handle();
     Ok(())
 }
 
@@ -1003,7 +1262,10 @@ impl TailscaleNode {
         hostname: &str,
         log: Arc<NodeLog>,
     ) -> Result<Self, TransportError> {
-        let sd = unsafe { tailscale_new() };
+        // The guard owns the node until this function returns it. Every
+        // error path below closes the node through the guard.
+        let guard = NodeGuard::new();
+        let sd = guard.sd;
         setup_node(sd, &state_dir, control_url, hostname, &log)?;
 
         let c_key = CString::new(auth_key).map_err(|_| TransportError::Io {
@@ -1011,18 +1273,16 @@ impl TailscaleNode {
             source: std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL"),
         })?;
         if unsafe { tailscale_set_authkey(sd, c_key.as_ptr()) } != 0 {
-            let m = errmsg(sd);
-            unsafe { tailscale_close_always(sd) };
             return Err(TransportError::Io {
                 context: "set key".into(),
-                source: std::io::Error::other(m),
+                source: std::io::Error::other(errmsg(sd)),
             });
         }
 
         up_node(sd, &log, "tailscale up")?;
 
         Ok(Self {
-            sd,
+            sd: guard.release(),
             state_dir,
             persistent_listener: Arc::new(std::sync::Mutex::new(None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
@@ -1061,13 +1321,16 @@ impl TailscaleNode {
         hostname: &str,
         log: Arc<NodeLog>,
     ) -> Result<Self, TransportError> {
-        let sd = unsafe { tailscale_new() };
+        // The guard owns the node until this function returns it. Every
+        // error path below closes the node through the guard.
+        let guard = NodeGuard::new();
+        let sd = guard.sd;
         setup_node(sd, &state_dir, control_url, hostname, &log)?;
 
         up_node(sd, &log, "rejoin")?;
 
         Ok(Self {
-            sd,
+            sd: guard.release(),
             state_dir,
             persistent_listener: Arc::new(std::sync::Mutex::new(None)),
             listen_port: Arc::new(std::sync::Mutex::new(None)),
@@ -1326,8 +1589,8 @@ fn wrap_fd(_fd: c_int) -> Result<tokio::net::TcpStream, TransportError> {
 mod tests {
     use super::{
         CAUSE_BYTES, CAUSE_RING_LINES, LOG_LINE_BYTES, LOG_QUEUE_LINES, LOG_RING_LINES, NodeLog,
-        control_endpoint, log_upload_disabled, peers_from_status, scrub_auth_keys,
-        state_from_status, with_failure_cause,
+        control_endpoint, join_failure_text, json_string_body, log_upload_disabled,
+        peers_from_status, scrub_auth_keys, state_from_status, with_failure_cause,
     };
     use crate::stack::StackState;
 
@@ -1828,6 +2091,181 @@ mod tests {
     #[test]
     fn the_node_log_upload_is_off() {
         assert!(log_upload_disabled(), "no embedded node may upload its log");
+    }
+
+    /// A control name inside a DERP target is no cause of a failed
+    /// join.
+    ///
+    /// The node dials the DERP servers by name. A DERP server named
+    /// after the control client would qualify under an unanchored
+    /// substring test, and the cause would then name the wrong dial.
+    ///
+    /// Falsification: replace the anchored test in
+    /// `names_control_failure` with `line.contains("controlclient")`
+    /// -> the DERP line enters the failure ring and the first
+    /// assertion fails.
+    #[test]
+    fn a_control_name_in_a_derp_target_is_no_cause() {
+        let log = NodeLog::new(TEST_CONTROL_URL);
+        log.record(
+            "derphttp: derp-1 v4: dial tcp controlclient.example:443: \
+             connect: connection refused",
+        );
+        assert!(
+            log.failure_cause().is_none(),
+            "a DERP dial names no join cause: {:?}",
+            log.failure_cause()
+        );
+        log.record("magicsock: dial to controlclient.example: connect: no route to host");
+        assert!(
+            log.failure_cause().is_none(),
+            "a magicsock dial names no join cause: {:?}",
+            log.failure_cause()
+        );
+        // The real line of the control client qualifies.
+        log.record(
+            "control: [v1] TryLogin: fetch control key: Get \
+             \"http://198.51.100.9:8080/key?v=118\": dial tcp 198.51.100.9:8080: \
+             connect: connection refused",
+        );
+        let cause = log.failure_cause().expect("a control failure is a cause");
+        assert!(
+            cause.contains("198.51.100.9:8080"),
+            "the cause must carry the control failure: {cause}"
+        );
+        assert!(
+            !cause.contains("controlclient.example"),
+            "the cause must leave the DERP line out: {cause}"
+        );
+    }
+
+    /// A timestamp before the source prefix keeps the anchor.
+    ///
+    /// The node writes some lines through the standard logger, which
+    /// puts a timestamp first. The anchor reads the source prefix
+    /// after that fragment.
+    #[test]
+    fn a_timestamp_keeps_the_control_anchor() {
+        let log = NodeLog::new(TEST_CONTROL_URL);
+        log.record("2026-09-02T10:11:12Z control: dial tcp 198.51.100.9:8080: connect: refused");
+        assert!(
+            log.failure_cause().is_some(),
+            "a timestamp must not hide the control prefix"
+        );
+        let quiet = NodeLog::new(TEST_CONTROL_URL);
+        quiet.record("2026-09-02T10:11:12Z derp: dial tcp 198.51.100.9:8080: connect: refused");
+        assert!(
+            quiet.failure_cause().is_none(),
+            "a timestamp must not hide the DERP prefix: {:?}",
+            quiet.failure_cause()
+        );
+    }
+
+    /// The primary error of a failed join carries no join secret.
+    ///
+    /// The text comes from the control server. `RegisterResponse.Error`
+    /// reaches the caller through
+    /// `control/controlclient/direct.go:745` and
+    /// `ipn/ipnlocal/local.go:1574`, so the server chooses the words.
+    /// A server can echo the key back, in the plain form or in the
+    /// JSON form.
+    ///
+    /// Falsification: give `join_failure_text` the raw message -> the
+    /// key survives in the error of the caller and the first assertion
+    /// fails.
+    #[test]
+    fn the_join_failure_text_removes_the_secret() {
+        let secret = "aJoinSecretWithAQuote-\"9f8e7d";
+        let escaped = json_string_body(secret);
+        assert_ne!(escaped, secret, "the fixture secret must need an escape");
+        let log = NodeLog::with_secret(TEST_CONTROL_URL, secret);
+        let message = format!(
+            "tsnet.Up: backend: the server refused the key {secret}; \
+             the request held \"{escaped}\""
+        );
+        let text = join_failure_text(&message, &log);
+        assert!(
+            !text.contains(secret),
+            "the error must carry no plain secret: {text}"
+        );
+        assert!(
+            !text.contains(escaped.as_str()),
+            "the error must carry no escaped secret: {text}"
+        );
+        assert!(text.contains("***"), "the scrub must mark it: {text}");
+    }
+
+    /// The ring holds no escaped secret either.
+    ///
+    /// Falsification: drop the JSON pass from `NodeLog::scrub` -> the
+    /// escaped secret reaches the ring and the second assertion fails.
+    #[test]
+    fn the_ring_holds_no_escaped_secret() {
+        let secret = "aJoinSecretWithABackslash-\\9f8e7d";
+        let escaped = json_string_body(secret);
+        assert_ne!(escaped, secret, "the fixture secret must need an escape");
+        let log = NodeLog::with_secret(TEST_CONTROL_URL, secret);
+        log.record(&format!(
+            "control: register body {{\"authkey\":\"{escaped}\"}}"
+        ));
+        let lines = log.recent();
+        assert!(
+            !lines[0].contains(secret),
+            "the ring must hold no plain secret: {lines:?}"
+        );
+        assert!(
+            !lines[0].contains(escaped.as_str()),
+            "the ring must hold no escaped secret: {lines:?}"
+        );
+    }
+
+    /// A blocked log sink does not delay the cause.
+    ///
+    /// The reader thread puts each line into the rings before it
+    /// offers the line to the sink. A caller at its deadline therefore
+    /// reads the cause while the tracing sink still takes nothing.
+    ///
+    /// Falsification: move the `push_rings` call from `drain_node_log`
+    /// into `forward_node_log` -> the full queue drops the cause line
+    /// before any ring sees it, and the cause assertion fails.
+    #[cfg(unix)]
+    #[test]
+    fn a_blocked_sink_does_not_delay_the_cause() {
+        use std::io::Write;
+
+        let log = std::sync::Arc::new(NodeLog::new(TEST_CONTROL_URL));
+        let (reader, mut writer) = std::io::pipe().expect("the pipe must open");
+        // Nothing takes a line from the queue, so the queue fills.
+        let (sender, receiver) = std::sync::mpsc::sync_channel::<String>(LOG_QUEUE_LINES);
+        let reader_log = std::sync::Arc::clone(&log);
+        let thread = std::thread::Builder::new()
+            .name("tsnet-log-test".to_string())
+            .spawn(move || super::drain_node_log(reader, &reader_log, &sender))
+            .expect("the reader thread must start");
+
+        // Fill the queue first. The cause line then finds no place in
+        // it, and only the ring can carry it.
+        for i in 0..(LOG_QUEUE_LINES * 2) {
+            writeln!(writer, "netcheck: probe {i}").expect("the write must reach the reader");
+        }
+        writeln!(writer, "{}", refused_line(39657)).expect("the write must reach the reader");
+        drop(writer);
+        thread.join().expect("the reader thread must end");
+
+        assert!(
+            log.dropped_lines() > 0,
+            "the queue must hold the cap only for this test"
+        );
+        let cause = log
+            .cause()
+            .expect("the ring must hold the cause without the sink");
+        assert!(
+            cause.contains("connection refused"),
+            "the cause must name the connect failure: {cause}"
+        );
+        // The queue stays connected for the whole run, so every drop
+        // comes from a full queue.
+        drop(receiver);
     }
 
     /// The reader drains the pipe while the log sink takes nothing.

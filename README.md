@@ -41,17 +41,16 @@ service sets the Time Machine exclusion attribute automatically.
 
 Each embedded network keeps its own state directory under the data
 directory. The embedded Tailscale node makes its own directory
-private: the mode is 0700, so only the user of the service can read
-it.
+private. The mode is 0700. Only the user of the service can read it.
 
 The node writes its own log ring into that directory. The ring holds a
 bounded amount of text and stays on the device. LoopTier turns the log
 upload off, so no node sends its log to the log service of Tailscale.
 
 The node also sends each log line to the service. The service removes
-the auth key and the join secret from the line, keeps the last lines
-in memory, and writes the line to its own tracing at debug level. It
-writes no node log file of its own.
+the auth key and the join secret from the line. It keeps the last
+lines in memory. It writes the line to its own tracing at debug level.
+It writes no node log file of its own.
 
 A `TS_DEBUG_*` environment variable on the service raises the detail
 of the node log. It is a debugging choice of the operator. The extra
@@ -62,20 +61,20 @@ variable after the debugging session.
 
 The embedded networks send unicast traffic on the local network. macOS holds
 that traffic behind the Local Network permission. macOS gives the permission to
-an application, and the service binary carries no bundle identity of its own. It
+an application. The service binary carries no bundle identity of its own. It
 therefore runs under the permission of the application that starts it.
 
 Start the service in one of these two ways:
 
-1. Run `lptr service run` in Terminal.app. Terminal.app holds the grant, and the
+1. Run `lptr service run` in Terminal.app. Terminal.app holds the grant. The
    service works under it.
 2. Ship the binary inside an application bundle. The bundle declares
-   `NSLocalNetworkUsageDescription` in its `Info.plist`, and macOS then asks the
+   `NSLocalNetworkUsageDescription` in its `Info.plist`. macOS then asks the
    user for the permission.
 
 An ssh session and a launch agent carry no grant. macOS shows no prompt in that
 case. It drops the LAN unicast traffic of the service in silence. The embedded
-network then fails to reach a control server on the local network, and the join
+network then fails to reach a control server on the local network. The join
 reports a dial failure.
 
 ## License

@@ -55,3 +55,8 @@ x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 zbus = { version = "5.19.0", default-features = false, features = ["tokio"] }
+
+# The thread-leak check of the Tailscale tests reads the thread names of
+# the service process. macOS gives them through libproc.
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+libproc = "0.14"

@@ -1125,10 +1125,18 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     // node.
     let join_result = match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
         Ok(Ok(result)) => result,
-        Ok(Err(e)) => Err(lptr_transport::TransportError::Io {
-            context: "join task".into(),
-            source: std::io::Error::other(format!("the join task stopped: {e}")),
-        }),
+        Ok(Err(e)) => {
+            // The blocking task stopped, so nothing owns the node of
+            // the join. Close it through the record.
+            #[cfg(feature = "net-tailscale")]
+            if let Some(log) = node_log.clone() {
+                crate::abandon_tailscale_join(log, &profile_id).await;
+            }
+            Err(lptr_transport::TransportError::Io {
+                context: "join task".into(),
+                source: std::io::Error::other(format!("the join task stopped: {e}")),
+            })
+        }
         Err(_) => {
             let detail = format!(
                 "the network did not answer within {} seconds",
@@ -1144,18 +1152,10 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             };
             // Close the node of the abandoned join. The overlay
             // cancels the join call, so the blocking thread and its
-            // log reader end. The close talks to the Go runtime and
-            // waits for the shutdown, so it runs on a blocking thread
-            // under its own bound.
+            // log reader end.
             #[cfg(feature = "net-tailscale")]
             if let Some(log) = node_log.clone() {
-                let closer = tokio::task::spawn_blocking(move || log.abandon_join());
-                if tokio::time::timeout(crate::NETWORK_ABANDON_DEADLINE, closer)
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("the abandoned join did not close within the deadline");
-                }
+                crate::abandon_tailscale_join(log, &profile_id).await;
             }
             Err(lptr_transport::TransportError::Io {
                 context: "join".into(),

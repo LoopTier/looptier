@@ -69,6 +69,36 @@ pub const NETWORK_ABANDON_DEADLINE: Duration = Duration::from_secs(10);
 /// timeout.
 pub const DIAL_WALK_DEADLINE: Duration = Duration::from_secs(45);
 
+/// Close the node of a Tailscale join that the service gave up.
+///
+/// The join call of the embedded node blocks its thread and offers no
+/// cancel point of its own. The service therefore closes the node
+/// through the shared log record. The close talks to the Go runtime
+/// and waits for the shutdown, so it runs on a blocking thread under
+/// [`NETWORK_ABANDON_DEADLINE`].
+///
+/// A close that finds no node names the profile in a warning. The join
+/// call publishes its node handle inside the call, so a deadline
+/// before that point finds nothing. The record then keeps the abandon
+/// mark, and the join call closes the node itself.
+#[cfg(feature = "net-tailscale")]
+async fn abandon_tailscale_join(log: Arc<lptr_transport::tailscale::NodeLog>, profile_id: &str) {
+    let closer = tokio::task::spawn_blocking(move || log.abandon_join());
+    match tokio::time::timeout(NETWORK_ABANDON_DEADLINE, closer).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => tracing::warn!(
+            "the abandoned join of profile {profile_id} found no node to close; \
+             the join call closes it"
+        ),
+        Ok(Err(e)) => {
+            tracing::warn!("the close of the abandoned join of profile {profile_id} stopped: {e}");
+        }
+        Err(_) => tracing::warn!(
+            "the abandoned join of profile {profile_id} did not close within the deadline"
+        ),
+    }
+}
+
 /// Errors from the daemon startup path.
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonError {
@@ -1042,7 +1072,16 @@ impl Daemon {
                 // of the abandoned rejoin.
                 match tokio::time::timeout(NETWORK_JOIN_DEADLINE, handle).await {
                     Ok(Ok(r)) => r,
-                    Ok(Err(e)) => Err(format!("the join task stopped: {e}")),
+                    Ok(Err(e)) => {
+                        // The blocking task stopped, so nothing owns
+                        // the node of the rejoin. Close it through the
+                        // record.
+                        #[cfg(feature = "net-tailscale")]
+                        if let Some(log) = node_log.clone() {
+                            abandon_tailscale_join(log, &profile.id).await;
+                        }
+                        Err(format!("the join task stopped: {e}"))
+                    }
                     Err(_) => {
                         let detail = format!(
                             "the network did not answer within {} seconds",
@@ -1058,21 +1097,10 @@ impl Daemon {
                         };
                         // Close the node of the abandoned rejoin. The
                         // overlay cancels the rejoin call, so the
-                        // blocking thread and its log reader end. The
-                        // close talks to the Go runtime and waits for
-                        // the shutdown, so it runs on a blocking thread
-                        // under its own bound.
+                        // blocking thread and its log reader end.
                         #[cfg(feature = "net-tailscale")]
                         if let Some(log) = node_log {
-                            let closer = tokio::task::spawn_blocking(move || log.abandon_join());
-                            if tokio::time::timeout(NETWORK_ABANDON_DEADLINE, closer)
-                                .await
-                                .is_err()
-                            {
-                                tracing::warn!(
-                                    "the abandoned rejoin did not close within the deadline"
-                                );
-                            }
+                            abandon_tailscale_join(log, &profile.id).await;
                         }
                         Err(detail)
                     }
