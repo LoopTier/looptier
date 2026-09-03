@@ -23,8 +23,8 @@ cargo nextest run
 
 No shipped build uses `--all-features`. Two features of `lptr-transport` serve
 its tests alone: `tsnet-test-hooks` and `close-test-hooks`. Cargo offers no way
-to keep a feature out of `--all-features`, so that flag puts both test hooks
-into the binary. Build a release artifact with the default features. The
+to keep a feature out of `--all-features`. That flag therefore puts both test
+hooks into the binary. Build a release artifact with the default features. The
 evidence runs use the default features and the feature-off sets.
 
 The integration tests need the headscale test fixture. The tests read the

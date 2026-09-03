@@ -20,8 +20,8 @@
 //!
 //! # The test hooks
 //!
-//! The overlay holds two knobs and four observers for the tests of
-//! this crate. They stand behind the Go build tag
+//! The overlay holds the knobs, the observers, and the counters of
+//! the tests of this crate. They stand behind the Go build tag
 //! `looptier_testhooks`. This script passes the tag when the cargo
 //! feature `tsnet-test-hooks` is on. A build without that feature
 //! links an archive without those symbols.

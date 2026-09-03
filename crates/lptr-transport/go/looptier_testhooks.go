@@ -242,70 +242,337 @@ func TsnetTrackedListenerCount() C.int {
 	return C.int(len(trackedListeners.m))
 }
 
-// connCleanups counts the cleanup of each connection of the overlay.
+// connMarks counts the marks of each connection record of the
+// overlay.
 //
-// The key is the id of the connection record. A test reads the count
-// of one connection, so a connection of another path cannot move that
-// value.
-var connCleanups struct {
+// The key of both maps is the id of the connection record. A test
+// reads the counts of one connection, so a connection of another
+// path cannot move those values.
+var connMarks struct {
 	mu sync.Mutex
-	m  map[uint64]int
+	// cleanups counts the cleanup of one record.
+	cleanups map[uint64]int
+	// copyExits counts the copy goroutines of one record that
+	// finished every step.
+	copyExits map[uint64]int
 }
 
 // noteConnCleanup counts one cleanup of the connection id.
 func noteConnCleanup(id uint64) {
-	connCleanups.mu.Lock()
-	defer connCleanups.mu.Unlock()
-	if connCleanups.m == nil {
-		connCleanups.m = map[uint64]int{}
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	if connMarks.cleanups == nil {
+		connMarks.cleanups = map[uint64]int{}
 	}
-	connCleanups.m[id]++
+	connMarks.cleanups[id]++
+}
+
+// noteCopyExit counts one copy goroutine of the connection id that
+// reached its end.
+func noteCopyExit(id uint64) {
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	if connMarks.copyExits == nil {
+		connMarks.copyExits = map[uint64]int{}
+	}
+	connMarks.copyExits[id]++
 }
 
 // TsnetTestConnCleanups reports the cleanup count of one connection.
 //
-// The cleanup closes the Go end of the socket pair and the accepted
-// connection. It must run one time for one connection. The count is
-// the only evidence of that rule from the other side of the FFI.
+// The cleanup closes the Go end of the socket pair and the connection
+// of the tailnet. It must run one time for one connection. The count
+// is the only evidence of that rule from the other side of the FFI.
 //
 //export TsnetTestConnCleanups
 func TsnetTestConnCleanups(id C.ulonglong) C.int {
-	connCleanups.mu.Lock()
-	defer connCleanups.mu.Unlock()
-	return C.int(connCleanups.m[uint64(id)])
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	return C.int(connMarks.cleanups[uint64(id)])
 }
 
-// pendingTestConn holds the C end of the last connection of a test.
+// TsnetTestConnCopyExits reports the count of copy goroutines of one
+// connection that reached their end.
 //
-// The accept loop closes that end after the send. The hook below
-// keeps it open instead, so the receive of the host program lands on
-// another number.
-var pendingTestConn struct {
-	mu   sync.Mutex
-	fd   C.int
-	held bool
+// One connection carries two copy goroutines. A close on either side
+// must end both of them, so the count must reach two. A goroutine
+// that parks on a read of a closed end leaves the count below that
+// value. No other mark of the overlay names such a goroutine.
+//
+//export TsnetTestConnCopyExits
+func TsnetTestConnCopyExits(id C.ulonglong) C.int {
+	connMarks.mu.Lock()
+	defer connMarks.mu.Unlock()
+	return C.int(connMarks.copyExits[uint64(id)])
+}
+
+// TsnetTrackedConnCount reports the count of connection records of
+// the overlay.
+//
+// A record enters the table in newTrackedConn, and it leaves the
+// table in the cleanup of that record. A count above the value from
+// before a closed connection names a connection without an owner.
+//
+//export TsnetTrackedConnCount
+func TsnetTrackedConnCount() C.int {
+	trackedConns.mu.Lock()
+	defer trackedConns.mu.Unlock()
+	return C.int(len(trackedConns.m))
+}
+
+// lastForwarded holds the record and the descriptor number of the
+// last connection that forwardOne gave to the host program.
+//
+// The forwarding step closes its own copy of that number after the
+// send, so the number is free after the step. A test of a reused
+// number gives the number to a second connection.
+var lastForwarded struct {
+	mu sync.Mutex
+	// id is the record of the connection.
+	id uint64
+	// fd is the number that the step forwarded.
+	fd C.int
+	// set reports that one forwarding step ran.
+	set bool
+}
+
+// noteForwardedConn keeps the record and the descriptor number of one
+// forwarded connection.
+func noteForwardedConn(id uint64, fd C.int) {
+	lastForwarded.mu.Lock()
+	defer lastForwarded.mu.Unlock()
+	lastForwarded.id = id
+	lastForwarded.fd = fd
+	lastForwarded.set = true
+}
+
+// clearForwardedConn takes the mark of the last forwarded connection
+// away.
+//
+// A test export clears the mark before its own forwarding step. The
+// answer of lastForwardedConn then names that step alone, and no
+// earlier connection of the process.
+func clearForwardedConn() {
+	lastForwarded.mu.Lock()
+	defer lastForwarded.mu.Unlock()
+	lastForwarded.set = false
+}
+
+// lastForwardedConn reports the record and the descriptor number of
+// the last forwarded connection.
+//
+// It reports false while no forwarding step ran after the last clear.
+func lastForwardedConn() (uint64, C.int, bool) {
+	lastForwarded.mu.Lock()
+	defer lastForwarded.mu.Unlock()
+	return lastForwarded.id, lastForwarded.fd, lastForwarded.set
+}
+
+// connCleanupHold holds the cleanup of one connection record.
+//
+// The cleanup of a record must find its own record, even after a
+// second connection took the descriptor number of the first one. The
+// close of that number and the start of the cleanup are one event, so
+// a test cannot reach the window between them with a timer. The hold
+// puts the cleanup at that exact point instead.
+type connCleanupHold struct {
+	// id names the record whose cleanup the hold waits for.
+	id uint64
+	// reached closes when the cleanup of that record enters the hold.
+	reached chan struct{}
+	// release closes when the test lets the cleanup go on.
+	release chan struct{}
+	// once keeps the close of release to one call.
+	once sync.Once
+}
+
+// connCleanupHoldBound is the longest time that the hold keeps one
+// cleanup.
+//
+// A test that fails between the arm and the release leaves the
+// cleanup in the hold. The bound gives that goroutine its thread
+// back, so the test binary ends.
+const connCleanupHoldBound = 30 * time.Second
+
+// connCleanupHoldState holds the armed hold of the process.
+var connCleanupHoldState struct {
+	mu sync.Mutex
+	// hold is the hold of the last arm, or nil.
+	hold *connCleanupHold
+	// armed reports that the hold still waits for a cleanup.
+	armed bool
+}
+
+// holdConnCleanup holds the cleanup of the record id until the test
+// releases it.
+//
+// The cleanup goes on at once while no test armed the hold for this
+// record. The first cleanup of that record takes the arm away, so a
+// test that fails after the arm holds no later cleanup.
+func holdConnCleanup(id uint64) {
+	connCleanupHoldState.mu.Lock()
+	h := connCleanupHoldState.hold
+	if !connCleanupHoldState.armed || h == nil || h.id != id {
+		connCleanupHoldState.mu.Unlock()
+		return
+	}
+	connCleanupHoldState.armed = false
+	connCleanupHoldState.mu.Unlock()
+
+	close(h.reached)
+	select {
+	case <-h.release:
+	case <-time.After(connCleanupHoldBound):
+	}
+}
+
+// TsnetConnCleanupHoldArm holds the next cleanup of the record id.
+//
+//export TsnetConnCleanupHoldArm
+func TsnetConnCleanupHoldArm(id C.ulonglong) C.int {
+	connCleanupHoldState.mu.Lock()
+	defer connCleanupHoldState.mu.Unlock()
+	connCleanupHoldState.hold = &connCleanupHold{
+		id:      uint64(id),
+		reached: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	connCleanupHoldState.armed = true
+	return 0
+}
+
+// TsnetConnCleanupHoldWait waits until the cleanup enters the hold.
+//
+// It returns 1 when the cleanup arrived inside boundMs milliseconds,
+// and 0 when it did not.
+//
+//export TsnetConnCleanupHoldWait
+func TsnetConnCleanupHoldWait(boundMs C.int) C.int {
+	connCleanupHoldState.mu.Lock()
+	h := connCleanupHoldState.hold
+	connCleanupHoldState.mu.Unlock()
+	if h == nil {
+		return 0
+	}
+	select {
+	case <-h.reached:
+		return 1
+	case <-time.After(time.Duration(boundMs) * time.Millisecond):
+		return 0
+	}
+}
+
+// TsnetConnCleanupHoldRelease lets the held cleanup go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetConnCleanupHoldRelease
+func TsnetConnCleanupHoldRelease() C.int {
+	connCleanupHoldState.mu.Lock()
+	h := connCleanupHoldState.hold
+	connCleanupHoldState.hold = nil
+	connCleanupHoldState.armed = false
+	connCleanupHoldState.mu.Unlock()
+	if h == nil {
+		return C.EBADF
+	}
+	h.once.Do(func() { close(h.release) })
+	return 0
 }
 
 // testReuseTries bounds the search for the free descriptor number.
 const testReuseTries = 64
 
-// TsnetTestTrackedConn builds one connection of the accept path and
-// sends it through the listener ld.
+// newTestConnPair makes one socket pair that stands for a connection
+// of the tailnet.
 //
-// The function mirrors the accept loop with one difference: it keeps
-// the C end of the connection open. The receive of the host program
-// therefore lands on another number. The upstream table cannot hold
-// that order.
+// The near end becomes the net.Conn of a record of the overlay. The
+// far end goes to the caller: a read of that end reports the close of
+// the connection, and a write of it reaches the copy goroutine.
+func newTestConnPair() (net.Conn, C.int, error) {
+	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, -1, err
+	}
+	// FileConn duplicates the descriptor, so the file closes here.
+	file := os.NewFile(uintptr(fds[0]), "looptier-test-conn")
+	netConn, err := net.FileConn(file)
+	file.Close()
+	if err != nil {
+		syscall.Close(fds[1])
+		return nil, -1, err
+	}
+	return netConn, C.int(fds[1]), nil
+}
+
+// holdNumber holds every free number below number, so the next socket
+// of the process takes number itself.
+//
+// The kernel gives the lowest free number to a new socket. The
+// function therefore duplicates one anchor socket until the duplicate
+// lands on number. It closes that duplicate, and it gives the lower
+// duplicates back to the caller. The caller closes them after its own
+// socket call.
+//
+// The number must be free at the call. It is free, and it is the
+// lowest free number, when the function reports true.
+func holdNumber(number C.int) ([]int, bool) {
+	anchor, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, false
+	}
+	if C.int(anchor) == number {
+		// The anchor took the number itself. Its duplicate takes
+		// another number, and the close then frees the number again.
+		dup, dupErr := dupCloseOnExec(anchor)
+		syscall.Close(anchor)
+		if dupErr != nil {
+			return nil, false
+		}
+		anchor = dup
+	}
+	defer syscall.Close(anchor)
+
+	var spare []int
+	for i := 0; i < testReuseTries; i++ {
+		got, err := dupCloseOnExec(anchor)
+		if err != nil {
+			return spare, false
+		}
+		if C.int(got) == number {
+			syscall.Close(got)
+			return spare, true
+		}
+		spare = append(spare, got)
+	}
+	return spare, false
+}
+
+// closeAll closes every descriptor of fds.
+func closeAll(fds []int) {
+	for _, fd := range fds {
+		syscall.Close(fd)
+	}
+}
+
+// TsnetTestTrackedConn builds one connection of the accept path and
+// forwards it through the listener ld.
+//
+// The function calls forwardOne, the forwarding step of the accept
+// loop. That step builds the record of the connection, sends the C
+// end of its socket pair, and closes its own copy of that number. A
+// change of the step therefore reaches every test of this export.
 //
 // A socket pair stands for the connection of the tailnet. The
 // function gives the far end of that pair to the caller. A read of
-// that end reports the close of the connection. The caller closes it.
+// that end reports the close of the connection, and a write of it
+// reaches the copy goroutine. The caller closes it.
 //
 // The function writes the id of the connection record into idOut. The
-// caller reads the cleanup count of that id.
+// caller reads the marks of that id.
 //
 // It returns 0 on success, EBADF for an unknown listener, and -1 for
-// a failed pair or a failed send.
+// a failed pair or a failed forward.
 //
 //export TsnetTestTrackedConn
 func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
@@ -315,113 +582,170 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 	if l == nil {
 		return C.EBADF
 	}
-
-	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
+	netConn, peer, err := newTestConnPair()
 	if err != nil {
 		return -1
 	}
-	// FileConn duplicates the descriptor, so the file closes here.
-	file := os.NewFile(uintptr(fds[0]), "looptier-test-conn")
-	netConn, err := net.FileConn(file)
-	file.Close()
-	if err != nil {
-		syscall.Close(fds[1])
+	clearForwardedConn()
+	if err := forwardOne(l, netConn); err != nil {
+		syscall.Close(int(peer))
 		return -1
 	}
-
-	var connFd C.int
-	c, err := newTrackedConn(netConn, &connFd)
-	if err != nil {
-		netConn.Close()
-		syscall.Close(fds[1])
+	id, _, ok := lastForwardedConn()
+	if !ok {
+		syscall.Close(int(peer))
 		return -1
 	}
-	if !sendConnFd(l, connFd) {
-		syscall.Close(int(connFd))
-		netConn.Close()
-		syscall.Close(fds[1])
-		return -1
-	}
-
-	pendingTestConn.mu.Lock()
-	pendingTestConn.fd = connFd
-	pendingTestConn.held = true
-	pendingTestConn.mu.Unlock()
-
-	*peerOut = C.int(fds[1])
-	*idOut = C.ulonglong(c.id)
+	*peerOut = peer
+	*idOut = C.ulonglong(id)
 	return 0
 }
 
-// TsnetTestReuseConnNumber closes the C end of the last test
-// connection and gives the free number to a second connection.
+// TsnetTestReuseConnNumber gives the number of the last forwarded
+// connection to a second forwarded connection.
 //
-// The step mirrors the fault of the upstream table. The sender closes
-// the number after the send, and a later connection takes it. The two
-// connections then carry the same number.
+// The forwarding step closes its own copy of the number after the
+// send, so a later socket pair can take that number. This function
+// mirrors that order: it holds every lower number, so the socket pair
+// of the second connection takes the number of the first one. The two
+// connections then carry the same number, and the record of the first
+// one must stay its own.
 //
-// The kernel gives the lowest free number. The function therefore
-// holds every lower number while it makes the second connection. It
-// gives the C end of that connection to the caller, and the caller
-// closes it.
+// The function writes the far end of the second connection into
+// peerOut, and its record id into idOut. The caller closes the far
+// end.
 //
-// It returns 0 on success, EBADF without a pending connection, and -1
-// when the second connection took another number.
+// It returns 0 on success, EBADF for an unknown listener or without a
+// forwarded connection, and -1 for a failed step. It also returns -1
+// when the second connection took another number: the test then fails
+// on the number, and it reports the state of the process.
 //
 //export TsnetTestReuseConnNumber
-func TsnetTestReuseConnNumber(fdOut *C.int) C.int {
-	pendingTestConn.mu.Lock()
-	number := pendingTestConn.fd
-	held := pendingTestConn.held
-	pendingTestConn.held = false
-	pendingTestConn.mu.Unlock()
-	if !held {
+func TsnetTestReuseConnNumber(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
+	trackedListeners.mu.Lock()
+	l := trackedListeners.m[ld]
+	trackedListeners.mu.Unlock()
+	if l == nil {
 		return C.EBADF
 	}
-
-	// The probe below duplicates this socket. The anchor opens before
-	// the close, so it cannot take the number of the connection.
-	anchor, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	_, number, ok := lastForwardedConn()
+	if !ok {
+		return C.EBADF
+	}
+	// The pair of the second connection opens first. Its own
+	// descriptors would otherwise take the free number.
+	netConn, peer, err := newTestConnPair()
 	if err != nil {
 		return -1
 	}
-	defer syscall.Close(anchor)
-
-	// The sender closes its end, exactly as the accept loop does.
-	syscall.Close(int(number))
-
-	var spare []int
-	defer func() {
-		for _, fd := range spare {
-			syscall.Close(fd)
-		}
-	}()
-	for i := 0; i < testReuseTries; i++ {
-		got, err := dupCloseOnExec(anchor)
-		if err != nil {
-			return -1
-		}
-		if C.int(got) != number {
-			spare = append(spare, got)
-			continue
-		}
-		// The number is free again, and it is the lowest free number.
-		syscall.Close(got)
-		_, conn := net.Pipe()
-		var connFd C.int
-		if _, err := newTrackedConn(conn, &connFd); err != nil {
-			conn.Close()
-			return -1
-		}
-		if connFd != number {
-			// Another thread took the number between the two calls.
-			syscall.Close(int(connFd))
-			return -1
-		}
-		*fdOut = connFd
-		return 0
+	spare, held := holdNumber(number)
+	defer closeAll(spare)
+	if !held {
+		netConn.Close()
+		syscall.Close(int(peer))
+		return -1
 	}
-	return -1
+	clearForwardedConn()
+	if err := forwardOne(l, netConn); err != nil {
+		syscall.Close(int(peer))
+		return -1
+	}
+	id, got, ok := lastForwardedConn()
+	if !ok || got != number {
+		// Another thread took the number between the two calls.
+		syscall.Close(int(peer))
+		return -1
+	}
+	*peerOut = peer
+	*idOut = C.ulonglong(id)
+	return 0
+}
+
+// TsnetTestDialConn builds one connection of the dial path.
+//
+// The function calls trackDialedConn, the connection step of
+// TsnetDialTimeout. A socket pair stands for the connection of the
+// tailnet, so the call needs no control server and no tailnet. A
+// change of the step therefore reaches every test of this export.
+//
+// The C end of the connection goes to the caller, exactly as it goes
+// to the host program after a dial. The caller owns that number. The
+// far end of the stand-in pair goes to the caller as well.
+//
+// It returns 0 on success and -1 for a failed pair or a failed step.
+//
+//export TsnetTestDialConn
+func TsnetTestDialConn(peerOut *C.int, connOut *C.int, idOut *C.ulonglong) C.int {
+	netConn, peer, err := newTestConnPair()
+	if err != nil {
+		return -1
+	}
+	var connFd C.int
+	id, err := trackDialedConn(netConn, &connFd)
+	if err != nil {
+		syscall.Close(int(peer))
+		return -1
+	}
+	*peerOut = peer
+	*connOut = connFd
+	*idOut = C.ulonglong(id)
+	return 0
+}
+
+// TsnetTestReuseDialConn gives the number of one dialed connection to
+// a second dialed connection.
+//
+// The host program owns the number of a dialed connection, and it
+// closes that number at the end of the connection. A second dial can
+// then take the free number. The upstream record carries that number
+// as its key, so the second record hides the first one.
+//
+// The caller gives the number away with the call: the function closes
+// it. The function then holds every lower number, so the socket pair
+// of the second connection takes the number itself.
+//
+// The caller owns the C end and the far end of the second connection,
+// and it closes both.
+//
+// It returns 0 on success and -1 for a failed pair or a failed step.
+// It also returns -1 when the second connection took another number:
+// the test then fails on the number, and it reports the state of the
+// process.
+//
+//export TsnetTestReuseDialConn
+func TsnetTestReuseDialConn(number C.int, peerOut *C.int, connOut *C.int, idOut *C.ulonglong) C.int {
+	// The pair of the second connection opens first. Its own
+	// descriptors would otherwise take the free number.
+	netConn, peer, err := newTestConnPair()
+	if err != nil {
+		return -1
+	}
+	// The caller holds the number until this point, so no other
+	// socket of the process can take it before the search below.
+	syscall.Close(int(number))
+	spare, held := holdNumber(number)
+	defer closeAll(spare)
+	if !held {
+		netConn.Close()
+		syscall.Close(int(peer))
+		return -1
+	}
+	var connFd C.int
+	id, err := trackDialedConn(netConn, &connFd)
+	if err != nil {
+		syscall.Close(int(peer))
+		return -1
+	}
+	if connFd != number {
+		// Another thread took the number between the two calls.
+		syscall.Close(int(connFd))
+		syscall.Close(int(peer))
+		return -1
+	}
+	*peerOut = peer
+	*connOut = connFd
+	*idOut = C.ulonglong(id)
+	return 0
 }
 
 // lastUpCode holds the return code of the last join call that

@@ -7,9 +7,14 @@
 //! cannot reach it. A socket that takes the free number cannot reach
 //! it either.
 //!
-//! The overlay also owns each accepted connection. The record of a
-//! connection carries its own id. A socket pair that takes the free
-//! descriptor number therefore keeps its own record.
+//! The overlay also owns each connection of a node, on the accept
+//! path and on the dial path. The record of a connection carries its
+//! own id. A socket pair that takes the free descriptor number
+//! therefore keeps its own record.
+//!
+//! The Go end of a connection is a socket of the Go runtime. A close
+//! of one side therefore ends both copy goroutines, and neither side
+//! must act first.
 //!
 //! The listener cache of the node carries a closed state. A listen
 //! after the close of the node therefore builds no listener.
@@ -21,9 +26,11 @@
 
 use lptr_transport::stack::NetworkStack;
 use lptr_transport::tailscale::{
-    TailscaleNode, accept_test_conn, arm_accept_hold, close_test_listener, open_test_conn,
-    open_test_listener, release_held_accept, reuse_test_conn_number, send_test_conn,
-    test_conn_cleanups, tracked_listeners, use_test_listen_records, wait_for_held_accept,
+    TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold, close_test_listener,
+    open_test_conn, open_test_dial_conn, open_test_listener, release_held_accept,
+    release_held_conn_cleanup, reuse_test_conn_number, reuse_test_dial_number, send_test_conn,
+    test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
+    use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -309,15 +316,15 @@ fn wait_for_accept(handle: std::thread::JoinHandle<Result<i32, i32>>) -> Result<
 
 /// The overlay closes one accepted connection one time.
 ///
-/// The accept loop sends the descriptor of a connection, and it then
-/// closes its own copy of that number. A later socket pair can take
-/// the free number. The record of the first connection must stay its
-/// own. Its cleanup must still close the Go end and the connection of
-/// the tailnet.
+/// The forwarding step of the accept loop sends the descriptor of a
+/// connection, and it then closes its own copy of that number. A
+/// later socket pair can take the free number. The record of the
+/// first connection must stay its own. Its cleanup must still close
+/// the Go end and the connection of the tailnet.
 ///
-/// The test receives the descriptor before the sender closes its own
-/// copy, so the two numbers differ. A second connection then takes
-/// the free number.
+/// The second connection enters the overlay before this side closes
+/// the first one. The cleanup of the first record therefore runs
+/// against a table that already holds the second record.
 ///
 /// Falsification: key the record of `newTrackedConn` in
 /// `go/looptier_listener.go` by the C-side number again. Let the
@@ -327,42 +334,262 @@ fn wait_for_accept(handle: std::thread::JoinHandle<Result<i32, i32>>) -> Result<
 #[test]
 fn a_reused_connection_number_leaves_the_first_connection_alone() {
     let ld = open_test_listener().expect("the listener record must open");
-    let conn = open_test_conn(ld).expect("the connection of the test must open");
+    let first = open_test_conn(ld).expect("the connection of the test must open");
     assert_eq!(
-        test_conn_cleanups(conn.id),
+        test_conn_cleanups(first.id),
         0,
         "the new connection must carry no cleanup"
     );
 
-    // The sender still holds its own copy of the number, so the
-    // receive lands on another number.
-    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
-    let reused = reuse_test_conn_number().expect("a second connection must take the free number");
+    // The forwarding step closed its own copy of the number, so a
+    // second connection can take it. Both records then live.
+    let second = reuse_test_conn_number(ld).expect("a second connection must take the free number");
     assert_ne!(
-        stream, reused,
-        "the receive of this side must land on another number"
+        first.id, second.id,
+        "the two connections must carry two records"
+    );
+    assert_eq!(
+        test_conn_cleanups(first.id),
+        0,
+        "the second connection must clean no other record"
     );
 
-    // This side closes the connection. The Go end of the first record
-    // then reaches its end of file.
+    // This side takes the first connection and closes it. The Go end
+    // of the first record then reaches its end of file.
+    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
     close_fd(stream);
     assert!(
-        wait_until(CLEANUP_WAIT, || test_conn_cleanups(conn.id) >= 1),
+        wait_until(CLEANUP_WAIT, || test_conn_cleanups(first.id) >= 1),
         "the first connection must clean its own record up"
     );
     assert!(
-        wait_for_eof(conn.peer_fd, EOF_WAIT),
+        wait_for_eof(first.peer_fd, EOF_WAIT),
         "the cleanup must close the connection of the tailnet"
     );
     std::thread::sleep(SETTLE);
+    assert_eq!(
+        test_conn_cleanups(first.id),
+        1,
+        "the cleanup of one connection must run one time"
+    );
+    assert_eq!(
+        test_conn_cleanups(second.id),
+        0,
+        "the cleanup of the first connection must leave the second record alone"
+    );
+
+    close_fd(first.peer_fd);
+    close_fd(second.peer_fd);
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    close_fd(ld);
+}
+
+/// The overlay closes one dialed connection one time.
+///
+/// This side owns the descriptor number of a dialed connection, and
+/// it closes that number at the end of the connection. A second dial
+/// can take the free number before the cleanup of the first record
+/// runs. That record must stay its own, and its cleanup must still
+/// close the Go end and the connection of the tailnet.
+///
+/// The test holds the cleanup of the first record at its entry. The
+/// second dial then lands inside the window of the fault. The
+/// placeholder takes the number in the same step as the close, so no
+/// other thread can take the number first.
+///
+/// Falsification: give the dialed connection the upstream record
+/// again. Call `newConn` from `trackDialedConn` in
+/// `go/looptier_dial.go`. The overlay then holds no record of the
+/// connection, and the cleanup of the first record reaches no hold.
+#[test]
+fn a_reused_dial_number_leaves_the_first_connection_alone() {
+    let first = open_test_dial_conn().expect("the dialed connection must open");
+    assert_eq!(
+        test_conn_cleanups(first.id),
+        0,
+        "the new connection must carry no cleanup"
+    );
+    arm_conn_cleanup_hold(first.id);
+
+    // This side closes the number of the dial. The placeholder takes
+    // the number in the same step, so the second dial finds it free.
+    let (placeholder, placeholder_peer) = socket_pair();
+    // SAFETY: both descriptors are open. The call closes the
+    // descriptor of the connection and installs the placeholder at
+    // that number.
+    let placed = unsafe { libc::dup2(placeholder, first.host_fd) };
+    assert_eq!(
+        placed, first.host_fd,
+        "the placeholder must take the number of the dial"
+    );
+    close_fd(placeholder);
+    close_fd(placeholder_peer);
+    assert!(
+        wait_for_held_conn_cleanup(HOLD_WAIT),
+        "the cleanup of the first connection must reach the hold"
+    );
+
+    // The second dial takes the number of the first one.
+    let second =
+        reuse_test_dial_number(first.host_fd).expect("a second dial must take the free number");
+    assert_ne!(
+        first.id, second.id,
+        "the two connections must carry two records"
+    );
+    assert_eq!(
+        test_conn_cleanups(first.id),
+        0,
+        "the held cleanup must wait for the release"
+    );
+
+    release_held_conn_cleanup();
+    assert!(
+        wait_until(CLEANUP_WAIT, || test_conn_cleanups(first.id) >= 1),
+        "the first connection must clean its own record up"
+    );
+    assert!(
+        wait_for_eof(first.peer_fd, EOF_WAIT),
+        "the cleanup must close the connection of the tailnet"
+    );
+    std::thread::sleep(SETTLE);
+    assert_eq!(
+        test_conn_cleanups(first.id),
+        1,
+        "the cleanup of one connection must run one time"
+    );
+    assert_eq!(
+        test_conn_cleanups(second.id),
+        0,
+        "the cleanup of the first connection must leave the second record alone"
+    );
+
+    close_fd(first.peer_fd);
+    close_fd(second.peer_fd);
+    close_fd(second.host_fd);
+}
+
+/// A close of this side ends both copy goroutines of a connection.
+///
+/// The forwarding step of the accept loop builds one record for each
+/// connection. The record enters the table of the overlay, and the
+/// cleanup takes it out. The step also closes its own copy of the
+/// descriptor, so this side holds the only copy after the accept. A
+/// close of that copy must end both copy goroutines, and the cleanup
+/// must run one time.
+///
+/// Falsification: build the connection in `forwardOne` of
+/// `go/looptier_listener.go` with the upstream `newConn` again. The
+/// record then stands in the upstream connection table. The overlay
+/// forwards no record, so the export of the test reports its failure
+/// and the connection never opens.
+#[test]
+fn a_host_first_close_ends_both_copies_of_a_connection() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let baseline = tracked_conns();
+    let conn = open_test_conn(ld).expect("the connection of the test must open");
+    assert_eq!(
+        tracked_conns(),
+        baseline + 1,
+        "the forwarded connection must enter the table of the overlay"
+    );
+
+    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+    set_nonblocking(stream);
+    write_mark(conn.peer_fd);
+    assert_eq!(
+        read_within(stream, READ_WAIT),
+        MARK,
+        "the connection must carry the bytes of the tailnet"
+    );
+
+    // This side closes first. It holds the only copy of the
+    // descriptor, so the Go end reaches its end of file.
+    close_fd(stream);
+    assert!(
+        wait_until(CLEANUP_WAIT, || test_conn_copy_exits(conn.id) == 2),
+        "both copy goroutines must end after the close of this side"
+    );
     assert_eq!(
         test_conn_cleanups(conn.id),
         1,
         "the cleanup of one connection must run one time"
     );
+    assert!(
+        wait_for_eof(conn.peer_fd, EOF_WAIT),
+        "the cleanup must close the connection of the tailnet"
+    );
+    assert_eq!(
+        tracked_conns(),
+        baseline,
+        "the cleanup must take the record out of the table"
+    );
 
     close_fd(conn.peer_fd);
-    close_fd(reused);
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    close_fd(ld);
+}
+
+/// A close from the tailnet ends both copy goroutines of a
+/// connection.
+///
+/// The far end of the connection stands for the tailnet. A close of
+/// that end must reach this side without a step of this side. The
+/// forward copy ends, the cleanup runs, and this side reads the end
+/// of file. The reverse copy stands in a read of the Go end at that
+/// point, and the close of that end must end it as well.
+///
+/// The round trip below puts the reverse copy inside that read. The
+/// copy carries one mark of this side, and it then waits for the next
+/// bytes. The close of the tailnet arrives against that wait.
+///
+/// Falsification: give the record a blocking `*os.File` Go end again
+/// in `newTrackedConn` of `go/looptier_listener.go`, with the two
+/// `syscall.Shutdown` calls on `goEnd.Fd()`. The close of that file
+/// leaves the parked read of the reverse copy alone. The copy exit
+/// count then stays at one, and the wait below fails at its bound.
+#[test]
+fn a_tailnet_first_close_ends_both_copies_of_a_connection() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let conn = open_test_conn(ld).expect("the connection of the test must open");
+    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+    set_nonblocking(conn.peer_fd);
+
+    // The mark of this side reaches the tailnet through the reverse
+    // copy. That copy then stands in its next read of the Go end.
+    write_mark(stream);
+    assert_eq!(
+        read_within(conn.peer_fd, READ_WAIT),
+        MARK,
+        "the connection must carry the bytes of this side"
+    );
+    std::thread::sleep(SETTLE);
+
+    // The tailnet closes first. This side holds its descriptor for
+    // the whole test.
+    close_fd(conn.peer_fd);
+    assert!(
+        wait_until(CLEANUP_WAIT, || test_conn_copy_exits(conn.id) == 2),
+        "both copy goroutines must end after the close of the tailnet"
+    );
+    assert_eq!(
+        test_conn_cleanups(conn.id),
+        1,
+        "the cleanup of one connection must run one time"
+    );
+    assert!(
+        wait_for_eof(stream, EOF_WAIT),
+        "this side must read the end of file of the connection"
+    );
+
+    close_fd(stream);
     assert_eq!(
         close_test_listener(ld),
         0,

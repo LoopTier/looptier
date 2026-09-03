@@ -24,21 +24,25 @@
 // down first. A parked accept call and a blocked send call then both
 // return.
 //
-// The file also owns the connections of the accept path. The upstream
+// The file also owns the connections of the node. The upstream
 // newConn keys its record by the descriptor number that it gives to
-// the host program. The accept loop closes that number after the
-// send, so the number is free. A later socket pair can take it, and
-// the second record then hides the first one. The cleanup of the
-// first connection finds the second record. It closes neither the Go
-// end nor the accepted connection.
+// the host program. Each path frees that number again. The accept
+// loop closes its own copy after the send. The host program closes
+// the number of a dialed connection at the end of that connection. A
+// later socket pair can take the free number, and the second record
+// then hides the first one. The cleanup of the first connection finds
+// the second record. It closes neither the Go end nor the connection.
 //
 // The record of this file carries its own id instead. A counter gives
 // the id, so no later connection can take it. The cleanup runs one
-// time for one record, from the goroutine that ends first.
+// time for one record, from the goroutine that ends first. Both paths
+// of the node build such a record: the accept path in forwardOne, and
+// the dial path in trackDialedConn.
 //
-// The dial path keeps the upstream record. The host program owns the
-// descriptor number of a dialed connection for the life of that
-// connection. That number therefore names one record only.
+// The Go end of one connection is a net.Conn of the runtime. A close
+// of that end cancels a parked read of the copy goroutines. The
+// half-close of one direction also names the socket, not the
+// descriptor number of the moment.
 //
 // The submodule points at the upstream commit, so this package adds
 // these functions here instead. The file declares package main, the
@@ -53,7 +57,8 @@
 // The connection record of this file stays out of the upstream
 // connection table in the same way. No exported function of the
 // upstream file reads that table: the upstream cleanup of newConn is
-// its only reader.
+// its only reader. The upstream TsnetGetRemoteAddr reads the listener
+// tables alone.
 package main
 
 //#include "errno.h"
@@ -224,9 +229,11 @@ type trackedConn struct {
 	// id is the key of the record in the table.
 	id uint64
 	// goEnd is the Go end of the socket pair of the connection. The
-	// two copy goroutines work on it.
-	goEnd *os.File
-	// netConn is the accepted connection of the tailnet.
+	// two copy goroutines work on it. The runtime holds the
+	// descriptor, so a close of this end cancels a parked read of
+	// either goroutine.
+	goEnd *net.UnixConn
+	// netConn is the connection of the tailnet.
 	netConn net.Conn
 	// once keeps the cleanup of this record to one run.
 	once sync.Once
@@ -243,7 +250,7 @@ var trackedConns struct {
 	m    map[uint64]*trackedConn
 }
 
-// newTrackedConn makes the socket pair of one accepted connection.
+// newTrackedConn makes the socket pair of one connection of the node.
 //
 // The function mirrors the upstream newConn. It makes a socket pair
 // and starts two goroutines. One goroutine copies the bytes of the
@@ -251,19 +258,43 @@ var trackedConns struct {
 // Go end into the connection. The goroutine that ends first cleans
 // the record up.
 //
-// The caller gives the C end of the pair to the host program. It then
-// closes its own copy of that number. A later socket pair can take
-// the free number. Such a socket reaches no record of this file.
+// The Go end of the pair becomes a net.Conn of the runtime. The
+// runtime then owns that descriptor for the life of the record. Two
+// properties follow. A close of the Go end cancels the parked read of
+// the other goroutine, so a close on one side ends both directions. A
+// half-close names the socket of the runtime, so no reused number can
+// receive it.
+//
+// The caller gives the C end of the pair to the host program. The
+// accept path sends that number and closes its own copy. The dial
+// path hands the number to the caller of the dial. A later socket
+// pair can take the free number of either path. Such a socket reaches
+// no record of this file.
 //
 // It returns the record and nil on success, and it writes the C end
-// of the pair into connOut. It returns nil and the error of the
-// socket pair on a failure. The caller closes netConn on that path.
+// of the pair into connOut. It returns nil and the error of the failed
+// step otherwise. The caller closes netConn on that path.
 func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 	fds, err := syscall.Socketpair(syscall.AF_LOCAL, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, err
 	}
-	goEnd := os.NewFile(uintptr(fds[1]), "looptier-conn")
+	// FileConn duplicates the descriptor and gives the duplicate to
+	// the poller of the runtime. The file therefore closes here, and
+	// the record holds the duplicate alone.
+	file := os.NewFile(uintptr(fds[1]), "looptier-conn")
+	end, err := net.FileConn(file)
+	file.Close()
+	if err != nil {
+		syscall.Close(fds[0])
+		return nil, err
+	}
+	goEnd, ok := end.(*net.UnixConn)
+	if !ok {
+		end.Close()
+		syscall.Close(fds[0])
+		return nil, fmt.Errorf("looptier: the Go end is a %T, want a *net.UnixConn", end)
+	}
 
 	trackedConns.mu.Lock()
 	if trackedConns.m == nil {
@@ -275,19 +306,24 @@ func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 	trackedConns.mu.Unlock()
 
 	go func() {
+		// The note stands after the cleanup, so its count names a
+		// goroutine that finished every step.
+		defer noteCopyExit(c.id)
 		defer c.cleanup()
 		var b [connCopyBuffer]byte
 		io.CopyBuffer(goEnd, netConn, b[:])
-		syscall.Shutdown(int(goEnd.Fd()), syscall.SHUT_WR)
+		// The host program reads the end of file on its own end.
+		goEnd.CloseWrite()
 		if cr, ok := netConn.(interface{ CloseRead() error }); ok {
 			cr.CloseRead()
 		}
 	}()
 	go func() {
+		defer noteCopyExit(c.id)
 		defer c.cleanup()
 		var b [connCopyBuffer]byte
 		io.CopyBuffer(netConn, goEnd, b[:])
-		syscall.Shutdown(int(goEnd.Fd()), syscall.SHUT_RD)
+		goEnd.CloseRead()
 		if cw, ok := netConn.(interface{ CloseWrite() error }); ok {
 			cw.CloseWrite()
 		}
@@ -299,12 +335,19 @@ func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 
 // cleanup closes the Go end and the connection one time.
 //
-// Both copy goroutines call it, and the first call does the work. The
-// record leaves the table in that call. The id of the record names
-// it, so a connection with the same descriptor number keeps its own
-// record.
+// Both copy goroutines call it, and the first call does the work. A
+// failed send calls it as well. The record leaves the table in that
+// call. The id of the record names it, so a connection with the same
+// descriptor number keeps its own record.
+//
+// The close of the Go end ends the other copy goroutine: the runtime
+// cancels the parked read of that goroutine.
 func (c *trackedConn) cleanup() {
 	c.once.Do(func() {
+		// The test build holds the cleanup here, in front of the
+		// table. A test of a reused descriptor number then puts the
+		// second record in place first.
+		holdConnCleanup(c.id)
 		trackedConns.mu.Lock()
 		delete(trackedConns.m, c.id)
 		trackedConns.mu.Unlock()
@@ -312,6 +355,49 @@ func (c *trackedConn) cleanup() {
 		c.netConn.Close()
 		noteConnCleanup(c.id)
 	})
+}
+
+// errSendRefused names a connection that never reached the host
+// program.
+var errSendRefused = errors.New("the host program took no connection of the listener")
+
+// forwardOne gives one connection of the listener to the host
+// program.
+//
+// The function is the whole forwarding step of the accept path. It
+// builds the record of the connection, it sends the C end of the
+// socket pair through the socket pair of the listener, and it then
+// closes its own copy of that number. The receiver holds its own copy
+// after the send.
+//
+// One record covers every close. A failed socket pair leaves the
+// close of netConn to this function. A failed send leaves it to the
+// cleanup of the record, so the Go end and the connection each close
+// one time.
+//
+// The accept loop calls it for each connection. A test drives the
+// same step through a test export, so a change of this step reaches
+// that test.
+//
+// It returns nil when the connection reached the host program.
+func forwardOne(l *trackedListener, netConn net.Conn) error {
+	var connFd C.int
+	c, err := newTrackedConn(netConn, &connFd)
+	if err != nil {
+		netConn.Close()
+		return err
+	}
+	noteForwardedConn(c.id, connFd)
+	// The receiver owns its own copy of the descriptor after the
+	// send. This side closes its copy on both paths.
+	defer syscall.Close(int(connFd))
+	if !sendConnFd(l, connFd) {
+		// The descriptor never left this side, so the host program
+		// cannot serve the connection.
+		c.cleanup()
+		return errSendRefused
+	}
+	return nil
 }
 
 // forwardAccepts takes each connection of the listener and sends its
@@ -328,20 +414,9 @@ func forwardAccepts(ld C.int, l *trackedListener) {
 		if err != nil {
 			return
 		}
-		var connFd C.int
-		if _, err := newTrackedConn(netConn, &connFd); err != nil {
-			l.logf("looptier.accept: newTrackedConn: %v", err)
-			netConn.Close()
-			continue
+		if err := forwardOne(l, netConn); err != nil {
+			l.logf("looptier.accept: forward: %v", err)
 		}
-		if !sendConnFd(l, connFd) {
-			// The descriptor never left this side, so the host
-			// program cannot serve the connection.
-			netConn.Close()
-		}
-		// The receiver owns its own copy of the descriptor now. This
-		// side closes its copy on both paths.
-		syscall.Close(int(connFd))
 	}
 }
 

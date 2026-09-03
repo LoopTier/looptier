@@ -9,6 +9,15 @@
 // of lptr-transport stages the submodule source and this file into one
 // directory under OUT_DIR and builds the archive from there.
 //
+// The dial of this file also owns its connection. The upstream newConn
+// keys the record of a connection by the descriptor number of the host
+// program. The host program closes that number at the end of the
+// connection, and a second dial can then take the number before the
+// upstream cleanup of the first record runs. That record then holds
+// the second connection, and the first Go end and the first net.Conn
+// stay open. The record of go/looptier_listener.go carries its own id
+// instead, so the dial path uses that record.
+//
 // The file declares package main, the package of the submodule, so it
 // uses the server table, the error record, and the socket pair of the
 // upstream file.
@@ -19,8 +28,32 @@ import "C"
 
 import (
 	"context"
+	"net"
 	"time"
 )
+
+// trackDialedConn puts one dialed connection under the record table of
+// the overlay.
+//
+// The function is the connection step of the dial path. It writes the
+// C end of the socket pair of the connection into connOut. The host
+// program owns that number, and the record owns the Go end and the
+// connection. The record carries its own id, so a later dial with the
+// same number keeps its own record.
+//
+// A test drives the same step through a test export, so a change of
+// this step reaches that test.
+//
+// It returns the id of the record on success. It closes netConn and
+// returns the error of the failed step otherwise.
+func trackDialedConn(netConn net.Conn, connOut *C.int) (uint64, error) {
+	c, err := newTrackedConn(netConn, connOut)
+	if err != nil {
+		netConn.Close()
+		return 0, err
+	}
+	return c.id, nil
+}
 
 // TsnetDialTimeout dials one address over the tsnet server of sd and
 // gives up after timeoutMs milliseconds.
@@ -29,6 +62,9 @@ import (
 // the dial context: a timeout replaces context.Background(). A
 // timeoutMs of zero or less means no timeout, which is the upstream
 // behaviour.
+//
+// The connection of the call takes the record of the overlay, not the
+// number-keyed record of the upstream newConn.
 //
 // It returns 0 on success, EBADF for an unknown server, and -1 for a
 // dial error. A caller reads the detail with tsnet_errmsg, exactly as
@@ -51,7 +87,7 @@ func TsnetDialTimeout(sd C.int, network, addr *C.char, timeoutMs C.int, connOut 
 		return s.recErr(err)
 	}
 	s.started = true
-	if err := newConn(s, netConn, connOut); err != nil {
+	if _, err := trackDialedConn(netConn, connOut); err != nil {
 		return s.recErr(err)
 	}
 	return 0

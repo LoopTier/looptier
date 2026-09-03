@@ -5,14 +5,19 @@
 //! `spawn_blocking`. The node runs entirely in userspace: no TUN
 //! device, no root, no external daemon.
 //!
-//! Three overlay Go files carry the calls that the vendored FFI does
+//! Four overlay Go files carry the calls that the vendored FFI does
 //! not offer. The build script of this crate stages them next to the
 //! submodule source.
 //!
 //! * `go/looptier_dial.go` gives the dial a deadline. The upstream
 //!   `tailscale_dial` dials with `context.Background()`, so a peer
 //!   that never answers holds the FFI call and its blocking thread
-//!   forever.
+//!   forever. The file also puts the dialed connection under the
+//!   connection record of the overlay.
+//! * `go/looptier_listener.go` owns the accept path and the
+//!   connections of a node. The upstream accept path borrows the
+//!   descriptor number of this side, and the upstream connection
+//!   record carries that number as its key.
 //! * `go/looptier_logs.go` turns the log upload of every node off, and
 //!   routes both node loggers to one file descriptor.
 //! * `go/looptier_node.go` gives the join a cancel point, and closes a
@@ -109,6 +114,12 @@ unsafe extern "C" {
     /// wrapper for it, so the binding uses the name of the Go export.
     /// The archive exports the symbol with C linkage, the same way as
     /// every other `//export` function of the package.
+    ///
+    /// The connection of the call also takes the connection record of
+    /// the overlay. The upstream record carries the descriptor number
+    /// of this side as its key. This side closes that number at the
+    /// end of the connection, and a second dial can then take the
+    /// number before the upstream cleanup runs.
     #[link_name = "TsnetDialTimeout"]
     fn tailscale_dial_timeout(
         sd: TailscaleHandle,
@@ -194,20 +205,56 @@ unsafe extern "C" {
     /// The count of listener records of the overlay.
     #[link_name = "TsnetTrackedListenerCount"]
     fn tailscale_tracked_listener_count() -> c_int;
-    /// Build one connection of the accept path and send it.
+    /// Build one connection of the accept path and forward it.
     #[link_name = "TsnetTestTrackedConn"]
     fn tailscale_test_tracked_conn(
         listener: TailscaleListener,
         peer_out: *mut c_int,
         id_out: *mut libc::c_ulonglong,
     ) -> c_int;
-    /// Close the C end of the last test connection and reuse its
-    /// number.
+    /// Give the number of the last forwarded connection to a second
+    /// forwarded connection.
     #[link_name = "TsnetTestReuseConnNumber"]
-    fn tailscale_test_reuse_conn_number(fd_out: *mut c_int) -> c_int;
+    fn tailscale_test_reuse_conn_number(
+        listener: TailscaleListener,
+        peer_out: *mut c_int,
+        id_out: *mut libc::c_ulonglong,
+    ) -> c_int;
+    /// Build one connection of the dial path.
+    #[link_name = "TsnetTestDialConn"]
+    fn tailscale_test_dial_conn(
+        peer_out: *mut c_int,
+        conn_out: *mut TailscaleConn,
+        id_out: *mut libc::c_ulonglong,
+    ) -> c_int;
+    /// Give the number of one dialed connection to a second dialed
+    /// connection.
+    #[link_name = "TsnetTestReuseDialConn"]
+    fn tailscale_test_reuse_dial_conn(
+        number: TailscaleConn,
+        peer_out: *mut c_int,
+        conn_out: *mut TailscaleConn,
+        id_out: *mut libc::c_ulonglong,
+    ) -> c_int;
     /// The cleanup count of one connection record.
     #[link_name = "TsnetTestConnCleanups"]
     fn tailscale_test_conn_cleanups(id: libc::c_ulonglong) -> c_int;
+    /// The count of copy goroutines of one connection record that
+    /// reached their end.
+    #[link_name = "TsnetTestConnCopyExits"]
+    fn tailscale_test_conn_copy_exits(id: libc::c_ulonglong) -> c_int;
+    /// The count of connection records of the overlay.
+    #[link_name = "TsnetTrackedConnCount"]
+    fn tailscale_tracked_conn_count() -> c_int;
+    /// Hold the next cleanup of one connection record.
+    #[link_name = "TsnetConnCleanupHoldArm"]
+    fn tailscale_conn_cleanup_hold_arm(id: libc::c_ulonglong) -> c_int;
+    /// Wait for the cleanup to enter the hold.
+    #[link_name = "TsnetConnCleanupHoldWait"]
+    fn tailscale_conn_cleanup_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held cleanup go on.
+    #[link_name = "TsnetConnCleanupHoldRelease"]
+    fn tailscale_conn_cleanup_hold_release() -> c_int;
 }
 
 /// The return code of an abandoned join from the overlay.
@@ -506,25 +553,48 @@ pub fn tracked_listeners() -> usize {
 /// One connection of the accept path, for a test of its ownership.
 ///
 /// The overlay holds the record of the connection. The test reads the
-/// cleanup count of that record with [`test_conn_cleanups`].
+/// marks of that record with [`test_conn_cleanups`] and
+/// [`test_conn_copy_exits`].
 #[cfg(looptier_test_hooks)]
 pub struct TestConn {
     /// The far end of the connection of the test.
     ///
-    /// A read of this descriptor gives the end of file when the
-    /// overlay closed the connection. The test owns it, and the test
-    /// closes it.
+    /// The far end stands for the tailnet. A read of this descriptor
+    /// gives the end of file when the overlay closed the connection.
+    /// A close of it stands for a close from the tailnet. The test
+    /// owns the descriptor, and the test closes it.
     pub peer_fd: c_int,
+    /// The id of the connection record inside the overlay.
+    pub id: u64,
+}
+
+/// One connection of the dial path, for a test of its ownership.
+///
+/// The overlay holds the record of the connection. The host program
+/// owns the descriptor of the connection, exactly as it does after a
+/// dial.
+#[cfg(looptier_test_hooks)]
+pub struct TestDialConn {
+    /// The far end of the connection of the test.
+    ///
+    /// The far end stands for the tailnet, the same way as the field
+    /// of [`TestConn`].
+    pub peer_fd: c_int,
+    /// The descriptor of the connection on this side.
+    ///
+    /// The dial gives this number to the host program. The test owns
+    /// it, and the test closes it.
+    pub host_fd: c_int,
     /// The id of the connection record inside the overlay.
     pub id: u64,
 }
 
 /// Build one connection of the accept path on the listener `ld`.
 ///
-/// The overlay makes the connection and sends its descriptor through
-/// the listener. It keeps its own end of the socket pair open, so the
-/// receive of this side lands on another number. The accept loop of
-/// the overlay closes that end instead.
+/// The overlay calls the forwarding step of its accept loop. That
+/// step builds the record, sends the descriptor of the connection
+/// through the listener, and closes its own copy of that number. This
+/// side takes the descriptor with [`accept_test_conn`].
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]
@@ -540,30 +610,87 @@ pub fn open_test_conn(ld: c_int) -> Option<TestConn> {
     Some(TestConn { peer_fd, id })
 }
 
-/// Close the sender end of the last test connection and reuse its
-/// number.
+/// Give the number of the last forwarded connection to a second
+/// forwarded connection.
 ///
-/// The overlay closes the number, exactly as its accept loop does
-/// after a send. It then gives that free number to a second
-/// connection. The two connections carry the same number.
-///
-/// It returns the descriptor of the second connection. The caller
-/// closes it.
+/// The forwarding step of the overlay closes its own copy of the
+/// number after the send, so a later socket pair can take that
+/// number. The overlay holds every lower number, so the second
+/// connection takes the number of the first one.
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]
-pub fn reuse_test_conn_number() -> Option<c_int> {
-    let mut fd: c_int = -1;
-    // SAFETY: the overlay writes one descriptor into the pointer on
-    // success, and it writes nothing on a failure.
-    let rc = unsafe { tailscale_test_reuse_conn_number(&mut fd) };
-    if rc != 0 { None } else { Some(fd) }
+pub fn reuse_test_conn_number(ld: c_int) -> Option<TestConn> {
+    let mut peer_fd: c_int = -1;
+    let mut id: libc::c_ulonglong = 0;
+    // SAFETY: `ld` names a listener record of the overlay. The
+    // overlay writes the two values on success only.
+    let rc = unsafe { tailscale_test_reuse_conn_number(ld, &mut peer_fd, &mut id) };
+    if rc != 0 {
+        return None;
+    }
+    Some(TestConn { peer_fd, id })
+}
+
+/// Build one connection of the dial path.
+///
+/// The overlay calls the connection step of its bounded dial. A
+/// socket pair stands for the connection of the tailnet, so the call
+/// needs no control server. The live dial path runs in the overlay
+/// test of the `lptr` crate, against the headscale fixture.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn open_test_dial_conn() -> Option<TestDialConn> {
+    let mut peer_fd: c_int = -1;
+    let mut host_fd: TailscaleConn = -1;
+    let mut id: libc::c_ulonglong = 0;
+    // SAFETY: the overlay writes the three values on success only.
+    let rc = unsafe { tailscale_test_dial_conn(&mut peer_fd, &mut host_fd, &mut id) };
+    if rc != 0 {
+        return None;
+    }
+    Some(TestDialConn {
+        peer_fd,
+        host_fd,
+        id,
+    })
+}
+
+/// Give the number `host_fd` of one dialed connection to a second
+/// dialed connection.
+///
+/// The caller gives the number away with the call: the overlay closes
+/// it. The overlay then holds every lower number, so the second
+/// dialed connection takes that number. The two connections carry the
+/// same number, and the record of the first one must stay its own.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn reuse_test_dial_number(host_fd: c_int) -> Option<TestDialConn> {
+    let mut peer_fd: c_int = -1;
+    let mut second_fd: TailscaleConn = -1;
+    let mut id: libc::c_ulonglong = 0;
+    // SAFETY: `host_fd` is a descriptor of this process, and the
+    // caller gives it away with the call. The overlay writes the
+    // three values on success only.
+    let rc =
+        unsafe { tailscale_test_reuse_dial_conn(host_fd, &mut peer_fd, &mut second_fd, &mut id) };
+    if rc != 0 {
+        return None;
+    }
+    Some(TestDialConn {
+        peer_fd,
+        host_fd: second_fd,
+        id,
+    })
 }
 
 /// Return the cleanup count of one connection record.
 ///
-/// The cleanup closes the Go end of the socket pair and the accepted
-/// connection. It must run one time for one connection.
+/// The cleanup closes the Go end of the socket pair and the
+/// connection of the tailnet. It must run one time for one
+/// connection.
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]
@@ -572,6 +699,72 @@ pub fn test_conn_cleanups(id: u64) -> usize {
     // the lock of that map.
     let count = unsafe { tailscale_test_conn_cleanups(id) };
     count.max(0) as usize
+}
+
+/// Return the count of copy goroutines of one connection record that
+/// reached their end.
+///
+/// One connection carries two copy goroutines. A close on either side
+/// must end both of them, so the count must reach two. A goroutine
+/// that parks on a read of a closed end leaves the count below that
+/// value.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn test_conn_copy_exits(id: u64) -> usize {
+    // SAFETY: the function takes one id and reads one Go map under
+    // the lock of that map.
+    let count = unsafe { tailscale_test_conn_copy_exits(id) };
+    count.max(0) as usize
+}
+
+/// Return the count of connection records that the overlay holds.
+///
+/// One connection enters the record table of the overlay at its
+/// start. It leaves the table in its cleanup. A count above the value
+/// from before a closed connection names a connection without an
+/// owner.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn tracked_conns() -> usize {
+    // SAFETY: the function takes no argument and reads the length of
+    // one Go map under the lock of that map.
+    let count = unsafe { tailscale_tracked_conn_count() };
+    count.max(0) as usize
+}
+
+/// Hold the next cleanup of the connection record `id` (test hook).
+///
+/// The cleanup of a record must find its own record, even after a
+/// second connection took the descriptor number of the first one. A
+/// test of that order arms the hold, waits with
+/// [`wait_for_held_conn_cleanup`], and releases the cleanup with
+/// [`release_held_conn_cleanup`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_conn_cleanup_hold(id: u64) {
+    // SAFETY: the function takes one id and writes one field of the
+    // Go package under the lock of that package.
+    unsafe { tailscale_conn_cleanup_hold_arm(id) };
+}
+
+/// Wait until the cleanup enters the hold (test hook).
+///
+/// It reports whether the cleanup arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_conn_cleanup(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_conn_cleanup_hold_wait(ms) == 1 }
+}
+
+/// Let the held cleanup go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_conn_cleanup() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_conn_cleanup_hold_release() };
 }
 
 /// Retire the listener `ld` inside the overlay.
@@ -1945,7 +2138,11 @@ impl JoinReturnHook {
     /// the release of the test, the bound, and a panic. A test that
     /// fails between the arm and the release then holds no later join
     /// call.
-    fn reach(&self) {
+    ///
+    /// The join call of the crate reaches this function through
+    /// `up_node`. A test of the hook itself calls it directly, so
+    /// that test needs no join.
+    pub fn reach(&self) {
         let hold;
         let generation;
         {

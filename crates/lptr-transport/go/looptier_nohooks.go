@@ -29,3 +29,12 @@ func noteLogFileCreated() {}
 
 // noteConnCleanup does nothing without the test hooks.
 func noteConnCleanup(_ uint64) {}
+
+// noteCopyExit does nothing without the test hooks.
+func noteCopyExit(_ uint64) {}
+
+// noteForwardedConn does nothing without the test hooks.
+func noteForwardedConn(_ uint64, _ C.int) {}
+
+// holdConnCleanup does nothing without the test hooks.
+func holdConnCleanup(_ uint64) {}

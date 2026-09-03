@@ -43,6 +43,20 @@ const START_DELAY_KNOB: &str = "LOOPTIER_TSNET_TEST_START_DELAY_MS";
 /// call, or a state directory that the test takes away.
 const START_DELAY: Duration = Duration::from_millis(600);
 
+/// The bound of the first hold of the join hook test.
+///
+/// The hold must outlast the two steps that follow the arm of the
+/// test. It must also end inside the wait of that test.
+const FIRST_HOLD: Duration = Duration::from_secs(2);
+
+/// The bound of the second hold of the join hook test.
+///
+/// The hold must outlast every assertion of that test.
+const SECOND_HOLD: Duration = Duration::from_secs(60);
+
+/// The time that a call in the join hook needs to leave it.
+const HOLD_SETTLE: Duration = Duration::from_millis(250);
+
 /// The wait for a join of an abandoned record to return.
 ///
 /// The join must not start the node, so it returns at once. A join
@@ -924,6 +938,74 @@ fn a_close_at_the_end_of_the_join_reports_the_abandon() {
 
     // The port stays held until the end of the test.
     drop(closed);
+}
+
+/// A second arm of the join hook outlives the end of an earlier hold.
+///
+/// The hook holds one join call at a time, and a guard disarms it at
+/// every exit of that hold. A test can arm the hook again while the
+/// earlier hold still waits. The guard of that hold must then leave
+/// the new arm alone: the guard carries the arm count of its own
+/// hold.
+///
+/// The test needs no join and no node. The hold stands inside the
+/// join call, and the test enters it from a thread of its own.
+///
+/// Falsification: drop the generation test from the `Drop`
+/// implementation of `JoinHookDisarm` in
+/// `crates/lptr-transport/src/tailscale.rs`. The guard of the first
+/// hold then takes the second arm away, and the second call reaches
+/// no hold.
+#[test]
+fn a_second_arm_of_the_join_hook_outlives_an_earlier_hold() {
+    let hook = join_return_hook();
+    // The first hold ends at its own bound. That bound must carry the
+    // two steps of this thread after the wait below.
+    hook.set_hold_bound(FIRST_HOLD);
+    hook.arm();
+    let first = std::thread::Builder::new()
+        .name("join-hook-first".to_string())
+        .spawn(|| join_return_hook().reach())
+        .expect("the first thread must start");
+    assert!(
+        hook.wait_for_join(END_WAIT),
+        "the first call must reach the hook"
+    );
+
+    // The second arm lands while the first hold still waits.
+    hook.arm();
+    assert!(
+        !first.is_finished(),
+        "the first hold must still wait at the second arm"
+    );
+    // The hold of the second call must outlast the assertions below.
+    hook.set_hold_bound(SECOND_HOLD);
+    assert!(
+        wait_until(END_WAIT, || first.is_finished()),
+        "the first hold must end at its own bound"
+    );
+    first.join().expect("the first thread must not panic");
+
+    let second = std::thread::Builder::new()
+        .name("join-hook-second".to_string())
+        .spawn(|| join_return_hook().reach())
+        .expect("the second thread must start");
+    assert!(
+        hook.wait_for_join(END_WAIT),
+        "the second call must reach the hook of its own arm"
+    );
+    std::thread::sleep(HOLD_SETTLE);
+    assert!(
+        !second.is_finished(),
+        "the second call must stay in the hook until its release"
+    );
+
+    hook.release();
+    assert!(
+        wait_until(END_WAIT, || second.is_finished()),
+        "the second call must return after its release"
+    );
+    second.join().expect("the second thread must not panic");
 }
 
 /// A close future that no caller polls leaves the close to the drop.
