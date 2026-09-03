@@ -587,9 +587,31 @@ fn names_control_failure(line: &str) -> bool {
 /// message keeps its own text when the node logged no such failure.
 fn with_failure_cause(message: &str, log: &NodeLog) -> String {
     match log.failure_cause() {
-        Some(cause) => format!("{message}; the node log shows: {cause}"),
+        Some(cause) => cause_text(message, &cause),
         None => message.to_string(),
     }
+}
+
+/// Add the cause from the node log to the message of a join that ran
+/// into the deadline of its caller.
+///
+/// The node itself gave no reason: the join call still runs. The
+/// record therefore names the cause, and [`NodeLog::cause`] picks it.
+///
+/// The node log is English, so the cause text stays English. The
+/// message keeps its own text when the node logged no such line.
+pub fn with_cause(message: &str, log: &NodeLog) -> String {
+    match log.cause() {
+        Some(cause) => cause_text(message, &cause),
+        None => message.to_string(),
+    }
+}
+
+/// Join one message and one node log cause into one text.
+///
+/// Every path that names a node log cause uses this one form.
+fn cause_text(message: &str, cause: &str) -> String {
+    format!("{message}; the node log shows: {cause}")
 }
 
 /// Return the `host:port` part of a control server URL.
@@ -1009,13 +1031,36 @@ impl TailscaleNode {
 
     /// Rejoin from an existing state directory (no auth key needed).
     ///
-    /// A failed rejoin carries the cause from the node log.
+    /// The node gets its own log record, and a failed rejoin carries
+    /// the cause from that record. A caller that must read the cause at
+    /// its own deadline calls [`TailscaleNode::rejoin_with_log`]
+    /// instead.
     pub fn rejoin(
         state_dir: PathBuf,
         control_url: &str,
         hostname: &str,
     ) -> Result<Self, TransportError> {
         let log = Arc::new(NodeLog::new(control_url));
+        Self::rejoin_with_log(state_dir, control_url, hostname, log)
+    }
+
+    /// Rejoin from an existing state directory, and record its log in
+    /// `log`.
+    ///
+    /// The rejoin carries no secret, so the record holds the control
+    /// URL only. The shape scrub still covers the known key forms.
+    ///
+    /// The rejoin call blocks until the node joins or fails. A caller
+    /// that bounds the wait keeps the log handle: the blocking call
+    /// stays alive after that bound, and the record still names the
+    /// cause. Such a caller then ends the call with
+    /// [`NodeLog::abandon_join`].
+    pub fn rejoin_with_log(
+        state_dir: PathBuf,
+        control_url: &str,
+        hostname: &str,
+        log: Arc<NodeLog>,
+    ) -> Result<Self, TransportError> {
         let sd = unsafe { tailscale_new() };
         setup_node(sd, &state_dir, control_url, hostname, &log)?;
 

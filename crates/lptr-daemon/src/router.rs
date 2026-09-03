@@ -1118,10 +1118,11 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         },
     );
 
-    // On a timeout the blocking thread stays alive: the vendored
-    // Tailscale up call retries the control server and offers no
-    // cancel point. The task result drops when the call returns, and
-    // the stack Drop impl closes the node.
+    // The vendored Tailscale up call retries the control server and
+    // offers no cancel point of its own, so the deadline arm closes the
+    // node of the abandoned join. The task result of an EasyTier join
+    // drops when the call returns, and the stack Drop impl closes that
+    // node.
     let join_result = match tokio::time::timeout(crate::NETWORK_JOIN_DEADLINE, join_task).await {
         Ok(Ok(result)) => result,
         Ok(Err(e)) => Err(lptr_transport::TransportError::Io {
@@ -1137,8 +1138,8 @@ async fn handle_network_add(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             // no cancel point of its own. Read the shared node log
             // record for the cause instead of waiting for the thread.
             #[cfg(feature = "net-tailscale")]
-            let detail = match node_log.as_ref().and_then(|log| log.cause()) {
-                Some(cause) => format!("{detail}; the node log shows: {cause}"),
+            let detail = match node_log.as_deref() {
+                Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
                 None => detail,
             };
             // Close the node of the abandoned join. The overlay

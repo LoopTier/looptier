@@ -411,6 +411,137 @@ fn unreachable_control_names_cause() {
     drop(closed);
 }
 
+/// A saved profile whose control server is on a closed port must fail
+/// the rejoin at service start with a cause, and leave no node behind.
+///
+/// The test plants the profile before the service starts, so the rejoin
+/// loop of the start runs the join. The rejoin runs into the service
+/// deadline. The profile must reach the error state, the service must
+/// name the control endpoint and the connect failure, and the node of
+/// the abandoned rejoin must close.
+///
+/// The test needs no control server: it holds a loopback port with a
+/// socket that never listens. Every connection to that port gets a
+/// refusal, and no other process can take the port while the test
+/// runs.
+///
+/// Falsification: drop the close of the abandoned rejoin from the
+/// deadline arm of `rejoin_saved_profiles` -> the node log threads stay
+/// and the thread assertion fails.
+#[test]
+fn rejoin_of_unreachable_control_closes_node() {
+    // Hold the port for the whole test. The socket binds and never
+    // listens, so a connection gets a refusal.
+    let closed = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .expect("the socket must open");
+    let bind: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    closed.bind(&bind.into()).expect("the bind must work");
+    let port = closed
+        .local_addr()
+        .expect("the socket must carry an address")
+        .as_socket_ipv4()
+        .expect("the address must be IPv4")
+        .port();
+    let control = format!("http://127.0.0.1:{port}");
+
+    let tmp = tempfile::TempDir::new().unwrap();
+
+    // Plant the profile in the registry file before the service starts.
+    // A saved profile needs no key: the rejoin reads the state
+    // directory of the node.
+    let registry = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": "ts-closed-rejoin",
+            "type": "tailscale",
+            "display_name": "closed-rejoin-ts",
+            "origin": "configured",
+            "params": {
+                "control_server": control,
+                "hostname": "looptier-test"
+            },
+            "added_utc": 1000
+        }]
+    });
+    std::fs::write(
+        tmp.path().join("networks.json"),
+        serde_json::to_string_pretty(&registry).unwrap(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(tmp.path().join("net").join("ts-closed-rejoin")).unwrap();
+
+    let svc = ServiceProcess::start(tmp.path());
+
+    // The rejoin starts after the ready line. Poll until the profile
+    // records the error state. The margin covers the close of the
+    // abandoned rejoin and the load of a parallel test run.
+    let margin = std::time::Duration::from_secs(45);
+    let deadline = std::time::Instant::now() + lptr_daemon::NETWORK_JOIN_DEADLINE + margin;
+    let show_out = loop {
+        let show = lptr_cmd(tmp.path())
+            .env("LC_ALL", "C")
+            .args(["network", "show", "closed-rejoin-ts"])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("show must run");
+        let current = String::from_utf8_lossy(&show.stdout).into_owned();
+        if detail_field(&current, "State").as_deref() == Some("error")
+            || std::time::Instant::now() >= deadline
+        {
+            break current;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
+    assert_eq!(
+        detail_field(&show_out, "State").as_deref(),
+        Some("error"),
+        "the failed rejoin must record the error state: {show_out}"
+    );
+
+    // The service names the reason of the failed rejoin on its log
+    // route. The reason must carry the cause from the node log.
+    let logged = svc.captured_stderr();
+    let line = logged
+        .iter()
+        .find(|line| line.contains("failed to rejoin"))
+        .unwrap_or_else(|| {
+            panic!(
+                "the service must name the failed rejoin: {}",
+                logged.join("\n")
+            )
+        });
+    assert!(
+        line.contains(&format!("127.0.0.1:{port}")),
+        "the rejoin error must name the control endpoint: {line}"
+    );
+    assert!(
+        line.contains("refused") || line.contains("connect"),
+        "the rejoin error must name the connect failure: {line}"
+    );
+
+    // The service must let the node of the abandoned rejoin go. The log
+    // route of the node ends with the node, so its two threads end.
+    if let Some(left) = node_log_threads(svc.pid()) {
+        let thread_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut count = left;
+        while count > 0 && std::time::Instant::now() < thread_deadline {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            count = node_log_threads(svc.pid()).unwrap_or(0);
+        }
+        assert_eq!(
+            count, 0,
+            "the service must hold no node log thread after the failed rejoin"
+        );
+    }
+
+    // The port stays held until the end of the test.
+    drop(closed);
+}
+
 /// Count the node log threads of one process.
 ///
 /// Linux names each thread in `/proc/<pid>/task/<tid>/comm`. Another

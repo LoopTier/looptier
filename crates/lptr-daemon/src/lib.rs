@@ -38,9 +38,15 @@ pub use lptr_trust::{TrustKnownKeys, TrustXxGate};
 ///
 /// Both vendored stacks block the calling thread during a join. The
 /// Tailscale up call retries an unreachable control server and offers
-/// no cancel point. The daemon runs every join on a blocking thread and
-/// stops waiting after this time. The value stays below the client
-/// command timeout, so the user sees the daemon reason.
+/// no cancel point of its own. The daemon runs every join on a blocking
+/// thread and stops waiting after this time. The value stays below the
+/// client command timeout, so the user sees the daemon reason.
+///
+/// A Tailscale join that runs into this bound does not stay alive. Both
+/// paths, the join of `network add` and the rejoin at service start,
+/// close the node through the node log record. The close cancels the up
+/// call, so the blocking thread and the log reader of the node end. The
+/// close runs under [`NETWORK_ABANDON_DEADLINE`].
 pub const NETWORK_JOIN_DEADLINE: Duration = Duration::from_secs(25);
 
 /// The time bound for the close of a join that ran into its deadline.
@@ -852,7 +858,9 @@ impl Daemon {
     ///
     /// Each join runs on its own blocking thread under
     /// [`NETWORK_JOIN_DEADLINE`]. A profile that never answers records
-    /// the error state, and the next profile starts.
+    /// the error state, and the next profile starts. A Tailscale rejoin
+    /// that runs into the deadline names its cause from the node log,
+    /// and the daemon then closes the node of that rejoin.
     ///
     /// A shutdown signal ends the loop before the next profile starts.
     pub async fn rejoin_saved_profiles(self: &Arc<Self>) {
@@ -947,6 +955,24 @@ impl Daemon {
                 };
                 let network_type = profile.network_type.clone();
                 let profile_id = profile.id.clone();
+                // Give the Tailscale rejoin its own node log record.
+                // The blocking rejoin thread offers no cancel point of
+                // its own, so this handle, not the thread result,
+                // carries the cause after the deadline. The deadline
+                // arm also closes the node through this handle. The
+                // rejoin needs no secret, so the record holds the
+                // control URL only.
+                #[cfg(feature = "net-tailscale")]
+                let node_log =
+                    (profile.network_type == network::NetworkType::Tailscale).then(|| {
+                        let url = params
+                            .get("control_server")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        Arc::new(lptr_transport::tailscale::NodeLog::new(url))
+                    });
+                #[cfg(feature = "net-tailscale")]
+                let join_log = node_log.clone();
                 // Both join calls block the calling thread. Give each
                 // profile its own blocking thread and its own deadline,
                 // so one dead profile cannot hold back the next one.
@@ -963,8 +989,11 @@ impl Daemon {
                                     .get("hostname")
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("looptier");
-                                lptr_transport::tailscale::TailscaleNode::rejoin(
-                                    state_dir, url, host,
+                                let log = join_log.unwrap_or_else(|| {
+                                    Arc::new(lptr_transport::tailscale::NodeLog::new(url))
+                                });
+                                lptr_transport::tailscale::TailscaleNode::rejoin_with_log(
+                                    state_dir, url, host, log,
                                 )
                                 .map(|n| {
                                     Arc::new(n) as Arc<dyn lptr_transport::stack::NetworkStack>
@@ -1008,15 +1037,45 @@ impl Daemon {
                         }
                     },
                 );
-                // On a timeout the blocking thread stays alive: the
-                // vendored Tailscale up call offers no cancel point.
+                // The vendored Tailscale up call offers no cancel
+                // point of its own, so the deadline arm closes the node
+                // of the abandoned rejoin.
                 match tokio::time::timeout(NETWORK_JOIN_DEADLINE, handle).await {
                     Ok(Ok(r)) => r,
                     Ok(Err(e)) => Err(format!("the join task stopped: {e}")),
-                    Err(_) => Err(format!(
-                        "the network did not answer within {} seconds",
-                        NETWORK_JOIN_DEADLINE.as_secs()
-                    )),
+                    Err(_) => {
+                        let detail = format!(
+                            "the network did not answer within {} seconds",
+                            NETWORK_JOIN_DEADLINE.as_secs()
+                        );
+                        // The rejoin thread still runs. Read the shared
+                        // node log record for the cause instead of
+                        // waiting for the thread.
+                        #[cfg(feature = "net-tailscale")]
+                        let detail = match node_log.as_deref() {
+                            Some(log) => lptr_transport::tailscale::with_cause(&detail, log),
+                            None => detail,
+                        };
+                        // Close the node of the abandoned rejoin. The
+                        // overlay cancels the rejoin call, so the
+                        // blocking thread and its log reader end. The
+                        // close talks to the Go runtime and waits for
+                        // the shutdown, so it runs on a blocking thread
+                        // under its own bound.
+                        #[cfg(feature = "net-tailscale")]
+                        if let Some(log) = node_log {
+                            let closer = tokio::task::spawn_blocking(move || log.abandon_join());
+                            if tokio::time::timeout(NETWORK_ABANDON_DEADLINE, closer)
+                                .await
+                                .is_err()
+                            {
+                                tracing::warn!(
+                                    "the abandoned rejoin did not close within the deadline"
+                                );
+                            }
+                        }
+                        Err(detail)
+                    }
                 }
             };
             #[cfg(any(feature = "net-tailscale", feature = "net-easytier"))]
