@@ -465,11 +465,16 @@ const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
 /// The bound for the runtime shutdown at the end of `service run`.
 ///
-/// Every step of the stop before this point carries its own bound: the
-/// rejoin task, the discovery teardown, the close of each overlay
-/// stack, and the join of each accept task. A blocking task that still
-/// runs here is one the service gave up on. `spawn_blocking` has no
-/// cancel, so the runtime cannot end such a task.
+/// Every step of the stop before this point carries its own bound:
+///
+/// * the rejoin task,
+/// * the discovery teardown,
+/// * the close of each overlay stack,
+/// * the join of each accept task.
+///
+/// A blocking task that still runs here is one the service gave up on.
+/// `spawn_blocking` has no cancel, so the runtime cannot end such a
+/// task.
 ///
 /// The runtime waits this long for its threads, and it then leaves the
 /// threads that still run. The process exits after that, and the
@@ -917,8 +922,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
         // 2. Stop the background browse and drop the discovery
         //    registration (unregister the DNS-SD advertisement). Each
-        //    handle is an Option; the drop of a handle stops its
-        //    thread and joins it under a bound of two seconds.
+        //    handle is an Option. The drop of a handle stops its
+        //    thread. It joins that thread under a bound of two
+        //    seconds.
         //
         //    The two drops run beside the close of the overlay stacks
         //    below. They block their thread, and they need nothing

@@ -20,13 +20,28 @@
 //!
 //! # The test hooks
 //!
-//! The overlay holds one knob and three observers for the tests of
+//! The overlay holds two knobs and four observers for the tests of
 //! this crate. They stand behind the Go build tag
 //! `looptier_testhooks`. This script passes the tag when the cargo
 //! feature `tsnet-test-hooks` is on. A build without that feature
 //! links an archive without those symbols.
+//!
+//! The same condition sets the cfg flag `looptier_test_hooks` for the
+//! Rust sources of this crate. One decision therefore covers the Go
+//! side and the Rust side. A declaration of a hook symbol can never
+//! stand in a build whose archive holds no such symbol.
+//!
+//! Cargo offers no way to keep a feature out of `--all-features`. A
+//! workspace build with that flag still turns the hooks on. See the
+//! crate documentation for the rule that covers a shipped build.
 
 fn main() {
+    // The cfg flag rides the test hook feature. The flag stands for
+    // every target of this crate: the library, the unit tests, and
+    // the integration tests.
+    println!("cargo::rustc-check-cfg=cfg(looptier_test_hooks)");
+    #[cfg(feature = "tsnet-test-hooks")]
+    println!("cargo::rustc-cfg=looptier_test_hooks");
     #[cfg(feature = "net-tailscale")]
     build_libtailscale();
 }

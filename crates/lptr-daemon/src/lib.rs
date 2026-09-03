@@ -63,10 +63,12 @@ pub const NETWORK_ABANDON_DEADLINE: Duration = Duration::from_secs(10);
 /// close under this bound. A stack that runs past the bound gets a
 /// warning, and the shutdown goes on without it.
 ///
-/// The derivation of the value: the tsnet close bounds its log flush
-/// and its local API shutdown with two five-second contexts
-/// (`tsnet.go:435-493`). The other steps of that close carry no bound.
-/// This value gives the two bounded steps their full time. It adds
+/// The derivation of the value: the tsnet close makes one context
+/// with a five-second bound (`tsnet.go:441`). Two goroutines of that
+/// close share the context. One flushes the log, and one stops the
+/// local API server. The close waits for both (`tsnet.go:489`).
+/// Every other step of the close carries no bound of its own. This
+/// value gives the shared context its full five seconds. It adds
 /// three seconds for the steps without a bound.
 pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
 
@@ -1176,9 +1178,9 @@ impl Daemon {
     /// bound for each stack.
     ///
     /// The bound holds for a stack whose close gives its thread back
-    /// while it waits. Both stack types answer the bound: the
-    /// Tailscale stack and the EasyTier stack each run their blocking
-    /// close on a blocking thread.
+    /// while it waits. Both stack types answer the bound. The
+    /// Tailscale stack runs its blocking close on a blocking thread.
+    /// The EasyTier stack does the same.
     ///
     /// This step takes the stacks out of the overlay state. The daemon
     /// then holds no stack, so the drop of the daemon runs no close.
@@ -1276,6 +1278,27 @@ impl Daemon {
                 return false;
             }
             os.stacks.insert(profile_id, stack);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Push one accept task into the overlay state (test path).
+    ///
+    /// The shutdown joins every task of that list. A test of the join
+    /// step gives the list a task that never ends by itself.
+    ///
+    /// Checks the shutdown flag under the same lock acquisition as
+    /// [`Daemon::insert_test_stack`]. Returns `true` when the list
+    /// took the task.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn push_test_task(&self, handle: tokio::task::JoinHandle<()>) -> bool {
+        if let Ok(mut os) = self.overlay_state.lock() {
+            if os.shutting_down {
+                return false;
+            }
+            os.tasks.push(handle);
             true
         } else {
             false

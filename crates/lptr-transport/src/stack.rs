@@ -60,6 +60,9 @@ pub type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
 /// The hook stands behind the cargo feature `close-test-hooks`. A
 /// build without that feature holds the empty function below, so it
 /// never reads the variable.
+///
+/// The feature is a test feature. A shipped build must leave it off.
+/// See the crate documentation for the limit of that rule.
 #[cfg(any(test, feature = "close-test-hooks"))]
 pub(crate) fn hold_close_for_test() {
     let Ok(value) = std::env::var("LPTR_TEST_SLOW_CLOSE_SECS") else {
@@ -75,7 +78,12 @@ pub(crate) fn hold_close_for_test() {
 }
 
 /// The close hook of a build without the test feature: no operation.
+///
+/// The two embedded stacks call the hook. A build without them
+/// therefore holds no caller, and the allow keeps such a build free
+/// of a warning.
 #[cfg(not(any(test, feature = "close-test-hooks")))]
+#[allow(dead_code)]
 pub(crate) fn hold_close_for_test() {}
 
 impl std::fmt::Display for StackState {

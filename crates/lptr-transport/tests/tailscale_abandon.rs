@@ -555,9 +555,9 @@ fn a_close_before_the_join_leaves_no_node() {
 ///
 /// The close and the join race. The close can arrive before the node
 /// handle reaches the record, while the server starts, or after the
-/// start. The upstream forbids a close before or with the start, so
-/// the overlay holds the close of the middle point until the start
-/// ends.
+/// start. The upstream forbids a close before or with the start. The
+/// overlay therefore holds the close of the middle point until the
+/// start ends.
 ///
 /// The test knob `LOOPTIER_TSNET_TEST_START_DELAY_MS` widens the
 /// starting phase of the node. Each case then waits for its exact
@@ -570,9 +570,9 @@ fn a_close_before_the_join_leaves_no_node() {
 /// closes that server one time.
 ///
 /// Falsification: remove the starting branch of `takeNodeForClose` in
-/// the overlay file `go/looptier_node.go` -> the close runs with the
-/// start, the record leaves the table, and the later start makes a
-/// node that no cancel reaches. The join then waits for the control
+/// the overlay file `go/looptier_node.go`. The close then runs with
+/// the start, and the record leaves the table. The later start makes
+/// a node that no cancel reaches. The join then waits for the control
 /// server, and the return assertion fails.
 #[test]
 fn a_close_at_any_point_of_the_join_leaves_no_node() {
@@ -599,7 +599,7 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
     // A close in the starting phase waits for the start, and the
     // overlay then closes a started server. A close after the start
     // closes that server at once. A close at the join start races the
-    // publication of the node handle, so it waits for no phase and its
+    // publication of the node handle. It waits for no phase, and its
     // count stays open.
     let cases: [(&str, Option<NodePhase>, Option<usize>); 3] = [
         ("at the join start", None, None),
@@ -664,7 +664,7 @@ fn a_close_at_any_point_of_the_join_leaves_no_node() {
 /// phase would therefore race the start. It would also take the route
 /// of a live node away. The overlay must reject it.
 ///
-/// A closed node must reject the same call, and it must make no file
+/// A closed node must reject the same call. It must also make no file
 /// of the descriptor: the caller still owns that descriptor.
 ///
 /// Falsification: drop the phase test from `installLogFile` in the
@@ -704,8 +704,8 @@ fn a_late_log_route_is_rejected() {
     drop(reader);
 
     // The node keeps its own route: the record still takes lines.
-    // The reader of that route runs on its own thread, so the wait
-    // covers the hand of one line from the node to the record.
+    // The reader of that route runs on its own thread. The wait
+    // therefore covers the hand of one line to the record.
     assert!(
         wait_until(END_WAIT, || !log.recent().is_empty()),
         "the node must keep the log route of its setup"
@@ -846,7 +846,7 @@ fn a_failed_start_after_a_close_reports_the_close() {
 ///
 /// The join call returns from the FFI, and the decision that follows
 /// reads the abandon mark of the record. A close in that window must
-/// still make the join report the abandon: the node is closed, so the
+/// still make the join report the abandon. The node is closed, so the
 /// call must hand no node back.
 ///
 /// The test hook holds the join call in that window. The start delay
@@ -924,4 +924,49 @@ fn a_close_at_the_end_of_the_join_reports_the_abandon() {
 
     // The port stays held until the end of the test.
     drop(closed);
+}
+
+/// A close future that no caller polls leaves the close to the drop.
+///
+/// The close call marks the node, and the drop of the node then leaves
+/// the close alone. The mark stands inside the returned future. A
+/// caller that drops that future without a poll therefore leaves no
+/// mark behind. The drop of the node then closes it.
+///
+/// The node of this test never starts. Its close takes the record out
+/// of the node table of the overlay. The table count is therefore the
+/// evidence of the close.
+///
+/// Falsification: move the `close_started.store(true, ...)` call of
+/// `TailscaleNode::close` in `crates/lptr-transport/src/tailscale.rs`
+/// out of the async block, in front of `Box::pin`. The drop then finds
+/// the mark, it closes nothing, and the node stays in the table.
+#[test]
+fn an_unpolled_close_future_leaves_the_close_to_the_drop() {
+    use lptr_transport::stack::NetworkStack;
+
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let baseline = lptr_transport::tailscale::tracked_nodes();
+    let node = TailscaleNode::new_for_test(dir.path().join("unpolled-close"));
+    assert_eq!(
+        lptr_transport::tailscale::tracked_nodes(),
+        baseline + 1,
+        "the new node must enter the node table"
+    );
+
+    // The future never reaches its first poll.
+    let close = node.close();
+    drop(close);
+    assert_eq!(
+        lptr_transport::tailscale::tracked_nodes(),
+        baseline + 1,
+        "a close future without a poll must close no node"
+    );
+
+    drop(node);
+    assert_eq!(
+        lptr_transport::tailscale::tracked_nodes(),
+        baseline,
+        "the drop must close the node of an unpolled close future"
+    );
 }

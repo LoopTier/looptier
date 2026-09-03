@@ -18,6 +18,9 @@ import "C"
 // holdStart does nothing without the test hooks.
 func holdStart() {}
 
+// holdAccept does nothing without the test hooks.
+func holdAccept() {}
+
 // noteUpCode does nothing without the test hooks.
 func noteUpCode(_ C.int) {}
 

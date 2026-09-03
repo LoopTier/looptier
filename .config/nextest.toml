@@ -46,14 +46,18 @@ test-group = "easytier-seed"
 # nodes at one time load the host, and they make the timing bounds of
 # these tests tight. Run one node at a time.
 #
+# The `network_tailscale` tests of the `lptr` crate start a service
+# with such a node, and their stop bounds are tight in the same way.
+# They join the group for that reason.
+#
 # The counters of the overlay need no group. The test runner gives each
 # test its own process, so a counter of one test cannot reach another
-# test.
+# test. The listener tests need no node, so they stay out of the group.
 [test-groups.tsnet-node]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr::network_tailscale)"
 test-group = "tsnet-node"
 
 [profile.evidence]
@@ -61,7 +65,7 @@ fail-fast = false
 failure-output = "immediate-final"
 
 [[profile.evidence.overrides]]
-filter = "binary_id(=lptr-transport::tailscale_abandon)"
+filter = "binary_id(=lptr-transport::tailscale_abandon) | binary_id(=lptr::network_tailscale)"
 test-group = "tsnet-node"
 
 [[profile.evidence.overrides]]

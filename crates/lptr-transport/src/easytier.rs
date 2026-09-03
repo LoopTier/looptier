@@ -168,8 +168,8 @@ pub struct EasytierNode {
     /// [`crate::stack::NetworkStack::close`] sets the mark before it
     /// starts the close, and the drop of the node then leaves the
     /// close alone. Without the mark, a caller that abandons the close
-    /// at its own deadline drops the node, and the drop runs the same
-    /// close a second time on its own thread. The service would then
+    /// at its own deadline drops the node. The drop then runs the same
+    /// close a second time, on its own thread. The service would then
     /// wait for the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
 }
@@ -843,24 +843,29 @@ impl NetworkStack for EasytierNode {
     /// runs on a blocking thread. The caller can then bound its wait
     /// with a timeout.
     ///
-    /// The call marks the node before it starts the blocking close. A
-    /// caller that gives up at its own deadline then drops the node,
-    /// and the drop leaves the close to the blocking thread.
+    /// The call marks the node right before it starts the blocking
+    /// close. A caller that gives up at its own deadline then drops
+    /// the node. The drop leaves the close to the blocking thread.
+    ///
+    /// The mark stands inside the returned future. A caller that
+    /// drops that future without a poll therefore leaves no mark. The
+    /// drop of the node then runs the close itself.
     fn close(&self) -> crate::stack::BoxFut<'_, ()> {
         let inst_name = self.inst_name.clone();
         let session = Arc::clone(&self.session);
-        self.close_started
-            .store(true, std::sync::atomic::Ordering::Release);
         Box::pin(async move {
+            self.close_started
+                .store(true, std::sync::atomic::Ordering::Release);
             let closed =
                 tokio::task::spawn_blocking(move || close_node_resources(&inst_name, &session))
                     .await;
             if let Err(e) = closed {
                 // The blocking task did not finish the close: it
-                // panicked, or the runtime stopped before it ran. Take
-                // the mark off, so the drop of the node closes it.
-                self.close_started
-                    .store(false, std::sync::atomic::Ordering::Release);
+                // panicked, or the runtime stopped before the task
+                // ran. The mark stays. The instance leaks by design.
+                // A second close from the drop of the node would block
+                // the thread of that drop. It could also run beside
+                // the first close.
                 tracing::warn!(target: "easytier", "the close of the node stopped: {e}");
             }
         })
@@ -871,14 +876,15 @@ impl Drop for EasytierNode {
     /// Close a node that the close call never reached.
     ///
     /// [`NetworkStack::close`] is the ordinary path of a node of the
-    /// service. This drop is the backstop for every other path: a node
-    /// that no registry took, and a node of a startup that failed. It
-    /// runs the close on the thread of the drop. A drop cannot wait
-    /// for a blocking task, so it takes the block itself.
+    /// service. This drop is the backstop for every other path. Two
+    /// such paths are a node that no registry took, and a node of a
+    /// startup that failed. It runs the close on the thread of the
+    /// drop. A drop cannot wait for a blocking task, so it takes the
+    /// block itself.
     ///
     /// A close that is in flight owns the node. The drop then returns
     /// at once. A second close would otherwise block the thread of the
-    /// drop for the full close, and the deadline of the caller would
+    /// drop for the full close. The deadline of the caller would then
     /// count for nothing.
     fn drop(&mut self) {
         if self
@@ -894,8 +900,9 @@ impl Drop for EasytierNode {
 /// Close the data-plane session of one node, then delete its instance.
 ///
 /// The closing flag stops the completion dispatcher and every stream.
-/// The wake call then gives every pending operation an error, so no
-/// future waits for a completion that the session will never send.
+/// The wake call then gives every pending operation an error. No
+/// future then waits for a completion that the session will never
+/// send.
 ///
 /// The function blocks its thread. The instance delete runs on a plain
 /// OS thread, and this function waits for that thread. A second call
@@ -1287,7 +1294,57 @@ fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, Transpo
 
 #[cfg(test)]
 mod tests {
-    use super::{peers_from_info, scrub_secret};
+    use super::{EasytierNode, collect_info_sync, peers_from_info, scrub_secret};
+    use crate::stack::NetworkStack;
+
+    /// The instance name of the close mark test.
+    const CLOSE_MARK_INSTANCE: &str = "lptr-close-mark-test";
+
+    /// A close future that no caller polls leaves the close to the
+    /// drop.
+    ///
+    /// The close call marks the node, and the drop of the node then
+    /// leaves the close alone. The mark stands inside the returned
+    /// future. A caller that drops that future without a poll
+    /// therefore leaves no mark behind. The drop of the node then
+    /// closes it.
+    ///
+    /// The node of this test dials a port that no peer answers. It
+    /// binds no listener, so it needs no port of its own.
+    ///
+    /// Falsification: move the `close_started.store(true, ...)` call
+    /// of `EasytierNode::close` out of the async block, in front of
+    /// `Box::pin`. The drop then finds the mark, it deletes nothing,
+    /// and the instance stays.
+    #[test]
+    fn an_unpolled_close_future_leaves_the_close_to_the_drop() {
+        let node = EasytierNode::join(
+            CLOSE_MARK_INSTANCE,
+            "lptr-close-mark-net",
+            "the-secret-of-the-close-mark-test",
+            Some("tcp://127.0.0.1:1"),
+            Some("198.51.100.9"),
+        )
+        .expect("the instance must start");
+        assert!(
+            collect_info_sync(CLOSE_MARK_INSTANCE).is_some(),
+            "the new node must hold one instance"
+        );
+
+        // The future never reaches its first poll.
+        let close = node.close();
+        drop(close);
+        assert!(
+            collect_info_sync(CLOSE_MARK_INSTANCE).is_some(),
+            "a close future without a poll must delete no instance"
+        );
+
+        drop(node);
+        assert!(
+            collect_info_sync(CLOSE_MARK_INSTANCE).is_none(),
+            "the drop must delete the instance of an unpolled close future"
+        );
+    }
 
     /// Build one peer_route_pair fixture.
     fn pair(hostname: &str, addr: Option<u32>, public_server: bool) -> serde_json::Value {

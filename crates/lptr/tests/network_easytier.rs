@@ -774,9 +774,9 @@ fn stop_bound_with_one_joined_profile() {
         "the profile must open a listener on port {SEED_PORT} before the stop"
     );
 
-    // The margin covers the fixed tail of the stop: the join of the
-    // accept tasks, the discovery unregister, and the shutdown of the
-    // runtime. Each one of the three carries its own bound.
+    // The margin covers the fixed tail of the stop. That tail holds
+    // the join of the accept tasks, the discovery unregister, and the
+    // shutdown of the runtime. Each one carries its own bound.
     let margin = std::time::Duration::from_secs(3);
     let bound = lptr_daemon::NETWORK_CLOSE_DEADLINE + margin;
     let start = std::time::Instant::now();
@@ -806,21 +806,21 @@ const SLOW_CLOSE_SECS: &str = "30";
 /// The service stops inside the close bound when a close overruns it.
 ///
 /// This case is the positive control of the bound. The service runs
-/// with the slow-close hook of the transport crate, so the close of
-/// the node holds its blocking thread for 30 seconds. The service must
-/// abandon that close at [`lptr_daemon::NETWORK_CLOSE_DEADLINE`], name
-/// the profile in a warning, and exit inside the bound and the margin.
-/// No later step may wait for the abandoned close: the drop of the
-/// stack must leave it, and the runtime shutdown must leave its
-/// thread.
+/// with the slow-close hook of the transport crate. The close of the
+/// node then holds its blocking thread for 30 seconds. The service
+/// must abandon that close at
+/// [`lptr_daemon::NETWORK_CLOSE_DEADLINE`]. It must name the profile
+/// in a warning, and it must exit inside the bound and the margin. No
+/// later step may wait for the abandoned close. The drop of the stack
+/// must leave it, and the runtime shutdown must leave its thread.
 ///
 /// The warning assertion is the control of the hook. A build without
 /// the hook closes the node in well under a second, and it prints no
 /// such warning.
 ///
 /// Falsification: take the `close_started` check out of
-/// `impl Drop for EasytierNode` -> the drop of the abandoned stack
-/// runs the close a second time on the thread of the drop, the
+/// `impl Drop for EasytierNode`. The drop of the abandoned stack then
+/// runs the close a second time, on the thread of the drop. The
 /// shutdown waits for that thread, and the time assertion fails.
 #[test]
 fn stop_bound_with_a_slow_close() {
@@ -859,9 +859,9 @@ fn stop_bound_with_a_slow_close() {
         "the profile must open a listener on port {SEED_PORT} before the stop"
     );
 
-    // The margin covers the tail of the stop after the deadline: the
-    // join of the accept tasks and the shutdown of the runtime. Each
-    // one of the two carries its own bound. The discovery teardown
+    // The margin covers the tail of the stop after the deadline. That
+    // tail holds the join of the accept tasks and the shutdown of the
+    // runtime. Each one carries its own bound. The discovery teardown
     // runs beside the close, so it adds no time here.
     let margin = std::time::Duration::from_secs(3);
     let bound = lptr_daemon::NETWORK_CLOSE_DEADLINE + margin;

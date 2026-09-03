@@ -117,28 +117,55 @@ unsafe extern "C" {
         timeout_ms: c_int,
         conn_out: *mut TailscaleConn,
     ) -> c_int;
-    fn tailscale_listen(
+    /// The tracked listen from the overlay file
+    /// `go/looptier_listener.go`.
+    ///
+    /// The upstream `tailscale_listen` gives this side one end of a
+    /// socket pair. The upstream `tailscale_accept` then receives on
+    /// that same number. This side owns the number, so a close here
+    /// can free it under the accept call of the Go side. This form
+    /// keeps the accept path on descriptors of the Go side.
+    #[link_name = "TsnetListenTracked"]
+    fn tailscale_listen_tracked(
         sd: TailscaleHandle,
         network: *const c_char,
         addr: *const c_char,
         listener_out: *mut TailscaleListener,
     ) -> c_int;
-    fn tailscale_accept(listener: TailscaleListener, conn_out: *mut TailscaleConn) -> c_int;
+    /// The tracked accept from the overlay file
+    /// `go/looptier_listener.go`.
+    ///
+    /// The call receives on a duplicate that the Go side owns. It
+    /// never reads the descriptor number of this side.
+    #[link_name = "TsnetAcceptTracked"]
+    fn tailscale_accept_tracked(listener: TailscaleListener, conn_out: *mut TailscaleConn)
+    -> c_int;
+    /// The tracked listener close from the overlay file
+    /// `go/looptier_listener.go`.
+    ///
+    /// The call ends every accept of the listener, stops its accept
+    /// loop, and closes the descriptors of the Go side. This side
+    /// closes its own descriptor after the call returns.
+    #[link_name = "TsnetListenerCloseTracked"]
+    fn tailscale_listener_close_tracked(listener: TailscaleListener) -> c_int;
     fn tailscale_status_json(sd: TailscaleHandle, json_out: *mut *mut c_char) -> c_int;
     fn tailscale_errmsg(sd: TailscaleHandle, buf: *mut c_char, buflen: usize) -> c_int;
 }
 
-// The observers of the overlay file `go/looptier_testhooks.go`.
+// The knobs and the observers of the overlay file
+// `go/looptier_testhooks.go`.
 //
 // The Go build tag `looptier_testhooks` holds these exports. The
-// build script passes that tag with the cargo feature
-// `tsnet-test-hooks`. The crate turns that feature on for its own
-// tests. An archive of any other build carries none of these symbols.
-// The declarations therefore stand behind the same condition.
+// build script passes that tag. It also sets the cfg flag
+// `looptier_test_hooks` for this crate. One condition drives both:
+// the cargo feature `tsnet-test-hooks`. An archive of any other build
+// carries none of these symbols, and the flag then hides every
+// declaration below. One decision therefore covers the two sides.
 //
-// SAFETY: each function reads one counter or one map of the Go
-// package under the lock of that package.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+// SAFETY: each function reads one counter or one table of the Go
+// package under the lock of that package. The listener hooks work on
+// the listener record of the same package.
+#[cfg(looptier_test_hooks)]
 unsafe extern "C" {
     /// The lifecycle phase of one node in the overlay.
     #[link_name = "TsnetTrackedPhase"]
@@ -149,6 +176,21 @@ unsafe extern "C" {
     /// The return code of the last join call of the overlay.
     #[link_name = "TsnetLastUpCode"]
     fn tailscale_last_up_code() -> c_int;
+    /// Hold the next accept call in its window.
+    #[link_name = "TsnetAcceptHoldArm"]
+    fn tailscale_accept_hold_arm() -> c_int;
+    /// Wait for an accept call to enter the window.
+    #[link_name = "TsnetAcceptHoldWait"]
+    fn tailscale_accept_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held accept call go on.
+    #[link_name = "TsnetAcceptHoldRelease"]
+    fn tailscale_accept_hold_release() -> c_int;
+    /// Build one listener record without a tailnet listener.
+    #[link_name = "TsnetListenTestRecord"]
+    fn tailscale_listen_test_record(listener_out: *mut TailscaleListener) -> c_int;
+    /// Send one descriptor through a listener record.
+    #[link_name = "TsnetSendTestConn"]
+    fn tailscale_send_test_conn(listener: TailscaleListener, fd: c_int) -> c_int;
 }
 
 /// The return code of an abandoned join from the overlay.
@@ -354,7 +396,7 @@ pub fn server_closes() -> usize {
 /// descriptor. A test asserts that the count stands over such a call.
 ///
 /// The function belongs to the test hooks of the crate.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 pub fn log_files_created() -> usize {
     // SAFETY: the function takes no argument and reads one atomic
     // counter of the Go runtime.
@@ -369,18 +411,111 @@ pub fn log_files_created() -> usize {
 /// it here.
 ///
 /// The function belongs to the test hooks of the crate.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 pub fn last_join_code() -> c_int {
     // SAFETY: the function takes no argument and reads one atomic
     // counter of the Go runtime.
     unsafe { tailscale_last_up_code() }
 }
 
+/// One listener of the overlay, for a test of the accept path.
+///
+/// The record carries the socket pair, the duplicate of the receive
+/// end, and the closed flag of a live listener. It carries no tailnet
+/// listener, so a test needs no control server.
+///
+/// The value is the descriptor of this side. The test closes it, and
+/// it calls [`close_test_listener`] before that close.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn open_test_listener() -> Option<c_int> {
+    let mut ld: TailscaleListener = -1;
+    // SAFETY: the overlay writes one descriptor into the pointer on
+    // success, and it writes nothing on a failure.
+    let rc = unsafe { tailscale_listen_test_record(&mut ld) };
+    if rc != 0 { None } else { Some(ld) }
+}
+
+/// Send one descriptor through the listener `ld`.
+///
+/// The call mirrors the send step of the accept loop of the overlay.
+/// The overlay takes the descriptor, so the caller must not close it.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn send_test_conn(ld: c_int, fd: c_int) -> bool {
+    // SAFETY: `ld` names a listener record of the overlay, and `fd`
+    // is a descriptor of this process.
+    unsafe { tailscale_send_test_conn(ld, fd) == 0 }
+}
+
+/// Take one connection from the listener `ld`.
+///
+/// It returns the descriptor of the connection, or the return code of
+/// the overlay. The caller closes the descriptor.
+///
+/// The function belongs to the test hooks of the crate. The listen
+/// call of the node uses the same overlay function.
+#[cfg(looptier_test_hooks)]
+pub fn accept_test_conn(ld: c_int) -> Result<c_int, c_int> {
+    let mut conn: TailscaleConn = -1;
+    // SAFETY: the overlay writes one descriptor into the pointer on
+    // success, and it writes nothing on a failure.
+    let rc = unsafe { tailscale_accept_tracked(ld, &mut conn) };
+    if rc != 0 { Err(rc) } else { Ok(conn) }
+}
+
+/// Retire the listener `ld` inside the overlay.
+///
+/// The caller closes its own descriptor after this call.
+///
+/// The function belongs to the test hooks of the crate. The close of
+/// the node uses the same overlay function.
+#[cfg(looptier_test_hooks)]
+pub fn close_test_listener(ld: c_int) -> c_int {
+    // SAFETY: `ld` names a listener record of the overlay, or no
+    // record at all. The overlay reports EBADF for the second case.
+    unsafe { tailscale_listener_close_tracked(ld) }
+}
+
+/// Hold the next accept call in its window (test hook).
+///
+/// The window stands between the duplicate of the receive end and the
+/// receive call. A test of a close inside that window arms the hold.
+/// It waits with [`wait_for_held_accept`]. It then releases the call
+/// with [`release_held_accept`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_accept_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_accept_hold_arm() };
+}
+
+/// Wait until an accept call enters the window (test hook).
+///
+/// It reports whether the call arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_accept(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_accept_hold_wait(ms) == 1 }
+}
+
+/// Let the held accept call go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_accept() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_accept_hold_release() };
+}
+
 /// The lifecycle phase of one node inside the overlay.
 ///
 /// The overlay decides what a close may do from this phase. A test
 /// waits for the exact phase before it closes a node.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NodePhase {
     /// The record exists, and the start of the node did not run.
@@ -553,7 +688,7 @@ struct JoinState {
     /// The handle stays after the join and after the close. A test
     /// therefore asks the overlay about a node that no longer runs.
     /// Production code never reads it.
-    #[cfg(any(test, feature = "tsnet-test-hooks"))]
+    #[cfg(looptier_test_hooks)]
     last_handle: Option<TailscaleHandle>,
 }
 
@@ -674,7 +809,7 @@ impl NodeLog {
     fn set_join_handle(&self, sd: TailscaleHandle) -> bool {
         {
             let mut join = self.join_state();
-            #[cfg(any(test, feature = "tsnet-test-hooks"))]
+            #[cfg(looptier_test_hooks)]
             {
                 join.last_handle = Some(sd);
             }
@@ -787,7 +922,7 @@ impl NodeLog {
     /// gives [`NodePhase::Gone`] after the close of the node.
     ///
     /// The method belongs to the test hooks of the crate.
-    #[cfg(any(test, feature = "tsnet-test-hooks"))]
+    #[cfg(looptier_test_hooks)]
     pub fn node_phase(&self) -> Option<NodePhase> {
         let sd = self.join_state().last_handle?;
         // SAFETY: the handle comes from tailscale_new. The overlay
@@ -813,7 +948,7 @@ impl NodeLog {
     /// It gives `None` before the join publishes its node handle.
     ///
     /// The method belongs to the test hooks of the crate.
-    #[cfg(any(test, feature = "tsnet-test-hooks"))]
+    #[cfg(looptier_test_hooks)]
     pub fn install_log_route(&self, fd: c_int) -> Option<c_int> {
         let sd = self.join_state().last_handle?;
         // SAFETY: the handle comes from tailscale_new. The overlay
@@ -1361,8 +1496,8 @@ pub struct TailscaleNode {
     /// [`NetworkStack::close`] sets the mark before it starts the
     /// close, and the drop of the node then leaves the close alone.
     /// Without the mark, a caller that abandons the close at its own
-    /// deadline drops the node, and the drop runs the same close a
-    /// second time on its own thread. The service would then wait for
+    /// deadline drops the node. The drop then runs the same close a
+    /// second time, on its own thread. The service would then wait for
     /// the full close at the end of the process.
     close_started: std::sync::atomic::AtomicBool,
 }
@@ -1486,7 +1621,7 @@ impl Drop for NodeGuard {
 ///
 /// The hook belongs to the test hooks of the crate. It does nothing
 /// until a test arms it.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 pub struct JoinReturnHook {
     /// The state of the hook behind one lock.
     state: Mutex<JoinHookState>,
@@ -1495,7 +1630,7 @@ pub struct JoinReturnHook {
 }
 
 /// The state of the join return hook.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 struct JoinHookState {
     /// A test waits for the next join call.
     armed: bool,
@@ -1510,22 +1645,22 @@ struct JoinHookState {
 /// A test that fails between the arm and the release leaves the join
 /// call in the hook. The bound gives that call its thread back, so the
 /// test binary ends.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 const JOIN_HOOK_HOLD: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The one join return hook of the process.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 static JOIN_RETURN_HOOK: JoinReturnHook = JoinReturnHook::new();
 
 /// Return the join return hook of the process.
 ///
 /// The function belongs to the test hooks of the crate.
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 pub fn join_return_hook() -> &'static JoinReturnHook {
     &JOIN_RETURN_HOOK
 }
 
-#[cfg(any(test, feature = "tsnet-test-hooks"))]
+#[cfg(looptier_test_hooks)]
 impl JoinReturnHook {
     /// Build the idle hook.
     const fn new() -> Self {
@@ -1585,14 +1720,26 @@ impl JoinReturnHook {
     /// Hold the join call until the test releases it.
     ///
     /// The call goes on at once while no test holds the hook.
+    ///
+    /// The hold belongs to one join call. A guard therefore disarms
+    /// the hook at every exit of this function. The three exits are
+    /// the release of the test, the bound, and a panic. A test that
+    /// fails between the arm and the release then holds no later join
+    /// call.
     fn reach(&self) {
+        {
+            let mut state = self.lock();
+            if !state.armed {
+                return;
+            }
+            state.reached = true;
+            self.changed.notify_all();
+        }
+        // The guard stands before the lock guard below, so the lock
+        // guard drops first. The disarm then takes the lock itself.
+        let _disarm = JoinHookDisarm { hook: self };
         let deadline = std::time::Instant::now() + JOIN_HOOK_HOLD;
         let mut state = self.lock();
-        if !state.armed {
-            return;
-        }
-        state.reached = true;
-        self.changed.notify_all();
         while !state.released {
             let left = deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
@@ -1604,6 +1751,27 @@ impl JoinReturnHook {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             state = next;
         }
+    }
+}
+
+/// The disarm of the join return hook at the end of one hold.
+///
+/// The hook holds one join call at a time. The drop of this guard
+/// takes the arm away. The bound of the hold and a panic of the test
+/// therefore both leave the hook idle.
+#[cfg(looptier_test_hooks)]
+struct JoinHookDisarm<'a> {
+    /// The hook that this guard disarms.
+    hook: &'a JoinReturnHook,
+}
+
+#[cfg(looptier_test_hooks)]
+impl Drop for JoinHookDisarm<'_> {
+    fn drop(&mut self) {
+        let mut state = self.hook.lock();
+        state.armed = false;
+        state.reached = false;
+        self.hook.changed.notify_all();
     }
 }
 
@@ -1635,7 +1803,7 @@ fn up_node(sd: TailscaleHandle, log: &Arc<NodeLog>, context: &str) -> Result<(),
     let rc = unsafe { tailscale_up_tracked(sd) };
     // The test hook holds the call here. A test then closes the node
     // between the return of the join call and the decision below.
-    #[cfg(any(test, feature = "tsnet-test-hooks"))]
+    #[cfg(looptier_test_hooks)]
     JOIN_RETURN_HOOK.reach();
     // The join is over, so no other thread may close through the
     // record. The guard of the caller closes a failed node.
@@ -1765,6 +1933,27 @@ impl TailscaleNode {
             listen_port: Arc::new(std::sync::Mutex::new(None)),
             close_started: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Make one node handle without a join (test hook).
+    ///
+    /// The node holds a handle of the node table of the overlay. It
+    /// never starts a server, so its close takes the record out of
+    /// that table and closes nothing else. A test reads the table
+    /// count with [`tracked_nodes`].
+    ///
+    /// The ordinary join needs a control server, so a test of the
+    /// close mark alone takes this node instead.
+    #[cfg(looptier_test_hooks)]
+    pub fn new_for_test(state_dir: PathBuf) -> Self {
+        let guard = NodeGuard::new();
+        Self {
+            sd: guard.release(),
+            state_dir,
+            persistent_listener: Arc::new(std::sync::Mutex::new(None)),
+            listen_port: Arc::new(std::sync::Mutex::new(None)),
+            close_started: std::sync::atomic::AtomicBool::new(false),
+        }
     }
 
     /// Return the Tailscale IPs as strings.
@@ -1908,8 +2097,12 @@ impl NetworkStack for TailscaleNode {
                         let c_net = CString::new("tcp").unwrap();
                         let c_addr = CString::new(bind.as_str()).unwrap();
                         let mut l: TailscaleListener = 0;
+                        // SAFETY: the handle comes from
+                        // `tailscale_new`, and the two strings hold a
+                        // NUL byte at their end. The overlay writes
+                        // one descriptor on success only.
                         let rc = unsafe {
-                            tailscale_listen(sd, c_net.as_ptr(), c_addr.as_ptr(), &mut l)
+                            tailscale_listen_tracked(sd, c_net.as_ptr(), c_addr.as_ptr(), &mut l)
                         };
                         if rc != 0 {
                             return Err(TransportError::Io {
@@ -1922,9 +2115,15 @@ impl NetworkStack for TailscaleNode {
                     }
                 };
                 drop(guard);
-                // Accept one connection.
+                // Accept one connection. The overlay receives on a
+                // descriptor of its own side. This thread may
+                // therefore close the listener at any point of the
+                // call.
                 let mut conn: TailscaleConn = 0;
-                let rc = unsafe { tailscale_accept(listener, &mut conn) };
+                // SAFETY: `listener` comes from the tracked listen
+                // above. The overlay writes one descriptor on success
+                // only.
+                let rc = unsafe { tailscale_accept_tracked(listener, &mut conn) };
                 if rc != 0 {
                     return Err(TransportError::Io {
                         context: "accept".into(),
@@ -1955,23 +2154,28 @@ impl NetworkStack for TailscaleNode {
     /// not carry it, so the call runs on a blocking thread. The caller
     /// can then bound its wait with a timeout.
     ///
-    /// The call marks the node before it starts the blocking close. A
-    /// caller that gives up at its own deadline then drops the node,
-    /// and the drop leaves the close to the blocking thread.
+    /// The call marks the node right before it starts the blocking
+    /// close. A caller that gives up at its own deadline then drops
+    /// the node. The drop leaves the close to the blocking thread.
+    ///
+    /// The mark stands inside the returned future. A caller that
+    /// drops that future without a poll therefore leaves no mark. The
+    /// drop of the node then runs the close itself.
     fn close(&self) -> crate::stack::BoxFut<'_, ()> {
         let sd = self.sd;
         let listener = Arc::clone(&self.persistent_listener);
-        self.close_started
-            .store(true, std::sync::atomic::Ordering::Release);
         Box::pin(async move {
+            self.close_started
+                .store(true, std::sync::atomic::Ordering::Release);
             let closed =
                 tokio::task::spawn_blocking(move || close_node_handle(sd, &listener)).await;
             if let Err(e) = closed {
                 // The blocking task did not finish the close: it
-                // panicked, or the runtime stopped before it ran. Take
-                // the mark off, so the drop of the node closes it.
-                self.close_started
-                    .store(false, std::sync::atomic::Ordering::Release);
+                // panicked, or the runtime stopped before the task
+                // ran. The mark stays. The node keeps its handle, and
+                // it leaks by design. A second close from the drop of
+                // the node would block the thread of that drop. It
+                // could also run beside the first close.
                 tracing::warn!(target: "tsnet", "the close of the node stopped: {e}");
             }
         })
@@ -1982,10 +2186,11 @@ impl Drop for TailscaleNode {
     /// Close a node that the close call never reached.
     ///
     /// [`NetworkStack::close`] is the ordinary path of a node of the
-    /// service. This drop is the backstop for every other path: a node
-    /// that no registry took, and a node of a startup that failed. It
-    /// runs the FFI close on the thread of the drop. A drop cannot
-    /// wait for a blocking task, so it takes the block itself.
+    /// service. This drop is the backstop for every other path. Two
+    /// such paths are a node that no registry took, and a node of a
+    /// startup that failed. It runs the FFI close on the thread of the
+    /// drop. A drop cannot wait for a blocking task, so it takes the
+    /// block itself.
     ///
     /// The overlay close runs whatever the node did before: it closes
     /// the node, and then the log file. The reader thread reads the
@@ -1995,7 +2200,7 @@ impl Drop for TailscaleNode {
     ///
     /// A close that is in flight owns the node. The drop then returns
     /// at once. A second close would otherwise block the thread of the
-    /// drop for the full close, and the deadline of the caller would
+    /// drop for the full close. The deadline of the caller would then
     /// count for nothing.
     fn drop(&mut self) {
         if self
@@ -2010,15 +2215,16 @@ impl Drop for TailscaleNode {
 
 /// Close the listener of one node, then the node itself.
 ///
-/// The function shuts the listener descriptor down before it closes
-/// it. The descriptor is one end of a socket pair, and the accept call
-/// of the node blocks on that end. A plain close leaves that call
-/// blocked, and its thread then stays for the life of the process. The
-/// shutdown ends the call with an error, so the accept loop of the
-/// caller stops.
+/// The order of the listener close is fixed. The overlay retires the
+/// listener first. That retirement ends every accept call, stops the
+/// accept loop, and closes the two descriptors of the Go side. This
+/// side closes its own descriptor after that call. The number of this
+/// side therefore stays valid for the whole retirement. No call of the
+/// Go side can meet a socket that took the free number.
 ///
-/// The Go side reads the end of the socket pair as the end of the
-/// listener. It then closes its own end.
+/// The retirement shuts the socket of the listener down, so a parked
+/// accept call returns with an error. The accept loop of the caller
+/// then stops.
 ///
 /// The function blocks its thread. The close of the node waits for the
 /// shutdown of the netstack, the engine, and the message bus.
@@ -2026,13 +2232,13 @@ fn close_node_handle(sd: TailscaleHandle, listener: &Mutex<Option<TailscaleListe
     if let Ok(mut guard) = listener.lock()
         && let Some(l) = guard.take()
     {
-        // SAFETY: the descriptor comes from tailscale_listen, and this
-        // side owns it. The shutdown wakes the blocked accept call
-        // before the descriptor goes away.
-        unsafe {
-            libc::shutdown(l, libc::SHUT_RDWR);
-            libc::close(l);
-        }
+        // SAFETY: the descriptor comes from the tracked listen of the
+        // overlay. The overlay reports EBADF for a listener that it
+        // already retired.
+        unsafe { tailscale_listener_close_tracked(l) };
+        // SAFETY: this side owns the descriptor, and the retirement
+        // above returned. No call of the Go side reads this number.
+        unsafe { libc::close(l) };
     }
     // The test hook of the shutdown bound. It holds this thread, so
     // the close of the node runs past the deadline of the service.
