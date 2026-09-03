@@ -30,11 +30,27 @@ func holdForward() {}
 // holdDrainRecheck does nothing without the test hooks.
 func holdDrainRecheck() {}
 
+// holdDeferredClose does nothing without the test hooks.
+func holdDeferredClose() {}
+
+// holdDeferredLogClose does nothing without the test hooks.
+func holdDeferredLogClose() {}
+
+// deferredCloseResult reports the result of the close without a
+// change. The test hooks hold the only other form of this function.
+func deferredCloseResult(err error) error { return err }
+
 // noteUpCode does nothing without the test hooks.
 func noteUpCode(_ C.int) {}
 
 // noteLogFileCreated does nothing without the test hooks.
 func noteLogFileCreated() {}
+
+// noteLogFileClosed does nothing without the test hooks.
+func noteLogFileClosed() {}
+
+// notePendingCloseTransfer does nothing without the test hooks.
+func notePendingCloseTransfer() {}
 
 // noteServerCloseStart does nothing without the test hooks.
 func noteServerCloseStart() {}

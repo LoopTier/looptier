@@ -281,6 +281,33 @@ unsafe extern "C" {
     /// dial of a node.
     #[link_name = "TsnetDeferredServerCloses"]
     fn tailscale_deferred_server_closes() -> c_int;
+    /// Hold the next deferred close before the close of its server.
+    #[link_name = "TsnetDeferredCloseHoldArm"]
+    fn tailscale_deferred_close_hold_arm() -> c_int;
+    /// Wait for a deferred close to enter the hold.
+    #[link_name = "TsnetDeferredCloseHoldWait"]
+    fn tailscale_deferred_close_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held deferred close go on.
+    #[link_name = "TsnetDeferredCloseHoldRelease"]
+    fn tailscale_deferred_close_hold_release() -> c_int;
+    /// Hold the next deferred close before its log file close.
+    #[link_name = "TsnetDeferredLogCloseHoldArm"]
+    fn tailscale_deferred_log_close_hold_arm() -> c_int;
+    /// Wait for a deferred close to enter the log file hold.
+    #[link_name = "TsnetDeferredLogCloseHoldWait"]
+    fn tailscale_deferred_log_close_hold_wait(bound_ms: c_int) -> c_int;
+    /// Let the held deferred close go on to its log file close.
+    #[link_name = "TsnetDeferredLogCloseHoldRelease"]
+    fn tailscale_deferred_log_close_hold_release() -> c_int;
+    /// Make the next deferred close report a failure.
+    #[link_name = "TsnetFailNextDeferredClose"]
+    fn tailscale_fail_next_deferred_close() -> c_int;
+    /// The count of pending server closes that a last dial took.
+    #[link_name = "TsnetPendingCloseTransfers"]
+    fn tailscale_pending_close_transfers() -> c_int;
+    /// The count of node log files that the overlay closed.
+    #[link_name = "TsnetLogFileCloses"]
+    fn tailscale_log_file_closes() -> c_int;
     /// Hold the next forwarding step before its send.
     #[link_name = "TsnetForwardHoldArm"]
     fn tailscale_forward_hold_arm() -> c_int;
@@ -913,6 +940,134 @@ pub fn deferred_server_closes() -> usize {
     // SAFETY: the function takes no argument and reads one atomic
     // counter of the Go runtime.
     let count = unsafe { tailscale_deferred_server_closes() };
+    count.max(0) as usize
+}
+
+/// Hold the next deferred close before the close of its server
+/// (test hook).
+///
+/// The last dial of a node starts that close on a goroutine of its
+/// own, so the dial returns at once. A test arms the hold, releases
+/// the dial, and waits with [`wait_for_held_deferred_close`]. The dial
+/// must report its result while the hold stands. The test then
+/// releases the close with [`release_held_deferred_close`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_deferred_close_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_deferred_close_hold_arm() };
+}
+
+/// Wait until a deferred close enters its first hold (test hook).
+///
+/// It reports whether the close arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_deferred_close(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_deferred_close_hold_wait(ms) == 1 }
+}
+
+/// Let the held deferred close go on (test hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_deferred_close() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_deferred_close_hold_release() };
+}
+
+/// Hold the next deferred close before its log file close (test
+/// hook).
+///
+/// The window stands between the close of the server and the close of
+/// the log file. The close of the server writes its last lines through
+/// the same route, so the file must close after it. A test arms the
+/// hold, waits with [`wait_for_held_deferred_log_close`], and reads
+/// the lines. It then releases the close with
+/// [`release_held_deferred_log_close`].
+#[cfg(looptier_test_hooks)]
+pub fn arm_deferred_log_close_hold() {
+    // SAFETY: the function takes no argument and writes one field of
+    // the Go package under the lock of that package.
+    unsafe { tailscale_deferred_log_close_hold_arm() };
+}
+
+/// Wait until a deferred close enters the log file hold (test hook).
+///
+/// It reports whether the close arrived inside `bound`.
+#[cfg(looptier_test_hooks)]
+pub fn wait_for_held_deferred_log_close(bound: std::time::Duration) -> bool {
+    let ms = bound.as_millis().min(c_int::MAX as u128) as c_int;
+    // SAFETY: the function takes one number and waits on one channel
+    // of the Go package.
+    unsafe { tailscale_deferred_log_close_hold_wait(ms) == 1 }
+}
+
+/// Let the held deferred close go on to its log file close (test
+/// hook).
+#[cfg(looptier_test_hooks)]
+pub fn release_held_deferred_log_close() {
+    // SAFETY: the function takes no argument and closes one channel
+    // of the Go package under the lock of that package.
+    unsafe { tailscale_deferred_log_close_hold_release() };
+}
+
+/// Make the next deferred close report a failure (test hook).
+///
+/// The close of the server still runs. The hook changes the reported
+/// result alone, so the overlay writes its failure line into the log
+/// route of the node. A real close of a live server rarely fails, so a
+/// test of that line needs this hook.
+///
+/// The request covers one close. The next close reports its own result
+/// again.
+#[cfg(looptier_test_hooks)]
+pub fn fail_next_deferred_close() {
+    // SAFETY: the function takes no argument and writes one atomic
+    // flag of the Go runtime.
+    unsafe { tailscale_fail_next_deferred_close() };
+}
+
+/// Return the count of pending server closes that a dial took (test
+/// hook).
+///
+/// The close of a node can give the close of its server to the last
+/// dial of that node. The overlay counts that transfer before it
+/// starts the goroutine of the close. The count therefore stands when
+/// the dial reports its result, and a test needs no timer.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn pending_close_transfers() -> usize {
+    // SAFETY: the function takes no argument and reads one atomic
+    // counter of the Go runtime.
+    let count = unsafe { tailscale_pending_close_transfers() };
+    count.max(0) as usize
+}
+
+/// Return the count of node log files that the overlay closed (test
+/// hook).
+///
+/// The count covers the two close sites of a node: the immediate path
+/// of the close, and the goroutine of the deferred path. A second log
+/// route install of one node closes an earlier file, and that close
+/// stays out of the count.
+///
+/// The close of the log file gives the reader thread of this side its
+/// end of file. One node closes its file one time. On the deferred
+/// path that close must follow the close of the server: the close of
+/// the server writes its last lines through the same route.
+///
+/// The file itself is invisible from this side, so a test reads this
+/// count.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn log_file_closes() -> usize {
+    // SAFETY: the function takes no argument and reads one atomic
+    // counter of the Go runtime.
+    let count = unsafe { tailscale_log_file_closes() };
     count.max(0) as usize
 }
 
@@ -2868,11 +3023,20 @@ impl Drop for TailscaleNode {
     /// drop. A drop cannot wait for a blocking task, so it takes the
     /// block itself.
     ///
-    /// The overlay close runs whatever the node did before: it closes
-    /// the node, and then the log file. The reader thread reads the
-    /// last lines of the shutdown and ends at the end of file. A node
-    /// that the close call already took reports EBADF here, and the
-    /// drop leaves it.
+    /// The overlay close runs whatever the node did before. It closes
+    /// the node, and the reader thread reads the last lines of the
+    /// shutdown. A node that the close call already took reports EBADF
+    /// here, and the drop leaves it.
+    ///
+    /// The log file closes on one of two paths. On the immediate path
+    /// the overlay closes it inside this call, so the reader thread
+    /// ends before the drop returns. On the deferred path a dial stood
+    /// past the drain bound of the overlay. The last dial of the node
+    /// then takes the close of the server, on a goroutine of its own.
+    /// That goroutine owns the log file, so it controls the end of
+    /// file of the route. This drop returns before it, and the reader
+    /// thread still runs at that point. The exit of the process does
+    /// not wait for the goroutine.
     ///
     /// A close that is in flight owns the node. The drop then returns
     /// at once. A second close would otherwise block the thread of the

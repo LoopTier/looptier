@@ -222,6 +222,10 @@ func beginDial(sd C.int) (*trackedNode, context.Context, bool) {
 // away under the lock. It runs on its own goroutine, because the close
 // of a live server takes time. The thread of this dial belongs to the
 // host program, so that dial returns at once.
+//
+// The test build counts each transfer of a pending close. The count
+// rises before the goroutine starts, so it stands when this dial
+// reports its result. A test then reads the transfer without a timer.
 func endDial(t *trackedNode) {
 	trackedNodes.mu.Lock()
 	t.dials--
@@ -233,6 +237,7 @@ func endDial(t *trackedNode) {
 	}
 	trackedNodes.mu.Unlock()
 	if pending != nil {
+		notePendingCloseTransfer()
 		go finishDeferredClose(t, pending)
 	}
 }
@@ -252,12 +257,26 @@ func endDial(t *trackedNode) {
 // The call of the host program returned long before this point, so no
 // caller reads the error of the close. A failed close goes to the node
 // log instead, through the log route of that node.
+//
+// The test build holds this goroutine at two points, and it can turn
+// the result of the close into a failure. A test then reads the order
+// of the two steps and the failure line of the node log.
 func finishDeferredClose(t *trackedNode, s *server) {
-	if err := closeServer(s); err != nil && s.s.Logf != nil {
+	// The test build holds the goroutine here, before the close of the
+	// server. A test then reads the report of the last dial while this
+	// close stands.
+	holdDeferredClose()
+	err := deferredCloseResult(closeServer(s))
+	if err != nil && s.s.Logf != nil {
 		s.s.Logf("looptier: the close of the node after its last dial failed: %v", err)
 	}
+	// The test build holds the goroutine here, between the close of the
+	// server and the close of the log file. A test then reads the last
+	// lines of the teardown while the log route stands open.
+	holdDeferredLogClose()
 	if t.logFile != nil {
 		t.logFile.Close()
+		noteLogFileClosed()
 	}
 }
 
@@ -497,12 +516,13 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // The cancel of the up call runs here on both paths. The two tables
 // gave the node up in takeNodeForClose already.
 //
-// The log file of the node closes here on the immediate path alone. On
-// the deferred path the goroutine of that close closes the file, after
-// the close of the server returned. The last lines of the teardown
-// therefore reach the log route of the node. The log reader of the
-// host program ends when the last dial of the node returns. It does
-// not end with this call.
+// The log file of the node closes here on the immediate path alone.
+// On the deferred path the goroutine that closes the server owns the
+// file. It closes the file after that close returned, so the last
+// lines of the teardown reach the log route of the node. The goroutine
+// therefore controls the end of file of that route. This call returns
+// before it, and the log reader of the host program still runs at that
+// point. The exit of the process does not wait for the goroutine.
 //
 // The function counts a close of the server that returned. The host
 // program reads the count with TsnetServerCloseCount.
@@ -518,11 +538,16 @@ func takeNodeForClose(sd C.int) (s *server, t *trackedNode, phase nodePhase, pen
 // Known gap of this overlay: a dial can ignore the cancel of its
 // context. The close of the server then waits for the life of the
 // process. The last dial of the node takes that close, and that dial
-// never comes. The design takes safety over cleanup here. A close of
-// the server beside such a dial can leave an endpoint of the netstack
-// open (gvisor stack.go:1903). The call of the host program still
-// stays bounded. The drain bound ends the wait of this function. The
-// close deadline of the daemon bounds the whole FFI call.
+// never comes. The tsnet server stays open with it. The log file of
+// the node stays open as well, because the goroutine of the deferred
+// close never runs. The log reader thread of the host program
+// therefore never reads its end of file. All three stay for the life
+// of the process. The design takes safety over cleanup here. A close
+// of the server beside such a dial can leave an endpoint of the
+// netstack open (gvisor stack.go:1903). The call of the host program
+// still stays bounded. The drain bound ends the wait of this
+// function. The close deadline of the daemon bounds the whole FFI
+// call.
 //
 // It returns 0 on success and -1 when the close of the server failed.
 // A close that the last dial of the node takes returns 0. The close of
@@ -553,6 +578,7 @@ func closeNode(s *server, t *trackedNode, phase nodePhase) C.int {
 		// The deferred close writes its own lines into the log file.
 		// The goroutine of that close therefore closes the file.
 		t.logFile.Close()
+		noteLogFileClosed()
 	}
 	return rc
 }

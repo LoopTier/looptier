@@ -22,6 +22,7 @@ package main
 import "C"
 
 import (
+	"errors"
 	"net"
 	"os"
 	"strconv"
@@ -337,6 +338,155 @@ func TsnetDrainRecheckHoldWait(boundMs C.int) C.int {
 //export TsnetDrainRecheckHoldRelease
 func TsnetDrainRecheckHoldRelease() C.int {
 	return drainRecheckHold.release()
+}
+
+// deferredCloseHold holds the deferred close of one node before the
+// close of its server.
+//
+// endDial starts that close on a goroutine of its own. The dial itself
+// returns at once. No timer of a test can prove that order, so the
+// hold keeps the goroutine at its first step. The dial must report its
+// result while the hold stands.
+var deferredCloseHold testHold
+
+// holdDeferredClose holds one deferred close until the test releases
+// it.
+func holdDeferredClose() {
+	deferredCloseHold.enter(0)
+}
+
+// TsnetDeferredCloseHoldArm holds the next deferred close of a node.
+//
+//export TsnetDeferredCloseHoldArm
+func TsnetDeferredCloseHoldArm() C.int {
+	return deferredCloseHold.arm(0)
+}
+
+// TsnetDeferredCloseHoldWait waits until a deferred close enters the
+// hold.
+//
+// It returns 1 when the close arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TsnetDeferredCloseHoldWait
+func TsnetDeferredCloseHoldWait(boundMs C.int) C.int {
+	return deferredCloseHold.wait(boundMs)
+}
+
+// TsnetDeferredCloseHoldRelease lets the held deferred close go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetDeferredCloseHoldRelease
+func TsnetDeferredCloseHoldRelease() C.int {
+	return deferredCloseHold.release()
+}
+
+// deferredLogCloseHold holds the deferred close of one node between
+// the close of its server and the close of its log file.
+//
+// The close of the server writes its last lines through the log route
+// of the node. The log file must therefore close after that call. The
+// window between the two steps is short, so no timer of a test can
+// reach it. The hold puts the goroutine at that exact point.
+var deferredLogCloseHold testHold
+
+// holdDeferredLogClose holds one deferred close before its log file
+// close until the test releases it.
+func holdDeferredLogClose() {
+	deferredLogCloseHold.enter(0)
+}
+
+// TsnetDeferredLogCloseHoldArm holds the next deferred close before
+// its log file close.
+//
+//export TsnetDeferredLogCloseHoldArm
+func TsnetDeferredLogCloseHoldArm() C.int {
+	return deferredLogCloseHold.arm(0)
+}
+
+// TsnetDeferredLogCloseHoldWait waits until a deferred close enters
+// the hold.
+//
+// It returns 1 when the close arrived inside boundMs milliseconds, and
+// 0 when it did not.
+//
+//export TsnetDeferredLogCloseHoldWait
+func TsnetDeferredLogCloseHoldWait(boundMs C.int) C.int {
+	return deferredLogCloseHold.wait(boundMs)
+}
+
+// TsnetDeferredLogCloseHoldRelease lets the held deferred close go on.
+//
+// It returns 0 on success and EBADF when no test armed the hold.
+//
+//export TsnetDeferredLogCloseHoldRelease
+func TsnetDeferredLogCloseHoldRelease() C.int {
+	return deferredLogCloseHold.release()
+}
+
+// errTestDeferredClose is the failure that a test puts on one deferred
+// close of a server.
+var errTestDeferredClose = errors.New("the test hook failed the deferred close of the node")
+
+// failNextDeferredClose holds the request of a test for one failed
+// deferred close.
+var failNextDeferredClose atomic.Bool
+
+// deferredCloseResult reports the result of one deferred close of a
+// server.
+//
+// It gives the result of the call back. It gives the failure of the
+// test hook instead when a test asked for one. The request covers one
+// close, so the next close reports its own result again.
+//
+// A real close of a live server rarely fails. The failure line of
+// finishDeferredClose therefore needs this hook. The production build
+// holds the other form of this function, which returns err.
+func deferredCloseResult(err error) error {
+	if failNextDeferredClose.Swap(false) {
+		return errTestDeferredClose
+	}
+	return err
+}
+
+// TsnetFailNextDeferredClose makes the next deferred close report a
+// failure.
+//
+// The close of the server itself still runs. The hook changes the
+// reported result alone, so the node log carries the failure line.
+//
+//export TsnetFailNextDeferredClose
+func TsnetFailNextDeferredClose() C.int {
+	failNextDeferredClose.Store(true)
+	return 0
+}
+
+// pendingCloseTransfers counts the pending server closes that a last
+// dial took from the record of its node.
+var pendingCloseTransfers atomic.Int64
+
+// notePendingCloseTransfer counts one pending close that a dial took.
+//
+// endDial calls it before it starts the goroutine of that close. The
+// count therefore stands when the dial reports its result.
+func notePendingCloseTransfer() {
+	pendingCloseTransfers.Add(1)
+}
+
+// TsnetPendingCloseTransfers reports the count of pending server
+// closes that a last dial took.
+//
+// TsnetDeferredServerCloses counts the closes that a node gave away.
+// This count names the dial that took one. The two counts differ while
+// a dial still stands in the gate of its node.
+//
+// The count rises before the goroutine of the close starts. A test
+// reads it right after the report of a dial, so it needs no timer.
+//
+//export TsnetPendingCloseTransfers
+func TsnetPendingCloseTransfers() C.int {
+	return C.int(pendingCloseTransfers.Load())
 }
 
 // deferredServerCloses counts the server closes that the overlay gave
@@ -1018,6 +1168,40 @@ func noteLogFileCreated() {
 //export TsnetLogFilesCreated
 func TsnetLogFilesCreated() C.int {
 	return C.int(logFilesCreated.Load())
+}
+
+// logFileCloses counts the log files that the overlay closed.
+var logFileCloses atomic.Int64
+
+// noteLogFileClosed counts one closed log file of the overlay.
+//
+// The two close sites of a node call it: closeNode on the immediate
+// path, and finishDeferredClose on the deferred path.
+func noteLogFileClosed() {
+	logFileCloses.Add(1)
+}
+
+// TsnetLogFileCloses reports the count of node log files that the
+// overlay closed.
+//
+// The count covers the two close sites of a node: closeNode on the
+// immediate path, and finishDeferredClose on the deferred path. A
+// second log route install of one node closes an earlier file, and
+// that close stays out of the count. The install belongs to the setup
+// of the node, not to its close.
+//
+// The close of the log file gives the reader of the host program its
+// end of file. One node must close its file one time only. On the
+// deferred path that close must also come after the close of the
+// server: the close of the server writes its last lines through the
+// same route.
+//
+// The file itself is invisible from the other side of the FFI, so a
+// test reads this count.
+//
+//export TsnetLogFileCloses
+func TsnetLogFileCloses() C.int {
+	return C.int(logFileCloses.Load())
 }
 
 // TsnetTrackedPhase reports the lifecycle phase of the node of sd.

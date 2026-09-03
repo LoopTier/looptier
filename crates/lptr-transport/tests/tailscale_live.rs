@@ -24,10 +24,14 @@
 use lptr_transport::DEFAULT_PORT;
 use lptr_transport::stack::NetworkStack;
 use lptr_transport::tailscale::{
-    TailscaleNode, accept_test_conn, arm_dial_hold, arm_drain_recheck_hold, conn_cleanup_total,
-    conn_copy_exit_total, deferred_server_closes, open_test_conn, release_held_dial,
-    release_held_drain_recheck, reuse_test_conn_number, server_close_starts, server_closes,
-    test_conn_cleanups, tracked_conns, wait_for_held_dial, wait_for_held_drain_recheck,
+    NodeLog, TailscaleNode, accept_test_conn, arm_deferred_close_hold, arm_deferred_log_close_hold,
+    arm_dial_hold, arm_drain_recheck_hold, conn_cleanup_total, conn_copy_exit_total,
+    deferred_server_closes, fail_next_deferred_close, live_log_readers, log_file_closes,
+    open_test_conn, pending_close_transfers, release_held_deferred_close,
+    release_held_deferred_log_close, release_held_dial, release_held_drain_recheck,
+    reuse_test_conn_number, server_close_starts, server_closes, test_conn_cleanups, tracked_conns,
+    wait_for_held_deferred_close, wait_for_held_deferred_log_close, wait_for_held_dial,
+    wait_for_held_drain_recheck,
 };
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -78,6 +82,21 @@ const DRAIN_CLOSE_WAIT: Duration = Duration::from_secs(10);
 /// A close that waits for a dial must still stand after this time.
 const SETTLE: Duration = Duration::from_millis(400);
 
+/// The wait for the report of a dial that gave a close away.
+///
+/// The last dial of a node hands the close of the server to a
+/// goroutine of its own. The dial then returns at once. The bound
+/// stays under the hold bound of the overlay, thirty seconds. A dial
+/// that runs that close itself therefore misses this bound.
+const DEFERRED_REPORT_WAIT: Duration = Duration::from_secs(10);
+
+/// The wait for one line of a node to reach its log record.
+///
+/// The reader thread of this side takes the line from the pipe and
+/// puts it into the rings of the record. The bound covers a loaded
+/// host, and it stays under the hold bound of the overlay.
+const LOG_LINE_WAIT: Duration = Duration::from_secs(10);
+
 /// The bound of the runtime shutdown of a test.
 ///
 /// A failed run can leave an accept call on a blocking thread. The
@@ -94,6 +113,12 @@ const UNROUTED_ADDRESS: &str = "100.64.0.99";
 
 /// The mark that one live connection carries.
 const MARK: &[u8] = b"live";
+
+/// The text of the line that a failed deferred close writes.
+///
+/// `finishDeferredClose` of `go/looptier_node.go` writes it through
+/// the log route of the node. No caller reads the error of that close.
+const DEFERRED_FAILURE_MARK: &str = "the close of the node after its last dial failed";
 
 /// Resolve the headscale test binary path.
 ///
@@ -612,16 +637,23 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
 /// time, right after the dial.
 ///
 /// That close runs on its own goroutine, so the dial itself returns at
-/// once. The test therefore waits for the count of the overlay.
+/// once. A second hold keeps that goroutine before the close of the
+/// server. The dial must report its result while that hold stands.
 ///
 /// The hold keeps the dial in its gate for the whole drain bound. The
 /// mark of the overlay names a close of the server that began. The
 /// test therefore tells a close in flight from a close that never
 /// ran.
 ///
-/// Falsification: close the server after the drain bound in `closeNode`
-/// of `go/looptier_node.go`, whatever `waitForDials` reports. The mark
-/// then rises while the dial stands in its gate.
+/// Falsification (the drain bound): close the server after the drain
+/// bound in `closeNode` of `go/looptier_node.go`, whatever
+/// `waitForDials` reports. The mark then rises while the dial stands
+/// in its gate.
+///
+/// Falsification (the goroutine): call `finishDeferredClose` directly
+/// in `endDial` of `go/looptier_node.go`, in the place of the `go`
+/// statement. The dial then stands in the hold of that close, and it
+/// reports nothing inside `DEFERRED_REPORT_WAIT`.
 #[test]
 fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
     let control = ControlFixture::start();
@@ -639,34 +671,58 @@ fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
     let runtime = test_runtime();
     let starts = server_close_starts();
     let closes = server_closes();
-    let (held, closed, starts_held, closes_held, dial_result) = runtime.block_on(async {
-        arm_dial_hold();
-        let dial_node = std::sync::Arc::clone(&node);
-        let dial = tokio::spawn(async move { dial_node.dial(UNROUTED_ADDRESS, PORT).await });
-        let held = tokio::task::spawn_blocking(|| wait_for_held_dial(DIAL_WAIT))
-            .await
-            .unwrap_or(false);
+    let (held, closed, starts_held, closes_held, at_deferred, dial_result) =
+        runtime.block_on(async {
+            arm_dial_hold();
+            let dial_node = std::sync::Arc::clone(&node);
+            let dial = tokio::spawn(async move { dial_node.dial(UNROUTED_ADDRESS, PORT).await });
+            let held = tokio::task::spawn_blocking(|| wait_for_held_dial(DIAL_WAIT))
+                .await
+                .unwrap_or(false);
 
-        // The dial keeps its place in the gate. The close of the node
-        // therefore reaches the drain bound of the overlay.
-        let close_node = std::sync::Arc::clone(&node);
-        let close = tokio::spawn(async move { close_node.close().await });
-        let closed = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await.is_ok();
+            // The dial keeps its place in the gate. The close of the
+            // node therefore reaches the drain bound of the overlay.
+            let close_node = std::sync::Arc::clone(&node);
+            let close = tokio::spawn(async move { close_node.close().await });
+            let closed = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await.is_ok();
 
-        // The dial still stands in its gate here.
-        let starts_held = server_close_starts();
-        let closes_held = server_closes();
+            // The dial still stands in its gate here.
+            let starts_held = server_close_starts();
+            let closes_held = server_closes();
 
-        release_held_dial();
-        let dial_result = tokio::time::timeout(DIAL_WAIT, dial).await;
-        (held, closed, starts_held, closes_held, dial_result)
-    });
+            // The second hold keeps the deferred close before the
+            // close of the server. The arm stands before the release
+            // of the dial, so no close can pass the hold point first.
+            arm_deferred_close_hold();
+            release_held_dial();
+            let at_deferred =
+                tokio::task::spawn_blocking(|| wait_for_held_deferred_close(DRAIN_CLOSE_WAIT))
+                    .await
+                    .unwrap_or(false);
+            // The deferred close stands in its hold. The dial must
+            // report its result all the same: that close belongs to a
+            // goroutine of its own.
+            let dial_result = tokio::time::timeout(DEFERRED_REPORT_WAIT, dial).await;
+            release_held_deferred_close();
+            (
+                held,
+                closed,
+                starts_held,
+                closes_held,
+                at_deferred,
+                dial_result,
+            )
+        });
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
 
     assert!(held, "the dial must reach the window of its gate");
     assert!(
         closed,
         "the close of the node must return inside the drain bound"
+    );
+    assert!(
+        at_deferred,
+        "the deferred close of the node must reach its own window"
     );
     assert_eq!(
         starts_held, starts,
@@ -819,10 +875,14 @@ fn a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
 /// That close runs on its own goroutine, so the last dial returns at
 /// once. The test therefore waits for the count of the overlay.
 ///
+/// `endDial` counts each transfer of a pending close before it starts
+/// that goroutine. The count stands when a dial reports its result, so
+/// the test needs no timer between the two dials.
+///
 /// Falsification: move the pending transfer of `endDial` in
 /// `go/looptier_node.go` outside its zero-count condition. The first
-/// dial then closes the server, and the second dial still stands in
-/// its gate.
+/// dial then takes the close of the server, and the transfer count
+/// rises after its report.
 #[test]
 fn the_last_dial_of_two_closes_the_server_of_the_node() {
     let control = ControlFixture::start();
@@ -840,7 +900,17 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
     let runtime = test_runtime();
     let starts = server_close_starts();
     let closes = server_closes();
-    let (held, closed, starts_held, first, starts_after_first, second) = runtime.block_on(async {
+    let transfers = pending_close_transfers();
+    let (
+        held,
+        closed,
+        starts_held,
+        first,
+        starts_after_first,
+        transfers_after_first,
+        second,
+        transfers_after_second,
+    ) = runtime.block_on(async {
         // One arm holds one dial. The gate of the node therefore
         // carries two dials at one time.
         arm_dial_hold();
@@ -868,14 +938,28 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
 
         // The first dial returns. The second one still stands in
         // the gate, so the close of the server must wait for it.
+        //
+        // `endDial` counts the transfer of the pending close before it
+        // starts the goroutine of that close. The count therefore
+        // stands when a dial reports its result.
         release_held_dial();
         let first = tokio::time::timeout(DIAL_WAIT, results.recv()).await;
-        tokio::time::sleep(SETTLE).await;
         let starts_after_first = server_close_starts();
+        let transfers_after_first = pending_close_transfers();
 
         release_held_dial();
         let second = tokio::time::timeout(DIAL_WAIT, results.recv()).await;
-        (held, closed, starts_held, first, starts_after_first, second)
+        let transfers_after_second = pending_close_transfers();
+        (
+            held,
+            closed,
+            starts_held,
+            first,
+            starts_after_first,
+            transfers_after_first,
+            second,
+            transfers_after_second,
+        )
     });
     // The close of the server runs on its own goroutine, after the
     // last dial of the node returned.
@@ -904,13 +988,187 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
         );
     }
     assert_eq!(
+        transfers_after_first, transfers,
+        "the first dial of two must not take the close of the server"
+    );
+    assert_eq!(
         starts_after_first, starts,
         "the first dial of two must not close the server"
+    );
+    assert_eq!(
+        transfers_after_second,
+        transfers + 1,
+        "the last dial of the node must take the close of the server"
     );
     assert!(ran, "the last dial of the node must close the server");
     assert_eq!(
         server_close_starts(),
         starts + 1,
         "the close of the server must begin one time"
+    );
+}
+
+/// The deferred close of a node ends its log route last.
+///
+/// A dial can stand past the drain bound of the overlay. The close of
+/// the node then gives the close of the server to the last dial of
+/// that node, on a goroutine of its own. That goroutine owns the log
+/// file of the node.
+///
+/// The order of the two steps is fixed. `Server.Close` writes its last
+/// lines through the log route of the node. A failed close of that
+/// path also writes one line: no caller reads its error. The log file
+/// must therefore close after the close of the server. It closes one
+/// time, and the reader thread of this side then reads its end of
+/// file.
+///
+/// The test drives that order with two hooks of the overlay. One hook
+/// makes the deferred close report a failure, so the failure line
+/// exists. A real close of a live server rarely fails. The second hook
+/// holds the goroutine between the close of the server and the close
+/// of the log file. No timer of a test can reach that window.
+///
+/// Falsification (the immediate close): close the log file of
+/// `closeNode` in `go/looptier_node.go` whatever `deferred` says. The
+/// file then closes before the deferred close, and the failure line
+/// reaches no reader.
+///
+/// Falsification (the deferred close): drop the log file close of
+/// `finishDeferredClose` in `go/looptier_node.go`. The file then stays
+/// open, and the reader thread of this side never ends.
+///
+/// Falsification (the failure line): drop the `Logf` call of
+/// `finishDeferredClose` in `go/looptier_node.go`. The failed close
+/// then reaches no log route.
+#[test]
+fn the_deferred_close_of_a_node_ends_its_log_route_last() {
+    let control = ControlFixture::start();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let readers = live_log_readers();
+    let log = std::sync::Arc::new(NodeLog::with_secret(&control.url, &control.key1));
+    let node = std::sync::Arc::new(
+        TailscaleNode::join_with_log(
+            dir.path().join("log-order-node"),
+            &control.url,
+            &control.key1,
+            "log-order-node",
+            std::sync::Arc::clone(&log),
+        )
+        .expect("the node must join the fixture tailnet"),
+    );
+    assert_eq!(
+        live_log_readers(),
+        readers + 1,
+        "the node must hold one log reader thread"
+    );
+
+    let runtime = test_runtime();
+    let closes = server_closes();
+    let deferred = deferred_server_closes();
+    let file_closes = log_file_closes();
+    let (held, closed, dial_result, at_log_hold, closes_at_hold, files_at_hold, failure_seen) =
+        runtime.block_on(async {
+            arm_dial_hold();
+            let dial_node = std::sync::Arc::clone(&node);
+            let dial = tokio::spawn(async move { dial_node.dial(UNROUTED_ADDRESS, PORT).await });
+            let held = tokio::task::spawn_blocking(|| wait_for_held_dial(DIAL_WAIT))
+                .await
+                .unwrap_or(false);
+
+            // The deferred close must report a failure, so the overlay
+            // writes its failure line. The hold then keeps that close
+            // between the close of the server and the close of the log
+            // file. Both hooks stand before the close of the node.
+            fail_next_deferred_close();
+            arm_deferred_log_close_hold();
+
+            // The dial keeps its place in the gate. The close of the
+            // node therefore reaches the drain bound of the overlay,
+            // and it gives the close of the server away.
+            let close_node = std::sync::Arc::clone(&node);
+            let close = tokio::spawn(async move { close_node.close().await });
+            let closed = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await.is_ok();
+
+            release_held_dial();
+            let dial_result = tokio::time::timeout(DIAL_WAIT, dial).await;
+
+            let at_log_hold =
+                tokio::task::spawn_blocking(|| wait_for_held_deferred_log_close(DRAIN_WAIT))
+                    .await
+                    .unwrap_or(false);
+            // The close of the server returned at this point, and the
+            // log file of the node is still open.
+            let closes_at_hold = server_closes();
+            let files_at_hold = log_file_closes();
+            let poll_log = std::sync::Arc::clone(&log);
+            let failure_seen = tokio::task::spawn_blocking(move || {
+                wait_until(LOG_LINE_WAIT, || {
+                    poll_log
+                        .recent()
+                        .iter()
+                        .any(|line| line.contains(DEFERRED_FAILURE_MARK))
+                })
+            })
+            .await
+            .unwrap_or(false);
+
+            release_held_deferred_log_close();
+            (
+                held,
+                closed,
+                dial_result,
+                at_log_hold,
+                closes_at_hold,
+                files_at_hold,
+                failure_seen,
+            )
+        });
+    let file_closed = wait_until(DRAIN_WAIT, || log_file_closes() == file_closes + 1);
+    let readers_ended = wait_until(DRAIN_WAIT, || live_log_readers() == readers);
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+
+    assert!(held, "the dial must reach the window of its gate");
+    assert!(
+        closed,
+        "the close of the node must return inside the drain bound"
+    );
+    assert_eq!(
+        deferred_server_closes(),
+        deferred + 1,
+        "the close of the node must go to the last dial of that node"
+    );
+    let outcome = dial_result
+        .expect("the dial must return inside the bound")
+        .expect("the dial task must not panic");
+    assert!(
+        outcome.is_err(),
+        "a dial against the close of its node must fail"
+    );
+    assert!(
+        at_log_hold,
+        "the deferred close must reach the window before its log file close"
+    );
+    assert_eq!(
+        closes_at_hold,
+        closes + 1,
+        "the close of the server must return before the log file closes"
+    );
+    assert_eq!(
+        files_at_hold, file_closes,
+        "the log file must stay open until the close of the server returned"
+    );
+    assert!(
+        failure_seen,
+        "the failure of the deferred close must reach the log route of the node"
+    );
+    assert!(file_closed, "the deferred close must close the log file");
+    assert_eq!(
+        log_file_closes(),
+        file_closes + 1,
+        "the log file of the node must close one time"
+    );
+    assert!(
+        readers_ended,
+        "the log reader thread of the node must end at the end of file"
     );
 }
