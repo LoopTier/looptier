@@ -877,6 +877,29 @@ func newTestConnPair() (net.Conn, C.int, error) {
 	return netConn, C.int(fds[1]), nil
 }
 
+// socketCloseOnExec makes one socket and marks it close-on-exec.
+//
+// The flag SOCK_CLOEXEC belongs to Linux. The Go syscall package
+// declares no such name on macOS. The portable form therefore makes
+// the socket without a flag, and then sets the flag with fcntl. The
+// two steps stand under the read side of syscall.ForkLock. A fork of
+// another goroutine then cannot run between them, and no child
+// process inherits the descriptor. The Go standard library uses the
+// same form in net.sysSocket.
+//
+// It returns the descriptor on success, and -1 with the error of the
+// socket call on failure.
+func socketCloseOnExec(domain, typ, proto int) (int, error) {
+	syscall.ForkLock.RLock()
+	defer syscall.ForkLock.RUnlock()
+	fd, err := syscall.Socket(domain, typ, proto)
+	if err != nil {
+		return -1, err
+	}
+	syscall.CloseOnExec(fd)
+	return fd, nil
+}
+
 // holdNumber holds every free number below number, so the next socket
 // of the process takes number itself.
 //
@@ -893,7 +916,7 @@ func newTestConnPair() (net.Conn, C.int, error) {
 // The number must be free at the call. It is free, and it is the
 // lowest free number, when the function reports true.
 func holdNumber(number C.int) ([]int, bool) {
-	anchor, err := syscall.Socket(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	anchor, err := socketCloseOnExec(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
 	if err != nil {
 		return nil, false
 	}
