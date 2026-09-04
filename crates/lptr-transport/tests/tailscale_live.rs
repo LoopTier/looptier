@@ -41,7 +41,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const PORT: u16 = DEFAULT_PORT;
 
 /// The wait for the control server to answer on its port.
-const CONTROL_WAIT: Duration = Duration::from_secs(15);
+///
+/// The control server makes its keys and its database at the start.
+/// The bound covers that work on a loaded host.
+const CONTROL_WAIT: Duration = Duration::from_secs(30);
+
+/// The count of error output lines that a failure message carries.
+const ERROR_OUTPUT_LINES: usize = 20;
 
 /// The wait for one node to see the other node of the tailnet.
 const PEER_WAIT: Duration = Duration::from_secs(60);
@@ -92,9 +98,9 @@ const DEFERRED_REPORT_WAIT: Duration = Duration::from_secs(10);
 
 /// The wait for one line of a node to reach its log record.
 ///
-/// The reader thread of this side takes the line from the pipe and
-/// puts it into the rings of the record. The bound covers a loaded
-/// host, and it stays under the hold bound of the overlay.
+/// The reader thread of this side takes the line from the pipe. It
+/// then puts the line into the rings of the record. The bound covers
+/// a loaded host, and it stays under the hold bound of the overlay.
 const LOG_LINE_WAIT: Duration = Duration::from_secs(10);
 
 /// The bound of the runtime shutdown of a test.
@@ -170,7 +176,37 @@ struct ControlFixture {
 
 impl ControlFixture {
     /// Start the control server and make two keys.
+    ///
+    /// One attempt takes a free loopback port. Another process of the
+    /// host can take that port first, and the control server then
+    /// fails. The function therefore runs a second attempt on a new
+    /// port. The text of both attempts reaches the panic message.
     fn start() -> Self {
+        match Self::try_start() {
+            Ok(fixture) => fixture,
+            Err(first) => match Self::try_start() {
+                Ok(fixture) => fixture,
+                Err(second) => panic!(
+                    "the control server failed on two ports.\n\
+                     --- the first attempt ---\n{first}\n\
+                     --- the second attempt ---\n{second}"
+                ),
+            },
+        }
+    }
+
+    /// Start one control server on one free loopback port.
+    ///
+    /// The probe socket holds the port until the start of the child.
+    /// The drop of that socket stands right before the start, so the
+    /// window for another process stays short.
+    ///
+    /// The wait for the port watches the child too. It ends at the
+    /// exit of the child, and it ends at [`CONTROL_WAIT`]. The failure
+    /// text names the wait that ended, the time of the wait, and the
+    /// error output of the child. The caller then starts a new
+    /// attempt.
+    fn try_start() -> Result<Self, String> {
         let bin = headscale_bin();
         let dir = tempfile::TempDir::new().expect("the temporary directory must open");
         let listener =
@@ -179,7 +215,6 @@ impl ControlFixture {
             .local_addr()
             .expect("the probe socket must carry an address")
             .port();
-        drop(listener);
         let url = format!("http://127.0.0.1:{port}");
         let cfg_path = dir.path().join("config.yaml");
         let config = format!(
@@ -205,6 +240,15 @@ impl ControlFixture {
         );
         std::fs::write(&cfg_path, &config).expect("the configuration must write");
 
+        // The failure message of the fixture carries the error output
+        // of the control server. A file takes that output: a pipe
+        // without a reader would hold the child at a full buffer.
+        let error_path = dir.path().join("control.err");
+        let error_file = std::fs::File::create(&error_path).expect("the error file must open");
+
+        // The child binds the port at its start, so the probe socket
+        // gives the port up here.
+        drop(listener);
         let mut child = Command::new(&bin)
             .args([
                 "serve",
@@ -212,38 +256,72 @@ impl ControlFixture {
                 cfg_path.to_str().expect("the path must be text"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(error_file))
             .spawn()
             .expect("the control server must start");
 
-        let deadline = Instant::now() + CONTROL_WAIT;
+        let start = Instant::now();
         loop {
-            if Instant::now() > deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("the control server did not answer on its port");
+            // A failed bind ends the child. The exit therefore ends
+            // this wait, and a new attempt takes another port.
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(format!(
+                    "the control server of port {port} left with {status} \
+                     after {:?}. The error output holds:\n{}",
+                    start.elapsed(),
+                    error_output(&error_path)
+                ));
             }
             if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
                 break;
             }
+            if start.elapsed() > CONTROL_WAIT {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "the control server of port {port} answered on no port \
+                     inside CONTROL_WAIT ({CONTROL_WAIT:?}). The wait took \
+                     {:?}. The error output holds:\n{}",
+                    start.elapsed(),
+                    error_output(&error_path)
+                ));
+            }
             std::thread::sleep(Duration::from_millis(200));
         }
 
-        let cfg = cfg_path.to_str().expect("the path must be text");
-        let _ = Command::new(&bin)
-            .args(["--config", cfg, "users", "create", "live-test"])
-            .output()
-            .expect("the user must enter the control server");
-        let key1 = create_key(&bin, cfg);
-        let key2 = create_key(&bin, cfg);
+        let (key1, key2) = match Self::make_keys(&bin, &cfg_path) {
+            Ok(keys) => keys,
+            Err(failure) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!(
+                    "{failure} The error output of the control server \
+                     holds:\n{}",
+                    error_output(&error_path)
+                ));
+            }
+        };
 
-        Self {
+        Ok(Self {
             child,
             url,
             key1,
             key2,
             _dir: dir,
-        }
+        })
+    }
+
+    /// Make the user and the two keys of one control server.
+    fn make_keys(
+        bin: &std::path::Path,
+        cfg_path: &std::path::Path,
+    ) -> Result<(String, String), String> {
+        let cfg = cfg_path.to_str().expect("the path must be text");
+        let _ = Command::new(bin)
+            .args(["--config", cfg, "users", "create", "live-test"])
+            .output()
+            .expect("the user must enter the control server");
+        Ok((create_key(bin, cfg)?, create_key(bin, cfg)?))
     }
 }
 
@@ -255,7 +333,10 @@ impl Drop for ControlFixture {
 }
 
 /// Make one reusable pre-authentication key.
-fn create_key(bin: &std::path::Path, cfg: &str) -> String {
+///
+/// It gives the failure text back when the control server printed no
+/// key. The caller then starts a new attempt.
+fn create_key(bin: &std::path::Path, cfg: &str) -> Result<String, String> {
     let out = Command::new(bin)
         .args([
             "--config",
@@ -274,8 +355,21 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
     text.lines()
         .map(|l| l.trim())
         .find(|l| l.len() > 20 && !l.contains(' '))
-        .unwrap_or_else(|| panic!("the control server printed no key: {text}"))
-        .to_string()
+        .map(|key| key.to_string())
+        .ok_or_else(|| format!("the control server printed no key: {text}"))
+}
+
+/// Read the last lines of the error output of one control server.
+///
+/// The failure message of the fixture carries the text. A long file
+/// gives its last lines alone: those lines name the failure.
+fn error_output(path: &std::path::Path) -> String {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return "(no error output)".to_string();
+    }
+    lines[lines.len().saturating_sub(ERROR_OUTPUT_LINES)..].join("\n")
 }
 
 /// Wait until `ready` answers true, or until the bound passes.
@@ -334,6 +428,16 @@ fn close_fd(fd: i32) {
 /// The close of the two nodes must drain what is left. The stack close
 /// of a node aborts every endpoint of that node. Both copy goroutines
 /// of each connection then end, and each record leaves the table.
+///
+/// Neither node holds a dial at the close, so each close takes the
+/// immediate path. That path closes the log file of its node inside
+/// the call. The counter of the overlay therefore rises by one when a
+/// close returns.
+///
+/// Falsification (the immediate log file close): drop the
+/// `noteLogFileClosed` call of `closeNode` in `go/looptier_node.go`.
+/// The counter then stays at its value, and both file assertions
+/// fail.
 ///
 /// Falsification (the dial entry): call the upstream `newConn` from
 /// `TsnetDialTimeout` in `go/looptier_dial.go`, in the place of
@@ -500,13 +604,21 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
 
     // The two live connections stay open. The close of each node must
     // end them, so both records leave the table.
-    runtime.block_on(async {
+    //
+    // Neither node holds a dial at this point. Each close therefore
+    // takes the immediate path, and that path closes the log file of
+    // its node inside the call. The counter of the overlay must rise
+    // by one when a close returns.
+    let files = log_file_closes();
+    let (files_after_dial_node, files_after_listen_node) = runtime.block_on(async {
         tokio::time::timeout(CLOSE_WAIT, dial_node.close())
             .await
             .expect("the close of the dialing node must return inside the bound");
+        let after_dial_node = log_file_closes();
         tokio::time::timeout(CLOSE_WAIT, listen_node.close())
             .await
             .expect("the close of the listening node must return inside the bound");
+        (after_dial_node, log_file_closes())
     });
     let drained = wait_until(DRAIN_WAIT, || tracked_conns() == records);
     let final_exits = conn_copy_exit_total();
@@ -516,6 +628,16 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     assert!(
         drained,
         "the close of a node must drain the records of its connections"
+    );
+    assert_eq!(
+        files_after_dial_node,
+        files + 1,
+        "the close of the dialing node must close the log file of that node"
+    );
+    assert_eq!(
+        files_after_listen_node,
+        files + 2,
+        "the close of the listening node must close the log file of that node"
     );
     assert_eq!(
         final_cleanups,
@@ -1011,9 +1133,9 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
 /// The deferred close of a node ends its log route last.
 ///
 /// A dial can stand past the drain bound of the overlay. The close of
-/// the node then gives the close of the server to the last dial of
-/// that node, on a goroutine of its own. That goroutine owns the log
-/// file of the node.
+/// the node then gives the close of the server away. The last dial of
+/// that node runs it, on a goroutine of its own. That goroutine owns
+/// the log file of the node.
 ///
 /// The order of the two steps is fixed. `Server.Close` writes its last
 /// lines through the log route of the node. A failed close of that
@@ -1083,8 +1205,8 @@ fn the_deferred_close_of_a_node_ends_its_log_route_last() {
             arm_deferred_log_close_hold();
 
             // The dial keeps its place in the gate. The close of the
-            // node therefore reaches the drain bound of the overlay,
-            // and it gives the close of the server away.
+            // node therefore reaches the drain bound of the overlay.
+            // It then gives the close of the server away.
             let close_node = std::sync::Arc::clone(&node);
             let close = tokio::spawn(async move { close_node.close().await });
             let closed = tokio::time::timeout(DRAIN_CLOSE_WAIT, close).await.is_ok();

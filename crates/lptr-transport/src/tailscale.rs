@@ -947,10 +947,11 @@ pub fn deferred_server_closes() -> usize {
 /// (test hook).
 ///
 /// The last dial of a node starts that close on a goroutine of its
-/// own, so the dial returns at once. A test arms the hold, releases
-/// the dial, and waits with [`wait_for_held_deferred_close`]. The dial
-/// must report its result while the hold stands. The test then
-/// releases the close with [`release_held_deferred_close`].
+/// own. The dial therefore returns at once. A test arms the hold,
+/// releases the dial, and waits with
+/// [`wait_for_held_deferred_close`]. The dial must report its result
+/// while the hold stands. The test then releases the close with
+/// [`release_held_deferred_close`].
 #[cfg(looptier_test_hooks)]
 pub fn arm_deferred_close_hold() {
     // SAFETY: the function takes no argument and writes one field of
@@ -1016,7 +1017,7 @@ pub fn release_held_deferred_log_close() {
 /// Make the next deferred close report a failure (test hook).
 ///
 /// The close of the server still runs. The hook changes the reported
-/// result alone, so the overlay writes its failure line into the log
+/// result alone. The overlay then writes its failure line into the log
 /// route of the node. A real close of a live server rarely fails, so a
 /// test of that line needs this hook.
 ///
@@ -1049,14 +1050,14 @@ pub fn pending_close_transfers() -> usize {
 /// Return the count of node log files that the overlay closed (test
 /// hook).
 ///
-/// The count covers the two close sites of a node: the immediate path
-/// of the close, and the goroutine of the deferred path. A second log
-/// route install of one node closes an earlier file, and that close
-/// stays out of the count.
+/// The count covers the two close sites of a node. The first site is
+/// the immediate path of the close. The second one is the goroutine
+/// of the deferred path. A second log route install of one node
+/// closes an earlier file, and that close stays out of the count.
 ///
 /// The close of the log file gives the reader thread of this side its
 /// end of file. One node closes its file one time. On the deferred
-/// path that close must follow the close of the server: the close of
+/// path that close must follow the close of the server. The close of
 /// the server writes its last lines through the same route.
 ///
 /// The file itself is invisible from this side, so a test reads this
@@ -1331,6 +1332,24 @@ pub struct NodeLog {
     dropped: AtomicUsize,
     /// The state of the join in flight.
     join: Mutex<JoinState>,
+    /// The line watch of a test.
+    #[cfg(looptier_test_hooks)]
+    watch: Mutex<LineWatch>,
+}
+
+/// The line watch of one node log record.
+///
+/// The general ring keeps the last lines alone. A later line of the
+/// node therefore takes an earlier line out of that ring. The watch
+/// reads every line at the record step, and its answer stays. No
+/// later line can hide the answer.
+#[cfg(looptier_test_hooks)]
+#[derive(Default)]
+struct LineWatch {
+    /// The text that the watch looks for, or `None`.
+    text: Option<String>,
+    /// One recorded line held the text of the watch.
+    seen: bool,
 }
 
 /// The join state of one node log record.
@@ -1399,6 +1418,8 @@ impl NodeLog {
             lines: Mutex::new(LogLines::default()),
             dropped: AtomicUsize::new(0),
             join: Mutex::new(JoinState::default()),
+            #[cfg(looptier_test_hooks)]
+            watch: Mutex::new(LineWatch::default()),
         }
     }
 
@@ -1436,6 +1457,8 @@ impl NodeLog {
     /// to the log sink. The rings therefore hold the cause of a failed
     /// join even while the tracing sink takes nothing.
     fn push_rings(&self, line: &str) {
+        #[cfg(looptier_test_hooks)]
+        self.note_watch(line);
         let kept = cut_bytes(line, LOG_LINE_BYTES).to_string();
         if let Ok(mut lines) = self.lines.lock() {
             push_bounded(&mut lines.recent, kept.clone(), LOG_RING_LINES);
@@ -1444,6 +1467,50 @@ impl NodeLog {
             } else if names_control_failure(line) {
                 push_cause(&mut lines.failure_hits, kept);
             }
+        }
+    }
+
+    /// Watch every later line of this record for `text` (test hook).
+    ///
+    /// A test that reads the general ring can miss a line: a later
+    /// line takes the earlier one out of that ring. The watch reads
+    /// each line at the record step instead, and its answer stays.
+    ///
+    /// The call also clears the answer of an earlier watch.
+    ///
+    /// The method belongs to the test hooks of the crate.
+    #[cfg(looptier_test_hooks)]
+    pub fn watch_line(&self, text: &str) {
+        if let Ok(mut watch) = self.watch.lock() {
+            watch.text = Some(text.to_string());
+            watch.seen = false;
+        }
+    }
+
+    /// Report whether one line held the watched text (test hook).
+    ///
+    /// It gives `false` before a call of [`NodeLog::watch_line`].
+    ///
+    /// The method belongs to the test hooks of the crate.
+    #[cfg(looptier_test_hooks)]
+    pub fn watched_line_seen(&self) -> bool {
+        match self.watch.lock() {
+            Ok(watch) => watch.seen,
+            Err(_) => false,
+        }
+    }
+
+    /// Give one recorded line to the line watch (test hook).
+    #[cfg(looptier_test_hooks)]
+    fn note_watch(&self, line: &str) {
+        if let Ok(mut watch) = self.watch.lock()
+            && !watch.seen
+            && watch
+                .text
+                .as_deref()
+                .is_some_and(|text| line.contains(text))
+        {
+            watch.seen = true;
         }
     }
 
@@ -3029,14 +3096,20 @@ impl Drop for TailscaleNode {
     /// here, and the drop leaves it.
     ///
     /// The log file closes on one of two paths. On the immediate path
-    /// the overlay closes it inside this call, so the reader thread
-    /// ends before the drop returns. On the deferred path a dial stood
-    /// past the drain bound of the overlay. The last dial of the node
-    /// then takes the close of the server, on a goroutine of its own.
-    /// That goroutine owns the log file, so it controls the end of
-    /// file of the route. This drop returns before it, and the reader
-    /// thread still runs at that point. The exit of the process does
-    /// not wait for the goroutine.
+    /// the overlay closes it inside this call. On the deferred path a
+    /// dial stood past the drain bound of the overlay. The last dial
+    /// of the node then takes the close of the server, on a goroutine
+    /// of its own. That goroutine owns the log file, and it closes the
+    /// file after the close of the server.
+    ///
+    /// Nothing synchronizes that goroutine with this drop. The
+    /// goroutine can end before the drop returns, and it can end after
+    /// it.
+    ///
+    /// The reader thread of the route ends when it reads the end of
+    /// file. The close of the log file makes that end available. No
+    /// caller joins the reader thread. The exit of the process waits
+    /// for neither the thread nor the goroutine.
     ///
     /// A close that is in flight owns the node. The drop then returns
     /// at once. A second close would otherwise block the thread of the

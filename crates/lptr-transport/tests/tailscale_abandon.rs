@@ -115,31 +115,6 @@ impl ClosedPort {
     }
 }
 
-/// Watch one node log record until it holds the user log mark.
-///
-/// The general ring keeps the last 32 lines only. The node writes its
-/// user log lines at the start of the backend, and it then fills the
-/// ring with the lines of its control retry. A slow reader therefore
-/// misses the mark, so the watcher polls the ring often and stops at
-/// the first hit.
-///
-/// The thread gives `true` when it found the mark.
-fn watch_for_user_log(log: Arc<NodeLog>) -> std::thread::JoinHandle<bool> {
-    std::thread::Builder::new()
-        .name("user-log-watch".to_string())
-        .spawn(move || {
-            let deadline = Instant::now() + USER_LOG_WAIT;
-            while Instant::now() < deadline {
-                if log.recent().iter().any(|line| line.contains(USER_LOG_MARK)) {
-                    return true;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            false
-        })
-        .expect("the watch thread must start")
-}
-
 /// Run one test of this binary again, with the start delay knob set.
 ///
 /// The Go runtime copies the process environment when the c-archive
@@ -253,9 +228,11 @@ fn abandon_one_join(control_url: &str, name: &str) -> u32 {
         .expect("the state directory must take the public mode");
     let log = Arc::new(NodeLog::with_secret(control_url, FAKE_KEY));
 
-    // The watch starts before the join, so no user log line can pass
-    // it.
-    let watcher = watch_for_user_log(Arc::clone(&log));
+    // The watch stands before the join, so no user log line can pass
+    // it. The answer of the watch stays, so a later line of the node
+    // cannot hide it. A watch on the general ring would lose the mark
+    // to the lines of the control retry.
+    log.watch_line(USER_LOG_MARK);
     let join_log = Arc::clone(&log);
     let join_url = control_url.to_string();
     let join_dir = state_dir.clone();
@@ -268,14 +245,14 @@ fn abandon_one_join(control_url: &str, name: &str) -> u32 {
 
     // The node writes its backend state through its user logger. The
     // overlay route covers both loggers, so that line must reach the
-    // record.
+    // record. The wait carries the bound `USER_LOG_WAIT`.
     //
     // Falsification: drop the `s.s.UserLogf = write` assignment from
     // `TsnetSetLogFDTracked` in the overlay file `go/looptier_logs.go`
     // -> the line goes to the process error output and this assertion
     // fails.
     assert!(
-        watcher.join().expect("the watch thread must not panic"),
+        wait_until(USER_LOG_WAIT, || log.watched_line_seen()),
         "the route must carry the user log of the node"
     );
 

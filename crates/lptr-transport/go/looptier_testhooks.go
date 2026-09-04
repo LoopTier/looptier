@@ -382,8 +382,9 @@ func TsnetDeferredCloseHoldRelease() C.int {
 	return deferredCloseHold.release()
 }
 
-// deferredLogCloseHold holds the deferred close of one node between
-// the close of its server and the close of its log file.
+// deferredLogCloseHold holds the deferred close of one node. The hold
+// stands between the close of its server and the close of its log
+// file.
 //
 // The close of the server writes its last lines through the log route
 // of the node. The log file must therefore close after that call. The
@@ -1184,16 +1185,16 @@ func noteLogFileClosed() {
 // TsnetLogFileCloses reports the count of node log files that the
 // overlay closed.
 //
-// The count covers the two close sites of a node: closeNode on the
-// immediate path, and finishDeferredClose on the deferred path. A
-// second log route install of one node closes an earlier file, and
-// that close stays out of the count. The install belongs to the setup
-// of the node, not to its close.
+// The count covers the two close sites of a node. closeNode closes
+// the file on the immediate path. finishDeferredClose closes it on
+// the deferred path. A second log route install of one node closes an
+// earlier file, and that close stays out of the count. The install
+// belongs to the setup of the node, not to its close.
 //
 // The close of the log file gives the reader of the host program its
 // end of file. One node must close its file one time only. On the
 // deferred path that close must also come after the close of the
-// server: the close of the server writes its last lines through the
+// server. The close of the server writes its last lines through the
 // same route.
 //
 // The file itself is invisible from the other side of the FFI, so a
