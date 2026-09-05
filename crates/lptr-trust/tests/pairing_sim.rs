@@ -2910,13 +2910,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for AlertAfterFrame
 
 /// An alert after a frame of the target is no refusal.
 ///
-/// The target sends pair_info and verify_start. The alert follows those
-/// two frames. The refusal window closed with the first frame, so the
-/// initiator reports an ordinary failure of the pairing session.
+/// The target sends pair_info. The alert follows that one frame. The
+/// refusal window closed with it, so the initiator reports an ordinary
+/// failure of the pairing session.
 ///
 /// Falsification: drop the first-frame tracking in `run_initiator`
-/// (wire.rs). The initiator then names the peer refusal and the
-/// assertion goes RED.
+/// (wire.rs), or move the tracking behind the second frame. The
+/// initiator then names the peer refusal and the assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_alert_after_a_target_frame_is_no_refusal() {
     let requester = make_device();
@@ -2942,7 +2942,7 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
         .await
     });
 
-    let mut stream = AlertAfterFrames::new(pair_a, 2);
+    let mut stream = AlertAfterFrames::new(pair_a, 1);
     let result = wire::run_initiator(
         &mut stream,
         dial_outcome,

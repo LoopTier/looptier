@@ -1155,7 +1155,9 @@ where
             let _ = manager.lock().map(|mut mgr| {
                 let _ = mgr.cancel(&request_id);
             });
-            if e.to_string().contains("read frame len") {
+            // An alert keeps its kind. The caller owns the refusal
+            // window, and it decides whether a late alert is a refusal.
+            if matches!(e, TrustError::PeerRejected) || e.to_string().contains("read frame len") {
                 return Err(e);
             }
             return Err(TrustError::Io {

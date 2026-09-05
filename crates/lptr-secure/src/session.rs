@@ -369,6 +369,133 @@ mod tests {
         DeviceId::from_spki(&[seed; 91])
     }
 
+    /// How the fake stream answers every read.
+    enum ReadAnswer {
+        /// The read fails with the refusal alert of the listener.
+        Alert,
+        /// The read fails with a plain reset of the connection.
+        Reset,
+        /// The read gives one application byte.
+        Data,
+        /// The read never completes.
+        Never,
+    }
+
+    /// A stream that answers every read in one fixed way.
+    ///
+    /// The refusal check reads once after a failed write. The fake gives
+    /// that read a known answer, so the check runs without a peer.
+    struct FakeRead(ReadAnswer);
+
+    impl AsyncRead for FakeRead {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            match self.get_mut().0 {
+                // The shape that tokio-rustls builds for a received alert.
+                ReadAnswer::Alert => std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    rustls::Error::AlertReceived(rustls::AlertDescription::AccessDenied),
+                ))),
+                ReadAnswer::Reset => std::task::Poll::Ready(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                ))),
+                ReadAnswer::Data => {
+                    buf.put_slice(&[0x01]);
+                    std::task::Poll::Ready(Ok(()))
+                }
+                ReadAnswer::Never => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    /// The failure that the write of a frame reports.
+    fn write_failure() -> SecureError {
+        SecureError::Io {
+            context: "write frame".to_string(),
+            source: std::io::Error::from(std::io::ErrorKind::BrokenPipe),
+        }
+    }
+
+    /// Check that the call gave back the failure of the write.
+    fn assert_write_failure(result: SecureError) {
+        match result {
+            SecureError::Io { context, source } => {
+                assert_eq!(context, "write frame", "the write failure must come back");
+                assert_eq!(source.kind(), std::io::ErrorKind::BrokenPipe);
+            }
+            other => panic!("the write failure must come back: {other:?}"),
+        }
+    }
+
+    /// The alert on the read after a failed write is a refusal.
+    ///
+    /// The listener checks the dialer key after the dialer finished its
+    /// own handshake. The alert can wait in the stream when the write
+    /// fails first. One read brings it out.
+    ///
+    /// Falsification: remove the read from
+    /// `refusal_after_write_failure`. The call then gives the write
+    /// failure back and the match goes RED.
+    #[tokio::test]
+    async fn an_alert_after_a_failed_write_is_a_refusal() {
+        let mut stream = FakeRead(ReadAnswer::Alert);
+        let result = refusal_after_write_failure(&mut stream, write_failure()).await;
+        assert!(
+            matches!(result, SecureError::PeerRejected),
+            "the alert must name the refusal: {result:?}"
+        );
+    }
+
+    /// A reset on that read is no refusal.
+    ///
+    /// Falsification: map every read failure to
+    /// [`SecureError::PeerRejected`] in `refusal_after_write_failure`.
+    /// The call then names a refusal and the match goes RED.
+    #[tokio::test]
+    async fn a_reset_after_a_failed_write_is_no_refusal() {
+        let mut stream = FakeRead(ReadAnswer::Reset);
+        let result = refusal_after_write_failure(&mut stream, write_failure()).await;
+        assert_write_failure(result);
+    }
+
+    /// Application bytes on that read are no refusal.
+    ///
+    /// The peer sent data before the write failed. The read consumes one
+    /// byte of it, and the caller ends the connection.
+    ///
+    /// Falsification: treat a successful read as a refusal in
+    /// `refusal_after_write_failure`. The match then goes RED.
+    #[tokio::test]
+    async fn application_bytes_after_a_failed_write_are_no_refusal() {
+        let mut stream = FakeRead(ReadAnswer::Data);
+        let result = refusal_after_write_failure(&mut stream, write_failure()).await;
+        assert_write_failure(result);
+    }
+
+    /// A read that never answers ends at the bound.
+    ///
+    /// The paused clock proves the bound: the call returns after
+    /// [`REFUSAL_READ_TIMEOUT_MS`] of virtual time, not before.
+    ///
+    /// Falsification: remove the timeout from
+    /// `refusal_after_write_failure`. The call then never returns and the
+    /// test times out.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_without_an_answer_ends_at_the_bound() {
+        let mut stream = FakeRead(ReadAnswer::Never);
+        let start = tokio::time::Instant::now();
+        let result = refusal_after_write_failure(&mut stream, write_failure()).await;
+        let waited = start.elapsed();
+        assert_write_failure(result);
+        assert!(
+            waited >= std::time::Duration::from_millis(REFUSAL_READ_TIMEOUT_MS),
+            "the call must hold the read until the bound: {waited:?}"
+        );
+    }
+
     /// The tie-break is deterministic: the smaller ID wins.
     #[test]
     fn tiebreak_deterministic() {
