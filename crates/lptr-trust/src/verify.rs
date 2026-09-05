@@ -325,8 +325,8 @@ pub fn derive_triple(handshake_hash: &[u8; 32], transport_secret: &[u8; 32]) -> 
 ///
 /// The first three bytes, each AND `0x3F`, are the indices in [0, 63].
 /// Because 256 / 64 = 4 exactly, the mapping has no bias. Both ends of one
-/// TLS 1.3 handshake export the same 32 bytes, and no observer can compute
-/// them, so both ends reach the same triple.
+/// TLS 1.3 handshake export the same 32 bytes. No observer can compute those
+/// bytes. So both ends reach the same triple.
 pub fn triple_from_material(sas_material: &[u8; 32]) -> [u8; TRIPLE_LEN] {
     let mut triple = [0u8; TRIPLE_LEN];
     for (index, byte) in triple.iter_mut().zip(sas_material.iter()) {

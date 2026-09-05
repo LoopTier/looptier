@@ -391,8 +391,8 @@ async fn no_resumption() {
     assert!(!client_cfg.enable_early_data, "early data must be off");
     assert!(!client_cfg.enable_sni, "server name indication must be off");
 
-    // Both connections share one dialer and one listener configuration, so a
-    // stored ticket of the first connection would reach the second one.
+    // Both connections share one dialer and one listener configuration. A
+    // ticket from the first connection would reach the second one.
     let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
     assert_eq!(server_cfg.max_early_data_size, 0, "early data must be off");
     assert_eq!(server_cfg.send_tls13_tickets, 0, "no ticket may leave");

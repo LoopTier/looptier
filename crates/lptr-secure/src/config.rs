@@ -76,9 +76,9 @@ pub fn client_config(
 
 /// Build the TLS configuration of the listener.
 ///
-/// The listener requires a client key, checks it against the trust store and
-/// the pairing gate, and presents its own raw public key only to a dialer that
-/// offers [`ALPN_V2`].
+/// The listener requires a client key. It checks that key against the trust
+/// store and the pairing gate. It presents its own raw public key only to a
+/// dialer that offers [`ALPN_V2`].
 pub fn server_config(
     signer: Arc<dyn DeviceSigner>,
     trust: Arc<dyn TrustLookup>,
@@ -108,16 +108,16 @@ fn config_error(error: rustls::Error) -> SecureError {
 
 /// A server key resolver that answers only an application protocol list.
 ///
-/// `rustls` resolves the key before it matches the application protocol list,
-/// so this hook cannot see the outcome of the match. It closes the one hole
-/// that `rustls` leaves: a ClientHello without the extension. Such a
-/// ClientHello gets no key, and `rustls` ends the handshake with the
-/// `access_denied` alert.
+/// `rustls` resolves the key before it matches the application protocol list.
+/// This hook cannot see the outcome of the match. It closes the one hole that
+/// `rustls` leaves: a ClientHello without the extension. Such a ClientHello
+/// gets no key, and `rustls` ends the handshake with the `access_denied`
+/// alert.
 ///
 /// A list without [`ALPN_V2`] never reaches the certificate message. The
-/// listener configures one protocol name, so `rustls` ends that handshake
-/// with the `no_application_protocol` alert while it writes the encrypted
-/// extensions, which come before the certificate.
+/// listener configures one protocol name. `rustls` then ends the handshake
+/// with the `no_application_protocol` alert. It sends that alert with the
+/// encrypted extensions, which come before the certificate.
 #[derive(Debug)]
 pub struct AlpnGatedResolver {
     /// The raw public key of this service.

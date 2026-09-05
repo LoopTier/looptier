@@ -45,7 +45,7 @@ pub const P256_SPKI_LEN: usize = 91;
 ///     X (32 bytes) || Y (32 bytes)
 /// ```
 ///
-/// The header ends with the uncompressed point marker, so the last 65 bytes of
+/// The header ends with the uncompressed point marker. The last 65 bytes of
 /// the key are the SEC 1 point. Any other encoding is refused.
 pub const P256_SPKI_PREFIX: [u8; 27] = [
     0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a,
@@ -83,7 +83,7 @@ pub trait TrustLookup: Send + Sync {
 /// The pairing gate as the channel sees it.
 ///
 /// The trust layer implements this trait. The gate is open only while the user
-/// waits for a pairing: no cooldown runs and one request is pending at most.
+/// waits for a pairing. No cooldown runs, and one request is pending at most.
 pub trait PairingGate: Send + Sync {
     /// Return true when the service may start a pairing right now.
     fn may_pair_now(&self) -> bool;
