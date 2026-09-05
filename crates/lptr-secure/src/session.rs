@@ -176,6 +176,48 @@ fn read_error(source: std::io::Error) -> SecureError {
     crate::handshake::stream_failure("read frame", source)
 }
 
+/// The bound on the one read that looks for a refusal alert.
+///
+/// A failed write leaves the connection dead, so that read answers at
+/// once. The bound protects the task from a transport that fails a write
+/// and holds the read open.
+pub const REFUSAL_READ_TIMEOUT_MS: u64 = 1000;
+
+/// Classify a write failure that happened before the first peer frame.
+///
+/// The listener checks the dialer key after the dialer finished its own
+/// handshake. A refusal reaches the dialer as the `access_denied` alert.
+/// The alert can still wait in the stream when the write fails first.
+/// This function reads once, so the alert comes out.
+///
+/// It returns [`SecureError::PeerRejected`] for the alert. For every other
+/// result it returns the write failure of the caller. A plain close, a
+/// reset, and a peer crash are therefore dial failures, never refusals.
+///
+/// The read is bounded by [`REFUSAL_READ_TIMEOUT_MS`]. It can drop one
+/// byte of a frame, so the caller ends the connection after this call.
+pub async fn refusal_after_write_failure<S>(stream: &mut S, failure: SecureError) -> SecureError
+where
+    S: AsyncRead + Unpin,
+{
+    if matches!(failure, SecureError::PeerRejected) {
+        return failure;
+    }
+    let mut byte = [0u8; 1];
+    let read = tokio::time::timeout(
+        std::time::Duration::from_millis(REFUSAL_READ_TIMEOUT_MS),
+        stream.read(&mut byte),
+    )
+    .await;
+    match read {
+        Ok(Err(source)) => match read_error(source) {
+            SecureError::PeerRejected => SecureError::PeerRejected,
+            _ => failure,
+        },
+        _ => failure,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Simultaneous-connect tie-break
 // ---------------------------------------------------------------------------

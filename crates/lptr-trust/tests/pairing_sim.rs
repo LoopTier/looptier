@@ -2750,3 +2750,65 @@ async fn a_late_pairing_refusal_names_the_peer() {
         "the late refusal must name the peer: {error:?}"
     );
 }
+
+/// A target that admits the dialer and then closes is no refusal.
+///
+/// The target opens its pairing gate, so the handshake completes. It then
+/// drops the connection before any frame. The initiator meets an end of
+/// file, not the `access_denied` alert. The pair request therefore
+/// reports a failed dial, never a refusal of the peer.
+///
+/// Falsification: promote `UnexpectedEof`, `ConnectionReset`, and
+/// `BrokenPipe` to the refusal again before the first peer frame in
+/// `wire.rs`. The assertion then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_close_is_no_pairing_refusal() {
+    let requester = make_device();
+    let target = make_device();
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+
+    let signer = target.signer();
+    let listen = tokio::spawn(async move {
+        let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
+        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
+            .expect("the listener configuration must build");
+        let admitted = lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await;
+        assert!(admitted.is_ok(), "the target must admit the dialer");
+        // Close the connection with no alert and no frame.
+        drop(admitted);
+    });
+
+    let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let (mut dial_stream, outcome) =
+        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
+            .await
+            .expect("the dial must complete");
+    listen.await.expect("the listen task must finish");
+
+    let (mgr, _ts, _tmp) = make_manager(&requester.id);
+    let result = wire::run_initiator(
+        &mut dial_stream,
+        outcome,
+        &target.id,
+        "Requester",
+        &mgr,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("the initiator must report a failure"),
+        Err(error) => error,
+    };
+    assert!(
+        !matches!(error, lptr_trust::TrustError::PeerRejected),
+        "a plain close must not name a refusal: {error:?}"
+    );
+    assert!(
+        matches!(error, lptr_trust::TrustError::Io { .. }),
+        "a plain close must stay an I/O failure: {error:?}"
+    );
+}

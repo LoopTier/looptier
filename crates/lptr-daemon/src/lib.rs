@@ -1535,9 +1535,10 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 /// The task also classifies the first failure of a dialed session. The
 /// listener checks the dialer key after the dialer finished its own
 /// handshake. A refusal therefore arrives on the first read or write of
-/// this task, before any frame of the peer. The task then answers the
-/// request that started the dial with [`ProbeFailure::PeerRejected`]. After
-/// the first frame of the peer, the same alert closes a live session.
+/// this task, before any frame of the peer. Only the `access_denied`
+/// alert is a refusal. The task then answers the request that started the
+/// dial with [`ProbeFailure::PeerRejected`]. After the first frame of the
+/// peer, the same alert closes a live session.
 pub async fn run_session<S>(
     mut stream: S,
     peer_id: DeviceId,
@@ -1575,7 +1576,13 @@ pub async fn run_session<S>(
                     Ok(f) => f,
                     // EOF, an I/O error, or an empty frame: the session ends.
                     Err(error) => {
-                        if is_dialer && !peer_frame_seen && is_handshake_refusal(&error) {
+                        // Only the alert is a refusal. A plain close, a
+                        // reset, or a peer crash ends the dial as a
+                        // failed connection.
+                        if is_dialer
+                            && !peer_frame_seen
+                            && matches!(error, lptr_secure::SecureError::PeerRejected)
+                        {
                             refused = true;
                         }
                         break;
@@ -1652,12 +1659,24 @@ pub async fn run_session<S>(
                         match probe {
                             Ok(frame) => {
                                 if let Err(error) = write_frame(&mut stream, &frame).await {
-                                    if is_dialer && !peer_frame_seen
-                                        && is_handshake_refusal(&error)
-                                    {
-                                        refused = true;
-                                        let _ = reply.send(Err(ProbeFailure::PeerRejected));
+                                    // The alert of the listener can wait
+                                    // in the stream. One read brings it
+                                    // out. Only that alert is a refusal.
+                                    if is_dialer && !peer_frame_seen {
+                                        let failure =
+                                            lptr_secure::session::refusal_after_write_failure(
+                                                &mut stream,
+                                                error,
+                                            )
+                                            .await;
+                                        refused = matches!(
+                                            failure,
+                                            lptr_secure::SecureError::PeerRejected
+                                        );
                                     }
+                                    // The aftermath answers this request
+                                    // after the table cleanup.
+                                    pong_waiters.insert(token, reply);
                                     break;
                                 }
                                 pong_waiters.insert(token, reply);
@@ -1699,23 +1718,6 @@ pub async fn run_session<S>(
         while let Some(SessionCmd::PingProbe { reply, .. }) = cmd_rx.recv().await {
             let _ = reply.send(Err(ProbeFailure::PeerRejected));
         }
-    }
-}
-
-/// Whether a stream failure carries a handshake refusal.
-///
-/// The listener sends the `access_denied` alert, or it closes the connection
-/// without an alert. Both forms reach the dialer on the open stream.
-fn is_handshake_refusal(error: &lptr_secure::SecureError) -> bool {
-    match error {
-        lptr_secure::SecureError::PeerRejected => true,
-        lptr_secure::SecureError::Io { source, .. } => matches!(
-            source.kind(),
-            std::io::ErrorKind::UnexpectedEof
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::BrokenPipe
-        ),
-        _ => false,
     }
 }
 

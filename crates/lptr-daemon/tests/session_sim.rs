@@ -497,6 +497,73 @@ async fn an_admitted_dial_returns_without_a_wait() {
     admit.await.expect("the listener task must finish");
 }
 
+/// An admitted peer that closes without an alert is no refusal.
+///
+/// The listener admits the dialer and then drops the connection before
+/// any frame. The dialer meets an end of file, not the `access_denied`
+/// alert. The probe therefore reports a lost connection, and the user
+/// reads a failed dial instead of a refusal.
+///
+/// Falsification: promote `UnexpectedEof`, `ConnectionReset`, and
+/// `BrokenPipe` to the refusal again in `run_session` (lib.rs). The probe
+/// then carries `PeerRejected` and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_peer_close_is_no_refusal() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // Both ends know each other, so the listener admits the dial.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+    let our_key = daemon.identity().public_key().clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let admit = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let held = accept_as(stream, &peer, vec![our_key], false)
+            .await
+            .expect("the listener must admit the dialer");
+        // Close the connection with no alert and no frame.
+        drop(held);
+    });
+
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    let cmd_tx = lptr_daemon::dial_peer_by_id(&daemon, &peer_id)
+        .await
+        .expect("the dial must complete");
+    admit.await.expect("the listener task must finish");
+
+    // Probe the dead session. The task answers with a dropped channel or
+    // it has already left. Neither form is a refusal.
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let outcome = match cmd_tx.try_send(SessionCmd::PingProbe {
+        token: 1,
+        reply: reply_tx,
+    }) {
+        Err(_) => None, // The session task already left.
+        Ok(()) => match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
+            Ok(Ok(probe)) => Some(probe),
+            Ok(Err(_)) => None, // The task dropped the reply channel.
+            Err(_) => panic!("the probe must answer within five seconds"),
+        },
+    };
+    assert!(
+        !matches!(outcome, Some(Err(lptr_daemon::ProbeFailure::PeerRejected))),
+        "a plain close must report a lost connection, not the refusal: {outcome:?}"
+    );
+}
+
 /// When the responder has no session task (no auto-PONG), all probes
 /// time out or the channel closes. Verifies that the ping measurement
 /// requires active PONGs.

@@ -222,22 +222,23 @@ fn stream_error(context: &str) -> impl FnOnce(lptr_secure::SecureError) -> Trust
     }
 }
 
-/// Classify a failure of the pairing stream before the first peer frame.
+/// Write one mux frame before the first frame of the peer.
 ///
 /// The listener refuses the dialer key after the dialer finished its own
 /// handshake. The refusal reaches the initiator as the `access_denied`
-/// alert. A closed connection carries the same meaning when no alert
-/// arrives first. Both forms end the dial and report the peer refusal.
-fn refusal_before_the_first_frame(error: TrustError) -> TrustError {
-    match &error {
-        TrustError::Io { source, .. } => match source.kind() {
-            std::io::ErrorKind::UnexpectedEof
-            | std::io::ErrorKind::ConnectionReset
-            | std::io::ErrorKind::BrokenPipe => TrustError::PeerRejected,
-            _ => error,
-        },
-        _ => error,
-    }
+/// alert. That alert can wait in the stream when the write fails first,
+/// so one read brings it out. Only the alert is a refusal. A plain close,
+/// a reset, and a peer crash stay I/O failures, and the dial reports a
+/// failed connection.
+async fn send_first_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Err(failure) = lptr_secure::session::write_frame(stream, frame).await else {
+        return Ok(());
+    };
+    let failure = lptr_secure::session::refusal_after_write_failure(stream, failure).await;
+    Err(stream_error("write frame")(failure))
 }
 
 /// Write one mux frame to the stream.
@@ -270,6 +271,22 @@ where
         })
 }
 
+/// Build a DATA frame that carries a pairing message.
+fn build_pairing_frame(
+    session: &Session,
+    stream_id: u32,
+    msg: &PairingMsg,
+) -> Result<Vec<u8>, TrustError> {
+    let body = encode_msg(msg)?;
+    session
+        .mux()
+        .build_data_frame(stream_id, &body)
+        .map_err(|e| TrustError::Io {
+            context: format!("build data frame: {e}"),
+            source: std::io::Error::other(e.to_string()),
+        })
+}
+
 /// Build a DATA frame with a pairing message and send it.
 async fn send_pairing_msg<S>(
     stream: &mut S,
@@ -280,14 +297,7 @@ async fn send_pairing_msg<S>(
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    let body = encode_msg(msg)?;
-    let frame = session
-        .mux()
-        .build_data_frame(stream_id, &body)
-        .map_err(|e| TrustError::Io {
-            context: format!("build data frame: {e}"),
-            source: std::io::Error::other(e.to_string()),
-        })?;
+    let frame = build_pairing_frame(session, stream_id, msg)?;
     send_frame(stream, &frame).await
 }
 
@@ -966,30 +976,24 @@ where
         })?;
     // The three calls below run before any frame of the peer arrives. A
     // refusal of the listener ends the dial here.
-    send_frame(stream, &open_frame)
-        .await
-        .map_err(refusal_before_the_first_frame)?;
+    send_first_frame(stream, &open_frame).await?;
 
     // Send pair_info.
-    send_pairing_msg(
-        stream,
-        &mut session,
+    let info_frame = build_pairing_frame(
+        &session,
         pairing_stream_id,
         &PairingMsg::PairInfo {
             display_name: local_display_name.to_string(),
         },
-    )
-    .await
-    .map_err(refusal_before_the_first_frame)?;
+    )?;
+    send_first_frame(stream, &info_frame).await?;
 
     // The initiator opened the stream; set the pairing stream ID.
     let mut pairing_sid: Option<u32> = Some(pairing_stream_id);
 
     // Receive the target's pair_info.
     let peer_name = {
-        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid)
-            .await
-            .map_err(refusal_before_the_first_frame)?;
+        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid).await?;
         match msg {
             PairingMsg::PairInfo { display_name } => display_name,
             PairingMsg::PairDeny {} => {
