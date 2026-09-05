@@ -869,15 +869,15 @@ async fn all_probes_timeout_replacement_survives() {
     );
 }
 
-/// A paired peer that sends a Rekey frame (a reserved protocol-
-/// violation type) causes the session loop to break. The session
-/// loop drops the stream (the peer reads EOF) and then removes the
-/// session table entry and the channel entry.
+/// A paired peer that sends a frame with the reserved type byte 0x06
+/// causes the session loop to break. The session loop drops the
+/// stream (the peer reads EOF) and then removes the session table
+/// entry and the channel entry.
 ///
-/// Violation type: Rekey (MessageType::Rekey on the control stream).
-/// The plaintext is built with `lptr_proto::encode_inner_header`
-/// directly -- no test-util builder needed because the function is
-/// public.
+/// Violation type: the reserved byte 0x06 on the control stream. The
+/// type registry has no such type, so the mux refuses the frame. The
+/// plaintext is a hand-built inner header, because
+/// `encode_inner_header` takes a known type only.
 ///
 /// Falsification: change `Err(_) => break` to `Err(_) => continue`
 /// in the process_frame match in run_ik_session (lib.rs). The loop
@@ -917,13 +917,14 @@ async fn paired_session_violation_tears_down_session_and_connection() {
         .await;
     });
 
-    // From the PEER side, build and send a Rekey violation frame.
-    // The plaintext is a 5-byte inner header with MessageType::Rekey
-    // on the control stream (stream_id = 0), no payload.
-    let rekey_plaintext =
-        lptr_proto::encode_inner_header(lptr_proto::MessageType::Rekey, lptr_proto::CONTROL_STREAM);
+    // From the PEER side, build and send the violation frame. The
+    // plaintext is a 5-byte inner header with no payload. It holds
+    // the reserved type byte 0x06 on the control stream.
+    let mut violation_plaintext = [0u8; lptr_proto::INNER_HEADER_LEN];
+    violation_plaintext[0] = 0x06;
+    violation_plaintext[1..5].copy_from_slice(&lptr_proto::CONTROL_STREAM.to_be_bytes());
     let ciphertext = resp_session
-        .encrypt(&rekey_plaintext)
+        .encrypt(&violation_plaintext)
         .expect("encrypt must succeed");
     let len = (ciphertext.len() as u16).to_be_bytes();
     server_stream

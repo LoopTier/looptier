@@ -320,14 +320,9 @@ impl Mux {
     /// This is the main inbound dispatch. The caller decrypts the Noise frame
     /// and passes the plaintext here. A protocol violation closes the session.
     pub fn process_frame(&mut self, plaintext: &[u8]) -> Result<Option<MuxEvent>, SecureError> {
+        // An unknown type byte, the reserved 0x06 included, fails here. The
+        // session loop closes the session on every error.
         let (msg_type, stream_id, payload) = decode_inner_header(plaintext)?;
-
-        // Rekey is reserved; receiving it is a protocol violation.
-        if msg_type == MessageType::Rekey {
-            return Err(SecureError::ProtocolViolation {
-                detail: "received REKEY message (reserved)".to_string(),
-            });
-        }
 
         // Pairing-only mode restrictions: PING/PONG forbidden; at most one
         // data stream ever (checked via the peer high-water mark and the
@@ -357,9 +352,6 @@ impl Mux {
             MessageType::CloseStream => self.handle_close_stream(stream_id, payload),
             MessageType::Ping => self.handle_ping(stream_id, payload),
             MessageType::Pong => self.handle_pong(stream_id, payload),
-            MessageType::Rekey => Err(SecureError::ProtocolViolation {
-                detail: "received REKEY message (reserved)".to_string(),
-            }),
         }
     }
 
@@ -823,13 +815,24 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// REKEY message type is rejected.
+    /// The reserved type byte 0x06 is rejected.
+    ///
+    /// The REKEY type is gone. The mux refuses the byte as an unknown type,
+    /// and the session loop closes the session on that error.
     #[test]
     fn rekey_message_rejected() {
         let mut mux = Mux::new(true, false);
-        let header = encode_inner_header(MessageType::Rekey, CONTROL_STREAM);
+        // Hand-craft the header: type byte 0x06 on the control stream.
+        let mut header = [0u8; INNER_HEADER_LEN];
+        header[0] = 0x06;
+        header[1..5].copy_from_slice(&CONTROL_STREAM.to_be_bytes());
         let result = mux.process_frame(&header);
-        assert!(matches!(result, Err(SecureError::ProtocolViolation { .. })));
+        assert!(matches!(
+            result,
+            Err(SecureError::Proto(
+                lptr_proto::ProtoError::UnknownMessageType { code: 0x06 }
+            ))
+        ));
     }
 
     /// Open and close a data stream.

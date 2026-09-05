@@ -49,7 +49,7 @@ pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<u8, ProtoError> {
         return Err(ProtoError::BadMagic);
     }
     if buf[4] != PROTOCOL_VERSION {
-        return Err(ProtoError::UnsupportedVersion { version: buf[4] });
+        return Err(ProtoError::UnsupportedVersion { found: buf[4] });
     }
     let kind = buf[5];
     if kind != HANDSHAKE_XX && kind != HANDSHAKE_IK {
@@ -137,6 +137,9 @@ pub fn decode_inner_header(buf: &[u8]) -> Result<(MessageType, u32, &[u8]), Prot
 // ---------------------------------------------------------------------------
 
 /// The message types carried inside a frame.
+///
+/// The code `0x06` stays reserved. It carried the removed REKEY type. LoopTier
+/// never reassigns it. TLS 1.3 refreshes the traffic keys instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {
     /// Open a new stream.
@@ -149,8 +152,6 @@ pub enum MessageType {
     Ping,
     /// Pong reply on the control stream.
     Pong,
-    /// Rekey (reserved for a future decision; the type code is allocated).
-    Rekey,
 }
 
 impl MessageType {
@@ -162,11 +163,13 @@ impl MessageType {
             Self::CloseStream => 0x03,
             Self::Ping => 0x04,
             Self::Pong => 0x05,
-            Self::Rekey => 0x06,
         }
     }
 
     /// Parse a wire byte into a message type.
+    ///
+    /// The reserved code `0x06` returns
+    /// [`ProtoError::UnknownMessageType`] like any other unknown byte.
     pub fn from_u8(b: u8) -> Result<Self, ProtoError> {
         match b {
             0x01 => Ok(Self::OpenStream),
@@ -174,7 +177,6 @@ impl MessageType {
             0x03 => Ok(Self::CloseStream),
             0x04 => Ok(Self::Ping),
             0x05 => Ok(Self::Pong),
-            0x06 => Ok(Self::Rekey),
             _ => Err(ProtoError::UnknownMessageType { code: b }),
         }
     }
@@ -233,10 +235,10 @@ pub enum ProtoError {
     BadMagic,
 
     /// The protocol version is not supported.
-    #[error("unsupported protocol version {version}")]
+    #[error("unsupported protocol version {found}")]
     UnsupportedVersion {
         /// The received version byte.
-        version: u8,
+        found: u8,
     },
 
     /// The handshake kind byte is not recognized.
@@ -309,8 +311,8 @@ mod tests {
         let mut buf = build_preamble(HANDSHAKE_XX);
         buf[4] = 99;
         match parse_preamble(&buf) {
-            Err(ProtoError::UnsupportedVersion { version }) => {
-                assert_eq!(version, 99);
+            Err(ProtoError::UnsupportedVersion { found }) => {
+                assert_eq!(found, 99);
             }
             other => panic!("expected UnsupportedVersion, got {other:?}"),
         }
@@ -389,7 +391,6 @@ mod tests {
             MessageType::CloseStream,
             MessageType::Ping,
             MessageType::Pong,
-            MessageType::Rekey,
         ] {
             let stream_id = 42u32;
             let header = encode_inner_header(msg_type, stream_id);
@@ -427,7 +428,6 @@ mod tests {
             (MessageType::CloseStream, 0x03),
             (MessageType::Ping, 0x04),
             (MessageType::Pong, 0x05),
-            (MessageType::Rekey, 0x06),
         ];
         for (mt, code) in types {
             assert_eq!(mt.as_u8(), code);
@@ -452,6 +452,29 @@ mod tests {
         ));
     }
 
+    /// The reserved code 0x06 is an unknown message type.
+    ///
+    /// The REKEY type is gone. TLS 1.3 refreshes the traffic keys. A frame
+    /// with the type byte 0x06 fails to decode, and the session closes.
+    ///
+    /// Falsification: add `0x06 => Ok(Self::Ping)` to `from_u8`. The match on
+    /// `UnknownMessageType` goes RED.
+    #[test]
+    fn rekey_type_rejected() {
+        assert!(matches!(
+            MessageType::from_u8(0x06),
+            Err(ProtoError::UnknownMessageType { code: 0x06 })
+        ));
+
+        // The same byte inside an inner header fails the same way.
+        let mut frame = vec![0u8; INNER_HEADER_LEN];
+        frame[0] = 0x06;
+        assert!(matches!(
+            decode_inner_header(&frame),
+            Err(ProtoError::UnknownMessageType { code: 0x06 })
+        ));
+    }
+
     /// Control message detection is correct.
     #[test]
     fn control_message_detection() {
@@ -460,7 +483,6 @@ mod tests {
         assert!(MessageType::Ping.is_control());
         assert!(MessageType::Pong.is_control());
         assert!(!MessageType::Data.is_control());
-        assert!(!MessageType::Rekey.is_control());
     }
 
     // -- Stream ID allocation tests --
