@@ -101,6 +101,12 @@ impl Stream {
 /// the value aligns with other per-session bounds.
 pub const MAX_CONCURRENT_STREAMS: usize = 256;
 
+/// How long an unanswered probe stays in the pending table.
+///
+/// The caller of a probe gives up after a few seconds. An entry older
+/// than this bound can no longer complete, so the next probe drops it.
+pub const PENDING_PING_TTL_SECS: u64 = 60;
+
 /// The multiplexer state for one session.
 pub struct Mux {
     /// The stream table. Stream 0 (control) is always present.
@@ -237,13 +243,21 @@ impl Mux {
     }
 
     /// Build a PING frame (inner header + CBOR body) for sending.
+    ///
+    /// Each probe of a session carries its own token, so a probe without
+    /// an answer leaves one entry behind. The call drops the entries that
+    /// no answer can complete, and the table stays small.
     pub fn build_ping(&mut self, token: u64) -> Result<Vec<u8>, SecureError> {
         if self.pairing_only {
             return Err(SecureError::ProtocolViolation {
                 detail: "PING is not allowed on a pairing-only session".to_string(),
             });
         }
-        self.pending_pings.insert(token, Instant::now());
+        let now = Instant::now();
+        let ttl = std::time::Duration::from_secs(PENDING_PING_TTL_SECS);
+        self.pending_pings
+            .retain(|_, sent| now.duration_since(*sent) < ttl);
+        self.pending_pings.insert(token, now);
         let body = encode_cbor(&PingMsg { token })?;
         let header = encode_inner_header(MessageType::Ping, CONTROL_STREAM);
         let mut frame = Vec::with_capacity(INNER_HEADER_LEN + body.len());

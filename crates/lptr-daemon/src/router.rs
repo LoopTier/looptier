@@ -252,19 +252,17 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         Err(e) => return dial_error_to_msg(e),
     };
 
-    // Send 4 PING probes, 1 second apart.
+    // Send 4 PING probes, 1 second apart. The sequence number is the
+    // number that the user reads. The session task gives each probe its
+    // own wire token.
     let probe_count = lptr_secure::PING_PROBE_COUNT;
     let interval = Duration::from_millis(lptr_secure::PING_INTERVAL_MS);
     let mut probes = Vec::with_capacity(probe_count as usize);
     let mut rtts: Vec<u64> = Vec::new();
 
     for seq in 1..=probe_count {
-        let token = seq as u64;
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-        let send_result = cmd_tx.try_send(SessionCmd::PingProbe {
-            token,
-            reply: reply_tx,
-        });
+        let send_result = cmd_tx.try_send(SessionCmd::PingProbe { reply: reply_tx });
 
         if send_result.is_err() {
             // The session task exited or the channel is full.
@@ -410,15 +408,12 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     let latency = if let Some(us) = last_latency_us {
         Some(us)
     } else {
-        // Send one probe to measure the latency.
-        let token = 0xFFFF_FFFF_u64;
+        // Send one probe to measure the latency. The session task gives
+        // the probe its own wire token.
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
         if cmd_tx
-            .try_send(SessionCmd::PingProbe {
-                token,
-                reply: reply_tx,
-            })
+            .try_send(SessionCmd::PingProbe { reply: reply_tx })
             .is_ok()
         {
             match tokio::time::timeout(probe_timeout, reply_rx).await {

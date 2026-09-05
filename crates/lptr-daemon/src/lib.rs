@@ -486,12 +486,14 @@ pub struct Daemon {
 // ---------------------------------------------------------------------------
 
 /// A command sent to a live session task.
+///
+/// The command carries no wire token. The session task owns the token
+/// space of its session, so two requests that probe at the same time
+/// never share a token.
 #[derive(Debug)]
 pub enum SessionCmd {
     /// Send a PING probe and return the round-trip time.
     PingProbe {
-        /// The probe token (echoed in the PONG).
-        token: u64,
         /// The reply channel for the measured RTT, or the failure.
         reply: tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
     },
@@ -1581,6 +1583,9 @@ pub async fn run_session<S>(
         u64,
         tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
     > = HashMap::new();
+    // The next wire token of this session. Each probe takes its own
+    // token, so a second request never replaces the waiter of the first.
+    let mut next_token: u64 = 1;
 
     // Only the dialer can meet a handshake refusal on this stream. The
     // listener made its decision before this task started.
@@ -1666,7 +1671,12 @@ pub async fn run_session<S>(
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(SessionCmd::PingProbe { token, reply }) => {
+                    Some(SessionCmd::PingProbe { reply }) => {
+                        // Take the next token of this session. The token
+                        // keys the waiter, so every probe keeps its own
+                        // answer.
+                        let token = next_token;
+                        next_token = next_token.wrapping_add(1);
                         // Build and send a PING frame.
                         let probe = {
                             let mut st = match sessions.lock() {

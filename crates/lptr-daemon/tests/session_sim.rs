@@ -144,13 +144,10 @@ async fn outbound_ping_measures_four_rtts() {
 
     // Send 4 ping probes from the initiator.
     let mut rtts = Vec::new();
-    for seq in 1..=4u64 {
+    for _ in 1..=4u64 {
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         cmd_tx
-            .send(SessionCmd::PingProbe {
-                token: seq,
-                reply: reply_tx,
-            })
+            .send(SessionCmd::PingProbe { reply: reply_tx })
             .await
             .expect("send ping probe");
 
@@ -577,6 +574,163 @@ async fn a_refused_paths_request_names_the_peer() {
     assert_peer_rejected(reply);
 }
 
+/// A stream that reports the refusal alert after some frames of this end.
+///
+/// The adapter counts the frames that this end writes. After the limit
+/// every read answers with the `access_denied` alert. A listener sends
+/// that alert after its own handshake, so the test injects it here.
+struct AlertAfterWrites {
+    /// The stream under the adapter.
+    inner: tokio::io::DuplexStream,
+    /// How many frames of this end pass before the alert.
+    limit: usize,
+    /// How many frames of this end passed.
+    frames: usize,
+    /// The bytes of the frame in progress.
+    pending: Vec<u8>,
+}
+
+impl AlertAfterWrites {
+    /// Wrap a stream and let `limit` frames of this end pass.
+    fn new(inner: tokio::io::DuplexStream, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            frames: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Count the complete frames in the new bytes.
+    fn count(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+        while self.pending.len() >= 2 {
+            let len = u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize;
+            if self.pending.len() < len + 2 {
+                return;
+            }
+            self.pending.drain(..len + 2);
+            self.frames += 1;
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for AlertAfterWrites {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        if me.frames >= me.limit {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                tokio_rustls::rustls::Error::AlertReceived(
+                    tokio_rustls::rustls::AlertDescription::AccessDenied,
+                ),
+            )));
+        }
+        std::pin::Pin::new(&mut me.inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for AlertAfterWrites {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        let result = std::pin::Pin::new(&mut me.inner).poll_write(cx, buf);
+        if let std::task::Poll::Ready(Ok(n)) = &result {
+            let written = buf[..*n].to_vec();
+            me.count(&written);
+        }
+        result
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Two `point paths` requests at once both name the peer.
+///
+/// The two requests share one session, and each one waits for its own
+/// probe. Every probe therefore needs its own wire token. With one fixed
+/// token the second probe replaces the waiter of the first. The first
+/// request then answers with a path list that hides the refusal.
+///
+/// The listener of this test answers both probes with the `access_denied`
+/// alert. No frame of the peer arrives before it, so the refusal ends the
+/// dial for both requests.
+///
+/// Falsification: give every probe the same wire token in `run_session`
+/// (lib.rs), for example `let token = 1;`. The first request then reports
+/// a successful path list and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_paths_requests_at_once_both_name_the_peer() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // The peer is paired on our side. This end dialed the session, so a
+    // refusal of the listener can still arrive on it.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+
+    let (peer_io, our_io) = duplex(DUPLEX_SIZE);
+    let session = Session::new(peer_id.clone(), SessionMode::Paired, true);
+    let established = session.established_at();
+    daemon.sessions().lock().unwrap().insert(session);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .insert(peer_id.clone(), cmd_tx);
+
+    // The alert follows the two probes of the two requests.
+    let stream = AlertAfterWrites::new(our_io, 2);
+    let task_daemon = Arc::clone(&daemon);
+    let task_peer = peer_id.clone();
+    tokio::spawn(async move {
+        run_session(
+            stream,
+            task_peer,
+            established,
+            Arc::clone(task_daemon.sessions()),
+            Arc::clone(task_daemon.session_channels()),
+            cmd_rx,
+        )
+        .await;
+    });
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer_id.full(),
+    })
+    .expect("the command params must encode");
+    let (first, second) = tokio::join!(
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PATHS, &params),
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PATHS, &params),
+    );
+    drop(peer_io);
+
+    assert_peer_rejected(first);
+    assert_peer_rejected(second);
+}
+
 /// A refusal that arrives late still reports the peer refusal.
 ///
 /// The retired code waited 200 ms for the alert and treated a later alert
@@ -698,10 +852,7 @@ async fn an_admitted_peer_close_is_no_refusal() {
     // Probe the dead session. The task answers with a dropped channel or
     // it has already left. Neither form is a refusal.
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    let outcome = match cmd_tx.try_send(SessionCmd::PingProbe {
-        token: 1,
-        reply: reply_tx,
-    }) {
+    let outcome = match cmd_tx.try_send(SessionCmd::PingProbe { reply: reply_tx }) {
         Err(_) => None, // The session task already left.
         Ok(()) => match tokio::time::timeout(Duration::from_secs(5), reply_rx).await {
             Ok(Ok(probe)) => Some(probe),
@@ -761,12 +912,7 @@ async fn ping_without_pong_times_out() {
     // Send one ping probe. The session task should have exited due to
     // the dropped stream, so the send or reply must fail.
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    let send_result = cmd_tx
-        .send(SessionCmd::PingProbe {
-            token: 1,
-            reply: reply_tx,
-        })
-        .await;
+    let send_result = cmd_tx.send(SessionCmd::PingProbe { reply: reply_tx }).await;
 
     // Either the send fails (channel closed), or the reply never arrives,
     // or the task answers with a failure.
