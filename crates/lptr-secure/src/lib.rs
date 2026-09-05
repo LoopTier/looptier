@@ -4,6 +4,7 @@
 //! paired devices), the session lifecycle, and the multiplexer. The trust layer
 //! enters through the [`XxGate`] and [`KnownKeys`] callback traits.
 
+pub mod config;
 pub mod handshake;
 pub mod mux;
 pub mod provider;
@@ -11,6 +12,9 @@ pub mod session;
 pub mod signer_key;
 pub mod verifier;
 
+pub use config::{
+    ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, client_config, server_config, server_name,
+};
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
 pub use verifier::{
@@ -160,6 +164,13 @@ pub enum SecureError {
     /// The peer's static key does not match the intended Device ID.
     #[error("peer binding check failed: the static key does not match the target device")]
     PeerBindingMismatch,
+
+    /// A TLS configuration could not be built.
+    #[error("TLS configuration failed: {detail}")]
+    TlsConfig {
+        /// A description of the failure.
+        detail: String,
+    },
 
     /// The handshake timed out.
     #[error("handshake timed out after {secs} seconds")]

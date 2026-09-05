@@ -1,0 +1,202 @@
+//! The TLS configuration of the LoopTier channel.
+//!
+//! Both ends run TLS 1.3 with raw public keys (RFC 7250) in both directions.
+//! The rules are fixed: one protocol version, one application protocol, one
+//! signature scheme, no resumption, no early data, and no server name
+//! indication.
+//!
+//! Every configuration builds on the one LoopTier crypto provider. A
+//! configuration that reads the process default is not allowed here, because
+//! another library can install its own default.
+
+use std::sync::Arc;
+
+use lptr_identity::DeviceSigner;
+use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
+use rustls::pki_types::ServerName;
+use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
+use rustls::sign::CertifiedKey;
+use rustls::version::TLS13;
+use rustls::{ClientConfig, ServerConfig};
+
+use crate::SecureError;
+use crate::crypto_provider;
+use crate::signer_key::certified_key;
+use crate::verifier::{ClientPolicy, PairingGate, PeerVerifier, TrustLookup};
+
+/// The application protocol name of the version 2 channel.
+///
+/// Both ends require it. A listener that reads another name, or no name at
+/// all, refuses the connection.
+pub const ALPN_V2: &[u8] = b"lptr/2";
+
+/// The fixed label that the dialer passes as the TLS server name.
+///
+/// Server name indication is off, so the label never leaves the process. The
+/// peer verifier ignores it. The Device ID of the raw public key is the
+/// identity of the peer.
+pub const SERVER_NAME_LABEL: &str = "lptr";
+
+/// Build the server name that the dialer passes to the TLS client.
+///
+/// The label is a compile-time constant, so the call succeeds. The signature
+/// still carries the result, because the name type has no constant
+/// constructor and this crate raises no panic.
+pub fn server_name() -> Result<ServerName<'static>, SecureError> {
+    ServerName::try_from(SERVER_NAME_LABEL).map_err(|_| SecureError::TlsConfig {
+        detail: "the fixed server name is not a valid DNS name".to_string(),
+    })
+}
+
+/// Build the TLS configuration of the dialer.
+///
+/// The dialer presents its own raw public key and checks the key of the
+/// listener with `policy`. After the handshake the dialer must confirm that
+/// the selected application protocol is [`ALPN_V2`].
+pub fn client_config(
+    signer: Arc<dyn DeviceSigner>,
+    policy: ClientPolicy,
+) -> Result<Arc<ClientConfig>, SecureError> {
+    let key = certified_key(signer);
+    let mut config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(config_error)?
+        .dangerous()
+        .with_custom_certificate_verifier(PeerVerifier::client(policy))
+        .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(key)));
+
+    config.alpn_protocols = vec![ALPN_V2.to_vec()];
+    // Every connection signs anew. No ticket, no session state, no early data.
+    config.resumption = Resumption::disabled();
+    config.enable_early_data = false;
+    // The peer identity is the raw public key, so the name says nothing.
+    config.enable_sni = false;
+    Ok(Arc::new(config))
+}
+
+/// Build the TLS configuration of the listener.
+///
+/// The listener requires a client key, checks it against the trust store and
+/// the pairing gate, and presents its own raw public key only to a dialer that
+/// offers [`ALPN_V2`].
+pub fn server_config(
+    signer: Arc<dyn DeviceSigner>,
+    trust: Arc<dyn TrustLookup>,
+    gate: Arc<dyn PairingGate>,
+) -> Result<Arc<ServerConfig>, SecureError> {
+    let key = certified_key(signer);
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS13])
+        .map_err(config_error)?
+        .with_client_cert_verifier(PeerVerifier::server(trust, gate))
+        .with_cert_resolver(Arc::new(AlpnGatedResolver::new(key)));
+
+    config.alpn_protocols = vec![ALPN_V2.to_vec()];
+    // Store no session, send no ticket, and accept no early data.
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    Ok(Arc::new(config))
+}
+
+/// Turn a `rustls` builder failure into a channel error.
+fn config_error(error: rustls::Error) -> SecureError {
+    SecureError::TlsConfig {
+        detail: error.to_string(),
+    }
+}
+
+/// A server key resolver that answers only an application protocol list.
+///
+/// `rustls` resolves the key before it matches the application protocol list,
+/// so this hook cannot see the outcome of the match. It closes the one hole
+/// that `rustls` leaves: a ClientHello without the extension. Such a
+/// ClientHello gets no key, and `rustls` ends the handshake with the
+/// `access_denied` alert.
+///
+/// A list without [`ALPN_V2`] never reaches the certificate message. The
+/// listener configures one protocol name, so `rustls` ends that handshake
+/// with the `no_application_protocol` alert while it writes the encrypted
+/// extensions, which come before the certificate.
+#[derive(Debug)]
+pub struct AlpnGatedResolver {
+    /// The raw public key of this service.
+    key: Arc<CertifiedKey>,
+}
+
+impl AlpnGatedResolver {
+    /// Wrap the raw public key of the service.
+    pub fn new(key: Arc<CertifiedKey>) -> Self {
+        Self { key }
+    }
+}
+
+impl ResolvesServerCert for AlpnGatedResolver {
+    fn resolve(&self, client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        // The ClientHello must carry an application protocol list. The
+        // content of the list is the business of the `rustls` match.
+        let _offered = client_hello.alpn()?;
+        Some(Arc::clone(&self.key))
+    }
+
+    fn only_raw_public_keys(&self) -> bool {
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lptr_identity::SoftwareSigner;
+
+    use super::*;
+    use crate::verifier::{TrustLookup, TrustState};
+
+    /// A trust store that knows no key.
+    struct EmptyTrust;
+
+    impl TrustLookup for EmptyTrust {
+        fn lookup(&self, _spki_der: &[u8]) -> TrustState {
+            TrustState::Unknown
+        }
+    }
+
+    /// A pairing gate that stays closed.
+    struct ClosedGate;
+
+    impl PairingGate for ClosedGate {
+        fn may_pair_now(&self) -> bool {
+            false
+        }
+    }
+
+    /// The fixed label parses into a server name.
+    #[test]
+    fn server_name_is_the_fixed_label() {
+        let name = server_name().expect("the fixed label must parse");
+        assert_eq!(name.to_str(), SERVER_NAME_LABEL);
+    }
+
+    /// The dialer configuration holds the fixed rules.
+    #[test]
+    fn client_config_rules() {
+        let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+        let config =
+            client_config(signer, ClientPolicy::Learn).expect("the configuration must build");
+
+        assert_eq!(config.alpn_protocols, vec![ALPN_V2.to_vec()]);
+        assert!(!config.enable_early_data, "early data must be off");
+        assert!(!config.enable_sni, "server name indication must be off");
+    }
+
+    /// The listener configuration holds the fixed rules.
+    #[test]
+    fn server_config_rules() {
+        let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+        let config = server_config(signer, Arc::new(EmptyTrust), Arc::new(ClosedGate))
+            .expect("the configuration must build");
+
+        assert_eq!(config.alpn_protocols, vec![ALPN_V2.to_vec()]);
+        assert_eq!(config.send_tls13_tickets, 0, "no ticket may leave");
+        assert_eq!(config.max_early_data_size, 0, "early data must be off");
+    }
+}
