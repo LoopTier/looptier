@@ -9,9 +9,14 @@ pub mod mux;
 pub mod provider;
 pub mod session;
 pub mod signer_key;
+pub mod verifier;
 
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
+pub use verifier::{
+    ClientPolicy, PairingGate, PeerVerifier, SessionMode, TrustLookup, TrustState,
+    decide_session_mode, is_p256_spki,
+};
 
 use lptr_identity::DeviceId;
 
