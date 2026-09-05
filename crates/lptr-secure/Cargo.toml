@@ -22,6 +22,9 @@ sha2 = "0.11.0"
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["net", "time", "sync", "rt", "macros", "io-util"] }
 tokio-rustls = { workspace = true }
+# The listener logs its refusal reason at the decision point. The peer
+# reads one uniform alert, so the reason stays in the local log.
+tracing = "0.1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["full", "test-util"] }

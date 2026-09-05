@@ -306,11 +306,21 @@ impl ClientCertVerifier for PeerVerifier {
             return Err(refusal());
         };
         // The Device ID derivation also checks the key form.
-        let _device_id = Self::device_id_of(end_entity)?;
+        let device_id = Self::device_id_of(end_entity)?;
         match trust.lookup(end_entity.as_ref()) {
             TrustState::Known => Ok(ClientCertVerified::assertion()),
             TrustState::Unknown if gate.may_pair_now() => Ok(ClientCertVerified::assertion()),
-            TrustState::Unknown | TrustState::Revoked => Err(refusal()),
+            TrustState::Unknown => {
+                // The wire alert stays uniform. The listener names the
+                // reason in its own log, with the short Device ID only.
+                tracing::warn!(
+                    "inbound connection closed: {} (peer {})",
+                    RefusalReason::PeerUnknown.as_str(),
+                    device_id.short()
+                );
+                Err(refusal())
+            }
+            TrustState::Revoked => Err(refusal()),
         }
     }
 
@@ -408,10 +418,56 @@ impl std::fmt::Debug for PeerVerifier {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use lptr_identity::{DeviceSigner, SoftwareSigner};
     use rustls::internal::msgs::codec::{Codec, Reader};
 
     use super::*;
+
+    /// A subscriber that keeps the text of every event.
+    ///
+    /// The crate needs no subscriber crate for one log assertion. This type
+    /// holds the smallest subscriber that the trait allows.
+    struct CaptureSubscriber {
+        /// One line per event: the level and the fields.
+        lines: Arc<Mutex<Vec<String>>>,
+    }
+
+    /// A field visitor that writes one event into one line.
+    struct LineVisitor(String);
+
+    impl tracing::field::Visit for LineVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={value:?} ", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = LineVisitor(format!("{} ", event.metadata().level()));
+            event.record(&mut visitor);
+            if let Ok(mut lines) = self.lines.lock() {
+                lines.push(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
 
     /// A trust store over a fixed set of keys.
     struct TestTrust {
@@ -825,6 +881,72 @@ mod tests {
         assert_eq!(
             RefusalReason::ProtocolV2Required.to_string(),
             "protocol_v2_required"
+        );
+    }
+
+    /// The listener logs the refusal of an unknown key.
+    ///
+    /// The alert on the wire stays uniform, so the log is the only record
+    /// of the reason. The line names the reason word and the short Device
+    /// ID. It holds no key bytes.
+    ///
+    /// Falsification: remove the log event from `verify_client_cert`. The
+    /// assertion on the reason word then goes RED.
+    #[test]
+    fn unknown_key_refusal_logs_the_reason() {
+        let unknown = fresh_spki();
+        let device_id = DeviceId::from_spki(&unknown);
+        let key_hex: String = unknown.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            lines: Arc::clone(&lines),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let closed = server_verifier(Vec::new(), Vec::new(), false);
+            closed
+                .verify_client_cert(&CertificateDer::from(unknown.clone()), &[], now())
+                .expect_err("a closed gate must refuse an unknown key");
+        });
+
+        let captured = lines.lock().expect("the capture lock must hold").join("\n");
+        assert!(
+            captured.contains(RefusalReason::PeerUnknown.as_str()),
+            "the log must name the refusal reason: {captured}"
+        );
+        assert!(
+            captured.contains(&device_id.short()),
+            "the log must name the short Device ID: {captured}"
+        );
+        assert!(
+            captured.contains("WARN"),
+            "the refusal must reach the warning level: {captured}"
+        );
+        assert!(
+            !captured.contains(&key_hex[..32]),
+            "the log must hold no key bytes: {captured}"
+        );
+    }
+
+    /// A known key produces no refusal log.
+    #[test]
+    fn an_admitted_key_logs_no_refusal() {
+        let known = fresh_spki();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CaptureSubscriber {
+            lines: Arc::clone(&lines),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let verifier = server_verifier(vec![known.clone()], Vec::new(), false);
+            verifier
+                .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
+                .expect("a known key must pass");
+        });
+
+        let captured = lines.lock().expect("the capture lock must hold").join("\n");
+        assert!(
+            captured.is_empty(),
+            "an admitted key must produce no log line: {captured}"
         );
     }
 
