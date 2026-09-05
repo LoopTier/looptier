@@ -153,6 +153,35 @@ where
     lptr_secure::connect(stream, config, SessionMode::Paired).await
 }
 
+/// Make the socket answer with a TCP reset when it closes.
+///
+/// The `SO_LINGER` option with a zero timeout turns the close of the
+/// socket into a reset. The setter of tokio is deprecated, so the helper
+/// calls the system directly. A test that ends a connection this way
+/// gives the dialer a reset instead of an end of file.
+#[allow(dead_code)]
+pub fn set_reset_on_close(stream: &tokio::net::TcpStream) {
+    use std::os::fd::AsRawFd;
+
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: the descriptor belongs to the live stream. The pointer
+    // names a value of the type that `SO_LINGER` expects. The length is
+    // the size of that value.
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            std::ptr::from_ref(&linger).cast(),
+            std::mem::size_of::<libc::linger>() as libc::socklen_t,
+        )
+    };
+    assert_eq!(rc, 0, "the linger option must apply");
+}
+
 /// Seed the trust store of a daemon with one peer record.
 #[allow(dead_code)]
 pub fn seed_trust(store: &Arc<Mutex<TrustStore>>, record: PeerRecord) {

@@ -222,13 +222,28 @@ fn stream_error(context: &str) -> impl FnOnce(lptr_secure::SecureError) -> Trust
     }
 }
 
+/// Map a stream failure before the first frame of the target.
+///
+/// The refusal and the binding mismatch name the peer, so they keep their
+/// own variants. Every other failure ended the connection before the
+/// pairing flow began. It becomes a dial failure, so the user reads a
+/// failed dial and not an internal fault.
+fn dial_failure_before_first_frame(error: TrustError) -> TrustError {
+    match error {
+        TrustError::Io { context, source } => TrustError::DialFailed {
+            detail: format!("{context}: {source}"),
+        },
+        other => other,
+    }
+}
+
 /// Write one mux frame before the first frame of the peer.
 ///
 /// The listener refuses the dialer key after the dialer finished its own
 /// handshake. The refusal reaches the initiator as the `access_denied`
 /// alert. That alert can wait in the stream when the write fails first,
 /// so one read brings it out. Only the alert is a refusal. A plain close,
-/// a reset, and a peer crash stay I/O failures, and the dial reports a
+/// a reset, and a peer crash are dial failures, and the dial reports a
 /// failed connection.
 async fn send_first_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), TrustError>
 where
@@ -238,7 +253,9 @@ where
         return Ok(());
     };
     let failure = lptr_secure::session::refusal_after_write_failure(stream, failure).await;
-    Err(stream_error("write frame")(failure))
+    Err(dial_failure_before_first_frame(
+        stream_error("write frame")(failure),
+    ))
 }
 
 /// Write one mux frame to the stream.
@@ -1038,9 +1055,12 @@ where
     // The initiator opened the stream; set the pairing stream ID.
     let mut pairing_sid: Option<u32> = Some(pairing_stream_id);
 
-    // Receive the target's pair_info.
+    // Receive the target's pair_info. The connection can still end here
+    // before the target answers. That failure is a dial failure.
     let peer_name = {
-        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid).await?;
+        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid)
+            .await
+            .map_err(dial_failure_before_first_frame)?;
         // The target answered. The refusal window closes here.
         *peer_frame_seen = true;
         match msg {

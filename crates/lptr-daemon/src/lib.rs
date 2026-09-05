@@ -498,7 +498,7 @@ pub enum SessionCmd {
 }
 
 /// Why a ping probe carries no round-trip time.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProbeFailure {
     /// The listener refused this device after the handshake.
     ///
@@ -507,6 +507,30 @@ pub enum ProbeFailure {
     /// of the session. The session task reports it to the waiting request,
     /// which then names the refusal instead of a lost connection.
     PeerRejected,
+
+    /// The connection ended before the first frame of the peer.
+    ///
+    /// The peer admitted the dialer and then closed or reset the
+    /// connection. No frame of the peer arrived, so the dial failed. The
+    /// session task reports it to the waiting request, which then names a
+    /// failed dial instead of a lost probe.
+    DialFailed {
+        /// What the stream reported.
+        detail: String,
+    },
+}
+
+/// Classify a stream failure before the first frame of the peer.
+///
+/// Only the `access_denied` alert is a refusal. A plain close, a reset,
+/// and a peer crash end the dial as a failed connection.
+fn probe_failure_before_first_frame(error: lptr_secure::SecureError) -> ProbeFailure {
+    match error {
+        lptr_secure::SecureError::PeerRejected => ProbeFailure::PeerRejected,
+        other => ProbeFailure::DialFailed {
+            detail: other.to_string(),
+        },
+    }
 }
 
 impl Daemon {
@@ -1536,9 +1560,10 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 /// listener checks the dialer key after the dialer finished its own
 /// handshake. A refusal therefore arrives on the first read or write of
 /// this task, before any frame of the peer. Only the `access_denied`
-/// alert is a refusal. The task then answers the request that started the
-/// dial with [`ProbeFailure::PeerRejected`]. After the first frame of the
-/// peer, the same alert closes a live session.
+/// alert is a refusal; a close and a reset are dial failures. The task
+/// answers the request that started the dial with
+/// [`ProbeFailure::PeerRejected`] or [`ProbeFailure::DialFailed`]. After
+/// the first frame of the peer, the same alert closes a live session.
 pub async fn run_session<S>(
     mut stream: S,
     peer_id: DeviceId,
@@ -1566,8 +1591,8 @@ pub async fn run_session<S>(
         .unwrap_or(false);
     // Whether a frame of the peer arrived on this session.
     let mut peer_frame_seen = false;
-    // Whether the listener refused this dialer after the handshake.
-    let mut refused = false;
+    // The failure of the dial before the first frame of the peer.
+    let mut dial_failure: Option<ProbeFailure> = None;
 
     loop {
         tokio::select! {
@@ -1578,12 +1603,10 @@ pub async fn run_session<S>(
                     Err(error) => {
                         // Only the alert is a refusal. A plain close, a
                         // reset, or a peer crash ends the dial as a
-                        // failed connection.
-                        if is_dialer
-                            && !peer_frame_seen
-                            && matches!(error, lptr_secure::SecureError::PeerRejected)
-                        {
-                            refused = true;
+                        // failed connection. Both answers reach the
+                        // request that started the dial.
+                        if is_dialer && !peer_frame_seen {
+                            dial_failure = Some(probe_failure_before_first_frame(error));
                         }
                         break;
                     }
@@ -1669,10 +1692,8 @@ pub async fn run_session<S>(
                                                 error,
                                             )
                                             .await;
-                                        refused = matches!(
-                                            failure,
-                                            lptr_secure::SecureError::PeerRejected
-                                        );
+                                        dial_failure =
+                                            Some(probe_failure_before_first_frame(failure));
                                     }
                                     // The aftermath answers this request
                                     // after the table cleanup.
@@ -1704,19 +1725,20 @@ pub async fn run_session<S>(
         ch.remove(&peer_id);
     }
 
-    if refused {
+    if let Some(failure) = dial_failure {
         // The connection is dead. Release it before the answers.
         drop(stream);
-        // The dial failed at the handshake. Answer every request that
-        // waits on this session, so the caller names the refusal.
+        // The dial failed before the first frame. Answer every request
+        // that waits on this session, so the caller names the refusal or
+        // the failed dial.
         for waiter in pong_waiters.into_values() {
-            let _ = waiter.send(Err(ProbeFailure::PeerRejected));
+            let _ = waiter.send(Err(failure.clone()));
         }
-        // The dial handed the sender to the caller before the refusal
+        // The dial handed the sender to the caller before the failure
         // arrived. Answer that request too. The loop ends when the last
         // sender drops.
         while let Some(SessionCmd::PingProbe { reply, .. }) = cmd_rx.recv().await {
-            let _ = reply.send(Err(ProbeFailure::PeerRejected));
+            let _ = reply.send(Err(failure.clone()));
         }
     }
 }
@@ -2132,6 +2154,11 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
         // reply names the peer, never an internal fault.
         TrustError::PeerRejected => {
             IpcError::simple(lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected")
+        }
+        // The connection ended before the target answered. The shared
+        // dial mapping names the failed dial, never an internal fault.
+        TrustError::DialFailed { detail } => {
+            crate::router::dial_error_to_ipc(DialError::ConnectFailed(detail))
         }
         other => {
             let mut args = std::collections::BTreeMap::new();

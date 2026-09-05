@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Party, accept_as_refusing_late};
+use common::{Party, accept_as, accept_as_refusing_late, set_reset_on_close};
 use lptr_daemon::Daemon;
 use lptr_daemon::network::NetworkType;
 use lptr_ipc::{
@@ -203,6 +203,62 @@ async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
     let (reply, _tmp) = pair_request_over_ipc(port).await;
     stub.await.expect("the stub listener must finish");
     assert_error(reply, lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected");
+}
+
+/// Run one pairing dial against a listener that admits and then ends the
+/// connection.
+///
+/// The listener opens its pairing gate, so it admits every dialer. It
+/// sends no frame. With `reset` the socket answers with a TCP reset;
+/// without it the socket closes. The function returns the final reply.
+async fn pair_request_to_an_ending_listener(reset: bool) -> ServerMsg {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        if reset {
+            set_reset_on_close(&stream);
+        }
+        let party = Party::new();
+        let held = accept_as(stream, &party, Vec::new(), true)
+            .await
+            .expect("the listener must admit the dialer");
+        // End the connection with no alert and no frame.
+        drop(held);
+    });
+
+    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    stub.await.expect("the stub listener must finish");
+    reply
+}
+
+/// An admitted peer that closes before its frame ends the dial.
+///
+/// The listener admits the dialer and then drops the connection. No
+/// `access_denied` alert arrives and no frame arrives. The user reads a
+/// failed dial, never an internal fault.
+///
+/// Falsification: map the failure of `send_first_frame` and of the first
+/// read back to `TrustError::Io` in `wire.rs`. The reply then carries
+/// `internal_error` and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_pairing_peer_that_closes_ends_the_dial() {
+    let reply = pair_request_to_an_ending_listener(false).await;
+    assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
+}
+
+/// An admitted peer that resets before its frame ends the dial.
+///
+/// The listener admits the dialer and then resets the socket. The dialer
+/// meets a reset, not an alert, so the user reads a failed dial.
+///
+/// Falsification: map the failure of `send_first_frame` and of the first
+/// read back to `TrustError::Io` in `wire.rs`. The reply then carries
+/// `internal_error` and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_admitted_pairing_peer_that_resets_ends_the_dial() {
+    let reply = pair_request_to_an_ending_listener(true).await;
+    assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
 }
 
 /// A target mismatch keeps its own error code and message key.

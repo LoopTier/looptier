@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Party, accept_as, accept_as_refusing_late, dial_as, seed_trust};
+use common::{Party, accept_as, accept_as_refusing_late, dial_as, seed_trust, set_reset_on_close};
 use lptr_daemon::{SessionCmd, run_session};
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
@@ -406,6 +406,138 @@ fn assert_peer_rejected(reply: lptr_ipc::ServerMsg) {
         }
         other => panic!("expected the peer refusal, got: {other:?}"),
     }
+}
+
+/// Check that a reply carries the failed dial of the message catalog.
+fn assert_dial_failed(reply: lptr_ipc::ServerMsg) {
+    match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: false,
+            error: Some(e),
+            ..
+        } => {
+            assert_eq!(
+                e.code,
+                lptr_ipc::ERR_DIAL_FAILED,
+                "error code must be dial_failed, got: {}",
+                e.code
+            );
+            assert_eq!(
+                e.key, "error-dial-failed",
+                "catalog key must be error-dial-failed, got: {}",
+                e.key
+            );
+        }
+        other => panic!("expected the failed dial, got: {other:?}"),
+    }
+}
+
+/// Run one command against a listener that admits and then ends the
+/// connection.
+///
+/// The listener knows our key, so it admits the dial. It sends no frame.
+/// With `reset` the socket answers with a TCP reset; without it the
+/// socket closes. The returned directory keeps the data of the daemon
+/// alive for the assertions.
+async fn route_to_an_ending_listener(
+    cmd: &str,
+    reset: bool,
+) -> (lptr_ipc::ServerMsg, tempfile::TempDir) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // Both ends know each other, so the listener admits the dial.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+    let our_key = daemon.identity().public_key().clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let admit = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        if reset {
+            set_reset_on_close(&stream);
+        }
+        let held = accept_as(stream, &peer, vec![our_key], false)
+            .await
+            .expect("the listener must admit the dialer");
+        // End the connection with no alert and no frame.
+        drop(held);
+    });
+
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer_id.full(),
+    })
+    .expect("the command params must encode");
+    let reply = lptr_daemon::router::route(&daemon, cmd, &params).await;
+    admit.await.expect("the listener task must finish");
+    (reply, tmp)
+}
+
+/// A `point ping` to a peer that closes before its frame reports the
+/// failed dial.
+///
+/// The listener admits the dialer and drops the connection. No frame and
+/// no alert arrive. The probe carries no answer, so the user must read a
+/// failed dial and not a list of lost probes.
+///
+/// Falsification: drop the dial-failure arm of the read branch in
+/// `run_session` (lib.rs), so only the alert answers the waiting probe.
+/// The ping then reports four lost probes and the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_to_a_closing_peer_reports_the_dial_failure() {
+    let (reply, _tmp) = route_to_an_ending_listener(lptr_ipc::CMD_PING, false).await;
+    assert_dial_failed(reply);
+}
+
+/// A `point ping` to a peer that resets before its frame reports the
+/// failed dial.
+///
+/// Falsification: drop the dial-failure arm of the read branch in
+/// `run_session` (lib.rs). The ping then reports four lost probes and the
+/// match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ping_to_a_resetting_peer_reports_the_dial_failure() {
+    let (reply, _tmp) = route_to_an_ending_listener(lptr_ipc::CMD_PING, true).await;
+    assert_dial_failed(reply);
+}
+
+/// A `point paths` to a peer that closes before its frame reports the
+/// failed dial.
+///
+/// The path list without a latency would hide the dead connection from
+/// the user. The reply names the failed dial instead.
+///
+/// Falsification: drop the dial-failure arm of the read branch in
+/// `run_session` (lib.rs). The reply is then a successful path list and
+/// the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paths_request_to_a_closing_peer_reports_the_dial_failure() {
+    let (reply, _tmp) = route_to_an_ending_listener(lptr_ipc::CMD_PATHS, false).await;
+    assert_dial_failed(reply);
+}
+
+/// A `point paths` to a peer that resets before its frame reports the
+/// failed dial.
+///
+/// Falsification: drop the dial-failure arm of the read branch in
+/// `run_session` (lib.rs). The reply is then a successful path list and
+/// the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paths_request_to_a_resetting_peer_reports_the_dial_failure() {
+    let (reply, _tmp) = route_to_an_ending_listener(lptr_ipc::CMD_PATHS, true).await;
+    assert_dial_failed(reply);
 }
 
 /// A listener refusal maps to `error-peer-rejected`.

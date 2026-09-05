@@ -183,6 +183,17 @@ pub enum TrustError {
     #[error("the peer rejected the connection")]
     PeerRejected,
 
+    /// The connection ended before the first frame of the target.
+    ///
+    /// The target closed the connection, reset it, or sent no frame in
+    /// time. The pairing flow never began, so the caller reports a failed
+    /// dial and not a local fault.
+    #[error("the dial failed: {detail}")]
+    DialFailed {
+        /// What the stream reported.
+        detail: String,
+    },
+
     /// The trust store file has loose permissions.
     #[error("file {path} has mode {actual:04o}; group and other access must be removed")]
     LoosePermissions {

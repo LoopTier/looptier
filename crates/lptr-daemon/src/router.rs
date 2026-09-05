@@ -287,11 +287,12 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                     error: None,
                 });
             }
-            Ok(Ok(Err(crate::ProbeFailure::PeerRejected))) => {
-                // The listener refused this device after the handshake.
+            Ok(Ok(Err(failure))) => {
+                // The dial ended before the first frame of the peer: the
+                // listener refused this device, or the connection closed.
                 // No session ever carried a frame, so the ping reports
-                // the refusal and not a probe result.
-                return dial_error_to_msg(DialError::PeerRejected);
+                // that failure and not a probe result.
+                return probe_failure_to_msg(failure);
             }
             Ok(Err(_)) => {
                 // The session task dropped the reply channel.
@@ -422,11 +423,11 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         {
             match tokio::time::timeout(probe_timeout, reply_rx).await {
                 Ok(Ok(Ok(rtt))) => Some(rtt.as_micros() as u64),
-                Ok(Ok(Err(crate::ProbeFailure::PeerRejected))) => {
-                    // The listener refused this device after the
-                    // handshake. No path answers, so the reply names
-                    // the refusal and carries the recovery hint.
-                    return dial_error_to_msg(DialError::PeerRejected);
+                Ok(Ok(Err(failure))) => {
+                    // The dial ended before the first frame of the peer.
+                    // No path answers, so the reply names the refusal or
+                    // the failed dial. A path list would hide it.
+                    return probe_failure_to_msg(failure);
                 }
                 // The task dropped the channel, or the probe timed out.
                 Ok(Err(_)) | Err(_) => None,
@@ -792,13 +793,14 @@ fn encode_result<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
 
 /// Build an internal error final.
 fn internal_error(detail: &str) -> ServerMsg {
+    ServerMsg::err(internal_ipc_error(detail))
+}
+
+/// Build the internal-error reply as an IPC error.
+fn internal_ipc_error(detail: &str) -> IpcError {
     let mut args = BTreeMap::new();
     args.insert("detail".to_string(), detail.to_string());
-    ServerMsg::err(IpcError::with_args(
-        "internal_error",
-        "error-internal",
-        args,
-    ))
+    IpcError::with_args("internal_error", "error-internal", args)
 }
 
 /// Get the command channel for an existing session, or dial the peer.
@@ -846,57 +848,59 @@ pub fn dial_secure_error_to_msg(error: lptr_secure::SecureError) -> ServerMsg {
 
 /// Convert a [`DialError`] to an IPC server message.
 pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
+    ServerMsg::err(dial_error_to_ipc(err))
+}
+
+/// Convert a [`DialError`] to an IPC error.
+///
+/// The pairing flow reports its failures as an [`IpcError`], and the two
+/// probe commands report theirs as a server message. Both forms come from
+/// this one mapping, so one failure keeps one error code.
+pub fn dial_error_to_ipc(err: DialError) -> IpcError {
     match err {
-        DialError::NotPaired => {
-            ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"))
+        DialError::NotPaired => IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"),
+        DialError::PeerRejected => IpcError::simple(ERR_PEER_REJECTED, "error-peer-rejected"),
+        DialError::PeerBindingMismatch => {
+            IpcError::simple(ERR_PEER_BINDING_MISMATCH, "error-peer-binding-mismatch")
         }
-        DialError::PeerRejected => {
-            ServerMsg::err(IpcError::simple(ERR_PEER_REJECTED, "error-peer-rejected"))
-        }
-        DialError::PeerBindingMismatch => ServerMsg::err(IpcError::simple(
-            ERR_PEER_BINDING_MISMATCH,
-            "error-peer-binding-mismatch",
-        )),
         DialError::NoAddress => {
             let mut args = BTreeMap::new();
             args.insert(
                 "detail".to_string(),
                 "no address available for the peer".to_string(),
             );
-            ServerMsg::err(IpcError::with_args(
-                ERR_DIAL_FAILED,
-                "error-dial-failed",
-                args,
-            ))
+            IpcError::with_args(ERR_DIAL_FAILED, "error-dial-failed", args)
         }
         DialError::ConnectFailed(detail) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);
-            ServerMsg::err(IpcError::with_args(
-                ERR_DIAL_FAILED,
-                "error-dial-failed",
-                args,
-            ))
+            IpcError::with_args(ERR_DIAL_FAILED, "error-dial-failed", args)
         }
         DialError::WalkTimeout(secs) => {
             let mut args = BTreeMap::new();
             args.insert("secs".to_string(), secs.to_string());
-            ServerMsg::err(IpcError::with_args(
-                ERR_DIAL_WALK_TIMEOUT,
-                "error-dial-walk-timeout",
-                args,
-            ))
+            IpcError::with_args(ERR_DIAL_WALK_TIMEOUT, "error-dial-walk-timeout", args)
         }
         DialError::HandshakeFailed(detail) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), detail);
-            ServerMsg::err(IpcError::with_args(
-                "handshake_error",
-                "error-handshake",
-                args,
-            ))
+            IpcError::with_args("handshake_error", "error-handshake", args)
         }
-        DialError::LockPoisoned => internal_error("lock poisoned"),
+        DialError::LockPoisoned => internal_ipc_error("lock poisoned"),
+    }
+}
+
+/// Convert a failure of a probe before the first frame to a server message.
+///
+/// The refusal names the peer. A close and a reset name a failed dial.
+/// Both answers come from the shared dial mapping, so the probe commands
+/// report them the way the dial does.
+fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
+    match failure {
+        crate::ProbeFailure::PeerRejected => dial_error_to_msg(DialError::PeerRejected),
+        crate::ProbeFailure::DialFailed { detail } => {
+            dial_error_to_msg(DialError::ConnectFailed(detail))
+        }
     }
 }
 

@@ -2756,11 +2756,14 @@ async fn a_late_pairing_refusal_names_the_peer() {
 /// The target opens its pairing gate, so the handshake completes. It then
 /// drops the connection before any frame. The initiator meets an end of
 /// file, not the `access_denied` alert. The pair request therefore
-/// reports a failed dial, never a refusal of the peer.
+/// reports a failed dial, never a refusal of the peer and never an
+/// internal fault.
 ///
 /// Falsification: promote `UnexpectedEof`, `ConnectionReset`, and
 /// `BrokenPipe` to the refusal again before the first peer frame in
-/// `wire.rs`. The assertion then goes RED.
+/// `wire.rs`, or drop the dial-failure map of
+/// `dial_failure_before_first_frame`. One of the two assertions then
+/// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_admitted_close_is_no_pairing_refusal() {
     let requester = make_device();
@@ -2808,8 +2811,8 @@ async fn an_admitted_close_is_no_pairing_refusal() {
         "a plain close must not name a refusal: {error:?}"
     );
     assert!(
-        matches!(error, lptr_trust::TrustError::Io { .. }),
-        "a plain close must stay an I/O failure: {error:?}"
+        matches!(error, lptr_trust::TrustError::DialFailed { .. }),
+        "a plain close must end the dial: {error:?}"
     );
 }
 
