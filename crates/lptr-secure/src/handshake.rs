@@ -31,14 +31,6 @@ pub const SAS_LABEL: &[u8] = b"EXPERIMENTAL-LPTR-SAS-v3";
 /// The byte length of the pairing material.
 pub const SAS_MATERIAL_LEN: usize = 32;
 
-/// The time the dialer waits for a refusal, in milliseconds.
-///
-/// In TLS 1.3 the listener checks the dialer key after the dialer finished
-/// its own handshake. The refusal reaches the dialer as an alert on its first
-/// read. No end sends an application byte first, so this read takes no frame
-/// of the inner protocol.
-pub const REFUSAL_PROBE_MS: u64 = 200;
-
 /// The result of a completed handshake.
 ///
 /// Both ends hold the raw public key of the peer and its Device ID. A
@@ -165,34 +157,6 @@ where
     Ok((tls, outcome))
 }
 
-/// Wait a short time for a refusal from the listener.
-///
-/// The listener refuses a dialer key after the dialer finished its own
-/// handshake. [`connect`] therefore returns `Ok` for a refused dial. This
-/// read carries the alert. A read that gives nothing inside the bound means
-/// the listener admitted the dialer.
-///
-/// Call this before the first frame of a paired session. A pairing session
-/// sends its first frame at once and sees the alert on its own read.
-pub async fn check_refusal<S>(stream: &mut client::TlsStream<S>) -> Result<(), SecureError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let mut probe = [0u8; 1];
-    let bound = Duration::from_millis(REFUSAL_PROBE_MS);
-    match tokio::time::timeout(bound, stream.read(&mut probe)).await {
-        // No byte and no alert inside the bound: the listener admitted us.
-        Err(_) => Ok(()),
-        // The listener closed the connection without an alert.
-        Ok(Ok(0)) => Err(SecureError::PeerRejected),
-        // No end speaks first after the handshake.
-        Ok(Ok(_)) => Err(SecureError::ProtocolViolation {
-            detail: "the peer sent a byte before the first frame".to_string(),
-        }),
-        Ok(Err(e)) => Err(read_failure(e)),
-    }
-}
-
 /// Accept a connection: read the preamble, then run the TLS handshake.
 ///
 /// The listener reads the 8 preamble bytes first. A wrong magic or a wrong
@@ -311,14 +275,23 @@ fn dial_failure(error: std::io::Error) -> SecureError {
     }
 }
 
-/// Map a failed read after the handshake to a channel error.
-fn read_failure(error: std::io::Error) -> SecureError {
+/// Map an I/O failure of a read or a write after the handshake.
+///
+/// The listener checks the dialer key after the dialer finished its own
+/// handshake. A refusal therefore reaches the dialer on the open stream, as
+/// the `access_denied` alert. This function is the one place that maps that
+/// alert to [`SecureError::PeerRejected`]. Every other failure keeps its I/O
+/// form under the given context.
+///
+/// The caller decides what the refusal means. Before the first frame of the
+/// peer it ends the dial. After that frame it closes a live session.
+pub fn stream_failure(context: &str, error: std::io::Error) -> SecureError {
     match tls_error(&error) {
         Some(rustls::Error::AlertReceived(AlertDescription::AccessDenied)) => {
             SecureError::PeerRejected
         }
         _ => SecureError::Io {
-            context: "read after the handshake".to_string(),
+            context: context.to_string(),
             source: error,
         },
     }
@@ -458,11 +431,7 @@ mod tests {
         assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
         assert_eq!(listen_outcome.mode(), SessionMode::Paired);
 
-        // The listener holds the connection, so the dialer sees no refusal.
-        let mut dial_stream = dial_stream;
-        check_refusal(&mut dial_stream)
-            .await
-            .expect("an admitted dial must pass the refusal check");
+        drop(dial_stream);
         drop(listen_stream);
     }
 
@@ -505,6 +474,10 @@ mod tests {
     }
 
     /// An unknown key with a closed gate closes the session.
+    ///
+    /// The dialer finishes its own handshake first, so [`connect`] can
+    /// return `Ok`. The alert then reaches the dialer on its first frame
+    /// read.
     #[tokio::test]
     async fn unknown_key_with_a_closed_gate_is_refused() {
         let dialer = Party::new();
@@ -538,7 +511,7 @@ mod tests {
 
         match dial {
             Ok((mut stream, _)) => {
-                let error = check_refusal(&mut stream)
+                let error = crate::session::read_frame(&mut stream)
                     .await
                     .expect_err("the dialer must see the refusal");
                 assert!(
@@ -674,5 +647,24 @@ mod tests {
             dial_failure(error),
             SecureError::PeerBindingMismatch
         ));
+    }
+
+    /// The stream mapping names the refusal and keeps every other failure.
+    #[test]
+    fn stream_failure_maps_the_alert_only() {
+        let error = io::Error::other(rustls::Error::AlertReceived(AlertDescription::AccessDenied));
+        assert!(matches!(
+            stream_failure("read frame", error),
+            SecureError::PeerRejected
+        ));
+
+        let error = io::Error::from(io::ErrorKind::UnexpectedEof);
+        match stream_failure("read frame", error) {
+            SecureError::Io { context, source } => {
+                assert_eq!(context, "read frame");
+                assert_eq!(source.kind(), io::ErrorKind::UnexpectedEof);
+            }
+            other => panic!("a closed connection must stay an I/O error: {other:?}"),
+        }
     }
 }

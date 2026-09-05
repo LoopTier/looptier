@@ -161,19 +161,19 @@ where
 }
 
 /// Wrap a write failure.
+///
+/// A listener refusal reaches the dialer on the open stream, so the write
+/// runs through the one mapping of that alert.
 fn write_error(source: std::io::Error) -> SecureError {
-    SecureError::Io {
-        context: "write frame".to_string(),
-        source,
-    }
+    crate::handshake::stream_failure("write frame", source)
 }
 
 /// Wrap a read failure.
+///
+/// A listener refusal reaches the dialer on the open stream, so the read
+/// runs through the one mapping of that alert.
 fn read_error(source: std::io::Error) -> SecureError {
-    SecureError::Io {
-        context: "read frame".to_string(),
-        source,
-    }
+    crate::handshake::stream_failure("read frame", source)
 }
 
 // ---------------------------------------------------------------------------

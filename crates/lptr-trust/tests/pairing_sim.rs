@@ -2652,3 +2652,101 @@ async fn requester_write_failure_prevents_ack() {
     let a_has_trust = !ts_a.lock().unwrap().is_empty();
     assert!(!a_has_trust, "requester trust store must be empty");
 }
+
+/// A trust store that answers `Unknown` after a delay.
+///
+/// The lookup runs inside the handshake of the listener. The delay moves
+/// the refusal behind the moment the dialer finishes its own handshake.
+/// The call blocks its thread, so the test needs more than one worker.
+struct SlowTrust {
+    /// How long the lookup takes.
+    delay: std::time::Duration,
+}
+
+impl TrustLookup for SlowTrust {
+    fn lookup(&self, _spki_der: &[u8]) -> TrustState {
+        std::thread::sleep(self.delay);
+        TrustState::Unknown
+    }
+}
+
+/// Run the initiator against a target that refuses the dial.
+///
+/// The target keeps its pairing gate closed, so it refuses every key. Its
+/// trust lookup waits `delay`, which moves the alert behind any fixed
+/// window of the dialer. The function returns the error of the initiator.
+async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustError {
+    let requester = make_device();
+    let target = make_device();
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+
+    let signer = target.signer();
+    let listen = tokio::spawn(async move {
+        let trust: Arc<dyn TrustLookup> = Arc::new(SlowTrust { delay });
+        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(false));
+        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
+            .expect("the listener configuration must build");
+        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref())
+            .await
+            .is_err()
+    });
+
+    let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let (mut dial_stream, outcome) =
+        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
+            .await
+            .expect("the dial must complete");
+
+    let (mgr, _ts, _tmp) = make_manager(&requester.id);
+    let result = wire::run_initiator(
+        &mut dial_stream,
+        outcome,
+        &target.id,
+        "Requester",
+        &mgr,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+    )
+    .await;
+    let error = match result {
+        Ok(_) => panic!("the initiator must report the refusal"),
+        Err(error) => error,
+    };
+
+    assert!(
+        listen.await.expect("the listen task must finish"),
+        "the listener must refuse the dialer"
+    );
+    error
+}
+
+/// A refused pairing dial reports the peer refusal, not an I/O fault.
+///
+/// The IPC reply maps the refusal to the peer message. An I/O fault would
+/// reach the user as an internal error.
+///
+/// Falsification: map `SecureError::PeerRejected` into the I/O variant in
+/// `stream_error` (wire.rs). The match then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_pairing_dial_names_the_peer() {
+    let error = refused_pairing_dial(std::time::Duration::ZERO).await;
+    assert!(
+        matches!(error, lptr_trust::TrustError::PeerRejected),
+        "the refusal must name the peer: {error:?}"
+    );
+}
+
+/// A refusal that arrives late still names the peer.
+///
+/// The target answers its trust lookup after 400 ms. The alert therefore
+/// arrives well behind the 200 ms window of the retired refusal probe.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_pairing_refusal_names_the_peer() {
+    let error = refused_pairing_dial(std::time::Duration::from_millis(400)).await;
+    assert!(
+        matches!(error, lptr_trust::TrustError::PeerRejected),
+        "the late refusal must name the peer: {error:?}"
+    );
+}

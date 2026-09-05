@@ -174,6 +174,15 @@ pub enum TrustError {
     #[error("peer binding check failed")]
     PeerBindingMismatch,
 
+    /// The listener refused this device after the handshake.
+    ///
+    /// The listener checks the dialer key after the dialer finished its own
+    /// handshake. The refusal reaches the dialer on the first read or write
+    /// of the pairing stream. It is a refusal of the peer, not a local
+    /// fault, so it keeps its own variant.
+    #[error("the peer rejected the connection")]
+    PeerRejected,
+
     /// The trust store file has loose permissions.
     #[error("file {path} has mode {actual:04o}; group and other access must be removed")]
     LoosePermissions {

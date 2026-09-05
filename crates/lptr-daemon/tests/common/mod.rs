@@ -101,6 +101,44 @@ where
     lptr_secure::accept(stream, config, trust.as_ref(), gate.as_ref()).await
 }
 
+/// A trust store that answers `Unknown` after a delay.
+///
+/// The lookup runs inside the handshake of the listener. The delay moves
+/// the refusal behind the moment the dialer finishes its own handshake.
+/// The call blocks its thread, so a test that uses it needs a runtime with
+/// more than one worker.
+#[allow(dead_code)]
+pub struct SlowTrust {
+    /// How long the lookup takes.
+    pub delay: std::time::Duration,
+}
+
+impl TrustLookup for SlowTrust {
+    fn lookup(&self, _spki_der: &[u8]) -> TrustState {
+        std::thread::sleep(self.delay);
+        TrustState::Unknown
+    }
+}
+
+/// Accept one connection as a listener that refuses after `delay`.
+///
+/// The listener knows no key and keeps its pairing gate closed, so it
+/// refuses every dialer. The delay holds the refusal back.
+#[allow(dead_code)]
+pub async fn accept_as_refusing_late<S>(
+    stream: S,
+    party: &Party,
+    delay: std::time::Duration,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let trust: Arc<dyn TrustLookup> = Arc::new(SlowTrust { delay });
+    let gate: Arc<dyn PairingGate> = Arc::new(TestGate(false));
+    let config = lptr_secure::server_config(party.signer(), Arc::clone(&trust), Arc::clone(&gate))?;
+    lptr_secure::accept(stream, config, trust.as_ref(), gate.as_ref()).await
+}
+
 /// Dial the listener as `party` and pin the target Device ID.
 #[allow(dead_code)]
 pub async fn dial_as<S>(

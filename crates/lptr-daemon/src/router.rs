@@ -278,7 +278,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
 
         let probe_timeout = Duration::from_secs(crate::PING_PROBE_TIMEOUT_SECS);
         match tokio::time::timeout(probe_timeout, reply_rx).await {
-            Ok(Ok(rtt)) => {
+            Ok(Ok(Ok(rtt))) => {
                 let us = rtt.as_micros() as u64;
                 rtts.push(us);
                 probes.push(PingProbeResult {
@@ -286,6 +286,12 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
                     rtt_us: Some(us),
                     error: None,
                 });
+            }
+            Ok(Ok(Err(crate::ProbeFailure::PeerRejected))) => {
+                // The listener refused this device after the handshake.
+                // No session ever carried a frame, so the ping reports
+                // the refusal and not a probe result.
+                return dial_error_to_msg(DialError::PeerRejected);
             }
             Ok(Err(_)) => {
                 // The session task dropped the reply channel.
@@ -417,7 +423,8 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             tokio::time::timeout(probe_timeout, reply_rx)
                 .await
                 .ok()
-                .and_then(|r| r.ok())
+                .and_then(|received| received.ok())
+                .and_then(|probe| probe.ok())
                 .map(|d| d.as_micros() as u64)
         } else {
             None

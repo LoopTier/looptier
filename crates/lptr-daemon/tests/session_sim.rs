@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{Party, accept_as, dial_as, seed_trust};
+use common::{Party, accept_as, accept_as_refusing_late, dial_as, seed_trust};
 use lptr_daemon::{SessionCmd, run_session};
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
@@ -157,7 +157,8 @@ async fn outbound_ping_measures_four_rtts() {
         let rtt = tokio::time::timeout(Duration::from_secs(5), reply_rx)
             .await
             .expect("ping must not time out")
-            .expect("reply channel must not be dropped");
+            .expect("reply channel must not be dropped")
+            .expect("the probe must carry a round trip time");
         rtts.push(rtt);
     }
 
@@ -334,18 +335,19 @@ async fn closed_connection_maps_to_the_dial_failure() {
     }
 }
 
-/// A listener refusal maps to `error-peer-rejected`.
+/// Ping a listener that refuses this device, and take the reply.
 ///
-/// The listener knows no key and keeps the pairing gate closed. The dialer
-/// finishes its own handshake and reads the `access_denied` alert. The
-/// daemon maps that alert to `DialError::PeerRejected`, and the router
-/// converts it to the `error-peer-rejected` catalog key.
-///
-/// Falsification: map `SecureError::PeerRejected` to
-/// `DialError::HandshakeFailed` in `dial_secure_error` (lib.rs). The dial
-/// then reports a handshake error and the match goes RED.
-#[tokio::test]
-async fn peer_rejected_maps_to_catalog_key() {
+/// The listener knows no key and keeps its pairing gate closed. Its trust
+/// lookup waits `delay` before it answers. The caller can therefore move
+/// the refusal behind any fixed window of the dialer. The returned
+/// directory keeps the data of the daemon alive for the assertions.
+async fn ping_a_refusing_listener(
+    delay: Duration,
+) -> (
+    lptr_ipc::ServerMsg,
+    Arc<lptr_daemon::Daemon>,
+    tempfile::TempDir,
+) {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
@@ -354,12 +356,11 @@ async fn peer_rejected_maps_to_catalog_key() {
     let peer_id = peer.device_id();
     seed_trust(daemon.trust_store(), peer.record("peer-b"));
 
-    // The listener refuses every key: no record and a closed gate.
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let refuse = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
-        let result = accept_as(stream, &peer, Vec::new(), false).await;
+        let result = accept_as_refusing_late(stream, &peer, delay).await;
         assert!(result.is_err(), "the listener must refuse the dialer");
     });
 
@@ -373,16 +374,18 @@ async fn peer_rejected_maps_to_catalog_key() {
         });
     }
 
-    let result = lptr_daemon::dial_peer_by_id(&daemon, &peer_id).await;
-    match result {
-        Err(lptr_daemon::DialError::PeerRejected) => {}
-        other => panic!("the dial must report the refusal, got: {other:?}"),
-    }
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer_id.full(),
+    })
+    .expect("the ping params must encode");
+    let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
     refuse.await.expect("the listener task must finish");
+    (reply, daemon, tmp)
+}
 
-    // The router maps the error to the catalog key of the message.
-    let ipc_msg = lptr_daemon::router::dial_error_to_msg(lptr_daemon::DialError::PeerRejected);
-    match ipc_msg {
+/// Check that a reply carries the peer refusal of the message catalog.
+fn assert_peer_rejected(reply: lptr_ipc::ServerMsg) {
+    match reply {
         lptr_ipc::ServerMsg::Final {
             ok: false,
             error: Some(e),
@@ -400,8 +403,98 @@ async fn peer_rejected_maps_to_catalog_key() {
                 e.key
             );
         }
-        other => panic!("expected error final, got: {other:?}"),
+        other => panic!("expected the peer refusal, got: {other:?}"),
     }
+}
+
+/// A listener refusal maps to `error-peer-rejected`.
+///
+/// The listener knows no key and keeps the pairing gate closed. The dialer
+/// finishes its own handshake first, so the `access_denied` alert reaches
+/// the session task on its first read. The task answers the waiting ping
+/// with the refusal, and the ping reports the catalog key.
+///
+/// Falsification: map `SecureError::PeerRejected` to a plain I/O error in
+/// `stream_failure` (lptr-secure). The ping then reports a lost connection
+/// and the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn peer_rejected_maps_to_catalog_key() {
+    let (reply, daemon, _tmp) = ping_a_refusing_listener(Duration::ZERO).await;
+    assert_peer_rejected(reply);
+    assert!(
+        daemon.sessions().lock().unwrap().is_empty(),
+        "a refused dial must leave no session in the table"
+    );
+}
+
+/// A refusal that arrives late still reports the peer refusal.
+///
+/// The retired code waited 200 ms for the alert and treated a later alert
+/// as a session failure. The listener here answers its trust lookup after
+/// 400 ms, so the alert arrives well behind that window.
+///
+/// Falsification: classify the first read failure as a plain session close
+/// in `run_session` (lib.rs). The ping then reports a probe failure and
+/// the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_refusal_still_reports_the_peer_refusal() {
+    let (reply, daemon, _tmp) = ping_a_refusing_listener(Duration::from_millis(400)).await;
+    assert_peer_rejected(reply);
+    assert!(
+        daemon.sessions().lock().unwrap().is_empty(),
+        "a refused dial must leave no session in the table"
+    );
+}
+
+/// An admitted dial returns with no fixed wait.
+///
+/// The retired refusal probe added 200 ms to every paired dial. The dial
+/// now returns as soon as the handshake completes.
+///
+/// Falsification: put a fixed wait back into `dial_peer_by_id` (lib.rs).
+/// The bound on the dial then goes RED.
+#[tokio::test]
+async fn an_admitted_dial_returns_without_a_wait() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // Both ends know each other, so the listener admits the dial.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+    let our_key = daemon.identity().public_key().clone();
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let admit = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (held, _) = accept_as(stream, &peer, vec![our_key], false)
+            .await
+            .expect("the listener must admit the dialer");
+        // Hold the connection open while the dialer measures.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        drop(held);
+    });
+
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    let start = std::time::Instant::now();
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &peer_id).await;
+    let elapsed = start.elapsed();
+    assert!(result.is_ok(), "the dial must succeed: {result:?}");
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "the dial must not wait for a refusal: {elapsed:?}"
+    );
+    admit.await.expect("the listener task must finish");
 }
 
 /// When the responder has no session task (no auto-PONG), all probes
@@ -457,12 +550,13 @@ async fn ping_without_pong_times_out() {
         })
         .await;
 
-    // Either the send fails (channel closed) or the reply never arrives.
+    // Either the send fails (channel closed), or the reply never arrives,
+    // or the task answers with a failure.
     if send_result.is_ok() {
         let result = tokio::time::timeout(Duration::from_millis(500), reply_rx).await;
         assert!(
-            result.is_err() || result.unwrap().is_err(),
-            "probe must time out or fail when no PONG is possible"
+            !matches!(result, Ok(Ok(Ok(_)))),
+            "the probe must report no round trip time when no PONG is possible"
         );
     }
     // If send_result is Err, the session task already exited. Either way,

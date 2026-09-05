@@ -492,9 +492,21 @@ pub enum SessionCmd {
     PingProbe {
         /// The probe token (echoed in the PONG).
         token: u64,
-        /// The reply channel for the measured RTT.
-        reply: tokio::sync::oneshot::Sender<Duration>,
+        /// The reply channel for the measured RTT, or the failure.
+        reply: tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
     },
+}
+
+/// Why a ping probe carries no round-trip time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProbeFailure {
+    /// The listener refused this device after the handshake.
+    ///
+    /// The listener checks the dialer key after the dialer finished its own
+    /// handshake. The refusal reaches the dialer on the first read or write
+    /// of the session. The session task reports it to the waiting request,
+    /// which then names the refusal instead of a lost connection.
+    PeerRejected,
 }
 
 impl Daemon {
@@ -1519,6 +1531,13 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 ///
 /// The caller inserts the session into the table and the channel map before
 /// spawning this function. On return the function removes both entries.
+///
+/// The task also classifies the first failure of a dialed session. The
+/// listener checks the dialer key after the dialer finished its own
+/// handshake. A refusal therefore arrives on the first read or write of
+/// this task, before any frame of the peer. The task then answers the
+/// request that started the dial with [`ProbeFailure::PeerRejected`]. After
+/// the first frame of the peer, the same alert closes a live session.
 pub async fn run_session<S>(
     mut stream: S,
     peer_id: DeviceId,
@@ -1532,7 +1551,22 @@ pub async fn run_session<S>(
     use lptr_secure::session::{read_frame, write_frame};
 
     // Pending PONG waiters keyed by token.
-    let mut pong_waiters: HashMap<u64, tokio::sync::oneshot::Sender<Duration>> = HashMap::new();
+    let mut pong_waiters: HashMap<
+        u64,
+        tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
+    > = HashMap::new();
+
+    // Only the dialer can meet a handshake refusal on this stream. The
+    // listener made its decision before this task started.
+    let is_dialer = sessions
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&peer_id).map(|s| s.is_initiator()))
+        .unwrap_or(false);
+    // Whether a frame of the peer arrived on this session.
+    let mut peer_frame_seen = false;
+    // Whether the listener refused this dialer after the handshake.
+    let mut refused = false;
 
     loop {
         tokio::select! {
@@ -1540,8 +1574,14 @@ pub async fn run_session<S>(
                 let frame = match read_result {
                     Ok(f) => f,
                     // EOF, an I/O error, or an empty frame: the session ends.
-                    Err(_) => break,
+                    Err(error) => {
+                        if is_dialer && !peer_frame_seen && is_handshake_refusal(&error) {
+                            refused = true;
+                        }
+                        break;
+                    }
                 };
+                peer_frame_seen = true;
 
                 // Dispatch the frame through the mux of this session.
                 let event = {
@@ -1582,7 +1622,7 @@ pub async fn run_session<S>(
                     Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
                         // Notify the waiting ping probe.
                         if let Some(tx) = pong_waiters.remove(&ping_result.token) {
-                            let _ = tx.send(ping_result.rtt);
+                            let _ = tx.send(Ok(ping_result.rtt));
                         }
                     }
                     Ok(Some(_)) => {
@@ -1611,8 +1651,13 @@ pub async fn run_session<S>(
                         };
                         match probe {
                             Ok(frame) => {
-                                if write_frame(&mut stream, &frame).await.is_err() {
-                                    let _ = reply; // Drop the reply channel.
+                                if let Err(error) = write_frame(&mut stream, &frame).await {
+                                    if is_dialer && !peer_frame_seen
+                                        && is_handshake_refusal(&error)
+                                    {
+                                        refused = true;
+                                        let _ = reply.send(Err(ProbeFailure::PeerRejected));
+                                    }
                                     break;
                                 }
                                 pong_waiters.insert(token, reply);
@@ -1638,6 +1683,39 @@ pub async fn run_session<S>(
     // it would orphan the replacement.
     if removed && let Ok(mut ch) = session_channels.lock() {
         ch.remove(&peer_id);
+    }
+
+    if refused {
+        // The connection is dead. Release it before the answers.
+        drop(stream);
+        // The dial failed at the handshake. Answer every request that
+        // waits on this session, so the caller names the refusal.
+        for waiter in pong_waiters.into_values() {
+            let _ = waiter.send(Err(ProbeFailure::PeerRejected));
+        }
+        // The dial handed the sender to the caller before the refusal
+        // arrived. Answer that request too. The loop ends when the last
+        // sender drops.
+        while let Some(SessionCmd::PingProbe { reply, .. }) = cmd_rx.recv().await {
+            let _ = reply.send(Err(ProbeFailure::PeerRejected));
+        }
+    }
+}
+
+/// Whether a stream failure carries a handshake refusal.
+///
+/// The listener sends the `access_denied` alert, or it closes the connection
+/// without an alert. Both forms reach the dialer on the open stream.
+fn is_handshake_refusal(error: &lptr_secure::SecureError) -> bool {
+    match error {
+        lptr_secure::SecureError::PeerRejected => true,
+        lptr_secure::SecureError::Io { source, .. } => matches!(
+            source.kind(),
+            std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::BrokenPipe
+        ),
+        _ => false,
     }
 }
 
@@ -1805,14 +1883,10 @@ pub async fn dial_peer_by_id(
     let config = daemon
         .dial_config(lptr_secure::ClientPolicy::Target(peer_id.clone()))
         .map_err(|e| DialError::HandshakeFailed(e.to_string()))?;
-    let (mut stream, _outcome) =
-        lptr_secure::connect(stream, config, lptr_secure::SessionMode::Paired)
-            .await
-            .map_err(dial_secure_error)?;
-
-    // The listener checks our key after we finished our own handshake. Read
-    // the refusal before the session enters the table.
-    lptr_secure::handshake::check_refusal(&mut stream)
+    // The listener checks our key after we finished our own handshake.
+    // This call therefore returns before the listener decides. The session
+    // task classifies the refusal on the first read or write.
+    let (stream, _outcome) = lptr_secure::connect(stream, config, lptr_secure::SessionMode::Paired)
         .await
         .map_err(dial_secure_error)?;
 
@@ -2049,6 +2123,11 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
             lptr_ipc::ERR_PEER_BINDING_MISMATCH,
             "error-peer-binding-mismatch",
         ),
+        // The listener refused this device on the pairing stream. The
+        // reply names the peer, never an internal fault.
+        TrustError::PeerRejected => {
+            IpcError::simple(lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected")
+        }
         other => {
             let mut args = std::collections::BTreeMap::new();
             args.insert("detail".to_string(), other.to_string());
@@ -2132,6 +2211,21 @@ mod tests {
             filter_paired(&id, &empty),
             "empty paired set must pass all IDs"
         );
+    }
+
+    /// A refused pairing dial reaches the client as the peer refusal.
+    ///
+    /// The catch-all of the mapping reports an internal error. A refusal by
+    /// the listener is no local fault, so it must not land there.
+    ///
+    /// Falsification: remove the `PeerRejected` arm from
+    /// `trust_error_to_ipc`. The error code then reads `internal_error` and
+    /// the assertion goes RED.
+    #[test]
+    fn a_pairing_refusal_maps_to_the_peer_message() {
+        let error = trust_error_to_ipc(lptr_trust::TrustError::PeerRejected);
+        assert_eq!(error.code, lptr_ipc::ERR_PEER_REJECTED);
+        assert_eq!(error.key, "error-peer-rejected");
     }
 
     /// format_unix_time returns "never" for zero and a UTC date for nonzero.
