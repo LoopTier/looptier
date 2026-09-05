@@ -7,7 +7,9 @@
 pub mod device_id;
 pub mod keystore;
 pub mod signer;
+pub mod software_signer;
 
 pub use device_id::{DeviceId, ParseIdError};
 pub use keystore::{DeviceIdentity, FileKeyStore, KeyStore, KeyStoreError};
 pub use signer::{DeviceSigner, KeyResidency, SignError, SpkiDer};
+pub use software_signer::SoftwareSigner;

@@ -27,3 +27,7 @@ serde = { version = "1", features = ["derive"] }
 # workspace. The daemon installs it as the process default at start.
 rustls = { version = "0.23.43", default-features = false, features = ["std", "logging", "aws_lc_rs", "prefer-post-quantum"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
+# The crypto backend of that stack. The identity crate signs with it
+# directly. The feature set matches the set that rustls enables, so the
+# direct line adds no crate to the tree.
+aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys"] }

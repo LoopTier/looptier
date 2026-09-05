@@ -3287,6 +3287,7 @@ dependencies = [
 name = "lptr-identity"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "data-encoding",
  "getrandom 0.4.3",
  "hostname",

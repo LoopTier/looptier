@@ -128,7 +128,12 @@ pub trait DeviceSigner: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey};
+
     use super::*;
+    use crate::software_signer::SoftwareSigner;
 
     /// A signer that answers without a key. It proves the trait shape only.
     #[derive(Debug)]
@@ -158,17 +163,38 @@ mod tests {
         signer.residency()
     }
 
-    /// The trait has the three operations, and it is `Send + Sync` and object
-    /// safe.
+    /// The trait has the three operations, it is `Send + Sync` and object
+    /// safe, and it allows concurrent signatures.
     #[test]
     fn trait_shape() {
         assert_eq!(call_all(&StubSigner), KeyResidency::Software);
 
         // Object safety: the trait works behind a shared pointer.
-        let shared: std::sync::Arc<dyn DeviceSigner> = std::sync::Arc::new(StubSigner);
+        let shared: Arc<dyn DeviceSigner> = Arc::new(StubSigner);
         assert_eq!(shared.residency(), KeyResidency::Software);
         assert!(shared.public_key().as_bytes().is_empty());
         assert_eq!(shared.sign(b"message"), Err(SignError::SignFailed));
+
+        // Ten threads sign with one shared software signer at the same time.
+        let signer: Arc<dyn DeviceSigner> =
+            Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+        let spki = signer.public_key();
+        let mut handles = Vec::new();
+        for index in 0..10u8 {
+            let signer = Arc::clone(&signer);
+            handles.push(std::thread::spawn(move || {
+                let message = [index; 32];
+                let signature = signer.sign(&message).expect("sign must succeed");
+                (message, signature)
+            }));
+        }
+        for handle in handles {
+            let (message, signature) = handle.join().expect("the thread must finish");
+            // The verifier takes the SPKI DER of the P-256 key.
+            UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, spki.as_bytes())
+                .verify(&message, &signature)
+                .expect("every signature must verify");
+        }
     }
 
     /// The residency words are the words of the user interface.
