@@ -3271,6 +3271,7 @@ dependencies = [
  "lptr-secure",
  "lptr-transport",
  "lptr-trust",
+ "rustls",
  "serde",
  "serde_json",
  "tempfile",

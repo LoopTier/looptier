@@ -6,7 +6,10 @@
 
 pub mod handshake;
 pub mod mux;
+pub mod provider;
 pub mod session;
+
+pub use provider::{crypto_provider, install_default_provider};
 
 use lptr_identity::DeviceId;
 

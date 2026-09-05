@@ -510,6 +510,16 @@ impl Daemon {
         data_dir: PathBuf,
         hostname: &dyn HostnameProvider,
     ) -> Result<Self, DaemonError> {
+        // Install the LoopTier crypto provider before anything else.
+        // The workspace unifies the rustls features `ring` and `aws_lc_rs`,
+        // because EasyTier brings `ring`. With both features on,
+        // `ClientConfig::builder()` panics when the process holds no default
+        // provider. EasyTier installs `ring` in its websocket tunnel and drops
+        // the error, so the LoopTier default survives. One EasyTier site has no
+        // install of its own: the manual discovery over `https`. This early
+        // call covers that site.
+        lptr_secure::install_default_provider();
+
         let store = FileKeyStore::new(data_dir.clone());
 
         // Check integrity before loading.
@@ -567,6 +577,9 @@ impl Daemon {
     /// Returns `Ok(None)` when no identity exists. Use this for read-only
     /// commands such as `point self`.
     pub fn load(data_dir: PathBuf) -> Result<Option<Self>, DaemonError> {
+        // Every constructor installs the provider first. See `start_with_hostname`.
+        lptr_secure::install_default_provider();
+
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity()?;
         match store.load()? {
