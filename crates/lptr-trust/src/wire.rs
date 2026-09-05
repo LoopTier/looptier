@@ -940,8 +940,55 @@ pub struct InitiatorResult {
 /// cancel (`pair cancel`). When the signal arrives during the pending
 /// window, the initiator sends `PairCancel` on the wire and returns
 /// with `paired = false`.
+///
+/// The refusal of the listener has one window. It arrives before the
+/// first frame of the target. An alert after that frame closes a live
+/// pairing session, so the flow reports an ordinary failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator<S>(
+    stream: &mut S,
+    outcome: HandshakeOutcome,
+    target: &DeviceId,
+    local_display_name: &str,
+    manager: &Arc<Mutex<PairingManager>>,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    on_request_created: impl FnOnce(&str),
+    on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
+) -> Result<InitiatorResult, TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    // Whether a frame of the target arrived on the pairing stream.
+    let mut peer_frame_seen = false;
+    let result = run_initiator_flow(
+        &mut peer_frame_seen,
+        stream,
+        outcome,
+        target,
+        local_display_name,
+        manager,
+        cancel_rx,
+        on_request_created,
+        on_verify,
+    )
+    .await;
+    match result {
+        // The target answered first, so this alert is a session close.
+        Err(TrustError::PeerRejected) if peer_frame_seen => Err(TrustError::Io {
+            context: "the target closed the pairing session".to_string(),
+            source: std::io::Error::other("the pairing session closed"),
+        }),
+        other => other,
+    }
+}
+
+/// Run the initiator flow and record the first frame of the target.
+///
+/// The caller owns the `peer_frame_seen` flag. It reads the flag after
+/// the flow, so it can tell a handshake refusal from a session close.
+#[allow(clippy::too_many_arguments)]
+async fn run_initiator_flow<S>(
+    peer_frame_seen: &mut bool,
     stream: &mut S,
     outcome: HandshakeOutcome,
     target: &DeviceId,
@@ -994,6 +1041,8 @@ where
     // Receive the target's pair_info.
     let peer_name = {
         let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid).await?;
+        // The target answered. The refusal window closes here.
+        *peer_frame_seen = true;
         match msg {
             PairingMsg::PairInfo { display_name } => display_name,
             PairingMsg::PairDeny {} => {

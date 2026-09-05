@@ -2812,3 +2812,157 @@ async fn an_admitted_close_is_no_pairing_refusal() {
         "a plain close must stay an I/O failure: {error:?}"
     );
 }
+
+/// The I/O error that a TLS stream returns for a received alert.
+fn access_denied_alert() -> std::io::Error {
+    std::io::Error::other(tokio_rustls::rustls::Error::AlertReceived(
+        tokio_rustls::rustls::AlertDescription::AccessDenied,
+    ))
+}
+
+/// A stream that reports the refusal alert after some frames of the peer.
+///
+/// The adapter counts the frames that the peer sends. After the limit it
+/// answers every read with the `access_denied` alert. A listener sends
+/// that alert during its own handshake, so the test injects it here.
+struct AlertAfterFrames<S> {
+    /// The stream under the adapter.
+    inner: S,
+    /// How many peer frames pass before the alert.
+    limit: usize,
+    /// How many peer frames passed.
+    frames: usize,
+    /// The bytes of the frame in progress.
+    pending: Vec<u8>,
+}
+
+impl<S> AlertAfterFrames<S> {
+    /// Wrap a stream and let `limit` frames of the peer pass.
+    fn new(inner: S, limit: usize) -> Self {
+        Self {
+            inner,
+            limit,
+            frames: 0,
+            pending: Vec::new(),
+        }
+    }
+
+    /// Count the complete frames in the new bytes.
+    fn count(&mut self, data: &[u8]) {
+        self.pending.extend_from_slice(data);
+        while self.pending.len() >= 2 {
+            let len = u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize;
+            if self.pending.len() < len + 2 {
+                return;
+            }
+            self.pending.drain(..len + 2);
+            self.frames += 1;
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for AlertAfterFrames<S> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        if me.frames >= me.limit {
+            return std::task::Poll::Ready(Err(access_denied_alert()));
+        }
+        let before = buf.filled().len();
+        let result = std::pin::Pin::new(&mut me.inner).poll_read(cx, buf);
+        if let std::task::Poll::Ready(Ok(())) = &result {
+            let fresh = buf.filled()[before..].to_vec();
+            me.count(&fresh);
+        }
+        result
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for AlertAfterFrames<S> {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// An alert after a frame of the target is no refusal.
+///
+/// The target sends pair_info and verify_start. The alert follows those
+/// two frames. The refusal window closed with the first frame, so the
+/// initiator reports an ordinary failure of the pairing session.
+///
+/// Falsification: drop the first-frame tracking in `run_initiator`
+/// (wire.rs). The initiator then names the peer refusal and the
+/// assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alert_after_a_target_frame_is_no_refusal() {
+    let requester = make_device();
+    let target = make_device();
+    let target_id = target.id.clone();
+
+    let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&requester, &target).await;
+    let (mgr_a, _ts_a, _tmp_a) = make_manager(&requester.id);
+    let (mgr_b, _ts_b, _tmp_b) = make_manager(&target.id);
+
+    // The target sends pair_info and verify_start, then it waits.
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut pair_b,
+            listen_outcome,
+            "Target",
+            &mgr_b,
+            async { ResponderDecision::Allow },
+            |_id, _cards, _true_index| async move { std::future::pending::<Option<usize>>().await },
+            |_| {},
+        )
+        .await
+    });
+
+    let mut stream = AlertAfterFrames::new(pair_a, 2);
+    let result = wire::run_initiator(
+        &mut stream,
+        dial_outcome,
+        &target_id,
+        "Requester",
+        &mgr_a,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+    )
+    .await;
+    responder.abort();
+
+    let error = match result {
+        Ok(_) => panic!("the initiator must report a failure"),
+        Err(error) => error,
+    };
+    assert!(
+        !matches!(error, lptr_trust::TrustError::PeerRejected),
+        "an alert after a target frame must not name a refusal: {error:?}"
+    );
+    assert!(
+        matches!(error, lptr_trust::TrustError::Io { .. }),
+        "the late alert must close the session as an I/O failure: {error:?}"
+    );
+}
