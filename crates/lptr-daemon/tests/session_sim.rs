@@ -987,7 +987,9 @@ struct PingTeardownHarness {
     peer: Party,
     established: std::time::Instant,
     /// The peer stream stays alive so the session task keeps reading.
-    _keep: client::TlsStream<tokio::io::DuplexStream>,
+    ///
+    /// A test can read the frames that the session task writes.
+    peer_stream: client::TlsStream<tokio::io::DuplexStream>,
     _tmp: tempfile::TempDir,
 }
 
@@ -1065,7 +1067,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
         id_b,
         peer,
         established,
-        _keep: peer_stream,
+        peer_stream,
         _tmp: tmp,
     }
 }
@@ -1192,6 +1194,63 @@ async fn all_probes_timeout_replacement_survives() {
     assert!(
         has_channel,
         "replacement channel must survive the guarded teardown"
+    );
+}
+
+/// A probe that no caller reads leaves no waiter behind.
+///
+/// The peer of this test keeps the connection open and answers no PONG.
+/// A `point paths` caller drops its receiver at the probe timeout. The
+/// session task must drop that sender, so its map holds only the probes
+/// in flight. Without the prune the map grows with every request.
+///
+/// The test sends the probes on the session channel. The five-second
+/// caller timeout is the only step it leaves out. It drops each
+/// receiver at once, which is the state after that timeout.
+///
+/// The task writes the frame of a probe before it stores the waiter. The
+/// last frame at the peer therefore proves that the task stored at least
+/// `PROBES - 1` waiters.
+///
+/// Falsification: remove the `retain` line from `insert_pong_waiter`
+/// (lib.rs). The peak then reaches the probe count and the assertion
+/// goes RED.
+#[tokio::test]
+async fn a_probe_without_a_reader_leaves_no_waiter() {
+    /// The number of probes of this test. Every probe frame stays in the
+    /// duplex buffer, so the count keeps the frames well under its size.
+    const PROBES: usize = 64;
+
+    let mut h = setup_ping_teardown_harness().await;
+    let cmd_tx = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.id_b)
+        .cloned()
+        .expect("the harness must register the session channel");
+
+    for seq in 1..=PROBES {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        cmd_tx
+            .send(SessionCmd::PingProbe { reply: reply_tx })
+            .await
+            .unwrap_or_else(|_| panic!("the session task must take probe {seq}"));
+        // The caller stops waiting. This is the state after its timeout.
+        drop(reply_rx);
+    }
+
+    for seq in 1..=PROBES {
+        lptr_secure::session::read_frame(&mut h.peer_stream)
+            .await
+            .unwrap_or_else(|e| panic!("the peer must read probe {seq}: {e}"));
+    }
+
+    let peak = lptr_daemon::pong_waiter_peak(&h.id_b);
+    assert_eq!(
+        peak, 1,
+        "the session task must hold one waiter at a time, but it held {peak}"
     );
 }
 

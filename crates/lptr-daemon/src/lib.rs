@@ -1517,6 +1517,62 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
+/// The pending PONG waiters of one session, keyed by the wire token.
+type PongWaiters = HashMap<u64, tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>>;
+
+/// The peak size of the waiter map of each session (test path).
+///
+/// The map lives inside [`run_session`], so a test cannot read it. Each
+/// session task records the size of its map here.
+#[cfg(any(test, feature = "test-util"))]
+static PONG_WAITER_PEAKS: std::sync::LazyLock<Mutex<HashMap<DeviceId, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Keep the largest size of the waiter map of one session (test path).
+#[cfg(any(test, feature = "test-util"))]
+fn record_pong_waiters(peer_id: &DeviceId, size: usize) {
+    if let Ok(mut peaks) = PONG_WAITER_PEAKS.lock() {
+        let peak = peaks.entry(peer_id.clone()).or_insert(0);
+        *peak = (*peak).max(size);
+    }
+}
+
+/// Record nothing. Production keeps no peak of the waiter map.
+#[cfg(not(any(test, feature = "test-util")))]
+fn record_pong_waiters(_peer_id: &DeviceId, _size: usize) {}
+
+/// Return the peak size of the waiter map of one peer (test path).
+///
+/// The value counts the probe waiters that one session task held at the
+/// same time. A test reads the value to check the bound of the map. A
+/// peer without a session task returns zero.
+#[cfg(any(test, feature = "test-util"))]
+pub fn pong_waiter_peak(peer_id: &DeviceId) -> usize {
+    PONG_WAITER_PEAKS
+        .lock()
+        .ok()
+        .and_then(|peaks| peaks.get(peer_id).copied())
+        .unwrap_or(0)
+}
+
+/// Store the waiter of one probe and drop the waiters that no caller reads.
+///
+/// A caller that stops waiting drops its receiver. The sender of that
+/// probe then stays in the map until a PONG or the session close. A
+/// silent peer holds the connection open, so repeated requests would
+/// grow the map without bound. The prune before each insert holds the
+/// map at the probes that are still in flight.
+fn insert_pong_waiter(
+    waiters: &mut PongWaiters,
+    peer_id: &DeviceId,
+    token: u64,
+    reply: tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
+) {
+    waiters.retain(|_, tx| !tx.is_closed());
+    waiters.insert(token, reply);
+    record_pong_waiters(peer_id, waiters.len());
+}
+
 /// Log the reason the listener closed an inbound connection.
 ///
 /// The peer sees one alert for every refusal. The reason stays local.
@@ -1579,10 +1635,7 @@ pub async fn run_session<S>(
     use lptr_secure::session::{read_frame, write_frame};
 
     // Pending PONG waiters keyed by token.
-    let mut pong_waiters: HashMap<
-        u64,
-        tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
-    > = HashMap::new();
+    let mut pong_waiters: PongWaiters = HashMap::new();
     // The next wire token of this session. Each probe takes its own
     // token, so a second request never replaces the waiter of the first.
     let mut next_token: u64 = 1;
@@ -1707,10 +1760,15 @@ pub async fn run_session<S>(
                                     }
                                     // The aftermath answers this request
                                     // after the table cleanup.
-                                    pong_waiters.insert(token, reply);
+                                    insert_pong_waiter(
+                                        &mut pong_waiters,
+                                        &peer_id,
+                                        token,
+                                        reply,
+                                    );
                                     break;
                                 }
-                                pong_waiters.insert(token, reply);
+                                insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
                             }
                             Err(_) => break,
                         }
