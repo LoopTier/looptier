@@ -168,9 +168,9 @@ where
 /// Wait a short time for a refusal from the listener.
 ///
 /// The listener refuses a dialer key after the dialer finished its own
-/// handshake, so [`connect`] returns `Ok` for a refused dial. This read
-/// carries the alert. A read that gives nothing inside the bound means the
-/// listener admitted the dialer.
+/// handshake. [`connect`] therefore returns `Ok` for a refused dial. This
+/// read carries the alert. A read that gives nothing inside the bound means
+/// the listener admitted the dialer.
 ///
 /// Call this before the first frame of a paired session. A pairing session
 /// sends its first frame at once and sees the alert on its own read.
@@ -287,8 +287,8 @@ fn deadline_error() -> SecureError {
 
 /// Map a failed dial to the error that the daemon reports.
 ///
-/// The dialer own verifier refuses a key that does not match the target, and
-/// the listener refuses a key that it does not admit. The two failures reach
+/// The verifier of the dialer refuses a key that does not match the target.
+/// The listener refuses a key that it does not admit. The two failures reach
 /// the user as two different messages.
 fn dial_failure(error: std::io::Error) -> SecureError {
     match tls_error(&error) {

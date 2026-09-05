@@ -732,8 +732,8 @@ impl Daemon {
 
     /// Build the TLS configuration of a dial to one peer.
     ///
-    /// `policy` pins the target key: a paired dial names the Device ID, and
-    /// an overlay pairing without an ID learns the key of the listener.
+    /// `policy` pins the target key. A paired dial names the Device ID. An
+    /// overlay pairing without an ID learns the key of the listener.
     fn dial_config(
         &self,
         policy: lptr_secure::ClientPolicy,

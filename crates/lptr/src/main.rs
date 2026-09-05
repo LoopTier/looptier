@@ -920,8 +920,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         }
         if let Ok(mut st) = daemon.sessions().lock() {
             // Clearing the table drops every session record. The session
-            // tasks then see the missing entry and close their streams, so
-            // the TLS state of each connection goes with them.
+            // tasks then see the missing entry and close their streams. The
+            // TLS state of each connection goes with them.
             *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
         }
 
