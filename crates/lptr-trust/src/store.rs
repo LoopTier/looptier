@@ -56,6 +56,17 @@ struct TrustFile {
     peers: Vec<PeerRecordFile>,
 }
 
+/// The version probe of the trust file.
+///
+/// The probe reads the version field and ignores every other field. A
+/// version 1 file holds records in the retired form, so the version 2 model
+/// cannot parse it. The version decides before the records parse.
+#[derive(Debug, Deserialize)]
+struct SchemaProbe {
+    /// The schema version. A file that predates the field has none.
+    schema_version: Option<u32>,
+}
+
 /// One peer record on disk.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerRecordFile {
@@ -131,23 +142,31 @@ impl TrustStore {
                 context: format!("read {}", path.display()),
                 source: e,
             })?;
+            // Read the version first. A version 1 file carries records in
+            // the retired form. A full parse of such a file fails, and the
+            // load then reports a corrupt store, not the version refusal.
+            let probe: SchemaProbe =
+                serde_json::from_str(&content).map_err(|e| TrustError::Corrupt {
+                    detail: format!("{}: {e}", path.display()),
+                })?;
+            // Version 0 covers a file that carries no version field.
+            let version = probe.schema_version.unwrap_or(0);
+            if version <= 1 {
+                return Err(TrustError::IdentityV1 {
+                    identity_dir: data_dir.join(IDENTITY_DIR),
+                    trust_file: path.clone(),
+                    paths_file: data_dir.join(PATHS_FILE),
+                });
+            }
+            if version != SCHEMA_VERSION {
+                return Err(TrustError::Corrupt {
+                    detail: format!("unsupported schema version {version}"),
+                });
+            }
             let file: TrustFile =
                 serde_json::from_str(&content).map_err(|e| TrustError::Corrupt {
                     detail: format!("{}: {e}", path.display()),
                 })?;
-            if file.schema_version != SCHEMA_VERSION {
-                // Version 0 covers a file that carries no version field.
-                if file.schema_version <= 1 {
-                    return Err(TrustError::IdentityV1 {
-                        identity_dir: data_dir.join(IDENTITY_DIR),
-                        trust_file: path.clone(),
-                        paths_file: data_dir.join(PATHS_FILE),
-                    });
-                }
-                return Err(TrustError::Corrupt {
-                    detail: format!("unsupported schema version {}", file.schema_version),
-                });
-            }
             let mut map = HashMap::new();
             for rec in file.peers {
                 let id = DeviceId::parse(&rec.device_id).map_err(|e| TrustError::Corrupt {
@@ -631,6 +650,50 @@ mod tests {
                 assert_eq!(paths_file, &dir.join(PATHS_FILE));
             }
             other => panic!("expected IdentityV1, got: {other:?}"),
+        }
+    }
+
+    /// A version 1 trust file with a real record gives the same refusal.
+    ///
+    /// The version 1 writer stored the peer key as 64 hex characters under
+    /// the field `public_key`. The version 2 model has no such field, so a
+    /// full parse of the file fails. The version check must run first.
+    ///
+    /// Falsification: parse the version 2 model before the version probe.
+    /// The load then reports `Corrupt` and the match goes RED.
+    #[test]
+    fn version_one_file_with_a_record_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join(TRUST_FILE);
+
+        // The version 1 key: 32 raw bytes in the hex form. The version 1
+        // Device ID is the base32 form of SHA-256 over those bytes.
+        let key = [0x5Au8; 32];
+        let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let device_id = DeviceId::from_spki(&key).full();
+        let content = format!(
+            "{{\n  \"schema_version\": 1,\n  \"peers\": [\n    {{\n      \
+             \"device_id\": \"{device_id}\",\n      \"public_key\": \"{hex}\",\n      \
+             \"display_name\": \"old peer\",\n      \"paired_at\": 1000,\n      \
+             \"last_seen\": 2000\n    }}\n  ]\n}}"
+        );
+        fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = TrustStore::load(dir.clone()).expect_err("version 1 must be refused");
+        match err {
+            TrustError::IdentityV1 {
+                ref identity_dir,
+                ref trust_file,
+                ref paths_file,
+            } => {
+                assert_eq!(identity_dir, &dir.join(IDENTITY_DIR));
+                assert_eq!(trust_file, &path);
+                assert_eq!(paths_file, &dir.join(PATHS_FILE));
+            }
+            other => panic!("expected the version refusal, got: {other:?}"),
         }
     }
 
