@@ -8,8 +8,10 @@ pub mod handshake;
 pub mod mux;
 pub mod provider;
 pub mod session;
+pub mod signer_key;
 
 pub use provider::{crypto_provider, install_default_provider};
+pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
 
 use lptr_identity::DeviceId;
 
