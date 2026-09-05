@@ -23,3 +23,7 @@ missing_docs = "warn"
 [workspace.dependencies]
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }
+# The TLS stack of the secure channel. One crypto provider serves the whole
+# workspace. The daemon installs it as the process default at start.
+rustls = { version = "0.23.43", default-features = false, features = ["std", "logging", "aws_lc_rs", "prefer-post-quantum"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_lc_rs"] }
