@@ -834,6 +834,16 @@ async fn get_or_dial(
     Ok((tx, established))
 }
 
+/// Convert a failed handshake of a dial to an IPC server message.
+///
+/// Every dial path uses this function. The paths are the paired dial,
+/// the pairing dial on the local network, and the pairing dial over an
+/// overlay. One failure therefore reaches the user with one error code
+/// and one message key.
+pub fn dial_secure_error_to_msg(error: lptr_secure::SecureError) -> ServerMsg {
+    dial_error_to_msg(crate::dial_secure_error(error))
+}
+
 /// Convert a [`DialError`] to an IPC server message.
 pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
     match err {

@@ -1,0 +1,227 @@
+//! IPC tests for the error mapping of the pairing dial.
+//!
+//! The pair request dials over an overlay stack. The stack of these tests
+//! dials a local TCP stub, so the flow runs through the real IPC server
+//! and the real handshake.
+
+mod common;
+
+use common::{Party, accept_as_refusing_late};
+use lptr_daemon::Daemon;
+use lptr_daemon::network::NetworkType;
+use lptr_ipc::{
+    CMD_PAIR_REQUEST, ClientMsg, PROTOCOL_VERSION, PairRequestParams, ServerMsg, encode_body,
+    read_msg, write_msg,
+};
+use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The overlay address of the one fake peer.
+const PEER_ADDR: &str = "198.51.100.2";
+
+/// The overlay network name of the fixture.
+const NET_NAME: &str = "pair-net";
+
+/// A fake overlay stack that dials one local TCP port.
+struct LoopbackStack {
+    /// The port of the stub listener.
+    port: u16,
+}
+
+impl NetworkStack for LoopbackStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        vec![OverlayPeer {
+            name: "node".to_string(),
+            address: PEER_ADDR.to_string(),
+            presence: "online".to_string(),
+        }]
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        let port = self.port;
+        Box::pin(async move {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(stream) => Ok(Box::new(stream) as Box<dyn lptr_transport::Connection>),
+                Err(source) => Err(lptr_transport::TransportError::Io {
+                    context: "fake overlay dial".to_string(),
+                    source,
+                }),
+            }
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "fake overlay listen".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Run one overlay pair request through the IPC server.
+///
+/// The stack of the daemon dials the given local port. The function
+/// returns the final reply. The directory keeps the data of the daemon
+/// alive for the assertions.
+async fn pair_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    let profile_id = "overlay-pair".to_string();
+    {
+        let mut reg = daemon.network_registry().lock().unwrap();
+        reg.add(
+            profile_id.clone(),
+            NetworkType::Easytier,
+            NET_NAME.to_string(),
+            None,
+        )
+        .expect("the registry must accept the profile");
+    }
+    assert!(
+        daemon.insert_test_stack(profile_id, Arc::new(LoopbackStack { port }) as _),
+        "insert_test_stack must succeed"
+    );
+
+    // Drive the request through the real IPC server.
+    let my_uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&daemon), my_uid);
+    let sock_path = tmp.path().join("pair.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
+    let mut client = tokio::net::UnixStream::connect(&sock_path)
+        .await
+        .expect("connect");
+    let (accepted, _) = listener.accept().await.expect("accept");
+    server.handle_connection(accepted).await;
+
+    let params = encode_body(&PairRequestParams {
+        point: "aaaaaaaa".to_string(),
+        network: Some(NET_NAME.to_string()),
+        peer: Some(PEER_ADDR.to_string()),
+    })
+    .expect("the params must encode");
+    write_msg(
+        &mut client,
+        &ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: CMD_PAIR_REQUEST.to_string(),
+            params,
+        },
+    )
+    .await
+    .expect("the request must go out");
+
+    loop {
+        let msg: ServerMsg = tokio::time::timeout(Duration::from_secs(20), read_msg(&mut client))
+            .await
+            .expect("the reply must arrive in time")
+            .expect("the reply must decode");
+        if matches!(msg, ServerMsg::Final { .. }) {
+            return (msg, tmp);
+        }
+    }
+}
+
+/// Check the error code and the message key of a final reply.
+fn assert_error(reply: ServerMsg, code: &str, key: &str) {
+    match reply {
+        ServerMsg::Final {
+            ok: false,
+            error: Some(e),
+            ..
+        } => {
+            assert_eq!(e.code, code, "error code must be {code}, got: {}", e.code);
+            assert_eq!(e.key, key, "message key must be {key}, got: {}", e.key);
+        }
+        other => panic!("expected an error final, got: {other:?}"),
+    }
+}
+
+/// A pairing dial to a closed listener reports the dial failure.
+///
+/// A listener of the retired protocol version reads the preamble and
+/// closes the connection before any TLS byte. The pairing dial must
+/// report that close the way the paired dial does.
+///
+/// Falsification: restore the local error map at the overlay connect site
+/// in `ipc_server.rs`. The reply then carries `handshake_error` with the
+/// handshake key, and the assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pairing_dial_to_a_closed_listener_reports_the_dial_failure() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut preamble = [0u8; lptr_proto::PREAMBLE_LEN];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut preamble)
+            .await
+            .expect("the preamble must arrive");
+        drop(stream);
+    });
+
+    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    stub.await.expect("the stub listener must finish");
+    assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
+}
+
+/// A refused pairing dial reports the peer refusal.
+///
+/// The listener knows no key and keeps its pairing gate closed. The
+/// dialer meets the `access_denied` alert, so the user reads the refusal
+/// with its own message key.
+///
+/// Falsification: map the refusal to `handshake_error` at the overlay
+/// connect site, or drop the refusal arm of `trust_error_to_ipc`. The
+/// assertion then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let party = Party::new();
+        let result = accept_as_refusing_late(stream, &party, Duration::ZERO).await;
+        assert!(result.is_err(), "the listener must refuse the dialer");
+    });
+
+    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    stub.await.expect("the stub listener must finish");
+    assert_error(reply, lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected");
+}
+
+/// A target mismatch keeps its own error code and message key.
+///
+/// The pairing dial on the local network pins the key of the discovered
+/// target. A wrong key ends the handshake with an alert. The shared
+/// mapper of every dial path gives that failure its own message.
+///
+/// Falsification: restore the local error map at a pairing connect site.
+/// The mismatch then renders the handshake key and the assertion goes
+/// RED.
+#[test]
+fn a_target_mismatch_keeps_its_message_key() {
+    let reply = lptr_daemon::router::dial_secure_error_to_msg(
+        lptr_secure::SecureError::PeerBindingMismatch,
+    );
+    assert_error(
+        reply,
+        lptr_ipc::ERR_PEER_BINDING_MISMATCH,
+        "error-peer-binding-mismatch",
+    );
+}

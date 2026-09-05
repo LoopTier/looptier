@@ -2015,7 +2015,10 @@ pub async fn dial_peer_by_id(
 /// alone. A closed connection, an I/O failure, a missing application
 /// protocol, and the deadline are dial failures. Every other failure names
 /// the handshake.
-fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
+///
+/// The paired dial and the two pairing dials share this mapping. One
+/// failure therefore gives one message on every dial path.
+pub(crate) fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
     use lptr_secure::SecureError;
     match error {
         SecureError::PeerRejected => DialError::PeerRejected,

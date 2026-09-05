@@ -740,13 +740,8 @@ async fn handle_pair_request_flow(
         {
             Ok(pair) => pair,
             Err(e) => {
-                let code = match e {
-                    lptr_secure::SecureError::PeerRejected => ERR_PEER_REJECTED,
-                    _ => "handshake_error",
-                };
-                let mut args = BTreeMap::new();
-                args.insert("detail".to_string(), e.to_string());
-                let reply = ServerMsg::err(IpcError::with_args(code, "error-handshake", args));
+                // The shared mapper of every dial path names the failure.
+                let reply = crate::router::dial_secure_error_to_msg(e);
                 timed_write_msg(writer, &reply).await?;
                 return Ok(());
             }
@@ -1057,14 +1052,8 @@ async fn handle_pair_request_flow(
         {
             Ok(pair) => pair,
             Err(e) => {
-                let code = match e {
-                    lptr_secure::SecureError::PeerBindingMismatch => ERR_PEER_BINDING_MISMATCH,
-                    lptr_secure::SecureError::PeerRejected => ERR_PEER_REJECTED,
-                    _ => "handshake_error",
-                };
-                let mut args = BTreeMap::new();
-                args.insert("detail".to_string(), e.to_string());
-                let reply = ServerMsg::err(IpcError::with_args(code, "error-handshake", args));
+                // The shared mapper of every dial path names the failure.
+                let reply = crate::router::dial_secure_error_to_msg(e);
                 timed_write_msg(writer, &reply).await?;
                 return Ok(());
             }
