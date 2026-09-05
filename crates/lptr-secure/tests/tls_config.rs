@@ -6,7 +6,7 @@
 use std::io;
 use std::sync::Arc;
 
-use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
+use lptr_identity::{DeviceId, DeviceSigner, KeyResidency, SignError, SoftwareSigner, SpkiDer};
 use lptr_secure::config::{ALPN_V2, client_config, server_config, server_name};
 use lptr_secure::verifier::{
     ClientPolicy, PairingGate, SessionMode, TrustLookup, TrustState, decide_session_mode,
@@ -81,6 +81,40 @@ fn listener_config(server: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> Arc<
         Arc::new(TestGate(gate_open)),
     )
     .expect("the listener configuration must build")
+}
+
+/// A signer that returns a corrupted signature.
+///
+/// The double reports the real public key of the inner signer, so the peer
+/// policy accepts the key. It then flips one byte inside the `r` integer of
+/// the DER signature. The DER form stays valid, and the value is wrong.
+struct BadSigner(Arc<SoftwareSigner>);
+
+impl BadSigner {
+    /// Wrap the signer of one end for the TLS stack.
+    fn wrap(party: &Party) -> Arc<dyn DeviceSigner> {
+        Arc::new(Self(Arc::clone(&party.signer))) as Arc<dyn DeviceSigner>
+    }
+}
+
+impl DeviceSigner for BadSigner {
+    fn public_key(&self) -> SpkiDer {
+        self.0.public_key()
+    }
+
+    fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+        let mut signature = self.0.sign(message)?;
+        // The DER form is: 0x30, length, 0x02, r length, r, 0x02, s length, s.
+        assert_eq!(signature[0], 0x30, "the signature must be a DER sequence");
+        assert_eq!(signature[2], 0x02, "the first field must be an integer");
+        let r_end = 4 + usize::from(signature[3]);
+        signature[r_end - 1] ^= 0x01;
+        Ok(signature)
+    }
+
+    fn residency(&self) -> KeyResidency {
+        self.0.residency()
+    }
 }
 
 /// Run one handshake and return both sides.
@@ -420,4 +454,103 @@ async fn no_resumption() {
             .await
             .expect("the dialer must read");
     }
+}
+
+/// A bad dialer signature gives the same alert as a policy refusal.
+///
+/// The trust store knows the dialer key, so the policy accepts it. Only the
+/// signature is wrong. A `decrypt_error` alert here would tell the dialer
+/// that its key is in the trust store.
+#[tokio::test]
+async fn bad_client_signature_gets_the_uniform_alert() {
+    let dialer = Party::new();
+    let listener = Party::new();
+
+    let client_cfg = client_config(
+        BadSigner::wrap(&dialer),
+        ClientPolicy::Target(listener.device_id()),
+    )
+    .expect("the dialer configuration must build");
+    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { TlsAcceptor::from(server_cfg).accept(server_io).await });
+
+    let name = server_name().expect("the fixed server name must build");
+    let mut dial_stream = TlsConnector::from(client_cfg)
+        .connect(name, client_io)
+        .await
+        .expect("the dialer finishes its own side before the refusal");
+
+    let mut buffer = [0u8; 64];
+    let read_error = dial_stream
+        .read(&mut buffer)
+        .await
+        .expect_err("the dialer must see the refusal");
+    assert!(
+        !matches!(
+            tls_error(&read_error),
+            Some(rustls::Error::AlertReceived(AlertDescription::DecryptError))
+        ),
+        "the alert must not name a signature failure: {read_error:?}"
+    );
+    assert_alert(&read_error, AlertDescription::AccessDenied);
+
+    let listen_error = listen
+        .await
+        .expect("the listen task must finish")
+        .expect_err("the listener must refuse the handshake");
+    assert!(
+        matches!(
+            tls_error(&listen_error),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            ))
+        ),
+        "the listener must give the uniform refusal: {listen_error:?}"
+    );
+}
+
+/// A bad listener signature gives the same refusal as a policy refusal.
+///
+/// The listener key matches the dial target, so the policy accepts it. Only
+/// the signature is wrong. The dialer sends the same alert as for a key it
+/// refuses.
+#[tokio::test]
+async fn bad_server_signature_gets_the_uniform_alert() {
+    let dialer = Party::new();
+    let listener = Party::new();
+
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+        .expect("the dialer configuration must build");
+    let server_cfg = server_config(
+        BadSigner::wrap(&listener),
+        Arc::new(TestTrust {
+            known: vec![dialer.spki.clone()],
+        }),
+        Arc::new(TestGate(false)),
+    )
+    .expect("the listener configuration must build");
+
+    let (dialed, listened) = handshake(client_cfg, server_cfg).await;
+    let dial_error = dialed.expect_err("the dial must refuse the listener signature");
+    assert!(
+        matches!(
+            tls_error(&dial_error),
+            Some(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure
+            ))
+        ),
+        "the dialer must give the uniform refusal: {dial_error:?}"
+    );
+
+    let listen_error = listened.expect_err("the listener must see the alert");
+    assert!(
+        !matches!(
+            tls_error(&listen_error),
+            Some(rustls::Error::AlertReceived(AlertDescription::DecryptError))
+        ),
+        "the alert must not name a signature failure: {listen_error:?}"
+    );
+    assert_alert(&listen_error, AlertDescription::AccessDenied);
 }

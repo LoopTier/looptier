@@ -6,7 +6,8 @@
 //!
 //! The verifier decides accept or refuse only. It holds no per-connection
 //! state, so one shared handle serves every connection. Every refusal returns
-//! the same certificate error, so the alert leaks no state. The listener
+//! the same certificate error, so the alert leaks no state. A policy refusal
+//! and a signature failure are not distinguishable. The listener
 //! decides the session mode after the handshake with
 //! [`decide_session_mode`].
 
@@ -17,10 +18,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-use rustls::{
-    CertificateError, DigitallySignedStruct, DistinguishedName, Error, PeerIncompatible,
-    SignatureScheme,
-};
+use rustls::{CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme};
 
 use crate::crypto_provider;
 use crate::signer_key::SIGNATURE_SCHEME;
@@ -185,6 +183,12 @@ impl PeerVerifier {
     }
 
     /// Verify a TLS 1.3 handshake signature against the raw public key.
+    ///
+    /// A bad signature gives the same refusal as a policy refusal. `rustls`
+    /// maps its own signature error to the `decrypt_error` alert. That alert
+    /// would tell the peer that the policy accepted its key, because the
+    /// policy runs before the signature check. The verifier maps every
+    /// signature failure to [`refusal`] instead.
     fn verify_raw_key_signature(
         &self,
         message: &[u8],
@@ -200,23 +204,17 @@ impl PeerVerifier {
             dss,
             &self.provider.signature_verification_algorithms,
         )
+        .map_err(|_| refusal())
     }
 }
 
 /// The one refusal of the policy.
 ///
 /// Every refusal reason gives this error, and `rustls` turns it into the
-/// `access_denied` alert. The peer learns nothing about the reason.
+/// `access_denied` alert. A refused key, a bad signature, and a TLS 1.2
+/// signature give the same alert. The peer learns nothing about the reason.
 fn refusal() -> Error {
     Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
-}
-
-/// The refusal of a TLS 1.2 signature.
-///
-/// The configuration enables TLS 1.3 only, so this call cannot happen in a
-/// real handshake. The verifier refuses it in any case.
-fn tls12_refusal() -> Error {
-    Error::PeerIncompatible(PeerIncompatible::Tls12NotOffered)
 }
 
 impl ClientCertVerifier for PeerVerifier {
@@ -254,13 +252,17 @@ impl ClientCertVerifier for PeerVerifier {
         }
     }
 
+    /// Refuse a TLS 1.2 signature.
+    ///
+    /// The configuration enables TLS 1.3 only, so this call cannot happen in
+    /// a real handshake. The refusal is the uniform one in any case.
     fn verify_tls12_signature(
         &self,
         _message: &[u8],
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(tls12_refusal())
+        Err(refusal())
     }
 
     fn verify_tls13_signature(
@@ -302,13 +304,17 @@ impl ServerCertVerifier for PeerVerifier {
         }
     }
 
+    /// Refuse a TLS 1.2 signature.
+    ///
+    /// The configuration enables TLS 1.3 only, so this call cannot happen in
+    /// a real handshake. The refusal is the uniform one in any case.
     fn verify_tls12_signature(
         &self,
         _message: &[u8],
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Err(tls12_refusal())
+        Err(refusal())
     }
 
     fn verify_tls13_signature(
@@ -599,7 +605,9 @@ mod tests {
                     &cert,
                     &signed
                 ),
-                Err(Error::PeerIncompatible(_))
+                Err(Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure
+                ))
             ),
             "the listener must refuse a TLS 1.2 signature"
         );
@@ -611,7 +619,9 @@ mod tests {
                     &cert,
                     &signed
                 ),
-                Err(Error::PeerIncompatible(_))
+                Err(Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure
+                ))
             ),
             "the dialer must refuse a TLS 1.2 signature"
         );
@@ -633,6 +643,51 @@ mod tests {
         assert!(
             ClientCertVerifier::root_hint_subjects(server.as_ref()).is_empty(),
             "the listener sends no trust anchor hint"
+        );
+    }
+
+    /// A bad signature gives the uniform refusal on both sides.
+    ///
+    /// The raw `rustls` error would name a bad signature. Its alert is
+    /// `decrypt_error`, and that alert tells the peer that the policy
+    /// accepted its key.
+    #[test]
+    fn bad_signature_gives_the_uniform_refusal() {
+        let server = server_verifier(Vec::new(), Vec::new(), false);
+        let client = PeerVerifier::client(ClientPolicy::Learn);
+
+        let cert = CertificateDer::from(fresh_spki());
+        // The bytes are a well-formed signature field with a wrong value.
+        let signed = signed_struct(SIGNATURE_SCHEME, &[0u8; 70]);
+
+        let listener_error = ClientCertVerifier::verify_tls13_signature(
+            server.as_ref(),
+            b"transcript",
+            &cert,
+            &signed,
+        )
+        .expect_err("the listener must refuse a bad signature");
+        assert!(
+            matches!(
+                listener_error,
+                Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+            ),
+            "the listener refusal must be the uniform one: {listener_error:?}"
+        );
+
+        let dialer_error = ServerCertVerifier::verify_tls13_signature(
+            client.as_ref(),
+            b"transcript",
+            &cert,
+            &signed,
+        )
+        .expect_err("the dialer must refuse a bad signature");
+        assert!(
+            matches!(
+                dialer_error,
+                Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+            ),
+            "the dialer refusal must be the uniform one: {dialer_error:?}"
         );
     }
 
