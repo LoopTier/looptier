@@ -9,27 +9,32 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use tempfile::TempDir;
 
-/// Read the private key bytes from identity.toml in the given data directory.
-fn read_private_key(data_dir: &std::path::Path) -> Vec<u8> {
+/// Read one base64 field of the identity file.
+fn read_identity_field(data_dir: &std::path::Path, field: &str) -> Vec<u8> {
     let path = data_dir.join("identity").join("identity.toml");
     let content = fs::read_to_string(&path).expect("identity file must exist");
     let table: toml::Table = content.parse().expect("identity file must be valid TOML");
-    let b64 = table["private_key"]
+    let b64 = table[field]
         .as_str()
-        .expect("private_key must be a string");
+        .unwrap_or_else(|| panic!("{field} must be a string"));
     BASE64
         .decode(b64.as_bytes())
-        .expect("private_key base64 must decode")
+        .unwrap_or_else(|_| panic!("{field} base64 must decode"))
 }
 
-/// Derive the expected public key and Device ID from private key bytes.
-fn derive_from_secret(secret_bytes: &[u8; 32]) -> (String, String) {
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let secret = StaticSecret::from(*secret_bytes);
-    let public = PublicKey::from(&secret);
-    let public_bytes = public.to_bytes();
-    let public_b32 = BASE32_NOPAD.encode(&public_bytes).to_ascii_lowercase();
-    let hash = Sha256::digest(public_bytes);
+/// Read the private key document from identity.toml.
+fn read_private_key(data_dir: &std::path::Path) -> Vec<u8> {
+    read_identity_field(data_dir, "private_key_pkcs8")
+}
+
+/// Derive the expected public key text and Device ID from the identity file.
+///
+/// The public key field of `point self` carries the SubjectPublicKeyInfo
+/// DER as lowercase base32. The Device ID is the hash of the same bytes.
+fn derive_from_identity(data_dir: &std::path::Path) -> (String, String) {
+    let spki = read_identity_field(data_dir, "public_key_spki");
+    let public_b32 = BASE32_NOPAD.encode(&spki).to_ascii_lowercase();
+    let hash = Sha256::digest(&spki);
     let device_id = BASE32_NOPAD.encode(&hash).to_ascii_lowercase();
     (device_id, public_b32)
 }
@@ -94,10 +99,7 @@ fn matches_stored_identity() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let secret_bytes_vec = read_private_key(tmp.path());
-    let mut secret_arr = [0u8; 32];
-    secret_arr.copy_from_slice(&secret_bytes_vec);
-    let (expected_id, expected_pubkey) = derive_from_secret(&secret_arr);
+    let (expected_id, expected_pubkey) = derive_from_identity(tmp.path());
 
     let path = tmp.path().join("identity").join("identity.toml");
     let content = fs::read_to_string(&path).unwrap();

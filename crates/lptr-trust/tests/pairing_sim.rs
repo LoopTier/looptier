@@ -1,9 +1,10 @@
-//! Simulation tests for the pairing flow over real XX handshakes and CBOR
-//! messages on the pairing stream.
+//! Simulation tests for the pairing flow over real TLS 1.3 handshakes and
+//! CBOR messages on the pairing stream.
 
-use lptr_identity::DeviceId;
-use lptr_secure::XxGate;
-use lptr_secure::handshake;
+use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
+use lptr_secure::{
+    ClientPolicy, HandshakeOutcome, PairingGate, SessionMode, TrustLookup, TrustState,
+};
 use lptr_trust::pairing::PairingManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire;
@@ -12,24 +13,97 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use tempfile::TempDir;
 use tokio::io::duplex;
-use x25519_dalek::{PublicKey, StaticSecret};
+use tokio_rustls::{client, server};
 
-/// Gate that always allows XX.
-struct AllowAll;
-impl XxGate for AllowAll {
-    fn may_accept_xx(&self) -> bool {
-        true
+/// The buffer size of the in-memory connection.
+const DUPLEX_SIZE: usize = 64 * 1024;
+
+/// A trust store that knows a fixed set of keys.
+struct TestTrust {
+    /// The keys that answer `Known`.
+    known: Vec<SpkiDer>,
+}
+
+impl TrustLookup for TestTrust {
+    fn lookup(&self, spki_der: &[u8]) -> TrustState {
+        if self.known.iter().any(|key| key.as_bytes() == spki_der) {
+            TrustState::Known
+        } else {
+            TrustState::Unknown
+        }
     }
 }
 
-/// Set up a device identity from a secret key seed.
-fn make_device(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
-    let mut secret = [0u8; 32];
-    secret[0] = seed;
-    let static_secret = StaticSecret::from(secret);
-    let public = PublicKey::from(&static_secret).to_bytes();
-    let id = DeviceId::from_public_key(&public);
-    (secret, public, id)
+/// A pairing gate with a fixed answer.
+struct TestGate(bool);
+
+impl PairingGate for TestGate {
+    fn may_pair_now(&self) -> bool {
+        self.0
+    }
+}
+
+/// One device of a pairing test.
+struct Device {
+    /// The signer that holds the private key.
+    signer: Arc<SoftwareSigner>,
+    /// The public key of the device.
+    spki: SpkiDer,
+    /// The Device ID that the public key derives.
+    id: DeviceId,
+}
+
+impl Device {
+    /// Return the signer as the shared interface.
+    fn signer(&self) -> Arc<dyn DeviceSigner> {
+        Arc::clone(&self.signer) as Arc<dyn DeviceSigner>
+    }
+}
+
+/// Set up a device identity with a fresh P-256 key.
+fn make_device() -> Device {
+    let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+    let spki = signer.public_key();
+    let id = DeviceId::from_spki(spki.as_bytes());
+    Device { signer, spki, id }
+}
+
+/// The two ends of one pairing handshake.
+type PairingLink = (
+    client::TlsStream<tokio::io::DuplexStream>,
+    server::TlsStream<tokio::io::DuplexStream>,
+    HandshakeOutcome,
+    HandshakeOutcome,
+);
+
+/// Run one pairing-only handshake between two devices.
+///
+/// The requester dials with the learn policy, because a pairing starts
+/// before the trust store knows the key. The target opens its pairing gate.
+async fn pairing_link(requester: &Device, target: &Device) -> PairingLink {
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+
+    let signer = target.signer();
+    let listen = tokio::spawn(async move {
+        let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
+        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
+            .expect("the listener configuration must build");
+        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
+    });
+
+    let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let (dial_stream, dial_outcome) =
+        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
+            .await
+            .expect("the dial must complete");
+    let (listen_stream, listen_outcome) = listen
+        .await
+        .expect("the listen task must finish")
+        .expect("the listen must complete");
+
+    (dial_stream, listen_stream, dial_outcome, listen_outcome)
 }
 
 /// Set up a pairing manager with a fresh temp directory.
@@ -49,52 +123,34 @@ fn make_manager(
     (mgr, ts, tmp)
 }
 
-/// The full happy-path pairing: XX handshake, pair_info exchange,
-/// correct pick, both trust stores written.
+/// The full happy-path pairing: the handshake, the pair_info exchange,
+/// the correct pick, and both trust stores written.
 #[tokio::test]
 async fn happy_path_pairing() {
-    let (secret_a, pub_a, id_a) = make_device(10);
-    let (secret_b, pub_b, id_b) = make_device(11);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    // Run the XX handshake over a duplex.
-    let (mut stream_a, mut stream_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    // Both ends derived the same handshake hash.
-    assert_eq!(xx_init.outcome.hash(), xx_resp.outcome.hash());
-
-    // Run the pairing flow over a fresh duplex (the XX handshake consumed
-    // the first one).
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    // Both ends of one handshake export the same pairing material.
+    assert_eq!(dial_outcome.sas_material(), listen_outcome.sas_material());
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
     let name_a = "Device A".to_string();
-    let pk_a = pub_a;
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             &name_a,
-            &pk_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -105,14 +161,12 @@ async fn happy_path_pairing() {
 
     let mgr_b2 = Arc::clone(&mgr_b);
     let name_b = "Device B".to_string();
-    let pk_b = pub_b;
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             &name_b,
-            &pk_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_request_id, _cards, true_index| async move {
@@ -183,28 +237,16 @@ async fn happy_path_pairing() {
 /// counter.
 #[tokio::test]
 async fn wrong_pick_aborts() {
-    let (secret_a, pub_a, id_a) = make_device(20);
-    let (secret_b, pub_b, id_b) = make_device(21);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -212,10 +254,9 @@ async fn wrong_pick_aborts() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -229,9 +270,8 @@ async fn wrong_pick_aborts() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_request_id, _cards, true_index| async move {
@@ -281,38 +321,26 @@ async fn wrong_pick_aborts() {
 /// Deny aborts with no trust record.
 #[tokio::test]
 async fn deny_aborts() {
-    let (secret_a, pub_a, id_a) = make_device(30);
-    let (secret_b, pub_b, id_b) = make_device(31);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -326,9 +354,8 @@ async fn deny_aborts() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Deny }, // deny
             |_, _, _| async { None },
@@ -356,29 +383,18 @@ async fn deny_aborts() {
 /// After remove, the peer's key is not known (KnownKeys returns false).
 #[tokio::test]
 async fn remove_blocks_known_keys() {
-    let (secret_a, pub_a, id_a) = make_device(40);
-    let (secret_b, pub_b, id_b) = make_device(41);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     // First, pair the two devices.
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
     let mgr_b2 = Arc::clone(&mgr_b);
@@ -386,10 +402,9 @@ async fn remove_blocks_known_keys() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -400,9 +415,8 @@ async fn remove_blocks_known_keys() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_, _, true_index| async move { Some(true_index) },
@@ -437,42 +451,31 @@ async fn remove_blocks_known_keys() {
         );
     }
 
-    // TrustKnownKeys must return false for the removed peer's key.
-    let known_keys = lptr_trust::TrustKnownKeys::new(Arc::clone(&ts_a));
-    use lptr_secure::KnownKeys;
-    assert!(
-        !known_keys.is_known(&pub_b),
+    // The trust lookup must answer Unknown for the removed peer key.
+    let lookup = lptr_trust::TrustPeerLookup::new(Arc::clone(&ts_a));
+    assert_eq!(
+        lookup.lookup(device_b.spki.as_bytes()),
+        TrustState::Unknown,
         "removed peer must not be known"
     );
 }
 
-/// The service-side inbound path: an XX handshake creates the pending
+/// The service-side inbound path: a pairing handshake creates the pending
 /// request. Without IPC, the responder denies, and the initiator sees
 /// the denial.
 #[tokio::test]
 async fn inbound_without_ipc_denies() {
-    let (secret_a, pub_a, id_a) = make_device(50);
-    let (secret_b, pub_b, id_b) = make_device(51);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
     let mgr_b2 = Arc::clone(&mgr_b);
@@ -480,10 +483,9 @@ async fn inbound_without_ipc_denies() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -497,9 +499,8 @@ async fn inbound_without_ipc_denies() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Deny },
             |_, _, _| async { None },
@@ -530,29 +531,18 @@ async fn inbound_without_ipc_denies() {
 /// connection attempt.
 #[tokio::test]
 async fn request_to_paired_target_stops() {
-    let (secret_a, pub_a, id_a) = make_device(60);
-    let (secret_b, pub_b, id_b) = make_device(61);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     // First, pair the two devices.
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
     let mgr_b2 = Arc::clone(&mgr_b);
@@ -560,10 +550,9 @@ async fn request_to_paired_target_stops() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -574,9 +563,8 @@ async fn request_to_paired_target_stops() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_, _, true_index| async move { Some(true_index) },
@@ -589,27 +577,13 @@ async fn request_to_paired_target_stops() {
     responder.await.unwrap().unwrap();
 
     // The target is now paired. A second outbound request must fail.
-    let (mut stream_c, mut stream_d) = duplex(65536);
-    let sec_a2 = secret_a;
-    let target_b2 = id_b.clone();
-    let sec_b2 = secret_b;
-
-    let init_task2 =
-        tokio::spawn(
-            async move { handshake::xx_initiate(&mut stream_c, &sec_a2, &target_b2).await },
-        );
-    let resp_task2 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_d).await.unwrap();
-        handshake::xx_respond(&mut stream_d, &sec_b2, &preamble, &AllowAll).await
-    });
-
-    let xx_init2 = init_task2.await.unwrap().unwrap();
-    let _xx_resp2 = resp_task2.await.unwrap().unwrap();
+    let (_pair_a2, _pair_b2, second_outcome, _second_listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     // Try to create a second outbound request to the same peer.
     let result = {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, xx_init2.outcome)
+        mgr.create_outbound(&id_b, second_outcome)
     };
 
     assert!(
@@ -618,10 +592,11 @@ async fn request_to_paired_target_stops() {
     );
 }
 
-/// The XxGate rejects XX when a cooldown is active.
+/// The pairing gate closes while a cooldown runs.
 #[tokio::test]
-async fn cooldown_blocks_xx_gate() {
-    let (_secret_a, _pub_a, id_a) = make_device(70);
+async fn cooldown_blocks_the_pairing_gate() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
 
@@ -634,10 +609,12 @@ async fn cooldown_blocks_xx_gate() {
         fc.record_failure().unwrap();
     }
 
-    // The XxGate must deny.
-    let gate = lptr_trust::TrustXxGate::new(Arc::clone(&mgr_a));
-    use lptr_secure::XxGate as _;
-    assert!(!gate.may_accept_xx(), "XxGate must deny during cooldown");
+    // The pairing gate must close.
+    let gate = lptr_trust::TrustPairingGate::new(Arc::clone(&mgr_a));
+    assert!(
+        !gate.may_pair_now(),
+        "the pairing gate must close during a cooldown"
+    );
 }
 
 /// A verification timeout aborts both ends with no trust record. Uses
@@ -645,8 +622,10 @@ async fn cooldown_blocks_xx_gate() {
 /// validate_pick runs.
 #[tokio::test]
 async fn verify_timeout_aborts() {
-    let (secret_a, pub_a, id_a) = make_device(75);
-    let (secret_b, pub_b, id_b) = make_device(76);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
@@ -657,22 +636,8 @@ async fn verify_timeout_aborts() {
         mgr.set_verification_window(std::time::Duration::from_secs(0));
     }
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -680,10 +645,9 @@ async fn verify_timeout_aborts() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -697,9 +661,8 @@ async fn verify_timeout_aborts() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_request_id, _cards, true_index| async move { Some(true_index) },
@@ -754,9 +717,12 @@ async fn verify_timeout_aborts() {
 /// rejected with the same reason.
 #[tokio::test]
 async fn cooldown_rejects_globally() {
-    let (secret_a, _pub_a, id_a) = make_device(80);
-    let (secret_b, _pub_b, id_b) = make_device(81);
-    let (secret_c, _pub_c, id_c) = make_device(82);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+    let device_c = make_device();
+    let id_c = device_c.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
 
@@ -770,42 +736,22 @@ async fn cooldown_rejects_globally() {
         assert!(fc.is_in_cooldown());
     }
 
-    // XX handshake B -> A.
-    let (mut sa1, mut sb1) = duplex(65536);
-    let tb1 = id_a.clone();
-    let s1 = secret_b;
-    let init1 = tokio::spawn(async move { handshake::xx_initiate(&mut sa1, &s1, &tb1).await });
-    let r1 = secret_a;
-    let resp1 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb1).await.unwrap();
-        handshake::xx_respond(&mut sb1, &r1, &preamble, &AllowAll).await
-    });
-    let xx_b = init1.await.unwrap().unwrap();
-    let _xx_b_resp = resp1.await.unwrap().unwrap();
+    // Handshake B -> A.
+    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) = pairing_link(&device_b, &device_a).await;
 
-    // XX handshake C -> A.
-    let (mut sa2, mut sb2) = duplex(65536);
-    let tb2 = id_a.clone();
-    let s2 = secret_c;
-    let init2 = tokio::spawn(async move { handshake::xx_initiate(&mut sa2, &s2, &tb2).await });
-    let r2 = secret_a;
-    let resp2 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb2).await.unwrap();
-        handshake::xx_respond(&mut sb2, &r2, &preamble, &AllowAll).await
-    });
-    let xx_c = init2.await.unwrap().unwrap();
-    let _xx_c_resp = resp2.await.unwrap().unwrap();
+    // Handshake C -> A.
+    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) = pairing_link(&device_c, &device_a).await;
 
     // Both inbound requests from B and C must be rejected.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        let err_b = mgr.create_inbound(&id_b, xx_b.outcome, "B").unwrap_err();
+        let err_b = mgr.create_inbound(&id_b, b_outcome, "B").unwrap_err();
         assert!(
             matches!(err_b, lptr_trust::TrustError::CooldownActive { .. }),
             "request from B must be rejected: {err_b:?}"
         );
 
-        let err_c = mgr.create_inbound(&id_c, xx_c.outcome, "C").unwrap_err();
+        let err_c = mgr.create_inbound(&id_c, c_outcome, "C").unwrap_err();
         assert!(
             matches!(err_c, lptr_trust::TrustError::CooldownActive { .. }),
             "request from C must be rejected: {err_c:?}"
@@ -825,48 +771,31 @@ async fn cooldown_rejects_globally() {
 /// rejected.
 #[tokio::test]
 async fn one_pending_per_direction() {
-    let (secret_a, _pub_a, id_a) = make_device(83);
-    let (secret_b, _pub_b, id_b) = make_device(84);
-    let (secret_c, _pub_c, id_c) = make_device(85);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+    let device_c = make_device();
+    let id_c = device_c.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
 
-    // XX handshake B -> A.
-    let (mut sa1, mut sb1) = duplex(65536);
-    let tb1 = id_a.clone();
-    let s1 = secret_b;
-    let init1 = tokio::spawn(async move { handshake::xx_initiate(&mut sa1, &s1, &tb1).await });
-    let r1 = secret_a;
-    let resp1 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb1).await.unwrap();
-        handshake::xx_respond(&mut sb1, &r1, &preamble, &AllowAll).await
-    });
-    let xx_b = init1.await.unwrap().unwrap();
-    let _xx_b_resp = resp1.await.unwrap().unwrap();
+    // Handshake B -> A.
+    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) = pairing_link(&device_b, &device_a).await;
 
-    // XX handshake C -> A.
-    let (mut sa2, mut sb2) = duplex(65536);
-    let tb2 = id_a.clone();
-    let s2 = secret_c;
-    let init2 = tokio::spawn(async move { handshake::xx_initiate(&mut sa2, &s2, &tb2).await });
-    let r2 = secret_a;
-    let resp2 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb2).await.unwrap();
-        handshake::xx_respond(&mut sb2, &r2, &preamble, &AllowAll).await
-    });
-    let xx_c = init2.await.unwrap().unwrap();
-    let _xx_c_resp = resp2.await.unwrap().unwrap();
+    // Handshake C -> A.
+    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) = pairing_link(&device_c, &device_a).await;
 
     // Create the first inbound from B. It must succeed.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_inbound(&id_b, xx_b.outcome, "B").unwrap();
+        mgr.create_inbound(&id_b, b_outcome, "B").unwrap();
     }
 
     // A second inbound from C must be rejected.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        let err = mgr.create_inbound(&id_c, xx_c.outcome, "C").unwrap_err();
+        let err = mgr.create_inbound(&id_c, c_outcome, "C").unwrap_err();
         assert!(
             matches!(err, lptr_trust::TrustError::AlreadyPending),
             "second inbound must be rejected: {err:?}"
@@ -874,12 +803,15 @@ async fn one_pending_per_direction() {
     }
 }
 
-/// Run the tie-break logic for two devices with the given seeds.
+/// Run the tie-break logic for two fresh devices.
+///
 /// The device with the smaller ID must keep its outbound and reject
 /// the inbound. The surviving flow must complete to Paired.
-async fn run_tiebreak_case(seed_a: u8, seed_b: u8) {
-    let (secret_a, _pub_a, id_a) = make_device(seed_a);
-    let (secret_b, _pub_b, id_b) = make_device(seed_b);
+async fn run_tiebreak_case() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
     assert_ne!(id_a, id_b, "devices must have distinct identities");
 
     let a_smaller = id_a.as_bytes() < id_b.as_bytes();
@@ -887,60 +819,32 @@ async fn run_tiebreak_case(seed_a: u8, seed_b: u8) {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    // XX handshake A -> B (A is initiator).
-    let (mut sa1, mut sb1) = duplex(65536);
-    let init1 = {
-        let s = secret_a;
-        let t = id_b.clone();
-        tokio::spawn(async move { handshake::xx_initiate(&mut sa1, &s, &t).await })
-    };
-    let resp1 = {
-        let s = secret_b;
-        tokio::spawn(async move {
-            let (_, p) = handshake::read_preamble(&mut sb1).await.unwrap();
-            handshake::xx_respond(&mut sb1, &s, &p, &AllowAll).await
-        })
-    };
-    let xx_ab_init = init1.await.unwrap().unwrap();
-    let xx_ab_resp = resp1.await.unwrap().unwrap();
+    // Handshake A -> B (A is the requester).
+    let (_ab_dial, _ab_listen, ab_dial_outcome, ab_listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    // XX handshake B -> A (B is initiator).
-    let (mut sa2, mut sb2) = duplex(65536);
-    let init2 = {
-        let s = secret_b;
-        let t = id_a.clone();
-        tokio::spawn(async move { handshake::xx_initiate(&mut sa2, &s, &t).await })
-    };
-    let resp2 = {
-        let s = secret_a;
-        tokio::spawn(async move {
-            let (_, p) = handshake::read_preamble(&mut sb2).await.unwrap();
-            handshake::xx_respond(&mut sb2, &s, &p, &AllowAll).await
-        })
-    };
-    let xx_ba_init = init2.await.unwrap().unwrap();
-    let xx_ba_resp = resp2.await.unwrap().unwrap();
+    // Handshake B -> A (B is the requester).
+    let (_ba_dial, _ba_listen, ba_dial_outcome, ba_listen_outcome) =
+        pairing_link(&device_b, &device_a).await;
 
     // Create outbound on both sides first.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, xx_ab_init.outcome.clone())
-            .unwrap();
+        mgr.create_outbound(&id_b, ab_dial_outcome.clone()).unwrap();
     }
     {
         let mut mgr = mgr_b.lock().unwrap();
-        mgr.create_outbound(&id_a, xx_ba_init.outcome.clone())
-            .unwrap();
+        mgr.create_outbound(&id_a, ba_dial_outcome.clone()).unwrap();
     }
 
     // Create inbound on both sides. The tie-break fires here.
     let a_inbound = {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_inbound(&id_b, xx_ba_resp.outcome.clone(), "B")
+        mgr.create_inbound(&id_b, ba_listen_outcome.clone(), "B")
     };
     let b_inbound = {
         let mut mgr = mgr_b.lock().unwrap();
-        mgr.create_inbound(&id_a, xx_ab_resp.outcome.clone(), "A")
+        mgr.create_inbound(&id_a, ab_listen_outcome.clone(), "A")
     };
 
     if a_smaller {
@@ -974,14 +878,8 @@ async fn run_tiebreak_case(seed_a: u8, seed_b: u8) {
         let (_triple, _cards, true_index) = mgr.allow(&resp_id_hex).unwrap();
         let correct = mgr.validate_pick(&resp_id_hex, true_index).unwrap();
         assert!(correct);
-        let pk = [0u8; 32];
-        mgr.complete_pairing(
-            &resp_id_hex,
-            lptr_trust::pairing::Direction::Inbound,
-            &pk,
-            "resp",
-        )
-        .unwrap();
+        mgr.complete_pairing(&resp_id_hex, lptr_trust::pairing::Direction::Inbound)
+            .unwrap();
     }
 
     // Complete on the initiator side (smaller-ID end).
@@ -997,14 +895,8 @@ async fn run_tiebreak_case(seed_a: u8, seed_b: u8) {
     {
         let mut mgr = init_mgr.lock().unwrap();
         let _triple = mgr.start_verification(&init_id_hex).unwrap();
-        let pk = [0u8; 32];
-        mgr.complete_pairing(
-            &init_id_hex,
-            lptr_trust::pairing::Direction::Outbound,
-            &pk,
-            "init",
-        )
-        .unwrap();
+        mgr.complete_pairing(&init_id_hex, lptr_trust::pairing::Direction::Outbound)
+            .unwrap();
     }
 
     // Both trust stores hold each other.
@@ -1024,21 +916,24 @@ async fn run_tiebreak_case(seed_a: u8, seed_b: u8) {
 #[tokio::test]
 async fn mutual_requests_tiebreak() {
     // Pass 1: seeds where A has the smaller Device ID.
-    run_tiebreak_case(120, 130).await;
+    run_tiebreak_case().await;
     // Pass 2: swap the seeds so B has the smaller Device ID.
-    run_tiebreak_case(130, 120).await;
+    run_tiebreak_case().await;
 }
 
-/// An attacker answers the XX for a target it does not own. The
-/// requester's binding check aborts the flow and leaves no lingering
+/// An attacker answers the handshake for a target it does not own. The
+/// verifier of the requester aborts the dial and leaves no lingering
 /// state.
 #[tokio::test]
 async fn spoofed_target_id_aborts() {
-    let (secret_a, _pub_a, id_a) = make_device(90);
-    let (secret_b, _pub_b, id_b) = make_device(100);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
     // The attacker uses a key far from the target to avoid any
     // clamping coincidence.
-    let (secret_c, _pub_c, id_c) = make_device(200);
+    let device_c = make_device();
+    let id_c = device_c.id.clone();
 
     // Verify that the attacker's identity differs from the target.
     assert_ne!(id_b, id_c, "attacker must have a different identity");
@@ -1046,23 +941,26 @@ async fn spoofed_target_id_aborts() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
 
     // A wants to connect to B, but attacker C answers.
-    let (mut sa, mut sb) = duplex(65536);
-    let target = id_b.clone();
-    let sec_a = secret_a;
-    let sec_c = secret_c;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut sa, &sec_a, &target).await });
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let signer_c = device_c.signer();
     let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb).await.unwrap();
-        handshake::xx_respond(&mut sb, &sec_c, &preamble, &AllowAll).await
+        let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
+        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let config = lptr_secure::server_config(signer_c, Arc::clone(&trust), Arc::clone(&gate))
+            .expect("the listener configuration must build");
+        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
     });
 
-    // The initiator must detect the binding mismatch.
-    let init_result = init_task.await.unwrap();
+    // The dial policy pins the key of the real target.
+    let config = lptr_secure::client_config(device_a.signer(), ClientPolicy::Target(id_b.clone()))
+        .expect("the dialer configuration must build");
+    let init_result = lptr_secure::connect(client_io, config, SessionMode::PairingOnly).await;
     assert!(
-        init_result.is_err(),
-        "initiator must fail on binding mismatch"
+        matches!(
+            init_result,
+            Err(lptr_secure::SecureError::PeerBindingMismatch)
+        ),
+        "the dialer must refuse the key of the attacker: {init_result:?}"
     );
     let _ = resp_task.await;
 
@@ -1076,25 +974,13 @@ async fn spoofed_target_id_aborts() {
     }
 
     // A fresh request to the real target B must succeed.
-    let (mut sa2, mut sb2) = duplex(65536);
-    let target2 = id_b.clone();
-    let sec_a2 = secret_a;
-    let sec_b2 = secret_b;
-
-    let init2 =
-        tokio::spawn(async move { handshake::xx_initiate(&mut sa2, &sec_a2, &target2).await });
-    let resp2 = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut sb2).await.unwrap();
-        handshake::xx_respond(&mut sb2, &sec_b2, &preamble, &AllowAll).await
-    });
-
-    let xx_real = init2.await.unwrap().unwrap();
-    let _xx_real_resp = resp2.await.unwrap().unwrap();
+    let (_real_dial, _real_listen, real_outcome, _real_listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     // The outbound request to the real target must succeed.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, xx_real.outcome).unwrap();
+        mgr.create_outbound(&id_b, real_outcome).unwrap();
     }
 
     // Clean: no trust record was written.
@@ -1108,28 +994,16 @@ async fn spoofed_target_id_aborts() {
 /// sanitized name within the allowed length.
 #[tokio::test]
 async fn malicious_name_sanitized_in_store() {
-    let (secret_a, pub_a, id_a) = make_device(95);
-    let (secret_b, pub_b, id_b) = make_device(96);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     // Build a malicious name: ANSI escapes, control characters, and
     // 500 code points.
@@ -1142,10 +1016,9 @@ async fn malicious_name_sanitized_in_store() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             &name_a,
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1159,9 +1032,8 @@ async fn malicious_name_sanitized_in_store() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Allow },
             |_, _, true_index| async move { Some(true_index) },
@@ -1217,28 +1089,16 @@ async fn malicious_name_sanitized_in_store() {
 /// (`resp_result.paired`) goes RED.
 #[tokio::test]
 async fn external_decision_allow_after_delay() {
-    let (secret_a, pub_a, id_a) = make_device(110);
-    let (secret_b, pub_b, id_b) = make_device(111);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1246,10 +1106,9 @@ async fn external_decision_allow_after_delay() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1268,9 +1127,8 @@ async fn external_decision_allow_after_delay() {
         };
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             delayed_allow,
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -1313,38 +1171,26 @@ async fn external_decision_allow_after_delay() {
 /// assertion goes RED (the pick callback returns the correct card).
 #[tokio::test]
 async fn external_decision_deny() {
-    let (secret_a, pub_a, id_a) = make_device(112);
-    let (secret_b, pub_b, id_b) = make_device(113);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1358,9 +1204,8 @@ async fn external_decision_deny() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async { ResponderDecision::Deny },
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -1393,38 +1238,26 @@ async fn external_decision_deny() {
 /// pick callback returns the correct card).
 #[tokio::test(start_paused = true)]
 async fn external_decision_timeout() {
-    let (secret_a, pub_a, id_a) = make_device(114);
-    let (secret_b, pub_b, id_b) = make_device(115);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1443,9 +1276,8 @@ async fn external_decision_timeout() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             std::future::pending::<ResponderDecision>(),
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -1500,46 +1332,31 @@ async fn external_decision_timeout() {
 /// decision select -> the test times out (RED).
 #[tokio::test(start_paused = true)]
 async fn responder_detects_requester_abort() {
-    let (secret_a, _pub_a, id_a) = make_device(120);
-    let (secret_b, pub_b, id_b) = make_device(121);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (_mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
     // The initiator sends pair_info and then drops the stream (abort).
     let initiator = tokio::spawn(async move {
-        let peer_id = xx_init.outcome.remote_device_id();
+        let peer_id = dial_outcome.peer_device_id().clone();
         let mut session =
-            lptr_secure::session::Session::new_pairing(peer_id.clone(), xx_init.transport, true);
+            lptr_secure::session::Session::new(peer_id, SessionMode::PairingOnly, true);
         let pairing_stream_id = session.mux_mut().open_stream().unwrap();
         let open_frame = session
             .mux()
             .build_open_stream(pairing_stream_id, "pairing")
             .unwrap();
         // Send the open frame.
-        use tokio::io::AsyncWriteExt;
-        let ct = session.encrypt(&open_frame).unwrap();
-        let len = (ct.len() as u32).to_be_bytes();
-        pair_a.write_all(&len).await.unwrap();
-        pair_a.write_all(&ct).await.unwrap();
-        pair_a.flush().await.unwrap();
+        lptr_secure::session::write_frame(&mut pair_a, &open_frame)
+            .await
+            .unwrap();
 
         // Send pair_info.
         let msg = wire::encode_msg(&lptr_trust::wire::PairingMsg::PairInfo {
@@ -1550,11 +1367,9 @@ async fn responder_detects_requester_abort() {
             .mux()
             .build_data_frame(pairing_stream_id, &msg)
             .unwrap();
-        let ct = session.encrypt(&data_frame).unwrap();
-        let len = (ct.len() as u32).to_be_bytes();
-        pair_a.write_all(&len).await.unwrap();
-        pair_a.write_all(&ct).await.unwrap();
-        pair_a.flush().await.unwrap();
+        lptr_secure::session::write_frame(&mut pair_a, &data_frame)
+            .await
+            .unwrap();
 
         // Wait a moment then drop the stream (simulating abort).
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1565,9 +1380,8 @@ async fn responder_detects_requester_abort() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             // The decision future never resolves. The peer-read arm
             // detects the stream drop and aborts the request.
@@ -1607,28 +1421,17 @@ async fn responder_detects_requester_abort() {
 /// recv_pairing_msg_timed call -> the test times out (RED).
 #[tokio::test(start_paused = true)]
 async fn initiator_silent_peer_overall_bound() {
-    let (secret_a, pub_a, id_a) = make_device(130);
-    let (secret_b, pub_b, id_b) = make_device(131);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -1636,10 +1439,9 @@ async fn initiator_silent_peer_overall_bound() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1655,9 +1457,8 @@ async fn initiator_silent_peer_overall_bound() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             std::future::pending::<ResponderDecision>(),
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -1698,28 +1499,17 @@ async fn initiator_silent_peer_overall_bound() {
 /// sent -> the test times out (RED).
 #[tokio::test]
 async fn verify_start_before_decide_callback() {
-    let (secret_a, pub_a, id_a) = make_device(140);
-    let (secret_b, pub_b, id_b) = make_device(141);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -1732,10 +1522,9 @@ async fn verify_start_before_decide_callback() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1755,9 +1544,8 @@ async fn verify_start_before_decide_callback() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             move |_id, _cards, true_index| {
@@ -1803,28 +1591,17 @@ async fn verify_start_before_decide_callback() {
 /// outbound slot stays Pending forever -> RED.
 #[tokio::test(start_paused = true)]
 async fn initiator_timeout_cleans_outbound_slot() {
-    let (secret_a, pub_a, id_a) = make_device(150);
-    let (secret_b, pub_b, id_b) = make_device(151);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -1835,10 +1612,9 @@ async fn initiator_timeout_cleans_outbound_slot() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             move |request_id: &str| {
@@ -1858,9 +1634,8 @@ async fn initiator_timeout_cleans_outbound_slot() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             std::future::pending::<ResponderDecision>(),
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -1912,15 +1687,19 @@ async fn initiator_timeout_cleans_outbound_slot() {
 /// succeeds on a Verifying request -> RED.
 #[test]
 fn deny_verifying_request_returns_wrong_state() {
-    let (_, pub_b, _id_b) = make_device(160);
+    let device_b = make_device();
     let (_tmp, mgr, _ts) = {
-        let (_, _, id_a) = make_device(161);
-        let (mgr, ts, tmp) = make_manager(&id_a);
+        let device_a = make_device();
+        let (mgr, ts, tmp) = make_manager(&device_a.id);
         (tmp, mgr, ts)
     };
 
-    let peer_id = DeviceId::from_public_key(&pub_b);
-    let outcome = lptr_secure::HandshakeOutcome::from_parts([0u8; 32], pub_b, [0u8; 32]);
+    let peer_id = device_b.id.clone();
+    let outcome = HandshakeOutcome::from_parts(
+        device_b.spki.clone(),
+        SessionMode::PairingOnly,
+        Some([0u8; 32]),
+    );
 
     // Create an inbound pending request.
     let request_id = {
@@ -1958,7 +1737,11 @@ fn deny_verifying_request_returns_wrong_state() {
     }
 
     // A Pending request must still be deniable.
-    let outcome2 = lptr_secure::HandshakeOutcome::from_parts([1u8; 32], pub_b, [1u8; 32]);
+    let outcome2 = HandshakeOutcome::from_parts(
+        device_b.spki.clone(),
+        SessionMode::PairingOnly,
+        Some([1u8; 32]),
+    );
     // Cancel the old request first.
     {
         let mut m = mgr.lock().unwrap();
@@ -1984,28 +1767,17 @@ fn deny_verifying_request_returns_wrong_state() {
 /// error -> RED.
 #[tokio::test]
 async fn initiator_cancel_during_pending_reaches_responder() {
-    let (secret_a, pub_a, id_a) = make_device(170);
-    let (secret_b, pub_b, id_b) = make_device(171);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2015,10 +1787,9 @@ async fn initiator_cancel_during_pending_reaches_responder() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2031,9 +1802,8 @@ async fn initiator_cancel_during_pending_reaches_responder() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             // The decision future never resolves. The cancel must
             // arrive before the decision timeout fires.
@@ -2090,28 +1860,17 @@ async fn initiator_cancel_during_pending_reaches_responder() {
 /// signal is ignored and the test times out (RED).
 #[tokio::test]
 async fn cancel_during_verification_no_trust() {
-    let (secret_a, pub_a, id_a) = make_device(180);
-    let (secret_b, pub_b, id_b) = make_device(181);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2125,10 +1884,9 @@ async fn cancel_during_verification_no_trust() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2152,9 +1910,8 @@ async fn cancel_during_verification_no_trust() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             |_id, _cards, true_index| async move {
@@ -2313,33 +2070,16 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ChunkedStream<S
 #[tokio::test]
 async fn cancel_race_50_iterations_never_asymmetric() {
     for iteration in 0..50u64 {
-        // Use wrapping arithmetic for the seed to stay in u8 range.
-        let seed_a = ((iteration * 2) % 256) as u8;
-        let seed_b = ((iteration * 2 + 1) % 256) as u8;
-        let (secret_a, pub_a, id_a) = make_device(seed_a);
-        let (secret_b, pub_b, id_b) = make_device(seed_b);
+        let device_a = make_device();
+        let id_a = device_a.id.clone();
+        let device_b = make_device();
+        let id_b = device_b.id.clone();
 
         let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
         let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-        let (mut stream_a, mut stream_b) = duplex(65536);
-        let sec_a = secret_a;
-        let target_b = id_b.clone();
-        let sec_b = secret_b;
-
-        let init_task =
-            tokio::spawn(
-                async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await },
-            );
-        let resp_task = tokio::spawn(async move {
-            let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-            handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-        });
-
-        let xx_init = init_task.await.unwrap().unwrap();
-        let xx_resp = resp_task.await.unwrap().unwrap();
-
-        let (mut pair_a, pair_b) = duplex(65536);
+        let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
+            pairing_link(&device_a, &device_b).await;
         let mgr_a2 = Arc::clone(&mgr_a);
         let id_b2 = id_b.clone();
 
@@ -2353,10 +2093,9 @@ async fn cancel_race_50_iterations_never_asymmetric() {
         let initiator = tokio::spawn(async move {
             wire::run_initiator(
                 &mut pair_a,
-                xx_init,
+                dial_outcome,
                 &id_b2,
                 "Device A",
-                &pub_a,
                 &mgr_a2,
                 cancel_rx,
                 |_| {},
@@ -2387,9 +2126,8 @@ async fn cancel_race_50_iterations_never_asymmetric() {
         let responder = tokio::spawn(async move {
             wire::run_responder(
                 &mut chunked_b,
-                xx_resp,
+                listen_outcome,
                 "Device B",
-                &pub_b,
                 &mgr_b2,
                 async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
                 move |_id, _cards, true_index| async move {
@@ -2444,46 +2182,32 @@ async fn cancel_race_50_iterations_never_asymmetric() {
 /// The assertion "target must not be paired (no ack received)" fails.
 #[tokio::test]
 async fn ack_lost_leaves_requester_paired_target_empty() {
-    let (secret_a, pub_a, id_a) = make_device(160);
-    let (secret_b, pub_b, id_b) = make_device(161);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (pair_a, mut pair_b) = duplex(65536);
+    let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     // Wrap the initiator's stream in DropWritesAfter. The initiator
-    // sends: open_stream frame, pair_info frame, and PairAck frame.
-    // Each encrypted frame is a 4-byte length + ciphertext (plaintext
-    // + 16 bytes AEAD tag). The open_stream and pair_info frames use
-    // around 120 bytes total. Set the limit just above that so the
-    // PairAck frame is silently discarded.
-    let mut drop_stream = DropWritesAfter::new(pair_a, 108);
+    // sends the open_stream frame, then the pair_info frame, then the
+    // PairAck frame. Each frame takes two writes: the length prefix and
+    // the frame body. Four writes therefore carry the first two frames,
+    // and the PairAck frame is silently discarded.
+    let mut drop_stream = DropWritesAfter::new(pair_a, 4);
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut drop_stream,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -2499,9 +2223,8 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -2554,28 +2277,17 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
 /// trust store must be empty" fails.
 #[tokio::test]
 async fn cancel_between_verify_result_and_ack_both_empty() {
-    let (secret_a, pub_a, id_a) = make_device(170);
-    let (secret_b, pub_b, id_b) = make_device(171);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2593,10 +2305,9 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2618,9 +2329,8 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             |_id, _cards, true_index| async move { Some(true_index) },
@@ -2675,28 +2385,16 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
 /// RED.
 #[tokio::test]
 async fn drain_catches_buffered_cancel_before_trust() {
-    let (secret_a, pub_a, id_a) = make_device(250);
-    let (secret_b, pub_b, id_b) = make_device(251);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
-
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, pair_b) = duplex(65536);
+    let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2708,10 +2406,9 @@ async fn drain_catches_buffered_cancel_before_trust() {
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2740,9 +2437,8 @@ async fn drain_catches_buffered_cancel_before_trust() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut chunked_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             move |_id, _cards, true_index| async move {
@@ -2795,15 +2491,16 @@ async fn drain_catches_buffered_cancel_before_trust() {
 /// This simulates a network partition where outbound data is lost.
 struct DropWritesAfter<S> {
     inner: S,
-    written: usize,
+    writes: usize,
     limit: usize,
 }
 
 impl<S> DropWritesAfter<S> {
+    /// Drop every write after the first `limit` calls.
     fn new(inner: S, limit: usize) -> Self {
         Self {
             inner,
-            written: 0,
+            writes: 0,
             limit,
         }
     }
@@ -2826,13 +2523,13 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DropWritesAfter
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let me = self.get_mut();
-        if me.written >= me.limit {
+        if me.writes >= me.limit {
             // Silently accept but discard the data.
             return std::task::Poll::Ready(Ok(buf.len()));
         }
         let result = std::pin::Pin::new(&mut me.inner).poll_write(cx, buf);
-        if let std::task::Poll::Ready(Ok(n)) = &result {
-            me.written += n;
+        if let std::task::Poll::Ready(Ok(_)) = &result {
+            me.writes += 1;
         }
         result
     }
@@ -2867,8 +2564,10 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DropWritesAfter
 /// failed to write" goes RED.
 #[tokio::test]
 async fn requester_write_failure_prevents_ack() {
-    let (secret_a, pub_a, id_a) = make_device(180);
-    let (secret_b, pub_b, id_b) = make_device(181);
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
 
     // The requester gets a read-only trust store directory.
     let tmp_a = TempDir::new().unwrap();
@@ -2886,32 +2585,18 @@ async fn requester_write_failure_prevents_ack() {
 
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut stream_a, mut stream_b) = duplex(65536);
-    let sec_a = secret_a;
-    let target_b = id_b.clone();
-    let sec_b = secret_b;
+    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+        pairing_link(&device_a, &device_b).await;
 
-    let init_task =
-        tokio::spawn(async move { handshake::xx_initiate(&mut stream_a, &sec_a, &target_b).await });
-    let resp_task = tokio::spawn(async move {
-        let (_, preamble) = handshake::read_preamble(&mut stream_b).await.unwrap();
-        handshake::xx_respond(&mut stream_b, &sec_b, &preamble, &AllowAll).await
-    });
-
-    let xx_init = init_task.await.unwrap().unwrap();
-    let xx_resp = resp_task.await.unwrap().unwrap();
-
-    let (mut pair_a, mut pair_b) = duplex(65536);
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
             &mut pair_a,
-            xx_init,
+            dial_outcome,
             &id_b2,
             "Device A",
-            &pub_a,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -2927,9 +2612,8 @@ async fn requester_write_failure_prevents_ack() {
     let responder = tokio::spawn(async move {
         wire::run_responder(
             &mut pair_b,
-            xx_resp,
+            listen_outcome,
             "Device B",
-            &pub_b,
             &mgr_b2,
             async move { decision_rx.await.unwrap_or(ResponderDecision::Deny) },
             |_id, _cards, true_index| async move { Some(true_index) },

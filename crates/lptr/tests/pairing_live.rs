@@ -492,7 +492,7 @@ fn two_service_wrong_pick_no_trust() {
 /// `point list` on both shows the peer online via the session. Then
 /// `point remove` on B and `point ping` from A prints the recovery hint.
 ///
-/// Falsification: skip the dial (remove the outbound IK path) -> ping
+/// Falsification: skip the dial (remove the outbound dial path) -> ping
 /// returns "no session" -> RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]

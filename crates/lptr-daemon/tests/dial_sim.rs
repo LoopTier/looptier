@@ -9,25 +9,16 @@
 //! One scenario for the walk budget: a candidate that never answers
 //! must not hold the walk past `DIAL_WALK_DEADLINE`.
 
+mod common;
+
+use common::{Party, accept_as, seed_trust};
 use lptr_daemon::Daemon;
-use lptr_identity::DeviceId;
+use lptr_identity::{DeviceId, SpkiDer};
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
-use lptr_trust::store::PeerRecord;
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
-use x25519_dalek::{PublicKey, StaticSecret};
-
-fn gen_keypair(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
-    let mut secret = [0u8; 32];
-    secret[1] = seed;
-    let sk = StaticSecret::from(secret);
-    let pk = PublicKey::from(&sk);
-    let pub_bytes = pk.to_bytes();
-    let id = DeviceId::from_public_key(&pub_bytes);
-    (secret, pub_bytes, id)
-}
 
 /// A fake overlay stack that dials by connecting to a loopback TCP
 /// listener and counts dial calls. The counter proves whether the
@@ -193,44 +184,31 @@ impl NetworkStack for SlowStack {
 }
 
 /// Helper: set up a Daemon with peer B in the trust store and the
-/// handshake materials ready. Returns (daemon, secret_b, id_b).
-async fn setup_daemon_with_peer(
-    tmp: &std::path::Path,
-) -> (Arc<Daemon>, [u8; 32], [u8; 32], DeviceId) {
-    let (secret_b, pub_b, id_b) = gen_keypair(51);
+/// handshake materials ready. Returns the daemon, the peer, and its ID.
+async fn setup_daemon_with_peer(tmp: &std::path::Path) -> (Arc<Daemon>, Arc<Party>, DeviceId) {
+    let peer = Arc::new(Party::new());
+    let id_b = peer.device_id();
     let daemon = Arc::new(Daemon::start(tmp.to_path_buf()).unwrap());
-    if let Ok(mut ts) = daemon.trust_store().lock() {
-        let _ = ts.insert(PeerRecord {
-            device_id: id_b.clone(),
-            public_key: pub_b,
-            display_name: "peer-b".to_string(),
-            paired_at: 1000,
-            last_seen: 1000,
-            control_grant: None,
-        });
-    }
-    let secret_bytes = *daemon.identity().secret_key_bytes();
-    let gate: Arc<dyn lptr_secure::XxGate> = Arc::new(DenyAll);
-    let known: Arc<dyn lptr_secure::KnownKeys> = Arc::new(KnownAll);
-    daemon.set_handshake_materials(0, secret_bytes, gate, known);
-    (daemon, secret_b, secret_bytes, id_b)
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+    (daemon, peer, id_b)
 }
 
-/// Helper: spawn an IK responder on the given listener.
+/// Helper: accept one connection on the listener as the peer.
+///
+/// The listener admits the key of the daemon and holds the connection open
+/// until the test aborts the task. A listener that closes at once would look
+/// like a refusal to the dialer.
 fn spawn_responder(
     listener: tokio::net::TcpListener,
-    secret_b: [u8; 32],
-    initiator_pub: [u8; 32],
+    peer: Arc<Party>,
+    known: Vec<SpkiDer>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let (_kind, preamble) = lptr_secure::handshake::read_preamble(&mut stream)
-            .await
-            .unwrap();
-        let known = KnownKeySet(vec![initiator_pub]);
-        lptr_secure::handshake::ik_respond(&mut stream, &secret_b, &preamble, &known)
-            .await
-            .unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let held = accept_as(stream, &peer, known, false).await;
+        assert!(held.is_ok(), "the responder handshake must complete");
+        // Hold the connection so the dialer sees no refusal.
+        std::future::pending::<()>().await;
     })
 }
 
@@ -244,8 +222,8 @@ fn spawn_responder(
 #[tokio::test]
 async fn local_wins_then_overlay() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let (daemon, secret_b, secret_bytes, id_b) = setup_daemon_with_peer(tmp.path()).await;
-    let local_pub = *daemon.identity().public_key_bytes();
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_key = daemon.identity().public_key().clone();
 
     // -- Scenario 1: Local wins; overlay is never dialed. --
     let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -271,8 +249,8 @@ async fn local_wins_then_overlay() {
         let _ = hints.save();
     }
 
-    let r1 = spawn_responder(listener1, secret_b, local_pub);
-    let result1 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    let r1 = spawn_responder(listener1, Arc::clone(&peer), vec![local_key.clone()]);
+    let result1 = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
     assert!(
         result1.is_ok(),
         "scenario 1: Local must succeed: {result1:?}"
@@ -316,8 +294,8 @@ async fn local_wins_then_overlay() {
         let _ = hints.save();
     }
 
-    let r2 = spawn_responder(listener2, secret_b, local_pub);
-    let result2 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    let r2 = spawn_responder(listener2, Arc::clone(&peer), vec![local_key.clone()]);
+    let result2 = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
     assert!(
         result2.is_ok(),
         "scenario 2: overlay must succeed when Local is dead: {result2:?}"
@@ -370,8 +348,8 @@ async fn local_wins_then_overlay() {
         "insert_test_stack must succeed"
     );
 
-    let r3 = spawn_responder(listener3, secret_b, local_pub);
-    let result3 = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    let r3 = spawn_responder(listener3, Arc::clone(&peer), vec![local_key.clone()]);
+    let result3 = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
     assert!(
         result3.is_ok(),
         "scenario 3: walk must skip dead overlay to the next live one: {result3:?}"
@@ -403,8 +381,8 @@ async fn local_wins_then_overlay() {
 #[tokio::test]
 async fn walk_stops_at_the_budget() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let (daemon, secret_b, secret_bytes, id_b) = setup_daemon_with_peer(tmp.path()).await;
-    let local_pub = *daemon.identity().public_key_bytes();
+    let (daemon, peer, id_b) = setup_daemon_with_peer(tmp.path()).await;
+    let local_key = daemon.identity().public_key().clone();
 
     // A one-second budget keeps the test short. Production keeps
     // DIAL_WALK_DEADLINE.
@@ -444,10 +422,10 @@ async fn walk_stops_at_the_budget() {
 
     // The responder proves the second candidate is live: without the
     // budget the walk reaches it and the dial succeeds.
-    let responder = spawn_responder(listener, secret_b, local_pub);
+    let responder = spawn_responder(listener, Arc::clone(&peer), vec![local_key.clone()]);
 
     let start = Instant::now();
-    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b, &secret_bytes).await;
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &id_b).await;
     let elapsed = start.elapsed();
     responder.abort();
 
@@ -471,25 +449,4 @@ async fn walk_stops_at_the_budget() {
         elapsed < std::time::Duration::from_secs(5),
         "the walk must end at the budget, not at the slow candidate, took {elapsed:?}"
     );
-}
-
-struct DenyAll;
-impl lptr_secure::XxGate for DenyAll {
-    fn may_accept_xx(&self) -> bool {
-        false
-    }
-}
-
-struct KnownAll;
-impl lptr_secure::KnownKeys for KnownAll {
-    fn is_known(&self, _: &[u8; 32]) -> bool {
-        true
-    }
-}
-
-struct KnownKeySet(Vec<[u8; 32]>);
-impl lptr_secure::KnownKeys for KnownKeySet {
-    fn is_known(&self, key: &[u8; 32]) -> bool {
-        self.0.contains(key)
-    }
 }

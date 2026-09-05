@@ -9,38 +9,32 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use tempfile::TempDir;
 
-/// Read the identity file and return the full Device ID derived from the
-/// stored private key.
-fn read_device_id(data_dir: &std::path::Path) -> String {
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let path = data_dir.join("identity").join("identity.toml");
-    let content = fs::read_to_string(&path).expect("identity file must exist");
-    let table: toml::Table = content.parse().expect("must be valid TOML");
-    let b64 = table["private_key"]
-        .as_str()
-        .expect("private_key must be a string");
-    let secret_bytes = BASE64
-        .decode(b64.as_bytes())
-        .expect("private_key base64 must decode");
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&secret_bytes);
-    let secret = StaticSecret::from(arr);
-    let public = PublicKey::from(&secret);
-    let hash = Sha256::digest(public.to_bytes());
-    BASE32_NOPAD.encode(&hash).to_ascii_lowercase()
-}
-
-/// Read the private key bytes from identity.toml.
-fn read_private_key(data_dir: &std::path::Path) -> Vec<u8> {
+/// Read one base64 field of the identity file.
+fn read_identity_field(data_dir: &std::path::Path, field: &str) -> Vec<u8> {
     let path = data_dir.join("identity").join("identity.toml");
     let content = fs::read_to_string(&path).expect("identity file must exist");
     let table: toml::Table = content.parse().expect("identity file must be valid TOML");
-    let b64 = table["private_key"]
+    let b64 = table[field]
         .as_str()
-        .expect("private_key must be a string");
+        .unwrap_or_else(|| panic!("{field} must be a string"));
     BASE64
         .decode(b64.as_bytes())
-        .expect("private_key base64 must decode")
+        .unwrap_or_else(|_| panic!("{field} base64 must decode"))
+}
+
+/// Read the identity file and return the full Device ID.
+///
+/// The Device ID is the base32 form of the SHA-256 hash over the public key
+/// in its SubjectPublicKeyInfo DER form.
+fn read_device_id(data_dir: &std::path::Path) -> String {
+    let spki = read_identity_field(data_dir, "public_key_spki");
+    let hash = Sha256::digest(&spki);
+    BASE32_NOPAD.encode(&hash).to_ascii_lowercase()
+}
+
+/// Read the private key document from identity.toml.
+fn read_private_key(data_dir: &std::path::Path) -> Vec<u8> {
+    read_identity_field(data_dir, "private_key_pkcs8")
 }
 
 /// First start creates the identity file. The display name equals the hostname.
@@ -243,7 +237,7 @@ fn port_fallback_when_taken() {
     assert_ne!(svc.port, 0, "bound port must not be 0");
 
     // Browse DNS-SD to verify the advertised port equals the bound port.
-    let browser_id = lptr_identity::DeviceId::from_public_key(&[99u8; 32]);
+    let browser_id = lptr_identity::DeviceId::from_spki(&[99u8; 32]);
     let found = lptr_transport::dnssd::browse_once(
         &browser_id,
         std::time::Duration::from_secs(lptr_transport::BROWSE_WINDOW_SECS),
@@ -305,22 +299,40 @@ fn no_private_key_in_service_output() {
     drop(svc);
 }
 
-/// The service rejects a raw preamble probe (invalid handshake kind) and
-/// stays up. This exercises the wired reject path: handle_inbound runs on
-/// each accepted connection and returns an error without crashing the
-/// service.
+/// The service rejects a version 1 preamble and stays up.
+///
+/// The listener reads the preamble before any TLS byte. A version 1
+/// preamble closes the connection at once, and the service counts the
+/// refusal.
+///
+/// Falsification: drop the `parse_preamble` check in `accept`
+/// (lptr-secure). The listener then waits for TLS bytes that never come,
+/// no refusal is counted, and the summary assertion goes RED.
 #[test]
-fn rejects_bad_preamble_and_stays_up() {
+fn rejects_version_one_preamble_and_stays_up() {
     let tmp = TempDir::new().unwrap();
     let svc = ServiceProcess::start(tmp.path());
 
-    // Connect and send a preamble with an invalid handshake kind byte.
+    // Connect and send the version 1 preamble of the retired channel.
     let mut probe =
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
-    // Valid magic + version + bad kind (0xFF) + reserved zeros.
-    let bad_preamble: [u8; 8] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0xFF, 0x00, 0x00];
+    // Valid magic, the version 1 byte, the kind byte of the retired
+    // channel, and the reserved zeros.
+    let v1_preamble: [u8; 8] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0x01, 0x00, 0x00];
     use std::io::Write;
-    probe.write_all(&bad_preamble).unwrap();
+    probe.write_all(&v1_preamble).unwrap();
+
+    // The listener must send no byte before it closes the connection.
+    use std::io::Read;
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .unwrap();
+    let mut answer = [0u8; 1];
+    let read = probe.read(&mut answer);
+    assert!(
+        matches!(read, Ok(0)) || read.is_err(),
+        "the listener must send no TLS byte, got: {read:?}"
+    );
     drop(probe);
 
     // Wait for the 1-second rejection summary interval to fire.
@@ -330,7 +342,7 @@ fn rejects_bad_preamble_and_stays_up() {
     let mut svc = svc;
     assert!(
         svc.is_alive(),
-        "the service must stay up after rejecting a bad preamble"
+        "the service must stay up after rejecting a version 1 preamble"
     );
 
     // The stderr must contain the rate-limited rejection summary.
@@ -344,70 +356,32 @@ fn rejects_bad_preamble_and_stays_up() {
     drop(svc);
 }
 
-/// Read the public key bytes from the identity file.
-fn read_public_key_bytes(data_dir: &std::path::Path) -> [u8; 32] {
-    use x25519_dalek::{PublicKey, StaticSecret};
-    let path = data_dir.join("identity").join("identity.toml");
-    let content = fs::read_to_string(&path).expect("identity file must exist");
-    let table: toml::Table = content.parse().expect("identity file must be valid TOML");
-    let b64 = table["private_key"]
-        .as_str()
-        .expect("private_key must be a string");
-    let secret_bytes = BASE64
-        .decode(b64.as_bytes())
-        .expect("private_key base64 must decode");
-    let mut arr = [0u8; 32];
-    arr.copy_from_slice(&secret_bytes);
-    let secret = StaticSecret::from(arr);
-    let public = PublicKey::from(&secret);
-    public.to_bytes()
-}
-
-/// The service rejects an IK handshake from an unknown static key and
-/// stays up. Drives a real IK message 1 so that the responder reaches
-/// the known-keys check (EmptyKnownKeys::is_known) and rejects the
-/// probe with "unknown static key".
+/// The service refuses a broken version 2 handshake and stays up.
+///
+/// The probe sends a valid version 2 preamble and then bytes that are no
+/// ClientHello. The listener passes the preamble check, fails the TLS
+/// handshake, counts the refusal, and keeps serving.
+///
+/// A dial from an unknown key is not a refusal by itself: the pairing gate
+/// admits an unknown key while no cooldown runs, and the pairing flow then
+/// asks the user. The handshake tests of the secure crate cover the closed
+/// gate.
 #[test]
-fn rejects_unknown_ik_probe_stays_up() {
+fn rejects_bad_tls_probe_stays_up() {
     let tmp = TempDir::new().unwrap();
     let svc = ServiceProcess::start(tmp.path());
 
-    // Read the service's public key so the IK initiator can target it.
-    let service_pub = read_public_key_bytes(tmp.path());
-
-    // Generate a throwaway key pair for the probe. This key is not in
-    // the service's known-keys store (EmptyKnownKeys).
-    let probe_secret = [42u8; 32];
-
-    // Build the IK preamble.
-    let preamble = lptr_proto::build_preamble(lptr_proto::HANDSHAKE_IK);
-
-    // Build the Noise IK initiator and produce message 1.
-    let params: snow::params::NoiseParams = lptr_secure::NOISE_IK_PATTERN.parse().unwrap();
-    let mut hs = snow::Builder::new(params)
-        .local_private_key(&probe_secret)
-        .unwrap()
-        .remote_public_key(&service_pub)
-        .unwrap()
-        .prologue(&preamble)
-        .unwrap()
-        .build_initiator()
-        .unwrap();
-
-    let mut msg1_buf = vec![0u8; 4096];
-    let msg1_len = hs.write_message(&[], &mut msg1_buf).unwrap();
-    msg1_buf.truncate(msg1_len);
-
-    // Connect and send the preamble + length-prefixed IK message 1.
-    let mut probe_stream =
+    let mut probe =
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
     use std::io::Write;
-    probe_stream.write_all(&preamble).unwrap();
-    probe_stream
-        .write_all(&(msg1_len as u16).to_be_bytes())
-        .unwrap();
-    probe_stream.write_all(&msg1_buf).unwrap();
-    drop(probe_stream);
+    probe
+        .write_all(&lptr_proto::build_preamble())
+        .expect("the preamble must go out");
+    // A record header that names no TLS handshake, then junk.
+    probe
+        .write_all(&[0x17, 0x03, 0x03, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF])
+        .expect("the junk must go out");
+    drop(probe);
 
     // Wait for the 1-second rejection summary interval to fire.
     std::thread::sleep(std::time::Duration::from_millis(1500));
@@ -416,7 +390,7 @@ fn rejects_unknown_ik_probe_stays_up() {
     let mut svc = svc;
     assert!(
         svc.is_alive(),
-        "the service must stay up after an unknown-key IK probe"
+        "the service must stay up after a broken handshake"
     );
 
     // The stderr must show the rejection was counted.

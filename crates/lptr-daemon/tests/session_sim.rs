@@ -1,110 +1,95 @@
-//! Simulation tests for the outbound IK session dial, ping round trip,
-//! simultaneous-connect tie-break, and the peer-rejected-IK error mapping.
+//! Simulation tests for the paired session task, the ping round trip, the
+//! simultaneous-connect tie-break, and the peer-rejected error mapping.
 //!
 //! These tests run over tokio duplex streams. No real network traffic.
 
-use lptr_daemon::{SessionCmd, run_ik_session};
+mod common;
+
+use common::{Party, accept_as, dial_as, seed_trust};
+use lptr_daemon::{SessionCmd, run_session};
 use lptr_identity::DeviceId;
-use lptr_secure::KnownKeys;
-use lptr_secure::handshake::{ik_initiate, ik_respond, read_preamble};
-use lptr_secure::session::{Session, SessionTable};
+use lptr_secure::SessionMode;
+use lptr_secure::session::{Session, SessionTable, write_frame};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::duplex;
-use x25519_dalek::{PublicKey, StaticSecret};
+use tokio_rustls::{client, server};
 
-/// Generate a key pair and return (secret_bytes, public_bytes, DeviceId).
-fn gen_keypair(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
-    let mut secret = [0u8; 32];
-    secret[1] = seed;
-    let static_secret = StaticSecret::from(secret);
-    let public = PublicKey::from(&static_secret);
-    let pub_bytes = public.to_bytes();
-    let id = DeviceId::from_public_key(&pub_bytes);
-    (secret, pub_bytes, id)
+/// The buffer size of the in-memory connection.
+const DUPLEX_SIZE: usize = 64 * 1024;
+
+/// Build a Device ID from a seed byte.
+fn test_id(seed: u8) -> DeviceId {
+    DeviceId::from_spki(&[seed; 91])
 }
 
-struct TestKnownKeys {
-    keys: Vec<[u8; 32]>,
+/// The two ends of one paired handshake over a duplex stream.
+struct PairedLink {
+    /// The stream of the dialer.
+    dial_stream: client::TlsStream<tokio::io::DuplexStream>,
+    /// The stream of the listener.
+    listen_stream: server::TlsStream<tokio::io::DuplexStream>,
+    /// The session record of the dialer.
+    dial_session: Session,
+    /// The session record of the listener.
+    listen_session: Session,
+    /// The Device ID of the dialer.
+    id_a: DeviceId,
+    /// The Device ID of the listener.
+    id_b: DeviceId,
 }
-impl KnownKeys for TestKnownKeys {
-    fn is_known(&self, static_key: &[u8; 32]) -> bool {
-        self.keys.contains(static_key)
-    }
-}
 
-/// Build a paired IK session pair over duplex. Returns (initiator_stream,
-/// responder_stream, initiator_session, responder_session).
-async fn paired_ik_sessions(
-    seed_a: u8,
-    seed_b: u8,
-) -> (
-    tokio::io::DuplexStream,
-    tokio::io::DuplexStream,
-    Session,
-    Session,
-    DeviceId,
-    DeviceId,
-) {
-    let (secret_a, pub_a, id_a) = gen_keypair(seed_a);
-    let (secret_b, pub_b, id_b) = gen_keypair(seed_b);
+/// Run one paired handshake and build a session record on each end.
+async fn paired_link() -> PairedLink {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let id_a = dialer.device_id();
+    let id_b = listener.device_id();
 
-    let known_b = TestKnownKeys { keys: vec![pub_a] };
-
-    let (mut client, mut server) = duplex(65536);
-
-    let init_target = id_b.clone();
-    let init = tokio::spawn(async move {
-        let transport = ik_initiate(&mut client, &secret_a, &pub_b, &init_target)
-            .await
-            .expect("initiator handshake");
-        let session = Session::new(init_target.clone(), transport, true);
-        (client, session, init_target)
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let known = vec![dialer.spki.clone()];
+    let listen = tokio::spawn(async move {
+        let party = listener;
+        let result = accept_as(server_io, &party, known, false).await;
+        (result, party)
     });
+    let (dial_stream, dial_outcome) = dial_as(client_io, &dialer, id_b.clone())
+        .await
+        .expect("the dial must complete");
+    let (listened, _listener) = listen.await.expect("the listen task must finish");
+    let (listen_stream, listen_outcome) = listened.expect("the listen must complete");
 
-    let resp = tokio::spawn(async move {
-        let (_, preamble) = read_preamble(&mut server).await.expect("read preamble");
-        let transport = ik_respond(&mut server, &secret_b, &preamble, &known_b)
-            .await
-            .expect("responder handshake");
-        let rs = transport.get_remote_static().expect("remote static");
-        let rs_arr: [u8; 32] = rs.try_into().expect("32 bytes");
-        let peer_id = DeviceId::from_public_key(&rs_arr);
-        let session = Session::new(peer_id.clone(), transport, false);
-        (server, session, peer_id)
-    });
+    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+    assert_eq!(listen_outcome.peer_device_id(), &id_a);
 
-    let (client_stream, init_session, _) = init.await.expect("init join");
-    let (server_stream, resp_session, _) = resp.await.expect("resp join");
-
-    (
-        client_stream,
-        server_stream,
-        init_session,
-        resp_session,
+    PairedLink {
+        dial_stream,
+        listen_stream,
+        dial_session: Session::new(id_b.clone(), SessionMode::Paired, true),
+        listen_session: Session::new(id_a.clone(), SessionMode::Paired, false),
         id_a,
         id_b,
-    )
+    }
 }
 
 /// Outbound dial + ping round trip: 4 PING probes measure RTTs and the
 /// summary math is correct.
 ///
-/// Falsification: drop the PONG reply (comment out the responder read
-/// loop) -> the probes time out -> RED (received == 0).
+/// Falsification: drop the PONG reply (do not spawn the responder task)
+/// -> the probes time out -> RED (received == 0).
 #[tokio::test]
 async fn outbound_ping_measures_four_rtts() {
-    let (client_stream, server_stream, init_session, resp_session, id_a, id_b) =
-        paired_ik_sessions(100, 101).await;
+    let link = paired_link().await;
+    let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
     // Set up the initiator side (simulates the dialer).
     let init_sessions = Arc::new(Mutex::new(SessionTable::new(id_a.clone())));
     let init_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let established_init = init_session.established_at();
-    init_sessions.lock().unwrap().insert(init_session);
+    let established_init = link.dial_session.established_at();
+    init_sessions.lock().unwrap().insert(link.dial_session);
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
     init_channels
@@ -117,8 +102,8 @@ async fn outbound_ping_measures_four_rtts() {
     let task_channels = Arc::clone(&init_channels);
     let task_peer = id_b.clone();
     tokio::spawn(async move {
-        run_ik_session(
-            client_stream,
+        run_session(
+            link.dial_stream,
             task_peer,
             established_init,
             task_sessions,
@@ -133,8 +118,8 @@ async fn outbound_ping_measures_four_rtts() {
     let resp_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let established_resp = resp_session.established_at();
-    resp_sessions.lock().unwrap().insert(resp_session);
+    let established_resp = link.listen_session.established_at();
+    resp_sessions.lock().unwrap().insert(link.listen_session);
 
     let (resp_cmd_tx, resp_cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
     resp_channels
@@ -146,8 +131,8 @@ async fn outbound_ping_measures_four_rtts() {
     let resp_task_channels = Arc::clone(&resp_channels);
     let resp_task_peer = id_a.clone();
     tokio::spawn(async move {
-        run_ik_session(
-            server_stream,
+        run_session(
+            link.listen_stream,
             resp_task_peer,
             established_resp,
             resp_task_sessions,
@@ -206,62 +191,15 @@ async fn outbound_ping_measures_four_rtts() {
 /// the two ends disagree on which session to keep -> RED.
 #[tokio::test]
 async fn simultaneous_connect_tiebreak_agrees() {
-    let (secret_a, pub_a, id_a) = gen_keypair(110);
-    let (secret_b, pub_b, id_b) = gen_keypair(111);
+    let id_a = test_id(110);
+    let id_b = test_id(111);
 
     // Determine which initiator has the smaller Device ID.
     let a_is_smaller = id_a.as_bytes() < id_b.as_bytes();
 
-    // Run two IK handshakes in opposite directions concurrently.
-    let known_b_for_a = TestKnownKeys { keys: vec![pub_a] };
-    let known_a_for_b = TestKnownKeys { keys: vec![pub_b] };
-
-    // A -> B
-    let (mut ab_client, mut ab_server) = duplex(65536);
-    let ab_init = tokio::spawn({
-        let id_b = id_b.clone();
-        async move {
-            ik_initiate(&mut ab_client, &secret_a, &pub_b, &id_b)
-                .await
-                .expect("A->B initiator")
-        }
-    });
-    let ab_resp = tokio::spawn({
-        async move {
-            let (_, preamble) = read_preamble(&mut ab_server).await.expect("preamble");
-            ik_respond(&mut ab_server, &secret_b, &preamble, &known_b_for_a)
-                .await
-                .expect("A->B responder")
-        }
-    });
-
-    // B -> A
-    let (mut ba_client, mut ba_server) = duplex(65536);
-    let ba_init = tokio::spawn({
-        let id_a = id_a.clone();
-        async move {
-            ik_initiate(&mut ba_client, &secret_b, &pub_a, &id_a)
-                .await
-                .expect("B->A initiator")
-        }
-    });
-    let ba_resp = tokio::spawn({
-        async move {
-            let (_, preamble) = read_preamble(&mut ba_server).await.expect("preamble");
-            ik_respond(&mut ba_server, &secret_a, &preamble, &known_a_for_b)
-                .await
-                .expect("B->A responder")
-        }
-    });
-
-    let ab_init_t = ab_init.await.unwrap();
-    let _ab_resp_t = ab_resp.await.unwrap();
-    let ba_init_t = ba_init.await.unwrap();
-    let _ba_resp_t = ba_resp.await.unwrap();
-
     // A's view: A initiated to B (session_ab), B initiated to A (session_ba).
-    let session_ab = Session::new(id_b.clone(), ab_init_t, true);
-    let session_ba_on_a = Session::new(id_b.clone(), ba_init_t, false);
+    let session_ab = Session::new(id_b.clone(), SessionMode::Paired, true);
+    let session_ba_on_a = Session::new(id_b.clone(), SessionMode::Paired, false);
 
     let mut table_a = SessionTable::new(id_a.clone());
     let evicted_1 = table_a.insert(session_ab);
@@ -287,54 +225,8 @@ async fn simultaneous_connect_tiebreak_agrees() {
     }
 
     // B's view: same logic, mirror.
-    let (secret_a2, _, _) = gen_keypair(110);
-    let (secret_b2, _, _) = gen_keypair(111);
-    let known_b2 = TestKnownKeys { keys: vec![pub_a] };
-    let known_a2 = TestKnownKeys { keys: vec![pub_b] };
-
-    let (mut ab2_client, mut ab2_server) = duplex(65536);
-    let (mut ba2_client, mut ba2_server) = duplex(65536);
-
-    let ab2_init = tokio::spawn({
-        let id_b = id_b.clone();
-        let pub_b_c = PublicKey::from(&StaticSecret::from(secret_b2)).to_bytes();
-        async move {
-            ik_initiate(&mut ab2_client, &secret_a2, &pub_b_c, &id_b)
-                .await
-                .unwrap()
-        }
-    });
-    let ab2_resp = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ab2_server).await.unwrap();
-        ik_respond(&mut ab2_server, &secret_b2, &pre, &known_b2)
-            .await
-            .unwrap()
-    });
-    let ba2_init = tokio::spawn({
-        let id_a = id_a.clone();
-        let pub_a_c = PublicKey::from(&StaticSecret::from(secret_a2)).to_bytes();
-        async move {
-            ik_initiate(&mut ba2_client, &secret_b2, &pub_a_c, &id_a)
-                .await
-                .unwrap()
-        }
-    });
-    let ba2_resp = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ba2_server).await.unwrap();
-        ik_respond(&mut ba2_server, &secret_a2, &pre, &known_a2)
-            .await
-            .unwrap()
-    });
-
-    // Both directions must produce transports.
-    let _ = ab2_init.await.unwrap();
-    let _ = ab2_resp.await.unwrap();
-    let ab2_resp_t = ba2_init.await.unwrap();
-    let ab2_init_t = ba2_resp.await.unwrap();
-
-    // B's table: B->A session has B as initiator, A->B has A as initiator.
-    let session_ba_on_b = Session::new(id_a.clone(), ab2_resp_t, true);
-    let session_ab_on_b = Session::new(id_a.clone(), ab2_init_t, false);
+    let session_ba_on_b = Session::new(id_a.clone(), SessionMode::Paired, true);
+    let session_ab_on_b = Session::new(id_a.clone(), SessionMode::Paired, false);
 
     let mut table_b = SessionTable::new(id_b.clone());
     table_b.insert(session_ba_on_b);
@@ -359,51 +251,54 @@ async fn simultaneous_connect_tiebreak_agrees() {
     }
 }
 
-/// Peer-rejected IK maps to `error-peer-rejected-ik`.
+/// A listener refusal maps to `error-peer-rejected`.
 ///
-/// When the responder does not know the initiator's key, `ik_initiate`
-/// receives an I/O error (the responder closes the connection after
-/// `UnknownKey`). The daemon maps this to `DialError::PeerRejectedIk`
-/// which the router converts to the `error-peer-rejected-ik` catalog
-/// key.
+/// The listener knows no key and keeps the pairing gate closed. The dialer
+/// finishes its own handshake and reads the `access_denied` alert. The
+/// daemon maps that alert to `DialError::PeerRejected`, and the router
+/// converts it to the `error-peer-rejected` catalog key.
 ///
-/// Falsification: map the error to the generic error instead ->
-/// the assertion on the IPC error code goes RED.
+/// Falsification: map `SecureError::PeerRejected` to
+/// `DialError::HandshakeFailed` in `dial_secure_error` (lib.rs). The dial
+/// then reports a handshake error and the match goes RED.
 #[tokio::test]
-async fn peer_rejected_ik_maps_to_catalog_key() {
-    let (secret_a, _pub_a, _id_a) = gen_keypair(120);
-    let (secret_b, pub_b, id_b) = gen_keypair(121);
+async fn peer_rejected_maps_to_catalog_key() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    // The responder does NOT know A's key.
-    let known_empty = TestKnownKeys { keys: vec![] };
+    // The peer is paired on our side, but it knows no key of ours.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
 
-    let (mut client, mut server) = duplex(65536);
-
-    let init =
-        tokio::spawn(async move { ik_initiate(&mut client, &secret_a, &pub_b, &id_b).await });
-
-    let resp = tokio::spawn(async move {
-        let (_, preamble) = read_preamble(&mut server).await.unwrap();
-        ik_respond(&mut server, &secret_b, &preamble, &known_empty).await
+    // The listener refuses every key: no record and a closed gate.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let refuse = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let result = accept_as(stream, &peer, Vec::new(), false).await;
+        assert!(result.is_err(), "the listener must refuse the dialer");
     });
 
-    let resp_result = resp.await.unwrap();
-    assert!(
-        matches!(resp_result, Err(lptr_secure::SecureError::UnknownKey)),
-        "responder must reject with UnknownKey: {resp_result:?}"
-    );
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
 
-    let init_result = init.await.unwrap();
-    assert!(
-        init_result.is_err(),
-        "initiator must fail when responder rejects"
-    );
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &peer_id).await;
+    match result {
+        Err(lptr_daemon::DialError::PeerRejected) => {}
+        other => panic!("the dial must report the refusal, got: {other:?}"),
+    }
+    refuse.await.expect("the listener task must finish");
 
-    // Verify the daemon maps this correctly.
-    // The initiator gets an I/O error (stream closed), but when the
-    // daemon detects the responder's UnknownKey it maps to PeerRejectedIk.
-    // Test the dial_error_to_msg mapping directly.
-    let ipc_msg = lptr_daemon::router::dial_error_to_msg(lptr_daemon::DialError::PeerRejectedIk);
+    // The router maps the error to the catalog key of the message.
+    let ipc_msg = lptr_daemon::router::dial_error_to_msg(lptr_daemon::DialError::PeerRejected);
     match ipc_msg {
         lptr_ipc::ServerMsg::Final {
             ok: false,
@@ -412,13 +307,13 @@ async fn peer_rejected_ik_maps_to_catalog_key() {
         } => {
             assert_eq!(
                 e.code,
-                lptr_ipc::ERR_PEER_REJECTED_IK,
-                "error code must be peer_rejected_ik, got: {}",
+                lptr_ipc::ERR_PEER_REJECTED,
+                "error code must be peer_rejected, got: {}",
                 e.code
             );
             assert_eq!(
-                e.key, "error-peer-rejected-ik",
-                "catalog key must be error-peer-rejected-ik, got: {}",
+                e.key, "error-peer-rejected",
+                "catalog key must be error-peer-rejected, got: {}",
                 e.key
             );
         }
@@ -431,8 +326,8 @@ async fn peer_rejected_ik_maps_to_catalog_key() {
 /// requires active PONGs.
 #[tokio::test]
 async fn ping_without_pong_times_out() {
-    let (client_stream, _server_stream, init_session, _resp_session, id_a, id_b) =
-        paired_ik_sessions(102, 103).await;
+    let link = paired_link().await;
+    let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
     // Set up the initiator side only. The responder stream is dropped,
     // which causes the initiator's reads to fail after the send.
@@ -440,8 +335,8 @@ async fn ping_without_pong_times_out() {
     let init_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let established_init = init_session.established_at();
-    init_sessions.lock().unwrap().insert(init_session);
+    let established_init = link.dial_session.established_at();
+    init_sessions.lock().unwrap().insert(link.dial_session);
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
     init_channels
@@ -453,8 +348,8 @@ async fn ping_without_pong_times_out() {
     let task_channels = Arc::clone(&init_channels);
     let task_peer = id_b.clone();
     tokio::spawn(async move {
-        run_ik_session(
-            client_stream,
+        run_session(
+            link.dial_stream,
             task_peer,
             established_init,
             task_sessions,
@@ -465,7 +360,7 @@ async fn ping_without_pong_times_out() {
     });
 
     // Drop the responder stream so the initiator gets EOF.
-    drop(_server_stream);
+    drop(link.listen_stream);
     // Give the session task a moment to detect the closed stream.
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -493,121 +388,33 @@ async fn ping_without_pong_times_out() {
 
 /// When one side uses the wrong comparison direction for the
 /// simultaneous-connect tie-break, the two ends disagree on which
-/// session to keep. This test inverts the local_id on one side to
+/// session to keep. This test inverts the local ID on one side to
 /// simulate the wrong comparison.
 #[tokio::test]
 async fn tiebreak_disagrees_when_one_side_inverts() {
-    let (secret_a, pub_a, id_a) = gen_keypair(130);
-    let (secret_b, pub_b, id_b) = gen_keypair(131);
-
+    let id_a = test_id(130);
+    let id_b = test_id(131);
     let a_is_smaller = id_a.as_bytes() < id_b.as_bytes();
 
-    // Build two IK transports: A->B and B->A.
-    let known_ab = TestKnownKeys { keys: vec![pub_a] };
-    let known_ba = TestKnownKeys { keys: vec![pub_b] };
-
-    let (mut ab_c, mut ab_s) = duplex(65536);
-    let (mut ba_c, mut ba_s) = duplex(65536);
-
-    let id_b2 = id_b.clone();
-    let ab_i = tokio::spawn(async move {
-        ik_initiate(&mut ab_c, &secret_a, &pub_b, &id_b2)
-            .await
-            .unwrap()
-    });
-    let ab_r = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ab_s).await.unwrap();
-        ik_respond(&mut ab_s, &secret_b, &pre, &known_ab)
-            .await
-            .unwrap()
-    });
-    let id_a2 = id_a.clone();
-    let ba_i = tokio::spawn(async move {
-        ik_initiate(&mut ba_c, &secret_b, &pub_a, &id_a2)
-            .await
-            .unwrap()
-    });
-    let ba_r = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ba_s).await.unwrap();
-        ik_respond(&mut ba_s, &secret_a, &pre, &known_ba)
-            .await
-            .unwrap()
-    });
-
-    let ab_it = ab_i.await.unwrap();
-    let _ab_rt = ab_r.await.unwrap();
-    let ba_it = ba_i.await.unwrap();
-    let _ba_rt = ba_r.await.unwrap();
-
     // A's table: correct tie-break.
-    let s_ab = Session::new(id_b.clone(), ab_it, true); // A initiated
-    let s_ba_on_a = Session::new(id_b.clone(), ba_it, false); // B initiated
+    let s_ab = Session::new(id_b.clone(), SessionMode::Paired, true); // A initiated
+    let s_ba_on_a = Session::new(id_b.clone(), SessionMode::Paired, false); // B initiated
     let mut table_a = SessionTable::new(id_a.clone());
     table_a.insert(s_ab);
     let _ = table_a.insert(s_ba_on_a);
     let surviving_a_is_initiator = table_a.get(&id_b).unwrap().is_initiator();
 
-    // B's table: INVERTED tie-break. We swap the local_id to the wrong
+    // B's table: INVERTED tie-break. We swap the local ID to the wrong
     // peer to invert the comparison direction.
     // With the correct id_b as local_id, tiebreak_keep_initiator(id_b, id_a)
     // returns id_b < id_a. By using id_a instead, we get id_a < id_a = false,
     // which is the opposite outcome when a_is_smaller.
-    //
-    // The simplest way to invert: give B a table with A's ID as local_id.
-    // This makes the tie-break compute as if A were both local and remote,
-    // which inverts the keep decision.
     let inverted_local = id_a.clone(); // WRONG: should be id_b
     let mut table_b_inverted = SessionTable::new(inverted_local);
 
-    // Rebuild transports for B's view (need fresh sessions).
-    let known_ab2 = TestKnownKeys { keys: vec![pub_a] };
-    let known_ba2 = TestKnownKeys { keys: vec![pub_b] };
-    let (mut ab2_c, mut ab2_s) = duplex(65536);
-    let (mut ba2_c, mut ba2_s) = duplex(65536);
-    let id_b3 = id_b.clone();
-    let id_a3 = id_a.clone();
-    let ab2_i = tokio::spawn(async move {
-        ik_initiate(
-            &mut ab2_c,
-            &secret_a,
-            &PublicKey::from(&StaticSecret::from(secret_b)).to_bytes(),
-            &id_b3,
-        )
-        .await
-        .unwrap()
-    });
-    let ab2_r = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ab2_s).await.unwrap();
-        ik_respond(&mut ab2_s, &secret_b, &pre, &known_ab2)
-            .await
-            .unwrap()
-    });
-    let ba2_i = tokio::spawn(async move {
-        ik_initiate(
-            &mut ba2_c,
-            &secret_b,
-            &PublicKey::from(&StaticSecret::from(secret_a)).to_bytes(),
-            &id_a3,
-        )
-        .await
-        .unwrap()
-    });
-    let ba2_r = tokio::spawn(async move {
-        let (_, pre) = read_preamble(&mut ba2_s).await.unwrap();
-        ik_respond(&mut ba2_s, &secret_a, &pre, &known_ba2)
-            .await
-            .unwrap()
-    });
-
-    let _ = ab2_i.await.unwrap();
-    let ab2_resp_t = ab2_r.await.unwrap();
-    let ba2_init_t = ba2_i.await.unwrap();
-    let _ = ba2_r.await.unwrap();
-
-    // B sees: B initiated to A (ba2_init_t, is_initiator=true),
-    //         A initiated to B (ab2_resp_t, is_initiator=false).
-    let s_ba_on_b = Session::new(id_a.clone(), ba2_init_t, true);
-    let s_ab_on_b = Session::new(id_a.clone(), ab2_resp_t, false);
+    // B sees: B initiated to A, and A initiated to B.
+    let s_ba_on_b = Session::new(id_a.clone(), SessionMode::Paired, true);
+    let s_ab_on_b = Session::new(id_a.clone(), SessionMode::Paired, false);
     table_b_inverted.insert(s_ba_on_b);
     let _ = table_b_inverted.insert(s_ab_on_b);
     let surviving_b_is_initiator = table_b_inverted.get(&id_a).unwrap().is_initiator();
@@ -616,14 +423,7 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
     // initiator has the smaller ID. With the inverted comparison, the
     // two ends DISAGREE: one keeps the initiator session, the other
     // keeps the responder session.
-    //
-    // When a_is_smaller: correct A keeps initiator=true (A initiated),
-    // correct B keeps initiator=false (A initiated, B is responder).
-    // Inverted B keeps the opposite. So they disagree.
     let agree = if a_is_smaller {
-        // A kept its initiator session. B should keep the session where
-        // A initiated (B is responder = false). If B kept initiator=true
-        // instead, they disagree.
         surviving_a_is_initiator && !surviving_b_is_initiator
     } else {
         !surviving_a_is_initiator && surviving_b_is_initiator
@@ -638,58 +438,63 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
 }
 
 /// Shared setup for the ping-teardown tests. Creates a Daemon, pairs
-/// it with a peer, establishes an IK session where the peer never
-/// answers PONGs, and returns the handles needed by both test cases.
+/// it with a peer, establishes a session where the peer never answers
+/// PONGs, and returns the handles needed by both test cases.
 struct PingTeardownHarness {
-    daemon: std::sync::Arc<lptr_daemon::Daemon>,
+    daemon: Arc<lptr_daemon::Daemon>,
     id_b: DeviceId,
-    secret_b: [u8; 32],
-    pub_b: [u8; 32],
+    peer: Party,
     established: std::time::Instant,
-    _keep: tokio::io::DuplexStream, // peer stream kept alive
+    /// The peer stream stays alive so the session task keeps reading.
+    _keep: client::TlsStream<tokio::io::DuplexStream>,
     _tmp: tempfile::TempDir,
+}
+
+/// Run one handshake between the daemon identity and a test peer.
+///
+/// The daemon acts as the listener. The peer dials it.
+async fn link_daemon_with_peer(
+    daemon: &Arc<lptr_daemon::Daemon>,
+    peer: &Party,
+) -> (
+    client::TlsStream<tokio::io::DuplexStream>,
+    server::TlsStream<tokio::io::DuplexStream>,
+) {
+    let own_id = daemon.identity().device_id().clone();
+    let signer = daemon.identity().signer();
+    let known = vec![peer.spki.clone()];
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move {
+        let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::TestTrust {
+            known: known.clone(),
+        });
+        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
+        let config =
+            lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate)).unwrap();
+        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
+    });
+    let (dial_stream, _) = dial_as(client_io, peer, own_id)
+        .await
+        .expect("the peer dial must complete");
+    let (listen_stream, _) = listen
+        .await
+        .expect("the listen task must finish")
+        .expect("the listen must complete");
+    (dial_stream, listen_stream)
 }
 
 async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     let tmp = tempfile::TempDir::new().unwrap();
-    let daemon = std::sync::Arc::new(
-        lptr_daemon::Daemon::start(tmp.path().to_path_buf()).expect("daemon start"),
-    );
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).expect("daemon"));
 
-    let (secret_b, pub_b, id_b) = gen_keypair(150);
-    {
-        let mut ts = daemon.trust_store().lock().unwrap();
-        let record = lptr_trust::store::PeerRecord {
-            device_id: id_b.clone(),
-            public_key: pub_b,
-            display_name: "Peer B".to_string(),
-            paired_at: 1000,
-            last_seen: 1000,
-            control_grant: None,
-        };
-        ts.insert(record).expect("insert peer record");
-    }
+    let peer = Party::new();
+    let id_b = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("Peer B"));
 
-    let own_pub =
-        PublicKey::from(&StaticSecret::from(*daemon.identity().secret_key_bytes())).to_bytes();
-    let own_id = daemon.identity().device_id().clone();
-    let local_secret = *daemon.identity().secret_key_bytes();
+    let (peer_stream, our_stream) = link_daemon_with_peer(&daemon, &peer).await;
 
-    let (mut client_stream, mut server_stream) = duplex(65536);
-    let known = TestKnownKeys { keys: vec![pub_b] };
-    let peer_task = tokio::spawn(async move {
-        ik_initiate(&mut client_stream, &secret_b, &own_pub, &own_id)
-            .await
-            .unwrap();
-        client_stream
-    });
-    let (_, pre) = read_preamble(&mut server_stream).await.unwrap();
-    let our_transport = ik_respond(&mut server_stream, &local_secret, &pre, &known)
-        .await
-        .unwrap();
-    let peer_stream = peer_task.await.unwrap();
-
-    let session = lptr_secure::session::Session::new(id_b.clone(), our_transport, false);
+    let session = Session::new(id_b.clone(), SessionMode::Paired, false);
     let established = session.established_at();
     daemon.sessions().lock().unwrap().insert(session);
 
@@ -700,15 +505,15 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
         .unwrap()
         .insert(id_b.clone(), cmd_tx);
 
-    let d2 = std::sync::Arc::clone(&daemon);
+    let d2 = Arc::clone(&daemon);
     let id_b2 = id_b.clone();
     tokio::spawn(async move {
-        run_ik_session(
-            server_stream,
+        run_session(
+            our_stream,
             id_b2,
             established,
-            std::sync::Arc::clone(d2.sessions()),
-            std::sync::Arc::clone(d2.session_channels()),
+            Arc::clone(d2.sessions()),
+            Arc::clone(d2.session_channels()),
             cmd_rx,
         )
         .await;
@@ -717,8 +522,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     PingTeardownHarness {
         daemon,
         id_b,
-        secret_b,
-        pub_b,
+        peer,
         established,
         _keep: peer_stream,
         _tmp: tmp,
@@ -789,35 +593,16 @@ async fn all_probes_timeout_replacement_survives() {
         point: h.id_b.short(),
     })
     .unwrap();
-    let d_route = std::sync::Arc::clone(&h.daemon);
+    let d_route = Arc::clone(&h.daemon);
     let route_handle =
         tokio::spawn(async move { lptr_daemon::router::route(&d_route, "ping", &params).await });
 
     // Wait 2 s, then insert a replacement session and channel.
     tokio::time::sleep(Duration::from_secs(2)).await;
 
-    let (mut c2, mut s2) = duplex(65536);
-    let known2 = TestKnownKeys {
-        keys: vec![h.pub_b],
-    };
-    let own_pub2 =
-        PublicKey::from(&StaticSecret::from(*h.daemon.identity().secret_key_bytes())).to_bytes();
-    let own_id2 = h.daemon.identity().device_id().clone();
-    let local_secret2 = *h.daemon.identity().secret_key_bytes();
-    let secret_b = h.secret_b;
-    let peer_task2 = tokio::spawn(async move {
-        ik_initiate(&mut c2, &secret_b, &own_pub2, &own_id2)
-            .await
-            .unwrap();
-        c2
-    });
-    let (_, pre2) = read_preamble(&mut s2).await.unwrap();
-    let transport2 = ik_respond(&mut s2, &local_secret2, &pre2, &known2)
-        .await
-        .unwrap();
-    let peer2 = peer_task2.await.unwrap();
+    let (peer2, our2) = link_daemon_with_peer(&h.daemon, &h.peer).await;
 
-    let new_session = lptr_secure::session::Session::new(h.id_b.clone(), transport2, false);
+    let new_session = Session::new(h.id_b.clone(), SessionMode::Paired, false);
     let new_established = new_session.established_at();
     assert_ne!(h.established, new_established);
     h.daemon.sessions().lock().unwrap().insert(new_session);
@@ -828,7 +613,7 @@ async fn all_probes_timeout_replacement_survives() {
         .lock()
         .unwrap()
         .insert(h.id_b.clone(), new_tx);
-    let _keep2 = (peer2, s2, new_rx);
+    let _keep2 = (peer2, our2, new_rx);
 
     let reply = route_handle.await.unwrap();
 
@@ -876,19 +661,20 @@ async fn all_probes_timeout_replacement_survives() {
 ///
 /// Violation type: the reserved byte 0x06 on the control stream. The
 /// type registry has no such type, so the mux refuses the frame. The
-/// plaintext is a hand-built inner header, because
-/// `encode_inner_header` takes a known type only.
+/// frame is a hand-built inner header, because `encode_inner_header`
+/// takes a known type only.
 ///
 /// Falsification: change `Err(_) => break` to `Err(_) => continue`
-/// in the process_frame match in run_ik_session (lib.rs). The loop
+/// in the process_frame match in run_session (lib.rs). The loop
 /// keeps the connection alive, so the EOF read times out (Elapsed)
 /// and "peer must read EOF after the violation" goes RED.
 #[tokio::test]
 async fn paired_session_violation_tears_down_session_and_connection() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
-    let (client_stream, mut server_stream, init_session, mut resp_session, id_a, id_b) =
-        paired_ik_sessions(170, 171).await;
+    let link = paired_link().await;
+    let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
+    let mut peer_stream = link.listen_stream;
 
     // Set up the initiator side as the VICTIM: insert session, wire
     // the channel, and spawn the session loop.
@@ -896,8 +682,8 @@ async fn paired_session_violation_tears_down_session_and_connection() {
     let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
-    let established = init_session.established_at();
-    sessions.lock().unwrap().insert(init_session);
+    let established = link.dial_session.established_at();
+    sessions.lock().unwrap().insert(link.dial_session);
 
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
     channels.lock().unwrap().insert(id_b.clone(), cmd_tx);
@@ -906,8 +692,8 @@ async fn paired_session_violation_tears_down_session_and_connection() {
     let task_channels = Arc::clone(&channels);
     let task_peer = id_b.clone();
     tokio::spawn(async move {
-        run_ik_session(
-            client_stream,
+        run_session(
+            link.dial_stream,
             task_peer,
             established,
             task_sessions,
@@ -917,34 +703,24 @@ async fn paired_session_violation_tears_down_session_and_connection() {
         .await;
     });
 
-    // From the PEER side, build and send the violation frame. The
-    // plaintext is a 5-byte inner header with no payload. It holds
-    // the reserved type byte 0x06 on the control stream.
-    let mut violation_plaintext = [0u8; lptr_proto::INNER_HEADER_LEN];
-    violation_plaintext[0] = 0x06;
-    violation_plaintext[1..5].copy_from_slice(&lptr_proto::CONTROL_STREAM.to_be_bytes());
-    let ciphertext = resp_session
-        .encrypt(&violation_plaintext)
-        .expect("encrypt must succeed");
-    let len = (ciphertext.len() as u16).to_be_bytes();
-    server_stream
-        .write_all(&len)
+    // From the PEER side, build and send the violation frame. The frame
+    // is a 5-byte inner header with no payload. It holds the reserved
+    // type byte 0x06 on the control stream.
+    let mut violation = [0u8; lptr_proto::INNER_HEADER_LEN];
+    violation[0] = 0x06;
+    violation[1..5].copy_from_slice(&lptr_proto::CONTROL_STREAM.to_be_bytes());
+    write_frame(&mut peer_stream, &violation)
         .await
-        .expect("write len must succeed");
-    server_stream
-        .write_all(&ciphertext)
-        .await
-        .expect("write ct must succeed");
-    server_stream.flush().await.expect("flush must succeed");
+        .expect("the write must succeed");
 
-    // Connection teardown: the peer's next read must return EOF.
-    // This is the race-free barrier: run_ik_session's cleanup
-    // (Mutex locks, no .await) runs strictly before the owned
-    // stream is dropped, so observing EOF proves cleanup already
-    // completed. No sleep needed.
+    // Connection teardown: the peer's next read must return EOF or an
+    // error. This is the race-free barrier: the cleanup of run_session
+    // (Mutex locks, no .await) runs strictly before the owned stream is
+    // dropped, so observing the closed connection proves the cleanup
+    // already completed.
     let mut eof_buf = [0u8; 1];
     let read_result =
-        tokio::time::timeout(Duration::from_secs(5), server_stream.read(&mut eof_buf)).await;
+        tokio::time::timeout(Duration::from_secs(5), peer_stream.read(&mut eof_buf)).await;
     match read_result {
         Ok(Ok(0)) => {}  // EOF: the connection closed
         Ok(Err(_)) => {} // I/O error: also acceptable (broken pipe)
@@ -952,8 +728,8 @@ async fn paired_session_violation_tears_down_session_and_connection() {
     }
 
     // Session teardown: the table and channel map must not hold
-    // the peer. These assertions are race-free because EOF above
-    // proves the session task already completed its cleanup.
+    // the peer. These assertions are race-free because the closed
+    // connection above proves the session task finished its cleanup.
     let has_session = sessions.lock().unwrap().get(&id_b).is_some();
     assert!(
         !has_session,

@@ -140,7 +140,7 @@ fn spoofed_advert_no_trust() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let forged_id = lptr_identity::DeviceId::from_public_key(&[0xAA; 32]);
+    let forged_id = lptr_identity::DeviceId::from_spki(&[0xAA; 32]);
 
     let (_fake_reg, init_err) = lptr_transport::dnssd::register(&forged_id, 19999, true)
         .expect("forged registration must succeed");
@@ -362,7 +362,7 @@ fn ghost_peers_do_not_block_real_peer() {
             let mut key = [0u8; 32];
             key[0] = 0xBB;
             key[1] = i;
-            let ghost_id = lptr_identity::DeviceId::from_public_key(&key);
+            let ghost_id = lptr_identity::DeviceId::from_spki(&key);
             let ghost_name = format!("ghost-{i}");
 
             let group_path = server.entry_group_new().await.expect("EntryGroupNew");

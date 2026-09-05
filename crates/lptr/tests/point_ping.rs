@@ -174,14 +174,20 @@ fn no_key_material_in_ping_or_paths_output() {
     let id_path = tmp.path().join("identity").join("identity.toml");
     let content = fs::read_to_string(&id_path).expect("identity file must exist");
     let table: toml::Table = content.parse().expect("valid TOML");
-    let b64 = table["private_key"].as_str().expect("private_key");
-    let secret_bytes = BASE64.decode(b64.as_bytes()).expect("base64 decode");
-
-    let mut secret_arr = [0u8; 32];
-    secret_arr.copy_from_slice(&secret_bytes);
-    let static_secret = x25519_dalek::StaticSecret::from(secret_arr);
-    let public = x25519_dalek::PublicKey::from(&static_secret);
-    let pub_bytes = public.to_bytes();
+    let secret_b64_field = table["private_key_pkcs8"]
+        .as_str()
+        .expect("private_key_pkcs8");
+    let secret_bytes = BASE64
+        .decode(secret_b64_field.as_bytes())
+        .expect("base64 decode");
+    let pub_bytes = BASE64
+        .decode(
+            table["public_key_spki"]
+                .as_str()
+                .expect("public_key_spki")
+                .as_bytes(),
+        )
+        .expect("base64 decode");
 
     let secret_hex: String = secret_bytes.iter().map(|b| format!("{b:02x}")).collect();
     let pub_hex: String = pub_bytes.iter().map(|b| format!("{b:02x}")).collect();

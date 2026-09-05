@@ -15,7 +15,7 @@ use tokio::net::TcpStream;
 /// Helper: build a DiscoveredPoint for the given address and port.
 fn make_peer(addr: IpAddr, port: u16) -> DiscoveredPoint {
     DiscoveredPoint {
-        device_id: DeviceId::from_public_key(&[42u8; 32]),
+        device_id: DeviceId::from_spki(&[42u8; 32]),
         addrs: vec![addr],
         port,
         target_capable: true,
