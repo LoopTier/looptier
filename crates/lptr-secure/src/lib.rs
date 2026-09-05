@@ -13,7 +13,8 @@ pub mod signer_key;
 pub mod verifier;
 
 pub use config::{
-    ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, client_config, server_config, server_name,
+    ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, client_config, require_alpn_v2, server_config,
+    server_name,
 };
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
@@ -171,6 +172,10 @@ pub enum SecureError {
         /// A description of the failure.
         detail: String,
     },
+
+    /// The peer did not select the application protocol of the channel.
+    #[error("application protocol check failed: the peer did not select lptr/2")]
+    AlpnMismatch,
 
     /// The handshake timed out.
     #[error("handshake timed out after {secs} seconds")]

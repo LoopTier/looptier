@@ -7,10 +7,15 @@ use std::io;
 use std::sync::Arc;
 
 use lptr_identity::{DeviceId, DeviceSigner, KeyResidency, SignError, SoftwareSigner, SpkiDer};
-use lptr_secure::config::{ALPN_V2, client_config, server_config, server_name};
+use lptr_secure::config::{ALPN_V2, client_config, require_alpn_v2, server_config, server_name};
+use lptr_secure::signer_key::certified_key;
 use lptr_secure::verifier::{
-    ClientPolicy, PairingGate, SessionMode, TrustLookup, TrustState, decide_session_mode,
+    ClientPolicy, PairingGate, PeerVerifier, SessionMode, TrustLookup, TrustState,
+    decide_session_mode,
 };
+use lptr_secure::{SecureError, crypto_provider};
+use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
+use rustls::version::TLS13;
 use rustls::{AlertDescription, ClientConfig, ProtocolVersion, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
@@ -117,6 +122,27 @@ impl DeviceSigner for BadSigner {
     }
 }
 
+/// Build a listener configuration that selects no application protocol.
+///
+/// The configuration follows the listener rules, with two changes: the
+/// protocol list is empty, and the key resolver answers every ClientHello.
+/// `rustls` then completes the handshake with no protocol selected.
+fn silent_alpn_config(server: &Party, known: Vec<Vec<u8>>) -> Arc<ServerConfig> {
+    let mut config = ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS13])
+        .expect("the version list must build")
+        .with_client_cert_verifier(PeerVerifier::server(
+            Arc::new(TestTrust { known }),
+            Arc::new(TestGate(false)),
+        ))
+        .with_cert_resolver(Arc::new(AlwaysResolvesServerRawPublicKeys::new(
+            certified_key(server.signer()),
+        )));
+    config.alpn_protocols.clear();
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    Arc::new(config)
+}
+
 /// Run one handshake and return both sides.
 async fn handshake(
     client_cfg: Arc<ClientConfig>,
@@ -173,6 +199,7 @@ async fn handshake_paired() {
         Some(ALPN_V2),
         "the dialer must see the version 2 protocol"
     );
+    require_alpn_v2(client_conn).expect("the protocol check must pass on a normal dial");
     assert_eq!(
         client_conn.protocol_version(),
         Some(ProtocolVersion::TLSv1_3),
@@ -277,6 +304,58 @@ async fn alpn_required() {
         AlertDescription::NoApplicationProtocol,
     );
     listened.expect_err("the listener must refuse the connection");
+}
+
+/// The dialer refuses a listener that selects no application protocol.
+///
+/// `rustls` requires a selection for QUIC only. Over TCP the handshake
+/// completes, so the dialer must run the check itself.
+#[tokio::test]
+async fn alpn_server_selects_none() {
+    let dialer = Party::new();
+    let listener = Party::new();
+
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+        .expect("the dialer configuration must build");
+    let server_cfg = silent_alpn_config(&listener, vec![dialer.spki.clone()]);
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move {
+        let mut stream = TlsAcceptor::from(server_cfg).accept(server_io).await?;
+        let mut buffer = [0u8; 64];
+        let read = stream.read(&mut buffer).await?;
+        Ok::<usize, io::Error>(read)
+    });
+
+    let name = server_name().expect("the fixed server name must build");
+    let dial_stream = TlsConnector::from(client_cfg)
+        .connect(name, client_io)
+        .await
+        .expect("the handshake completes without a selected protocol");
+
+    let (_, client_conn) = dial_stream.get_ref();
+    assert_eq!(
+        client_conn.alpn_protocol(),
+        None,
+        "the listener must select no protocol"
+    );
+    let error = require_alpn_v2(client_conn).expect_err("the check must refuse the connection");
+    assert!(
+        matches!(error, SecureError::AlpnMismatch),
+        "the error must name the protocol problem: {error:?}"
+    );
+
+    // The dialer drops the stream, so the listener reads no application byte.
+    drop(dial_stream);
+    let listen_error = listen
+        .await
+        .expect("the listen task must finish")
+        .expect_err("the listener must see the closed connection");
+    assert_eq!(
+        listen_error.kind(),
+        io::ErrorKind::UnexpectedEof,
+        "the listener must see the closed connection: {listen_error:?}"
+    );
 }
 
 /// An unknown key with a closed gate delivers no application byte.

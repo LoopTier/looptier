@@ -30,6 +30,23 @@ use crate::verifier::{ClientPolicy, PairingGate, PeerVerifier, TrustLookup};
 /// all, refuses the connection.
 pub const ALPN_V2: &[u8] = b"lptr/2";
 
+/// Check the application protocol that the peer selected.
+///
+/// The dialer calls this right after the handshake, before it sends any
+/// application byte. `rustls` requires a selection for QUIC only. Over TCP a
+/// listener that selects no protocol still completes the handshake. On an
+/// error the dialer drops the stream and closes the connection.
+///
+/// Call the function on the `rustls` connection of the stream. A
+/// `ClientConnection` reference reaches the state through its `Deref` chain.
+pub fn require_alpn_v2(state: &rustls::CommonState) -> Result<(), SecureError> {
+    if state.alpn_protocol() == Some(ALPN_V2) {
+        Ok(())
+    } else {
+        Err(SecureError::AlpnMismatch)
+    }
+}
+
 /// The fixed label that the dialer passes as the TLS server name.
 ///
 /// Server name indication is off, so the label never leaves the process. The
@@ -51,8 +68,8 @@ pub fn server_name() -> Result<ServerName<'static>, SecureError> {
 /// Build the TLS configuration of the dialer.
 ///
 /// The dialer presents its own raw public key and checks the key of the
-/// listener with `policy`. After the handshake the dialer must confirm that
-/// the selected application protocol is [`ALPN_V2`].
+/// listener with `policy`. After the handshake the dialer must call
+/// [`require_alpn_v2`] on the connection.
 pub fn client_config(
     signer: Arc<dyn DeviceSigner>,
     policy: ClientPolicy,
