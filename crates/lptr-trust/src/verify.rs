@@ -5,6 +5,10 @@
 //! (64 bytes) as IKM and `"LPTR-SAS-v2"` as the info string. The transport
 //! secret binds the triple to the Noise session keys so a passive observer
 //! cannot recompute it from the public handshake transcript.
+//!
+//! The TLS channel takes a second input. [`triple_from_material`] maps the 32
+//! bytes of the TLS exporter to the same three indices. The table, the
+//! decoys, and the cards do not change.
 
 use hkdf::Hkdf;
 use rand::Rng;
@@ -317,6 +321,20 @@ pub fn derive_triple(handshake_hash: &[u8; 32], transport_secret: &[u8; 32]) -> 
     okm
 }
 
+/// Map the 32 exporter bytes of a TLS session to the three SAS indices.
+///
+/// The first three bytes, each AND `0x3F`, are the indices in [0, 63].
+/// Because 256 / 64 = 4 exactly, the mapping has no bias. Both ends of one
+/// TLS 1.3 handshake export the same 32 bytes, and no observer can compute
+/// them, so both ends reach the same triple.
+pub fn triple_from_material(sas_material: &[u8; 32]) -> [u8; TRIPLE_LEN] {
+    let mut triple = [0u8; TRIPLE_LEN];
+    for (index, byte) in triple.iter_mut().zip(sas_material.iter()) {
+        *index = *byte & 0x3F;
+    }
+    triple
+}
+
 /// Generate two decoy triples that are distinct from the true triple and
 /// from each other.
 ///
@@ -393,6 +411,43 @@ mod tests {
         // changes.
         let expected: [u8; TRIPLE_LEN] = [55, 1, 3];
         assert_eq!(triple, expected, "derivation must match the frozen vector");
+    }
+
+    /// A fixed 32-byte exporter output gives the frozen triple.
+    ///
+    /// The expected value comes from the mask by hand:
+    /// `0x9A & 0x3F = 0x1A = 26`, `0x4F & 0x3F = 0x0F = 15`, and
+    /// `0xC3 & 0x3F = 0x03 = 3`.
+    #[test]
+    fn triple_from_material() {
+        let mut material = [0x5Au8; 32];
+        material[0] = 0x9A;
+        material[1] = 0x4F;
+        material[2] = 0xC3;
+
+        let triple = super::triple_from_material(&material);
+        assert_eq!(triple, [26, 15, 3], "the mask must give the frozen triple");
+        for &index in &triple {
+            assert!((index as usize) < EMOJI_COUNT, "index {index} out of range");
+        }
+
+        // Only the first three bytes decide the triple.
+        let mut tail_changed = material;
+        tail_changed[3] = 0xFF;
+        assert_eq!(
+            super::triple_from_material(&tail_changed),
+            triple,
+            "a later byte must not change the triple"
+        );
+
+        // A change in the first three bytes changes the triple.
+        let mut head_changed = material;
+        head_changed[1] ^= 0x01;
+        assert_ne!(
+            super::triple_from_material(&head_changed),
+            triple,
+            "a changed head byte must change the triple"
+        );
     }
 
     /// A different hash produces a different triple.
