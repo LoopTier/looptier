@@ -1,7 +1,11 @@
-//! Device ID: a self-certifying identifier derived from the X25519 public key.
+//! Device ID: a self-certifying identifier derived from the public key.
 //!
 //! Format: lowercase base32 (RFC 4648, no padding) of SHA-256(public key).
 //! The result is always 52 characters.
+//!
+//! Two inputs exist. [`DeviceId::from_spki`] takes the SubjectPublicKeyInfo
+//! DER of the P-256 identity key. [`DeviceId::from_public_key`] takes the raw
+//! X25519 key of the earlier channel.
 
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
@@ -16,7 +20,7 @@ pub const SHORT_LEN: usize = 12;
 /// The minimum prefix length (in characters) accepted for resolution.
 pub const MIN_PREFIX_LEN: usize = 4;
 
-/// A Device ID derived from the SHA-256 hash of an X25519 public key.
+/// A Device ID derived from the SHA-256 hash of a public key.
 ///
 /// The inner bytes are the raw SHA-256 output (32 bytes). The display form is
 /// lowercase base32, RFC 4648 alphabet, no padding, 52 characters.
@@ -26,7 +30,21 @@ pub struct DeviceId([u8; 32]);
 impl DeviceId {
     /// Derive a Device ID from the raw 32-byte X25519 public key.
     pub fn from_public_key(public_key: &[u8; 32]) -> Self {
-        let hash = Sha256::digest(public_key);
+        Self::from_hash_of(public_key)
+    }
+
+    /// Derive a Device ID from the SubjectPublicKeyInfo DER of the public key.
+    ///
+    /// The input is the whole SPKI DER, not the raw key point. For a P-256
+    /// key the input has 91 bytes. The display form, the short form, and the
+    /// prefix rules do not change.
+    pub fn from_spki(spki_der: &[u8]) -> Self {
+        Self::from_hash_of(spki_der)
+    }
+
+    /// Hash the input with SHA-256 and take the digest as the identifier.
+    fn from_hash_of(input: &[u8]) -> Self {
+        let hash = Sha256::digest(input);
         let mut bytes = [0u8; 32];
         bytes.copy_from_slice(&hash);
         Self(bytes)
@@ -202,6 +220,69 @@ mod tests {
         assert_eq!(
             full, "fmznw3bmbjrdl6yts7ucexvilyhq43umpmjg2aawzs66bzthcupa",
             "derivation must match the frozen test vector"
+        );
+    }
+
+    /// A fixed P-256 SubjectPublicKeyInfo DER gives the frozen Device ID.
+    ///
+    /// The SPKI comes from `openssl ecparam -name prime256v1 -genkey -noout`
+    /// and `openssl ec -pubout -outform DER`. An independent tool computed
+    /// the expected value:
+    ///
+    /// ```text
+    /// python3 -c 'import hashlib,base64,sys; b=bytes.fromhex(sys.argv[1]);
+    /// print(base64.b32encode(hashlib.sha256(b).digest()).decode()
+    /// .lower().rstrip("="))' <hex>
+    /// ```
+    #[test]
+    fn spki_vector() {
+        // A P-256 SubjectPublicKeyInfo: 27 header bytes and a 64-byte point.
+        let spki: [u8; 91] = [
+            0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+            0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x92,
+            0x38, 0xe3, 0x67, 0x09, 0x28, 0xa2, 0x2d, 0x7d, 0x1d, 0x8e, 0xb0, 0xa2, 0x9b, 0xdc,
+            0x32, 0xdc, 0x50, 0xc2, 0xae, 0x93, 0x16, 0x9e, 0xe0, 0x6b, 0xd1, 0x36, 0x32, 0x25,
+            0x4d, 0x78, 0x6a, 0x7a, 0x5b, 0xf0, 0x28, 0x49, 0xdc, 0x31, 0xbe, 0x3e, 0xb3, 0xc2,
+            0xac, 0x36, 0x11, 0xc9, 0xec, 0x25, 0x83, 0x51, 0x94, 0x39, 0xd0, 0xbc, 0x53, 0x9d,
+            0xde, 0x4a, 0xca, 0x35, 0xbe, 0xb7, 0x41,
+        ];
+
+        let id = DeviceId::from_spki(&spki);
+        let full = id.full();
+
+        assert_eq!(
+            full.len(),
+            FULL_LEN,
+            "full ID must be {FULL_LEN} characters"
+        );
+        assert_eq!(
+            full, "uh5iepbeytjctm6mgibwozqbrnzkzh64dblfgi5dcavzopyjivrq",
+            "the SPKI derivation must match the frozen test vector"
+        );
+        assert_eq!(
+            id.short(),
+            "uh5iepbeytjc",
+            "the short form must be the first {SHORT_LEN} characters"
+        );
+        assert_eq!(id.short().len(), SHORT_LEN);
+    }
+
+    /// The SPKI input and the raw-key input stay separate.
+    #[test]
+    fn spki_and_raw_key_inputs_differ() {
+        let raw = [0x11u8; 32];
+        let from_raw = DeviceId::from_public_key(&raw);
+        let from_spki = DeviceId::from_spki(&raw);
+        assert_eq!(
+            from_raw, from_spki,
+            "both constructors hash the bytes they receive"
+        );
+
+        let spki = [0x11u8; 91];
+        assert_ne!(
+            DeviceId::from_spki(&spki),
+            from_raw,
+            "a different input must give a different ID"
         );
     }
 
