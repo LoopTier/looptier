@@ -641,7 +641,7 @@ mod tests {
     fn make_device_id(seed: u8) -> DeviceId {
         let mut key = [0u8; 32];
         key[0] = seed;
-        DeviceId::from_public_key(&key)
+        DeviceId::from_spki(&key)
     }
 
     /// Helper: create a DiscoveredPoint with the given device ID and custom
@@ -763,7 +763,7 @@ mod tests {
             let mut key = [0u8; 32];
             key[0] = (i >> 8) as u8;
             key[1] = (i & 0xff) as u8;
-            let id = DeviceId::from_public_key(&key);
+            let id = DeviceId::from_spki(&key);
             let seen_at = base + Duration::from_millis(u64::from(i));
             cache.insert(make_point(&id, seen_at));
         }

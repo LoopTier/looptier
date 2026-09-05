@@ -88,7 +88,7 @@ pub const REGISTRATION_RETRY_BASE_SECS: u64 = 30;
 
 /// A discovered peer on the network.
 ///
-/// This struct is an unauthenticated hint. Only a completed Noise handshake
+/// This struct is an unauthenticated hint. Only a completed handshake
 /// proves the identity of the remote peer. A spoofed advertisement can produce
 /// a `DiscoveredPoint`; the caller must not treat it as trusted.
 #[derive(Debug, Clone)]

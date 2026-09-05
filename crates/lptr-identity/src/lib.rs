@@ -1,8 +1,8 @@
 //! Device identity, key storage, and Device ID derivation for LoopTier.
 //!
-//! This crate owns the X25519 key pair, the self-certifying Device ID, and the
-//! `KeyStore` trait with a file-based backend. It also owns the
-//! [`DeviceSigner`] interface that holds the P-256 identity key.
+//! This crate owns the [`DeviceSigner`] interface that holds the P-256
+//! identity key, the self-certifying Device ID, and the `KeyStore` trait with
+//! a file-based backend.
 
 pub mod device_id;
 pub mod keystore;

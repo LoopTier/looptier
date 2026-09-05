@@ -39,7 +39,7 @@ pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 /// pair handler:
 ///
 /// - The overlay path: the 30-second overlay dial
-///   (`TAILSCALE_DIAL_TIMEOUT_SECS`), the 10-second XX handshake, the
+///   (`TAILSCALE_DIAL_TIMEOUT_SECS`), the 10-second handshake, the
 ///   30-second read of the target `pair_info`, and the 120-second
 ///   pending window in which the human on the target runs
 ///   `lptr access allow`. That is 190 seconds.
@@ -353,7 +353,7 @@ mod tests {
     /// the deadline follows the bounds of the pair paths, not the dial
     /// walk budget.
     ///
-    /// The overlay path bounds are the overlay dial, the XX handshake,
+    /// The overlay path bounds are the overlay dial, the handshake,
     /// the read of the target `pair_info`, and the pending window. The
     /// local path replaces the overlay dial with the browse window plus
     /// the TCP connect timeout. The deadline must cover the longer of
@@ -388,7 +388,7 @@ mod tests {
     /// service-side wait of a simple command.
     ///
     /// `point ping` holds the longest path. It runs the dial walk, then
-    /// the XX handshake on the connected stream, then the ping probes.
+    /// the handshake on the connected stream, then the ping probes.
     /// Each probe carries its own reply timeout, and the handler waits
     /// one interval between two probes. All four bounds add up.
     /// `point paths` runs the same dial path with one probe, so the ping

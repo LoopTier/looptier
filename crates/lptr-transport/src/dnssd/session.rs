@@ -310,7 +310,7 @@ mod tests {
     fn make_device_id(seed: u8) -> DeviceId {
         let mut key = [0u8; 32];
         key[0] = seed;
-        DeviceId::from_public_key(&key)
+        DeviceId::from_spki(&key)
     }
 
     /// Helper: build a discovered point for the given device.

@@ -578,15 +578,20 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     let short_id = device_id.short();
     let display_name = daemon.identity().display_name().to_string();
 
-    let local_secret: Arc<Zeroizing<[u8; 32]>> =
-        Arc::new(Zeroizing::new(*daemon.identity().secret_key_bytes()));
-
-    let gate: Arc<dyn lptr_secure::XxGate> = Arc::new(lptr_daemon::TrustXxGate::new(Arc::clone(
-        daemon.pairing_manager(),
-    )));
-    let known_keys: Arc<dyn lptr_secure::KnownKeys> = Arc::new(lptr_daemon::TrustKnownKeys::new(
-        Arc::clone(daemon.trust_store()),
+    // The listener policy: the trust store answers for a paired peer, and
+    // the pairing gate answers for an unknown key.
+    let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
+        Arc::clone(daemon.pairing_manager()),
     ));
+    let trust_lookup: Arc<dyn lptr_secure::TrustLookup> = Arc::new(
+        lptr_daemon::TrustPeerLookup::new(Arc::clone(daemon.trust_store())),
+    );
+    let server_config = lptr_secure::server_config(
+        daemon.identity().signer(),
+        Arc::clone(&trust_lookup),
+        Arc::clone(&gate),
+    )
+    .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
 
     // Service log lines are English operator diagnostics, not catalog
     // output. Use plain format strings.
@@ -611,9 +616,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // started by `network add` can use them.
         daemon.set_handshake_materials(
             port,
-            **local_secret,
+            Arc::clone(&server_config),
+            Arc::clone(&trust_lookup),
             Arc::clone(&gate),
-            Arc::clone(&known_keys),
         );
 
         use tokio::signal::unix::{SignalKind, signal};
@@ -690,10 +695,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                 }
                 result = listener.accept() => {
                     match result {
-                        Ok((mut stream, _addr, guard)) => {
+                        Ok((stream, _addr, guard)) => {
+                            let config = Arc::clone(&server_config);
+                            let trust_lookup = Arc::clone(&trust_lookup);
                             let gate = Arc::clone(&gate);
-                            let known = Arc::clone(&known_keys);
-                            let secret = Arc::clone(&local_secret);
                             let counter = Arc::clone(&reject_count);
                             let mgr = Arc::clone(daemon.pairing_manager());
                             let sessions = Arc::clone(daemon.sessions());
@@ -701,19 +706,28 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             let trust = Arc::clone(daemon.trust_store());
                             let registry = Arc::clone(daemon.decision_registry());
                             let svc_name = display_name.clone();
-                            let svc_pub = *daemon.identity().public_key_bytes();
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
-                                let result = lptr_secure::session::handle_inbound(
-                                    &mut stream,
-                                    &secret,
+                                let result = lptr_secure::accept(
+                                    stream,
+                                    config,
+                                    trust_lookup.as_ref(),
                                     gate.as_ref(),
-                                    known.as_ref(),
                                 ).await;
 
-                                match result {
-                                    Ok(lptr_secure::session::InboundResult::Xx(boxed_xx)) => {
-                                        let xx = *boxed_xx;
+                                let (mut stream, outcome) = match result {
+                                    Ok(pair) => pair,
+                                    Err(e) => {
+                                        lptr_daemon::log_handshake_refusal(&e);
+                                        counter.fetch_add(1, Ordering::Relaxed);
+                                        drop(guard);
+                                        return;
+                                    }
+                                };
+                                let peer_id = outcome.peer_device_id().clone();
+
+                                match outcome.mode() {
+                                    lptr_secure::SessionMode::PairingOnly => {
                                         // Safety timeout covers the pending
                                         // window plus the verification window
                                         // plus a margin. The internal timeouts
@@ -787,9 +801,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             safety_dur,
                                             lptr_trust::wire::run_responder(
                                                 &mut stream,
-                                                xx,
+                                                outcome,
                                                 &svc_name,
-                                                &svc_pub,
                                                 &mgr,
                                                 decision_fut,
                                                 decide_fn,
@@ -820,6 +833,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         match resp {
                                             Ok(Ok(_res)) => {}
                                             Ok(Err(e)) => {
+                                                lptr_daemon::log_pairing_refusal(&e);
                                                 eprintln!("pairing responder: {e}");
                                             }
                                             Err(_) => {
@@ -827,8 +841,12 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             }
                                         }
                                     }
-                                    Ok(lptr_secure::session::InboundResult::Ik(session)) => {
-                                        let peer_id = session.peer().clone();
+                                    lptr_secure::SessionMode::Paired => {
+                                        let session = lptr_secure::session::Session::new(
+                                            peer_id.clone(),
+                                            lptr_secure::SessionMode::Paired,
+                                            false,
+                                        );
                                         let established = session.established_at();
 
                                         // Update the trust store last-seen time.
@@ -837,7 +855,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         }
 
                                         if let Ok(mut st) = sessions.lock() {
-                                            st.insert(*session);
+                                            st.insert(session);
                                         }
 
                                         // Release the pre-handshake permit
@@ -856,7 +874,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         // Run the shared session task that handles
                                         // the mux read loop, control PINGs, and
                                         // deregisters on close.
-                                        lptr_daemon::run_ik_session(
+                                        lptr_daemon::run_session(
                                             stream,
                                             peer_id,
                                             established,
@@ -869,9 +887,6 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         // The task cleaned up; skip the
                                         // manual stream/guard drop below.
                                         return;
-                                    }
-                                    Err(_) => {
-                                        counter.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
 
@@ -904,8 +919,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             ch.clear();
         }
         if let Ok(mut st) = daemon.sessions().lock() {
-            // Clearing the table drops all Session objects, which drops
-            // their Noise transport state (zeroizes the key material).
+            // Clearing the table drops every session record. The session
+            // tasks then see the missing entry and close their streams, so
+            // the TLS state of each connection goes with them.
             *st = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
         }
 

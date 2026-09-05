@@ -1,27 +1,17 @@
 //! SAS emoji verification: derivation, decoy generation, and card shuffle.
 //!
-//! The emoji table is the Matrix SAS table (64 entries, Apache-2.0). The
-//! derivation uses HKDF-SHA256 with `handshake_hash || transport_secret`
-//! (64 bytes) as IKM and `"LPTR-SAS-v2"` as the info string. The transport
-//! secret binds the triple to the Noise session keys so a passive observer
-//! cannot recompute it from the public handshake transcript.
-//!
-//! The TLS channel takes a second input. [`triple_from_material`] maps the 32
-//! bytes of the TLS exporter to the same three indices. The table, the
-//! decoys, and the cards do not change.
+//! The emoji table is the Matrix SAS table (64 entries, Apache-2.0).
+//! [`triple_from_material`] maps the 32 bytes of the TLS exporter to three
+//! indices. Both ends of one handshake export the same bytes, and no observer
+//! can compute them.
 
-use hkdf::Hkdf;
 use rand::Rng;
-use sha2::Sha256;
 
 /// The number of emoji in the SAS table.
 pub const EMOJI_COUNT: usize = 64;
 
 /// The number of symbols in a verification triple.
 pub const TRIPLE_LEN: usize = 3;
-
-/// The HKDF info string for SAS derivation (v2: includes transport secret).
-const SAS_INFO: &[u8] = b"LPTR-SAS-v2";
 
 /// The number of verification cards (1 true + 2 decoys).
 pub const CARD_COUNT: usize = 3;
@@ -298,29 +288,6 @@ pub static EMOJI_TABLE: [EmojiEntry; EMOJI_COUNT] = [
     },
 ];
 
-/// Derive the three SAS indices from a handshake hash and transport secret.
-///
-/// Uses HKDF-SHA256 with no salt, `handshake_hash || transport_secret`
-/// (64 bytes) as IKM, and `"LPTR-SAS-v2"` as the info string. Takes the
-/// first 3 output bytes; each byte AND 0x3F yields an index in [0, 63].
-/// Because 256 / 64 = 4 exactly, the mapping has no bias. Mixing the
-/// transport secret means a passive observer of the public handshake
-/// cannot recompute the triple.
-pub fn derive_triple(handshake_hash: &[u8; 32], transport_secret: &[u8; 32]) -> [u8; TRIPLE_LEN] {
-    let mut ikm = [0u8; 64];
-    ikm[..32].copy_from_slice(handshake_hash);
-    ikm[32..].copy_from_slice(transport_secret);
-    let hk = Hkdf::<Sha256>::new(None, &ikm);
-    let mut okm = [0u8; TRIPLE_LEN];
-    // expand never fails when okm length <= 255 * hash length.
-    hk.expand(SAS_INFO, &mut okm)
-        .expect("HKDF expand must succeed for 3 bytes");
-    for byte in &mut okm {
-        *byte &= 0x3F;
-    }
-    okm
-}
-
 /// Map the 32 exporter bytes of a TLS session to the three SAS indices.
 ///
 /// The first three bytes, each AND `0x3F`, are the indices in [0, 63].
@@ -391,28 +358,6 @@ pub fn build_cards(true_triple: [u8; TRIPLE_LEN]) -> ([[u8; TRIPLE_LEN]; CARD_CO
 mod tests {
     use super::*;
 
-    /// A fixed (hash, transport_secret) pair always produces the same
-    /// triple, and the result matches the frozen literal vector.
-    #[test]
-    fn derivation_vector() {
-        let hash = [0xABu8; 32];
-        let ts = [0xCDu8; 32];
-        let triple = derive_triple(&hash, &ts);
-        // All three indices must be in [0, 63].
-        for &idx in &triple {
-            assert!((idx as usize) < EMOJI_COUNT, "index {idx} out of range");
-        }
-        // Deterministic: same inputs produce the same triple.
-        let triple2 = derive_triple(&hash, &ts);
-        assert_eq!(triple, triple2, "derivation must be deterministic");
-
-        // Frozen expected value (v2 construction: IKM = hash || ts,
-        // info = "LPTR-SAS-v2"). Recompute only when the construction
-        // changes.
-        let expected: [u8; TRIPLE_LEN] = [55, 1, 3];
-        assert_eq!(triple, expected, "derivation must match the frozen vector");
-    }
-
     /// A fixed 32-byte exporter output gives the frozen triple.
     ///
     /// The expected value comes from the mask by hand:
@@ -447,35 +392,6 @@ mod tests {
             super::triple_from_material(&head_changed),
             triple,
             "a changed head byte must change the triple"
-        );
-    }
-
-    /// A different hash produces a different triple.
-    #[test]
-    fn different_hash_different_triple() {
-        let ts = [0x00u8; 32];
-        let hash_a = [0xABu8; 32];
-        let hash_b = [0xCDu8; 32];
-        let triple_a = derive_triple(&hash_a, &ts);
-        let triple_b = derive_triple(&hash_b, &ts);
-        assert_ne!(
-            triple_a, triple_b,
-            "different hashes must produce different triples"
-        );
-    }
-
-    /// A different transport secret produces a different triple, even when
-    /// the handshake hash is the same.
-    #[test]
-    fn different_transport_secret_different_triple() {
-        let hash = [0xABu8; 32];
-        let ts_a = [0x00u8; 32];
-        let ts_b = [0xFFu8; 32];
-        let triple_a = derive_triple(&hash, &ts_a);
-        let triple_b = derive_triple(&hash, &ts_b);
-        assert_ne!(
-            triple_a, triple_b,
-            "different transport secrets must produce different triples"
         );
     }
 
@@ -549,38 +465,20 @@ mod tests {
 
     /// Repeated symbols in a triple are valid (not de-duplicated).
     ///
-    /// We search for a (hash, transport_secret) pair whose HKDF output
-    /// has repeated indices after masking. When found, we verify the raw
-    /// OKM bytes: the triple must equal the masked bytes, not a
-    /// de-duplicated set.
+    /// The mask takes the first three bytes as they are. Two equal bytes
+    /// give two equal symbols.
     #[test]
     fn repeated_symbols_valid() {
-        let ts = [0x00u8; 32];
-        // Search for a hash that produces at least two equal indices.
-        let mut found = false;
-        for seed in 0u8..=255 {
-            let hash = [seed; 32];
-            let triple = derive_triple(&hash, &ts);
-            if triple[0] == triple[1] || triple[1] == triple[2] || triple[0] == triple[2] {
-                // Verify the triple matches the raw masked HKDF output.
-                let mut ikm = [0u8; 64];
-                ikm[..32].copy_from_slice(&hash);
-                ikm[32..].copy_from_slice(&ts);
-                let hk = hkdf::Hkdf::<sha2::Sha256>::new(None, &ikm);
-                let mut okm = [0u8; TRIPLE_LEN];
-                hk.expand(b"LPTR-SAS-v2", &mut okm).unwrap();
-                for b in &mut okm {
-                    *b &= 0x3F;
-                }
-                assert_eq!(
-                    triple, okm,
-                    "triple must equal raw masked bytes (no de-duplication)"
-                );
-                found = true;
-                break;
-            }
-        }
-        assert!(found, "must find a hash that produces repeated indices");
+        let mut material = [0x11u8; 32];
+        material[0] = 0x45;
+        material[1] = 0x85;
+        material[2] = 0x07;
+        let triple = super::triple_from_material(&material);
+        assert_eq!(
+            triple,
+            [5, 5, 7],
+            "the mask must keep a repeated symbol in place"
+        );
     }
 
     /// Decoys are distinct and the true card position is roughly uniform.

@@ -327,8 +327,8 @@ pub const ERR_WRONG_PICK: &str = "wrong_pick";
 pub const ERR_VERIFICATION_TIMEOUT: &str = "verification_timeout";
 /// Error code: the peer binding check failed.
 pub const ERR_PEER_BINDING_MISMATCH: &str = "peer_binding_mismatch";
-/// Error code: the peer rejected the IK handshake.
-pub const ERR_PEER_REJECTED_IK: &str = "peer_rejected_ik";
+/// Error code: the listener refused the connection of this device.
+pub const ERR_PEER_REJECTED: &str = "peer_rejected";
 /// Error code: no target found in the discovery result.
 pub const ERR_TARGET_NOT_FOUND: &str = "target_not_found";
 /// Error code: envelope version mismatch.

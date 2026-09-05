@@ -422,7 +422,7 @@ mod tests {
         drop(listener);
 
         let peer = DiscoveredPoint {
-            device_id: DeviceId::from_public_key(&[0u8; 32]),
+            device_id: DeviceId::from_spki(&[0u8; 32]),
             addrs: vec![addr.ip()],
             port: addr.port(),
             target_capable: true,
@@ -450,7 +450,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let peer = DiscoveredPoint {
-            device_id: DeviceId::from_public_key(&[1u8; 32]),
+            device_id: DeviceId::from_spki(&[1u8; 32]),
             addrs: vec![addr.ip()],
             port: addr.port(),
             target_capable: true,
@@ -506,7 +506,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let peer = DiscoveredPoint {
-            device_id: DeviceId::from_public_key(&[2u8; 32]),
+            device_id: DeviceId::from_spki(&[2u8; 32]),
             addrs: vec![addr.ip()],
             port: addr.port(),
             target_capable: true,

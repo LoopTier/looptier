@@ -1,11 +1,8 @@
 //! Device ID: a self-certifying identifier derived from the public key.
 //!
-//! Format: lowercase base32 (RFC 4648, no padding) of SHA-256(public key).
-//! The result is always 52 characters.
-//!
-//! Two inputs exist. [`DeviceId::from_spki`] takes the SubjectPublicKeyInfo
-//! DER of the P-256 identity key. [`DeviceId::from_public_key`] takes the raw
-//! X25519 key of the earlier channel.
+//! Format: lowercase base32 (RFC 4648, no padding) of SHA-256 over the
+//! SubjectPublicKeyInfo DER of the public key. The result is always 52
+//! characters.
 
 use data_encoding::BASE32_NOPAD;
 use sha2::{Digest, Sha256};
@@ -28,11 +25,6 @@ pub const MIN_PREFIX_LEN: usize = 4;
 pub struct DeviceId([u8; 32]);
 
 impl DeviceId {
-    /// Derive a Device ID from the raw 32-byte X25519 public key.
-    pub fn from_public_key(public_key: &[u8; 32]) -> Self {
-        Self::from_hash_of(public_key)
-    }
-
     /// Derive a Device ID from the SubjectPublicKeyInfo DER of the public key.
     ///
     /// The input is the whole SPKI DER, not the raw key point. For a P-256
@@ -53,7 +45,7 @@ impl DeviceId {
     /// Build a Device ID from raw SHA-256 hash bytes.
     ///
     /// This constructor is for tests that need a Device ID with a chosen hash.
-    /// Production code must use [`from_public_key`](Self::from_public_key).
+    /// Production code must use [`from_spki`](Self::from_spki).
     #[cfg(test)]
     pub(crate) fn from_hash_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -193,36 +185,6 @@ pub enum PrefixError {
 mod tests {
     use super::*;
 
-    /// A fixed public key always produces the same 52-character Device ID.
-    #[test]
-    fn derivation_vector() {
-        let public_key: [u8; 32] = [
-            0x66, 0x68, 0x7a, 0xad, 0xf8, 0x62, 0xbd, 0x77, 0x6c, 0x8f, 0xc1, 0x8b, 0x8e, 0x9f,
-            0x8e, 0x20, 0x08, 0x97, 0x14, 0x85, 0x6e, 0xe2, 0x33, 0xb3, 0x90, 0x2a, 0x59, 0x1d,
-            0x0d, 0x5f, 0x29, 0x25,
-        ];
-        let id = DeviceId::from_public_key(&public_key);
-        let full = id.full();
-
-        assert_eq!(
-            full.len(),
-            FULL_LEN,
-            "full ID must be {FULL_LEN} characters"
-        );
-        assert_eq!(full, full.to_ascii_lowercase(), "must be lowercase");
-        assert!(!full.contains('='), "must have no padding");
-
-        // Deterministic: the same key always gives the same ID.
-        let id2 = DeviceId::from_public_key(&public_key);
-        assert_eq!(id, id2, "same key must produce the same ID");
-
-        // Frozen expected value (computed once, pasted as a literal).
-        assert_eq!(
-            full, "fmznw3bmbjrdl6yts7ucexvilyhq43umpmjg2aawzs66bzthcupa",
-            "derivation must match the frozen test vector"
-        );
-    }
-
     /// A fixed P-256 SubjectPublicKeyInfo DER gives the frozen Device ID.
     ///
     /// The SPKI comes from `openssl ecparam -name prime256v1 -genkey -noout`
@@ -267,30 +229,11 @@ mod tests {
         assert_eq!(id.short().len(), SHORT_LEN);
     }
 
-    /// The SPKI input and the raw-key input stay separate.
-    #[test]
-    fn spki_and_raw_key_inputs_differ() {
-        let raw = [0x11u8; 32];
-        let from_raw = DeviceId::from_public_key(&raw);
-        let from_spki = DeviceId::from_spki(&raw);
-        assert_eq!(
-            from_raw, from_spki,
-            "both constructors hash the bytes they receive"
-        );
-
-        let spki = [0x11u8; 91];
-        assert_ne!(
-            DeviceId::from_spki(&spki),
-            from_raw,
-            "a different input must give a different ID"
-        );
-    }
-
     /// Short form is the first 12 characters.
     #[test]
     fn short_form() {
         let public_key = [0u8; 32];
-        let id = DeviceId::from_public_key(&public_key);
+        let id = DeviceId::from_spki(&public_key);
         let full = id.full();
         let short = id.short();
         assert_eq!(short.len(), SHORT_LEN);
@@ -302,8 +245,8 @@ mod tests {
     fn prefix_resolution() {
         let key_a = [0u8; 32];
         let key_b = [1u8; 32];
-        let id_a = DeviceId::from_public_key(&key_a);
-        let id_b = DeviceId::from_public_key(&key_b);
+        let id_a = DeviceId::from_spki(&key_a);
+        let id_b = DeviceId::from_spki(&key_b);
         let known = vec![id_a.clone(), id_b.clone()];
 
         // A unique prefix of 12 chars resolves to the correct index.

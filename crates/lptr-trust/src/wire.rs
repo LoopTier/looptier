@@ -1,17 +1,23 @@
-//! Pairing stream wire protocol: CBOR message exchange over the encrypted
-//! pairing-only session.
+//! Pairing stream wire protocol: CBOR message exchange over the pairing-only
+//! session.
 //!
 //! The pairing stream carries CBOR messages between two ends during a
 //! pairing flow. Each message is a DATA frame on the pairing stream. The
 //! stream is opened by the initiator (requester) with purpose `"pairing"`.
+//! The TLS stream under the frames carries the encryption.
+//!
+//! The frames use the one codec of protocol version 2
+//! ([`lptr_secure::session::write_frame`]): a big-endian `u16` length, the
+//! inner header, and the body.
 
 use crate::TrustError;
 use crate::pairing::{Direction, PairingManager, VERIFICATION_WINDOW_SECS};
 use crate::verify;
 use lptr_identity::DeviceId;
-use lptr_secure::XxOutcome;
+use lptr_secure::HandshakeOutcome;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::Session;
+use lptr_secure::verifier::SessionMode;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
@@ -22,7 +28,7 @@ const CBOR_RECURSION_LIMIT: usize = 4;
 // Cancel-safe frame reader
 // ---------------------------------------------------------------------------
 
-/// A cancel-safe encrypted frame reader.
+/// A cancel-safe frame reader.
 ///
 /// `read_exact` inside a `tokio::select!` arm is NOT cancel-safe: when
 /// another arm wins, the partially filled buffer is dropped and the
@@ -35,30 +41,30 @@ const CBOR_RECURSION_LIMIT: usize = 4;
 /// in `self` and the next `read_event` call picks up from the same
 /// byte offset.
 struct FrameReader {
-    /// The 4-byte length prefix being read. `len_pos` tracks how many
+    /// The 2-byte length prefix being read. `len_pos` tracks how many
     /// bytes have been filled.
-    len_buf: [u8; 4],
+    len_buf: [u8; lptr_proto::FRAME_LEN_SIZE],
     len_pos: usize,
-    /// The ciphertext body being read. `None` when the length prefix
-    /// has not been fully read yet. `ct_pos` tracks progress.
-    ct_buf: Option<Vec<u8>>,
-    ct_pos: usize,
+    /// The frame body being read. `None` when the length prefix has not
+    /// been fully read yet. `body_pos` tracks progress.
+    body_buf: Option<Vec<u8>>,
+    body_pos: usize,
 }
 
 impl FrameReader {
     /// Create a new reader with an empty buffer.
     fn new() -> Self {
         Self {
-            len_buf: [0u8; 4],
+            len_buf: [0u8; lptr_proto::FRAME_LEN_SIZE],
             len_pos: 0,
-            ct_buf: None,
-            ct_pos: 0,
+            body_buf: None,
+            body_pos: 0,
         }
     }
 
-    /// Read one encrypted frame from the stream, decrypt it, and
-    /// process it through the mux. Cancel-safe: partial progress is
-    /// retained across cancellations.
+    /// Read one frame from the stream and process it through the mux.
+    ///
+    /// Cancel-safe: partial progress is retained across cancellations.
     async fn read_event<S>(
         &mut self,
         stream: &mut S,
@@ -69,8 +75,8 @@ impl FrameReader {
     {
         use tokio::io::AsyncReadExt;
 
-        // Phase 1: read the 4-byte length prefix.
-        while self.len_pos < 4 {
+        // Phase 1: read the length prefix.
+        while self.len_pos < self.len_buf.len() {
             let n = stream
                 .read(&mut self.len_buf[self.len_pos..])
                 .await
@@ -84,47 +90,43 @@ impl FrameReader {
             self.len_pos += n;
         }
 
-        // Phase 2: allocate the ciphertext buffer once.
-        if self.ct_buf.is_none() {
-            let ct_len = u32::from_be_bytes(self.len_buf) as usize;
-            if ct_len > lptr_proto::MAX_NOISE_MSG {
+        // Phase 2: allocate the body buffer once.
+        if self.body_buf.is_none() {
+            let len = lptr_proto::decode_frame_len(&self.len_buf) as usize;
+            if len == 0 || len > lptr_proto::MAX_PLAINTEXT {
                 return Err(TrustError::Io {
-                    context: "frame too large".to_string(),
-                    source: std::io::Error::other("frame too large"),
+                    context: "frame length out of range".to_string(),
+                    source: std::io::Error::other("bad frame length"),
                 });
             }
-            self.ct_buf = Some(vec![0u8; ct_len]);
-            self.ct_pos = 0;
+            self.body_buf = Some(vec![0u8; len]);
+            self.body_pos = 0;
         }
 
-        // Phase 3: read the ciphertext body.
-        let ct = self.ct_buf.as_mut().unwrap();
-        while self.ct_pos < ct.len() {
+        // Phase 3: read the frame body.
+        let body = self.body_buf.as_mut().expect("phase 2 filled the buffer");
+        while self.body_pos < body.len() {
             let n = stream
-                .read(&mut ct[self.ct_pos..])
+                .read(&mut body[self.body_pos..])
                 .await
-                .map_err(io_err("read frame ct"))?;
+                .map_err(io_err("read frame body"))?;
             if n == 0 {
                 return Err(TrustError::Io {
-                    context: "read frame ct: EOF".to_string(),
+                    context: "read frame body: EOF".to_string(),
                     source: std::io::Error::other("unexpected eof"),
                 });
             }
-            self.ct_pos += n;
+            self.body_pos += n;
         }
 
-        // Phase 4: decrypt and process. Reset state for the next frame.
-        let ct_owned = self.ct_buf.take().unwrap();
+        // Phase 4: process the frame. Reset the state for the next one.
+        let frame = self.body_buf.take().expect("phase 2 filled the buffer");
         self.len_pos = 0;
-        self.ct_pos = 0;
+        self.body_pos = 0;
 
-        let pt = session.decrypt(&ct_owned).map_err(|e| TrustError::Io {
-            context: format!("decrypt: {e}"),
-            source: std::io::Error::other(e.to_string()),
-        })?;
         session
             .mux_mut()
-            .process_frame(&pt)
+            .process_frame(&frame)
             .map_err(|e| TrustError::Io {
                 context: format!("mux: {e}"),
                 source: std::io::Error::other(e.to_string()),
@@ -193,33 +195,23 @@ pub fn decode_msg(data: &[u8]) -> Result<PairingMsg, TrustError> {
 }
 
 // ---------------------------------------------------------------------------
-// Session-level encrypt/decrypt helpers
+// Frame helpers on the TLS stream
 // ---------------------------------------------------------------------------
 
-/// Encrypt a mux frame and write it to the stream, prefixed with a u32 BE
-/// length.
-async fn send_frame<S>(
-    stream: &mut S,
-    session: &mut Session,
-    frame: &[u8],
-) -> Result<(), TrustError>
+/// Write one mux frame to the stream.
+async fn send_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), TrustError>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::AsyncWriteExt;
-    let ct = session.encrypt(frame).map_err(|e| TrustError::Io {
-        context: format!("encrypt: {e}"),
-        source: std::io::Error::other(e.to_string()),
-    })?;
-    let len = (ct.len() as u32).to_be_bytes();
-    stream.write_all(&len).await.map_err(io_err("write len"))?;
-    stream.write_all(&ct).await.map_err(io_err("write ct"))?;
-    stream.flush().await.map_err(io_err("flush"))?;
-    Ok(())
+    lptr_secure::session::write_frame(stream, frame)
+        .await
+        .map_err(|e| TrustError::Io {
+            context: format!("write frame: {e}"),
+            source: std::io::Error::other(e.to_string()),
+        })
 }
 
-/// Read one encrypted frame from the stream, decrypt it, and process it
-/// through the mux.
+/// Read one frame from the stream and process it through the mux.
 async fn recv_event<S>(
     stream: &mut S,
     session: &mut Session,
@@ -227,38 +219,22 @@ async fn recv_event<S>(
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    use tokio::io::AsyncReadExt;
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
+    let frame = lptr_secure::session::read_frame(stream)
         .await
-        .map_err(io_err("read frame len"))?;
-    let ct_len = u32::from_be_bytes(len_buf) as usize;
-    if ct_len > lptr_proto::MAX_NOISE_MSG {
-        return Err(TrustError::Io {
-            context: "frame too large".to_string(),
-            source: std::io::Error::other("frame too large"),
-        });
-    }
-    let mut ct = vec![0u8; ct_len];
-    stream
-        .read_exact(&mut ct)
-        .await
-        .map_err(io_err("read frame ct"))?;
-    let pt = session.decrypt(&ct).map_err(|e| TrustError::Io {
-        context: format!("decrypt: {e}"),
-        source: std::io::Error::other(e.to_string()),
-    })?;
+        .map_err(|e| TrustError::Io {
+            context: format!("read frame: {e}"),
+            source: std::io::Error::other(e.to_string()),
+        })?;
     session
         .mux_mut()
-        .process_frame(&pt)
+        .process_frame(&frame)
         .map_err(|e| TrustError::Io {
             context: format!("mux: {e}"),
             source: std::io::Error::other(e.to_string()),
         })
 }
 
-/// Build a DATA frame with a pairing message, encrypt it, and send it.
+/// Build a DATA frame with a pairing message and send it.
 async fn send_pairing_msg<S>(
     stream: &mut S,
     session: &mut Session,
@@ -276,11 +252,11 @@ where
             context: format!("build data frame: {e}"),
             source: std::io::Error::other(e.to_string()),
         })?;
-    send_frame(stream, session, &frame).await
+    send_frame(stream, &frame).await
 }
 
 /// Per-read timeout for individual reads inside the pairing stream.
-/// Prevents a silent-after-XX peer from holding the slot indefinitely.
+/// Prevents a silent peer from holding the slot indefinitely.
 ///
 /// The initiator applies this bound to the first read of the flow: the
 /// `pair_info` message from the target. The client uses the value to
@@ -403,11 +379,11 @@ pub struct ResponderResult {
     pub cancelled_by_requester: bool,
 }
 
-/// Run the responder (target) side of the pairing flow on an XX session.
+/// Run the responder (target) side of the pairing flow.
 ///
-/// This function runs after the XX handshake completes on the inbound side.
+/// This function runs after the handshake completes on the inbound side.
 /// It:
-/// 1. Creates a pairing-only Session from the XX transport state.
+/// 1. Creates a pairing-only session for the peer of the handshake.
 /// 2. Waits for the initiator to open the pairing stream and send pair_info.
 /// 3. Sends its own pair_info.
 /// 4. Creates the inbound pending request in the PairingManager.
@@ -434,9 +410,8 @@ pub struct ResponderResult {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder<S, Dec, Fut>(
     stream: &mut S,
-    xx: XxOutcome,
+    outcome: HandshakeOutcome,
     local_display_name: &str,
-    local_public_key: &[u8; 32],
     manager: &Arc<Mutex<PairingManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
@@ -447,10 +422,10 @@ where
     Dec: std::future::Future<Output = ResponderDecision>,
     Fut: std::future::Future<Output = Option<usize>>,
 {
-    let peer_id = xx.outcome.remote_device_id();
+    let peer_id = outcome.peer_device_id().clone();
 
-    // Create a pairing-only session from the XX transport.
-    let mut session = Session::new_pairing(peer_id.clone(), xx.transport, false);
+    // The session carries at most the pairing stream.
+    let mut session = Session::new(peer_id.clone(), SessionMode::PairingOnly, false);
 
     // The pairing stream ID is set by the first StreamOpened event.
     let mut pairing_sid: Option<u32> = None;
@@ -489,7 +464,7 @@ where
             context: "lock pairing manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
-        mgr.create_inbound(&peer_id, xx.outcome.clone(), &peer_name)?
+        mgr.create_inbound(&peer_id, outcome.clone(), &peer_name)?
     };
 
     // Notify the caller so it can register the rendezvous channels.
@@ -790,12 +765,7 @@ where
                                     context: "lock pairing manager".to_string(),
                                     source: std::io::Error::other("poisoned"),
                                 })?;
-                                mgr.complete_pairing(
-                                    &request_id,
-                                    Direction::Inbound,
-                                    local_public_key,
-                                    local_display_name,
-                                )?;
+                                mgr.complete_pairing(&request_id, Direction::Inbound)?;
                                 Ok(ResponderResult {
                                     request_id,
                                     paired: true,
@@ -905,11 +875,11 @@ pub struct InitiatorResult {
     pub triple: Option<[u8; verify::TRIPLE_LEN]>,
 }
 
-/// Run the initiator (requester) side of the pairing flow on an XX session.
+/// Run the initiator (requester) side of the pairing flow.
 ///
-/// This function runs after the XX handshake completes on the outbound side.
+/// This function runs after the handshake completes on the outbound side.
 /// It:
-/// 1. Creates a pairing-only Session from the XX transport state.
+/// 1. Creates a pairing-only session for the peer of the handshake.
 /// 2. Opens the pairing stream and sends pair_info.
 /// 3. Receives the target's pair_info.
 /// 4. Creates the outbound pending request in the PairingManager.
@@ -927,10 +897,9 @@ pub struct InitiatorResult {
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator<S>(
     stream: &mut S,
-    xx: XxOutcome,
+    outcome: HandshakeOutcome,
     target: &DeviceId,
     local_display_name: &str,
-    local_public_key: &[u8; 32],
     manager: &Arc<Mutex<PairingManager>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
@@ -939,10 +908,10 @@ pub async fn run_initiator<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let peer_id = xx.outcome.remote_device_id();
+    let peer_id = outcome.peer_device_id().clone();
 
-    // Create a pairing-only session from the XX transport.
-    let mut session = Session::new_pairing(peer_id.clone(), xx.transport, true);
+    // The session carries at most the pairing stream.
+    let mut session = Session::new(peer_id.clone(), SessionMode::PairingOnly, true);
 
     // Open the pairing stream.
     let pairing_stream_id = session
@@ -959,7 +928,7 @@ where
             context: format!("build open stream: {e}"),
             source: std::io::Error::other(e.to_string()),
         })?;
-    send_frame(stream, &mut session, &open_frame).await?;
+    send_frame(stream, &open_frame).await?;
 
     // Send pair_info.
     send_pairing_msg(
@@ -1003,7 +972,7 @@ where
             context: "lock pairing manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
-        let id = mgr.create_outbound(target, xx.outcome.clone())?;
+        let id = mgr.create_outbound(target, outcome.clone())?;
         mgr.set_outbound_name(&peer_name);
         id
     };
@@ -1192,12 +1161,7 @@ where
                             context: "lock pairing manager".to_string(),
                             source: std::io::Error::other("poisoned"),
                         })?;
-                        mgr.complete_pairing(
-                            &request_id,
-                            Direction::Outbound,
-                            local_public_key,
-                            local_display_name,
-                        )?;
+                        mgr.complete_pairing(&request_id, Direction::Outbound)?;
                     }
 
                     // Send PairAck so the target can write trust.

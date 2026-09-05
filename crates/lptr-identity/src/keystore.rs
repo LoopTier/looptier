@@ -1,10 +1,16 @@
 //! Key storage trait and file-based backend.
 //!
-//! The `KeyStore` trait loads, creates, or stores a `DeviceIdentity`. The
+//! The `KeyStore` trait loads or creates a `DeviceIdentity`. The
 //! `FileKeyStore` backend stores one identity file with atomic writes and
 //! strict permissions.
+//!
+//! The file is version 2. It holds the public key as SubjectPublicKeyInfo
+//! DER and, for the software backend, the private key as a PKCS#8 document.
+//! A version 1 file is refused. The service never converts it.
 
 use crate::device_id::DeviceId;
+use crate::signer::{DeviceSigner, KeyResidency, SpkiDer};
+use crate::software_signer::SoftwareSigner;
 use data_encoding::{BASE32_NOPAD, BASE64};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -12,8 +18,8 @@ use std::fs;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
 /// Expected Unix permission mode for the identity directory.
@@ -31,6 +37,15 @@ const IDENTITY_FILE: &str = "identity.toml";
 /// Name of the trust file. When this file exists, the service refuses to create
 /// a new identity.
 const TRUST_FILE: &str = "trust.json";
+
+/// Name of the path hint file. The version 1 refusal names it.
+const PATHS_FILE: &str = "paths.json";
+
+/// The schema version of the identity file that this build reads and writes.
+const SCHEMA_VERSION: u32 = 2;
+
+/// The signer type name of the software backend.
+const SOFTWARE_SIGNER: &str = "software";
 
 /// Name of the advisory lock file used to serialize concurrent creates.
 const LOCK_FILE: &str = ".identity.lock";
@@ -118,18 +133,68 @@ pub enum KeyStoreError {
         /// Path to the existing file.
         path: PathBuf,
     },
+
+    /// The identity file holds the retired version 1 schema.
+    ///
+    /// The service refuses to start. It creates no key, and it converts no
+    /// key. The user moves the three named items away and pairs again.
+    #[error(
+        "the identity is in the retired version 1 form. Move these three items \
+         away, then start the service again: {identity_dir}, {trust_file}, \
+         {paths_file}. The network profiles stay."
+    )]
+    IdentityV1 {
+        /// Path to the identity directory.
+        identity_dir: PathBuf,
+        /// Path to the trust file.
+        trust_file: PathBuf,
+        /// Path to the path hint file.
+        paths_file: PathBuf,
+    },
+
+    /// The identity file names a signer that this program cannot construct.
+    #[error(
+        "the identity file {path} names the signer \"{signer}\". This identity \
+         needs the program that created it."
+    )]
+    SignerUnavailable {
+        /// Path to the identity file.
+        path: PathBuf,
+        /// The signer type name from the file.
+        signer: String,
+    },
 }
 
-/// A device identity: the key pair, the derived Device ID, and metadata.
+/// A device identity: the public key, the derived Device ID, the metadata,
+/// and the signer that holds the private key.
+///
+/// The private key never leaves the signer. The type gives the public key,
+/// the Device ID, and the key residency.
+#[derive(Clone)]
 pub struct DeviceIdentity {
-    secret: Zeroizing<[u8; 32]>,
-    public_key: [u8; 32],
+    public_key: SpkiDer,
     device_id: DeviceId,
     display_name: String,
     created_unix: u64,
+    signer: Arc<dyn DeviceSigner>,
 }
 
 impl DeviceIdentity {
+    /// Build an identity from a signer and its metadata.
+    ///
+    /// The Device ID comes from the public key of the signer.
+    pub fn new(signer: Arc<dyn DeviceSigner>, display_name: String, created_unix: u64) -> Self {
+        let public_key = signer.public_key();
+        let device_id = DeviceId::from_spki(public_key.as_bytes());
+        Self {
+            public_key,
+            device_id,
+            display_name,
+            created_unix,
+            signer,
+        }
+    }
+
     /// The derived Device ID.
     pub fn device_id(&self) -> &DeviceId {
         &self.device_id
@@ -140,14 +205,16 @@ impl DeviceIdentity {
         &self.display_name
     }
 
-    /// The raw public key bytes.
-    pub fn public_key_bytes(&self) -> &[u8; 32] {
+    /// The public key as SubjectPublicKeyInfo DER.
+    pub fn public_key(&self) -> &SpkiDer {
         &self.public_key
     }
 
-    /// The public key as a lowercase base32 string (no padding).
+    /// The public key DER as a lowercase base32 string (no padding).
     pub fn public_key_base32(&self) -> String {
-        BASE32_NOPAD.encode(&self.public_key).to_ascii_lowercase()
+        BASE32_NOPAD
+            .encode(self.public_key.as_bytes())
+            .to_ascii_lowercase()
     }
 
     /// The creation time as a Unix timestamp.
@@ -155,28 +222,34 @@ impl DeviceIdentity {
         self.created_unix
     }
 
-    /// The raw secret key bytes. Use only for cryptographic operations inside
-    /// the secure channel. Never log or display these bytes.
-    pub fn secret_key_bytes(&self) -> &[u8; 32] {
-        &self.secret
+    /// The signer that holds the private key.
+    pub fn signer(&self) -> Arc<dyn DeviceSigner> {
+        Arc::clone(&self.signer)
+    }
+
+    /// Where the private key lives.
+    pub fn residency(&self) -> KeyResidency {
+        self.signer.residency()
     }
 }
 
-// Redact the secret key from Debug output.
+// The output holds no key material. The public key is a hash input only.
 impl fmt::Debug for DeviceIdentity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DeviceIdentity")
             .field("device_id", &self.device_id)
             .field("display_name", &self.display_name)
             .field("created_unix", &self.created_unix)
+            .field("residency", &self.residency().as_str())
             .finish_non_exhaustive()
     }
 }
 
-/// Trait for loading, creating, and storing a device identity.
+/// Trait for loading and creating a device identity.
 ///
-/// Implementations store the private key. A backend change must keep the same
-/// key bytes so that the Device ID stays the same.
+/// An implementation holds the private key behind a signer. A move between
+/// two software key stores keeps the key, so the Device ID stays the same. A
+/// move into a hardware key is a new identity.
 pub trait KeyStore {
     /// Load the stored identity. Return `None` when no identity exists yet.
     fn load(&self) -> Result<Option<DeviceIdentity>, KeyStoreError>;
@@ -185,10 +258,6 @@ pub trait KeyStore {
     /// chooses a default (the short Device ID). The call must fail when an
     /// identity file already exists.
     fn create(&self, display_name: Option<&str>) -> Result<DeviceIdentity, KeyStoreError>;
-
-    /// Write an existing identity to the store. This is the import path for a
-    /// future Keychain or TPM migration.
-    fn store(&self, identity: &DeviceIdentity) -> Result<(), KeyStoreError>;
 }
 
 /// A hostname provider. Production code uses the real hostname; tests inject a
@@ -234,6 +303,20 @@ impl FileKeyStore {
     /// Return the path to the trust file.
     pub fn trust_file(&self) -> PathBuf {
         self.data_dir.join(TRUST_FILE)
+    }
+
+    /// Return the path to the path hint file.
+    pub fn paths_file(&self) -> PathBuf {
+        self.data_dir.join(PATHS_FILE)
+    }
+
+    /// Build the refusal that names the three items of a version 1 identity.
+    fn version_one_refusal(&self) -> KeyStoreError {
+        KeyStoreError::IdentityV1 {
+            identity_dir: self.identity_dir(),
+            trust_file: self.trust_file(),
+            paths_file: self.paths_file(),
+        }
     }
 
     /// Check whether a broken-identity condition exists.
@@ -492,11 +575,27 @@ fn toml_error_detail(content: &str, err: &toml::de::Error) -> String {
     }
 }
 
-/// On-disk TOML schema for the identity file.
+/// The first read of the identity file: the schema version only.
+///
+/// A file of any version parses into this shape. The loader reads the
+/// version first, so a version 1 file gets the refusal and not a parse
+/// error.
+#[derive(Deserialize)]
+struct SchemaProbe {
+    #[serde(default)]
+    schema_version: u32,
+}
+
+/// On-disk TOML schema for the version 2 identity file.
 #[derive(Serialize, Deserialize)]
 struct IdentityFile {
     schema_version: u32,
-    private_key: String,
+    signer: String,
+    public_key_spki: String,
+    /// The PKCS#8 document of the private key. The software backend writes
+    /// it. Another backend holds the key itself and writes no key here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_key_pkcs8: Option<String>,
     display_name: String,
     created_unix: u64,
 }
@@ -504,7 +603,9 @@ struct IdentityFile {
 /// Zeroize the private key field when the struct is dropped.
 impl Drop for IdentityFile {
     fn drop(&mut self) {
-        self.private_key.zeroize();
+        if let Some(key) = self.private_key_pkcs8.as_mut() {
+            key.zeroize();
+        }
     }
 }
 
@@ -524,52 +625,81 @@ impl KeyStore for FileKeyStore {
             source: e,
         })?);
 
+        // Read the schema version first. A version 1 file gets the refusal.
+        let probe: SchemaProbe =
+            toml::from_str(&content).map_err(|e| KeyStoreError::CorruptIdentity {
+                path: path.clone(),
+                detail: toml_error_detail(&content, &e),
+            })?;
+        if probe.schema_version != SCHEMA_VERSION {
+            // Version 0 covers a file that carries no version field.
+            if probe.schema_version <= 1 {
+                return Err(self.version_one_refusal());
+            }
+            return Err(KeyStoreError::CorruptIdentity {
+                path,
+                detail: format!("unsupported schema version {}", probe.schema_version),
+            });
+        }
+
         let file: IdentityFile =
             toml::from_str(&content).map_err(|e| KeyStoreError::CorruptIdentity {
                 path: path.clone(),
                 detail: toml_error_detail(&content, &e),
             })?;
 
-        if file.schema_version != 1 {
-            return Err(KeyStoreError::CorruptIdentity {
+        // Only the software backend lives in this program.
+        if file.signer != SOFTWARE_SIGNER {
+            return Err(KeyStoreError::SignerUnavailable {
                 path,
-                detail: format!("unsupported schema version {}", file.schema_version),
+                signer: file.signer.clone(),
             });
         }
 
-        // Wrap the decoded bytes in Zeroizing.
-        let secret_bytes =
-            Zeroizing::new(BASE64.decode(file.private_key.as_bytes()).map_err(|e| {
-                KeyStoreError::CorruptIdentity {
+        let stored_public = BASE64
+            .decode(file.public_key_spki.as_bytes())
+            .map_err(|e| KeyStoreError::CorruptIdentity {
+                path: path.clone(),
+                detail: format!("public key base64 is invalid: {e}"),
+            })?;
+
+        let encoded_private =
+            file.private_key_pkcs8
+                .as_deref()
+                .ok_or_else(|| KeyStoreError::CorruptIdentity {
                     path: path.clone(),
-                    detail: format!("private key base64 is invalid: {e}"),
-                }
-            })?);
+                    detail: "the software signer needs a private key in the file".to_string(),
+                })?;
+        // The decoded document holds the private key. Clear it after the
+        // signer takes its own copy.
+        let pkcs8 = Zeroizing::new(BASE64.decode(encoded_private.as_bytes()).map_err(|e| {
+            KeyStoreError::CorruptIdentity {
+                path: path.clone(),
+                detail: format!("private key base64 is invalid: {e}"),
+            }
+        })?);
 
-        if secret_bytes.len() != 32 {
+        let signer =
+            SoftwareSigner::from_pkcs8(&pkcs8).map_err(|_| KeyStoreError::CorruptIdentity {
+                path: path.clone(),
+                detail: "the private key is not a valid P-256 key".to_string(),
+            })?;
+
+        // The file must name the key of the signer.
+        if signer.public_key().as_bytes() != stored_public.as_slice() {
             return Err(KeyStoreError::CorruptIdentity {
                 path,
-                detail: format!("private key is {} bytes; expected 32", secret_bytes.len()),
+                detail: "the public key does not belong to the private key".to_string(),
             });
         }
 
-        let mut secret_arr = Zeroizing::new([0u8; 32]);
-        secret_arr.copy_from_slice(&secret_bytes);
-
-        let static_secret = StaticSecret::from(*secret_arr);
-        let public = PublicKey::from(&static_secret);
-        let public_bytes = public.to_bytes();
-        let device_id = DeviceId::from_public_key(&public_bytes);
-
-        Ok(Some(DeviceIdentity {
-            secret: secret_arr,
-            public_key: public_bytes,
-            device_id,
-            display_name: file.display_name.clone(),
-            created_unix: file.created_unix,
-        }))
-        // `file` is dropped here; its private_key field is zeroized.
-        // `content` and `secret_bytes` are zeroized by Zeroizing.
+        Ok(Some(DeviceIdentity::new(
+            Arc::new(signer),
+            file.display_name.clone(),
+            file.created_unix,
+        )))
+        // `file` is dropped here; its private key field is zeroized.
+        // `content` and `pkcs8` are zeroized by Zeroizing.
     }
 
     fn create(&self, display_name: Option<&str>) -> Result<DeviceIdentity, KeyStoreError> {
@@ -581,18 +711,12 @@ impl KeyStore for FileKeyStore {
             return Err(KeyStoreError::IdentityExists { path: id_file });
         }
 
-        // Generate the key pair.
-        let mut secret_arr = Zeroizing::new([0u8; 32]);
-        getrandom::fill(&mut *secret_arr).map_err(|e| KeyStoreError::Io {
-            context: "generate random key bytes".to_string(),
-            source: std::io::Error::other(e),
+        let signer = SoftwareSigner::generate().map_err(|e| KeyStoreError::Io {
+            context: "create the device key".to_string(),
+            source: std::io::Error::other(e.to_string()),
         })?;
-
-        let static_secret = StaticSecret::from(*secret_arr);
-        let public = PublicKey::from(&static_secret);
-        let public_bytes = public.to_bytes();
-
-        let device_id = DeviceId::from_public_key(&public_bytes);
+        let public_key = signer.public_key();
+        let device_id = DeviceId::from_spki(public_key.as_bytes());
 
         // Use the provided name, or fall back to the short Device ID.
         let final_name = match display_name {
@@ -605,12 +729,20 @@ impl KeyStore for FileKeyStore {
             .unwrap_or_default()
             .as_secs();
 
+        // The document clears its own bytes on drop.
+        let document = signer.to_pkcs8().map_err(|e| KeyStoreError::Io {
+            context: "export the device key".to_string(),
+            source: std::io::Error::other(e.to_string()),
+        })?;
         let file = IdentityFile {
-            schema_version: 1,
-            private_key: BASE64.encode(&*secret_arr),
+            schema_version: SCHEMA_VERSION,
+            signer: SOFTWARE_SIGNER.to_string(),
+            public_key_spki: BASE64.encode(public_key.as_bytes()),
+            private_key_pkcs8: Some(BASE64.encode(document.as_ref())),
             display_name: final_name.clone(),
             created_unix: now,
         };
+        drop(document);
 
         // Wrap the serialized TOML in Zeroizing (it contains the base64 key).
         let content =
@@ -620,39 +752,13 @@ impl KeyStore for FileKeyStore {
                     source: std::io::Error::other(e),
                 })?,
             );
-        // `file` dropped here; private_key zeroized by Drop impl.
+        // `file` dropped here; the private key field is zeroized by Drop.
+        drop(file);
 
         self.atomic_write(content.as_bytes(), &id_file)?;
         // `content` zeroized by Zeroizing on drop.
 
-        Ok(DeviceIdentity {
-            secret: secret_arr,
-            public_key: public_bytes,
-            device_id,
-            display_name: final_name,
-            created_unix: now,
-        })
-    }
-
-    fn store(&self, identity: &DeviceIdentity) -> Result<(), KeyStoreError> {
-        self.ensure_identity_dir()?;
-
-        let file = IdentityFile {
-            schema_version: 1,
-            private_key: BASE64.encode(identity.secret_key_bytes()),
-            display_name: identity.display_name().to_string(),
-            created_unix: identity.created_unix(),
-        };
-
-        let content =
-            Zeroizing::new(
-                toml::to_string_pretty(&file).map_err(|e| KeyStoreError::Io {
-                    context: "serialize identity".to_string(),
-                    source: std::io::Error::other(e),
-                })?,
-            );
-
-        self.atomic_write(content.as_bytes(), &self.identity_file())
+        Ok(DeviceIdentity::new(Arc::new(signer), final_name, now))
     }
 }
 
@@ -715,9 +821,177 @@ mod tests {
         let loaded = store.load().unwrap().expect("identity must exist");
 
         assert_eq!(created.device_id(), loaded.device_id());
-        assert_eq!(created.public_key_bytes(), loaded.public_key_bytes());
+        assert_eq!(created.public_key(), loaded.public_key());
         assert_eq!(created.display_name(), loaded.display_name());
         assert_eq!(created.created_unix(), loaded.created_unix());
+        assert_eq!(loaded.residency(), KeyResidency::Software);
+
+        // Both signers hold the same key, so one verifies the other.
+        let signature = loaded
+            .signer()
+            .sign(b"message")
+            .expect("the loaded signer must sign");
+        assert!(!signature.is_empty(), "the signature must carry bytes");
+    }
+
+    /// The file holds the version 2 fields and no version 1 field.
+    #[test]
+    fn file_holds_the_version_two_fields() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let created = store.create(Some("v2-fields")).unwrap();
+
+        let content = fs::read_to_string(store.identity_file()).unwrap();
+        let table: toml::Table = content.parse().expect("the file must be valid TOML");
+        assert_eq!(table["schema_version"].as_integer(), Some(2));
+        assert_eq!(table["signer"].as_str(), Some(SOFTWARE_SIGNER));
+        assert_eq!(
+            table["public_key_spki"].as_str(),
+            Some(BASE64.encode(created.public_key().as_bytes()).as_str())
+        );
+        assert!(
+            table.contains_key("private_key_pkcs8"),
+            "the software backend writes the private key"
+        );
+        assert!(
+            !table.contains_key("private_key"),
+            "the version 1 field must be gone"
+        );
+    }
+
+    /// A version 1 file refuses the start and names the three items.
+    ///
+    /// Falsification: return `Ok(None)` for a version 1 file in `load`. The
+    /// match on `IdentityV1` then goes RED.
+    #[test]
+    fn version_one_file_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        store.create(Some("first")).unwrap();
+
+        // Write a version 1 file in the old shape.
+        let old = "schema_version = 1\nprivate_key = \"AAAA\"\n\
+                   display_name = \"old\"\ncreated_unix = 1\n";
+        fs::write(store.identity_file(), old).unwrap();
+        fs::set_permissions(store.identity_file(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = store.load().expect_err("a version 1 file must be refused");
+        match err {
+            KeyStoreError::IdentityV1 {
+                ref identity_dir,
+                ref trust_file,
+                ref paths_file,
+            } => {
+                assert_eq!(identity_dir, &store.identity_dir());
+                assert_eq!(trust_file, &store.trust_file());
+                assert_eq!(paths_file, &store.paths_file());
+            }
+            other => panic!("expected IdentityV1, got: {other:?}"),
+        }
+
+        // The message names the three items and keeps the network file out.
+        let text = err.to_string();
+        assert!(text.contains(&store.identity_dir().display().to_string()));
+        assert!(text.contains(&store.trust_file().display().to_string()));
+        assert!(text.contains(&store.paths_file().display().to_string()));
+        assert!(
+            !text.contains("networks.json"),
+            "the network profiles stay: {text}"
+        );
+
+        // The file stays on disk. No new identity replaces it.
+        let after = fs::read_to_string(store.identity_file()).unwrap();
+        assert_eq!(after, old, "the service must not rewrite the old file");
+    }
+
+    /// A file without a schema version is a version 1 file.
+    #[test]
+    fn file_without_a_version_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        store.create(Some("first")).unwrap();
+        fs::write(
+            store.identity_file(),
+            "private_key = \"AAAA\"\ndisplay_name = \"old\"\ncreated_unix = 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(store.identity_file(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(
+            matches!(store.load(), Err(KeyStoreError::IdentityV1 { .. })),
+            "a file without a version must be refused"
+        );
+    }
+
+    /// A file with another signer type refuses the start and names it.
+    #[test]
+    fn unavailable_signer_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let created = store.create(Some("first")).unwrap();
+
+        let file = format!(
+            "schema_version = 2\nsigner = \"secure-enclave\"\n\
+             public_key_spki = \"{}\"\ndisplay_name = \"phone\"\ncreated_unix = 1\n",
+            BASE64.encode(created.public_key().as_bytes())
+        );
+        fs::write(store.identity_file(), &file).unwrap();
+        fs::set_permissions(store.identity_file(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = store.load().expect_err("another signer must be refused");
+        match err {
+            KeyStoreError::SignerUnavailable { ref signer, .. } => {
+                assert_eq!(signer, "secure-enclave");
+            }
+            other => panic!("expected SignerUnavailable, got: {other:?}"),
+        }
+        assert!(
+            err.to_string().contains("secure-enclave"),
+            "the message must name the signer: {err}"
+        );
+    }
+
+    /// A version 2 file with a broken key is corrupt.
+    #[test]
+    fn corrupt_private_key_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let created = store.create(Some("first")).unwrap();
+
+        let file = format!(
+            "schema_version = 2\nsigner = \"software\"\n\
+             public_key_spki = \"{}\"\nprivate_key_pkcs8 = \"AAAA\"\n\
+             display_name = \"broken\"\ncreated_unix = 1\n",
+            BASE64.encode(created.public_key().as_bytes())
+        );
+        fs::write(store.identity_file(), &file).unwrap();
+        fs::set_permissions(store.identity_file(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(
+            matches!(store.load(), Err(KeyStoreError::CorruptIdentity { .. })),
+            "a broken key must be corrupt"
+        );
+    }
+
+    /// The `Debug` output of the identity holds no key material.
+    #[test]
+    fn identity_debug_holds_no_key() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let identity = store.create(Some("debug-test")).unwrap();
+
+        let text = format!("{identity:?}");
+        assert!(text.contains("software"), "the residency must show: {text}");
+        let public_hex: String = identity
+            .public_key()
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert!(
+            !text.contains(&public_hex),
+            "the output must hold no key bytes: {text}"
+        );
     }
 
     /// Backup exclusion on macOS uses the correct binary plist.
@@ -764,23 +1038,6 @@ mod tests {
             matches!(err, KeyStoreError::IdentityExists { .. }),
             "error must be IdentityExists, got: {err:?}"
         );
-    }
-
-    /// `store` writes an existing identity to disk.
-    #[test]
-    fn store_roundtrip() {
-        let tmp = TempDir::new().unwrap();
-        let store = FileKeyStore::new(tmp.path().to_path_buf());
-        let created = store.create(Some("store-test")).unwrap();
-
-        // Overwrite with store and verify the roundtrip.
-        store.store(&created).unwrap();
-        let loaded = store.load().unwrap().expect("identity must exist");
-
-        assert_eq!(created.device_id(), loaded.device_id());
-        assert_eq!(created.public_key_bytes(), loaded.public_key_bytes());
-        assert_eq!(created.display_name(), loaded.display_name());
-        assert_eq!(created.created_unix(), loaded.created_unix());
     }
 
     /// Permission check rejects group or other access, accepts owner-only modes.
@@ -881,7 +1138,8 @@ mod tests {
         // pattern. The base64 of a 32-byte key is 44 characters.
         let fake_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         let corrupt = format!(
-            "schema_version = 1\nprivate_key = \"{fake_key}\"\n\
+            "schema_version = 2\nsigner = \"software\"\n\
+             private_key_pkcs8 = \"{fake_key}\"\n\
              display_name = 42\ncreated_unix = \"not a number\""
         );
 

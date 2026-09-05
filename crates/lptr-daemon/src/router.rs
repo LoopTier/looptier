@@ -673,7 +673,7 @@ fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// Handle the `point_list` command.
 ///
-/// Online = a live IK session OR presence in the discovery cache.
+/// Online = a live session OR presence in the discovery cache.
 fn handle_point_list(daemon: &Daemon) -> ServerMsg {
     let ts = match daemon.trust_store().lock() {
         Ok(g) => g,
@@ -812,8 +812,7 @@ async fn get_or_dial(
     }
 
     // No live session: dial the peer.
-    let local_secret = *daemon.identity().secret_key_bytes();
-    let tx = dial_peer_by_id(daemon, peer_id, &local_secret).await?;
+    let tx = dial_peer_by_id(daemon, peer_id).await?;
     let established = daemon
         .sessions()
         .lock()
@@ -829,9 +828,12 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
         DialError::NotPaired => {
             ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"))
         }
-        DialError::PeerRejectedIk => ServerMsg::err(IpcError::simple(
-            ERR_PEER_REJECTED_IK,
-            "error-peer-rejected-ik",
+        DialError::PeerRejected => {
+            ServerMsg::err(IpcError::simple(ERR_PEER_REJECTED, "error-peer-rejected"))
+        }
+        DialError::PeerBindingMismatch => ServerMsg::err(IpcError::simple(
+            ERR_PEER_BINDING_MISMATCH,
+            "error-peer-binding-mismatch",
         )),
         DialError::NoAddress => {
             let mut args = BTreeMap::new();

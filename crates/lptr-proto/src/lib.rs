@@ -1,9 +1,9 @@
 //! Wire protocol types for LoopTier: preamble, frame codec, inner header,
 //! message type registry, and stream ID allocation.
 //!
-//! This crate owns the on-the-wire shapes. It does not perform encryption or
-//! decryption; those belong to `lptr-secure`. The types here describe what
-//! goes inside the Noise plaintext and what wraps it on the wire.
+//! This crate owns the on-the-wire shapes. It does not encrypt or decrypt;
+//! that belongs to `lptr-secure`. The types here describe the inner frames
+//! that run on the TLS byte stream, and the plaintext preamble before it.
 
 // ---------------------------------------------------------------------------
 // Preamble
@@ -13,28 +13,24 @@
 pub const MAGIC: [u8; 4] = [0x4C, 0x50, 0x54, 0x52]; // "LPTR"
 
 /// The current protocol version.
-pub const PROTOCOL_VERSION: u8 = 1;
-
-/// Handshake kind: first-contact (XX pattern).
-pub const HANDSHAKE_XX: u8 = 1;
-
-/// Handshake kind: paired (IK pattern).
-pub const HANDSHAKE_IK: u8 = 2;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Total preamble length in bytes.
 pub const PREAMBLE_LEN: usize = 8;
 
-/// Build the 8-byte preamble for the given handshake kind.
+/// Build the 8-byte preamble of the version 2 channel.
 ///
-/// Layout: `"LPTR" (4 bytes) | version (1) | kind (1) | reserved (2, zeroed)`.
-pub fn build_preamble(kind: u8) -> [u8; PREAMBLE_LEN] {
+/// Layout: `"LPTR" (4 bytes) | version (1) | reserved (3, zeroed)`. The
+/// handshake kind of version 1 is gone. The TLS handshake that follows the
+/// preamble carries the version in the application protocol name.
+pub fn build_preamble() -> [u8; PREAMBLE_LEN] {
     [
         MAGIC[0],
         MAGIC[1],
         MAGIC[2],
         MAGIC[3],
         PROTOCOL_VERSION,
-        kind,
+        0x00,
         0x00,
         0x00,
     ]
@@ -42,43 +38,38 @@ pub fn build_preamble(kind: u8) -> [u8; PREAMBLE_LEN] {
 
 /// Parse and validate an 8-byte preamble.
 ///
-/// Returns the handshake kind on success. Returns an error when the magic,
-/// version, or reserved bytes are wrong.
-pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<u8, ProtoError> {
+/// Returns an error when the magic, the version, or the reserved bytes are
+/// wrong. The listener closes the connection before any TLS byte on an
+/// error.
+pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<(), ProtoError> {
     if buf[0..4] != MAGIC {
         return Err(ProtoError::BadMagic);
     }
     if buf[4] != PROTOCOL_VERSION {
         return Err(ProtoError::UnsupportedVersion { found: buf[4] });
     }
-    let kind = buf[5];
-    if kind != HANDSHAKE_XX && kind != HANDSHAKE_IK {
-        return Err(ProtoError::UnknownHandshakeKind { kind });
-    }
-    if buf[6] != 0 || buf[7] != 0 {
+    if buf[5] != 0 || buf[6] != 0 || buf[7] != 0 {
         return Err(ProtoError::NonZeroReserved);
     }
-    Ok(kind)
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
 // Frame codec
 // ---------------------------------------------------------------------------
 
-/// Maximum Noise message size (ciphertext + tag).
-pub const MAX_NOISE_MSG: usize = 65535;
-
-/// Overhead added by Noise AEAD (Poly1305 tag).
-pub const NOISE_TAG_LEN: usize = 16;
-
-/// Maximum plaintext bytes per frame (65535 - 16).
-pub const MAX_PLAINTEXT: usize = MAX_NOISE_MSG - NOISE_TAG_LEN;
+/// Maximum plaintext bytes in one frame.
+///
+/// The frame length prefix is a `u16`, so one frame carries at most 65535
+/// bytes. The inner header takes the first 5 of them.
+pub const MAX_PLAINTEXT: usize = 65535;
 
 /// Size of the frame length prefix in bytes (u16 big-endian).
 pub const FRAME_LEN_SIZE: usize = 2;
 
-/// Encode a frame length prefix. The length is the size of the Noise message
-/// (ciphertext), not the plaintext.
+/// Encode a frame length prefix.
+///
+/// The length covers the inner header and the body of one frame.
 pub fn encode_frame_len(len: u16) -> [u8; FRAME_LEN_SIZE] {
     len.to_be_bytes()
 }
@@ -90,8 +81,8 @@ pub fn decode_frame_len(buf: &[u8; FRAME_LEN_SIZE]) -> u16 {
 
 /// Split a plaintext payload into chunks that each fit in one frame.
 ///
-/// Each chunk is at most `MAX_PLAINTEXT - INNER_HEADER_LEN` bytes. The caller
-/// prepends the inner header to each chunk before encryption.
+/// Each chunk is at most `max_payload` bytes. The caller prepends the inner
+/// header to each chunk.
 pub fn chunk_payload(data: &[u8], max_payload: usize) -> Vec<&[u8]> {
     if data.is_empty() {
         return vec![data];
@@ -241,13 +232,6 @@ pub enum ProtoError {
         found: u8,
     },
 
-    /// The handshake kind byte is not recognized.
-    #[error("unknown handshake kind {kind}")]
-    UnknownHandshakeKind {
-        /// The received kind byte.
-        kind: u8,
-    },
-
     /// The reserved bytes in the preamble are not zero.
     #[error("non-zero reserved bytes in preamble")]
     NonZeroReserved,
@@ -279,36 +263,42 @@ mod tests {
 
     // -- Preamble tests --
 
-    /// A valid XX preamble round-trips through build and parse.
+    /// The version 2 preamble round-trips through build and parse.
     #[test]
-    fn preamble_roundtrip_xx() {
-        let buf = build_preamble(HANDSHAKE_XX);
-        assert_eq!(buf, [0x4C, 0x50, 0x54, 0x52, 0x01, 0x01, 0x00, 0x00]);
-        let kind = parse_preamble(&buf).expect("valid preamble");
-        assert_eq!(kind, HANDSHAKE_XX);
-    }
-
-    /// A valid IK preamble round-trips through build and parse.
-    #[test]
-    fn preamble_roundtrip_ik() {
-        let buf = build_preamble(HANDSHAKE_IK);
-        assert_eq!(buf, [0x4C, 0x50, 0x54, 0x52, 0x01, 0x02, 0x00, 0x00]);
-        let kind = parse_preamble(&buf).expect("valid preamble");
-        assert_eq!(kind, HANDSHAKE_IK);
+    fn v2_roundtrip() {
+        let buf = build_preamble();
+        assert_eq!(buf, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x00, 0x00, 0x00]);
+        parse_preamble(&buf).expect("the version 2 preamble must parse");
     }
 
     /// Bad magic is rejected.
     #[test]
     fn preamble_bad_magic() {
-        let mut buf = build_preamble(HANDSHAKE_XX);
+        let mut buf = build_preamble();
         buf[0] = 0xFF;
         assert!(matches!(parse_preamble(&buf), Err(ProtoError::BadMagic)));
     }
 
-    /// Wrong version is rejected with the version number.
+    /// A version 1 preamble is rejected with the version number.
+    ///
+    /// The listener maps this error to the refusal reason of protocol
+    /// version 2.
+    #[test]
+    fn preamble_version_one_rejected() {
+        let mut buf = build_preamble();
+        buf[4] = 1;
+        match parse_preamble(&buf) {
+            Err(ProtoError::UnsupportedVersion { found }) => {
+                assert_eq!(found, 1);
+            }
+            other => panic!("expected UnsupportedVersion, got {other:?}"),
+        }
+    }
+
+    /// Any other version is rejected with the version number.
     #[test]
     fn preamble_wrong_version() {
-        let mut buf = build_preamble(HANDSHAKE_XX);
+        let mut buf = build_preamble();
         buf[4] = 99;
         match parse_preamble(&buf) {
             Err(ProtoError::UnsupportedVersion { found }) => {
@@ -318,26 +308,17 @@ mod tests {
         }
     }
 
-    /// Unknown handshake kind is rejected.
-    #[test]
-    fn preamble_unknown_kind() {
-        let mut buf = build_preamble(HANDSHAKE_XX);
-        buf[5] = 0xFF;
-        assert!(matches!(
-            parse_preamble(&buf),
-            Err(ProtoError::UnknownHandshakeKind { .. })
-        ));
-    }
-
-    /// Non-zero reserved bytes are rejected.
+    /// A non-zero byte in any of the three reserved bytes is rejected.
     #[test]
     fn preamble_nonzero_reserved() {
-        let mut buf = build_preamble(HANDSHAKE_XX);
-        buf[7] = 1;
-        assert!(matches!(
-            parse_preamble(&buf),
-            Err(ProtoError::NonZeroReserved)
-        ));
+        for index in 5..8 {
+            let mut buf = build_preamble();
+            buf[index] = 1;
+            assert!(
+                matches!(parse_preamble(&buf), Err(ProtoError::NonZeroReserved)),
+                "byte {index} must be reserved"
+            );
+        }
     }
 
     // -- Frame codec tests --
@@ -520,10 +501,11 @@ mod tests {
         assert!(is_responder_stream(4));
     }
 
-    /// MAX_PLAINTEXT equals the documented constant 65519.
+    /// The frame limits equal the documented values of version 2.
     #[test]
-    fn max_plaintext_value() {
-        assert_eq!(MAX_PLAINTEXT, 65519);
+    fn frame_limits() {
+        assert_eq!(MAX_PLAINTEXT, 65535);
+        assert_eq!(MAX_FRAME_PAYLOAD, 65530);
     }
 
     // -- Boundary round-trip and chunking content tests --
@@ -547,17 +529,15 @@ mod tests {
         );
     }
 
-    /// A MAX_PLAINTEXT-sized payload (65519 bytes) round-trips through
-    /// the inner header codec with the exact content preserved. This is
-    /// the largest plaintext that fits in one Noise message (including
-    /// the inner header). The largest user payload per frame is
-    /// MAX_FRAME_PAYLOAD (65514), which is MAX_PLAINTEXT minus the
-    /// inner header.
+    /// A MAX_PLAINTEXT-sized payload round-trips through the inner header
+    /// codec with the exact content preserved. This is the largest frame
+    /// that the length prefix can carry. The largest body per frame is
+    /// MAX_FRAME_PAYLOAD, which is MAX_PLAINTEXT minus the inner header.
     #[test]
     fn max_plaintext_payload_roundtrip() {
         // Fill with a recognizable pattern (not all zeros).
         let payload: Vec<u8> = (0..MAX_PLAINTEXT).map(|i| (i % 251) as u8).collect();
-        assert_eq!(payload.len(), 65519);
+        assert_eq!(payload.len(), 65535);
 
         let header = encode_inner_header(MessageType::Data, 5);
         let mut frame = Vec::with_capacity(INNER_HEADER_LEN + payload.len());
@@ -570,7 +550,7 @@ mod tests {
         assert_eq!(
             decoded,
             &payload[..],
-            "65519-byte payload must round-trip byte-identical"
+            "the largest payload must round-trip byte-identical"
         );
     }
 

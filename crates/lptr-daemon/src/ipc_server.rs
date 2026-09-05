@@ -14,7 +14,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Semaphore;
-use zeroize::Zeroizing;
 
 /// The socket file name inside the data directory.
 const SOCKET_NAME: &str = "lptr.sock";
@@ -540,7 +539,7 @@ fn cancel_on_disconnect(
 ///
 /// 1. Resolve the target from discovery (blocking browse on a thread).
 /// 2. Connect to the target over TCP (with a timeout).
-/// 3. Run the XX handshake with the service identity.
+/// 3. Run the handshake with the identity of the service.
 /// 4. Drive `run_initiator` in a `select!` loop, streaming the emoji
 ///    triple as an update the moment it arrives and detecting client
 ///    disconnect.
@@ -699,7 +698,7 @@ async fn handle_pair_request_flow(
                     return Ok(());
                 }
             };
-        let mut overlay_stream = match dial_result {
+        let overlay_stream = match dial_result {
             Ok(s) => s,
             Err(e) => {
                 let mut args = BTreeMap::new();
@@ -713,35 +712,51 @@ async fn handle_pair_request_flow(
                 return Ok(());
             }
         };
-        // Run the XX handshake over the overlay stream. The pre-binding
-        // check is skipped on the overlay path; the card comparison
-        // authenticates the peer.
-        let local_secret: Zeroizing<[u8; 32]> =
-            Zeroizing::new(*daemon.identity().secret_key_bytes());
-        let xx =
-            match lptr_secure::handshake::xx_initiate_overlay(&mut overlay_stream, &local_secret)
-                .await
-            {
-                Ok(outcome) => outcome,
-                Err(e) => {
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    let reply = ServerMsg::err(IpcError::with_args(
-                        "handshake_error",
-                        "error-handshake",
-                        args,
-                    ));
-                    timed_write_msg(writer, &reply).await?;
-                    return Ok(());
-                }
-            };
+        // Run the handshake over the overlay stream. The dialer learns the
+        // key of the listener; the card comparison authenticates the peer.
+        let config = match lptr_secure::client_config(
+            daemon.identity().signer(),
+            lptr_secure::ClientPolicy::Learn,
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                let reply = ServerMsg::err(IpcError::with_args(
+                    "handshake_error",
+                    "error-handshake",
+                    args,
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+        let (mut overlay_stream, outcome) = match lptr_secure::connect(
+            overlay_stream,
+            config,
+            lptr_secure::SessionMode::PairingOnly,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let code = match e {
+                    lptr_secure::SecureError::PeerRejected => ERR_PEER_REJECTED,
+                    _ => "handshake_error",
+                };
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                let reply = ServerMsg::err(IpcError::with_args(code, "error-handshake", args));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
 
         // The learned Device ID from the overlay handshake. The card
         // ceremony authenticates this identity.
-        let target_id = xx.outcome.remote_device_id();
+        let target_id = outcome.peer_device_id().clone();
 
         // Run the initiator pairing flow over the overlay stream.
-        let local_pub = *daemon.identity().public_key_bytes();
         let local_name = daemon.identity().display_name().to_string();
         let mgr = Arc::clone(daemon.pairing_manager());
 
@@ -756,10 +771,9 @@ async fn handle_pair_request_flow(
 
         let flow_fut = lptr_trust::wire::run_initiator(
             &mut overlay_stream,
-            xx,
+            outcome,
             &target_id,
             &local_name,
-            &local_pub,
             &mgr,
             cancel_rx,
             move |request_id: &str| {
@@ -989,7 +1003,7 @@ async fn handle_pair_request_flow(
     // Connect to the target with the transport-layer timeout.
     let addr = std::net::SocketAddr::new(target_addrs[0], target_port);
     let connect_timeout = tokio::time::Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
-    let mut tcp_stream =
+    let tcp_stream =
         match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e)) => {
@@ -1019,30 +1033,47 @@ async fn handle_pair_request_flow(
             }
         };
 
-    // Run the XX handshake with the service's identity.
-    let local_secret: Zeroizing<[u8; 32]> = Zeroizing::new(*daemon.identity().secret_key_bytes());
-    let xx = match lptr_secure::handshake::xx_initiate(&mut tcp_stream, &local_secret, &target_id)
-        .await
-    {
-        Ok(outcome) => outcome,
+    // Run the handshake with the identity of the service. The policy pins
+    // the key of the discovered target.
+    let config = match lptr_secure::client_config(
+        daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Target(target_id.clone()),
+    ) {
+        Ok(c) => c,
         Err(e) => {
-            let code = match e {
-                lptr_secure::SecureError::PeerBindingMismatch => ERR_PEER_BINDING_MISMATCH,
-                _ => "handshake_error",
-            };
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), e.to_string());
-            let reply = ServerMsg::err(IpcError::with_args(code, "error-handshake", args));
+            let reply = ServerMsg::err(IpcError::with_args(
+                "handshake_error",
+                "error-handshake",
+                args,
+            ));
             timed_write_msg(writer, &reply).await?;
             return Ok(());
         }
     };
+    let (mut tcp_stream, outcome) =
+        match lptr_secure::connect(tcp_stream, config, lptr_secure::SessionMode::PairingOnly).await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                let code = match e {
+                    lptr_secure::SecureError::PeerBindingMismatch => ERR_PEER_BINDING_MISMATCH,
+                    lptr_secure::SecureError::PeerRejected => ERR_PEER_REJECTED,
+                    _ => "handshake_error",
+                };
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                let reply = ServerMsg::err(IpcError::with_args(code, "error-handshake", args));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
 
     // Run the initiator pairing flow. Use an mpsc channel so the triple
     // update can be delivered to the IPC client while the flow is still
     // running (the old oneshot + try_recv delivered it only after the
     // flow completed, defeating the live emoji comparison).
-    let local_pub = *daemon.identity().public_key_bytes();
     let local_name = daemon.identity().display_name().to_string();
     let mgr = Arc::clone(daemon.pairing_manager());
 
@@ -1063,10 +1094,9 @@ async fn handle_pair_request_flow(
 
     let flow_fut = lptr_trust::wire::run_initiator(
         &mut tcp_stream,
-        xx,
+        outcome,
         &target_id,
         &local_name,
-        &local_pub,
         &mgr,
         cancel_rx,
         move |request_id: &str| {
@@ -1440,9 +1470,13 @@ mod tests {
         let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
 
         // Create a fake inbound pending request.
-        let peer_pk = [99u8; 32];
-        let peer_id = lptr_identity::DeviceId::from_public_key(&peer_pk);
-        let outcome = lptr_secure::HandshakeOutcome::from_parts([0u8; 32], peer_pk, [0u8; 32]);
+        let peer_pk = lptr_identity::SpkiDer::from(vec![99u8; 91]);
+        let peer_id = lptr_identity::DeviceId::from_spki(peer_pk.as_bytes());
+        let outcome = lptr_secure::HandshakeOutcome::from_parts(
+            peer_pk,
+            lptr_secure::SessionMode::PairingOnly,
+            Some([0u8; 32]),
+        );
 
         let inbound_id = {
             let mut mgr = daemon.pairing_manager().lock().expect("lock");

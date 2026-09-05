@@ -109,20 +109,82 @@ pub enum SessionMode {
     PairingOnly,
 }
 
-/// Decide the mode of a session from the peer key.
+/// Why the listener closed a connection.
+///
+/// The listener writes the word into its log. The peer never reads it: every
+/// refusal reaches the peer as one alert. The words are diagnostics, not
+/// protocol. Each word names one moment of the connection:
+///
+/// 1. `protocol_v2_required`: the preamble named protocol version 1.
+/// 2. `peer_unknown`: the key has no trust record, and the gate was closed
+///    at the moment of the handshake.
+/// 3. `peer_revoked`: the trust store reports a removed record.
+/// 4. `gate_closed`: the pairing layer refused the request after the
+///    handshake.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalReason {
+    /// The peer key has no trust record, and no pairing is open.
+    PeerUnknown,
+    /// The trust store reports the key of a removed peer.
+    PeerRevoked,
+    /// The pairing gate refused the request after the handshake.
+    ///
+    /// The listener admitted an unknown key for a pairing, and the pairing
+    /// layer then refused the request. A cooldown or a pending request
+    /// closes the gate. One trust lookup and one gate answer cannot
+    /// separate this case at the handshake, so the pairing layer reports
+    /// it.
+    GateClosed,
+    /// The preamble named another protocol version.
+    ProtocolV2Required,
+}
+
+impl RefusalReason {
+    /// Return the fixed log word of this reason.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::PeerUnknown => "peer_unknown",
+            Self::PeerRevoked => "peer_revoked",
+            Self::GateClosed => "gate_closed",
+            Self::ProtocolV2Required => "protocol_v2_required",
+        }
+    }
+}
+
+impl std::fmt::Display for RefusalReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Decide the mode of a session from the peer key, or give the refusal.
 ///
 /// The listener calls this once after the handshake, on the raw public key of
-/// that connection. `None` means the listener closes the session.
+/// that connection. One trust lookup decides. An error means the listener
+/// closes the session and logs the reason.
+pub fn admit_session(
+    peer_spki: &[u8],
+    trust: &dyn TrustLookup,
+    gate: &dyn PairingGate,
+) -> Result<SessionMode, RefusalReason> {
+    match trust.lookup(peer_spki) {
+        TrustState::Known => Ok(SessionMode::Paired),
+        TrustState::Revoked => Err(RefusalReason::PeerRevoked),
+        TrustState::Unknown if gate.may_pair_now() => Ok(SessionMode::PairingOnly),
+        TrustState::Unknown => Err(RefusalReason::PeerUnknown),
+    }
+}
+
+/// Decide the mode of a session from the peer key.
+///
+/// `None` means the listener closes the session. Use [`admit_session`] when
+/// the caller needs the reason of the refusal.
 pub fn decide_session_mode(
     peer_spki: &[u8],
     trust: &dyn TrustLookup,
     gate: &dyn PairingGate,
 ) -> Option<SessionMode> {
-    match trust.lookup(peer_spki) {
-        TrustState::Known => Some(SessionMode::Paired),
-        TrustState::Unknown if gate.may_pair_now() => Some(SessionMode::PairingOnly),
-        TrustState::Unknown | TrustState::Revoked => None,
-    }
+    admit_session(peer_spki, trust, gate).ok()
 }
 
 /// The side that a verifier serves.
@@ -721,6 +783,48 @@ mod tests {
             decide_session_mode(&revoked, &trust, &TestGate(true)),
             None,
             "a revoked key closes the session"
+        );
+    }
+
+    /// The refusal carries the log word of the reason.
+    ///
+    /// Falsification: return `PeerUnknown` for a revoked key in
+    /// `admit_session`. The revoked assertion then goes RED.
+    #[test]
+    fn refusal_reasons() {
+        let known = fresh_spki();
+        let revoked = fresh_spki();
+        let unknown = fresh_spki();
+        let trust = TestTrust {
+            known: vec![known.clone()],
+            revoked: vec![revoked.clone()],
+        };
+
+        assert_eq!(
+            admit_session(&known, &trust, &TestGate(false)),
+            Ok(SessionMode::Paired)
+        );
+        assert_eq!(
+            admit_session(&unknown, &trust, &TestGate(true)),
+            Ok(SessionMode::PairingOnly)
+        );
+        assert_eq!(
+            admit_session(&unknown, &trust, &TestGate(false)),
+            Err(RefusalReason::PeerUnknown),
+            "an unknown key with a closed gate names the unknown peer"
+        );
+        assert_eq!(
+            admit_session(&revoked, &trust, &TestGate(true)),
+            Err(RefusalReason::PeerRevoked),
+            "a revoked key names the removed peer"
+        );
+
+        assert_eq!(RefusalReason::PeerUnknown.as_str(), "peer_unknown");
+        assert_eq!(RefusalReason::PeerRevoked.as_str(), "peer_revoked");
+        assert_eq!(RefusalReason::GateClosed.as_str(), "gate_closed");
+        assert_eq!(
+            RefusalReason::ProtocolV2Required.to_string(),
+            "protocol_v2_required"
         );
     }
 

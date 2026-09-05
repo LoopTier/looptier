@@ -235,6 +235,11 @@ impl Catalog {
                 let info = lptr_daemon::transport_error_to_info(te);
                 self.render_transport_error_info(&info)
             }
+            DaemonError::Trust(lptr_trust::TrustError::IdentityV1 {
+                identity_dir,
+                trust_file,
+                paths_file,
+            }) => self.identity_v1(identity_dir, trust_file, paths_file),
             DaemonError::Trust(te) => self.get1("error-trust-store", "detail", &te.to_string()),
             DaemonError::LockHeld => self.get("error-lock-held"),
             DaemonError::Io { context, source } => self.get2(
@@ -286,7 +291,40 @@ impl Catalog {
             IdentityError::IdentityExists { path } => {
                 self.get1("error-identity-exists", "path", &path.display().to_string())
             }
+            IdentityError::IdentityV1 {
+                identity_dir,
+                trust_file,
+                paths_file,
+            } => self.identity_v1(identity_dir, trust_file, paths_file),
+            IdentityError::SignerUnavailable { path, signer } => self.get2(
+                "error-identity-signer-unavailable",
+                "path",
+                &path.display().to_string(),
+                "signer",
+                signer,
+            ),
         }
+    }
+
+    /// Render the refusal of a version 1 identity.
+    ///
+    /// The message names the three items that the user moves away. The
+    /// network profiles stay.
+    fn identity_v1(
+        &self,
+        identity_dir: &std::path::Path,
+        trust_file: &std::path::Path,
+        paths_file: &std::path::Path,
+    ) -> String {
+        self.get3(
+            "error-identity-v1",
+            "identity",
+            &identity_dir.display().to_string(),
+            "trust",
+            &trust_file.display().to_string(),
+            "paths",
+            &paths_file.display().to_string(),
+        )
     }
 
     /// Render a structured IPC error.

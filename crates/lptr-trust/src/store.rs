@@ -5,7 +5,8 @@
 //! rename) and 0600 permissions.
 
 use crate::TrustError;
-use lptr_identity::DeviceId;
+use data_encoding::BASE64;
+use lptr_identity::{DeviceId, SpkiDer};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -25,6 +26,15 @@ const TRUST_FILE: &str = "trust.json";
 
 /// Pairing state file name.
 const PAIRING_STATE_FILE: &str = "pairing-state.json";
+
+/// Path hint file name. The version 1 refusal names it.
+const PATHS_FILE: &str = "paths.json";
+
+/// Identity directory name. The version 1 refusal names it.
+const IDENTITY_DIR: &str = "identity";
+
+/// The schema version of the trust file that this build reads and writes.
+const SCHEMA_VERSION: u32 = 2;
 
 /// Maximum cooldown in seconds (60 minutes).
 const MAX_COOLDOWN_SECS: u64 = 3600;
@@ -50,7 +60,8 @@ struct TrustFile {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerRecordFile {
     device_id: String,
-    public_key: String,
+    /// The peer public key as base64 SubjectPublicKeyInfo DER.
+    public_key_spki: String,
     display_name: String,
     paired_at: u64,
     last_seen: u64,
@@ -70,12 +81,15 @@ struct ControlGrantFile {
 // ---------------------------------------------------------------------------
 
 /// A paired peer record.
+///
+/// The record pins the public key of the peer and the Device ID that the key
+/// derives. The listener admits a connection only for a pinned key.
 #[derive(Debug, Clone)]
 pub struct PeerRecord {
     /// The peer's Device ID.
     pub device_id: DeviceId,
-    /// The peer's X25519 static public key.
-    pub public_key: [u8; 32],
+    /// The peer's public key as SubjectPublicKeyInfo DER.
+    pub public_key_spki: SpkiDer,
     /// The peer's display name (sanitized).
     pub display_name: String,
     /// When the pairing completed (Unix timestamp).
@@ -105,6 +119,9 @@ pub struct TrustStore {
 
 impl TrustStore {
     /// Load or create the trust store from the given data directory.
+    ///
+    /// A version 1 file refuses the start. The service converts no record.
+    /// The user moves the three named items away and pairs again.
     pub fn load(data_dir: PathBuf) -> Result<Self, TrustError> {
         let path = data_dir.join(TRUST_FILE);
         let peers = if path.exists() {
@@ -118,7 +135,15 @@ impl TrustStore {
                 serde_json::from_str(&content).map_err(|e| TrustError::Corrupt {
                     detail: format!("{}: {e}", path.display()),
                 })?;
-            if file.schema_version != 1 {
+            if file.schema_version != SCHEMA_VERSION {
+                // Version 0 covers a file that carries no version field.
+                if file.schema_version <= 1 {
+                    return Err(TrustError::IdentityV1 {
+                        identity_dir: data_dir.join(IDENTITY_DIR),
+                        trust_file: path.clone(),
+                        paths_file: data_dir.join(PATHS_FILE),
+                    });
+                }
                 return Err(TrustError::Corrupt {
                     detail: format!("unsupported schema version {}", file.schema_version),
                 });
@@ -128,9 +153,16 @@ impl TrustStore {
                 let id = DeviceId::parse(&rec.device_id).map_err(|e| TrustError::Corrupt {
                     detail: format!("bad device ID: {e}"),
                 })?;
-                let pk = hex_to_key(&rec.public_key).map_err(|e| TrustError::Corrupt {
-                    detail: format!("bad public key: {e}"),
+                let spki = BASE64.decode(rec.public_key_spki.as_bytes()).map_err(|e| {
+                    TrustError::Corrupt {
+                        detail: format!("bad public key: {e}"),
+                    }
                 })?;
+                if DeviceId::from_spki(&spki) != id {
+                    return Err(TrustError::Corrupt {
+                        detail: "the public key does not derive the Device ID".to_string(),
+                    });
+                }
                 let grant = match rec.control_grant {
                     Some(g) => {
                         let cid =
@@ -148,7 +180,7 @@ impl TrustStore {
                     id.clone(),
                     PeerRecord {
                         device_id: id,
-                        public_key: pk,
+                        public_key_spki: SpkiDer::from(spki),
                         display_name: rec.display_name,
                         paired_at: rec.paired_at,
                         last_seen: rec.last_seen,
@@ -170,7 +202,7 @@ impl TrustStore {
             .values()
             .map(|r| PeerRecordFile {
                 device_id: r.device_id.full(),
-                public_key: key_to_hex(&r.public_key),
+                public_key_spki: BASE64.encode(r.public_key_spki.as_bytes()),
                 display_name: r.display_name.clone(),
                 paired_at: r.paired_at,
                 last_seen: r.last_seen,
@@ -181,7 +213,7 @@ impl TrustStore {
             })
             .collect();
         let file = TrustFile {
-            schema_version: 1,
+            schema_version: SCHEMA_VERSION,
             peers: records,
         };
         let content = serde_json::to_string_pretty(&file).map_err(|e| TrustError::Io {
@@ -512,35 +544,6 @@ fn check_file_permissions(path: &Path) -> Result<(), TrustError> {
     Ok(())
 }
 
-/// Encode a 32-byte key as a lowercase hex string.
-fn key_to_hex(key: &[u8; 32]) -> String {
-    key.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Decode a 64-character hex string to a 32-byte key.
-fn hex_to_key(hex: &str) -> Result<[u8; 32], String> {
-    if hex.len() != 64 {
-        return Err(format!("expected 64 hex characters, got {}", hex.len()));
-    }
-    let mut key = [0u8; 32];
-    for (i, byte) in key.iter_mut().enumerate() {
-        let hi = hex_digit(hex.as_bytes()[i * 2])?;
-        let lo = hex_digit(hex.as_bytes()[i * 2 + 1])?;
-        *byte = (hi << 4) | lo;
-    }
-    Ok(key)
-}
-
-/// Convert a single hex ASCII byte to its numeric value.
-fn hex_digit(b: u8) -> Result<u8, String> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(format!("invalid hex digit: {}", b as char)),
-    }
-}
-
 /// Return the current time as a Unix timestamp.
 pub fn now_unix() -> u64 {
     SystemTime::now()
@@ -554,11 +557,27 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn make_test_id(seed: u8) -> (DeviceId, [u8; 32]) {
-        let mut pk = [0u8; 32];
-        pk[0] = seed;
-        let id = DeviceId::from_public_key(&pk);
-        (id, pk)
+    /// Build a peer key in the P-256 form and its Device ID.
+    fn make_test_id(seed: u8) -> (DeviceId, SpkiDer) {
+        let key = make_spki(seed);
+        let id = DeviceId::from_spki(key.as_bytes());
+        (id, key)
+    }
+
+    /// Build a key in the P-256 SubjectPublicKeyInfo form.
+    ///
+    /// Every byte of the point is non-zero, so a raw-byte scan of the file
+    /// has teeth.
+    fn make_spki(seed: u8) -> SpkiDer {
+        let mut der = vec![0u8; 91];
+        der[..27].copy_from_slice(&lptr_secure::verifier::P256_SPKI_PREFIX);
+        for (index, byte) in der[27..].iter_mut().enumerate() {
+            *byte = seed
+                .wrapping_mul(31)
+                .wrapping_add((index as u8).wrapping_mul(7))
+                | 1;
+        }
+        SpkiDer::from(der)
     }
 
     #[test]
@@ -570,7 +589,7 @@ mod tests {
         let (id, pk) = make_test_id(1);
         let rec = PeerRecord {
             device_id: id.clone(),
-            public_key: pk,
+            public_key_spki: pk.clone(),
             display_name: "Test Device".to_string(),
             paired_at: 1000,
             last_seen: 2000,
@@ -584,7 +603,88 @@ mod tests {
         assert_eq!(store2.len(), 1);
         let loaded = store2.get(&id).unwrap();
         assert_eq!(loaded.display_name, "Test Device");
-        assert_eq!(loaded.public_key, pk);
+        assert_eq!(loaded.public_key_spki, pk);
+    }
+
+    /// A version 1 trust file refuses the start and names the three items.
+    ///
+    /// Falsification: accept version 1 in `load`. The match on the refusal
+    /// then goes RED.
+    #[test]
+    fn version_one_trust_file_is_refused() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, "{\n  \"schema_version\": 1,\n  \"peers\": []\n}").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = TrustStore::load(dir.clone()).expect_err("version 1 must be refused");
+        match err {
+            TrustError::IdentityV1 {
+                ref identity_dir,
+                ref trust_file,
+                ref paths_file,
+            } => {
+                assert_eq!(identity_dir, &dir.join(IDENTITY_DIR));
+                assert_eq!(trust_file, &path);
+                assert_eq!(paths_file, &dir.join(PATHS_FILE));
+            }
+            other => panic!("expected IdentityV1, got: {other:?}"),
+        }
+    }
+
+    /// The file holds the version 2 fields.
+    #[test]
+    fn file_holds_the_version_two_fields() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = TrustStore::load(tmp.path().to_path_buf()).unwrap();
+        let (id, pk) = make_test_id(7);
+        store
+            .insert(PeerRecord {
+                device_id: id.clone(),
+                public_key_spki: pk.clone(),
+                display_name: "v2".to_string(),
+                paired_at: 1,
+                last_seen: 1,
+                control_grant: None,
+            })
+            .unwrap();
+
+        let content = fs::read_to_string(tmp.path().join(TRUST_FILE)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["peers"][0]["device_id"], id.full());
+        assert_eq!(
+            value["peers"][0]["public_key_spki"],
+            BASE64.encode(pk.as_bytes())
+        );
+    }
+
+    /// A record whose key does not derive its Device ID is corrupt.
+    #[test]
+    fn key_must_derive_the_device_id() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (id, _) = make_test_id(11);
+        let other = make_spki(12);
+        let content = format!(
+            "{{\n  \"schema_version\": 2,\n  \"peers\": [{{\n    \
+             \"device_id\": \"{}\",\n    \"public_key_spki\": \"{}\",\n    \
+             \"display_name\": \"x\",\n    \"paired_at\": 1,\n    \
+             \"last_seen\": 1\n  }}]\n}}",
+            id.full(),
+            BASE64.encode(other.as_bytes())
+        );
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, content).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert!(
+            matches!(TrustStore::load(dir), Err(TrustError::Corrupt { .. })),
+            "a key that does not derive the ID must be corrupt"
+        );
     }
 
     #[test]
@@ -595,7 +695,7 @@ mod tests {
         store
             .insert(PeerRecord {
                 device_id: id.clone(),
-                public_key: pk,
+                public_key_spki: pk.clone(),
                 display_name: "Remove Me".to_string(),
                 paired_at: 100,
                 last_seen: 200,
@@ -621,7 +721,7 @@ mod tests {
         store
             .insert(PeerRecord {
                 device_id: id.clone(),
-                public_key: pk,
+                public_key_spki: pk.clone(),
                 display_name: "Granted".to_string(),
                 paired_at: 500,
                 last_seen: 600,
@@ -647,7 +747,7 @@ mod tests {
         store
             .insert(PeerRecord {
                 device_id: id,
-                public_key: pk,
+                public_key_spki: pk.clone(),
                 display_name: "Perm Check".to_string(),
                 paired_at: 1,
                 last_seen: 1,
@@ -784,14 +884,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn hex_roundtrip() {
-        let key = [0xABu8; 32];
-        let hex = key_to_hex(&key);
-        let back = hex_to_key(&hex).unwrap();
-        assert_eq!(key, back);
-    }
-
     /// A persisted cooldown survives a reload. An interrupted write
     /// (stale temp file) does not corrupt the previous valid state.
     /// A successful pairing reset clears the persisted state.
@@ -839,19 +931,6 @@ mod tests {
         assert!(!fc4.is_in_cooldown(), "reset must persist no cooldown");
     }
 
-    /// Build a full-entropy 32-byte key from a seed. Every byte is
-    /// non-zero so the pattern cannot match a NUL run in JSON text.
-    fn make_full_entropy_key(seed: u8) -> [u8; 32] {
-        let mut key = [0u8; 32];
-        for (i, byte) in key.iter_mut().enumerate() {
-            *byte = seed
-                .wrapping_mul(31)
-                .wrapping_add((i as u8).wrapping_mul(7))
-                | 1;
-        }
-        key
-    }
-
     /// Write two peers, reload, compare exact. Simulate an interrupted
     /// write (stale temp + previous file intact on reload). Scan the
     /// serialized bytes for test key patterns. Assert mode 0600.
@@ -861,10 +940,8 @@ mod tests {
         let dir = tmp.path().to_path_buf();
 
         // Use full-entropy keys so the raw-byte scan has teeth.
-        let pk_a = make_full_entropy_key(100);
-        let id_a = DeviceId::from_public_key(&pk_a);
-        let pk_b = make_full_entropy_key(200);
-        let id_b = DeviceId::from_public_key(&pk_b);
+        let (id_a, pk_a) = make_test_id(100);
+        let (id_b, pk_b) = make_test_id(200);
 
         // Write two peers.
         {
@@ -872,7 +949,7 @@ mod tests {
             store
                 .insert(PeerRecord {
                     device_id: id_a.clone(),
-                    public_key: pk_a,
+                    public_key_spki: pk_a.clone(),
                     display_name: "Alpha".to_string(),
                     paired_at: 1000,
                     last_seen: 2000,
@@ -882,7 +959,7 @@ mod tests {
             store
                 .insert(PeerRecord {
                     device_id: id_b.clone(),
-                    public_key: pk_b,
+                    public_key_spki: pk_b.clone(),
                     display_name: "Bravo".to_string(),
                     paired_at: 3000,
                     last_seen: 4000,
@@ -899,13 +976,13 @@ mod tests {
         assert_eq!(store2.len(), 2);
         let rec_a = store2.get(&id_a).unwrap();
         assert_eq!(rec_a.display_name, "Alpha");
-        assert_eq!(rec_a.public_key, pk_a);
+        assert_eq!(rec_a.public_key_spki, pk_a);
         assert_eq!(rec_a.paired_at, 1000);
         assert!(rec_a.control_grant.is_none());
 
         let rec_b = store2.get(&id_b).unwrap();
         assert_eq!(rec_b.display_name, "Bravo");
-        assert_eq!(rec_b.public_key, pk_b);
+        assert_eq!(rec_b.public_key_spki, pk_b);
         assert_eq!(rec_b.paired_at, 3000);
         let grant = rec_b.control_grant.as_ref().unwrap();
         assert_eq!(grant.controller_id, id_a);
@@ -929,11 +1006,11 @@ mod tests {
         let trust_path = dir.join(TRUST_FILE);
         let content = fs::read(&trust_path).unwrap();
         assert!(
-            !contains_pattern(&content, &pk_a),
+            !contains_pattern(&content, pk_a.as_bytes()),
             "raw key bytes for peer A must not appear in the trust file"
         );
         assert!(
-            !contains_pattern(&content, &pk_b),
+            !contains_pattern(&content, pk_b.as_bytes()),
             "raw key bytes for peer B must not appear in the trust file"
         );
 
@@ -948,9 +1025,7 @@ mod tests {
     }
 
     /// Return true when `haystack` contains the exact `needle` bytes.
-    fn contains_pattern(haystack: &[u8], needle: &[u8; 32]) -> bool {
-        haystack
-            .windows(needle.len())
-            .any(|w| w == needle.as_slice())
+    fn contains_pattern(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
     }
 }

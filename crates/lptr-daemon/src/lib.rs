@@ -31,8 +31,8 @@ pub use lptr_identity::keystore::KeyStoreError as IdentityError;
 // Re-export TransportError so the CLI can render transport errors.
 pub use lptr_transport::TransportError as TransportErr;
 
-// Re-export the trust gate types so the CLI wires them.
-pub use lptr_trust::{TrustKnownKeys, TrustXxGate};
+// Re-export the trust policy types so the CLI wires them.
+pub use lptr_trust::{TrustPairingGate, TrustPeerLookup};
 
 /// The time bound for one embedded stack join.
 ///
@@ -464,12 +464,12 @@ pub struct Daemon {
     overlay_semaphore: Arc<tokio::sync::Semaphore>,
     /// The listen port for inbound connections.
     listen_port: Arc<Mutex<u16>>,
-    /// The local secret key for IK handshakes (set after service start).
-    local_secret: Arc<Mutex<Option<[u8; 32]>>>,
-    /// The XX gate for inbound handshakes (set after service start).
-    xx_gate: Arc<Mutex<Option<Arc<dyn lptr_secure::XxGate>>>>,
-    /// The known-keys resolver for IK handshakes (set after service start).
-    known_keys: Arc<Mutex<Option<Arc<dyn lptr_secure::KnownKeys>>>>,
+    /// The TLS configuration of the listener (set after service start).
+    server_config: Arc<Mutex<Option<Arc<rustls::ServerConfig>>>>,
+    /// The trust lookup of the listener (set after service start).
+    trust_lookup: Arc<Mutex<Option<Arc<dyn lptr_secure::TrustLookup>>>>,
+    /// The pairing gate of the listener (set after service start).
+    pairing_gate: Arc<Mutex<Option<Arc<dyn lptr_secure::PairingGate>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -561,9 +561,9 @@ impl Daemon {
                 lptr_transport::PRE_HANDSHAKE_CAP,
             )),
             listen_port: Arc::new(Mutex::new(0)),
-            local_secret: Arc::new(Mutex::new(None)),
-            xx_gate: Arc::new(Mutex::new(None)),
-            known_keys: Arc::new(Mutex::new(None)),
+            server_config: Arc::new(Mutex::new(None)),
+            trust_lookup: Arc::new(Mutex::new(None)),
+            pairing_gate: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
             dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
@@ -618,9 +618,9 @@ impl Daemon {
                         lptr_transport::PRE_HANDSHAKE_CAP,
                     )),
                     listen_port: Arc::new(Mutex::new(0)),
-                    local_secret: Arc::new(Mutex::new(None)),
-                    xx_gate: Arc::new(Mutex::new(None)),
-                    known_keys: Arc::new(Mutex::new(None)),
+                    server_config: Arc::new(Mutex::new(None)),
+                    trust_lookup: Arc::new(Mutex::new(None)),
+                    pairing_gate: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                     dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
@@ -704,29 +704,41 @@ impl Daemon {
         &self.overlay_semaphore
     }
 
-    /// Set the handshake materials for overlay accept loops.
+    /// Set the handshake materials for the accept loops.
     ///
-    /// Call once from `cmd_service_run` after the identity and gate are
-    /// ready.
+    /// Call once from `cmd_service_run` after the identity, the trust
+    /// lookup, and the pairing gate are ready. The overlay accept loops use
+    /// the same materials as the Local listener.
     pub fn set_handshake_materials(
         &self,
         port: u16,
-        secret: [u8; 32],
-        gate: Arc<dyn lptr_secure::XxGate>,
-        known: Arc<dyn lptr_secure::KnownKeys>,
+        server_config: Arc<rustls::ServerConfig>,
+        trust: Arc<dyn lptr_secure::TrustLookup>,
+        gate: Arc<dyn lptr_secure::PairingGate>,
     ) {
         if let Ok(mut p) = self.listen_port.lock() {
             *p = port;
         }
-        if let Ok(mut s) = self.local_secret.lock() {
-            *s = Some(secret);
+        if let Ok(mut c) = self.server_config.lock() {
+            *c = Some(server_config);
         }
-        if let Ok(mut g) = self.xx_gate.lock() {
+        if let Ok(mut t) = self.trust_lookup.lock() {
+            *t = Some(trust);
+        }
+        if let Ok(mut g) = self.pairing_gate.lock() {
             *g = Some(gate);
         }
-        if let Ok(mut k) = self.known_keys.lock() {
-            *k = Some(known);
-        }
+    }
+
+    /// Build the TLS configuration of a dial to one peer.
+    ///
+    /// `policy` pins the target key: a paired dial names the Device ID, and
+    /// an overlay pairing without an ID learns the key of the listener.
+    fn dial_config(
+        &self,
+        policy: lptr_secure::ClientPolicy,
+    ) -> Result<Arc<rustls::ClientConfig>, lptr_secure::SecureError> {
+        lptr_secure::client_config(self.identity.signer(), policy)
     }
 
     /// Spawn an overlay accept loop for one stack and return the task
@@ -748,11 +760,10 @@ impl Daemon {
         // its own virtual IP, so the port does not conflict with the LAN
         // listener even when both run on the same machine.
         let port = lptr_transport::DEFAULT_PORT;
-        let secret = self.local_secret.lock().ok().and_then(|s| *s)?;
-        let gate = self.xx_gate.lock().ok().and_then(|g| g.clone())?;
-        let known = self.known_keys.lock().ok().and_then(|k| k.clone())?;
+        let config = self.server_config.lock().ok().and_then(|c| c.clone())?;
+        let trust = self.trust_lookup.lock().ok().and_then(|t| t.clone())?;
+        let gate = self.pairing_gate.lock().ok().and_then(|g| g.clone())?;
         let display_name = self.identity.display_name().to_string();
-        let public_key = *self.identity.public_key_bytes();
 
         let sem = Arc::clone(&self.overlay_semaphore);
         let overlay_profile_id = profile_id;
@@ -777,26 +788,20 @@ impl Daemon {
                     Err(_) => continue, // Cap reached; drop connection.
                 };
                 // Feed the connection into the inbound handler.
+                let config = Arc::clone(&config);
+                let trust = Arc::clone(&trust);
                 let gate = Arc::clone(&gate);
-                let known = Arc::clone(&known);
                 let sessions = Arc::clone(daemon.sessions());
                 let session_channels = Arc::clone(daemon.session_channels());
-                let trust = Arc::clone(daemon.trust_store());
+                let trust_store = Arc::clone(daemon.trust_store());
                 let registry = Arc::clone(daemon.decision_registry());
                 let mgr = Arc::clone(daemon.pairing_manager());
                 let svc_name = display_name.clone();
-                let svc_pub = public_key;
                 let inbound_profile = overlay_profile_id.clone();
 
                 tokio::spawn(async move {
-                    let mut stream = conn;
-                    let result = lptr_secure::session::handle_inbound(
-                        &mut stream,
-                        &secret,
-                        gate.as_ref(),
-                        known.as_ref(),
-                    )
-                    .await;
+                    let result =
+                        lptr_secure::accept(conn, config, trust.as_ref(), gate.as_ref()).await;
 
                     // Release the pre-handshake permit now that the
                     // handshake resolved. The established session must
@@ -804,24 +809,37 @@ impl Daemon {
                     // handshakes.
                     drop(permit);
 
-                    match result {
-                        Ok(lptr_secure::session::InboundResult::Ik(mut session)) => {
-                            let peer_id = session.peer().clone();
-                            let established = session.established_at();
+                    let (mut stream, outcome) = match result {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            log_handshake_refusal(&e);
+                            return;
+                        }
+                    };
+                    let peer_id = outcome.peer_device_id().clone();
+
+                    match outcome.mode() {
+                        lptr_secure::SessionMode::Paired => {
+                            let mut session = lptr_secure::session::Session::new(
+                                peer_id.clone(),
+                                lptr_secure::SessionMode::Paired,
+                                false,
+                            );
                             // Record the overlay profile so point paths
                             // marks the active row for inbound sessions.
                             session.set_connected_via(inbound_profile.clone(), String::new(), port);
-                            if let Ok(mut ts) = trust.lock() {
+                            let established = session.established_at();
+                            if let Ok(mut ts) = trust_store.lock() {
                                 ts.touch(&peer_id);
                             }
                             if let Ok(mut st) = sessions.lock() {
-                                st.insert(*session);
+                                st.insert(session);
                             }
                             let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
                             if let Ok(mut ch) = session_channels.lock() {
                                 ch.insert(peer_id.clone(), cmd_tx);
                             }
-                            run_ik_session(
+                            run_session(
                                 stream,
                                 peer_id,
                                 established,
@@ -831,8 +849,7 @@ impl Daemon {
                             )
                             .await;
                         }
-                        Ok(lptr_secure::session::InboundResult::Xx(boxed_xx)) => {
-                            let xx = *boxed_xx;
+                        lptr_secure::SessionMode::PairingOnly => {
                             let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
                             let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
                             let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
@@ -886,9 +903,8 @@ impl Daemon {
                                 safety_dur,
                                 lptr_trust::wire::run_responder(
                                     &mut stream,
-                                    xx,
+                                    outcome,
                                     &svc_name,
-                                    &svc_pub,
                                     &mgr,
                                     decision_fut,
                                     decide_fn,
@@ -896,6 +912,10 @@ impl Daemon {
                                 ),
                             )
                             .await;
+
+                            if let Ok(Err(ref e)) = resp {
+                                log_pairing_refusal(e);
+                            }
 
                             let registered_id = req_id_holder.lock().ok().and_then(|h| h.clone());
                             if let Some(ref id) = registered_id {
@@ -913,7 +933,6 @@ impl Daemon {
                                 registry.remove(id);
                             }
                         }
-                        Err(_) => {}
                     }
                 });
             }
@@ -1353,6 +1372,9 @@ impl Daemon {
     }
 
     /// Build the self-info reply.
+    ///
+    /// The public key field carries the SubjectPublicKeyInfo DER of the
+    /// device key as lowercase base32.
     pub fn self_info(&self) -> SelfInfo {
         SelfInfo {
             device_id: self.identity.device_id().full(),
@@ -1400,7 +1422,7 @@ impl Daemon {
 
     /// Count paired and online peers.
     ///
-    /// A paired peer is online when it has a live IK session in the
+    /// A paired peer is online when it has a live session in the
     /// session table OR is present in the discovery cache.
     fn peer_counts(&self) -> (usize, usize) {
         let ts = match self.trust_store.lock() {
@@ -1445,7 +1467,7 @@ impl Daemon {
 }
 
 // ---------------------------------------------------------------------------
-// Shared IK session task
+// Shared session task
 // ---------------------------------------------------------------------------
 
 /// Timeout for a single ping probe reply, in seconds.
@@ -1457,17 +1479,47 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
-/// Run the read/write loop for an established IK session.
+/// Log the reason the listener closed an inbound connection.
 ///
-/// Both inbound and outbound IK sessions call this function. The task:
-/// - reads encrypted frames from the stream and dispatches them through the mux
+/// The peer sees one alert for every refusal. The reason stays local.
+pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
+    match error {
+        lptr_secure::SecureError::PeerRefused { reason } => {
+            tracing::warn!("inbound connection closed: {}", reason.as_str());
+        }
+        other => tracing::debug!("inbound handshake failed: {other}"),
+    }
+}
+
+/// Log the refusal of an inbound pairing request.
+///
+/// The listener admitted the key for a pairing, and the pairing layer then
+/// refused the request. A cooldown or a pending request closes the gate.
+pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
+    match error {
+        lptr_trust::TrustError::AlreadyPending
+        | lptr_trust::TrustError::AlreadyPaired
+        | lptr_trust::TrustError::CooldownActive { .. } => {
+            tracing::warn!(
+                "inbound pairing closed: {}",
+                lptr_secure::RefusalReason::GateClosed.as_str()
+            );
+        }
+        other => tracing::debug!("inbound pairing failed: {other}"),
+    }
+}
+
+/// Run the read/write loop for an established paired session.
+///
+/// Both inbound and outbound sessions call this function. The task:
+/// - reads frames from the TLS stream and dispatches them through the mux
 /// - auto-replies to inbound PINGs with PONGs
 /// - accepts [`SessionCmd`] commands to send outbound PINGs
 /// - deregisters the session from the table on close, error, or violation
 ///
 /// The caller inserts the session into the table and the channel map before
 /// spawning this function. On return the function removes both entries.
-pub async fn run_ik_session<S>(
+pub async fn run_session<S>(
     mut stream: S,
     peer_id: DeviceId,
     established: Instant,
@@ -1477,29 +1529,21 @@ pub async fn run_ik_session<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use lptr_secure::session::{read_frame, write_frame};
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: HashMap<u64, tokio::sync::oneshot::Sender<Duration>> = HashMap::new();
 
     loop {
-        // Read a u16 BE length prefix from the stream, or receive a command.
-        let mut len_buf = [0u8; 2];
         tokio::select! {
-            read_result = stream.read_exact(&mut len_buf) => {
-                if read_result.is_err() {
-                    break; // EOF or I/O error: the connection closed.
-                }
-                let frame_len = u16::from_be_bytes(len_buf) as usize;
-                if frame_len == 0 {
-                    break; // Empty frame: treat as protocol violation.
-                }
-                let mut ciphertext = vec![0u8; frame_len];
-                if stream.read_exact(&mut ciphertext).await.is_err() {
-                    break;
-                }
+            read_result = read_frame(&mut stream) => {
+                let frame = match read_result {
+                    Ok(f) => f,
+                    // EOF, an I/O error, or an empty frame: the session ends.
+                    Err(_) => break,
+                };
 
-                // Decrypt and process through the mux.
+                // Dispatch the frame through the mux of this session.
                 let event = {
                     let mut st = match sessions.lock() {
                         Ok(g) => g,
@@ -1509,10 +1553,7 @@ pub async fn run_ik_session<S>(
                         Some(s) if s.established_at() == established => s,
                         _ => break, // Our session was replaced or removed.
                     };
-                    match session.decrypt(&ciphertext) {
-                        Ok(plaintext) => session.mux_mut().process_frame(&plaintext),
-                        Err(_) => break, // Decryption failure: close.
-                    }
+                    session.mux_mut().process_frame(&frame)
                 };
 
                 match event {
@@ -1527,18 +1568,11 @@ pub async fn run_ik_session<S>(
                                 Some(s) if s.established_at() == established => s,
                                 _ => break,
                             };
-                            let plain = match session.mux_mut().build_pong(token) {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            };
-                            session.encrypt(&plain)
+                            session.mux_mut().build_pong(token)
                         };
                         match reply {
-                            Ok(ct) => {
-                                let len = (ct.len() as u16).to_be_bytes();
-                                if stream.write_all(&len).await.is_err()
-                                    || stream.write_all(&ct).await.is_err()
-                                {
+                            Ok(frame) => {
+                                if write_frame(&mut stream, &frame).await.is_err() {
                                     break;
                                 }
                             }
@@ -1564,7 +1598,7 @@ pub async fn run_ik_session<S>(
                 match cmd {
                     Some(SessionCmd::PingProbe { token, reply }) => {
                         // Build and send a PING frame.
-                        let ct = {
+                        let probe = {
                             let mut st = match sessions.lock() {
                                 Ok(g) => g,
                                 Err(_) => break,
@@ -1573,18 +1607,11 @@ pub async fn run_ik_session<S>(
                                 Some(s) if s.established_at() == established => s,
                                 _ => break,
                             };
-                            let plain = match session.mux_mut().build_ping(token) {
-                                Ok(p) => p,
-                                Err(_) => break,
-                            };
-                            session.encrypt(&plain)
+                            session.mux_mut().build_ping(token)
                         };
-                        match ct {
-                            Ok(ct) => {
-                                let len = (ct.len() as u16).to_be_bytes();
-                                if stream.write_all(&len).await.is_err()
-                                    || stream.write_all(&ct).await.is_err()
-                                {
+                        match probe {
+                            Ok(frame) => {
+                                if write_frame(&mut stream, &frame).await.is_err() {
                                     let _ = reply; // Drop the reply channel.
                                     break;
                                 }
@@ -1615,7 +1642,7 @@ pub async fn run_ik_session<S>(
 }
 
 // ---------------------------------------------------------------------------
-// Outbound IK dial
+// Outbound dial
 // ---------------------------------------------------------------------------
 
 /// Errors from the outbound dial.
@@ -1627,9 +1654,11 @@ pub enum DialError {
     NoAddress,
     /// The TCP connection failed.
     ConnectFailed(String),
-    /// The IK handshake was rejected (unknown key on the peer).
-    PeerRejectedIk,
-    /// The IK handshake failed for another reason.
+    /// The listener refused this device.
+    PeerRejected,
+    /// The key of the listener does not match the dial target.
+    PeerBindingMismatch,
+    /// The handshake failed for another reason.
     HandshakeFailed(String),
     /// No candidate answered inside the walk budget. The value holds
     /// the budget in seconds.
@@ -1644,7 +1673,10 @@ impl std::fmt::Display for DialError {
             Self::NotPaired => write!(f, "the peer is not paired"),
             Self::NoAddress => write!(f, "no address available for the peer"),
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
-            Self::PeerRejectedIk => write!(f, "the peer rejected the IK handshake"),
+            Self::PeerRejected => write!(f, "the peer rejected the connection"),
+            Self::PeerBindingMismatch => {
+                write!(f, "the peer key does not match the target device")
+            }
             Self::HandshakeFailed(d) => write!(f, "handshake failed: {d}"),
             Self::WalkTimeout(secs) => {
                 write!(f, "no candidate answered within {secs} seconds")
@@ -1656,26 +1688,24 @@ impl std::fmt::Display for DialError {
 
 /// Dial a specific paired peer by Device ID.
 ///
-/// Looks up the peer's public key in the trust store, resolves an
-/// address from the discovery cache, opens a TCP connection, runs
-/// `ik_initiate`, inserts the session into the table, and spawns the
-/// shared session task.
+/// Checks that the peer is in the trust store, resolves an address from the
+/// discovery cache and the hint store, opens a connection, runs the TLS
+/// handshake with the target policy, inserts the session into the table, and
+/// spawns the shared session task.
 pub async fn dial_peer_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
-    local_secret: &[u8; 32],
 ) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
-    // Look up the peer's public key in the trust store.
-    let public_key = {
+    // The peer must be paired. The TLS policy pins its key.
+    {
         let ts = daemon
             .trust_store()
             .lock()
             .map_err(|_| DialError::LockPoisoned)?;
-        match ts.get(peer_id) {
-            Some(r) => r.public_key,
-            None => return Err(DialError::NotPaired),
+        if ts.get(peer_id).is_none() {
+            return Err(DialError::NotPaired);
         }
-    };
+    }
 
     // Build an ordered candidate list (transport order: Local first,
     // then overlay paths ordered by most recent hint).
@@ -1764,23 +1794,26 @@ pub async fn dial_peer_by_id(
         Err(_) => return Err(DialError::WalkTimeout(budget.as_secs())),
     };
 
-    let mut stream = stream.ok_or(DialError::NoAddress)?;
+    let stream = stream.ok_or(DialError::NoAddress)?;
 
-    // Run the IK handshake as the initiator.
-    let transport =
-        lptr_secure::handshake::ik_initiate(&mut stream, local_secret, &public_key, peer_id)
+    // Run the TLS handshake as the dialer. The policy pins the target key.
+    let config = daemon
+        .dial_config(lptr_secure::ClientPolicy::Target(peer_id.clone()))
+        .map_err(|e| DialError::HandshakeFailed(e.to_string()))?;
+    let (mut stream, _outcome) =
+        lptr_secure::connect(stream, config, lptr_secure::SessionMode::Paired)
             .await
-            .map_err(|e| match e {
-                lptr_secure::SecureError::UnknownKey => DialError::PeerRejectedIk,
-                lptr_secure::SecureError::Io { .. } => DialError::PeerRejectedIk,
-                lptr_secure::SecureError::HandshakeTimeout { .. } => {
-                    DialError::HandshakeFailed(e.to_string())
-                }
-                other => DialError::HandshakeFailed(other.to_string()),
-            })?;
+            .map_err(dial_secure_error)?;
+
+    // The listener checks our key after we finished our own handshake. Read
+    // the refusal before the session enters the table.
+    lptr_secure::handshake::check_refusal(&mut stream)
+        .await
+        .map_err(dial_secure_error)?;
 
     // Build the session (we are the initiator).
-    let mut session = lptr_secure::session::Session::new(peer_id.clone(), transport, true);
+    let mut session =
+        lptr_secure::session::Session::new(peer_id.clone(), lptr_secure::SessionMode::Paired, true);
     // Record which network profile and address the session connected
     // through so `point paths` can mark the active row.
     if let Some(ref profile) = connected_profile
@@ -1876,7 +1909,7 @@ pub async fn dial_peer_by_id(
     let task_sessions = Arc::clone(daemon.sessions());
     let task_channels = Arc::clone(daemon.session_channels());
     tokio::spawn(async move {
-        run_ik_session(
+        run_session(
             stream,
             task_peer,
             established,
@@ -1892,6 +1925,19 @@ pub async fn dial_peer_by_id(
     drop(evicted);
 
     Ok(cmd_tx)
+}
+
+/// Map a channel error of the dial to the error that the user reads.
+///
+/// A refusal by the listener and a wrong key of the listener are two
+/// different messages. Every other failure is a dial failure.
+fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
+    match error {
+        lptr_secure::SecureError::PeerRejected => DialError::PeerRejected,
+        lptr_secure::SecureError::PeerBindingMismatch => DialError::PeerBindingMismatch,
+        lptr_secure::SecureError::Io { .. } => DialError::PeerRejected,
+        other => DialError::HandshakeFailed(other.to_string()),
+    }
 }
 
 /// Filter discovered peers by the paired-device set.
@@ -2046,8 +2092,8 @@ mod tests {
     fn filter_paired_excludes_paired_ids() {
         let pk_paired = [1u8; 32];
         let pk_unpaired = [2u8; 32];
-        let id_paired = DeviceId::from_public_key(&pk_paired);
-        let id_unpaired = DeviceId::from_public_key(&pk_unpaired);
+        let id_paired = DeviceId::from_spki(&pk_paired);
+        let id_unpaired = DeviceId::from_spki(&pk_unpaired);
 
         let mut paired = HashSet::new();
         paired.insert(id_paired.full());
@@ -2066,7 +2112,7 @@ mod tests {
     #[test]
     fn filter_paired_empty_set_passes_all() {
         let pk = [3u8; 32];
-        let id = DeviceId::from_public_key(&pk);
+        let id = DeviceId::from_spki(&pk);
         let empty: HashSet<String> = HashSet::new();
 
         assert!(
@@ -2097,13 +2143,13 @@ mod tests {
         let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
 
         // Create a fake paired peer.
-        let peer_pk = [42u8; 32];
-        let peer_id = DeviceId::from_public_key(&peer_pk);
+        let peer_pk = lptr_identity::SpkiDer::from(vec![42u8; 91]);
+        let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
         {
             let mut ts = daemon.trust_store().lock().unwrap();
             let record = lptr_trust::store::PeerRecord {
                 device_id: peer_id.clone(),
-                public_key: peer_pk,
+                public_key_spki: peer_pk,
                 display_name: "test-peer".to_string(),
                 paired_at: 1,
                 last_seen: 1,

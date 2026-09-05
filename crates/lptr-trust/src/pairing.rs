@@ -78,7 +78,7 @@ pub struct PairingRequest {
     pub created_at: Instant,
     /// The deadline for the current window (pending or verification).
     pub deadline: Instant,
-    /// The handshake outcome (set after the XX handshake completes).
+    /// The handshake outcome (set after the handshake completes).
     pub handshake: Option<HandshakeOutcome>,
     /// The peer's claimed display name (sanitized).
     pub claimed_name: String,
@@ -105,8 +105,8 @@ impl PairingRequest {
     }
 
     /// Clear all verification material when the request reaches a
-    /// terminal state. Removes the handshake outcome (transport secret
-    /// and remote static key), the derived triple, and the card set.
+    /// terminal state. Removes the handshake outcome (the pairing material
+    /// and the peer key), the derived triple, and the card set.
     fn clear_secrets(&mut self) {
         self.handshake = None;
         self.triple = None;
@@ -171,12 +171,12 @@ impl PairingManager {
         self.verification_window = duration;
     }
 
-    /// Return `true` when the service may accept an XX handshake.
+    /// Return `true` when the service may start a pairing right now.
     ///
-    /// This is called by the [`TrustXxGate`](crate::TrustXxGate). Accepts
-    /// when no cooldown is active and the inbound slot is free (or the
-    /// existing inbound request has expired).
-    pub fn may_accept_xx(&self) -> bool {
+    /// This is the answer of the [`TrustPairingGate`](crate::TrustPairingGate).
+    /// The gate opens when no cooldown runs and the inbound slot is free (or
+    /// the existing inbound request has expired).
+    pub fn may_pair_now(&self) -> bool {
         // Check cooldown.
         if let Ok(fc) = self.failure_counter.lock()
             && fc.is_in_cooldown()
@@ -228,8 +228,7 @@ impl PairingManager {
         }
 
         // Peer binding check.
-        let derived_id = outcome.remote_device_id();
-        if &derived_id != peer {
+        if outcome.peer_device_id() != peer {
             return Err(crate::TrustError::PeerBindingMismatch);
         }
 
@@ -262,7 +261,7 @@ impl PairingManager {
         Ok(id_hex)
     }
 
-    /// Register an inbound pairing request (after XX handshake on the
+    /// Register an inbound pairing request (after the handshake on the
     /// target side).
     pub fn create_inbound(
         &mut self,
@@ -389,14 +388,15 @@ impl PairingManager {
             });
         }
 
-        let outcome = req
+        let material = req
             .handshake
             .as_ref()
+            .and_then(|outcome| outcome.sas_material())
             .ok_or_else(|| crate::TrustError::RequestNotFound {
                 id: request_id.to_string(),
             })?;
 
-        let triple = verify::derive_triple(outcome.hash(), outcome.transport_secret());
+        let triple = verify::triple_from_material(material);
         let (cards, true_index) = verify::build_cards(triple);
 
         req.state = RequestState::Verifying;
@@ -423,14 +423,15 @@ impl PairingManager {
             });
         }
 
-        let outcome = req
+        let material = req
             .handshake
             .as_ref()
+            .and_then(|outcome| outcome.sas_material())
             .ok_or_else(|| crate::TrustError::RequestNotFound {
                 id: request_id.to_string(),
             })?;
 
-        let triple = verify::derive_triple(outcome.hash(), outcome.transport_secret());
+        let triple = verify::triple_from_material(material);
         req.state = RequestState::Verifying;
         req.deadline = Instant::now() + window;
         req.triple = Some(triple);
@@ -484,16 +485,15 @@ impl PairingManager {
         }
     }
 
-    /// Complete the pairing: write trust records on both sides.
+    /// Complete the pairing: write the trust record of this side.
     ///
-    /// Called after a successful pick. The `is_target` flag indicates
-    /// whether this device is the controlled (target) end.
+    /// Called after a successful pick. The record pins the public key of the
+    /// peer and the Device ID that the key derives. The inbound (target) side
+    /// also records the control grant.
     pub fn complete_pairing(
         &mut self,
         request_id: &str,
         direction: Direction,
-        _local_public_key: &[u8; 32],
-        _local_display_name: &str,
     ) -> Result<(), crate::TrustError> {
         let req = match direction {
             Direction::Inbound => self.find_inbound_mut(request_id)?,
@@ -507,8 +507,8 @@ impl PairingManager {
             .ok_or_else(|| crate::TrustError::RequestNotFound {
                 id: request_id.to_string(),
             })?
-            .remote_static()
-            .to_owned();
+            .peer_spki()
+            .clone();
         let peer_name = req.claimed_name.clone();
         let now = store::now_unix();
 
@@ -525,7 +525,7 @@ impl PairingManager {
 
         let record = PeerRecord {
             device_id: peer_id.clone(),
-            public_key: peer_key,
+            public_key_spki: peer_key,
             display_name: peer_name,
             paired_at: now,
             last_seen: now,
@@ -849,8 +849,7 @@ mod tests {
         TempDir,
     ) {
         let tmp = TempDir::new().unwrap();
-        let local_pk = [1u8; 32];
-        let local_id = DeviceId::from_public_key(&local_pk);
+        let local_id = DeviceId::from_spki(make_spki(1).as_bytes());
         let ts = Arc::new(Mutex::new(
             TrustStore::load(tmp.path().to_path_buf()).unwrap(),
         ));
@@ -858,96 +857,28 @@ mod tests {
         (local_id, ts, fc, tmp)
     }
 
-    fn make_outcome(peer_pk: &[u8; 32]) -> HandshakeOutcome {
-        // We need to construct a HandshakeOutcome. Since its fields are
-        // private, we run an actual XX handshake.
-        use snow::Builder;
-        let local_secret = [0xAAu8; 32];
+    /// Build a peer key in the P-256 form from a seed.
+    fn make_spki(seed: u8) -> lptr_identity::SpkiDer {
+        let mut der = vec![0u8; 91];
+        der[..27].copy_from_slice(&lptr_secure::verifier::P256_SPKI_PREFIX);
+        for (index, byte) in der[27..].iter_mut().enumerate() {
+            *byte = seed.wrapping_mul(31).wrapping_add(index as u8) | 1;
+        }
+        lptr_identity::SpkiDer::from(der)
+    }
 
-        let pattern = lptr_secure::NOISE_XX_PATTERN;
-        let mut initiator = Builder::new(pattern.parse().unwrap())
-            .local_private_key(&local_secret)
-            .unwrap()
-            .build_initiator()
-            .unwrap();
-        let mut responder = Builder::new(pattern.parse().unwrap())
-            .local_private_key(peer_pk)
-            .unwrap()
-            .build_responder()
-            .unwrap();
-
-        let mut buf = vec![0u8; 65535];
-        let mut payload = vec![0u8; 65535];
-
-        // Message 1.
-        let len = initiator.write_message(&[], &mut buf).unwrap();
-        let msg1 = buf[..len].to_vec();
-        let _ = responder.read_message(&msg1, &mut payload).unwrap();
-
-        // Message 2.
-        let len = responder.write_message(&[], &mut buf).unwrap();
-        let msg2 = buf[..len].to_vec();
-        let _ = initiator.read_message(&msg2, &mut payload).unwrap();
-
-        // Message 3.
-        let len = initiator.write_message(&[], &mut buf).unwrap();
-        let msg3 = buf[..len].to_vec();
-        let _ = responder.read_message(&msg3, &mut payload).unwrap();
-
-        // Extract outcome from responder side (we want the initiator's
-        // public key as remote_static, which matches peer_pk through
-        // the actual Noise derivation).
-        // Actually, for testing we need the outcome from the initiator side
-        // since the initiator knows the responder's static key.
-
-        // The initiator's view: remote_static = responder's public key.
-        let rs = initiator.get_remote_static().unwrap();
-        let hash = initiator.get_handshake_hash();
-        let mut hash_arr = [0u8; 32];
-        hash_arr.copy_from_slice(&hash[..32]);
-        let mut rs_arr = [0u8; 32];
-        rs_arr.copy_from_slice(&rs[..32]);
-
-        // Build the HandshakeOutcome manually using the test constructor
-        // pattern from the handshake module. Since HandshakeOutcome fields
-        // are private, we need the actual xx_initiate/xx_respond path.
-        // For unit tests, we use the tokio duplex approach.
-        // But for pairing manager tests, we only need the hash and
-        // remote_static. Let's use a simpler approach.
-
-        // Actually the HandshakeOutcome constructor is private. We need to
-        // run the actual async handshake. Let's use tokio::runtime::Runtime.
-        use lptr_secure::handshake;
-        let rt = tokio::runtime::Runtime::new().unwrap();
-
-        rt.block_on(async {
-            let (mut client, mut server) = tokio::io::duplex(8192);
-            let peer_id = DeviceId::from_public_key(
-                &x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*peer_pk))
-                    .to_bytes(),
-            );
-
-            let init_handle = tokio::spawn(async move {
-                handshake::xx_initiate(&mut client, &local_secret, &peer_id).await
-            });
-
-            let _preamble = lptr_proto::build_preamble(lptr_proto::HANDSHAKE_XX);
-            let resp_pk = *peer_pk;
-            let resp_handle = tokio::spawn(async move {
-                let (_, preamble_buf) = handshake::read_preamble(&mut server).await.unwrap();
-                struct AllowAll;
-                impl lptr_secure::XxGate for AllowAll {
-                    fn may_accept_xx(&self) -> bool {
-                        true
-                    }
-                }
-                handshake::xx_respond(&mut server, &resp_pk, &preamble_buf, &AllowAll).await
-            });
-
-            let xx = init_handle.await.unwrap().unwrap();
-            let _ = resp_handle.await.unwrap().unwrap();
-            xx.outcome
-        })
+    /// Build a pairing-only outcome for a peer key.
+    ///
+    /// The material stands for the 32 exporter bytes of a real handshake.
+    fn make_outcome(seed: u8) -> (DeviceId, HandshakeOutcome) {
+        let spki = make_spki(seed);
+        let peer_id = DeviceId::from_spki(spki.as_bytes());
+        let outcome = HandshakeOutcome::from_parts(
+            spki,
+            lptr_secure::SessionMode::PairingOnly,
+            Some([seed; 32]),
+        );
+        (peer_id, outcome)
     }
 
     #[test]
@@ -955,13 +886,8 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [2u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(2);
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr.create_outbound(&peer_id, outcome).unwrap();
         assert_eq!(id.len(), 8);
 
@@ -975,16 +901,11 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [3u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(3);
 
-        let outcome1 = make_outcome(&peer_secret);
-        mgr.create_outbound(&peer_id, outcome1).unwrap();
+        mgr.create_outbound(&peer_id, outcome).unwrap();
 
-        let outcome2 = make_outcome(&peer_secret);
+        let (_, outcome2) = make_outcome(3);
         let err = mgr.create_outbound(&peer_id, outcome2).unwrap_err();
         assert!(matches!(err, crate::TrustError::AlreadyPending));
     }
@@ -994,18 +915,13 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [4u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(4);
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr.create_outbound(&peer_id, outcome).unwrap();
         mgr.cancel(&id).unwrap();
 
         // The slot is now free for a new request.
-        let outcome2 = make_outcome(&peer_secret);
+        let (_, outcome2) = make_outcome(4);
         mgr.create_outbound(&peer_id, outcome2).unwrap();
     }
 
@@ -1018,13 +934,8 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [10u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(10);
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr.create_inbound(&peer_id, outcome, "test").unwrap();
 
         // Allow moves the request to Verifying and sets the cards.
@@ -1063,13 +974,8 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [12u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(12);
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr
             .create_inbound(&peer_id, outcome, "paired-peer")
             .unwrap();
@@ -1082,9 +988,7 @@ mod tests {
         assert!(result, "a correct pick must return true");
 
         // Complete the pairing on the inbound (target) side.
-        let local_pk = [1u8; 32];
-        mgr.complete_pairing(&id, Direction::Inbound, &local_pk, "local")
-            .unwrap();
+        mgr.complete_pairing(&id, Direction::Inbound).unwrap();
 
         // The trust record must exist.
         let store = mgr.trust_store().lock().unwrap();
@@ -1119,13 +1023,8 @@ mod tests {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = PairingManager::new(local_id, ts, fc);
 
-        let peer_secret = [5u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(5);
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr
             .create_inbound(&peer_id, outcome, "hello\x1B[31mworld")
             .unwrap();
@@ -1152,11 +1051,7 @@ mod tests {
         }
 
         // Drive a full pairing to clear the counter.
-        let peer_secret = [20u8; 32];
-        let peer_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(peer_secret))
-                .to_bytes();
-        let peer_id = DeviceId::from_public_key(&peer_pub);
+        let (peer_id, outcome) = make_outcome(20);
 
         // Reset the cooldown so create_inbound succeeds (the cooldown
         // check is inside create_inbound).
@@ -1165,7 +1060,6 @@ mod tests {
             fc.reset().unwrap();
         }
 
-        let outcome = make_outcome(&peer_secret);
         let id = mgr.create_inbound(&peer_id, outcome, "peer").unwrap();
         let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
         let result = mgr.validate_pick(&id, true_index).unwrap();
@@ -1181,9 +1075,7 @@ mod tests {
             assert!(fc.is_in_cooldown());
         }
 
-        let local_pk = [1u8; 32];
-        mgr.complete_pairing(&id, Direction::Inbound, &local_pk, "local")
-            .unwrap();
+        mgr.complete_pairing(&id, Direction::Inbound).unwrap();
 
         // The in-memory counter must be cleared.
         {

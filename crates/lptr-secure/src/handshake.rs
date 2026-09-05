@@ -1,925 +1,678 @@
-//! Noise handshake drivers: XX (first contact) and IK (paired devices).
+//! The handshake drivers of the channel: the dialer and the listener.
 //!
-//! Both drivers exchange the 8-byte preamble, bind it as the Noise prologue,
-//! and run the handshake to completion over an async byte stream. The XX
-//! driver produces a [`HandshakeOutcome`]. The IK driver produces a
-//! [`snow::TransportState`] for session establishment.
+//! Every connection starts with the 8-byte plaintext preamble. The TLS 1.3
+//! handshake follows it. Both ends present a raw public key, so the Device ID
+//! of the peer comes from the certificate message of the handshake.
+//!
+//! The listener reads the preamble first. A wrong magic or a wrong version
+//! closes the connection before any TLS byte.
 
-use crate::{
-    HANDSHAKE_TIMEOUT_SECS, HandshakeOutcome, KnownKeys, NOISE_IK_PATTERN, NOISE_XX_PATTERN,
-    SecureError, XxGate,
+use std::sync::Arc;
+
+use lptr_identity::{DeviceId, SpkiDer};
+use lptr_proto::{PREAMBLE_LEN, build_preamble, parse_preamble};
+use rustls::{AlertDescription, CertificateError, ClientConfig, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::{Duration, Instant, timeout_at};
+use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
+
+use crate::config::{require_alpn_v2, server_name};
+use crate::verifier::{
+    PairingGate, RefusalReason, SessionMode, TrustLookup, admit_session, is_p256_spki,
 };
-use lptr_identity::DeviceId;
-use lptr_proto::{HANDSHAKE_IK, HANDSHAKE_XX, PREAMBLE_LEN, build_preamble, parse_preamble};
-use snow::{Builder, HandshakeState, TransportState};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::{Duration, timeout};
+use crate::{HANDSHAKE_TIMEOUT_SECS, SecureError};
 
-/// Maximum size of a single Noise handshake message (spec: 65535, but
-/// real XX/IK messages are much smaller; 4096 is generous).
-const MAX_HS_MSG: usize = 4096;
-
-// ---------------------------------------------------------------------------
-// XX handshake
-// ---------------------------------------------------------------------------
-
-/// Run the XX handshake as the initiator.
+/// The exporter label of the pairing symbols.
 ///
-/// Sends the preamble, runs the 3-message XX pattern, and returns a
-/// [`HandshakeOutcome`] with the handshake hash and the remote static key.
-/// The initiator also verifies that the remote static key derives to the
-/// expected `target` Device ID (peer binding check).
-pub async fn xx_initiate<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    target: &DeviceId,
-) -> Result<crate::XxOutcome, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(deadline, xx_initiate_inner(stream, local_secret, target))
-        .await
-        .map_err(|_| SecureError::HandshakeTimeout {
-            secs: HANDSHAKE_TIMEOUT_SECS,
-        })?
+/// RFC 5705 section 4 reserves the `EXPERIMENTAL` prefix for a private label.
+/// Both ends of one handshake export the same bytes under it.
+pub const SAS_LABEL: &[u8] = b"EXPERIMENTAL-LPTR-SAS-v3";
+
+/// The byte length of the pairing material.
+pub const SAS_MATERIAL_LEN: usize = 32;
+
+/// The time the dialer waits for a refusal, in milliseconds.
+///
+/// In TLS 1.3 the listener checks the dialer key after the dialer finished
+/// its own handshake. The refusal reaches the dialer as an alert on its first
+/// read. No end sends an application byte first, so this read takes no frame
+/// of the inner protocol.
+pub const REFUSAL_PROBE_MS: u64 = 200;
+
+/// The result of a completed handshake.
+///
+/// Both ends hold the raw public key of the peer and its Device ID. A
+/// pairing-only session also holds the exporter material of the pairing
+/// symbols.
+#[derive(Clone)]
+pub struct HandshakeOutcome {
+    /// The SubjectPublicKeyInfo DER of the peer key.
+    peer_spki: SpkiDer,
+    /// The Device ID that the peer key derives.
+    peer_device_id: DeviceId,
+    /// What the session may carry.
+    mode: SessionMode,
+    /// The 32 exporter bytes of a pairing-only session.
+    sas_material: Option<[u8; SAS_MATERIAL_LEN]>,
 }
 
-async fn xx_initiate_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    target: &DeviceId,
-) -> Result<crate::XxOutcome, SecureError>
+impl HandshakeOutcome {
+    /// The SubjectPublicKeyInfo DER of the peer key.
+    pub fn peer_spki(&self) -> &SpkiDer {
+        &self.peer_spki
+    }
+
+    /// The Device ID of the peer.
+    pub fn peer_device_id(&self) -> &DeviceId {
+        &self.peer_device_id
+    }
+
+    /// What the session may carry.
+    pub fn mode(&self) -> SessionMode {
+        self.mode
+    }
+
+    /// The exporter material of the pairing symbols.
+    ///
+    /// The value is set for a pairing-only session only. A paired session
+    /// needs no symbols.
+    pub fn sas_material(&self) -> Option<&[u8; SAS_MATERIAL_LEN]> {
+        self.sas_material.as_ref()
+    }
+
+    /// Build an outcome from raw values. Test use only.
+    ///
+    /// The caller must give values that a real handshake could produce.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn from_parts(
+        peer_spki: SpkiDer,
+        mode: SessionMode,
+        sas_material: Option<[u8; SAS_MATERIAL_LEN]>,
+    ) -> Self {
+        let peer_device_id = DeviceId::from_spki(peer_spki.as_bytes());
+        Self {
+            peer_spki,
+            peer_device_id,
+            mode,
+            sas_material,
+        }
+    }
+}
+
+/// The pairing material never reaches the output.
+impl std::fmt::Debug for HandshakeOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HandshakeOutcome")
+            .field("peer_device_id", &self.peer_device_id)
+            .field("mode", &self.mode)
+            .field("has_sas_material", &self.sas_material.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Dial a peer: send the preamble, then run the TLS handshake.
+///
+/// `config` carries the policy of this dial: a target Device ID or the learn
+/// policy of an overlay pairing. `mode` says what the session may carry. A
+/// pairing-only dial exports the pairing material.
+///
+/// The whole call runs under the handshake deadline, counted from the write
+/// of the preamble.
+pub async fn connect<S>(
+    stream: S,
+    config: Arc<ClientConfig>,
+    mode: SessionMode,
+) -> Result<(client::TlsStream<S>, HandshakeOutcome), SecureError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let preamble = build_preamble(HANDSHAKE_XX);
+    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let mut stream = stream;
 
-    // Build the Noise initiator with the preamble as prologue.
-    let params = NOISE_XX_PATTERN
-        .parse()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("parse noise params: {e}"),
-        })?;
-    let mut hs: HandshakeState = Builder::new(params)
-        .local_private_key(local_secret)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set local key: {e}"),
-        })?
-        .prologue(&preamble)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set prologue: {e}"),
-        })?
-        .build_initiator()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("build initiator: {e}"),
-        })?;
-
-    // Send preamble.
-    write_all(stream, &preamble).await?;
-
-    // XX message 1: initiator -> responder (e).
-    let msg1 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg1).await?;
-
-    // XX message 2: responder -> initiator (e, ee, s, es).
-    // After this message, the remote static key is known.
-    let _payload2 = recv_hs_msg(stream, &mut hs).await?;
-
-    // Peer binding check: verify the remote static key BEFORE sending
-    // message 3. Message 3 carries the initiator's static key; sending it
-    // to a spoofing responder would reveal the initiator's identity.
-    let rs = hs
-        .get_remote_static()
-        .ok_or_else(|| SecureError::HandshakeFailed {
-            detail: "no remote static after XX message 2".to_string(),
-        })?;
-    let rs_arr: &[u8; 32] = rs.try_into().map_err(|_| SecureError::HandshakeFailed {
-        detail: "remote static is not 32 bytes".to_string(),
+    let preamble = build_preamble();
+    timeout_at(deadline, async {
+        stream.write_all(&preamble).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| deadline_error())?
+    .map_err(|e| SecureError::Io {
+        context: "write preamble".to_string(),
+        source: e,
     })?;
-    let remote_id = DeviceId::from_public_key(rs_arr);
-    if &remote_id != target {
-        return Err(SecureError::PeerBindingMismatch);
-    }
 
-    // XX message 3: initiator -> responder (s, se).
-    let msg3 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg3).await?;
-
-    // Handshake complete. Extract the outcome, then enter transport mode.
-    let outcome = extract_outcome(&mut hs)?;
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("enter transport mode: {e}"),
-        })?;
-    Ok(crate::XxOutcome { outcome, transport })
-}
-
-/// Run the XX handshake as the initiator on an overlay path.
-///
-/// This variant skips the peer-binding check. On the overlay path the
-/// initiator does not know the responder's Device ID in advance; the card
-/// ceremony authenticates the peer instead. Every other rule (preamble,
-/// prologue binding, message order, timeout, outcome extraction) is
-/// identical to [`xx_initiate`].
-///
-/// The learned Device ID is available from
-/// [`HandshakeOutcome::remote_device_id`] on the returned outcome.
-pub async fn xx_initiate_overlay<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-) -> Result<crate::XxOutcome, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(deadline, xx_initiate_overlay_inner(stream, local_secret))
+    let connector = TlsConnector::from(config);
+    let tls = timeout_at(deadline, connector.connect(server_name()?, stream))
         .await
-        .map_err(|_| SecureError::HandshakeTimeout {
-            secs: HANDSHAKE_TIMEOUT_SECS,
-        })?
+        .map_err(|_| deadline_error())?
+        .map_err(dial_failure)?;
+
+    let (_, connection) = tls.get_ref();
+    // The listener must select the application protocol of version 2.
+    require_alpn_v2(connection)?;
+    let peer_spki = peer_key(connection.peer_certificates())?;
+    let sas_material = match mode {
+        SessionMode::PairingOnly => Some(export_sas(connection)?),
+        SessionMode::Paired => None,
+    };
+
+    let outcome = HandshakeOutcome {
+        peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
+        peer_spki,
+        mode,
+        sas_material,
+    };
+    Ok((tls, outcome))
 }
 
-async fn xx_initiate_overlay_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-) -> Result<crate::XxOutcome, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let preamble = build_preamble(HANDSHAKE_XX);
-
-    // Build the Noise initiator with the preamble as prologue.
-    let params = NOISE_XX_PATTERN
-        .parse()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("parse noise params: {e}"),
-        })?;
-    let mut hs: HandshakeState = Builder::new(params)
-        .local_private_key(local_secret)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set local key: {e}"),
-        })?
-        .prologue(&preamble)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set prologue: {e}"),
-        })?
-        .build_initiator()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("build initiator: {e}"),
-        })?;
-
-    // Send preamble.
-    write_all(stream, &preamble).await?;
-
-    // XX message 1: initiator -> responder (e).
-    let msg1 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg1).await?;
-
-    // XX message 2: responder -> initiator (e, ee, s, es).
-    let _payload2 = recv_hs_msg(stream, &mut hs).await?;
-
-    // No peer-binding check: the overlay path learns the remote identity
-    // from the handshake and authenticates it through the card ceremony.
-
-    // XX message 3: initiator -> responder (s, se).
-    let msg3 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg3).await?;
-
-    // Handshake complete. Extract the outcome, then enter transport mode.
-    let outcome = extract_outcome(&mut hs)?;
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("enter transport mode: {e}"),
-        })?;
-    Ok(crate::XxOutcome { outcome, transport })
-}
-
-/// Run the XX handshake as the responder.
+/// Wait a short time for a refusal from the listener.
 ///
-/// The caller has already read the preamble and verified the kind is XX.
-/// The responder checks the [`XxGate`] before proceeding. On success, returns
-/// an [`XxOutcome`] with both the handshake outcome and the transport state.
-pub async fn xx_respond<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    preamble: &[u8; PREAMBLE_LEN],
-    gate: &dyn XxGate,
-) -> Result<crate::XxOutcome, SecureError>
+/// The listener refuses a dialer key after the dialer finished its own
+/// handshake, so [`connect`] returns `Ok` for a refused dial. This read
+/// carries the alert. A read that gives nothing inside the bound means the
+/// listener admitted the dialer.
+///
+/// Call this before the first frame of a paired session. A pairing session
+/// sends its first frame at once and sees the alert on its own read.
+pub async fn check_refusal<S>(stream: &mut client::TlsStream<S>) -> Result<(), SecureError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(
-        deadline,
-        xx_respond_inner(stream, local_secret, preamble, gate),
-    )
-    .await
-    .map_err(|_| SecureError::HandshakeTimeout {
-        secs: HANDSHAKE_TIMEOUT_SECS,
-    })?
-}
-
-async fn xx_respond_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    preamble: &[u8; PREAMBLE_LEN],
-    gate: &dyn XxGate,
-) -> Result<crate::XxOutcome, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    // Gate check.
-    if !gate.may_accept_xx() {
-        return Err(SecureError::XxDenied);
+    let mut probe = [0u8; 1];
+    let bound = Duration::from_millis(REFUSAL_PROBE_MS);
+    match tokio::time::timeout(bound, stream.read(&mut probe)).await {
+        // No byte and no alert inside the bound: the listener admitted us.
+        Err(_) => Ok(()),
+        // The listener closed the connection without an alert.
+        Ok(Ok(0)) => Err(SecureError::PeerRejected),
+        // No end speaks first after the handshake.
+        Ok(Ok(_)) => Err(SecureError::ProtocolViolation {
+            detail: "the peer sent a byte before the first frame".to_string(),
+        }),
+        Ok(Err(e)) => Err(read_failure(e)),
     }
-
-    let params = NOISE_XX_PATTERN
-        .parse()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("parse noise params: {e}"),
-        })?;
-    let mut hs: HandshakeState = Builder::new(params)
-        .local_private_key(local_secret)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set local key: {e}"),
-        })?
-        .prologue(preamble)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set prologue: {e}"),
-        })?
-        .build_responder()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("build responder: {e}"),
-        })?;
-
-    // XX message 1: initiator -> responder (e).
-    let _payload1 = recv_hs_msg(stream, &mut hs).await?;
-
-    // XX message 2: responder -> initiator (e, ee, s, es).
-    let msg2 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg2).await?;
-
-    // XX message 3: initiator -> responder (s, se).
-    let _payload3 = recv_hs_msg(stream, &mut hs).await?;
-
-    // Handshake complete. Extract the outcome, then enter transport mode.
-    let outcome = extract_outcome(&mut hs)?;
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("enter transport mode: {e}"),
-        })?;
-    Ok(crate::XxOutcome { outcome, transport })
 }
 
-// ---------------------------------------------------------------------------
-// IK handshake
-// ---------------------------------------------------------------------------
-
-/// Run the IK handshake as the initiator.
+/// Accept a connection: read the preamble, then run the TLS handshake.
 ///
-/// The initiator knows the responder's static key in advance. After
-/// completion, returns a [`TransportState`] for encrypted communication and
-/// verifies the peer binding.
-pub async fn ik_initiate<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    remote_static: &[u8; 32],
-    target: &DeviceId,
-) -> Result<TransportState, SecureError>
+/// The listener reads the 8 preamble bytes first. A wrong magic or a wrong
+/// version ends the call before any TLS byte. After the handshake one trust
+/// lookup decides the session mode. A refusal closes the connection and
+/// carries the log reason.
+pub async fn accept<S>(
+    stream: S,
+    config: Arc<ServerConfig>,
+    trust: &dyn TrustLookup,
+    gate: &dyn PairingGate,
+) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(
-        deadline,
-        ik_initiate_inner(stream, local_secret, remote_static, target),
-    )
-    .await
-    .map_err(|_| SecureError::HandshakeTimeout {
-        secs: HANDSHAKE_TIMEOUT_SECS,
-    })?
-}
+    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let mut stream = stream;
 
-async fn ik_initiate_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    remote_static: &[u8; 32],
-    target: &DeviceId,
-) -> Result<TransportState, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let preamble = build_preamble(HANDSHAKE_IK);
-
-    let params = NOISE_IK_PATTERN
-        .parse()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("parse noise params: {e}"),
-        })?;
-    let mut hs: HandshakeState = Builder::new(params)
-        .local_private_key(local_secret)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set local key: {e}"),
-        })?
-        .remote_public_key(remote_static)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set remote key: {e}"),
-        })?
-        .prologue(&preamble)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set prologue: {e}"),
-        })?
-        .build_initiator()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("build initiator: {e}"),
-        })?;
-
-    // Send preamble.
-    write_all(stream, &preamble).await?;
-
-    // IK message 1: initiator -> responder (e, es, s, ss).
-    let msg1 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg1).await?;
-
-    // IK message 2: responder -> initiator (e, ee, se).
-    let _payload2 = recv_hs_msg(stream, &mut hs).await?;
-
-    // Peer binding check.
-    let rs = hs
-        .get_remote_static()
-        .ok_or_else(|| SecureError::HandshakeFailed {
-            detail: "no remote static after IK".to_string(),
-        })?;
-    let remote_id =
-        DeviceId::from_public_key(rs.try_into().map_err(|_| SecureError::HandshakeFailed {
-            detail: "remote static is not 32 bytes".to_string(),
-        })?);
-    if &remote_id != target {
-        return Err(SecureError::PeerBindingMismatch);
-    }
-
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("enter transport mode: {e}"),
-        })?;
-
-    Ok(transport)
-}
-
-/// Run the IK handshake as the responder.
-///
-/// The caller has already read the preamble and verified the kind is IK.
-/// The responder checks the [`KnownKeys`] store after the first message
-/// reveals the initiator's static key. On success, returns a
-/// [`TransportState`].
-pub async fn ik_respond<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    preamble: &[u8; PREAMBLE_LEN],
-    known_keys: &dyn KnownKeys,
-) -> Result<TransportState, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(
-        deadline,
-        ik_respond_inner(stream, local_secret, preamble, known_keys),
-    )
-    .await
-    .map_err(|_| SecureError::HandshakeTimeout {
-        secs: HANDSHAKE_TIMEOUT_SECS,
-    })?
-}
-
-async fn ik_respond_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    preamble: &[u8; PREAMBLE_LEN],
-    known_keys: &dyn KnownKeys,
-) -> Result<TransportState, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let params = NOISE_IK_PATTERN
-        .parse()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("parse noise params: {e}"),
-        })?;
-    let mut hs: HandshakeState = Builder::new(params)
-        .local_private_key(local_secret)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set local key: {e}"),
-        })?
-        .prologue(preamble)
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("set prologue: {e}"),
-        })?
-        .build_responder()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("build responder: {e}"),
-        })?;
-
-    // IK message 1: initiator -> responder (e, es, s, ss).
-    let _payload1 = recv_hs_msg(stream, &mut hs).await?;
-
-    // After message 1, the responder knows the initiator's static key.
-    // Check if it is in the trust store.
-    let rs = hs
-        .get_remote_static()
-        .ok_or_else(|| SecureError::HandshakeFailed {
-            detail: "no remote static after IK message 1".to_string(),
-        })?;
-    let rs_arr: &[u8; 32] = rs.try_into().map_err(|_| SecureError::HandshakeFailed {
-        detail: "remote static is not 32 bytes".to_string(),
-    })?;
-    if !known_keys.is_known(rs_arr) {
-        return Err(SecureError::UnknownKey);
-    }
-
-    // IK message 2: responder -> initiator (e, ee, se).
-    let msg2 = write_hs_msg(&mut hs, &[])?;
-    send_hs_msg(stream, &msg2).await?;
-
-    let transport = hs
-        .into_transport_mode()
-        .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("enter transport mode: {e}"),
-        })?;
-
-    Ok(transport)
-}
-
-// ---------------------------------------------------------------------------
-// Shared preamble exchange for the responder side
-// ---------------------------------------------------------------------------
-
-/// Read the 8-byte preamble from the stream and validate it.
-///
-/// Returns the handshake kind and the raw preamble bytes (needed for the
-/// prologue binding).
-pub async fn read_preamble<S>(stream: &mut S) -> Result<(u8, [u8; PREAMBLE_LEN]), SecureError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
     let mut buf = [0u8; PREAMBLE_LEN];
-    stream
-        .read_exact(&mut buf)
+    timeout_at(deadline, stream.read_exact(&mut buf))
         .await
+        .map_err(|_| deadline_error())?
         .map_err(|e| SecureError::Io {
             context: "read preamble".to_string(),
             source: e,
         })?;
-    let kind = parse_preamble(&buf)?;
-    Ok((kind, buf))
-}
+    if let Err(error) = parse_preamble(&buf) {
+        // A version 1 dialer meets a version 2 listener. The listener names
+        // the reason and sends no TLS byte.
+        if matches!(error, lptr_proto::ProtoError::UnsupportedVersion { .. }) {
+            return Err(SecureError::PeerRefused {
+                reason: RefusalReason::ProtocolV2Required,
+            });
+        }
+        return Err(SecureError::Proto(error));
+    }
 
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Write a Noise handshake message (no length prefix on handshake messages;
-/// they use a length-prefixed framing with u16 BE).
-fn write_hs_msg(hs: &mut HandshakeState, payload: &[u8]) -> Result<Vec<u8>, SecureError> {
-    let mut buf = vec![0u8; MAX_HS_MSG];
-    let len = hs
-        .write_message(payload, &mut buf)
+    let acceptor = TlsAcceptor::from(config);
+    let tls = timeout_at(deadline, acceptor.accept(stream))
+        .await
+        .map_err(|_| deadline_error())?
         .map_err(|e| SecureError::HandshakeFailed {
-            detail: format!("write handshake message: {e}"),
+            detail: e.to_string(),
         })?;
-    buf.truncate(len);
-    Ok(buf)
+
+    let (_, connection) = tls.get_ref();
+    let peer_spki = peer_key(connection.peer_certificates())?;
+    let mode = admit_session(peer_spki.as_bytes(), trust, gate)
+        .map_err(|reason| SecureError::PeerRefused { reason })?;
+    let sas_material = match mode {
+        SessionMode::PairingOnly => Some(export_sas(connection)?),
+        SessionMode::Paired => None,
+    };
+
+    let outcome = HandshakeOutcome {
+        peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
+        peer_spki,
+        mode,
+        sas_material,
+    };
+    Ok((tls, outcome))
 }
 
-/// Send a length-prefixed handshake message over the stream.
-async fn send_hs_msg<S>(stream: &mut S, msg: &[u8]) -> Result<(), SecureError>
-where
-    S: tokio::io::AsyncWrite + Unpin,
-{
-    let len = msg.len() as u16;
-    write_all(stream, &len.to_be_bytes()).await?;
-    write_all(stream, msg).await
-}
-
-/// Receive a length-prefixed handshake message and decrypt it.
-async fn recv_hs_msg<S>(stream: &mut S, hs: &mut HandshakeState) -> Result<Vec<u8>, SecureError>
-where
-    S: tokio::io::AsyncRead + Unpin,
-{
-    let mut len_buf = [0u8; 2];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .map_err(|e| SecureError::Io {
-            context: "read handshake message length".to_string(),
-            source: e,
-        })?;
-    let msg_len = u16::from_be_bytes(len_buf) as usize;
-    if msg_len > MAX_HS_MSG {
-        return Err(SecureError::HandshakeFailed {
-            detail: format!("handshake message too large: {msg_len} bytes (max {MAX_HS_MSG})"),
-        });
+/// Read the raw public key of the peer from the certificate message.
+fn peer_key(
+    certificates: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+) -> Result<SpkiDer, SecureError> {
+    let first = certificates
+        .and_then(|list| list.first())
+        .ok_or(SecureError::BadPeerKey)?;
+    if !is_p256_spki(first.as_ref()) {
+        return Err(SecureError::BadPeerKey);
     }
-    let mut msg = vec![0u8; msg_len];
-    stream
-        .read_exact(&mut msg)
-        .await
-        .map_err(|e| SecureError::Io {
-            context: "read handshake message".to_string(),
-            source: e,
-        })?;
-    let mut payload = vec![0u8; msg_len];
-    let payload_len =
-        hs.read_message(&msg, &mut payload)
-            .map_err(|e| SecureError::HandshakeFailed {
-                detail: format!("read handshake message: {e}"),
-            })?;
-    payload.truncate(payload_len);
-    Ok(payload)
+    Ok(SpkiDer::from(first.as_ref().to_vec()))
 }
 
-/// Extract the [`HandshakeOutcome`] from a completed handshake state.
+/// Export the 32 bytes of the pairing symbols.
+fn export_sas<T>(
+    connection: &rustls::ConnectionCommon<T>,
+) -> Result<[u8; SAS_MATERIAL_LEN], SecureError> {
+    connection
+        .export_keying_material([0u8; SAS_MATERIAL_LEN], SAS_LABEL, None)
+        .map_err(|_| SecureError::ExporterFailed)
+}
+
+/// The error of a handshake that ran past the deadline.
+fn deadline_error() -> SecureError {
+    SecureError::HandshakeTimeout {
+        secs: HANDSHAKE_TIMEOUT_SECS,
+    }
+}
+
+/// Map a failed dial to the error that the daemon reports.
 ///
-/// The transport secret is derived from the Noise split cipher keys using
-/// `SHA-256(initiator_key || responder_key)`. Both ends compute the same
-/// value because the split keys are deterministic and in canonical order.
-/// The keys are never sent on the wire, so the secret cannot be recovered
-/// by a passive observer.
-fn extract_outcome(hs: &mut HandshakeState) -> Result<HandshakeOutcome, SecureError> {
-    let hash_slice = hs.get_handshake_hash();
-    let mut hash = [0u8; 32];
-    if hash_slice.len() >= 32 {
-        hash.copy_from_slice(&hash_slice[..32]);
-    } else {
-        return Err(SecureError::HandshakeFailed {
-            detail: format!("handshake hash is {} bytes, expected 32", hash_slice.len()),
-        });
+/// The dialer own verifier refuses a key that does not match the target, and
+/// the listener refuses a key that it does not admit. The two failures reach
+/// the user as two different messages.
+fn dial_failure(error: std::io::Error) -> SecureError {
+    match tls_error(&error) {
+        Some(rustls::Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        )) => SecureError::PeerBindingMismatch,
+        Some(rustls::Error::AlertReceived(AlertDescription::AccessDenied)) => {
+            SecureError::PeerRejected
+        }
+        Some(rustls::Error::AlertReceived(AlertDescription::NoApplicationProtocol)) => {
+            SecureError::AlpnMismatch
+        }
+        Some(other) => SecureError::HandshakeFailed {
+            detail: other.to_string(),
+        },
+        None => SecureError::Io {
+            context: "TLS handshake".to_string(),
+            source: error,
+        },
     }
-
-    let rs = hs
-        .get_remote_static()
-        .ok_or_else(|| SecureError::HandshakeFailed {
-            detail: "no remote static key".to_string(),
-        })?;
-    let mut remote_static = [0u8; 32];
-    if rs.len() == 32 {
-        remote_static.copy_from_slice(rs);
-    } else {
-        return Err(SecureError::HandshakeFailed {
-            detail: format!("remote static key is {} bytes, expected 32", rs.len()),
-        });
-    }
-
-    // Export the raw split keys before `into_transport_mode` consumes the
-    // handshake state. The two 32-byte cipher keys are identical on both
-    // ends and in canonical order (initiator key first). Hash them to
-    // produce a single 32-byte transport secret.
-    let (key_init, key_resp) = hs.dangerously_get_raw_split();
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(key_init);
-    hasher.update(key_resp);
-    let transport_secret: [u8; 32] = hasher.finalize().into();
-
-    Ok(HandshakeOutcome {
-        hash,
-        remote_static,
-        transport_secret,
-    })
 }
 
-/// Async write helper.
-async fn write_all<S>(stream: &mut S, data: &[u8]) -> Result<(), SecureError>
-where
-    S: tokio::io::AsyncWrite + Unpin,
-{
-    stream.write_all(data).await.map_err(|e| SecureError::Io {
-        context: "write".to_string(),
-        source: e,
-    })
+/// Map a failed read after the handshake to a channel error.
+fn read_failure(error: std::io::Error) -> SecureError {
+    match tls_error(&error) {
+        Some(rustls::Error::AlertReceived(AlertDescription::AccessDenied)) => {
+            SecureError::PeerRejected
+        }
+        _ => SecureError::Io {
+            context: "read after the handshake".to_string(),
+            source: error,
+        },
+    }
 }
 
-// ---------------------------------------------------------------------------
-// Tests (the simulation tests live in tests/)
-// ---------------------------------------------------------------------------
+/// Return the TLS error inside an I/O error.
+fn tls_error(error: &std::io::Error) -> Option<&rustls::Error> {
+    error.get_ref()?.downcast_ref::<rustls::Error>()
+}
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::io;
+
+    use lptr_identity::{DeviceSigner, SoftwareSigner};
     use tokio::io::duplex;
-    use x25519_dalek::{PublicKey, StaticSecret};
 
-    /// Generate a key pair and return (secret_bytes, public_bytes, DeviceId).
-    fn gen_keypair(seed: u8) -> ([u8; 32], [u8; 32], DeviceId) {
-        let mut secret = [0u8; 32];
-        secret[1] = seed;
-        // Use x25519-dalek to derive the public key deterministically.
-        let static_secret = StaticSecret::from(secret);
-        let public = PublicKey::from(&static_secret);
-        let pub_bytes = public.to_bytes();
-        let id = DeviceId::from_public_key(&pub_bytes);
-        (secret, pub_bytes, id)
+    use super::*;
+    use crate::config::{client_config, server_config};
+    use crate::verifier::{ClientPolicy, TrustState};
+
+    /// The buffer size of the in-memory connection.
+    const DUPLEX_SIZE: usize = 64 * 1024;
+
+    /// A trust store over a fixed set of keys.
+    struct TestTrust {
+        /// The keys that answer `Known`.
+        known: Vec<Vec<u8>>,
     }
 
-    /// A gate that always approves XX.
-    struct AllowAll;
-    impl XxGate for AllowAll {
-        fn may_accept_xx(&self) -> bool {
-            true
+    impl TrustLookup for TestTrust {
+        fn lookup(&self, spki_der: &[u8]) -> TrustState {
+            if self.known.iter().any(|key| key == spki_der) {
+                TrustState::Known
+            } else {
+                TrustState::Unknown
+            }
         }
     }
 
-    /// A gate that always denies XX.
-    struct DenyAll;
-    impl XxGate for DenyAll {
-        fn may_accept_xx(&self) -> bool {
-            false
+    /// A pairing gate with a fixed answer.
+    struct TestGate(bool);
+
+    impl PairingGate for TestGate {
+        fn may_pair_now(&self) -> bool {
+            self.0
         }
     }
 
-    /// A known-keys store backed by a set of public keys.
-    struct TestKnownKeys {
-        keys: Vec<[u8; 32]>,
+    /// A signer and its public key.
+    struct Party {
+        signer: Arc<SoftwareSigner>,
+        spki: Vec<u8>,
     }
 
-    impl KnownKeys for TestKnownKeys {
-        fn is_known(&self, static_key: &[u8; 32]) -> bool {
-            self.keys.contains(static_key)
+    impl Party {
+        fn new() -> Self {
+            let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+            let spki = signer.public_key().into_bytes();
+            Self { signer, spki }
+        }
+
+        fn signer(&self) -> Arc<dyn DeviceSigner> {
+            Arc::clone(&self.signer) as Arc<dyn DeviceSigner>
+        }
+
+        fn device_id(&self) -> DeviceId {
+            DeviceId::from_spki(&self.spki)
         }
     }
 
-    /// XX handshake: both ends get identical hashes and each other's statics.
-    #[tokio::test]
-    async fn xx_identical_hash_and_statics() {
-        let (secret_a, pub_a, _id_a) = gen_keypair(1);
-        let (secret_b, pub_b, id_b) = gen_keypair(2);
-
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { xx_initiate(&mut client, &secret_a, &id_b).await });
-
-        let preamble = build_preamble(HANDSHAKE_XX);
-        // The responder needs to read the preamble first.
-        let responder = tokio::spawn(async move {
-            let (kind, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            assert_eq!(kind, HANDSHAKE_XX);
-            assert_eq!(preamble_buf, preamble);
-            xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
-        });
-
-        let xx_init = initiator.await.unwrap().expect("initiator must succeed");
-        let xx_resp = responder.await.unwrap().expect("responder must succeed");
-
-        // Both ends see the same handshake hash.
-        assert_eq!(xx_init.outcome.hash(), xx_resp.outcome.hash());
-
-        // The initiator sees the responder's static key.
-        assert_eq!(xx_init.outcome.remote_static(), &pub_b);
-
-        // The responder sees the initiator's static key.
-        assert_eq!(xx_resp.outcome.remote_static(), &pub_a);
-    }
-
-    /// XX handshake fails when the gate denies it.
-    #[tokio::test]
-    async fn xx_gate_refusal() {
-        let (secret_a, _pub_a, _id_a) = gen_keypair(1);
-        let (secret_b, _pub_b, id_b) = gen_keypair(2);
-
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { xx_initiate(&mut client, &secret_a, &id_b).await });
-
-        let responder = tokio::spawn(async move {
-            let (_, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            xx_respond(&mut server, &secret_b, &preamble_buf, &DenyAll).await
-        });
-
-        let resp_result = responder.await.unwrap();
-        assert!(
-            matches!(resp_result, Err(SecureError::XxDenied)),
-            "responder must deny: {resp_result:?}"
-        );
-
-        // The initiator will fail because the responder dropped the stream.
-        let init_result = initiator.await.unwrap();
-        assert!(init_result.is_err());
-    }
-
-    /// XX handshake: initiator rejects when the remote static key does not
-    /// match the target Device ID.
-    #[tokio::test]
-    async fn xx_peer_binding_mismatch() {
-        let (secret_a, _pub_a, _id_a) = gen_keypair(1);
-        let (secret_b, _pub_b, _id_b) = gen_keypair(2);
-        // Use a wrong target ID.
-        let (_, _, wrong_target) = gen_keypair(99);
-
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { xx_initiate(&mut client, &secret_a, &wrong_target).await });
-
-        let responder = tokio::spawn(async move {
-            let (_, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
-        });
-
-        let init_result = initiator.await.unwrap();
-        assert!(
-            matches!(init_result, Err(SecureError::PeerBindingMismatch)),
-            "initiator must reject: {init_result:?}"
-        );
-
-        // The responder may or may not have finished. Either outcome is acceptable.
-        let _ = responder.await;
-    }
-
-    /// XX overlay handshake: the initiator learns the remote identity
-    /// without a prior binding check, and both ends get identical hashes.
-    #[tokio::test]
-    async fn xx_overlay_learns_remote_id() {
-        let (secret_a, _pub_a, _id_a) = gen_keypair(40);
-        let (secret_b, pub_b, id_b) = gen_keypair(41);
-
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { xx_initiate_overlay(&mut client, &secret_a).await });
-
-        let preamble = build_preamble(HANDSHAKE_XX);
-        let responder = tokio::spawn(async move {
-            let (kind, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            assert_eq!(kind, HANDSHAKE_XX);
-            assert_eq!(preamble_buf, preamble);
-            xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
-        });
-
-        let xx_init = initiator.await.unwrap().expect("initiator must succeed");
-        let xx_resp = responder.await.unwrap().expect("responder must succeed");
-
-        // Both ends see the same handshake hash.
-        assert_eq!(xx_init.outcome.hash(), xx_resp.outcome.hash());
-
-        // The initiator learned the responder's static key.
-        assert_eq!(xx_init.outcome.remote_static(), &pub_b);
-
-        // The learned Device ID matches the responder's identity.
-        assert_eq!(xx_init.outcome.remote_device_id(), id_b);
-    }
-
-    /// XX handshake: tampered message fails. Uses a paused clock so the
-    /// responder's timeout fires immediately instead of burning 10 s.
-    #[tokio::test(start_paused = true)]
-    async fn xx_tampered_message() {
-        let (secret_a, _pub_a, _id_a) = gen_keypair(1);
-        let (secret_b, _pub_b, id_b) = gen_keypair(2);
-
-        // Use raw streams to inject tampering. We run a man-in-the-middle
-        // that flips a byte in message 2.
-        let (mut client, mut mitm_client) = duplex(8192);
-        let (mut mitm_server, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { xx_initiate(&mut client, &secret_a, &id_b).await });
-
-        let responder = tokio::spawn(async move {
-            let (_, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            xx_respond(&mut server, &secret_b, &preamble_buf, &AllowAll).await
-        });
-
-        // Man-in-the-middle: forward preamble.
-        let mut preamble = [0u8; PREAMBLE_LEN];
-        mitm_client.read_exact(&mut preamble).await.unwrap();
-        mitm_server.write_all(&preamble).await.unwrap();
-
-        // Forward message 1 (initiator -> responder).
-        let mut len_buf = [0u8; 2];
-        mitm_client.read_exact(&mut len_buf).await.unwrap();
-        let msg1_len = u16::from_be_bytes(len_buf) as usize;
-        let mut msg1 = vec![0u8; msg1_len];
-        mitm_client.read_exact(&mut msg1).await.unwrap();
-        mitm_server.write_all(&len_buf).await.unwrap();
-        mitm_server.write_all(&msg1).await.unwrap();
-
-        // Forward message 2 (responder -> initiator), but flip a byte.
-        let mut len_buf2 = [0u8; 2];
-        mitm_server.read_exact(&mut len_buf2).await.unwrap();
-        let msg2_len = u16::from_be_bytes(len_buf2) as usize;
-        let mut msg2 = vec![0u8; msg2_len];
-        mitm_server.read_exact(&mut msg2).await.unwrap();
-        if !msg2.is_empty() {
-            msg2[0] ^= 0xFF; // Tamper.
+    /// Take the error of a listen result.
+    ///
+    /// The accepted stream carries no `Debug` bound, so `expect_err` is not
+    /// available on the result of [`accept`].
+    fn listen_error_of<S>(
+        result: Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>,
+        reason: &str,
+    ) -> SecureError {
+        match result {
+            Ok(_) => panic!("{reason}"),
+            Err(error) => error,
         }
-        mitm_client.write_all(&len_buf2).await.unwrap();
-        mitm_client.write_all(&msg2).await.unwrap();
-
-        // Both sides should fail.
-        let init_result = initiator.await.unwrap();
-        assert!(
-            init_result.is_err(),
-            "initiator must fail on tampered message"
-        );
-
-        let resp_result = responder.await.unwrap();
-        // The responder may succeed at its end (message 2 was its output).
-        // The handshake fails at the initiator's read of message 2.
-        let _ = resp_result;
     }
 
-    /// IK handshake: happy path with known keys.
+    /// A paired handshake gives both ends the key of the other end.
+    ///
+    /// The outcome of a paired session holds no pairing material.
     #[tokio::test]
-    async fn ik_happy_path() {
-        let (secret_a, pub_a, _id_a) = gen_keypair(10);
-        let (secret_b, pub_b, id_b) = gen_keypair(11);
+    async fn paired_handshake_carries_both_keys() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let dialer_spki = dialer.spki.clone();
+        let listener_spki = listener.spki.clone();
 
-        let known = TestKnownKeys { keys: vec![pub_a] };
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let server_cfg = server_config(
+            listener.signer(),
+            Arc::new(TestTrust {
+                known: vec![dialer_spki.clone()],
+            }),
+            Arc::new(TestGate(false)),
+        )
+        .expect("the listener configuration must build");
 
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { ik_initiate(&mut client, &secret_a, &pub_b, &id_b).await });
-
-        let preamble = build_preamble(HANDSHAKE_IK);
-        let responder = tokio::spawn(async move {
-            let (kind, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            assert_eq!(kind, HANDSHAKE_IK);
-            assert_eq!(preamble_buf, preamble);
-            ik_respond(&mut server, &secret_b, &preamble_buf, &known).await
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let known = dialer_spki.clone();
+        let listen = tokio::spawn(async move {
+            let trust = TestTrust { known: vec![known] };
+            accept(server_io, server_cfg, &trust, &TestGate(false)).await
         });
 
-        let transport_init = initiator.await.unwrap().expect("initiator must succeed");
-        let transport_resp = responder.await.unwrap().expect("responder must succeed");
+        let (dial_stream, dial_outcome) = connect(client_io, client_cfg, SessionMode::Paired)
+            .await
+            .expect("the dial must complete");
+        let (listen_stream, listen_outcome) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
 
-        // Both sides must have transport states. Verify they can exchange data.
-        assert!(transport_init.is_initiator());
-        assert!(!transport_resp.is_initiator());
-    }
-
-    /// IK handshake: unknown key is rejected.
-    #[tokio::test]
-    async fn ik_unknown_key_rejected() {
-        let (secret_a, _pub_a, _id_a) = gen_keypair(20);
-        let (secret_b, pub_b, id_b) = gen_keypair(21);
-
-        // The known-keys store does NOT contain pub_a.
-        let known = TestKnownKeys { keys: vec![] };
-
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator =
-            tokio::spawn(async move { ik_initiate(&mut client, &secret_a, &pub_b, &id_b).await });
-
-        let responder = tokio::spawn(async move {
-            let (_, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            ik_respond(&mut server, &secret_b, &preamble_buf, &known).await
-        });
-
-        let resp_result = responder.await.unwrap();
+        assert_eq!(
+            dial_outcome.peer_spki().as_bytes(),
+            listener_spki.as_slice()
+        );
+        assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
+        assert_eq!(dial_outcome.mode(), SessionMode::Paired);
         assert!(
-            matches!(resp_result, Err(SecureError::UnknownKey)),
-            "responder must reject unknown key: {resp_result:?}"
+            dial_outcome.sas_material().is_none(),
+            "a paired session needs no pairing material"
         );
 
-        // The initiator fails because the responder dropped the connection.
-        let init_result = initiator.await.unwrap();
-        assert!(init_result.is_err());
+        assert_eq!(
+            listen_outcome.peer_spki().as_bytes(),
+            dialer_spki.as_slice()
+        );
+        assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
+        assert_eq!(listen_outcome.mode(), SessionMode::Paired);
+
+        // The listener holds the connection, so the dialer sees no refusal.
+        let mut dial_stream = dial_stream;
+        check_refusal(&mut dial_stream)
+            .await
+            .expect("an admitted dial must pass the refusal check");
+        drop(listen_stream);
     }
 
-    /// IK handshake: initiator rejects when peer binding mismatches.
+    /// A pairing-only handshake exports the same material on both ends.
     #[tokio::test]
-    async fn ik_peer_binding_mismatch() {
-        let (secret_a, pub_a, _id_a) = gen_keypair(30);
-        let (secret_b, pub_b, _id_b) = gen_keypair(31);
-        let (_, _, wrong_target) = gen_keypair(99);
+    async fn pairing_handshake_exports_the_material() {
+        let dialer = Party::new();
+        let listener = Party::new();
 
-        let known = TestKnownKeys { keys: vec![pub_a] };
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+        let server_cfg = server_config(
+            listener.signer(),
+            Arc::new(TestTrust { known: Vec::new() }),
+            Arc::new(TestGate(true)),
+        )
+        .expect("the listener configuration must build");
 
-        let (mut client, mut server) = duplex(8192);
-
-        let initiator = tokio::spawn(async move {
-            // Point at the wrong target.
-            ik_initiate(&mut client, &secret_a, &pub_b, &wrong_target).await
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move {
+            let trust = TestTrust { known: Vec::new() };
+            accept(server_io, server_cfg, &trust, &TestGate(true)).await
         });
 
-        let responder = tokio::spawn(async move {
-            let (_, preamble_buf) = read_preamble(&mut server).await.unwrap();
-            ik_respond(&mut server, &secret_b, &preamble_buf, &known).await
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, SessionMode::PairingOnly)
+            .await
+            .expect("the dial must complete");
+        let (_listen_stream, listen_outcome) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+
+        assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+        assert_eq!(
+            dial_outcome.sas_material(),
+            listen_outcome.sas_material(),
+            "both ends must export the same pairing material"
+        );
+        assert!(dial_outcome.sas_material().is_some());
+    }
+
+    /// An unknown key with a closed gate closes the session.
+    #[tokio::test]
+    async fn unknown_key_with_a_closed_gate_is_refused() {
+        let dialer = Party::new();
+        let listener = Party::new();
+
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+        let server_cfg = server_config(
+            listener.signer(),
+            Arc::new(TestTrust { known: Vec::new() }),
+            Arc::new(TestGate(false)),
+        )
+        .expect("the listener configuration must build");
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move {
+            let trust = TestTrust { known: Vec::new() };
+            accept(server_io, server_cfg, &trust, &TestGate(false)).await
         });
 
-        let init_result = initiator.await.unwrap();
+        // The dialer finishes its own side, then reads the alert.
+        let dial = connect(client_io, client_cfg, SessionMode::Paired).await;
+        let listen_error = listen_error_of(
+            listen.await.expect("the listen task must finish"),
+            "the listener must refuse the key",
+        );
         assert!(
-            matches!(init_result, Err(SecureError::PeerBindingMismatch)),
-            "initiator must reject: {init_result:?}"
+            matches!(listen_error, SecureError::HandshakeFailed { .. }),
+            "the verifier refuses inside the handshake: {listen_error:?}"
         );
 
-        let _ = responder.await;
+        match dial {
+            Ok((mut stream, _)) => {
+                let error = check_refusal(&mut stream)
+                    .await
+                    .expect_err("the dialer must see the refusal");
+                assert!(
+                    matches!(error, SecureError::PeerRejected),
+                    "the alert must map to the peer refusal: {error:?}"
+                );
+            }
+            Err(error) => assert!(
+                matches!(error, SecureError::PeerRejected),
+                "the alert must map to the peer refusal: {error:?}"
+            ),
+        }
+    }
+
+    /// The listener refuses a version 1 preamble before any TLS byte.
+    ///
+    /// Falsification: drop the `parse_preamble` check in `accept`. The
+    /// listener then runs the TLS handshake on the version 1 bytes, and the
+    /// match on the refusal reason goes RED.
+    #[tokio::test]
+    async fn version_one_preamble_is_refused_before_tls() {
+        let listener = Party::new();
+        let server_cfg = server_config(
+            listener.signer(),
+            Arc::new(TestTrust { known: Vec::new() }),
+            Arc::new(TestGate(false)),
+        )
+        .expect("the listener configuration must build");
+
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move {
+            accept(
+                server_io,
+                server_cfg,
+                &TestTrust { known: Vec::new() },
+                &TestGate(false),
+            )
+            .await
+        });
+
+        // The version 1 preamble: the magic, the version 1 byte, and the
+        // handshake kind byte of the retired channel.
+        let v1: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0x01, 0x00, 0x00];
+        client_io.write_all(&v1).await.expect("the write must pass");
+        client_io.flush().await.expect("the flush must pass");
+
+        let error = listen_error_of(
+            listen.await.expect("the listen task must finish"),
+            "the listener must refuse the version 1 preamble",
+        );
+        match error {
+            SecureError::PeerRefused { reason } => {
+                assert_eq!(reason, RefusalReason::ProtocolV2Required);
+            }
+            other => panic!("expected the version refusal, got: {other:?}"),
+        }
+
+        // The listener sent no byte, so the dialer reads the closed stream.
+        let mut answer = [0u8; 1];
+        let read = client_io
+            .read(&mut answer)
+            .await
+            .expect("the read must finish");
+        assert_eq!(read, 0, "the listener must send no TLS byte");
+    }
+
+    /// A wrong magic gives the protocol error of the preamble.
+    #[tokio::test]
+    async fn bad_magic_is_refused_before_tls() {
+        let listener = Party::new();
+        let server_cfg = server_config(
+            listener.signer(),
+            Arc::new(TestTrust { known: Vec::new() }),
+            Arc::new(TestGate(false)),
+        )
+        .expect("the listener configuration must build");
+
+        let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move {
+            accept(
+                server_io,
+                server_cfg,
+                &TestTrust { known: Vec::new() },
+                &TestGate(false),
+            )
+            .await
+        });
+
+        client_io
+            .write_all(&[0xFF; PREAMBLE_LEN])
+            .await
+            .expect("the write must pass");
+        let error = listen_error_of(
+            listen.await.expect("the listen task must finish"),
+            "the listener must refuse the bad magic",
+        );
+        assert!(
+            matches!(error, SecureError::Proto(lptr_proto::ProtoError::BadMagic)),
+            "the error must name the magic: {error:?}"
+        );
+    }
+
+    /// The outcome prints no pairing material.
+    #[test]
+    fn outcome_debug_holds_no_material() {
+        let spki = SpkiDer::from(vec![0x30, 0x59]);
+        let material = [0xABu8; SAS_MATERIAL_LEN];
+        let outcome = HandshakeOutcome::from_parts(spki, SessionMode::PairingOnly, Some(material));
+        let text = format!("{outcome:?}");
+        assert!(text.contains("has_sas_material: true"));
+        // The base32 Device ID holds no digit below 2, so the decimal form
+        // of the material byte cannot come from the identifier.
+        assert!(
+            !text.contains("171"),
+            "the material must not print in the decimal form: {text}"
+        );
+        assert!(
+            !text.contains("abab"),
+            "the material must not print in the hex form: {text}"
+        );
+    }
+
+    /// The error inside an I/O error reaches the mapping.
+    #[test]
+    fn alert_maps_to_the_peer_refusal() {
+        let error = io::Error::other(rustls::Error::AlertReceived(AlertDescription::AccessDenied));
+        assert!(matches!(dial_failure(error), SecureError::PeerRejected));
+
+        let error = io::Error::other(rustls::Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ));
+        assert!(matches!(
+            dial_failure(error),
+            SecureError::PeerBindingMismatch
+        ));
     }
 }

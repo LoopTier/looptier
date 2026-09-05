@@ -1,8 +1,8 @@
 //! Multiplexer: stream table, interleaving, per-stream buffers, control
-//! message handling, PING/PONG, and the XX pairing-only mode.
+//! message handling, PING/PONG, and the pairing-only mode.
 //!
-//! The mux sits above the Noise transport state. It reads decrypted
-//! plaintext frames and dispatches them by stream ID and message type.
+//! The mux sits above the TLS stream. It reads the frames of the inner
+//! protocol and dispatches them by stream ID and message type.
 
 use crate::SecureError;
 use lptr_proto::{
@@ -109,8 +109,8 @@ pub struct Mux {
     next_id: u32,
     /// Whether this end is the initiator (odd stream IDs).
     is_initiator: bool,
-    /// Whether this is an XX (pairing-only) session. In pairing-only mode,
-    /// at most one data stream is allowed, and PING/PONG is forbidden.
+    /// Whether this is a pairing-only session. In pairing-only mode, at most
+    /// one data stream is allowed, and PING/PONG is forbidden.
     pairing_only: bool,
     /// The highest stream ID opened by the peer. Used to reject reuse of
     /// closed stream IDs without keeping their entries in the table.
@@ -181,7 +181,7 @@ impl Mux {
         }
     }
 
-    /// Whether this is a pairing-only (XX) session.
+    /// Whether this is a pairing-only session.
     pub fn is_pairing_only(&self) -> bool {
         self.pairing_only
     }
@@ -315,10 +315,10 @@ impl Mux {
         }
     }
 
-    /// Process a decrypted plaintext frame and return a mux event.
+    /// Process one inbound frame and return a mux event.
     ///
-    /// This is the main inbound dispatch. The caller decrypts the Noise frame
-    /// and passes the plaintext here. A protocol violation closes the session.
+    /// This is the main inbound dispatch. The caller reads the frame from the
+    /// TLS stream and passes it here. A protocol violation closes the session.
     pub fn process_frame(&mut self, plaintext: &[u8]) -> Result<Option<MuxEvent>, SecureError> {
         // An unknown type byte, the reserved 0x06 included, fails here. The
         // session loop closes the session on every error.
@@ -540,7 +540,7 @@ impl std::fmt::Debug for Mux {
 mod tests {
     use super::*;
 
-    /// PING/PONG round-trip on an IK mux.
+    /// PING/PONG round-trip on a paired mux.
     #[test]
     fn ping_pong_roundtrip() {
         let mut mux_a = Mux::new(true, false);

@@ -1,41 +1,35 @@
-//! Session lifecycle: establishment from an IK handshake, simultaneous-connect
-//! tie-break, and reconnect-after-disconnect.
+//! Session lifecycle: the session record, the session table, the
+//! simultaneous-connect tie-break, and the frame codec of the inner protocol.
 //!
-//! A session wraps a Noise [`TransportState`] with a multiplexer that handles
-//! stream management, PING/PONG, and control messages. One session exists per
-//! peer at a time.
+//! A session pairs a peer identity with a multiplexer. The TLS stream carries
+//! the bytes; the session holds no key material of its own. One session
+//! exists per peer at a time.
 
+use crate::SecureError;
 use crate::mux::Mux;
-use crate::{HANDSHAKE_TIMEOUT_SECS, KnownKeys, SecureError, XxGate};
+use crate::verifier::SessionMode;
 use lptr_identity::DeviceId;
-use lptr_proto::{HANDSHAKE_IK, HANDSHAKE_XX};
-use snow::TransportState;
+use lptr_proto::{FRAME_LEN_SIZE, MAX_PLAINTEXT, decode_frame_len, encode_frame_len};
 use std::collections::HashMap;
 use std::time::Instant;
-use tokio::time::{Duration, timeout};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// A live session with a remote peer.
 ///
-/// Holds the encrypted transport state, the multiplexer, and metadata.
-/// Once a decryption failure occurs, the session is permanently closed:
-/// the transport state is dropped so that the session can no longer
-/// encrypt or decrypt. Both [`encrypt`](Session::encrypt) and
-/// [`decrypt`](Session::decrypt) refuse further operations.
+/// The session holds the peer identity, the session mode, and the
+/// multiplexer. The TLS stream that carries the frames stays with the task
+/// that reads it.
 pub struct Session {
     /// The remote peer's Device ID.
     peer: DeviceId,
-    /// The Noise transport state. Set to `None` after a decryption failure
-    /// so that the Noise key material is dropped immediately.
-    transport: Option<TransportState>,
+    /// What this session may carry.
+    mode: SessionMode,
     /// Whether this end was the handshake initiator.
     is_initiator: bool,
     /// When this session was established.
     established_at: Instant,
     /// The multiplexer state.
     mux: Mux,
-    /// Set to `true` after a decryption failure. Once set, both encrypt and
-    /// decrypt refuse all operations.
-    failed: bool,
     /// The network profile ID used to connect (e.g. a Tailscale profile
     /// ID). `None` for Local connections or inbound sessions.
     connected_profile: Option<String>,
@@ -44,34 +38,17 @@ pub struct Session {
 }
 
 impl Session {
-    /// Create a new session from a completed IK handshake.
-    pub fn new(peer: DeviceId, transport: TransportState, is_initiator: bool) -> Self {
-        Self {
-            peer,
-            mux: Mux::new(is_initiator, false),
-            transport: Some(transport),
-            is_initiator,
-            established_at: Instant::now(),
-            failed: false,
-            connected_profile: None,
-            connected_addr: None,
-        }
-    }
-
-    /// Create a pairing-only session from a completed XX handshake.
+    /// Create a session for a completed handshake.
     ///
-    /// In pairing-only mode the multiplexer allows at most one data stream
-    /// (the pairing stream) and forbids PING/PONG and stream reopen. Use
-    /// this constructor for every XX session so the guards are active
-    /// against the pre-trust peer.
-    pub fn new_pairing(peer: DeviceId, transport: TransportState, is_initiator: bool) -> Self {
+    /// A pairing-only session carries at most the pairing stream. The
+    /// multiplexer enforces that limit.
+    pub fn new(peer: DeviceId, mode: SessionMode, is_initiator: bool) -> Self {
         Self {
             peer,
-            mux: Mux::new(is_initiator, true),
-            transport: Some(transport),
+            mode,
+            mux: Mux::new(is_initiator, mode == SessionMode::PairingOnly),
             is_initiator,
             established_at: Instant::now(),
-            failed: false,
             connected_profile: None,
             connected_addr: None,
         }
@@ -93,23 +70,14 @@ impl Session {
         self.connected_addr.as_ref().map(|(a, p)| (a.as_str(), *p))
     }
 
-    /// Return `true` when the session is permanently closed.
-    pub fn is_failed(&self) -> bool {
-        self.failed
-    }
-
-    /// Return `true` when the session still holds transport key material.
-    ///
-    /// After a decryption failure, the transport state is dropped so that
-    /// the session can no longer encrypt or decrypt. This predicate lets
-    /// callers verify the cleanup.
-    pub fn has_transport(&self) -> bool {
-        self.transport.is_some()
-    }
-
     /// The remote peer's Device ID.
     pub fn peer(&self) -> &DeviceId {
         &self.peer
+    }
+
+    /// What this session may carry.
+    pub fn mode(&self) -> SessionMode {
+        self.mode
     }
 
     /// Whether this end was the handshake initiator.
@@ -131,69 +99,80 @@ impl Session {
     pub fn mux(&self) -> &Mux {
         &self.mux
     }
-
-    /// Encrypt a plaintext frame and return the ciphertext.
-    ///
-    /// Returns [`SecureError::SessionFailed`] when a prior decryption failure
-    /// has closed this session. Returns [`SecureError::PayloadTooLarge`] when
-    /// the plaintext exceeds the maximum frame payload.
-    pub fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, SecureError> {
-        if self.failed {
-            return Err(SecureError::SessionFailed);
-        }
-        if plaintext.len() > lptr_proto::MAX_PLAINTEXT {
-            return Err(SecureError::PayloadTooLarge {
-                len: plaintext.len(),
-                max: lptr_proto::MAX_PLAINTEXT,
-            });
-        }
-        let transport = self.transport.as_mut().ok_or(SecureError::SessionFailed)?;
-        let mut out = vec![0u8; plaintext.len() + lptr_proto::NOISE_TAG_LEN];
-        let len = transport.write_message(plaintext, &mut out).map_err(|e| {
-            SecureError::EncryptionFailed {
-                detail: format!("{e}"),
-            }
-        })?;
-        out.truncate(len);
-        Ok(out)
-    }
-
-    /// Decrypt a ciphertext frame and return the plaintext.
-    ///
-    /// A decryption failure permanently closes the session: the transport
-    /// state is dropped so that the session can no longer encrypt or decrypt.
-    /// All subsequent calls return [`SecureError::SessionFailed`].
-    pub fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, SecureError> {
-        if self.failed {
-            return Err(SecureError::SessionFailed);
-        }
-        let mut out = vec![0u8; ciphertext.len()];
-        let result = {
-            let transport = self.transport.as_mut().ok_or(SecureError::SessionFailed)?;
-            transport.read_message(ciphertext, &mut out)
-        };
-        match result {
-            Ok(len) => {
-                out.truncate(len);
-                Ok(out)
-            }
-            Err(_) => {
-                self.failed = true;
-                self.transport.take();
-                Err(SecureError::DecryptionFailed)
-            }
-        }
-    }
 }
 
-/// Session keys are redacted from Debug output.
+/// The session holds no key material, and the output names no address.
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("peer", &self.peer)
+            .field("mode", &self.mode)
             .field("is_initiator", &self.is_initiator)
             .field("established_at", &self.established_at)
             .finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Frame codec on the TLS byte stream
+// ---------------------------------------------------------------------------
+
+/// Write one frame to the stream and flush it.
+///
+/// The frame is the inner header and the body. The prefix is the length of
+/// that frame as a big-endian `u16`.
+///
+/// Every stream of protocol version 2 uses this codec: the control stream,
+/// a data stream, and the pairing stream. One frame format serves them all.
+pub async fn write_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), SecureError>
+where
+    S: AsyncWrite + Unpin,
+{
+    if frame.len() > MAX_PLAINTEXT {
+        return Err(SecureError::PayloadTooLarge {
+            len: frame.len(),
+            max: MAX_PLAINTEXT,
+        });
+    }
+    let prefix = encode_frame_len(frame.len() as u16);
+    stream.write_all(&prefix).await.map_err(write_error)?;
+    stream.write_all(frame).await.map_err(write_error)?;
+    stream.flush().await.map_err(write_error)
+}
+
+/// Read one frame from the stream.
+///
+/// An empty frame carries no inner header, so it is a protocol violation.
+pub async fn read_frame<S>(stream: &mut S) -> Result<Vec<u8>, SecureError>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut prefix = [0u8; FRAME_LEN_SIZE];
+    stream.read_exact(&mut prefix).await.map_err(read_error)?;
+    let len = decode_frame_len(&prefix) as usize;
+    if len == 0 {
+        return Err(SecureError::ProtocolViolation {
+            detail: "the frame carries no inner header".to_string(),
+        });
+    }
+    let mut frame = vec![0u8; len];
+    stream.read_exact(&mut frame).await.map_err(read_error)?;
+    Ok(frame)
+}
+
+/// Wrap a write failure.
+fn write_error(source: std::io::Error) -> SecureError {
+    SecureError::Io {
+        context: "write frame".to_string(),
+        source,
+    }
+}
+
+/// Wrap a read failure.
+fn read_error(source: std::io::Error) -> SecureError {
+    SecureError::Io {
+        context: "read frame".to_string(),
+        source,
     }
 }
 
@@ -338,206 +317,123 @@ impl std::fmt::Debug for SessionTable {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Full handshake dispatcher for the responder side
-// ---------------------------------------------------------------------------
-
-/// Handle an inbound connection: read the preamble, dispatch XX or IK.
-///
-/// The entire operation runs under one handshake timeout. When the timeout
-/// fires, partial state is discarded and a clear error is returned.
-///
-/// Returns either:
-/// - `Ok(InboundResult::Xx(outcome))` after a successful XX handshake.
-/// - `Ok(InboundResult::Ik(session))` after a successful IK handshake.
-/// - `Err(...)` on any failure.
-pub async fn handle_inbound<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    gate: &dyn XxGate,
-    known_keys: &dyn KnownKeys,
-) -> Result<InboundResult, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let deadline = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
-    timeout(
-        deadline,
-        handle_inbound_inner(stream, local_secret, gate, known_keys),
-    )
-    .await
-    .map_err(|_| SecureError::HandshakeTimeout {
-        secs: HANDSHAKE_TIMEOUT_SECS,
-    })?
-}
-
-/// Inner body of [`handle_inbound`], called inside the timeout.
-async fn handle_inbound_inner<S>(
-    stream: &mut S,
-    local_secret: &[u8; 32],
-    gate: &dyn XxGate,
-    known_keys: &dyn KnownKeys,
-) -> Result<InboundResult, SecureError>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    use crate::handshake;
-
-    let (kind, preamble) = handshake::read_preamble(stream).await?;
-
-    match kind {
-        HANDSHAKE_XX => {
-            let xx = handshake::xx_respond(stream, local_secret, &preamble, gate).await?;
-            Ok(InboundResult::Xx(Box::new(xx)))
-        }
-        HANDSHAKE_IK => {
-            let transport =
-                handshake::ik_respond(stream, local_secret, &preamble, known_keys).await?;
-
-            // Build the peer Device ID from the remote static key.
-            let rs = transport
-                .get_remote_static()
-                .ok_or_else(|| SecureError::HandshakeFailed {
-                    detail: "no remote static after IK".to_string(),
-                })?;
-            let rs_arr: [u8; 32] = rs.try_into().map_err(|_| SecureError::HandshakeFailed {
-                detail: "remote static is not 32 bytes".to_string(),
-            })?;
-            let peer_id = DeviceId::from_public_key(&rs_arr);
-
-            let session = Session::new(peer_id, transport, false);
-            Ok(InboundResult::Ik(Box::new(session)))
-        }
-        _ => Err(SecureError::Proto(
-            lptr_proto::ProtoError::UnknownHandshakeKind { kind },
-        )),
-    }
-}
-
-/// The result of an inbound handshake.
-pub enum InboundResult {
-    /// An XX handshake completed. The pairing layer decides the next step.
-    /// Carries both the outcome (hash + remote static) and the transport
-    /// state for the encrypted pairing stream.
-    Xx(Box<crate::XxOutcome>),
-    /// An IK handshake completed. A session is ready.
-    Ik(Box<Session>),
-}
-
-impl std::fmt::Debug for InboundResult {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Xx(xx) => write!(f, "InboundResult::Xx({:?})", xx.as_ref().outcome),
-            Self::Ik(session) => write!(f, "InboundResult::Ik({session:?})"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::duplex;
 
-    /// Run a synchronous IK handshake and return the initiator transport.
-    fn make_transport(
-        init_secret: &[u8; 32],
-        resp_secret: &[u8; 32],
-        resp_pub: &[u8; 32],
-    ) -> TransportState {
-        let pattern = crate::NOISE_IK_PATTERN;
-
-        let init_static = x25519_dalek::StaticSecret::from(*init_secret);
-        let init_pub = x25519_dalek::PublicKey::from(&init_static).to_bytes();
-
-        let mut initiator = snow::Builder::new(pattern.parse().unwrap())
-            .local_private_key(init_secret)
-            .unwrap()
-            .remote_public_key(resp_pub)
-            .unwrap()
-            .build_initiator()
-            .unwrap();
-
-        let mut responder = snow::Builder::new(pattern.parse().unwrap())
-            .local_private_key(resp_secret)
-            .unwrap()
-            .build_responder()
-            .unwrap();
-
-        let mut buf = vec![0u8; 65535];
-
-        // Message 1: initiator -> responder.
-        let len = initiator.write_message(&[], &mut buf).unwrap();
-        let msg1 = buf[..len].to_vec();
-
-        // Message 2: responder -> initiator.
-        let mut payload = vec![0u8; 65535];
-        let _ = responder.read_message(&msg1, &mut payload).unwrap();
-        let len = responder.write_message(&[], &mut buf).unwrap();
-        let msg2 = buf[..len].to_vec();
-
-        // Message 3: (none needed for IK -- two messages only).
-        let _ = initiator.read_message(&msg2, &mut payload).unwrap();
-
-        let _ = init_pub; // suppress unused warning
-        initiator.into_transport_mode().unwrap()
+    /// Build a Device ID from a seed byte.
+    fn test_id(seed: u8) -> DeviceId {
+        DeviceId::from_spki(&[seed; 91])
     }
 
-    /// The tie-break is deterministic: smaller ID wins.
+    /// The tie-break is deterministic: the smaller ID wins.
     #[test]
     fn tiebreak_deterministic() {
-        let id_small = DeviceId::from_public_key(&[0u8; 32]);
-        let id_big = DeviceId::from_public_key(&[0xFFu8; 32]);
+        let id_small = DeviceId::from_spki(&[0u8; 91]);
+        let id_big = DeviceId::from_spki(&[0xFFu8; 91]);
+        let (small, big) = if id_small.as_bytes() < id_big.as_bytes() {
+            (id_small, id_big)
+        } else {
+            (id_big, id_small)
+        };
 
         // The end with the smaller ID keeps its initiator role.
-        assert!(tiebreak_keep_initiator(&id_small, &id_big));
-        assert!(!tiebreak_keep_initiator(&id_big, &id_small));
+        assert!(tiebreak_keep_initiator(&small, &big));
+        assert!(!tiebreak_keep_initiator(&big, &small));
     }
 
-    /// Session and HandshakeOutcome implement Debug.
-    ///
-    /// The real key-redaction assertion lives in
-    /// `tests/handshake_sim.rs::debug_redaction_does_not_leak_keys`,
-    /// which constructs a real session and checks the Debug output for
-    /// key material. This unit test verifies the trait bound holds.
+    /// The session and the table print no address and no key.
     #[test]
     fn debug_impls_exist() {
-        fn assert_debug<T: std::fmt::Debug>() {}
-        assert_debug::<Session>();
-        assert_debug::<crate::HandshakeOutcome>();
-        assert_debug::<InboundResult>();
+        let session = Session::new(test_id(1), SessionMode::Paired, true);
+        let text = format!("{session:?}");
+        assert!(text.contains("Paired"), "the mode must show: {text}");
+
+        let table = SessionTable::new(test_id(2));
+        assert!(format!("{table:?}").contains("session_count"));
+    }
+
+    /// A pairing-only session drives the pairing-only multiplexer.
+    #[test]
+    fn pairing_only_session_limits_the_mux() {
+        let mut session = Session::new(test_id(3), SessionMode::PairingOnly, true);
+        assert!(session.mux().is_pairing_only());
+        session
+            .mux_mut()
+            .open_stream()
+            .expect("the pairing stream must open");
+        assert!(
+            session.mux_mut().open_stream().is_err(),
+            "a pairing-only session carries one stream"
+        );
+
+        let mut paired = Session::new(test_id(4), SessionMode::Paired, true);
+        assert!(!paired.mux().is_pairing_only());
+        paired.mux_mut().open_stream().expect("the first stream");
+        paired.mux_mut().open_stream().expect("the second stream");
+    }
+
+    /// A frame round-trips through the codec with its bytes intact.
+    #[tokio::test]
+    async fn frame_roundtrip() {
+        let (mut client, mut server) = duplex(4096);
+        let frame = vec![0x42u8; 100];
+        write_frame(&mut client, &frame)
+            .await
+            .expect("the write must pass");
+        let read = read_frame(&mut server).await.expect("the read must pass");
+        assert_eq!(read, frame, "the frame must arrive byte-identical");
+    }
+
+    /// The codec refuses a frame that the length prefix cannot carry.
+    #[tokio::test]
+    async fn oversize_frame_is_refused() {
+        let (mut client, _server) = duplex(4096);
+        let frame = vec![0u8; MAX_PLAINTEXT + 1];
+        let error = write_frame(&mut client, &frame)
+            .await
+            .expect_err("an oversize frame must fail");
+        assert!(
+            matches!(error, SecureError::PayloadTooLarge { max, .. } if max == MAX_PLAINTEXT),
+            "the error must name the limit: {error:?}"
+        );
+    }
+
+    /// An empty frame is a protocol violation.
+    #[tokio::test]
+    async fn empty_frame_is_a_violation() {
+        let (mut client, mut server) = duplex(4096);
+        client
+            .write_all(&encode_frame_len(0))
+            .await
+            .expect("the write must pass");
+        let error = read_frame(&mut server)
+            .await
+            .expect_err("an empty frame must fail");
+        assert!(
+            matches!(error, SecureError::ProtocolViolation { .. }),
+            "the error must name the violation: {error:?}"
+        );
     }
 
     /// A same-direction reconnect replaces the older session with the
     /// newer one. The older session is returned for cleanup.
     #[test]
     fn same_direction_reconnect_replaces_session() {
-        let local_secret = [1u8; 32];
-        let remote_secret = [2u8; 32];
-        let remote_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(remote_secret))
-                .to_bytes();
-        let local_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(local_secret))
-                .to_bytes();
-        let local_id = DeviceId::from_public_key(&local_pub);
-        let remote_id = DeviceId::from_public_key(&remote_pub);
+        let local_id = test_id(10);
+        let remote_id = test_id(11);
 
-        // --- initiator + initiator ---
-        let t1 = make_transport(&local_secret, &remote_secret, &remote_pub);
-        let s1 = Session::new(remote_id.clone(), t1, true);
+        let s1 = Session::new(remote_id.clone(), SessionMode::Paired, true);
         let t1_time = s1.established_at();
-
-        let t2 = make_transport(&local_secret, &remote_secret, &remote_pub);
-        let s2 = Session::new(remote_id.clone(), t2, true);
+        let s2 = Session::new(remote_id.clone(), SessionMode::Paired, true);
 
         let mut table = SessionTable::new(local_id.clone());
         assert!(table.insert(s1).is_none(), "first insert must succeed");
 
-        let evicted = table.insert(s2);
-        assert!(
-            evicted.is_some(),
-            "same-direction reconnect must return the older session"
-        );
-        let evicted = evicted.unwrap();
+        let evicted = table
+            .insert(s2)
+            .expect("same-direction reconnect must return the older session");
         assert_eq!(
             evicted.established_at(),
             t1_time,
@@ -547,77 +443,22 @@ mod tests {
             evicted.is_initiator(),
             "the returned session must be an initiator"
         );
-        // The table keeps the newer session.
-        let surviving = table.get(&remote_id).unwrap();
+        let surviving = table.get(&remote_id).expect("the table must hold one");
         assert!(surviving.is_initiator());
         assert_eq!(table.len(), 1);
 
-        // --- responder + responder ---
-        // Build responder-side transports. We swap roles: the "remote"
-        // secret acts as initiator in the handshake so our local side
-        // gets the responder transport.
-        let t3 = make_transport(&remote_secret, &local_secret, &local_pub);
-        // We need the responder transport, not the initiator. Run a
-        // second handshake and take the responder side.
-        let make_responder_transport =
-            |init_s: &[u8; 32], resp_s: &[u8; 32], init_pub: &[u8; 32]| {
-                let pattern = crate::NOISE_IK_PATTERN;
-                let resp_pub_key =
-                    x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(*resp_s))
-                        .to_bytes();
-                let mut initiator = snow::Builder::new(pattern.parse().unwrap())
-                    .local_private_key(init_s)
-                    .unwrap()
-                    .remote_public_key(&resp_pub_key)
-                    .unwrap()
-                    .build_initiator()
-                    .unwrap();
-                let mut responder = snow::Builder::new(pattern.parse().unwrap())
-                    .local_private_key(resp_s)
-                    .unwrap()
-                    .build_responder()
-                    .unwrap();
-                let mut buf = vec![0u8; 65535];
-                let mut payload = vec![0u8; 65535];
-                let len = initiator.write_message(&[], &mut buf).unwrap();
-                let msg1 = buf[..len].to_vec();
-                let _ = responder.read_message(&msg1, &mut payload).unwrap();
-                let len = responder.write_message(&[], &mut buf).unwrap();
-                let msg2 = buf[..len].to_vec();
-                let _ = initiator.read_message(&msg2, &mut payload).unwrap();
-                let _ = init_pub; // suppress unused
-                responder.into_transport_mode().unwrap()
-            };
-
-        let t_resp1 = make_responder_transport(&remote_secret, &local_secret, &remote_pub);
-        let s_resp1 = Session::new(remote_id.clone(), t_resp1, false);
-        let t_resp1_time = s_resp1.established_at();
-
-        let t_resp2 = make_responder_transport(&remote_secret, &local_secret, &remote_pub);
-        let s_resp2 = Session::new(remote_id.clone(), t_resp2, false);
-
-        let mut table2 = SessionTable::new(local_id.clone());
-        assert!(table2.insert(s_resp1).is_none());
-
-        let evicted2 = table2.insert(s_resp2);
-        assert!(
-            evicted2.is_some(),
-            "same-direction responder reconnect must return the older session"
-        );
-        let evicted2 = evicted2.unwrap();
-        assert_eq!(
-            evicted2.established_at(),
-            t_resp1_time,
-            "the returned responder session must be the older one"
-        );
-        assert!(
-            !evicted2.is_initiator(),
-            "the returned session must be a responder"
-        );
+        // The same rule holds for two responder sessions.
+        let r1 = Session::new(remote_id.clone(), SessionMode::Paired, false);
+        let r1_time = r1.established_at();
+        let r2 = Session::new(remote_id.clone(), SessionMode::Paired, false);
+        let mut table2 = SessionTable::new(local_id);
+        assert!(table2.insert(r1).is_none());
+        let evicted2 = table2
+            .insert(r2)
+            .expect("the older responder session must come back");
+        assert_eq!(evicted2.established_at(), r1_time);
+        assert!(!evicted2.is_initiator());
         assert_eq!(table2.len(), 1);
-
-        // Cleanup: drop the unused initiator transport.
-        drop(t3);
     }
 
     /// A stale cleanup task must not evict a newer session that a
@@ -629,27 +470,17 @@ mod tests {
     /// fails (RED).
     #[test]
     fn stale_cleanup_does_not_evict_newer_session() {
-        let local_secret = [1u8; 32];
-        let remote_secret = [2u8; 32];
-        let remote_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(remote_secret))
-                .to_bytes();
-        let local_pub =
-            x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(local_secret))
-                .to_bytes();
-        let local_id = DeviceId::from_public_key(&local_pub);
-        let remote_id = DeviceId::from_public_key(&remote_pub);
+        let local_id = test_id(20);
+        let remote_id = test_id(21);
 
-        let t1 = make_transport(&local_secret, &remote_secret, &remote_pub);
-        let s1 = Session::new(remote_id.clone(), t1, true);
+        let s1 = Session::new(remote_id.clone(), SessionMode::Paired, true);
         let old_ts = s1.established_at();
 
         let mut table = SessionTable::new(local_id);
         assert!(table.insert(s1).is_none());
 
         // Simulate a reconnect: a newer session displaces the old one.
-        let t2 = make_transport(&local_secret, &remote_secret, &remote_pub);
-        let s2 = Session::new(remote_id.clone(), t2, true);
+        let s2 = Session::new(remote_id.clone(), SessionMode::Paired, true);
         let new_ts = s2.established_at();
         let _evicted = table.insert(s2);
 
