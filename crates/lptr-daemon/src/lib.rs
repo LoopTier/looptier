@@ -1652,7 +1652,12 @@ pub enum DialError {
     NotPaired,
     /// No address is available for the peer.
     NoAddress,
-    /// The TCP connection failed.
+    /// The connection to the peer failed.
+    ///
+    /// The TCP connect failed, the connection closed during the handshake,
+    /// the listener selected no application protocol, or the handshake ran
+    /// past its deadline. A listener of the retired protocol version closes
+    /// the connection before any TLS byte, and the dialer reports it here.
     ConnectFailed(String),
     /// The listener refused this device.
     PeerRejected,
@@ -1930,12 +1935,20 @@ pub async fn dial_peer_by_id(
 /// Map a channel error of the dial to the error that the user reads.
 ///
 /// A refusal by the listener and a wrong key of the listener are two
-/// different messages. Every other failure is a dial failure.
+/// different messages. The refusal message belongs to the listener alert
+/// alone. A closed connection, an I/O failure, a missing application
+/// protocol, and the deadline are dial failures. Every other failure names
+/// the handshake.
 fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
+    use lptr_secure::SecureError;
     match error {
-        lptr_secure::SecureError::PeerRejected => DialError::PeerRejected,
-        lptr_secure::SecureError::PeerBindingMismatch => DialError::PeerBindingMismatch,
-        lptr_secure::SecureError::Io { .. } => DialError::PeerRejected,
+        SecureError::PeerRejected => DialError::PeerRejected,
+        SecureError::PeerBindingMismatch => DialError::PeerBindingMismatch,
+        // A listener of the retired protocol version closes the connection
+        // before any TLS byte. The dialer reads that close here.
+        failure @ (SecureError::Io { .. }
+        | SecureError::AlpnMismatch
+        | SecureError::HandshakeTimeout { .. }) => DialError::ConnectFailed(failure.to_string()),
         other => DialError::HandshakeFailed(other.to_string()),
     }
 }

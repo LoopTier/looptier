@@ -251,6 +251,89 @@ async fn simultaneous_connect_tiebreak_agrees() {
     }
 }
 
+/// A closed connection maps to the dial failure, not to a peer refusal.
+///
+/// A listener of the retired protocol version reads the preamble and
+/// closes the connection before any TLS byte. The dialer meets an I/O
+/// failure, not an alert, so it must report the dial failure.
+///
+/// Falsification: map `SecureError::Io` back to `DialError::PeerRejected`
+/// in `dial_secure_error` (lib.rs). The match on the dial failure then
+/// goes RED.
+#[tokio::test]
+async fn closed_connection_maps_to_the_dial_failure() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // The peer is paired on our side. Its listener speaks the retired
+    // version, so it sends no TLS byte.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-v1"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stub = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut preamble = [0u8; lptr_proto::PREAMBLE_LEN];
+        tokio::io::AsyncReadExt::read_exact(&mut stream, &mut preamble)
+            .await
+            .expect("the preamble must arrive");
+        drop(stream);
+        preamble
+    });
+
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    let result = lptr_daemon::dial_peer_by_id(&daemon, &peer_id).await;
+    match result {
+        Err(lptr_daemon::DialError::ConnectFailed(_)) => {}
+        other => panic!("the dial must report the dial failure, got: {other:?}"),
+    }
+    let preamble = stub.await.expect("the stub listener must finish");
+    assert_eq!(
+        preamble[4], 2,
+        "the dialer must send the version 2 preamble first"
+    );
+    assert!(
+        daemon.sessions().lock().unwrap().is_empty(),
+        "a failed dial must leave no session in the table"
+    );
+
+    // The router maps the failure to the catalog key of the dial failure.
+    let ipc_msg = lptr_daemon::router::dial_error_to_msg(lptr_daemon::DialError::ConnectFailed(
+        "closed".to_string(),
+    ));
+    match ipc_msg {
+        lptr_ipc::ServerMsg::Final {
+            ok: false,
+            error: Some(e),
+            ..
+        } => {
+            assert_eq!(
+                e.code,
+                lptr_ipc::ERR_DIAL_FAILED,
+                "error code must be dial_failed, got: {}",
+                e.code
+            );
+            assert_eq!(
+                e.key, "error-dial-failed",
+                "catalog key must be error-dial-failed, got: {}",
+                e.key
+            );
+        }
+        other => panic!("expected error final, got: {other:?}"),
+    }
+}
+
 /// A listener refusal maps to `error-peer-rejected`.
 ///
 /// The listener knows no key and keeps the pairing gate closed. The dialer
