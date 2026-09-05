@@ -420,12 +420,17 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             })
             .is_ok()
         {
-            tokio::time::timeout(probe_timeout, reply_rx)
-                .await
-                .ok()
-                .and_then(|received| received.ok())
-                .and_then(|probe| probe.ok())
-                .map(|d| d.as_micros() as u64)
+            match tokio::time::timeout(probe_timeout, reply_rx).await {
+                Ok(Ok(Ok(rtt))) => Some(rtt.as_micros() as u64),
+                Ok(Ok(Err(crate::ProbeFailure::PeerRejected))) => {
+                    // The listener refused this device after the
+                    // handshake. No path answers, so the reply names
+                    // the refusal and carries the recovery hint.
+                    return dial_error_to_msg(DialError::PeerRejected);
+                }
+                // The task dropped the channel, or the probe timed out.
+                Ok(Err(_)) | Err(_) => None,
+            }
         } else {
             None
         }

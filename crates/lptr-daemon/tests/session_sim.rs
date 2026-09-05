@@ -335,13 +335,14 @@ async fn closed_connection_maps_to_the_dial_failure() {
     }
 }
 
-/// Ping a listener that refuses this device, and take the reply.
+/// Run one command against a listener that refuses this device.
 ///
 /// The listener knows no key and keeps its pairing gate closed. Its trust
 /// lookup waits `delay` before it answers. The caller can therefore move
 /// the refusal behind any fixed window of the dialer. The returned
 /// directory keeps the data of the daemon alive for the assertions.
-async fn ping_a_refusing_listener(
+async fn route_to_a_refusing_listener(
+    cmd: &str,
     delay: Duration,
 ) -> (
     lptr_ipc::ServerMsg,
@@ -377,8 +378,8 @@ async fn ping_a_refusing_listener(
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: peer_id.full(),
     })
-    .expect("the ping params must encode");
-    let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
+    .expect("the command params must encode");
+    let reply = lptr_daemon::router::route(&daemon, cmd, &params).await;
     refuse.await.expect("the listener task must finish");
     (reply, daemon, tmp)
 }
@@ -419,12 +420,29 @@ fn assert_peer_rejected(reply: lptr_ipc::ServerMsg) {
 /// and the match goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn peer_rejected_maps_to_catalog_key() {
-    let (reply, daemon, _tmp) = ping_a_refusing_listener(Duration::ZERO).await;
+    let (reply, daemon, _tmp) =
+        route_to_a_refusing_listener(lptr_ipc::CMD_PING, Duration::ZERO).await;
     assert_peer_rejected(reply);
     assert!(
         daemon.sessions().lock().unwrap().is_empty(),
         "a refused dial must leave no session in the table"
     );
+}
+
+/// A refused `point paths` reports the peer refusal.
+///
+/// The listener refuses this device after the handshake. No path answers,
+/// so the reply must name the refusal and carry the recovery hint. A
+/// successful path reply would hide the refusal from the user.
+///
+/// Falsification: map the refusal of the latency probe to `None` again in
+/// `handle_paths` (router.rs). The reply is then a successful path list
+/// and the match goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_paths_request_names_the_peer() {
+    let (reply, _daemon, _tmp) =
+        route_to_a_refusing_listener(lptr_ipc::CMD_PATHS, Duration::ZERO).await;
+    assert_peer_rejected(reply);
 }
 
 /// A refusal that arrives late still reports the peer refusal.
@@ -438,7 +456,8 @@ async fn peer_rejected_maps_to_catalog_key() {
 /// the match goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_late_refusal_still_reports_the_peer_refusal() {
-    let (reply, daemon, _tmp) = ping_a_refusing_listener(Duration::from_millis(400)).await;
+    let (reply, daemon, _tmp) =
+        route_to_a_refusing_listener(lptr_ipc::CMD_PING, Duration::from_millis(400)).await;
     assert_peer_rejected(reply);
     assert!(
         daemon.sessions().lock().unwrap().is_empty(),
