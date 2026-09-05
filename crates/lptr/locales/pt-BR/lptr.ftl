@@ -23,6 +23,8 @@ error-missing-key-with-trust = o arquivo de chave está ausente: { $path }. Exis
 error-loose-permissions = o arquivo de chave { $path } tem o modo { $mode }; remova o acesso de grupo e de outros. Execute: chmod go= { $path }
 error-loose-dir-permissions = o diretório de identidade { $path } tem o modo { $mode }; remova o acesso de grupo e de outros. Execute: chmod go= { $path }
 error-identity-exists = o arquivo de identidade já existe: { $path }
+error-identity-v1 = a identidade está no formato descontinuado da versão 1. Mova estes três itens para outro local e inicie o serviço novamente: { $identity }, { $trust }, { $paths }. Os perfis de rede permanecem. Faça novamente o pareamento dos dispositivos após a mudança.
+error-identity-signer-unavailable = o arquivo de identidade { $path } indica o signatário "{ $signer }". Esta identidade precisa do programa que a criou. O serviço não vai criar uma nova identidade.
 
 # -- Informational messages --
 error-no-data-dir = não é possível determinar o diretório de dados
@@ -218,7 +220,7 @@ error-expected-input = esperava-se uma mensagem de entrada de seleção
 msg-pair-cancelled = a solicitação de pareamento foi cancelada
 msg-pair-cancelled-by-requester = o solicitante cancelou a solicitação de pareamento
 
-error-peer-rejected-ik = o peer recusou a conexão. O peer pode ter removido este dispositivo. Execute `lptr point remove <point>` e envie uma nova `lptr pair request`.
+error-peer-rejected = o peer recusou a conexão. O peer pode ter removido este dispositivo. Execute `lptr point remove <point>` e envie uma nova `lptr pair request`.
 error-dial-failed = a conexão falhou: { $detail }
 error-dial-walk-timeout =
     { $secs ->

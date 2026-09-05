@@ -23,6 +23,8 @@ error-missing-key-with-trust = tệp khóa bị thiếu: { $path }. Tệp tin c�
 error-loose-permissions = tệp khóa { $path } có chế độ { $mode }; phải gỡ bỏ quyền truy cập của nhóm và người khác. Chạy: chmod go= { $path }
 error-loose-dir-permissions = thư mục danh tính { $path } có chế độ { $mode }; phải gỡ bỏ quyền truy cập của nhóm và người khác. Chạy: chmod go= { $path }
 error-identity-exists = tệp danh tính đã tồn tại: { $path }
+error-identity-v1 = danh tính có dạng phiên bản 1 đã ngừng sử dụng. Di chuyển ba mục này sang vị trí khác, rồi khởi động lại dịch vụ: { $identity }, { $trust }, { $paths }. Các hồ sơ mạng được giữ nguyên. Ghép cặp lại các thiết bị sau khi di chuyển.
+error-identity-signer-unavailable = tệp danh tính { $path } nêu trình ký "{ $signer }". Danh tính này cần chương trình đã tạo ra nó. Dịch vụ sẽ không tạo danh tính mới.
 
 # -- Informational messages --
 error-no-data-dir = không thể xác định thư mục dữ liệu
@@ -214,7 +216,7 @@ error-expected-input = mong đợi một thông báo nhập lựa chọn
 msg-pair-cancelled = yêu cầu ghép cặp đã bị hủy
 msg-pair-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép cặp
 
-error-peer-rejected-ik = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr pair request` mới.
+error-peer-rejected = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr pair request` mới.
 error-dial-failed = kết nối thất bại: { $detail }
 error-dial-walk-timeout = không có ứng viên nào trả lời trong { $secs } giây
 msg-discovery-no-point = không có điểm nào ở gần

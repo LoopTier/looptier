@@ -23,6 +23,8 @@ error-missing-key-with-trust = brak pliku klucza: { $path }. Plik zaufania istni
 error-loose-permissions = plik klucza { $path } ma tryb { $mode }; usuń dostęp dla grupy i innych. Uruchom: chmod go= { $path }
 error-loose-dir-permissions = katalog tożsamości { $path } ma tryb { $mode }; usuń dostęp dla grupy i innych. Uruchom: chmod go= { $path }
 error-identity-exists = plik tożsamości już istnieje: { $path }
+error-identity-v1 = tożsamość ma wycofany format wersji 1. Przenieś te trzy elementy w inne miejsce, a następnie uruchom usługę ponownie: { $identity }, { $trust }, { $paths }. Profile sieciowe pozostaną. Po przeniesieniu sparuj urządzenia ponownie.
+error-identity-signer-unavailable = plik tożsamości { $path } zawiera nazwę mechanizmu podpisującego "{ $signer }". Ta tożsamość wymaga programu, który ją utworzył. Usługa nie utworzy nowej tożsamości.
 
 # -- Informational messages --
 error-no-data-dir = nie można ustalić katalogu danych
@@ -218,7 +220,7 @@ error-expected-input = oczekiwano komunikatu wejściowego z wyborem
 msg-pair-cancelled = żądanie parowania zostało anulowane
 msg-pair-cancelled-by-requester = żądający anulował żądanie parowania
 
-error-peer-rejected-ik = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
+error-peer-rejected = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
 error-dial-failed = połączenie nie powiodło się: { $detail }
 error-dial-walk-timeout =
     { $secs ->

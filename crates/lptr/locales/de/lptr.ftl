@@ -23,6 +23,8 @@ error-missing-key-with-trust = die Schlüsseldatei fehlt: { $path }. Eine Vertra
 error-loose-permissions = die Schlüsseldatei { $path } hat den Modus { $mode }; der Zugriff für Gruppe und Andere muss entfernt werden. Führe aus: chmod go= { $path }
 error-loose-dir-permissions = das Identitätsverzeichnis { $path } hat den Modus { $mode }; der Zugriff für Gruppe und Andere muss entfernt werden. Führe aus: chmod go= { $path }
 error-identity-exists = die Identitätsdatei existiert bereits: { $path }
+error-identity-v1 = die Identität hat die nicht mehr unterstützte Form der Version 1. Verschiebe diese drei Elemente und starte dann den Dienst neu: { $identity }, { $trust }, { $paths }. Die Netzwerkprofile bleiben erhalten. Kopple die Geräte nach dem Verschieben erneut.
+error-identity-signer-unavailable = die Identitätsdatei { $path } nennt den Signierer "{ $signer }". Diese Identität benötigt das Programm, das sie erstellt hat. Der Dienst erstellt keine neue Identität.
 
 # -- Informational messages --
 error-no-data-dir = das Datenverzeichnis kann nicht bestimmt werden
@@ -218,7 +220,7 @@ error-expected-input = eine Auswahl-Eingabenachricht wurde erwartet
 msg-pair-cancelled = die Kopplungsanfrage wurde abgebrochen
 msg-pair-cancelled-by-requester = der Anfragende hat die Kopplungsanfrage abgebrochen
 
-error-peer-rejected-ik = der Peer hat die Verbindung abgelehnt. Der Peer hat dieses Gerät möglicherweise entfernt. Führe `lptr point remove <point>` aus und sende eine neue `lptr pair request`.
+error-peer-rejected = der Peer hat die Verbindung abgelehnt. Der Peer hat dieses Gerät möglicherweise entfernt. Führe `lptr point remove <point>` aus und sende eine neue `lptr pair request`.
 error-dial-failed = die Verbindung ist fehlgeschlagen: { $detail }
 error-dial-walk-timeout =
     { $secs ->

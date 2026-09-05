@@ -24,6 +24,8 @@ error-missing-key-with-trust = il file della chiave è mancante: { $path }. Esis
 error-loose-permissions = il file della chiave { $path } ha permessi { $mode }; è necessario rimuovere l'accesso di gruppo e di altri utenti. Eseguire: chmod go= { $path }
 error-loose-dir-permissions = la directory di identità { $path } ha permessi { $mode }; è necessario rimuovere l'accesso di gruppo e di altri utenti. Eseguire: chmod go= { $path }
 error-identity-exists = il file di identità esiste già: { $path }
+error-identity-v1 = l'identità è nel formato ritirato della versione 1. Spostare altrove questi tre elementi, quindi riavviare il servizio: { $identity }, { $trust }, { $paths }. I profili di rete restano. Abbinare di nuovo i dispositivi dopo lo spostamento.
+error-identity-signer-unavailable = il file di identità { $path } specifica il firmatario "{ $signer }". Questa identità richiede il programma che l'ha creata. Il servizio non creerà una nuova identità.
 
 # -- Informational messages --
 error-no-data-dir = impossibile determinare la directory dei dati
@@ -219,7 +221,7 @@ error-expected-input = previsto un messaggio di input di scelta
 msg-pair-cancelled = la richiesta di abbinamento è stata annullata
 msg-pair-cancelled-by-requester = il richiedente ha annullato la richiesta di abbinamento
 
-error-peer-rejected-ik = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr pair request`.
+error-peer-rejected = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr pair request`.
 error-dial-failed = connessione non riuscita: { $detail }
 error-dial-walk-timeout =
     { $secs ->

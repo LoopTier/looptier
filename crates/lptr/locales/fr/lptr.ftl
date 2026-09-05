@@ -23,6 +23,8 @@ error-missing-key-with-trust = le fichier de clé est manquant : { $path }. Un f
 error-loose-permissions = le fichier de clé { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-loose-dir-permissions = le répertoire d'identité { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-identity-exists = le fichier d'identité existe déjà : { $path }
+error-identity-v1 = l'identité est au format obsolète de la version 1. Déplacez ces trois éléments, puis redémarrez le service : { $identity }, { $trust }, { $paths }. Les profils réseau restent en place. Appairez de nouveau les appareils après le déplacement.
+error-identity-signer-unavailable = le fichier d'identité { $path } désigne le signataire "{ $signer }". Cette identité nécessite le programme qui l'a créée. Le service ne créera pas de nouvelle identité.
 
 # -- Informational messages --
 error-no-data-dir = impossible de déterminer le répertoire de données
@@ -218,7 +220,7 @@ error-expected-input = un message de saisie de choix était attendu
 msg-pair-cancelled = la demande d'appairage a été annulée
 msg-pair-cancelled-by-requester = le demandeur a annulé la demande d'appairage
 
-error-peer-rejected-ik = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr pair request`.
+error-peer-rejected = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr pair request`.
 error-dial-failed = la connexion a échoué : { $detail }
 error-dial-walk-timeout =
     { $secs ->

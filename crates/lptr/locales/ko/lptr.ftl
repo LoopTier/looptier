@@ -23,6 +23,8 @@ error-missing-key-with-trust = 키 파일을 찾을 수 없습니다: { $path }.
 error-loose-permissions = 키 파일 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-loose-dir-permissions = ID 디렉터리 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-identity-exists = ID 파일이 이미 존재합니다: { $path }
+error-identity-v1 = ID가 사용이 중단된 버전 1 형식입니다. 다음 세 항목을 다른 위치로 옮긴 후 서비스를 다시 시작하세요: { $identity }, { $trust }, { $paths }. 네트워크 프로필은 그대로 유지됩니다. 항목을 옮긴 후 포인트를 다시 페어링하세요.
+error-identity-signer-unavailable = ID 파일 { $path }에 서명자 "{ $signer }"이(가) 지정되어 있습니다. 이 ID에는 해당 ID를 생성한 프로그램이 필요합니다. 서비스는 새 ID를 생성하지 않습니다.
 
 # -- Informational messages --
 error-no-data-dir = 데이터 디렉터리를 확인할 수 없습니다
@@ -214,7 +216,7 @@ error-expected-input = 선택 입력 메시지를 예상했습니다
 msg-pair-cancelled = 페어링 요청이 취소되었습니다
 msg-pair-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
 
-error-peer-rejected-ik = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
+error-peer-rejected = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
 error-dial-failed = 연결에 실패했습니다: { $detail }
 error-dial-walk-timeout = { $secs }초 안에 응답한 후보가 없습니다
 msg-discovery-no-point = 근처에 포인트가 없습니다

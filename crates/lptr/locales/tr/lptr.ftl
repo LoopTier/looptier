@@ -23,6 +23,8 @@ error-missing-key-with-trust = anahtar dosyası eksik: { $path }. Bir güven dos
 error-loose-permissions = { $path } anahtar dosyasının izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-loose-dir-permissions = { $path } kimlik dizininin izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-identity-exists = kimlik dosyası zaten var: { $path }
+error-identity-v1 = kimlik artık kullanılmayan sürüm 1 biçimindedir. Bu üç öğeyi başka bir yere taşıyın, ardından hizmeti yeniden başlatın: { $identity }, { $trust }, { $paths }. Ağ profilleri yerinde kalır. Taşıma işleminden sonra cihazları yeniden eşleştirin.
+error-identity-signer-unavailable = { $path } kimlik dosyası "{ $signer }" imzalayıcısını belirtir. Bu kimlik, onu oluşturan programı gerektirir. Hizmet yeni bir kimlik oluşturmayacak.
 
 # -- Informational messages --
 error-no-data-dir = veri dizini belirlenemiyor
@@ -214,7 +216,7 @@ error-expected-input = seçim girişi iletisi bekleniyordu
 msg-pair-cancelled = eşleştirme isteği iptal edildi
 msg-pair-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
 
-error-peer-rejected-ik = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
+error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }
 error-dial-walk-timeout = hiçbir aday { $secs } saniye içinde yanıt vermedi
 msg-discovery-no-point = yakında nokta yok

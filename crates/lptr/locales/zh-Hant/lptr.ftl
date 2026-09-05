@@ -23,6 +23,8 @@ error-missing-key-with-trust = 找不到金鑰檔案: { $path }。信任檔案�
 error-loose-permissions = 金鑰檔案 { $path } 的權限模式為 { $mode }；必須移除群組與其他使用者的存取權。請執行: chmod go= { $path }
 error-loose-dir-permissions = 身分目錄 { $path } 的權限模式為 { $mode }；必須移除群組與其他使用者的存取權。請執行: chmod go= { $path }
 error-identity-exists = 身分檔案已存在: { $path }
+error-identity-v1 = 身分採用已停用的版本 1 格式。請將以下三個項目移到其他位置，然後重新啟動服務: { $identity }, { $trust }, { $paths }。網路設定檔會保留原位。移動後，請重新配對裝置。
+error-identity-signer-unavailable = 身分檔案 { $path } 指定簽署者 "{ $signer }"。此身分需要原本建立它的程式。服務不會建立新的身分。
 
 # -- Informational messages --
 error-no-data-dir = 無法判斷資料目錄
@@ -214,7 +216,7 @@ error-expected-input = 預期收到選擇輸入訊息
 msg-pair-cancelled = 配對請求已取消
 msg-pair-cancelled-by-requester = 請求方取消了配對請求
 
-error-peer-rejected-ik = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr pair request`。
+error-peer-rejected = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr pair request`。
 error-dial-failed = 連線失敗: { $detail }
 error-dial-walk-timeout = 沒有候選位址在 { $secs } 秒內回應
 msg-discovery-no-point = 附近沒有節點

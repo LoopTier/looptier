@@ -23,6 +23,8 @@ error-missing-key-with-trust = файл ключа відсутній: { $path }
 error-loose-permissions = файл ключа { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
 error-loose-dir-permissions = каталог ідентифікації { $path } має режим { $mode }; приберіть доступ для групи та інших. Виконайте: chmod go= { $path }
 error-identity-exists = файл ідентифікації вже існує: { $path }
+error-identity-v1 = ідентифікація має виведену з використання форму версії 1. Перемістіть ці три елементи в інше місце, потім знову запустіть службу: { $identity }, { $trust }, { $paths }. Профілі мережі залишаться. Після переміщення знову виконайте спарювання пристроїв.
+error-identity-signer-unavailable = файл ідентифікації { $path } вказує тип підписувача "{ $signer }". Для цієї ідентифікації потрібна програма, яка її створила. Служба не створить нову ідентифікацію.
 
 # -- Informational messages --
 error-no-data-dir = не вдається визначити каталог даних
@@ -219,7 +221,7 @@ error-expected-input = очікувалося повідомлення з виб
 msg-pair-cancelled = запит на спарювання скасовано
 msg-pair-cancelled-by-requester = ініціатор скасував запит на спарювання
 
-error-peer-rejected-ik = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
+error-peer-rejected = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
 error-dial-failed = не вдалося з'єднатися: { $detail }
 error-dial-walk-timeout =
     { $secs ->

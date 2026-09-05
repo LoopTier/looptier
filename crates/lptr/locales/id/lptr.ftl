@@ -23,6 +23,8 @@ error-missing-key-with-trust = berkas kunci tidak ada: { $path }. Berkas keperca
 error-loose-permissions = berkas kunci { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-loose-dir-permissions = direktori identitas { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-identity-exists = berkas identitas sudah ada: { $path }
+error-identity-v1 = identitas menggunakan format versi 1 yang sudah tidak digunakan. Pindahkan ketiga item ini ke tempat lain, lalu mulai ulang layanan: { $identity }, { $trust }, { $paths }. Profil jaringan tetap ada. Pasangkan kembali perangkat setelah pemindahan tersebut.
+error-identity-signer-unavailable = berkas identitas { $path } menentukan penanda tangan "{ $signer }". Identitas ini memerlukan program yang membuatnya. Layanan tidak akan membuat identitas baru.
 
 # -- Informational messages --
 error-no-data-dir = tidak dapat menentukan direktori data
@@ -214,7 +216,7 @@ error-expected-input = pesan input pilihan seharusnya diterima
 msg-pair-cancelled = permintaan pemasangan dibatalkan
 msg-pair-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
 
-error-peer-rejected-ik = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
+error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
 error-dial-failed = koneksi gagal: { $detail }
 error-dial-walk-timeout = tidak ada kandidat yang menjawab dalam { $secs } detik
 msg-discovery-no-point = tidak ada titik di sekitar

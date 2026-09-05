@@ -23,6 +23,8 @@ error-missing-key-with-trust = файл ключа отсутствует: { $pa
 error-loose-permissions = файл ключа { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-loose-dir-permissions = каталог идентификации { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-identity-exists = файл идентификации уже существует: { $path }
+error-identity-v1 = идентификация имеет устаревший формат версии 1. Переместите эти три объекта в другое место, затем снова запустите службу: { $identity }, { $trust }, { $paths }. Сетевые профили останутся на месте. После перемещения снова сопрягите устройства.
+error-identity-signer-unavailable = файл идентификации { $path } указывает тип подписанта "{ $signer }". Для этой идентификации требуется программа, которая её создала. Служба не создаст новую идентификацию.
 
 # -- Informational messages --
 error-no-data-dir = не удаётся определить каталог данных
@@ -220,7 +222,7 @@ error-expected-input = ожидалось сообщение с выбором
 msg-pair-cancelled = запрос на сопряжение отменён
 msg-pair-cancelled-by-requester = инициатор отменил запрос на сопряжение
 
-error-peer-rejected-ik = узел отклонил соединение. Возможно, узел удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr pair request`.
+error-peer-rejected = узел отклонил соединение. Возможно, узел удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr pair request`.
 error-dial-failed = не удалось подключиться: { $detail }
 error-dial-walk-timeout =
     { $secs ->

@@ -23,6 +23,8 @@ error-missing-key-with-trust = 鍵ファイルが見つかりません: { $path 
 error-loose-permissions = 鍵ファイル { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-loose-dir-permissions = ID ディレクトリ { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-identity-exists = ID ファイルは既に存在します: { $path }
+error-identity-v1 = ID は廃止されたバージョン 1 の形式です。次の 3 項目を別の場所に移動してから、サービスを再度開始してください: { $identity }, { $trust }, { $paths }。ネットワークのプロファイルは残ります。移動後にデバイスを再度ペアリングしてください。
+error-identity-signer-unavailable = ID ファイル { $path } は署名者 "{ $signer }" を指定しています。この ID を使うには、作成したプログラムが必要です。サービスは新しい ID を作成しません。
 
 # -- Informational messages --
 error-no-data-dir = データディレクトリを特定できません
@@ -214,7 +216,7 @@ error-expected-input = 選択の入力メッセージを期待していました
 msg-pair-cancelled = ペアリングリクエストはキャンセルされました
 msg-pair-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
 
-error-peer-rejected-ik = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
+error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }
 error-dial-walk-timeout = { $secs } 秒以内に応答した候補はありませんでした
 msg-discovery-no-point = 近くにポイントはありません

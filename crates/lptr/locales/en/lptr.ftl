@@ -24,6 +24,8 @@ error-missing-key-with-trust = the key file is missing: { $path }. A trust file 
 error-loose-permissions = the key file { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-loose-dir-permissions = the identity directory { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-identity-exists = the identity file already exists: { $path }
+error-identity-v1 = the identity is in the retired version 1 form. Move these three items away, then start the service again: { $identity }, { $trust }, { $paths }. The network profiles stay. Pair the devices again after the move.
+error-identity-signer-unavailable = the identity file { $path } names the signer "{ $signer }". This identity needs the program that created it. The service will not create a new identity.
 
 # -- Informational messages --
 error-no-data-dir = cannot determine the data directory
@@ -122,7 +124,7 @@ error-handshake = handshake error: { $detail }
 error-invalid-params = invalid command parameters
 error-expected-input = expected a pick input message
 error-wire-responder-exited = the pairing responder exited before the exchange completed
-error-peer-rejected-ik = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
+error-peer-rejected = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
 error-dial-failed = dial failed: { $detail }
 error-dial-walk-timeout =
     { $secs ->
