@@ -124,7 +124,7 @@ impl DeviceSigner for BadSigner {
 
 /// Build a listener configuration that selects no application protocol.
 ///
-/// The configuration follows the listener rules, with two changes: the
+/// The configuration follows the listener rules. Two items differ: the
 /// protocol list is empty, and the key resolver answers every ClientHello.
 /// `rustls` then completes the handshake with no protocol selected.
 fn silent_alpn_config(server: &Party, known: Vec<Vec<u8>>) -> Arc<ServerConfig> {
