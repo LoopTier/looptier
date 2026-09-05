@@ -267,9 +267,10 @@ async fn an_admitted_pairing_peer_that_resets_ends_the_dial() {
 /// target. A wrong key ends the handshake with an alert. The shared
 /// mapper of every dial path gives that failure its own message.
 ///
-/// Falsification: restore the local error map at a pairing connect site.
-/// The mismatch then renders the handshake key and the assertion goes
-/// RED.
+/// Falsification: remove the `PeerBindingMismatch` arm from
+/// `dial_secure_error` (lib.rs). The mapper then reports a handshake
+/// failure. The code assertion goes RED with
+/// `left: "handshake_error" right: "peer_binding_mismatch"`.
 #[test]
 fn a_target_mismatch_keeps_its_message_key() {
     let reply = lptr_daemon::router::dial_secure_error_to_msg(
