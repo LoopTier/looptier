@@ -1,0 +1,758 @@
+//! Command-line tests of the version 2 identity.
+//!
+//! Every test runs the real `lptr` binary against a data directory on the
+//! local disk. An empty directory gives a fresh identity. A planted file
+//! gives one of the two refusal paths.
+//!
+//! `point_self.rs` covers the labels and the field order of `point self`.
+//! This file covers the identity file behind those fields, the two start
+//! refusals, and the catalog output of both refusals.
+
+mod common;
+
+use common::pairing::{Pick, drive_pairing, self_device_id};
+use common::{ServiceProcess, lptr_cmd};
+use data_encoding::{BASE32_NOPAD, BASE64};
+use lptr_identity::{DeviceSigner, SoftwareSigner};
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+/// The bound on the creation of a fresh identity.
+///
+/// The service must answer inside this time from the start command.
+const FRESH_START_BOUND: Duration = Duration::from_secs(1);
+
+/// The permission mode of the identity directory.
+const DIR_MODE: u32 = 0o700;
+
+/// The permission mode of the identity file.
+const FILE_MODE: u32 = 0o600;
+
+// ---------------------------------------------------------------------------
+// Files of a data directory
+// ---------------------------------------------------------------------------
+
+/// Return the path of the identity directory.
+fn identity_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("identity")
+}
+
+/// Return the path of the identity file.
+fn identity_file(data_dir: &Path) -> PathBuf {
+    identity_dir(data_dir).join("identity.toml")
+}
+
+/// Read the identity file as a table.
+fn identity_table(data_dir: &Path) -> toml::Table {
+    let path = identity_file(data_dir);
+    let content = std::fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("the identity file {} must exist: {e}", path.display()));
+    content
+        .parse()
+        .unwrap_or_else(|e| panic!("the identity file must be valid TOML: {e}"))
+}
+
+/// Read one base64 field of the identity file.
+fn identity_bytes(data_dir: &Path, field: &str) -> Vec<u8> {
+    let table = identity_table(data_dir);
+    let text = table[field]
+        .as_str()
+        .unwrap_or_else(|| panic!("{field} must be a string"));
+    BASE64
+        .decode(text.as_bytes())
+        .unwrap_or_else(|e| panic!("{field} must be base64: {e}"))
+}
+
+/// Write a file with the strict mode of the identity directory.
+fn write_private(path: &Path, content: &str) {
+    std::fs::write(path, content).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(FILE_MODE))
+        .unwrap_or_else(|e| panic!("set the mode of {}: {e}", path.display()));
+}
+
+/// Create the identity directory with the strict mode.
+fn make_identity_dir(data_dir: &Path) {
+    let dir = identity_dir(data_dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("create {}: {e}", dir.display()));
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIR_MODE))
+        .unwrap_or_else(|e| panic!("set the mode of {}: {e}", dir.display()));
+}
+
+/// Plant an identity file of the retired version 1 form.
+///
+/// The field names come from the version 1 store. The fields are a schema
+/// version, one private key, a display name, and a creation time.
+fn plant_v1_identity(data_dir: &Path) {
+    make_identity_dir(data_dir);
+    let content = format!(
+        "schema_version = 1\n\
+         private_key = \"{}\"\n\
+         display_name = \"retired-point\"\n\
+         created_unix = 1000\n",
+        BASE64.encode(&[0x11u8; 32])
+    );
+    write_private(&identity_file(data_dir), &content);
+}
+
+/// Plant a trust file of the retired version 1 form.
+fn plant_v1_trust(data_dir: &Path) {
+    let peer_key = [0x22u8; 91];
+    let device_id = BASE32_NOPAD
+        .encode(&Sha256::digest(peer_key))
+        .to_ascii_lowercase();
+    let content = serde_json::json!({
+        "schema_version": 1,
+        "peers": [{
+            "device_id": device_id,
+            "public_key": BASE64.encode(&peer_key),
+            "display_name": "retired-peer",
+            "paired_at": 1000,
+            "last_seen": 1000
+        }]
+    });
+    write_private(
+        &data_dir.join("trust.json"),
+        &serde_json::to_string_pretty(&content).expect("the trust fixture must serialize"),
+    );
+}
+
+/// Plant a path hint file.
+fn plant_paths(data_dir: &Path) {
+    let content = serde_json::json!({ "schema_version": 1, "hints": [] });
+    write_private(
+        &data_dir.join("paths.json"),
+        &serde_json::to_string_pretty(&content).expect("the path fixture must serialize"),
+    );
+}
+
+/// Plant a network registry with one EasyTier profile.
+///
+/// The profile carries no peer address, so it needs no live node. The
+/// EasyTier cases of the network suite cover a profile that joins.
+fn plant_networks(data_dir: &Path) {
+    let content = serde_json::json!({
+        "v": 1,
+        "profiles": [{
+            "id": "et-kept-001",
+            "type": "easytier",
+            "display_name": "et-kept",
+            "origin": "configured",
+            "added_utc": 1000
+        }]
+    });
+    std::fs::write(
+        data_dir.join("networks.json"),
+        serde_json::to_string_pretty(&content).expect("the registry fixture must serialize"),
+    )
+    .expect("the registry fixture must be written");
+}
+
+/// Plant an identity file of version 2 that names another signer.
+///
+/// The file holds a real public key and no private key. Only the program
+/// that owns that signer can use the identity.
+fn plant_other_signer(data_dir: &Path, signer: &str) {
+    make_identity_dir(data_dir);
+    let key = SoftwareSigner::generate().expect("the fixture key must generate");
+    let spki = DeviceSigner::public_key(&key);
+    let content = format!(
+        "schema_version = 2\n\
+         signer = \"{signer}\"\n\
+         public_key_spki = \"{}\"\n\
+         display_name = \"other-signer-point\"\n\
+         created_unix = 1000\n",
+        BASE64.encode(spki.as_bytes())
+    );
+    write_private(&identity_file(data_dir), &content);
+}
+
+/// Run `lptr service run` and return its output.
+///
+/// The call serves the refusal cases: the service ends by itself, so the
+/// command returns. A start that succeeds would hold the command, and the
+/// bound would end the test.
+fn run_service(data_dir: &Path, locale: &str) -> std::process::Output {
+    lptr_cmd(data_dir)
+        .args(["service", "run"])
+        .env("LC_ALL", locale)
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .timeout(Duration::from_secs(30))
+        .output()
+        .expect("service run must return")
+}
+
+/// Return the identity files inside the identity directory.
+///
+/// The list holds the TOML files only. The advisory lock file of the store
+/// carries no identity, so the list leaves it out.
+fn identity_files(data_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(identity_dir(data_dir))
+        .expect("the identity directory must exist")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".toml"))
+        .collect();
+    names.sort();
+    names
+}
+
+// ---------------------------------------------------------------------------
+// The fresh identity
+// ---------------------------------------------------------------------------
+
+/// A fresh start creates a version 2 identity and shows its fields.
+///
+/// The Point ID comes from the public key of the file. It is the base32 form
+/// of the SHA-256 hash over the SubjectPublicKeyInfo DER. The test computes
+/// that value itself. The service cannot pass with another identifier.
+///
+/// Falsification: hash the raw public point in `DeviceId::from_spki` instead
+/// of the whole SubjectPublicKeyInfo. The identifier assertion then goes RED.
+#[test]
+fn fresh_start_fields() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+
+    let started = Instant::now();
+    let _service = ServiceProcess::start(tmp.path());
+    let elapsed = started.elapsed();
+
+    let table = identity_table(tmp.path());
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(2),
+        "the file must carry the version 2 schema: {table}"
+    );
+    assert_eq!(
+        table["signer"].as_str(),
+        Some("software"),
+        "a fresh start must use the software signer: {table}"
+    );
+    assert!(
+        table.contains_key("private_key_pkcs8"),
+        "the software signer must keep its key in the file: {table}"
+    );
+    let display_name = table["display_name"]
+        .as_str()
+        .expect("the file must carry a display name")
+        .to_string();
+
+    let spki = identity_bytes(tmp.path(), "public_key_spki");
+    let expected_id = BASE32_NOPAD
+        .encode(&Sha256::digest(&spki))
+        .to_ascii_lowercase();
+    assert_eq!(
+        expected_id.len(),
+        52,
+        "the Point ID must hold 52 characters: {expected_id}"
+    );
+    let expected_key = BASE32_NOPAD.encode(&spki).to_ascii_lowercase();
+
+    let output = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("point self must run");
+    assert!(output.status.success(), "point self must succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+
+    for line in [
+        format!("Point ID:  {expected_id}"),
+        format!("Name:  {display_name}"),
+        format!("Public key:  {expected_key}"),
+        "Key residency:  software".to_string(),
+    ] {
+        assert!(
+            stdout.contains(&line),
+            "the view must hold the line \"{line}\": {stdout}"
+        );
+    }
+
+    println!("fresh start took {} ms", elapsed.as_millis());
+    assert!(
+        elapsed < FRESH_START_BOUND,
+        "the fresh start took {elapsed:?}, over the {FRESH_START_BOUND:?} bound"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The refusals
+// ---------------------------------------------------------------------------
+
+/// A version 1 identity refuses the start and names the three items.
+///
+/// The service creates no key and converts no key. The old file stays byte
+/// for byte as it was.
+///
+/// Falsification: drop the path of `trust.json` from the `IdentityV1` error
+/// of `lptr-identity`, or from the catalog message. The assertion on the
+/// three named items then goes RED.
+#[test]
+fn v1_refused() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    plant_v1_identity(tmp.path());
+    plant_v1_trust(tmp.path());
+    plant_paths(tmp.path());
+
+    let before = std::fs::read(identity_file(tmp.path())).expect("the planted file must exist");
+    let files_before = identity_files(tmp.path());
+
+    let output = run_service(tmp.path(), "C");
+    assert!(
+        !output.status.success(),
+        "a version 1 identity must refuse the start"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    for item in [
+        identity_dir(tmp.path()),
+        tmp.path().join("trust.json"),
+        tmp.path().join("paths.json"),
+    ] {
+        assert!(
+            stderr.contains(&item.display().to_string()),
+            "the refusal must name {}: {stderr}",
+            item.display()
+        );
+    }
+
+    let after = std::fs::read(identity_file(tmp.path())).expect("the planted file must stay");
+    assert_eq!(before, after, "the refusal must not touch the old file");
+    assert_eq!(
+        files_before,
+        identity_files(tmp.path()),
+        "the refusal must create no key file"
+    );
+}
+
+/// A fresh start after the move keeps the network profiles.
+///
+/// The user moves the three named items away. The service then creates a
+/// version 2 identity. The registry file stays, so the profile is still
+/// there.
+///
+/// Falsification: name `networks.json` in the `IdentityV1` error and remove
+/// it with the other three. The profile row then vanishes and the case goes
+/// RED.
+#[test]
+fn fresh_after_move() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    plant_v1_identity(tmp.path());
+    plant_v1_trust(tmp.path());
+    plant_paths(tmp.path());
+    plant_networks(tmp.path());
+
+    // The move of the three items, as the refusal asks for it.
+    std::fs::rename(identity_dir(tmp.path()), tmp.path().join("identity-moved"))
+        .expect("the identity directory must move");
+    std::fs::rename(
+        tmp.path().join("trust.json"),
+        tmp.path().join("trust-moved.json"),
+    )
+    .expect("the trust file must move");
+    std::fs::rename(
+        tmp.path().join("paths.json"),
+        tmp.path().join("paths-moved.json"),
+    )
+    .expect("the path file must move");
+
+    let _service = ServiceProcess::start(tmp.path());
+
+    let table = identity_table(tmp.path());
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(2),
+        "the start must create a version 2 identity: {table}"
+    );
+    assert_eq!(table["signer"].as_str(), Some("software"));
+
+    let output = lptr_cmd(tmp.path())
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("network list must run");
+    assert!(output.status.success(), "network list must succeed");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert!(
+        stdout
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some("et-kept-001")),
+        "the kept profile must hold its row: {stdout}"
+    );
+}
+
+/// An identity of another signer refuses the start.
+///
+/// The file names a signer that this program cannot build. The service says
+/// that the identity needs the program that created it, and it creates no
+/// identity.
+///
+/// Falsification: fall back to the software signer for an unknown signer
+/// name in `FileKeyStore::load`. The start then succeeds and the case goes
+/// RED.
+#[test]
+fn signer_unavailable() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    plant_other_signer(tmp.path(), "secure-enclave");
+
+    let before = std::fs::read(identity_file(tmp.path())).expect("the planted file must exist");
+    let files_before = identity_files(tmp.path());
+
+    let output = run_service(tmp.path(), "C");
+    assert!(
+        !output.status.success(),
+        "an identity of another signer must refuse the start"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        stderr.contains("secure-enclave"),
+        "the refusal must name the signer: {stderr}"
+    );
+    assert!(
+        stderr.contains("needs the program that created it"),
+        "the refusal must send the user to that program: {stderr}"
+    );
+
+    let after = std::fs::read(identity_file(tmp.path())).expect("the planted file must stay");
+    assert_eq!(before, after, "the refusal must not touch the file");
+    assert_eq!(
+        files_before,
+        identity_files(tmp.path()),
+        "the refusal must create no identity"
+    );
+    assert!(
+        !String::from_utf8_lossy(&after).contains("private_key_pkcs8"),
+        "the refusal must write no private key"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The catalog
+// ---------------------------------------------------------------------------
+
+/// The identity messages come from the catalog of the locale.
+///
+/// The German catalog answers a German locale. An unsupported locale falls
+/// back to English. The case reads the residency word, the version 1
+/// refusal, and the signer refusal.
+///
+/// Falsification: render the residency word with a fixed English string in
+/// `point self`. The German word assertion then goes RED.
+#[test]
+fn localized() {
+    // The residency word of a running service.
+    let fresh = TempDir::new().expect("the data directory must exist");
+    let _service = ServiceProcess::start(fresh.path());
+    let german_self = lptr_cmd(fresh.path())
+        .env("LC_ALL", "de_DE.UTF-8")
+        .env_remove("LC_MESSAGES")
+        .env_remove("LANG")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("point self must run");
+    let text = String::from_utf8_lossy(&german_self.stdout).into_owned();
+    assert!(
+        text.contains("Schlüsselresidenz:  Software"),
+        "the German view must hold the residency line: {text}"
+    );
+
+    // The version 1 refusal.
+    let old = TempDir::new().expect("the data directory must exist");
+    plant_v1_identity(old.path());
+    plant_v1_trust(old.path());
+    let german_v1 =
+        String::from_utf8_lossy(&run_service(old.path(), "de_DE.UTF-8").stderr).into_owned();
+    assert!(
+        german_v1.contains("nicht mehr unterstützte Form der Version 1"),
+        "the German refusal must come from the catalog: {german_v1}"
+    );
+    let english_v1 =
+        String::from_utf8_lossy(&run_service(old.path(), "fi_FI.UTF-8").stderr).into_owned();
+    assert!(
+        english_v1.contains("the identity is in the retired version 1 form"),
+        "an unsupported locale must fall back to English: {english_v1}"
+    );
+
+    // The signer refusal.
+    let other = TempDir::new().expect("the data directory must exist");
+    plant_other_signer(other.path(), "secure-enclave");
+    let german_signer =
+        String::from_utf8_lossy(&run_service(other.path(), "de_DE.UTF-8").stderr).into_owned();
+    assert!(
+        german_signer.contains("benötigt das Programm, das sie erstellt hat"),
+        "the German signer refusal must come from the catalog: {german_signer}"
+    );
+    let english_signer =
+        String::from_utf8_lossy(&run_service(other.path(), "fi_FI.UTF-8").stderr).into_owned();
+    assert!(
+        english_signer.contains("needs the program that created it"),
+        "an unsupported locale must fall back to English: {english_signer}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The key never leaves the service
+// ---------------------------------------------------------------------------
+
+/// No private key appears in the output, the log, or an answer of the
+/// service.
+///
+/// The case runs `point self`, a full pairing, and a ping at the debug log
+/// level. It reads every line of every command and the whole log of both
+/// services. It also reads every byte that the two services sent over their
+/// local socket. The private key of neither Device may appear.
+///
+/// The scan covers five forms of the key. Four forms are written: base64,
+/// hexadecimal, base32, and the decimal list. The fifth form is the raw
+/// bytes.
+///
+/// Both services start on an empty directory, so the creation path of the
+/// store is the one under test.
+///
+/// Falsification: print the new PKCS#8 document on the standard error in
+/// `FileKeyStore::create`. The scan of the service log then goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn no_key_leak() {
+    let tmp_a = TempDir::new().expect("the data directory must exist");
+    let tmp_b = TempDir::new().expect("the data directory must exist");
+
+    let service_a = ServiceProcess::builder(tmp_a.path())
+        .env("RUST_LOG", "debug")
+        .start();
+    let service_b = ServiceProcess::builder(tmp_b.path())
+        .env("RUST_LOG", "debug")
+        .start();
+
+    // Every command of the case runs against a proxy. The case then reads
+    // the answers of the service as bytes, not only as rendered output.
+    let proxy_a = IpcProxy::start(tmp_a.path());
+    let proxy_b = IpcProxy::start(tmp_b.path());
+
+    // Give the discovery of both services time to publish.
+    std::thread::sleep(Duration::from_secs(4));
+
+    let mut views: Vec<String> = Vec::new();
+    for dir in [proxy_a.dir(), proxy_b.dir()] {
+        let output = lptr_cmd(dir)
+            .env("LC_ALL", "C")
+            .args(["point", "self"])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("point self must run");
+        assert!(output.status.success(), "point self must succeed");
+        views.push(String::from_utf8_lossy(&output.stdout).into_owned());
+        views.push(String::from_utf8_lossy(&output.stderr).into_owned());
+    }
+
+    let id_b = self_device_id(proxy_b.dir());
+    let run = drive_pairing(proxy_a.dir(), proxy_b.dir(), &id_b, None, Pick::True);
+    assert!(
+        run.request.success(),
+        "the pairing must complete: {}",
+        run.request.stderr_text()
+    );
+    assert!(
+        run.allow.success(),
+        "the target must complete the pairing: {}",
+        run.allow.stderr_text()
+    );
+    views.push(run.request.stdout_text());
+    views.push(run.request.stderr_text());
+    views.push(run.allow.stdout_text());
+    views.push(run.allow.stderr_text());
+    views.push(run.requests_view.clone());
+
+    let ping = lptr_cmd(proxy_a.dir())
+        .env("LC_ALL", "C")
+        .args(["point", "ping", &id_b])
+        .timeout(Duration::from_secs(60))
+        .output()
+        .expect("point ping must run");
+    assert!(
+        ping.status.success(),
+        "the ping must succeed: {}",
+        String::from_utf8_lossy(&ping.stderr)
+    );
+    views.push(String::from_utf8_lossy(&ping.stdout).into_owned());
+    views.push(String::from_utf8_lossy(&ping.stderr).into_owned());
+
+    // The service log of both ends, at the debug level.
+    for service in [&service_a, &service_b] {
+        views.push(service.captured_stdout().join("\n"));
+        views.push(service.captured_stderr().join("\n"));
+    }
+
+    let keys = [
+        identity_bytes(tmp_a.path(), "private_key_pkcs8"),
+        identity_bytes(tmp_b.path(), "private_key_pkcs8"),
+    ];
+    let text = views.join("\n");
+    for key in &keys {
+        assert_no_key_text(&text, key, "the output and the log");
+        assert_no_key_text(&proxy_a.text(), key, "the answers of the first service");
+        assert_no_key_text(&proxy_b.text(), key, "the answers of the second service");
+        assert!(
+            !holds_bytes(&proxy_a.bytes(), key),
+            "the first service must send no raw key byte"
+        );
+        assert!(
+            !holds_bytes(&proxy_b.bytes(), key),
+            "the second service must send no raw key byte"
+        );
+    }
+}
+
+/// Assert that a text holds a key in none of its four written forms.
+fn assert_no_key_text(text: &str, key: &[u8], label: &str) {
+    let lower = text.to_ascii_lowercase();
+    let base64 = BASE64.encode(key);
+    let base32 = BASE32_NOPAD.encode(key).to_ascii_lowercase();
+    let hex: String = key.iter().map(|byte| format!("{byte:02x}")).collect();
+    let decimal = format!("{key:?}");
+
+    assert!(!text.contains(&base64), "{label} must hold no base64 key");
+    assert!(!lower.contains(&base32), "{label} must hold no base32 key");
+    assert!(
+        !lower.contains(&hex),
+        "{label} must hold no hexadecimal key"
+    );
+    assert!(!text.contains(&decimal), "{label} must hold no decimal key");
+}
+
+/// Report whether a byte sequence holds another one.
+fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+// ---------------------------------------------------------------------------
+// The recording proxy
+// ---------------------------------------------------------------------------
+
+/// A recording proxy in front of the local socket of one service.
+///
+/// The proxy binds a socket of its own in a directory of its own. A command
+/// that runs against that directory reaches the service through the proxy.
+/// The proxy keeps every byte that the service sent back.
+struct IpcProxy {
+    /// The directory that holds the proxy socket.
+    dir: TempDir,
+    /// Every byte that the service sent to a command.
+    replies: Arc<Mutex<Vec<u8>>>,
+    /// The stop flag of the accept loop.
+    stop: Arc<AtomicBool>,
+}
+
+impl IpcProxy {
+    /// Start a proxy in front of the socket of one service.
+    fn start(service_dir: &Path) -> Self {
+        let dir = TempDir::new().expect("the proxy directory must exist");
+        let listener =
+            UnixListener::bind(dir.path().join("lptr.sock")).expect("the proxy socket must bind");
+        listener
+            .set_nonblocking(true)
+            .expect("the proxy socket must poll");
+
+        let replies = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = service_dir.join("lptr.sock");
+        let thread_replies = Arc::clone(&replies);
+        let thread_stop = Arc::clone(&stop);
+
+        std::thread::spawn(move || {
+            while !thread_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        client
+                            .set_nonblocking(false)
+                            .expect("the accepted socket must block");
+                        forward(client, &target, Arc::clone(&thread_replies));
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self { dir, replies, stop }
+    }
+
+    /// The directory that a command uses to reach this proxy.
+    fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Every recorded byte of the service.
+    fn bytes(&self) -> Vec<u8> {
+        self.replies
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// The recorded bytes as text.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+}
+
+impl Drop for IpcProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Forward one accepted connection to the service and record the answers.
+fn forward(client: UnixStream, target: &Path, replies: Arc<Mutex<Vec<u8>>>) {
+    let Ok(service) = UnixStream::connect(target) else {
+        return;
+    };
+    let (Ok(client_out), Ok(service_out)) = (client.try_clone(), service.try_clone()) else {
+        return;
+    };
+
+    // The command to the service.
+    std::thread::spawn(move || {
+        copy_stream(client, service_out, None);
+    });
+    // The answer of the service to the command.
+    std::thread::spawn(move || {
+        copy_stream(service, client_out, Some(replies));
+    });
+}
+
+/// Copy one direction of a connection and record it when asked.
+fn copy_stream(mut from: UnixStream, mut to: UnixStream, record: Option<Arc<Mutex<Vec<u8>>>>) {
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = match from.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => count,
+        };
+        if let Some(sink) = record.as_ref()
+            && let Ok(mut kept) = sink.lock()
+        {
+            kept.extend_from_slice(&buffer[..read]);
+        }
+        if to.write_all(&buffer[..read]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(std::net::Shutdown::Write);
+}

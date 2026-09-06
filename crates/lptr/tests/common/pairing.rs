@@ -1,0 +1,464 @@
+//! A driver for the two-service pairing flow over the command line.
+//!
+//! One side runs `lptr pair request`. The other side runs `lptr access
+//! requests` and then `lptr access allow`. The driver reads the symbols of
+//! the requester and the three cards of the target. It picks one card and
+//! returns the output of every command.
+//!
+//! The driver starts no service. The caller starts both services and gives
+//! the driver their data directories.
+//!
+//! Every command runs under a guard. A failed assertion therefore leaves no
+//! `lptr` process behind.
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, ExitStatus, Stdio};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+/// How long the driver waits for the inbound request on the target.
+const REQUEST_BUDGET: Duration = Duration::from_secs(30);
+
+/// How long the driver waits for the three cards of the target.
+const CARD_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long the driver waits for the symbols of the requester.
+const TRIPLE_BUDGET: Duration = Duration::from_secs(20);
+
+/// How long the driver waits for a command that must end by itself.
+///
+/// The value covers the pending window, the verification window, and the
+/// dial of the requester.
+const EXIT_BUDGET: Duration = Duration::from_secs(180);
+
+/// What the target does when the three cards appear.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum Pick {
+    /// Pick the card that carries the symbols of the requester.
+    True,
+    /// Pick a card that carries other symbols.
+    Wrong,
+    /// Send no pick, and hold the command open past the window.
+    None,
+}
+
+/// The end of one command of the flow.
+#[allow(dead_code)]
+pub struct CommandEnd {
+    /// The exit status, or `None` when the driver had to end the command.
+    pub status: Option<ExitStatus>,
+    /// Every line that the command wrote on stdout.
+    pub stdout: Vec<String>,
+    /// Every line that the command wrote on stderr.
+    pub stderr: Vec<String>,
+}
+
+#[allow(dead_code)]
+impl CommandEnd {
+    /// Report whether the command ended with success.
+    pub fn success(&self) -> bool {
+        matches!(self.status, Some(status) if status.success())
+    }
+
+    /// Return the whole stdout as one text.
+    pub fn stdout_text(&self) -> String {
+        self.stdout.join("\n")
+    }
+
+    /// Return the whole stderr as one text.
+    pub fn stderr_text(&self) -> String {
+        self.stderr.join("\n")
+    }
+}
+
+/// The result of one driven pairing.
+#[allow(dead_code)]
+pub struct PairingRun {
+    /// The end of `lptr pair request` on the requester.
+    pub request: CommandEnd,
+    /// The end of `lptr access allow` on the target.
+    pub allow: CommandEnd,
+    /// The symbol line that the requester showed.
+    pub triple: String,
+    /// The three card lines that the target showed.
+    pub cards: Vec<String>,
+    /// The number of the card that carries the requester symbols.
+    ///
+    /// The value counts from one, as the command prints it.
+    pub true_pick: usize,
+    /// How many of the three cards carry the requester symbols.
+    pub matching_cards: usize,
+    /// The request identifier that `access requests` showed.
+    pub request_id: String,
+    /// The stdout of the `access requests` call that found the request.
+    pub requests_view: String,
+}
+
+/// Drive one pairing from the requester to the target.
+///
+/// `peer` names the target for `pair request`. `network` holds the profile
+/// name of an overlay pairing, or `None` for the local path. `pick` selects
+/// what the target answers.
+#[allow(dead_code)]
+pub fn drive_pairing(
+    requester: &Path,
+    target: &Path,
+    peer: &str,
+    network: Option<&str>,
+    pick: Pick,
+) -> PairingRun {
+    let mut request = spawn_pair_request(requester, peer, network);
+    let (request_id, requests_view) = match wait_for_request(target, REQUEST_BUDGET) {
+        Some(found) => found,
+        None => panic!(
+            "the target must show the inbound request inside {REQUEST_BUDGET:?}; \
+             pair request stdout={:?} stderr={:?}",
+            request.stdout_snapshot(),
+            request.stderr_snapshot()
+        ),
+    };
+
+    let mut allow = spawn_access_allow(target, &request_id);
+    let cards = read_cards(&allow, CARD_BUDGET);
+    assert_eq!(
+        cards.len(),
+        3,
+        "the target must show three cards, it showed: {:?}",
+        allow.stdout_snapshot()
+    );
+    let triple = read_triple(&request, TRIPLE_BUDGET);
+    assert!(
+        !triple.is_empty(),
+        "the requester must show its symbols; stdout={:?} stderr={:?}",
+        request.stdout_snapshot(),
+        request.stderr_snapshot()
+    );
+
+    let body = emoji_body(&triple);
+    let matching_cards = cards.iter().filter(|c| emoji_body(c) == body).count();
+    let true_pick = cards
+        .iter()
+        .position(|card| emoji_body(card) == body)
+        .map(|index| index + 1)
+        .unwrap_or_else(|| {
+            panic!(
+                "one card must carry the requester symbols; symbols=[{body}] cards={:?}",
+                cards.iter().map(|c| emoji_body(c)).collect::<Vec<_>>()
+            )
+        });
+
+    match pick {
+        Pick::True => allow.write_pick(true_pick),
+        Pick::Wrong => allow.write_pick(true_pick % 3 + 1),
+        Pick::None => {}
+    }
+
+    let request_status = request.wait(EXIT_BUDGET);
+    let allow_status = match pick {
+        // The command reads its pick from the standard input. Without a
+        // pick it stays in that read, so the driver ends it.
+        Pick::None => None,
+        _ => allow.wait(EXIT_BUDGET),
+    };
+
+    PairingRun {
+        request: request.end(request_status),
+        allow: allow.end(allow_status),
+        triple,
+        cards,
+        true_pick,
+        matching_cards,
+        request_id,
+        requests_view,
+    }
+}
+
+/// Return the full Device ID of the service in one data directory.
+///
+/// The value comes from `lptr point self`, so it is the identifier that the
+/// service itself reports.
+#[allow(dead_code)]
+pub fn self_device_id(data_dir: &Path) -> String {
+    let output = super::lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["point", "self"])
+        .timeout(Duration::from_secs(20))
+        .output()
+        .expect("point self must run");
+    assert!(
+        output.status.success(),
+        "point self must succeed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout
+        .lines()
+        .find(|line| line.starts_with("Point ID:"))
+        .and_then(|line| line.split_whitespace().last())
+        .unwrap_or_else(|| panic!("point self must print the Point ID: {stdout}"))
+        .to_string()
+}
+
+/// Return the symbol body of a triple line or a card line.
+///
+/// A triple line is `emoji name   emoji name   emoji name - 30s`. A card
+/// line carries the same body behind `N) `. The function returns the body
+/// alone, so a triple and a card compare directly.
+#[allow(dead_code)]
+pub fn emoji_body(line: &str) -> String {
+    let text = line.trim();
+    // Drop the card number.
+    let text = if text.len() > 2 && text.as_bytes()[1] == b')' {
+        text[2..].trim_start()
+    } else {
+        text
+    };
+    // Drop the remaining seconds of a triple line.
+    let text = match text.rfind(" - ") {
+        Some(index) => {
+            let tail = &text[index + 3..];
+            if tail.ends_with('s') && tail[..tail.len() - 1].parse::<u64>().is_ok() {
+                &text[..index]
+            } else {
+                text
+            }
+        }
+        None => text,
+    };
+    text.trim().to_string()
+}
+
+// ---------------------------------------------------------------------------
+// One running command
+// ---------------------------------------------------------------------------
+
+/// One `lptr` command of the flow, with its output and its guard.
+///
+/// Two reader threads drain the pipes, so the command never blocks on a full
+/// pipe. The drop of the value kills the command and reaps it.
+struct RunningCommand {
+    /// The command process.
+    child: Child,
+    /// The live stdout lines.
+    lines: mpsc::Receiver<String>,
+    /// Every stdout line that arrived.
+    stdout: Arc<Mutex<Vec<String>>>,
+    /// Every stderr line that arrived.
+    stderr: Arc<Mutex<Vec<String>>>,
+    /// The pipe to the standard input of the command.
+    stdin: Option<ChildStdin>,
+}
+
+impl RunningCommand {
+    /// Take a spawned command with piped streams.
+    fn new(mut child: Child) -> Self {
+        let out = child.stdout.take().expect("stdout must be piped");
+        let err = child.stderr.take().expect("stderr must be piped");
+        let stdin = child.stdin.take();
+
+        let stdout = Arc::new(Mutex::new(Vec::new()));
+        let (tx, lines) = mpsc::channel();
+        let stdout_buffer = Arc::clone(&stdout);
+        std::thread::spawn(move || {
+            for line in BufReader::new(out).lines().map_while(Result::ok) {
+                if let Ok(mut buffer) = stdout_buffer.lock() {
+                    buffer.push(line.clone());
+                }
+                let _ = tx.send(line);
+            }
+        });
+
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buffer = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if let Ok(mut buffer) = stderr_buffer.lock() {
+                    buffer.push(line);
+                }
+            }
+        });
+
+        Self {
+            child,
+            lines,
+            stdout,
+            stderr,
+            stdin,
+        }
+    }
+
+    /// Return the stdout lines that arrived so far.
+    fn stdout_snapshot(&self) -> Vec<String> {
+        self.stdout
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Return the stderr lines that arrived so far.
+    fn stderr_snapshot(&self) -> Vec<String> {
+        self.stderr
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Write one card number to the standard input of the command.
+    fn write_pick(&mut self, pick: usize) {
+        let mut stdin = self.stdin.take().expect("the command must take input");
+        writeln!(stdin, "{pick}").expect("the pick must go to the command");
+        stdin.flush().expect("the pick must reach the command");
+        drop(stdin);
+    }
+
+    /// Wait for the command to end inside the budget.
+    ///
+    /// Returns `None` when the command still runs at the end of the budget.
+    fn wait(&mut self, budget: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + budget;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Collect the end state of the command.
+    ///
+    /// The reader threads can lag the exit, so the call gives them a short
+    /// moment before it reads the buffers.
+    fn end(&self, status: Option<ExitStatus>) -> CommandEnd {
+        std::thread::sleep(Duration::from_millis(200));
+        CommandEnd {
+            status,
+            stdout: self.stdout_snapshot(),
+            stderr: self.stderr_snapshot(),
+        }
+    }
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+        let _ = self.child.wait();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The steps of the flow
+// ---------------------------------------------------------------------------
+
+/// Start `lptr pair request` on the requester.
+fn spawn_pair_request(data_dir: &Path, peer: &str, network: Option<&str>) -> RunningCommand {
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command.env("LPTR_DATA_DIR", data_dir).env("LC_ALL", "C");
+    match network {
+        Some(name) => command.args(["pair", "request", "--network", name, peer]),
+        None => command.args(["pair", "request", peer]),
+    };
+    let child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("pair request must start");
+    RunningCommand::new(child)
+}
+
+/// Poll `lptr access requests` on the target until the request appears.
+///
+/// Returns the request identifier and the view that showed it.
+fn wait_for_request(data_dir: &Path, budget: Duration) -> Option<(String, String)> {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_secs(2));
+        let output = super::lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["access", "requests"])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("access requests must run");
+        let view = String::from_utf8_lossy(&output.stdout).into_owned();
+        if let Some(id) = view.lines().find_map(request_id_of) {
+            return Some((id, view));
+        }
+    }
+    None
+}
+
+/// Return the request identifier at the start of a row.
+///
+/// A request identifier is eight hexadecimal characters.
+fn request_id_of(line: &str) -> Option<String> {
+    let first = line.split_whitespace().next()?;
+    if first.len() == 8 && first.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(first.to_string())
+    } else {
+        None
+    }
+}
+
+/// Start `lptr access allow` on the target.
+fn spawn_access_allow(data_dir: &Path, request_id: &str) -> RunningCommand {
+    let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", data_dir)
+        .env("LC_ALL", "C")
+        .args(["access", "allow", request_id])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("access allow must start");
+    RunningCommand::new(child)
+}
+
+/// Read the three card lines of the target.
+///
+/// The command prints the cards and then the prompt for the pick.
+fn read_cards(allow: &RunningCommand, budget: Duration) -> Vec<String> {
+    let deadline = Instant::now() + budget;
+    let mut cards = Vec::new();
+    while Instant::now() < deadline {
+        match allow.lines.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) => {
+                if line.contains("Pick") {
+                    break;
+                }
+                if line.starts_with("1)") || line.starts_with("2)") || line.starts_with("3)") {
+                    cards.push(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    cards
+}
+
+/// Read the symbol line of the requester.
+///
+/// The requester prints its symbols before the target picks, so the line is
+/// its first nonempty stdout line.
+fn read_triple(request: &RunningCommand, budget: Duration) -> String {
+    let deadline = Instant::now() + budget;
+    while Instant::now() < deadline {
+        match request.lines.recv_timeout(Duration::from_millis(500)) {
+            Ok(line) if !line.trim().is_empty() => return line,
+            Ok(_) => continue,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    String::new()
+}

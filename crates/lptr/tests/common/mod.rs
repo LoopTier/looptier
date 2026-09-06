@@ -1,5 +1,7 @@
 //! Shared test helpers for `lptr` CLI tests.
 
+pub mod pairing;
+
 use assert_cmd::Command;
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Stdio};
