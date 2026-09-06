@@ -183,21 +183,70 @@ impl Service {
         let uid = unsafe { libc::getuid() };
         let server = ipc_server::IpcServer::new(Arc::clone(&self.daemon), uid);
 
-        let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
-            .env("LPTR_DATA_DIR", self.dir())
-            .env("LC_ALL", "C")
-            .env("LANG", "C")
-            .args(args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .expect("the lptr binary must start");
+        let mut child = ChildGuard::new(
+            std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+                .env("LPTR_DATA_DIR", self.dir())
+                .env("LC_ALL", "C")
+                .env("LANG", "C")
+                .args(args)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("the lptr binary must start"),
+        );
 
-        let output = tokio::time::timeout(CLI_BOUND, serve_until_exit(&listener, &server, child))
-            .await
-            .expect("the command must end inside the bound");
+        // The guard holds the process. A command that runs past the bound
+        // leaves the serving future unfinished, and the panic below unwinds
+        // through the guard. The guard then kills the process and reaps it.
+        let output =
+            tokio::time::timeout(CLI_BOUND, serve_until_exit(&listener, &server, &mut child))
+                .await
+                .expect("the command must end inside the bound");
         ipc_server::remove_socket(self.dir());
         output
+    }
+}
+
+/// A command process that ends when the guard drops.
+///
+/// Every exit path of a test goes through the drop. The paths are the normal
+/// end, a failed assertion, and the bound of the call. No `lptr` process
+/// survives the test.
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    /// Take a spawned command under the guard.
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// Report whether the command has exited.
+    fn exited(&mut self) -> bool {
+        match self.0.as_mut() {
+            Some(child) => matches!(child.try_wait(), Ok(Some(_))),
+            None => true,
+        }
+    }
+
+    /// Collect the output of the finished command.
+    ///
+    /// The call takes the process out of the guard. The drop of the guard
+    /// then has nothing left to kill.
+    fn output(&mut self) -> std::process::Output {
+        self.0
+            .take()
+            .expect("the command must still be under the guard")
+            .wait_with_output()
+            .expect("the command output must arrive")
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -211,7 +260,7 @@ impl Drop for Service {
 async fn serve_until_exit(
     listener: &UnixListener,
     server: &ipc_server::IpcServer,
-    mut child: std::process::Child,
+    child: &mut ChildGuard,
 ) -> std::process::Output {
     loop {
         tokio::select! {
@@ -221,15 +270,13 @@ async fn serve_until_exit(
                 }
             }
             _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if child.exited() {
                     break;
                 }
             }
         }
     }
-    child
-        .wait_with_output()
-        .expect("the command output must arrive")
+    child.output()
 }
 
 /// Accept inbound connections and run a paired session for each one.
