@@ -692,6 +692,20 @@ impl AlertAfterWrites {
     }
 }
 
+/// The adapter carries no TLS state, so it refreshes no key.
+///
+/// The session task holds the production triggers here. No case of this
+/// file sends a gigabyte or runs for an hour. The call therefore never
+/// happens. An error is the honest answer: a silent success would
+/// claim a key install that no connection made.
+impl lptr_secure::TrafficKeys for AlertAfterWrites {
+    fn refresh_traffic_keys(&mut self) -> Result<(), lptr_secure::SecureError> {
+        Err(lptr_secure::SecureError::KeyUpdateFailed {
+            detail: "the test adapter carries no TLS state".to_string(),
+        })
+    }
+}
+
 impl tokio::io::AsyncRead for AlertAfterWrites {
     fn poll_read(
         self: std::pin::Pin<&mut Self>,

@@ -1552,6 +1552,21 @@ fn insert_pong_waiter(
     record_pong_waiters(peer_id, waiters.len());
 }
 
+/// Refresh the traffic keys of one session when a trigger fired.
+///
+/// A refusal of the TLS stack leaves the session open. The policy already
+/// counted the attempt, so the next attempt follows one full trigger
+/// later. The keys of a TLS 1.3 session stay valid meanwhile. The record
+/// layer of the provider refreshes them on its own bound.
+async fn update_traffic_keys<S>(policy: &mut lptr_secure::KeyUpdatePolicy, stream: &mut S)
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    if let Err(error) = policy.update_if_due(stream).await {
+        tracing::warn!("key update failed: {error}");
+    }
+}
+
 /// Log the reason the listener closed an inbound connection.
 ///
 /// The peer sees one alert for every refusal. The reason stays local.
@@ -1601,6 +1616,11 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 /// answers the request that started the dial with
 /// [`ProbeFailure::PeerRejected`] or [`ProbeFailure::DialFailed`]. After
 /// the first frame of the peer, the same alert closes a live session.
+///
+/// The task runs the key update policy of this end. It counts every
+/// application record that it writes, and it refreshes the traffic keys
+/// when a trigger fires. The stream therefore carries the
+/// [`lptr_secure::TrafficKeys`] bound.
 pub async fn run_session<S>(
     mut stream: S,
     peer_id: DeviceId,
@@ -1609,7 +1629,7 @@ pub async fn run_session<S>(
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
 ) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
     use lptr_secure::session::{read_frame, write_frame};
 
@@ -1630,8 +1650,16 @@ pub async fn run_session<S>(
     let mut peer_frame_seen = false;
     // The failure of the dial before the first frame of the peer.
     let mut dial_failure: Option<ProbeFailure> = None;
+    // The key update policy of this end. The peer runs its own.
+    let mut key_update = lptr_secure::KeyUpdatePolicy::new();
 
     loop {
+        // The time trigger needs a wake-up of its own. It never fires
+        // without an application record since the last key install. The
+        // wait then rests on the far deadline below.
+        let key_update_at = key_update
+            .time_deadline()
+            .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
         tokio::select! {
             read_result = read_frame(&mut stream) => {
                 let frame = match read_result {
@@ -1682,6 +1710,8 @@ pub async fn run_session<S>(
                                 if write_frame(&mut stream, &frame).await.is_err() {
                                     break;
                                 }
+                                key_update.record_sent(frame.len());
+                                update_traffic_keys(&mut key_update, &mut stream).await;
                             }
                             Err(_) => break,
                         }
@@ -1700,6 +1730,9 @@ pub async fn run_session<S>(
                     Ok(None) => {} // No event from this frame.
                     Err(_) => break, // Protocol violation: close.
                 }
+            }
+            _ = tokio::time::sleep_until(key_update_at) => {
+                update_traffic_keys(&mut key_update, &mut stream).await;
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -1748,6 +1781,8 @@ pub async fn run_session<S>(
                                     break;
                                 }
                                 insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
+                                key_update.record_sent(frame.len());
+                                update_traffic_keys(&mut key_update, &mut stream).await;
                             }
                             Err(_) => break,
                         }

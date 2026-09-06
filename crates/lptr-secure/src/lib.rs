@@ -15,6 +15,7 @@
 
 pub mod config;
 pub mod handshake;
+pub mod keyupdate;
 pub mod mux;
 pub mod provider;
 pub mod session;
@@ -28,6 +29,7 @@ pub use config::{
     server_config, server_name,
 };
 pub use handshake::{HandshakeOutcome, accept, connect};
+pub use keyupdate::{BYTES_TRIGGER, KeyUpdatePolicy, TIME_TRIGGER, TrafficKeys};
 /// The dial intent of the preamble. The listener selects its policy by it.
 pub use lptr_proto::DialKind;
 pub use provider::{crypto_provider, install_default_provider};
@@ -100,6 +102,13 @@ pub enum SecureError {
     /// The TLS exporter did not give the pairing material.
     #[error("the pairing material is not available")]
     ExporterFailed,
+
+    /// The TLS stack refused to refresh the traffic keys.
+    #[error("the traffic key update failed: {detail}")]
+    KeyUpdateFailed {
+        /// A description of the failure.
+        detail: String,
+    },
 
     /// A frame payload exceeds the maximum size.
     #[error("payload too large: {len} bytes exceeds the {max} byte limit")]
