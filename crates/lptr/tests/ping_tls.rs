@@ -1,0 +1,494 @@
+//! Command-line tests of the TLS channel.
+//!
+//! Each test starts two services inside the test process. Every service owns
+//! a data directory, a device identity, a listener on the loopback address,
+//! and the real listener policy. One service also binds the standard IPC
+//! socket, so the real `lptr` binary talks to it.
+//!
+//! The trust store and the discovery cache of each service are seeded
+//! directly. No DNS-SD daemon takes part, so these tests run in the normal
+//! suite. The live pairing cases stay in `pairing_live.rs`.
+
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use data_encoding::{BASE32_NOPAD, BASE64};
+use lptr_daemon::{Daemon, TrustPairingGate, TrustPeerLookup, ipc_server};
+use lptr_identity::{DeviceId, SoftwareSigner, SpkiDer};
+use lptr_secure::session::Session;
+use lptr_secure::{PairingGate, ServerConfigs, SessionMode, TrustLookup};
+use lptr_transport::DiscoveredPoint;
+use lptr_trust::store::PeerRecord;
+use tokio::net::{TcpListener, UnixListener};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// The bound on one command-line call of these tests.
+///
+/// Four probes one second apart take about three seconds. The bound leaves
+/// room for the dial and for a slow host.
+const CLI_BOUND: Duration = Duration::from_secs(60);
+
+/// The upper bound of one local area network handshake in milliseconds.
+const HANDSHAKE_BOUND_MS: u128 = 200;
+
+// ---------------------------------------------------------------------------
+// Log capture
+// ---------------------------------------------------------------------------
+
+/// A writer that appends every log byte to a shared buffer.
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// Return an empty sink.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// Return the whole captured log as one text.
+    fn text(&self) -> String {
+        let buffer = self.0.lock().unwrap_or_else(|held| held.into_inner());
+        String::from_utf8_lossy(&buffer).into_owned()
+    }
+}
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut out = self.0.lock().unwrap_or_else(|held| held.into_inner());
+        out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A service inside the test process
+// ---------------------------------------------------------------------------
+
+/// One running service: a daemon, a listener, and its accept task.
+struct Service {
+    /// The daemon state of the service.
+    daemon: Arc<Daemon>,
+    /// The loopback port of the channel listener.
+    port: u16,
+    /// The accept task of the channel listener.
+    accept_task: tokio::task::JoinHandle<()>,
+    /// The data directory. The service ends when it drops.
+    dir: tempfile::TempDir,
+}
+
+impl Service {
+    /// Start a service with a fresh identity in a fresh data directory.
+    async fn start() -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        ipc_server::ensure_dir_permissions(dir.path())
+            .expect("the data directory permissions must apply");
+        let daemon = Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the daemon starts"));
+
+        // The listener policy of the service has two parts. The trust store
+        // answers for a paired peer. The pairing gate answers for an unknown
+        // key.
+        let gate: Arc<dyn PairingGate> =
+            Arc::new(TrustPairingGate::new(Arc::clone(daemon.pairing_manager())));
+        let trust: Arc<dyn TrustLookup> =
+            Arc::new(TrustPeerLookup::new(Arc::clone(daemon.trust_store())));
+        let configs = Arc::new(
+            ServerConfigs::new(daemon.identity().signer(), trust, gate)
+                .expect("both listener configurations must build"),
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("the loopback listener must bind");
+        let port = listener
+            .local_addr()
+            .expect("the listener must report its address")
+            .port();
+        daemon.set_handshake_materials(port, Arc::clone(&configs));
+
+        let accept_daemon = Arc::clone(&daemon);
+        let accept_task = tokio::spawn(accept_loop(listener, configs, accept_daemon));
+
+        Self {
+            daemon,
+            port,
+            accept_task,
+            dir,
+        }
+    }
+
+    /// The data directory of the service.
+    fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The Device ID of the service.
+    fn device_id(&self) -> DeviceId {
+        self.daemon.identity().device_id().clone()
+    }
+
+    /// The public key of the service as SubjectPublicKeyInfo DER.
+    fn spki(&self) -> SpkiDer {
+        self.daemon.identity().public_key().clone()
+    }
+
+    /// Write one peer record into the trust store of the service.
+    fn seed_trust(&self, device_id: DeviceId, spki: SpkiDer, name: &str) {
+        let record = PeerRecord {
+            device_id,
+            public_key_spki: spki,
+            display_name: name.to_string(),
+            paired_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+        };
+        self.daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .insert(record)
+            .expect("the record must be written");
+    }
+
+    /// Write one loopback address into the discovery cache of the service.
+    fn seed_discovery(&self, device_id: DeviceId, port: u16) {
+        self.daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock must hold")
+            .insert(DiscoveredPoint {
+                device_id,
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+    }
+
+    /// Run one `lptr` command against this service and return its output.
+    ///
+    /// The call binds the standard IPC socket, starts the real binary, and
+    /// serves the socket until the binary exits.
+    async fn run_cli(&self, args: &[&str]) -> std::process::Output {
+        let listener = ipc_server::bind_ipc_socket(self.dir()).expect("the IPC socket must bind");
+        // SAFETY: `getuid` reads the real user ID of the process. It takes no
+        // argument, touches no memory, and always succeeds.
+        let uid = unsafe { libc::getuid() };
+        let server = ipc_server::IpcServer::new(Arc::clone(&self.daemon), uid);
+
+        let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+            .env("LPTR_DATA_DIR", self.dir())
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .args(args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the lptr binary must start");
+
+        let output = tokio::time::timeout(CLI_BOUND, serve_until_exit(&listener, &server, child))
+            .await
+            .expect("the command must end inside the bound");
+        ipc_server::remove_socket(self.dir());
+        output
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.accept_task.abort();
+    }
+}
+
+/// Serve the IPC socket until the child process exits.
+async fn serve_until_exit(
+    listener: &UnixListener,
+    server: &ipc_server::IpcServer,
+    mut child: std::process::Child,
+) -> std::process::Output {
+    loop {
+        tokio::select! {
+            accepted = listener.accept() => {
+                if let Ok((stream, _)) = accepted {
+                    server.handle_connection(stream).await;
+                }
+            }
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    break;
+                }
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .expect("the command output must arrive")
+}
+
+/// Accept inbound connections and run a paired session for each one.
+///
+/// The loop mirrors the listener of `lptr service run` for a paired dial. A
+/// pairing dial needs the whole pairing flow, which these tests do not use.
+async fn accept_loop(listener: TcpListener, configs: Arc<ServerConfigs>, daemon: Arc<Daemon>) {
+    loop {
+        let Ok((stream, _addr)) = listener.accept().await else {
+            return;
+        };
+        let _ = stream.set_nodelay(true);
+        let configs = Arc::clone(&configs);
+        let daemon = Arc::clone(&daemon);
+        tokio::spawn(async move {
+            let (stream, outcome) = match lptr_secure::accept(stream, configs.as_ref()).await {
+                Ok(pair) => pair,
+                Err(error) => {
+                    lptr_daemon::log_handshake_refusal(&error);
+                    return;
+                }
+            };
+            if outcome.mode() != SessionMode::Paired {
+                return;
+            }
+            let peer_id = outcome.peer_device_id().clone();
+            let session = Session::new(peer_id.clone(), SessionMode::Paired, false);
+            let established = session.established_at();
+            if let Ok(mut table) = daemon.sessions().lock() {
+                table.insert(session);
+            }
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+            if let Ok(mut channels) = daemon.session_channels().lock() {
+                channels.insert(peer_id.clone(), cmd_tx);
+            }
+            lptr_daemon::run_session(
+                stream,
+                peer_id,
+                established,
+                Arc::clone(daemon.sessions()),
+                Arc::clone(daemon.session_channels()),
+                cmd_rx,
+            )
+            .await;
+        });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test cases
+// ---------------------------------------------------------------------------
+
+/// Two paired services ping each other over the TLS channel.
+///
+/// The command reports four round trips. The service log names the channel
+/// parameters of the handshake and the time it took. The log holds no key
+/// material.
+///
+/// Falsification: remove the `log_handshake` call from `connect` and from
+/// `accept` in `lptr-secure`. Every field assertion then goes RED.
+#[tokio::test]
+async fn paired_ping() {
+    // Capture the service log of this test at the debug level. The guard
+    // holds the subscriber for the current thread. Every task of the test
+    // runtime runs on that thread, so the capture covers both ends.
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let guard = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_target(false)
+        .with_ansi(false)
+        .finish()
+        .set_default();
+
+    let service_a = Service::start().await;
+    let service_b = Service::start().await;
+    service_a.seed_trust(service_b.device_id(), service_b.spki(), "point-b");
+    service_b.seed_trust(service_a.device_id(), service_a.spki(), "point-a");
+    service_a.seed_discovery(service_b.device_id(), service_b.port);
+
+    let target = service_b.device_id().short();
+    let output = service_a.run_cli(&["point", "ping", &target]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        output.status.success(),
+        "the ping must succeed; stderr=[{stderr}]"
+    );
+
+    let replies = stdout.lines().filter(|line| line.contains("reply")).count();
+    assert_eq!(replies, 4, "the ping must report four replies: {stdout}");
+    assert!(
+        stdout.contains("4 probes sent, 4 received"),
+        "the summary must report four round trips: {stdout}"
+    );
+
+    drop(guard);
+    let log = sink.text();
+    for field in [
+        "role=dial",
+        "role=listen",
+        "version=TLS 1.3",
+        "alpn=lptr/2",
+        "client_certificate_type=raw-public-key",
+        "server_certificate_type=raw-public-key",
+        "signature_scheme=ecdsa_secp256r1_sha256",
+    ] {
+        assert!(log.contains(field), "the log must hold {field}: {log}");
+    }
+    assert!(
+        !log.contains("key_exchange_group=none"),
+        "the log must name the negotiated key exchange group: {log}"
+    );
+    let duration = first_duration_ms(&log)
+        .unwrap_or_else(|| panic!("the log must report the handshake time: {log}"));
+    assert!(
+        duration < HANDSHAKE_BOUND_MS,
+        "the handshake took {duration} ms, over the {HANDSHAKE_BOUND_MS} ms bound"
+    );
+    println!("handshake time: {duration} ms");
+
+    assert_no_private_key(&log, service_a.dir());
+    assert_no_private_key(&log, service_b.dir());
+    assert_no_private_key(&stdout, service_a.dir());
+    assert_no_private_key(&stderr, service_a.dir());
+}
+
+/// A dial to a service whose key derives to another Device ID is refused.
+///
+/// The discovery entry names one Device ID and points at another service.
+/// The dialer pins the key of the target, so the handshake ends before any
+/// application byte.
+///
+/// Falsification: accept every key in the `Target` arm of
+/// `verify_server_cert`. The dial then completes, the ping reports a probe
+/// failure, and the message assertion goes RED.
+#[tokio::test]
+async fn peer_key_mismatch() {
+    let service_a = Service::start().await;
+    let service_b = Service::start().await;
+
+    // A holds a record for a Point that is not the service behind the port.
+    let stranger = SoftwareSigner::generate().expect("the stranger key must generate");
+    let stranger_spki = lptr_identity::DeviceSigner::public_key(&stranger);
+    let stranger_id = DeviceId::from_spki(stranger_spki.as_bytes());
+    service_a.seed_trust(stranger_id.clone(), stranger_spki, "spoofed-point");
+    service_a.seed_discovery(stranger_id.clone(), service_b.port);
+
+    let output = service_a
+        .run_cli(&["point", "ping", &stranger_id.short()])
+        .await;
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the ping must fail on a key mismatch"
+    );
+    assert!(
+        stderr.contains("the peer's identity does not match the target"),
+        "the command must report the binding mismatch: {stderr}"
+    );
+}
+
+/// A dial to a listener of the retired protocol version fails.
+///
+/// The stub reads the preamble and closes the connection, the way a version 1
+/// listener answers a version 2 preamble. The dialer reports a failed dial,
+/// never a peer refusal.
+///
+/// Falsification: map every I/O failure to `PeerRejected` in
+/// `dial_secure_error`. The command then prints the refusal text and the
+/// message assertion goes RED.
+#[tokio::test]
+async fn v1_dialer_refused() {
+    let service_a = Service::start().await;
+
+    // A stub listener of the retired version: it reads the preamble and
+    // closes the connection before any TLS byte.
+    let stub = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("the stub must bind");
+    let stub_port = stub.local_addr().expect("the stub address").port();
+    let stub_thread = std::thread::spawn(move || {
+        if let Ok((mut stream, _addr)) = stub.accept() {
+            let mut preamble = [0u8; 8];
+            let _ = stream.read_exact(&mut preamble);
+        }
+    });
+
+    let peer = SoftwareSigner::generate().expect("the peer key must generate");
+    let peer_spki = lptr_identity::DeviceSigner::public_key(&peer);
+    let peer_id = DeviceId::from_spki(peer_spki.as_bytes());
+    service_a.seed_trust(peer_id.clone(), peer_spki, "old-point");
+    service_a.seed_discovery(peer_id.clone(), stub_port);
+
+    let output = service_a
+        .run_cli(&["point", "ping", &peer_id.short()])
+        .await;
+    stub_thread.join().expect("the stub thread must finish");
+
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the ping must fail against a version 1 listener"
+    );
+    assert!(
+        stderr.contains("dial failed"),
+        "the command must report a failed dial: {stderr}"
+    );
+    assert!(
+        !stderr.contains("the peer rejected the connection"),
+        "a closed connection is no peer refusal: {stderr}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Assertions on the captured text
+// ---------------------------------------------------------------------------
+
+/// Return the first handshake time of the log in milliseconds.
+fn first_duration_ms(log: &str) -> Option<u128> {
+    let tail = log.split("duration_ms=").nth(1)?;
+    let digits: String = tail.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
+}
+
+/// Assert that a text holds the private key of a service in no known form.
+///
+/// The scan covers five forms of the key. The first two are the base64 field
+/// of the identity file and the raw base64. The other three are the
+/// hexadecimal string, the decimal debug list, and the base32 form.
+fn assert_no_private_key(text: &str, data_dir: &Path) {
+    let path = data_dir.join("identity").join("identity.toml");
+    let content = std::fs::read_to_string(&path).expect("the identity file must exist");
+    let table: toml::Table = content.parse().expect("the identity file must parse");
+    let field = table["private_key_pkcs8"]
+        .as_str()
+        .expect("the software signer keeps the private key in the file");
+    let bytes = BASE64
+        .decode(field.as_bytes())
+        .expect("the private key must decode");
+
+    let lower = text.to_ascii_lowercase();
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let base32 = BASE32_NOPAD.encode(&bytes).to_ascii_lowercase();
+    let decimal = format!("{bytes:?}");
+
+    assert!(
+        !text.contains(field),
+        "the text must hold no key from the file"
+    );
+    assert!(
+        !lower.contains(&hex),
+        "the text must hold no key in the hexadecimal form"
+    );
+    assert!(
+        !lower.contains(&base32),
+        "the text must hold no key in the base32 form"
+    );
+    assert!(
+        !text.contains(&decimal),
+        "the text must hold no key in the decimal form"
+    );
+}

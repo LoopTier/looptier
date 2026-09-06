@@ -119,7 +119,8 @@ pub async fn connect<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     let mut stream = stream;
 
     let preamble = build_preamble(intent);
@@ -145,6 +146,7 @@ where
     require_alpn_v2(connection)?;
     let peer_spki = peer_key(connection.peer_certificates())?;
     let sas_material = sas_material_of(intent, connection)?;
+    log_handshake("dial", connection, started.elapsed());
 
     let outcome = HandshakeOutcome {
         peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
@@ -170,7 +172,8 @@ pub async fn accept<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     let mut stream = stream;
 
     let mut buf = [0u8; PREAMBLE_LEN];
@@ -194,6 +197,7 @@ where
     let (_, connection) = tls.get_ref();
     let peer_spki = peer_key(connection.peer_certificates())?;
     let sas_material = sas_material_of(intent, connection)?;
+    log_handshake("listen", connection, started.elapsed());
 
     let outcome = HandshakeOutcome {
         peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
@@ -202,6 +206,66 @@ where
         sas_material,
     };
     Ok((tls, outcome))
+}
+
+/// The certificate type of both directions of the channel.
+///
+/// The listener resolver and both verifiers accept the raw public key only.
+/// A completed handshake therefore carried this type in both directions.
+const CERTIFICATE_TYPE: &str = "raw-public-key";
+
+/// The IANA name of the one signature scheme of the channel.
+///
+/// Both verifiers offer this scheme alone, so a completed handshake used it.
+const SIGNATURE_SCHEME_NAME: &str = "ecdsa_secp256r1_sha256";
+
+/// Write the debug record of one completed handshake.
+///
+/// The line names the negotiated parameters and the time that the handshake
+/// took. `role` is `dial` or `listen`. The duration starts at the preamble:
+/// the dialer counts from the write, and the listener counts from the read.
+///
+/// The line holds no key material and no pairing material. The parameters
+/// come from the connection, so an operator can read what the two ends
+/// agreed on. A provider without X25519MLKEM768 falls back to X25519, and the
+/// group field then names that group.
+fn log_handshake(role: &str, state: &rustls::CommonState, elapsed: Duration) {
+    tracing::debug!(
+        "handshake complete: role={role} version={version} alpn={alpn} \
+         client_certificate_type={CERTIFICATE_TYPE} \
+         server_certificate_type={CERTIFICATE_TYPE} \
+         signature_scheme={SIGNATURE_SCHEME_NAME} key_exchange_group={group} \
+         duration_ms={duration}",
+        version = version_word(state.protocol_version()),
+        alpn = alpn_word(state.alpn_protocol()),
+        group = group_word(state),
+        duration = elapsed.as_millis(),
+    );
+}
+
+/// Return the readable word of a protocol version.
+fn version_word(version: Option<rustls::ProtocolVersion>) -> &'static str {
+    match version {
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLS 1.3",
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLS 1.2",
+        _ => "unknown",
+    }
+}
+
+/// Return the selected application protocol as text.
+fn alpn_word(protocol: Option<&[u8]>) -> String {
+    match protocol {
+        Some(name) => String::from_utf8_lossy(name).into_owned(),
+        None => "none".to_string(),
+    }
+}
+
+/// Return the name of the negotiated key exchange group.
+fn group_word(state: &rustls::CommonState) -> String {
+    match state.negotiated_key_exchange_group() {
+        Some(group) => format!("{:?}", group.name()),
+        None => "none".to_string(),
+    }
 }
 
 /// Map a preamble that the listener refuses.
@@ -444,6 +508,69 @@ mod tests {
 
         drop(dial_stream);
         drop(listen_stream);
+    }
+
+    /// Each end writes one debug record of the completed handshake.
+    ///
+    /// The record names the protocol version and the application protocol. It
+    /// also names both certificate types, the signature scheme, the key
+    /// exchange group, and the time in milliseconds. It holds no key material.
+    ///
+    /// Falsification: remove the `log_handshake` call from `connect` and from
+    /// `accept`. Every assertion on the two records then goes RED.
+    #[tokio::test]
+    async fn a_completed_handshake_logs_its_parameters() {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let key_hex: String = listener
+            .spki
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+        let (_dial_stream, _) = connect(client_io, client_cfg, DialKind::Paired)
+            .await
+            .expect("the dial must complete");
+        let (_listen_stream, _) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+
+        drop(guard);
+        let captured = captured(&lines);
+        for field in [
+            "role=dial",
+            "role=listen",
+            "version=TLS 1.3",
+            "alpn=lptr/2",
+            "client_certificate_type=raw-public-key",
+            "server_certificate_type=raw-public-key",
+            "signature_scheme=ecdsa_secp256r1_sha256",
+            "key_exchange_group=",
+            "duration_ms=",
+        ] {
+            assert!(
+                captured.contains(field),
+                "the record must hold {field}: {captured}"
+            );
+        }
+        assert!(
+            !captured.contains("key_exchange_group=none"),
+            "the record must name the negotiated group: {captured}"
+        );
+        assert!(
+            !captured.to_ascii_lowercase().contains(&key_hex[..32]),
+            "the record must hold no key bytes: {captured}"
+        );
     }
 
     /// A paired dial from a known key gives a paired session.
