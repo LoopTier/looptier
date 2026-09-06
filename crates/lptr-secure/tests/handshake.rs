@@ -1,0 +1,1107 @@
+//! End-to-end tests of the handshake drivers.
+//!
+//! Every test drives the real [`lptr_secure::connect`] and
+//! [`lptr_secure::accept`] over an in-memory duplex stream. Two software
+//! signers stand for two Devices. The preamble, the TLS 1.3 handshake, the
+//! peer policy, and the multiplexer all take part.
+//!
+//! The sister file `tls_config.rs` holds the configuration-level suite. It
+//! covers the application protocol cases: `alpn_required` for a dialer
+//! without a name and for the version 1 name, and `alpn_server_selects_none`
+//! for a listener that selects nothing. This file does not repeat them.
+//!
+//! The unit tests inside `src/handshake.rs` cover the listener log word of
+//! each refusal. This file covers what the two ends carry away, and what the
+//! multiplexer of each end receives.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
+use lptr_proto::{PREAMBLE_LEN, build_preamble};
+use lptr_secure::config::client_config;
+use lptr_secure::handshake::{SAS_MATERIAL_LEN, connect};
+use lptr_secure::mux::Mux;
+use lptr_secure::session::{Session, read_frame, write_frame};
+use lptr_secure::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
+use lptr_secure::{
+    ALPN_V2, DialKind, HANDSHAKE_TIMEOUT_SECS, HandshakeOutcome, PeerVerifier, SecureError,
+    ServerConfigs, SessionMode, accept, crypto_provider, server_name,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::version::{TLS12, TLS13};
+use rustls::{AlertDescription, ClientConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
+use tokio::time::Instant;
+use tokio_rustls::{TlsConnector, client, server};
+
+/// The buffer size of the in-memory connection.
+///
+/// One frame holds at most 65535 bytes and a 2-byte prefix. The buffer takes
+/// a whole frame, so a write inside one task never blocks.
+const DUPLEX_SIZE: usize = 1 << 18;
+
+/// A self-signed P-256 certificate for the X.509 refusal case.
+///
+/// The bytes come from three `openssl` calls that ran once, offline:
+///
+/// ```text
+/// openssl ecparam -name prime256v1 -genkey -noout -out key.pem
+/// openssl pkcs8 -topk8 -nocrypt -in key.pem -outform DER -out key.der
+/// openssl req -new -x509 -key key.pem -sha256 -days 36500 \
+///     -subj "/CN=lptr-x509-refusal-fixture" -outform DER -out cert.der
+/// ```
+///
+/// The key belongs to this fixture alone. No Device ever uses it.
+const X509_CERT_DER: [u8; 419] = [
+    0x30, 0x82, 0x01, 0x9f, 0x30, 0x82, 0x01, 0x45, 0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x14, 0x08,
+    0x0f, 0x36, 0x49, 0x58, 0x90, 0x57, 0x2a, 0xe5, 0x6e, 0x06, 0xdf, 0x18, 0x70, 0x8d, 0x3a, 0xca,
+    0x7e, 0xbb, 0xb1, 0x30, 0x0a, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x30,
+    0x24, 0x31, 0x22, 0x30, 0x20, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0c, 0x19, 0x6c, 0x70, 0x74, 0x72,
+    0x2d, 0x78, 0x35, 0x30, 0x39, 0x2d, 0x72, 0x65, 0x66, 0x75, 0x73, 0x61, 0x6c, 0x2d, 0x66, 0x69,
+    0x78, 0x74, 0x75, 0x72, 0x65, 0x30, 0x20, 0x17, 0x0d, 0x32, 0x36, 0x30, 0x39, 0x30, 0x36, 0x30,
+    0x35, 0x35, 0x39, 0x30, 0x32, 0x5a, 0x18, 0x0f, 0x32, 0x31, 0x32, 0x36, 0x30, 0x38, 0x31, 0x33,
+    0x30, 0x35, 0x35, 0x39, 0x30, 0x32, 0x5a, 0x30, 0x24, 0x31, 0x22, 0x30, 0x20, 0x06, 0x03, 0x55,
+    0x04, 0x03, 0x0c, 0x19, 0x6c, 0x70, 0x74, 0x72, 0x2d, 0x78, 0x35, 0x30, 0x39, 0x2d, 0x72, 0x65,
+    0x66, 0x75, 0x73, 0x61, 0x6c, 0x2d, 0x66, 0x69, 0x78, 0x74, 0x75, 0x72, 0x65, 0x30, 0x59, 0x30,
+    0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce,
+    0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04, 0x6f, 0xac, 0xb7, 0xea, 0xa7, 0x81, 0x59, 0x2f,
+    0xfc, 0x61, 0x10, 0x94, 0xd7, 0xf9, 0xba, 0x99, 0x7e, 0x65, 0xa1, 0x89, 0x81, 0xf9, 0x75, 0x6e,
+    0x93, 0x2e, 0xe8, 0x9a, 0xa4, 0x11, 0x41, 0xc7, 0x26, 0x70, 0x13, 0x07, 0x47, 0x31, 0x26, 0x75,
+    0xc4, 0xc5, 0xf7, 0xd5, 0x50, 0xad, 0x61, 0x12, 0x0b, 0x9b, 0x1a, 0x65, 0x76, 0xd8, 0xb8, 0x19,
+    0x68, 0xa0, 0xb0, 0xa5, 0xa9, 0x29, 0x83, 0x8c, 0xa3, 0x53, 0x30, 0x51, 0x30, 0x1d, 0x06, 0x03,
+    0x55, 0x1d, 0x0e, 0x04, 0x16, 0x04, 0x14, 0x64, 0xda, 0xea, 0x8f, 0xc2, 0xd0, 0x60, 0x60, 0x0e,
+    0x5b, 0xac, 0xc7, 0xae, 0x0b, 0x11, 0x49, 0x9f, 0x5d, 0x4d, 0x07, 0x30, 0x1f, 0x06, 0x03, 0x55,
+    0x1d, 0x23, 0x04, 0x18, 0x30, 0x16, 0x80, 0x14, 0x64, 0xda, 0xea, 0x8f, 0xc2, 0xd0, 0x60, 0x60,
+    0x0e, 0x5b, 0xac, 0xc7, 0xae, 0x0b, 0x11, 0x49, 0x9f, 0x5d, 0x4d, 0x07, 0x30, 0x0f, 0x06, 0x03,
+    0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff, 0x30, 0x0a, 0x06,
+    0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02, 0x03, 0x48, 0x00, 0x30, 0x45, 0x02, 0x20,
+    0x44, 0xf5, 0x8e, 0x48, 0xcd, 0x2a, 0x26, 0xae, 0x5e, 0x36, 0xdf, 0x5b, 0x80, 0xbd, 0xaa, 0xcc,
+    0x22, 0xeb, 0x71, 0x01, 0x4b, 0x47, 0x7d, 0xb8, 0x04, 0x4e, 0x96, 0xa4, 0xa0, 0x5f, 0xac, 0x2b,
+    0x02, 0x21, 0x00, 0x8a, 0x4d, 0xfa, 0x29, 0x68, 0xd0, 0xb4, 0x7e, 0x25, 0x87, 0xe0, 0xaf, 0xa8,
+    0x9d, 0x43, 0x50, 0xb4, 0x7e, 0xfb, 0x82, 0x7f, 0x0e, 0x6e, 0xb4, 0x85, 0x08, 0xcd, 0x33, 0xd9,
+    0xce, 0x3c, 0x50,
+];
+
+/// The private key of [`X509_CERT_DER`] in PKCS#8 DER form.
+const X509_KEY_PKCS8_DER: [u8; 138] = [
+    0x30, 0x81, 0x87, 0x02, 0x01, 0x00, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02,
+    0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x04, 0x6d, 0x30, 0x6b, 0x02,
+    0x01, 0x01, 0x04, 0x20, 0x5c, 0x80, 0xa6, 0x7f, 0x4f, 0xb8, 0x15, 0x2c, 0xb9, 0xd0, 0xec, 0xd9,
+    0x3d, 0x76, 0x0f, 0xf3, 0x9a, 0x4c, 0x03, 0xca, 0x27, 0xa5, 0xb8, 0xc0, 0x6b, 0x14, 0xf7, 0x81,
+    0xbe, 0x44, 0x95, 0x6d, 0xa1, 0x44, 0x03, 0x42, 0x00, 0x04, 0x6f, 0xac, 0xb7, 0xea, 0xa7, 0x81,
+    0x59, 0x2f, 0xfc, 0x61, 0x10, 0x94, 0xd7, 0xf9, 0xba, 0x99, 0x7e, 0x65, 0xa1, 0x89, 0x81, 0xf9,
+    0x75, 0x6e, 0x93, 0x2e, 0xe8, 0x9a, 0xa4, 0x11, 0x41, 0xc7, 0x26, 0x70, 0x13, 0x07, 0x47, 0x31,
+    0x26, 0x75, 0xc4, 0xc5, 0xf7, 0xd5, 0x50, 0xad, 0x61, 0x12, 0x0b, 0x9b, 0x1a, 0x65, 0x76, 0xd8,
+    0xb8, 0x19, 0x68, 0xa0, 0xb0, 0xa5, 0xa9, 0x29, 0x83, 0x8c,
+];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// A trust store over a fixed set of keys.
+struct TestTrust {
+    /// The keys that answer `Known`.
+    known: Vec<Vec<u8>>,
+}
+
+impl TrustLookup for TestTrust {
+    fn lookup(&self, spki_der: &[u8]) -> TrustState {
+        if self.known.iter().any(|key| key == spki_der) {
+            TrustState::Known
+        } else {
+            TrustState::Unknown
+        }
+    }
+}
+
+/// A pairing gate with a fixed answer.
+struct TestGate(bool);
+
+impl PairingGate for TestGate {
+    fn may_pair_now(&self) -> bool {
+        self.0
+    }
+}
+
+/// One end of a test: a signer and its public key.
+struct Party {
+    /// The device signer of this end.
+    signer: Arc<SoftwareSigner>,
+    /// The SubjectPublicKeyInfo DER of the signer key.
+    spki: Vec<u8>,
+}
+
+impl Party {
+    /// Build an end with a fresh key.
+    fn new() -> Self {
+        let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+        let spki = signer.public_key().into_bytes();
+        Self { signer, spki }
+    }
+
+    /// Return the signer as the shared interface.
+    fn signer(&self) -> Arc<dyn DeviceSigner> {
+        Arc::clone(&self.signer) as Arc<dyn DeviceSigner>
+    }
+
+    /// Return the Device ID of this end.
+    fn device_id(&self) -> DeviceId {
+        DeviceId::from_spki(&self.spki)
+    }
+}
+
+/// Build both listener configurations of one end.
+///
+/// The listener admits the keys of `known` on a paired dial. It answers the
+/// pairing gate with `gate_open` on a pairing dial.
+fn listener_configs(party: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> ServerConfigs {
+    ServerConfigs::new(
+        party.signer(),
+        Arc::new(TestTrust { known }),
+        Arc::new(TestGate(gate_open)),
+    )
+    .expect("the listener configurations must build")
+}
+
+/// The result of one dialer driver call.
+type DialResult = Result<(client::TlsStream<DuplexStream>, HandshakeOutcome), SecureError>;
+
+/// The result of one listener driver call.
+type ListenResult = Result<(server::TlsStream<DuplexStream>, HandshakeOutcome), SecureError>;
+
+/// Take the error of a listen result.
+///
+/// The accepted stream carries no `Debug` bound, so `expect_err` is not
+/// available on the result of [`accept`].
+fn listen_error_of(result: ListenResult, reason: &str) -> SecureError {
+    match result {
+        Ok(_) => panic!("{reason}"),
+        Err(error) => error,
+    }
+}
+
+/// Take the error of a dial result.
+///
+/// The accepted stream carries no `Debug` bound, so `expect_err` is not
+/// available on the result of [`connect`].
+fn dial_error_of(result: DialResult, reason: &str) -> SecureError {
+    match result {
+        Ok(_) => panic!("{reason}"),
+        Err(error) => error,
+    }
+}
+
+/// Run one handshake between two parties over a fresh duplex stream.
+///
+/// The dialer declares `intent` and follows `policy`. The listener uses the
+/// configurations of `configs`.
+async fn handshake(
+    dialer: &Party,
+    configs: ServerConfigs,
+    policy: ClientPolicy,
+    intent: DialKind,
+) -> (DialResult, ListenResult) {
+    let client_cfg =
+        client_config(dialer.signer(), policy).expect("the dialer configuration must build");
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+    let dialed = connect(client_io, client_cfg, intent).await;
+    let listened = listen.await.expect("the listen task must finish");
+    (dialed, listened)
+}
+
+/// Write one frame and drop the result.
+///
+/// A peer that the listener refuses writes before it knows the decision. The
+/// write then fails on the closed connection, and that failure is not the
+/// subject of the test.
+async fn write_frame_best_effort<S>(stream: &mut S, frame: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
+    let _ = write_frame(stream, frame).await;
+}
+
+/// Read one frame and give it to the multiplexer of the session.
+///
+/// The return value is the number of plaintext bytes that the multiplexer
+/// received.
+async fn feed_mux<S>(stream: &mut S, session: &mut Session) -> Result<usize, SecureError>
+where
+    S: AsyncRead + Unpin,
+{
+    let frame = read_frame(stream).await?;
+    session.mux_mut().process_frame(&frame)?;
+    Ok(frame.len())
+}
+
+/// Accept one connection and count the plaintext bytes that reach the mux.
+///
+/// A refused handshake builds no session, so its count stays zero. The
+/// result of the handshake comes back with the count.
+async fn accept_and_count(
+    stream: DuplexStream,
+    configs: ServerConfigs,
+) -> (usize, Result<(), SecureError>) {
+    let (mut stream, outcome) = match accept(stream, &configs).await {
+        Ok(pair) => pair,
+        Err(error) => return (0, Err(error)),
+    };
+    let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+    let delivered = feed_mux(&mut stream, &mut session).await.unwrap_or(0);
+    (delivered, Ok(()))
+}
+
+// ---------------------------------------------------------------------------
+// The two intents on the loopback stream
+// ---------------------------------------------------------------------------
+
+/// A paired dial completes and carries the peer key of each end.
+///
+/// A paired session needs no pairing symbols, so neither end exports the
+/// material.
+///
+/// Falsification: export the material for every intent in `sas_material_of`.
+/// The two material assertions then go RED.
+#[tokio::test]
+async fn loopback_paired() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+    let (dialed, listened) = handshake(
+        &dialer,
+        configs,
+        ClientPolicy::Target(listener.device_id()),
+        DialKind::Paired,
+    )
+    .await;
+
+    let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+    let (_listen_stream, listen_outcome) = match listened {
+        Ok(pair) => pair,
+        Err(error) => panic!("the listen must complete: {error:?}"),
+    };
+
+    assert_eq!(
+        dial_outcome.peer_spki().as_bytes(),
+        listener.spki.as_slice()
+    );
+    assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
+    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+    assert!(
+        dial_outcome.sas_material().is_none(),
+        "a paired dial needs no pairing material"
+    );
+
+    assert_eq!(
+        listen_outcome.peer_spki().as_bytes(),
+        dialer.spki.as_slice()
+    );
+    assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
+    assert_eq!(listen_outcome.mode(), SessionMode::Paired);
+    assert!(
+        listen_outcome.sas_material().is_none(),
+        "a paired dial needs no pairing material on the listener"
+    );
+}
+
+/// A pairing dial completes and carries the material on both ends.
+///
+/// The gate is open, and the trust store holds no key. The mode of both ends
+/// is the intent of the dialer.
+///
+/// Falsification: select the paired configuration for every intent in
+/// `accept`. The dial then meets the refusal and the test goes RED.
+#[tokio::test]
+async fn loopback_pairing() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let (dialed, listened) = handshake(
+        &dialer,
+        configs,
+        ClientPolicy::Target(listener.device_id()),
+        DialKind::Pairing,
+    )
+    .await;
+
+    let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+    let (_listen_stream, listen_outcome) = match listened {
+        Ok(pair) => pair,
+        Err(error) => panic!("the listen must complete: {error:?}"),
+    };
+
+    assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
+    assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
+    assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
+    assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+    assert_eq!(
+        dial_outcome.sas_material(),
+        listen_outcome.sas_material(),
+        "both ends of one pairing dial must hold the same material"
+    );
+    assert_eq!(
+        dial_outcome
+            .sas_material()
+            .expect("a pairing dial must carry the material")
+            .len(),
+        SAS_MATERIAL_LEN
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Refused peers
+// ---------------------------------------------------------------------------
+
+/// A TLS 1.2 dialer is refused.
+///
+/// The listener offers TLS 1.3 only, so the version negotiation fails. The
+/// dialer never reaches the certificate message.
+///
+/// Falsification: add `&TLS12` to the version list of
+/// `server_config_with_key` in `src/config.rs`. The listener then answers the
+/// version 1.2 hello and both refusal assertions go RED.
+#[tokio::test]
+async fn tls12_refused() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+    // A dialer of the retired version: TLS 1.2 only. The channel builds no
+    // such configuration, so the test builds it here.
+    let mut tls12 = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS12])
+        .expect("the version list must build")
+        .dangerous()
+        .with_custom_certificate_verifier(learn_verifier())
+        .with_no_client_auth();
+    tls12.alpn_protocols = vec![ALPN_V2.to_vec()];
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+    let dial_error = dial_raw(client_io, Arc::new(tls12), DialKind::Paired)
+        .await
+        .expect_err("a TLS 1.2 dialer must be refused");
+    assert_eq!(
+        tls_alert(&dial_error),
+        Some(AlertDescription::ProtocolVersion),
+        "the listener must refuse the version: {dial_error:?}"
+    );
+
+    let listen_error = listen_error_of(
+        listen.await.expect("the listen task must finish"),
+        "the listener must refuse the TLS 1.2 dialer",
+    );
+    assert_handshake_detail(&listen_error, "Tls12NotOfferedOrEnabled");
+}
+
+/// A dialer that presents an X.509 certificate is refused.
+///
+/// The listener requires the raw public key type in both directions. A
+/// dialer with an X.509 client certificate offers the default certificate
+/// types, so the type negotiation of the ClientHello fails. The certificate
+/// itself never leaves the dialer.
+///
+/// Falsification: return `false` from `requires_raw_public_keys` on the
+/// listener verifier and from `only_raw_public_keys` on `AlpnGatedResolver`.
+/// The type negotiation then passes and both refusal assertions go RED.
+#[tokio::test]
+async fn x509_refused() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+    let certificate = CertificateDer::from(X509_CERT_DER.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(X509_KEY_PKCS8_DER.to_vec()));
+    let mut x509 = ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&[&TLS13])
+        .expect("the version list must build")
+        .dangerous()
+        .with_custom_certificate_verifier(learn_verifier())
+        .with_client_auth_cert(vec![certificate], key)
+        .expect("the fixture certificate and key must match");
+    x509.alpn_protocols = vec![ALPN_V2.to_vec()];
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+    let dial_error = dial_raw(client_io, Arc::new(x509), DialKind::Paired)
+        .await
+        .expect_err("an X.509 dialer must be refused");
+    assert_eq!(
+        tls_alert(&dial_error),
+        Some(AlertDescription::HandshakeFailure),
+        "the listener must end the handshake: {dial_error:?}"
+    );
+
+    let listen_error = listen_error_of(
+        listen.await.expect("the listen task must finish"),
+        "the listener must refuse the X.509 dialer",
+    );
+    assert_handshake_detail(&listen_error, "IncorrectCertificateTypeExtension");
+}
+
+/// A pairing dial against a closed gate delivers no plaintext byte.
+///
+/// Both ends run the real multiplexer. The dialer writes its first frame at
+/// once, before it can know the decision of the listener. The listener has no
+/// session, so its multiplexer never starts. The dialer reads the refusal
+/// instead of a frame.
+///
+/// Falsification: admit every key on the pairing arm of `verify_client_cert`.
+/// The dial then completes and the refusal assertion goes RED.
+#[tokio::test]
+async fn unknown_key_gate_closed() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), false);
+
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(accept_and_count(server_io, configs));
+
+    let dial = connect(client_io, client_cfg, DialKind::Pairing).await;
+    let (listener_bytes, listen_result) = listen.await.expect("the listen task must finish");
+    assert_eq!(
+        listener_bytes, 0,
+        "the listener must deliver no plaintext byte to its multiplexer"
+    );
+    assert!(
+        listen_result.is_err(),
+        "the listener must refuse the closed gate"
+    );
+
+    // The dialer can finish its own side before the refusal arrives. It then
+    // writes one frame and reads the alert in place of an answer.
+    match dial {
+        Ok((mut stream, outcome)) => {
+            let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), true);
+            let stream_id = session
+                .mux_mut()
+                .open_stream()
+                .expect("the pairing stream must open");
+            let frame = session
+                .mux()
+                .build_data_frame(stream_id, b"application frame")
+                .expect("the frame must build");
+            write_frame_best_effort(&mut stream, &frame).await;
+
+            let error = match feed_mux(&mut stream, &mut session).await {
+                Ok(count) => panic!("the dialer must read the refusal, it read {count} bytes"),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, SecureError::PeerRejected),
+                "the alert must map to the peer refusal: {error:?}"
+            );
+            assert_eq!(
+                session.mux().data_stream_count(),
+                1,
+                "the dialer must receive no frame of the peer"
+            );
+        }
+        Err(error) => assert!(
+            matches!(error, SecureError::PeerRejected),
+            "the alert must map to the peer refusal: {error:?}"
+        ),
+    }
+}
+
+/// A dial to the wrong key stops before any application byte.
+///
+/// The dialer follows the target policy, so its own verifier refuses the
+/// listener key. The listener never reaches its multiplexer.
+///
+/// Falsification: accept every key in the `Target` arm of
+/// `verify_server_cert`. The dial then completes and the error assertion goes
+/// RED.
+#[tokio::test]
+async fn target_mismatch() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let other = Party::new();
+    let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(other.device_id()))
+        .expect("the dialer configuration must build");
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(accept_and_count(server_io, configs));
+
+    let dial_error = dial_error_of(
+        connect(client_io, client_cfg, DialKind::Paired).await,
+        "the dial must refuse the listener key",
+    );
+    assert!(
+        matches!(dial_error, SecureError::PeerBindingMismatch),
+        "the dialer must name the binding failure: {dial_error:?}"
+    );
+
+    let (listener_bytes, listen_result) = listen.await.expect("the listen task must finish");
+    assert_eq!(
+        listener_bytes, 0,
+        "the listener must receive no application byte"
+    );
+    assert!(
+        listen_result.is_err(),
+        "the listener must see the closed connection"
+    );
+}
+
+/// The learn policy accepts the listener key and derives its Device ID.
+///
+/// Falsification: refuse every key in the `Learn` arm of
+/// `verify_server_cert`. The dial then fails and the test goes RED.
+#[tokio::test]
+async fn learn_policy() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let (dialed, listened) =
+        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+
+    let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+    if let Err(error) = listened {
+        panic!("the listen must complete: {error:?}");
+    }
+    assert_eq!(
+        dial_outcome.peer_device_id(),
+        &listener.device_id(),
+        "the learn policy must take the Device ID of the listener key"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Preamble refusals
+// ---------------------------------------------------------------------------
+
+/// The listener refuses a version 1 preamble before any TLS byte.
+///
+/// Falsification: drop the `parse_preamble` check in `accept`. The listener
+/// then runs the TLS handshake on the version 1 bytes. The match on the
+/// refusal reason goes RED.
+#[tokio::test]
+async fn preamble_v1_refused() {
+    // The version 1 preamble: the magic, the version 1 byte, and the
+    // handshake kind byte of the retired channel.
+    let v1: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0x01, 0x00, 0x00];
+    match refuse_preamble(&v1).await {
+        SecureError::PeerRefused { reason } => {
+            assert_eq!(reason.as_str(), "protocol_v2_required");
+        }
+        other => panic!("expected the version refusal, got: {other:?}"),
+    }
+}
+
+/// The listener refuses a kind byte that names no dial intent.
+///
+/// Falsification: accept every kind byte in `DialKind::from_u8`. The listener
+/// then runs a TLS handshake and the match on the refusal reason goes RED.
+#[tokio::test]
+async fn bad_kind_refused() {
+    for kind in [0x00u8, 0x03, 0xFF] {
+        let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x02, kind, 0x00, 0x00];
+        match refuse_preamble(&preamble).await {
+            SecureError::PeerRefused { reason } => {
+                assert_eq!(reason.as_str(), "bad_dial_kind", "kind {kind}");
+            }
+            other => panic!("expected the kind refusal, got: {other:?}"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pairing-only session limits
+// ---------------------------------------------------------------------------
+
+/// A pairing-only session refuses a second stream, a probe, and a stray
+/// frame.
+///
+/// Each case runs a real pairing handshake first. The peer then sends the
+/// frames that a pairing-only session may not carry. The multiplexer of the
+/// listener refuses the last frame, and the listener closes the connection.
+///
+/// The unit tests of `src/mux.rs` and the simulation of `tests/mux_sim.rs`
+/// cover the multiplexer alone. This case covers the path through the
+/// handshake.
+///
+/// Falsification: build the multiplexer with `pairing_only = false` in
+/// `Session::new`. All three cases then pass their frames and go RED.
+#[tokio::test]
+async fn pairing_only_limits() {
+    // The peer builds its frames with a paired multiplexer, because a
+    // pairing-only multiplexer refuses to build them.
+    let mut helper = Mux::new(true, false);
+    let open_first = helper
+        .build_open_stream(1, "pairing")
+        .expect("the first open frame must build");
+    let open_second = helper
+        .build_open_stream(3, "extra")
+        .expect("the second open frame must build");
+    let probe = helper.build_ping(7).expect("the probe frame must build");
+    let stray = helper
+        .build_data_frame(5, b"stray")
+        .expect("the data frame must build");
+
+    let cases: [(&str, Vec<Vec<u8>>); 3] = [
+        ("a second stream", vec![open_first, open_second]),
+        ("a probe", vec![probe]),
+        ("a frame for an unopened stream", vec![stray]),
+    ];
+
+    for (label, frames) in cases {
+        let dialer = Party::new();
+        let listener = Party::new();
+        let configs = listener_configs(&listener, Vec::new(), true);
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let count = frames.len();
+        let listen = tokio::spawn(async move {
+            let (mut stream, outcome) = match accept(server_io, &configs).await {
+                Ok(pair) => pair,
+                Err(error) => return Err(error),
+            };
+            let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+            let mut last = Ok(0usize);
+            for _ in 0..count {
+                last = feed_mux(&mut stream, &mut session).await;
+                if last.is_err() {
+                    break;
+                }
+            }
+            // The session closes on the violation: the listener drops the
+            // stream and every state that belongs to it.
+            drop(stream);
+            drop(session);
+            last
+        });
+
+        let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+            .await
+            .expect("the dial must complete");
+        assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+        for frame in &frames {
+            write_frame_best_effort(&mut dial_stream, frame).await;
+        }
+
+        let last = listen.await.expect("the listen task must finish");
+        match last {
+            Ok(bytes) => panic!("{label} must close the session, it passed {bytes} bytes"),
+            Err(error) => assert!(
+                matches!(error, SecureError::ProtocolViolation { .. }),
+                "{label} must be a protocol violation: {error:?}"
+            ),
+        }
+
+        // The listener dropped the connection, so the peer reads no more.
+        let mut byte = [0u8; 1];
+        let read = dial_stream.read(&mut byte).await;
+        assert!(
+            matches!(read, Ok(0) | Err(_)),
+            "{label} must end the connection"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The exporter
+// ---------------------------------------------------------------------------
+
+/// Both ends of one pairing handshake export the same material.
+///
+/// Falsification: give the listener a second exporter label in `export_sas`.
+/// The equality assertion then goes RED.
+#[tokio::test]
+async fn exporter_equal() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let (dialed, listened) =
+        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+    let (_listen_stream, listen_outcome) = match listened {
+        Ok(pair) => pair,
+        Err(error) => panic!("the listen must complete: {error:?}"),
+    };
+
+    let dial_material = dial_outcome
+        .sas_material()
+        .expect("the dialer must hold the material");
+    let listen_material = listen_outcome
+        .sas_material()
+        .expect("the listener must hold the material");
+    assert_eq!(
+        dial_material, listen_material,
+        "both ends of one handshake must export the same material"
+    );
+}
+
+/// A relay in the middle gives the two ends two different materials.
+///
+/// The relay holds its own signer. It runs one pairing handshake with each
+/// end, so each handshake has its own key exchange. The two exporter values
+/// therefore differ, and the two users read different symbols.
+///
+/// Falsification: export the material from a fixed value on both ends, for
+/// example `[0u8; 32]` in place of the exporter output. The two materials are
+/// then equal and the test goes RED.
+#[tokio::test]
+async fn mitm_materials_differ() {
+    let dialer = Party::new();
+    let relay = Party::new();
+    let listener = Party::new();
+
+    // The relay stands where the dialer expects the listener.
+    let relay_configs = listener_configs(&relay, Vec::new(), true);
+    let (client_io, relay_in) = duplex(DUPLEX_SIZE);
+    let relay_listen = tokio::spawn(async move { accept(relay_in, &relay_configs).await });
+
+    // The relay then opens its own pairing dial to the listener.
+    let end_configs = listener_configs(&listener, Vec::new(), true);
+    let (relay_out, server_io) = duplex(DUPLEX_SIZE);
+    let end_listen = tokio::spawn(async move { accept(server_io, &end_configs).await });
+
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let relay_cfg = client_config(relay.signer(), ClientPolicy::Learn)
+        .expect("the relay configuration must build");
+
+    let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+        .await
+        .expect("the dial to the relay must complete");
+    let (_relay_stream, relay_out_outcome) = connect(relay_out, relay_cfg, DialKind::Pairing)
+        .await
+        .expect("the dial of the relay must complete");
+
+    let relay_in_outcome = match relay_listen
+        .await
+        .expect("the relay listen task must finish")
+    {
+        Ok((_stream, outcome)) => outcome,
+        Err(error) => panic!("the relay must admit the dialer: {error:?}"),
+    };
+    let end_outcome = match end_listen.await.expect("the listen task must finish") {
+        Ok((_stream, outcome)) => outcome,
+        Err(error) => panic!("the listener must admit the relay: {error:?}"),
+    };
+
+    let front = dial_outcome
+        .sas_material()
+        .expect("the dialer must hold the material");
+    let back = end_outcome
+        .sas_material()
+        .expect("the listener must hold the material");
+    assert_eq!(
+        front,
+        relay_in_outcome
+            .sas_material()
+            .expect("the relay must hold the front material"),
+        "the front handshake must agree with itself"
+    );
+    assert_eq!(
+        back,
+        relay_out_outcome
+            .sas_material()
+            .expect("the relay must hold the back material"),
+        "the back handshake must agree with itself"
+    );
+    assert_ne!(
+        front, back,
+        "a relay must give the two ends two different materials"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Deadline and drop
+// ---------------------------------------------------------------------------
+
+/// A peer that stalls after the preamble hits the handshake deadline.
+///
+/// Both drivers carry the deadline. The dialer counts it from the write of
+/// the preamble; the listener counts it from the read. The paused clock runs
+/// the case without a real wait.
+///
+/// Falsification: remove the `timeout_at` wrapper from the TLS call in
+/// `connect` and in `accept`. Both calls then never return and the test
+/// times out.
+#[tokio::test(start_paused = true)]
+async fn handshake_deadline() {
+    let bound = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+
+    // Case 1: the listener reads the preamble of the dialer and then stalls.
+    let dialer = Party::new();
+    let target = Party::new();
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(target.device_id()))
+        .expect("the dialer configuration must build");
+    let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
+    let stall = tokio::spawn(async move {
+        let mut preamble = [0u8; PREAMBLE_LEN];
+        server_io
+            .read_exact(&mut preamble)
+            .await
+            .expect("the preamble must arrive");
+        std::future::pending::<()>().await;
+    });
+
+    let started = Instant::now();
+    let dial_error = dial_error_of(
+        connect(client_io, client_cfg, DialKind::Paired).await,
+        "a stalled listener must not complete the dial",
+    );
+    assert!(
+        matches!(dial_error, SecureError::HandshakeTimeout { secs } if secs == HANDSHAKE_TIMEOUT_SECS),
+        "the dial must end at the deadline: {dial_error:?}"
+    );
+    assert!(
+        started.elapsed() >= bound,
+        "the dial must hold the connection until the deadline"
+    );
+    stall.abort();
+
+    // Case 2: the dialer writes the preamble and then stalls.
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+    let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+    client_io
+        .write_all(&build_preamble(DialKind::Pairing))
+        .await
+        .expect("the preamble must go out");
+    client_io.flush().await.expect("the flush must pass");
+
+    let started = Instant::now();
+    let listen_error = listen_error_of(
+        accept(server_io, &configs).await,
+        "a stalled dialer must not complete the listen",
+    );
+    assert!(
+        matches!(listen_error, SecureError::HandshakeTimeout { secs } if secs == HANDSHAKE_TIMEOUT_SECS),
+        "the listen must end at the deadline: {listen_error:?}"
+    );
+    assert!(
+        started.elapsed() >= bound,
+        "the listener must hold the connection until the deadline"
+    );
+}
+
+/// A peer that drops during the handshake leaves no session and no task.
+///
+/// Each side ends at once with an error. Neither side waits for the handshake
+/// deadline, so no task stays behind.
+///
+/// Falsification: hold the connection open on a read failure of the TLS call,
+/// for example with a retry loop. The elapsed-time assertion then goes RED.
+#[tokio::test]
+async fn drop_during_handshake() {
+    let bound = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+
+    // Case 1: the dialer writes the preamble and drops the connection.
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+    let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+    client_io
+        .write_all(&build_preamble(DialKind::Pairing))
+        .await
+        .expect("the preamble must go out");
+    client_io.flush().await.expect("the flush must pass");
+    drop(client_io);
+
+    let started = std::time::Instant::now();
+    let listen_error = listen_error_of(
+        listen.await.expect("the listen task must finish"),
+        "a dropped dialer must not complete the listen",
+    );
+    assert!(
+        !matches!(listen_error, SecureError::HandshakeTimeout { .. }),
+        "the drop must end the listen before the deadline: {listen_error:?}"
+    );
+    assert!(
+        started.elapsed() < bound,
+        "the listen task must end at once, not at the deadline"
+    );
+
+    // Case 2: the listener reads the preamble and drops the connection.
+    let dialer = Party::new();
+    let target = Party::new();
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(target.device_id()))
+        .expect("the dialer configuration must build");
+    let (client_io, mut server_io) = duplex(DUPLEX_SIZE);
+    let dropper = tokio::spawn(async move {
+        let mut preamble = [0u8; PREAMBLE_LEN];
+        server_io
+            .read_exact(&mut preamble)
+            .await
+            .expect("the preamble must arrive");
+        drop(server_io);
+    });
+
+    let started = std::time::Instant::now();
+    let dial_error = dial_error_of(
+        connect(client_io, client_cfg, DialKind::Paired).await,
+        "a dropped listener must not complete the dial",
+    );
+    dropper.await.expect("the drop task must finish");
+    assert!(
+        !matches!(dial_error, SecureError::HandshakeTimeout { .. }),
+        "the drop must end the dial before the deadline: {dial_error:?}"
+    );
+    assert!(
+        started.elapsed() < bound,
+        "the dial must end at once, not at the deadline"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Redaction
+// ---------------------------------------------------------------------------
+
+/// The debug output of a real handshake holds no secret.
+///
+/// The unit test `handshake::tests::outcome_debug_holds_no_material` checks
+/// the same rule on a built value. This case checks it on the values of a
+/// real pairing handshake. The exporter material and the peer key are both
+/// live here.
+///
+/// Falsification: derive the `Debug` of `HandshakeOutcome` in place of the
+/// handwritten one. The material assertion then goes RED.
+#[tokio::test]
+async fn outcome_debug_redacts() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let (dialed, listened) =
+        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
+    let (_listen_stream, listen_outcome) = match listened {
+        Ok(pair) => pair,
+        Err(error) => panic!("the listen must complete: {error:?}"),
+    };
+
+    let material = *dial_outcome
+        .sas_material()
+        .expect("the dialer must hold the material");
+    let session = Session::new(
+        listen_outcome.peer_device_id().clone(),
+        listen_outcome.mode(),
+        false,
+    );
+    let text = format!(
+        "{dial_outcome:?} {listen_outcome:?} {session:?} {:?}",
+        session.mux()
+    );
+
+    assert!(
+        text.contains("has_sas_material: true"),
+        "the outcome must report the presence of the material: {text}"
+    );
+    assert_no_bytes(&text, &material, "the pairing material");
+    assert_no_bytes(&text, &listener.spki, "the listener key");
+    assert_no_bytes(&text, &dialer.spki, "the dialer key");
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers of the refusal cases
+// ---------------------------------------------------------------------------
+
+/// Assert that a text holds the bytes in neither the hexadecimal nor the
+/// decimal form.
+fn assert_no_bytes(text: &str, bytes: &[u8], label: &str) {
+    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let decimal = format!("{bytes:?}");
+    assert!(
+        !text.to_ascii_lowercase().contains(&hex),
+        "{label} must not print in the hexadecimal form: {text}"
+    );
+    assert!(
+        !text.contains(&decimal),
+        "{label} must not print in the decimal form: {text}"
+    );
+}
+
+/// Send a preamble that the listener refuses and return its error.
+///
+/// The check also proves that the listener sends no TLS byte back.
+async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+    client_io
+        .write_all(preamble)
+        .await
+        .expect("the write must pass");
+    client_io.flush().await.expect("the flush must pass");
+
+    let error = listen_error_of(
+        listen.await.expect("the listen task must finish"),
+        "the listener must refuse the preamble",
+    );
+
+    let mut answer = [0u8; 1];
+    let read = client_io
+        .read(&mut answer)
+        .await
+        .expect("the read must finish");
+    assert_eq!(read, 0, "the listener must send no TLS byte");
+    error
+}
+
+/// Dial with a configuration that the channel does not build itself.
+///
+/// The call writes the version 2 preamble and then runs the TLS handshake
+/// with `config`. The refusal cases use it for two dialers that the channel
+/// never builds. One offers TLS 1.2, and one offers an X.509 certificate.
+async fn dial_raw(
+    stream: DuplexStream,
+    config: Arc<ClientConfig>,
+    intent: DialKind,
+) -> std::io::Result<client::TlsStream<DuplexStream>> {
+    let mut stream = stream;
+    stream.write_all(&build_preamble(intent)).await?;
+    stream.flush().await?;
+    let name = server_name().expect("the fixed server name must build");
+    TlsConnector::from(config).connect(name, stream).await
+}
+
+/// Assert that the listener failed inside the handshake for the named
+/// reason.
+///
+/// The detail comes from the `rustls` error of the listener. It names the
+/// rule that the dialer broke.
+fn assert_handshake_detail(error: &SecureError, reason: &str) {
+    match error {
+        SecureError::HandshakeFailed { detail } => assert!(
+            detail.contains(reason),
+            "the listener must name {reason}: {detail}"
+        ),
+        other => panic!("the refusal must happen inside the handshake: {other:?}"),
+    }
+}
+
+/// Return the alert inside an I/O error of the TLS stack.
+fn tls_alert(error: &std::io::Error) -> Option<AlertDescription> {
+    match error.get_ref()?.downcast_ref::<rustls::Error>()? {
+        rustls::Error::AlertReceived(alert) => Some(*alert),
+        _ => None,
+    }
+}
+
+/// A server-key verifier that accepts every P-256 raw public key.
+///
+/// The refusal cases test the listener, so their dialer needs a verifier that
+/// never refuses first.
+fn learn_verifier() -> Arc<PeerVerifier> {
+    PeerVerifier::client(ClientPolicy::Learn)
+}
