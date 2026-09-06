@@ -30,6 +30,9 @@ tracing = "0.1"
 # The leak scan compares the key material in its written forms. The
 # encoder gives the base64 and the base32 form of a byte string.
 data-encoding = "2.11.1"
+# The key update cases lower both triggers through the test hook of this
+# crate. The hook lives behind the `test-util` feature.
+lptr-secure = { path = ".", features = ["test-util"] }
 # The refusal test builds a TLS 1.2 dialer, so the tests need
 # `rustls::version::TLS12`. The channel itself offers TLS 1.3 only.
 rustls = { workspace = true, features = ["tls12"] }

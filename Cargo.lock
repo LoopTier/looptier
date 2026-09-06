@@ -3268,6 +3268,7 @@ dependencies = [
  "data-encoding",
  "lptr-identity",
  "lptr-proto",
+ "lptr-secure",
  "rustls",
  "serde",
  "sha2 0.11.0",
