@@ -82,6 +82,12 @@ pub struct PairingRun {
     pub allow: CommandEnd,
     /// The symbol line that the requester showed.
     pub triple: String,
+    /// The peer line that the requester showed before its symbols.
+    ///
+    /// An overlay pairing learns the peer identity from the key of the
+    /// handshake, and the command names it here. A local pairing already
+    /// knows the identity and prints no such line.
+    pub peer_line: String,
     /// The three card lines that the target showed.
     pub cards: Vec<String>,
     /// The number of the card that carries the requester symbols.
@@ -128,7 +134,7 @@ pub fn drive_pairing(
         "the target must show three cards, it showed: {:?}",
         allow.stdout_snapshot()
     );
-    let triple = read_triple(&request, TRIPLE_BUDGET);
+    let (peer_line, triple) = read_triple(&request, TRIPLE_BUDGET);
     assert!(
         !triple.is_empty(),
         "the requester must show its symbols; stdout={:?} stderr={:?}",
@@ -167,6 +173,7 @@ pub fn drive_pairing(
         request: request.end(request_status),
         allow: allow.end(allow_status),
         triple,
+        peer_line,
         cards,
         true_pick,
         matching_cards,
@@ -446,19 +453,23 @@ fn read_cards(allow: &RunningCommand, budget: Duration) -> Vec<String> {
     cards
 }
 
-/// Read the symbol line of the requester.
+/// Read the peer line and the symbol line of the requester.
 ///
-/// The requester prints its symbols before the target picks, so the line is
-/// its first nonempty stdout line.
-fn read_triple(request: &RunningCommand, budget: Duration) -> String {
+/// The requester prints its symbols before the target picks. An overlay
+/// pairing prints one `peer:` line first. It learns the identity of the peer
+/// from the key of the handshake. The first value of the pair holds that
+/// line, or an empty text when the flow printed none.
+fn read_triple(request: &RunningCommand, budget: Duration) -> (String, String) {
     let deadline = Instant::now() + budget;
+    let mut peer_line = String::new();
     while Instant::now() < deadline {
         match request.lines.recv_timeout(Duration::from_millis(500)) {
-            Ok(line) if !line.trim().is_empty() => return line,
+            Ok(line) if line.starts_with("peer:") => peer_line = line,
+            Ok(line) if !line.trim().is_empty() => return (peer_line, line),
             Ok(_) => continue,
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    String::new()
+    (peer_line, String::new())
 }

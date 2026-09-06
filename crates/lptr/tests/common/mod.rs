@@ -1,5 +1,6 @@
 //! Shared test helpers for `lptr` CLI tests.
 
+pub mod headscale;
 pub mod pairing;
 
 use assert_cmd::Command;
