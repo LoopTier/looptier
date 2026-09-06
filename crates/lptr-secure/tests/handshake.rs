@@ -25,8 +25,8 @@ use lptr_secure::mux::Mux;
 use lptr_secure::session::{Session, read_frame, write_frame};
 use lptr_secure::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
 use lptr_secure::{
-    ALPN_V2, DialKind, HANDSHAKE_TIMEOUT_SECS, HandshakeOutcome, PeerVerifier, SecureError,
-    ServerConfigs, SessionMode, accept, crypto_provider, server_name,
+    ALPN_V2, DialKind, HandshakeOutcome, PeerVerifier, SecureError, ServerConfigs, SessionMode,
+    accept, crypto_provider, server_name,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::version::{TLS12, TLS13};
@@ -40,6 +40,20 @@ use tokio_rustls::{TlsConnector, client, server};
 /// One frame holds at most 65535 bytes and a 2-byte prefix. The buffer takes
 /// a whole frame, so a write inside one task never blocks.
 const DUPLEX_SIZE: usize = 1 << 18;
+
+/// The handshake deadline of the channel, in seconds.
+///
+/// The specification fixes ten seconds. This test file writes the value
+/// itself. A production deadline that moves therefore fails the deadline
+/// case, instead of moving with it.
+const EXPECTED_HANDSHAKE_SECS: u64 = 10;
+
+/// The watchdog around one production call of the deadline case.
+///
+/// The watchdog ends one second after the deadline. The clock of the case is
+/// paused, so the wait costs no real time. A call that never ends fails the
+/// case instead of holding the test run.
+const HANDSHAKE_WATCHDOG: Duration = Duration::from_secs(EXPECTED_HANDSHAKE_SECS + 1);
 
 /// A self-signed P-256 certificate for the X.509 refusal case.
 ///
@@ -984,15 +998,20 @@ async fn mitm_materials_differ() {
 /// A peer that stalls after the preamble hits the handshake deadline.
 ///
 /// Both drivers carry the deadline. The dialer counts it from the write of
-/// the preamble; the listener counts it from the read. The paused clock runs
+/// the preamble. The listener counts it from the read. The paused clock runs
 /// the case without a real wait.
 ///
+/// The bound is [`EXPECTED_HANDSHAKE_SECS`], the value of the specification.
+/// The case does not read the production constant, so a production deadline
+/// of another length fails it. The watchdog around each call ends one second
+/// later, so a call without a deadline fails the case at once.
+///
 /// Falsification: remove the `timeout_at` wrapper from the TLS call in
-/// `connect` and in `accept`. Both calls then never return and the test
-/// times out.
+/// `connect` and in `accept`. The watchdog then ends both calls and the two
+/// `expect` calls go RED.
 #[tokio::test(start_paused = true)]
 async fn handshake_deadline() {
-    let bound = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let bound = Duration::from_secs(EXPECTED_HANDSHAKE_SECS);
 
     // Case 1: the listener reads the preamble of the dialer and then stalls.
     let dialer = Party::new();
@@ -1010,17 +1029,25 @@ async fn handshake_deadline() {
     });
 
     let started = Instant::now();
-    let dial_error = dial_error_of(
-        connect(client_io, client_cfg, DialKind::Paired).await,
-        "a stalled listener must not complete the dial",
+    let dialed = tokio::time::timeout(
+        HANDSHAKE_WATCHDOG,
+        connect(client_io, client_cfg, DialKind::Paired),
+    )
+    .await
+    .expect("the dial must end before the watchdog");
+    let dial_error = dial_error_of(dialed, "a stalled listener must not complete the dial");
+    assert!(
+        matches!(
+            dial_error,
+            SecureError::HandshakeTimeout { secs } if secs == EXPECTED_HANDSHAKE_SECS
+        ),
+        "the dial must end with the handshake timeout of {EXPECTED_HANDSHAKE_SECS} seconds: \
+         {dial_error:?}"
     );
     assert!(
-        matches!(dial_error, SecureError::HandshakeTimeout { secs } if secs == HANDSHAKE_TIMEOUT_SECS),
-        "the dial must end at the deadline: {dial_error:?}"
-    );
-    assert!(
-        started.elapsed() >= bound,
-        "the dial must hold the connection until the deadline"
+        started.elapsed() >= bound && started.elapsed() < HANDSHAKE_WATCHDOG,
+        "the dial must hold the connection until the deadline, it held it for {:?}",
+        started.elapsed()
     );
     stall.abort();
 
@@ -1035,17 +1062,22 @@ async fn handshake_deadline() {
     client_io.flush().await.expect("the flush must pass");
 
     let started = Instant::now();
-    let listen_error = listen_error_of(
-        accept(server_io, &configs).await,
-        "a stalled dialer must not complete the listen",
+    let listened = tokio::time::timeout(HANDSHAKE_WATCHDOG, accept(server_io, &configs))
+        .await
+        .expect("the listen must end before the watchdog");
+    let listen_error = listen_error_of(listened, "a stalled dialer must not complete the listen");
+    assert!(
+        matches!(
+            listen_error,
+            SecureError::HandshakeTimeout { secs } if secs == EXPECTED_HANDSHAKE_SECS
+        ),
+        "the listen must end with the handshake timeout of {EXPECTED_HANDSHAKE_SECS} seconds: \
+         {listen_error:?}"
     );
     assert!(
-        matches!(listen_error, SecureError::HandshakeTimeout { secs } if secs == HANDSHAKE_TIMEOUT_SECS),
-        "the listen must end at the deadline: {listen_error:?}"
-    );
-    assert!(
-        started.elapsed() >= bound,
-        "the listener must hold the connection until the deadline"
+        started.elapsed() >= bound && started.elapsed() < HANDSHAKE_WATCHDOG,
+        "the listener must hold the connection until the deadline, it held it for {:?}",
+        started.elapsed()
     );
 }
 
@@ -1058,7 +1090,7 @@ async fn handshake_deadline() {
 /// for example with a retry loop. The elapsed-time assertion then goes RED.
 #[tokio::test]
 async fn drop_during_handshake() {
-    let bound = Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
+    let bound = Duration::from_secs(EXPECTED_HANDSHAKE_SECS);
 
     // Case 1: the dialer writes the preamble and drops the connection.
     let listener = Party::new();
