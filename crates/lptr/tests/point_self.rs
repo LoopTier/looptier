@@ -71,6 +71,7 @@ fn shows_identity_fields() {
     assert!(stdout.contains("Point ID:"), "must show Point ID");
     assert!(stdout.contains("Name:"), "must show Name");
     assert!(stdout.contains("Public key:"), "must show Public key");
+    assert!(stdout.contains("Key residency:"), "must show Key residency");
     assert!(stdout.contains("Can control:"), "must show Can control");
     assert!(
         stdout.contains("Can be controlled:"),
@@ -90,6 +91,47 @@ fn shows_identity_fields() {
     assert!(
         stdout.contains(&format!("Capabilities:  {}", cat.capabilities_none())),
         "capabilities must be none, got: {stdout}"
+    );
+}
+
+/// `point self` shows the key residency of the software signer.
+///
+/// The service holds its private key in the identity file, so the word is
+/// `software`. Both the label and the word come from the message catalog.
+///
+/// Falsification: send an empty value in `Daemon::self_info`. The word
+/// assertion then goes RED.
+#[test]
+fn shows_key_residency() {
+    let cat = Catalog::english();
+    let tmp = TempDir::new().unwrap();
+    let _svc = ServiceProcess::start(tmp.path());
+
+    let output = lptr_cmd(tmp.path())
+        .args(["point", "self"])
+        .assert()
+        .success();
+
+    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
+    let expected = format!(
+        "{}:  {}",
+        cat.label_key_residency(),
+        cat.residency_word("software")
+    );
+    assert!(
+        stdout.contains(&expected),
+        "the output must show \"{expected}\", got: {stdout}"
+    );
+
+    // The line follows the public key line.
+    let lines: Vec<&str> = stdout.lines().collect();
+    let key_line = lines
+        .iter()
+        .position(|line| line.starts_with(&format!("{}:", cat.label_public_key())))
+        .expect("the output must hold the public key line");
+    assert!(
+        lines[key_line + 1].starts_with(&format!("{}:", cat.label_key_residency())),
+        "the residency line must follow the public key line, got: {stdout}"
     );
 }
 
@@ -162,6 +204,7 @@ fn localized_output() {
         "Point ID:",
         "Name:",
         "Public key:",
+        "Key residency:",
         "Can control:",
         "Can be controlled:",
         "Capabilities:",

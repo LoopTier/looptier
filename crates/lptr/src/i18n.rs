@@ -178,6 +178,22 @@ impl Catalog {
     pub fn label_public_key(&self) -> String {
         self.get("label-public-key")
     }
+    /// Label for the key residency field.
+    pub fn label_key_residency(&self) -> String {
+        self.get("label-key-residency")
+    }
+    /// The user-visible word for a key residency value.
+    ///
+    /// The service sends `software` or `secure-enclave`. Every other value
+    /// comes back unchanged. A service that does not know the field sends an
+    /// empty value, and the word is then empty too.
+    pub fn residency_word(&self, value: &str) -> String {
+        match value {
+            "software" => self.get("residency-software"),
+            "secure-enclave" => self.get("residency-secure-enclave"),
+            other => other.to_string(),
+        }
+    }
     /// Label for the "can control" field.
     pub fn label_can_control(&self) -> String {
         self.get("label-can-control")
@@ -919,6 +935,24 @@ mod tests {
         assert_eq!(cat.format_bool(false), "no");
         assert_eq!(cat.capabilities_none(), "none");
         assert_eq!(cat.error_prefix(), "error");
+        assert_eq!(cat.label_key_residency(), "Key residency");
+    }
+
+    /// The catalog holds one word for each key residency value.
+    ///
+    /// A value the catalog does not know comes back unchanged. A newer
+    /// service therefore never makes the command print a message key.
+    ///
+    /// Falsification: return `self.get(value)` for every value in
+    /// `residency_word`. The unknown-value assertion then reads the key name
+    /// and goes RED.
+    #[test]
+    fn residency_words_come_from_the_catalog() {
+        let cat = Catalog::english();
+        assert_eq!(cat.residency_word("software"), "software");
+        assert_eq!(cat.residency_word("secure-enclave"), "secure-enclave");
+        assert_eq!(cat.residency_word("tpm"), "tpm");
+        assert_eq!(cat.residency_word(""), "");
     }
 
     #[test]

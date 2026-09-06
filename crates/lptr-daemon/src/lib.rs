@@ -1389,7 +1389,8 @@ impl Daemon {
     /// Build the self-info reply.
     ///
     /// The public key field carries the SubjectPublicKeyInfo DER of the
-    /// device key as lowercase base32.
+    /// device key as lowercase base32. The residency field names where the
+    /// private key lives: `software` or `secure-enclave`.
     pub fn self_info(&self) -> SelfInfo {
         SelfInfo {
             device_id: self.identity.device_id().full(),
@@ -1398,6 +1399,7 @@ impl Daemon {
             can_control: platform_can_control(),
             can_be_controlled: platform_can_be_controlled(),
             capabilities: Vec::new(),
+            key_residency: self.identity.residency().as_str().to_string(),
         }
     }
 

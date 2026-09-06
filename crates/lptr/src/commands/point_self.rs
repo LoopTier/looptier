@@ -18,6 +18,11 @@ pub fn print_self_info(cat: &Catalog, info: &SelfInfo) {
     println!("{}:  {}", cat.label_public_key(), info.public_key);
     println!(
         "{}:  {}",
+        cat.label_key_residency(),
+        cat.residency_word(&info.key_residency)
+    );
+    println!(
+        "{}:  {}",
         cat.label_can_control(),
         cat.format_bool(info.can_control)
     );

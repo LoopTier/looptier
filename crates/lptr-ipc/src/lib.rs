@@ -533,6 +533,15 @@ pub struct SelfInfo {
 
     /// The capability list. Empty until capabilities are implemented.
     pub capabilities: Vec<String>,
+
+    /// Where the private key of this device lives.
+    ///
+    /// The values are `software` and `secure-enclave`. The field is
+    /// additive. A service that does not know it sends no value, and the
+    /// default is then the empty string. A client that does not know the
+    /// field ignores it.
+    #[serde(default)]
+    pub key_residency: String,
 }
 
 /// The result of a `Discover` request.
@@ -1129,6 +1138,7 @@ mod tests {
             can_control: true,
             can_be_controlled: false,
             capabilities: vec![],
+            key_residency: "software".to_string(),
         })
         .unwrap();
         let msg = ServerMsg::ok_result(body);
@@ -1143,9 +1153,49 @@ mod tests {
                 assert!(ok);
                 let info: SelfInfo = decode_body(&data).unwrap();
                 assert_eq!(info.device_id, "abc");
+                assert_eq!(info.key_residency, "software");
             }
             _ => panic!("expected Final ok"),
         }
+    }
+
+    /// A self reply without the residency field decodes with an empty value.
+    ///
+    /// The field is additive. A service that does not know it sends a reply
+    /// without the key. The client must still read that reply.
+    ///
+    /// Falsification: remove `#[serde(default)]` from
+    /// `SelfInfo::key_residency`. The decode then fails and the test goes
+    /// RED.
+    #[test]
+    fn self_reply_without_the_residency_field() {
+        /// The reply shape of a service that does not know the field.
+        #[derive(serde::Serialize)]
+        struct OldSelfInfo {
+            device_id: String,
+            display_name: String,
+            public_key: String,
+            can_control: bool,
+            can_be_controlled: bool,
+            capabilities: Vec<String>,
+        }
+
+        let body = encode_body(&OldSelfInfo {
+            device_id: "abc".to_string(),
+            display_name: "test".to_string(),
+            public_key: "pk".to_string(),
+            can_control: true,
+            can_be_controlled: false,
+            capabilities: vec![],
+        })
+        .expect("the old reply must encode");
+
+        let info: SelfInfo = decode_body(&body).expect("the old reply must decode");
+        assert_eq!(info.device_id, "abc");
+        assert!(
+            info.key_residency.is_empty(),
+            "an old reply must give an empty residency value"
+        );
     }
 
     /// Encode and decode a Final error reply through the frame codec.
