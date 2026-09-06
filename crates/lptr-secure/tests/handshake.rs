@@ -791,95 +791,121 @@ async fn bad_kind_refused() {
 // The pairing-only session limits
 // ---------------------------------------------------------------------------
 
-/// A pairing-only session refuses a second stream, a probe, and a stray
-/// frame.
+/// Send the frames of one peer to a pairing-only listener and expect a close.
 ///
-/// Each case runs a real pairing handshake first. The peer then sends the
-/// frames that a pairing-only session may not carry. The multiplexer of the
-/// listener refuses the last frame, and the listener closes the connection.
+/// The case runs a real pairing handshake first. The peer then writes
+/// `frames`. The multiplexer of the listener must refuse one of them as a
+/// protocol violation. The listener must then close the connection.
 ///
-/// The unit tests of `src/mux.rs` and the simulation of `tests/mux_sim.rs`
-/// cover the multiplexer alone. This case covers the path through the
-/// handshake.
+/// The frames come from a paired multiplexer, because a pairing-only
+/// multiplexer refuses to build them.
+async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+    let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let count = frames.len();
+    let listen = tokio::spawn(async move {
+        let (mut stream, outcome) = match accept(server_io, &configs).await {
+            Ok(pair) => pair,
+            Err(error) => return Err(error),
+        };
+        let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        let mut last = Ok(0usize);
+        for _ in 0..count {
+            last = feed_mux(&mut stream, &mut session).await;
+            if last.is_err() {
+                break;
+            }
+        }
+        // The session closes on the violation: the listener drops the
+        // stream and every state that belongs to it.
+        drop(stream);
+        drop(session);
+        last
+    });
+
+    let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+        .await
+        .expect("the dial must complete");
+    assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+    for frame in &frames {
+        write_frame_best_effort(&mut dial_stream, frame).await;
+    }
+
+    let last = listen.await.expect("the listen task must finish");
+    match last {
+        Ok(bytes) => panic!("{label} must close the session, it passed {bytes} bytes"),
+        Err(error) => assert!(
+            matches!(error, SecureError::ProtocolViolation { .. }),
+            "{label} must be a protocol violation: {error:?}"
+        ),
+    }
+
+    // The listener dropped the connection, so the peer reads no more.
+    let mut byte = [0u8; 1];
+    let read = dial_stream.read(&mut byte).await;
+    assert!(
+        matches!(read, Ok(0) | Err(_)),
+        "{label} must end the connection"
+    );
+}
+
+/// A pairing-only session refuses a second stream.
+///
+/// The peer opens the pairing stream and then a second one. The pairing-only
+/// arm of `process_frame` refuses the second OPEN_STREAM.
+///
+/// The unit tests of `src/mux.rs` cover the multiplexer alone. This case
+/// covers the path through the handshake.
 ///
 /// Falsification: build the multiplexer with `pairing_only = false` in
-/// `Session::new`. All three cases then pass their frames and go RED.
+/// `Session::new`. The second stream then opens and the case goes RED.
 #[tokio::test]
-async fn pairing_only_limits() {
-    // The peer builds its frames with a paired multiplexer, because a
-    // pairing-only multiplexer refuses to build them.
-    let mut helper = Mux::new(true, false);
+async fn pairing_only_second_stream() {
+    let helper = Mux::new(true, false);
     let open_first = helper
         .build_open_stream(1, "pairing")
         .expect("the first open frame must build");
     let open_second = helper
         .build_open_stream(3, "extra")
         .expect("the second open frame must build");
+    assert_pairing_only_close("a second stream", vec![open_first, open_second]).await;
+}
+
+/// A pairing-only session refuses a probe.
+///
+/// The pairing-only arm of `process_frame` refuses PING and PONG.
+///
+/// Falsification: build the multiplexer with `pairing_only = false` in
+/// `Session::new`. The probe then answers and the case goes RED.
+#[tokio::test]
+async fn pairing_only_ping() {
+    let mut helper = Mux::new(true, false);
     let probe = helper.build_ping(7).expect("the probe frame must build");
+    assert_pairing_only_close("a probe", vec![probe]).await;
+}
+
+/// A pairing-only session refuses a frame for an unopened stream.
+///
+/// This rule belongs to `handle_data`, not to the pairing-only arm. A DATA
+/// frame for a stream that no OPEN_STREAM created is a violation in every
+/// mode. The case holds the rule for the pairing-only session. A stray frame
+/// is the way a peer would try to carry other traffic there.
+///
+/// Falsification: remove the `streams.contains_key` check from `handle_data`
+/// in `src/mux.rs`. The stray frame then reaches the caller and the case goes
+/// RED.
+#[tokio::test]
+async fn pairing_only_unopened_stream() {
+    let helper = Mux::new(true, false);
     let stray = helper
         .build_data_frame(5, b"stray")
         .expect("the data frame must build");
-
-    let cases: [(&str, Vec<Vec<u8>>); 3] = [
-        ("a second stream", vec![open_first, open_second]),
-        ("a probe", vec![probe]),
-        ("a frame for an unopened stream", vec![stray]),
-    ];
-
-    for (label, frames) in cases {
-        let dialer = Party::new();
-        let listener = Party::new();
-        let configs = listener_configs(&listener, Vec::new(), true);
-        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
-            .expect("the dialer configuration must build");
-
-        let (client_io, server_io) = duplex(DUPLEX_SIZE);
-        let count = frames.len();
-        let listen = tokio::spawn(async move {
-            let (mut stream, outcome) = match accept(server_io, &configs).await {
-                Ok(pair) => pair,
-                Err(error) => return Err(error),
-            };
-            let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
-            let mut last = Ok(0usize);
-            for _ in 0..count {
-                last = feed_mux(&mut stream, &mut session).await;
-                if last.is_err() {
-                    break;
-                }
-            }
-            // The session closes on the violation: the listener drops the
-            // stream and every state that belongs to it.
-            drop(stream);
-            drop(session);
-            last
-        });
-
-        let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Pairing)
-            .await
-            .expect("the dial must complete");
-        assert_eq!(outcome.mode(), SessionMode::PairingOnly);
-        for frame in &frames {
-            write_frame_best_effort(&mut dial_stream, frame).await;
-        }
-
-        let last = listen.await.expect("the listen task must finish");
-        match last {
-            Ok(bytes) => panic!("{label} must close the session, it passed {bytes} bytes"),
-            Err(error) => assert!(
-                matches!(error, SecureError::ProtocolViolation { .. }),
-                "{label} must be a protocol violation: {error:?}"
-            ),
-        }
-
-        // The listener dropped the connection, so the peer reads no more.
-        let mut byte = [0u8; 1];
-        let read = dial_stream.read(&mut byte).await;
-        assert!(
-            matches!(read, Ok(0) | Err(_)),
-            "{label} must end the connection"
-        );
-    }
+    assert_pairing_only_close("a frame for an unopened stream", vec![stray]).await;
 }
 
 // ---------------------------------------------------------------------------
