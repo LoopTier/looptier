@@ -635,11 +635,7 @@ mod tests {
         let base32 = BASE32_NOPAD.encode(bytes).to_ascii_lowercase();
         let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let decimal = format!("{bytes:?}");
-        let raw = bytes.len() <= text.len()
-            && text
-                .as_bytes()
-                .windows(bytes.len())
-                .any(|window| window == bytes);
+        let raw = holds_bytes(text.as_bytes(), bytes);
 
         assert!(
             !text.contains(&base64),
@@ -658,6 +654,32 @@ mod tests {
             "{label} must not print in the decimal form: {text}"
         );
         assert!(!raw, "{label} must not appear as raw bytes: {text}");
+    }
+
+    /// Report whether a byte sequence holds another one.
+    ///
+    /// An empty needle answers false. `windows` panics on a length of
+    /// zero, so the guard keeps a failed assertion out of a panic.
+    fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty()
+            && haystack.len() >= needle.len()
+            && haystack
+                .windows(needle.len())
+                .any(|window| window == needle)
+    }
+
+    /// The raw scan answers an empty secret instead of a panic.
+    ///
+    /// A secret of zero length reaches the scan when a source of key
+    /// material returns nothing. The scan must then report a named
+    /// failure, not a panic of the window iterator.
+    ///
+    /// Falsification: drop the `!needle.is_empty()` guard of
+    /// `holds_bytes`. The call then panics on the empty secret.
+    #[test]
+    fn scan_survives_an_empty_secret() {
+        assert!(!holds_bytes(b"any log line", b""));
+        assert!(!holds_bytes(b"", b""));
     }
 
     /// A real handshake writes no secret to the log or the debug output.

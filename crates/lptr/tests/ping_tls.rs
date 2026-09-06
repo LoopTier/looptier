@@ -546,8 +546,7 @@ fn assert_no_private_key(capture: &[u8], data_dir: &Path, label: &str) {
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let base32 = BASE32_NOPAD.encode(&bytes).to_ascii_lowercase();
     let decimal = format!("{bytes:?}");
-    let raw =
-        bytes.len() <= capture.len() && capture.windows(bytes.len()).any(|window| window == bytes);
+    let raw = holds_bytes(capture, &bytes);
 
     assert!(
         !text.contains(field),
@@ -566,4 +565,30 @@ fn assert_no_private_key(capture: &[u8], data_dir: &Path, label: &str) {
         "{label} must hold no key in the decimal form"
     );
     assert!(!raw, "{label} must hold no raw key byte");
+}
+
+/// Report whether a byte sequence holds another one.
+///
+/// An empty needle answers false. `windows` panics on a length of zero, so
+/// the guard keeps a failed assertion out of a panic.
+fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// The raw scan answers an empty key instead of a panic.
+///
+/// A key of zero length reaches the scan when the identity file holds an
+/// empty field. The scan must then report a named failure, not a panic of
+/// the window iterator.
+///
+/// Falsification: drop the `!needle.is_empty()` guard of `holds_bytes`.
+/// The call then panics on the empty key.
+#[test]
+fn scan_survives_an_empty_key() {
+    assert!(!holds_bytes(b"any command output", b""));
+    assert!(!holds_bytes(b"", b""));
 }
