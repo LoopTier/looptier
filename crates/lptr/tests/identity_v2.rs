@@ -10,6 +10,8 @@
 
 mod common;
 
+#[cfg(feature = "net-tailscale")]
+use common::headscale::{HeadscaleFixture, join_one};
 use common::pairing::{Pick, drive_pairing, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
@@ -34,6 +36,18 @@ const DIR_MODE: u32 = 0o700;
 
 /// The permission mode of the identity file.
 const FILE_MODE: u32 = 0o600;
+
+/// The profile name of the live rejoin case.
+#[cfg(feature = "net-tailscale")]
+const REJOIN_PROFILE: &str = "ts-kept";
+
+/// How long a profile may take to reach the joined state.
+#[cfg(feature = "net-tailscale")]
+const JOIN_BOUND: Duration = Duration::from_secs(60);
+
+/// The address range of the fixture tailnet.
+#[cfg(feature = "net-tailscale")]
+const TAILNET_PREFIX: &str = "100.64.";
 
 // ---------------------------------------------------------------------------
 // Files of a data directory
@@ -332,11 +346,15 @@ fn v1_refused() {
     );
 }
 
-/// A fresh start after the move keeps the network profiles.
+/// A fresh start after the move keeps the network profile row.
 ///
 /// The user moves the three named items away. The service then creates a
 /// version 2 identity. The registry file stays, so the profile is still
 /// there.
+///
+/// The planted profile carries no live peer, so it cannot reach the joined
+/// state. This case therefore proves the row alone. The live case
+/// `fresh_after_move_rejoins` proves the rejoin on the fixture tailnet.
 ///
 /// Falsification: name `networks.json` in the `IdentityV1` error and remove
 /// it with the other three. The profile row then vanishes and the case goes
@@ -387,6 +405,126 @@ fn fresh_after_move() {
             .any(|line| line.split_whitespace().next() == Some("et-kept-001")),
         "the kept profile must hold its row: {stdout}"
     );
+}
+
+/// A fresh start after the move rejoins the saved network profile.
+///
+/// A first service joins the fixture tailnet and reaches the joined state.
+/// The user then meets the version 1 refusal and moves the three named
+/// items away. The next start creates a version 2 identity, and the saved
+/// profile joins the tailnet again with its own address.
+///
+/// The rejoin needs a live control server, so this case runs on the
+/// headscale fixture. The fast case `fresh_after_move` keeps the row check
+/// of the normal suite.
+///
+/// Falsification: drop the `rejoin_saved_profiles` call from the service
+/// start in `lptr/src/main.rs`. The profile then stays in the registry
+/// without a stack. The observed failure at the bound is:
+/// `the saved profile must join the tailnet again: ... left:
+/// Some("joining") right: Some("joined")`.
+#[cfg(feature = "net-tailscale")]
+#[test]
+#[ignore = "requires the headscale fixture; included in the VM acceptance run"]
+fn fresh_after_move_rejoins() {
+    let fixture = HeadscaleFixture::start();
+    let tmp = TempDir::new().expect("the data directory must exist");
+
+    // The first service joins the tailnet and reaches the joined state.
+    // Its profile is the one that must come back after the move.
+    let first_address = {
+        let _service = ServiceProcess::start(tmp.path());
+        join_one(
+            tmp.path(),
+            REJOIN_PROFILE,
+            "node-fresh",
+            &fixture.url,
+            &fixture.key1,
+        );
+        let view = wait_for_joined(tmp.path(), REJOIN_PROFILE, JOIN_BOUND);
+        assert_eq!(
+            common::detail_field(&view, "State").as_deref(),
+            Some("joined"),
+            "the first service must join the fixture tailnet: {view}"
+        );
+        common::detail_field(&view, "IPs")
+            .unwrap_or_else(|| panic!("the joined profile must carry an address: {view}"))
+    };
+    assert!(
+        first_address.contains(TAILNET_PREFIX),
+        "the first address must come from the tailnet range: {first_address}"
+    );
+
+    // The user meets the version 1 refusal on the next start.
+    plant_v1_identity(tmp.path());
+    plant_v1_trust(tmp.path());
+    plant_paths(tmp.path());
+    let refused = run_service(tmp.path(), "C");
+    assert!(
+        !refused.status.success(),
+        "a version 1 identity must refuse the start"
+    );
+
+    // The move of the three items, as the refusal asks for it.
+    std::fs::rename(identity_dir(tmp.path()), tmp.path().join("identity-moved"))
+        .expect("the identity directory must move");
+    std::fs::rename(
+        tmp.path().join("trust.json"),
+        tmp.path().join("trust-moved.json"),
+    )
+    .expect("the trust file must move");
+    std::fs::rename(
+        tmp.path().join("paths.json"),
+        tmp.path().join("paths-moved.json"),
+    )
+    .expect("the path file must move");
+
+    // The next start creates a fresh identity and rejoins the profile.
+    let _service = ServiceProcess::start(tmp.path());
+    let table = identity_table(tmp.path());
+    assert_eq!(
+        table["schema_version"].as_integer(),
+        Some(2),
+        "the start must create a version 2 identity: {table}"
+    );
+
+    let view = wait_for_joined(tmp.path(), REJOIN_PROFILE, JOIN_BOUND);
+    assert_eq!(
+        common::detail_field(&view, "State").as_deref(),
+        Some("joined"),
+        "the saved profile must join the tailnet again: {view}"
+    );
+    let address = common::detail_field(&view, "IPs")
+        .unwrap_or_else(|| panic!("the rejoined profile must carry an address: {view}"));
+    assert!(
+        address.contains(TAILNET_PREFIX),
+        "the rejoined address must come from the tailnet range: {address}"
+    );
+}
+
+/// Poll `network show` until the profile reports the joined state.
+///
+/// Returns the last view of the command. The caller reads the state word
+/// and the address from it.
+#[cfg(feature = "net-tailscale")]
+fn wait_for_joined(data_dir: &Path, name: &str, bound: Duration) -> String {
+    let deadline = Instant::now() + bound;
+    loop {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["network", "show", name])
+            .timeout(Duration::from_secs(20))
+            .output()
+            .expect("network show must run");
+        let view = String::from_utf8_lossy(&output.stdout).into_owned();
+        if common::detail_field(&view, "State").as_deref() == Some("joined") {
+            return view;
+        }
+        if Instant::now() >= deadline {
+            return view;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// An identity of another signer refuses the start.

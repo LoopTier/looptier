@@ -149,6 +149,36 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
         .to_string()
 }
 
+/// Join one service to the fixture tailnet.
+///
+/// The service must already run against `dir`. `name` is the profile name
+/// and `host` is the host name inside the tailnet.
+#[allow(dead_code)]
+pub fn join_one(dir: &std::path::Path, name: &str, host: &str, url: &str, key: &str) {
+    let added = super::lptr_cmd(dir)
+        .args([
+            "network",
+            "add",
+            "tailscale",
+            "--name",
+            name,
+            "--auth-key-stdin",
+            "--control-server",
+            url,
+            "--hostname",
+            host,
+        ])
+        .write_stdin(format!("{key}\n"))
+        .timeout(Duration::from_secs(120))
+        .output()
+        .expect("the join command must run");
+    assert!(
+        added.status.success(),
+        "the join of {name} must succeed: {}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+}
+
 /// Join both services to the fixture tailnet.
 ///
 /// The first service takes the profile name `ts-a` and the host name
@@ -161,33 +191,8 @@ pub fn join_tailnet(
     key1: &str,
     key2: &str,
 ) {
-    for (dir, name, host, key) in [
-        (tmp1, "ts-a", "node-a", key1),
-        (tmp2, "ts-b", "node-b", key2),
-    ] {
-        let added = super::lptr_cmd(dir)
-            .args([
-                "network",
-                "add",
-                "tailscale",
-                "--name",
-                name,
-                "--auth-key-stdin",
-                "--control-server",
-                url,
-                "--hostname",
-                host,
-            ])
-            .write_stdin(format!("{key}\n"))
-            .timeout(Duration::from_secs(120))
-            .output()
-            .expect("the join command must run");
-        assert!(
-            added.status.success(),
-            "the join of {name} must succeed: {}",
-            String::from_utf8_lossy(&added.stderr)
-        );
-    }
+    join_one(tmp1, "ts-a", "node-a", url, key1);
+    join_one(tmp2, "ts-b", "node-b", url, key2);
 
     // Let the tailnet settle.
     std::thread::sleep(SETTLE);
