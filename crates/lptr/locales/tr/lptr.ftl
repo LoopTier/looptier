@@ -4,12 +4,15 @@
 label-point-id = Nokta Kimliği
 label-name = Ad
 label-public-key = Genel anahtar
+label-key-residency = Anahtar konumu
 label-can-control = Kontrol edebilir
 label-can-be-controlled = Kontrol edilebilir
 label-capabilities = Yetenekler
 bool-yes = evet
 bool-no = hayır
 capabilities-none = yok
+residency-software = yazılım
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = hata

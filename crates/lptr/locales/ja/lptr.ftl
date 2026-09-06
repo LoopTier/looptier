@@ -4,12 +4,15 @@
 label-point-id = ポイント ID
 label-name = 名前
 label-public-key = 公開鍵
+label-key-residency = 鍵の常駐先
 label-can-control = 制御可能
 label-can-be-controlled = 制御される
 label-capabilities = 機能
 bool-yes = はい
 bool-no = いいえ
 capabilities-none = なし
+residency-software = ソフトウェア
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = エラー

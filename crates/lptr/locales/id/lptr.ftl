@@ -4,12 +4,15 @@
 label-point-id = ID Titik
 label-name = Nama
 label-public-key = Kunci publik
+label-key-residency = Lokasi kunci
 label-can-control = Dapat mengontrol
 label-can-be-controlled = Dapat dikontrol
 label-capabilities = Kemampuan
 bool-yes = ya
 bool-no = tidak
 capabilities-none = tidak ada
+residency-software = perangkat lunak
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = galat

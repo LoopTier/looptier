@@ -4,12 +4,15 @@
 label-point-id = 节点 ID
 label-name = 名称
 label-public-key = 公钥
+label-key-residency = 密钥常驻类型
 label-can-control = 可控制
 label-can-be-controlled = 可被控制
 label-capabilities = 功能
 bool-yes = 是
 bool-no = 否
 capabilities-none = 无
+residency-software = 软件
+residency-secure-enclave = 安全隔区
 
 # -- Error prefix --
 error-prefix = 错误

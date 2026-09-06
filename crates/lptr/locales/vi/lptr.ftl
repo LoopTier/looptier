@@ -4,12 +4,15 @@
 label-point-id = ID điểm
 label-name = Tên
 label-public-key = Khóa công khai
+label-key-residency = Nơi lưu khóa
 label-can-control = Có thể điều khiển
 label-can-be-controlled = Có thể bị điều khiển
 label-capabilities = Khả năng
 bool-yes = có
 bool-no = không
 capabilities-none = không có
+residency-software = phần mềm
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = lỗi

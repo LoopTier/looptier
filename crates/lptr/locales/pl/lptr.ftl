@@ -4,12 +4,15 @@
 label-point-id = ID punktu
 label-name = Nazwa
 label-public-key = Klucz publiczny
+label-key-residency = Lokalizacja klucza
 label-can-control = Może sterować
 label-can-be-controlled = Można nim sterować
 label-capabilities = Możliwości
 bool-yes = tak
 bool-no = nie
 capabilities-none = brak
+residency-software = oprogramowanie
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = błąd

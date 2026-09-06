@@ -4,12 +4,15 @@
 label-point-id = 포인트 ID
 label-name = 이름
 label-public-key = 공개 키
+label-key-residency = 키 상주 유형
 label-can-control = 제어 가능
 label-can-be-controlled = 제어될 수 있음
 label-capabilities = 기능
 bool-yes = 예
 bool-no = 아니요
 capabilities-none = 없음
+residency-software = 소프트웨어
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = 오류
