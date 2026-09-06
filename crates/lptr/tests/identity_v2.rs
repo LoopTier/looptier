@@ -670,6 +670,11 @@ fn localized() {
 /// error at the end of `cmd_service_run`, after `rt.shutdown_timeout`. The
 /// key material is then the tail of the stream, and the base64 scan of the
 /// service log goes RED.
+///
+/// Falsification of the poll capture: give the row of the request list the
+/// key of the service in `handle_access_requests`, and write that name to
+/// the standard error alone in `print_access_requests`. The scan of the
+/// poll then goes RED, and no other capture of the case holds the name.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn no_key_leak() {
@@ -744,6 +749,10 @@ fn no_key_leak() {
         "the request view of the target".to_string(),
         run.requests_view.clone().into_bytes(),
     ));
+    // Every call of the poll for the inbound request, on both streams.
+    // The driver keeps the raw bytes of each call. The scan then covers a
+    // call that found nothing. It also covers a byte that is not UTF-8.
+    captures.extend(run.request_polls);
 
     let ping = lptr_cmd(proxy_a.dir())
         .env("LC_ALL", "C")

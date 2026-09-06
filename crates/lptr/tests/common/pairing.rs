@@ -140,6 +140,12 @@ pub struct PairingRun {
     pub request_id: String,
     /// The stdout of the `access requests` call that found the request.
     pub requests_view: String,
+    /// The raw output of every `access requests` call of the poll.
+    ///
+    /// Each entry names one stream of one call and holds its bytes. A
+    /// leak scan reads them. A lossy text of the last call alone can drop
+    /// a raw byte. It can also drop a whole earlier call.
+    pub request_polls: Vec<(String, Vec<u8>)>,
 }
 
 /// Drive one pairing from the requester to the target.
@@ -156,7 +162,8 @@ pub fn drive_pairing(
     pick: Pick,
 ) -> PairingRun {
     let mut request = spawn_pair_request(requester, peer, network);
-    let (request_id, requests_view) = match wait_for_request(target, REQUEST_BUDGET) {
+    let poll = wait_for_request(target, REQUEST_BUDGET);
+    let (request_id, requests_view) = match poll.found {
         Some(found) => found,
         None => panic!(
             "the target must show the inbound request inside {REQUEST_BUDGET:?}; \
@@ -225,6 +232,7 @@ pub fn drive_pairing(
         matching_cards,
         request_id,
         requests_view,
+        request_polls: poll.captures,
     }
 }
 
@@ -470,11 +478,25 @@ fn spawn_pair_request(data_dir: &Path, peer: &str, network: Option<&str>) -> Run
     RunningCommand::new(child)
 }
 
+/// The result of the poll for the inbound request on the target.
+struct RequestPoll {
+    /// The request identifier and the view that showed it.
+    ///
+    /// The value is `None` when no call of the poll found a request.
+    found: Option<(String, String)>,
+    /// The raw output of every call, one entry per stream.
+    captures: Vec<(String, Vec<u8>)>,
+}
+
 /// Poll `lptr access requests` on the target until the request appears.
 ///
-/// Returns the request identifier and the view that showed it.
-fn wait_for_request(data_dir: &Path, budget: Duration) -> Option<(String, String)> {
+/// The result keeps the raw output of every call, on both streams. A leak
+/// scan reads those bytes. The parsed view of the call that found the
+/// request serves the request identifier.
+fn wait_for_request(data_dir: &Path, budget: Duration) -> RequestPoll {
     let deadline = Instant::now() + budget;
+    let mut captures: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut call = 0usize;
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_secs(2));
         let output = super::lptr_cmd(data_dir)
@@ -483,12 +505,27 @@ fn wait_for_request(data_dir: &Path, budget: Duration) -> Option<(String, String
             .timeout(Duration::from_secs(20))
             .output()
             .expect("access requests must run");
+        call += 1;
+        captures.push((
+            format!("the output of request poll {call}"),
+            output.stdout.clone(),
+        ));
+        captures.push((
+            format!("the errors of request poll {call}"),
+            output.stderr.clone(),
+        ));
         let view = String::from_utf8_lossy(&output.stdout).into_owned();
         if let Some(id) = view.lines().find_map(request_id_of) {
-            return Some((id, view));
+            return RequestPoll {
+                found: Some((id, view)),
+                captures,
+            };
         }
     }
-    None
+    RequestPoll {
+        found: None,
+        captures,
+    }
 }
 
 /// Return the request identifier at the start of a row.
