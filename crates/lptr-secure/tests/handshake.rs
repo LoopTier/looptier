@@ -237,21 +237,163 @@ where
     Ok(frame.len())
 }
 
+/// The first frames of a dialer and their plaintext length.
+struct FirstFrames {
+    /// The frames in send order.
+    frames: Vec<Vec<u8>>,
+    /// The plaintext bytes that a listener multiplexer takes from them.
+    bytes: usize,
+}
+
+/// Build the first two frames of a dialer.
+///
+/// The dialer opens the first stream and sends one data frame on it. A
+/// pairing-only multiplexer and a paired multiplexer both take this pair,
+/// so one builder serves every intent. The helper multiplexer builds the
+/// frames only; it processes none.
+fn first_frames() -> FirstFrames {
+    let helper = Mux::new(true, false);
+    let open = helper
+        .build_open_stream(1, "pairing")
+        .expect("the open frame must build");
+    let data = helper
+        .build_data_frame(1, b"application frame")
+        .expect("the data frame must build");
+    let bytes = open.len() + data.len();
+    FirstFrames {
+        frames: vec![open, data],
+        bytes,
+    }
+}
+
+/// The listener side of one counted dial.
+struct Listened {
+    /// The plaintext bytes that the multiplexer of the listener took.
+    delivered: usize,
+    /// The result of the listener handshake.
+    result: Result<(), SecureError>,
+}
+
+/// The two ends of one counted dial.
+struct Counted {
+    /// What the listener made of the connection.
+    listened: Listened,
+    /// The result of the dial, after the dialer wrote its first frames.
+    dial: DialResult,
+}
+
 /// Accept one connection and count the plaintext bytes that reach the mux.
 ///
-/// A refused handshake builds no session, so its count stays zero. The
-/// result of the handshake comes back with the count.
+/// The helper builds the session and the multiplexer on every branch. It
+/// counts through the same code in every branch. An admitted dial gives its
+/// own peer and mode. A refused dial gives `peer` and `mode`: the session
+/// that the listener would have built. A refusal ends before the stream
+/// exists, so its multiplexer takes nothing.
+///
+/// The control case `admitted_dial_delivers_bytes` runs this helper with an
+/// admitted dial. A zero count is therefore a fact about the listener, not
+/// a property of the helper.
 async fn accept_and_count(
     stream: DuplexStream,
     configs: ServerConfigs,
-) -> (usize, Result<(), SecureError>) {
-    let (mut stream, outcome) = match accept(stream, &configs).await {
-        Ok(pair) => pair,
-        Err(error) => return (0, Err(error)),
+    peer: DeviceId,
+    mode: SessionMode,
+    frames: usize,
+) -> Listened {
+    let (stream, peer, mode, result) = match accept(stream, &configs).await {
+        Ok((stream, outcome)) => (
+            Some(stream),
+            outcome.peer_device_id().clone(),
+            outcome.mode(),
+            Ok(()),
+        ),
+        Err(error) => (None, peer, mode, Err(error)),
     };
-    let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
-    let delivered = feed_mux(&mut stream, &mut session).await.unwrap_or(0);
-    (delivered, Ok(()))
+
+    let mut session = Session::new(peer, mode, false);
+    let mut delivered = 0usize;
+    if let Some(mut stream) = stream {
+        for _ in 0..frames {
+            match feed_mux(&mut stream, &mut session).await {
+                Ok(count) => delivered += count,
+                Err(_) => break,
+            }
+        }
+    }
+    Listened { delivered, result }
+}
+
+/// Dial with one intent, write the first frames at once, and count.
+///
+/// The dialer writes its frames as soon as [`connect`] returns, before it
+/// waits for the listener. The frames are therefore on the wire while the
+/// listener decides. A listener that admits the peer delivers them to its
+/// multiplexer; a listener that refuses delivers nothing.
+async fn dial_and_count(
+    dialer: &Party,
+    configs: ServerConfigs,
+    policy: ClientPolicy,
+    intent: DialKind,
+) -> Counted {
+    let first = first_frames();
+    let client_cfg =
+        client_config(dialer.signer(), policy).expect("the dialer configuration must build");
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let listen = tokio::spawn(accept_and_count(
+        server_io,
+        configs,
+        dialer.device_id(),
+        SessionMode::from(intent),
+        first.frames.len(),
+    ));
+
+    let mut dial = connect(client_io, client_cfg, intent).await;
+    if let Ok((stream, _)) = dial.as_mut() {
+        for frame in &first.frames {
+            write_frame_best_effort(stream, frame).await;
+        }
+    }
+    let listened = listen.await.expect("the listen task must finish");
+    Counted { listened, dial }
+}
+
+/// Assert that a refused dial delivered no plaintext byte.
+///
+/// The listener refuses inside the handshake, so it builds no stream and
+/// its multiplexer takes nothing. The dialer can finish its own side
+/// first. It then reads the alert in place of an answer.
+async fn assert_refused(counted: Counted, label: &str) {
+    assert_eq!(
+        counted.listened.delivered, 0,
+        "the listener must deliver no plaintext byte to its multiplexer: {label}"
+    );
+    match counted.listened.result {
+        Ok(()) => panic!("the listener must refuse the dial: {label}"),
+        Err(error) => assert!(
+            matches!(error, SecureError::HandshakeFailed { .. }),
+            "the verifier must refuse inside the handshake: {error:?}"
+        ),
+    }
+
+    match counted.dial {
+        Ok((mut stream, _outcome)) => {
+            let error = match read_frame(&mut stream).await {
+                Ok(frame) => panic!(
+                    "the dialer must read the refusal, it read {} bytes",
+                    frame.len()
+                ),
+                Err(error) => error,
+            };
+            assert!(
+                matches!(error, SecureError::PeerRejected),
+                "the alert must map to the peer refusal: {error:?}"
+            );
+        }
+        Err(error) => assert!(
+            matches!(error, SecureError::PeerRejected),
+            "the alert must map to the peer refusal: {error:?}"
+        ),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,68 +590,77 @@ async fn x509_refused() {
 
 /// A pairing dial against a closed gate delivers no plaintext byte.
 ///
-/// Both ends run the real multiplexer. The dialer writes its first frame at
-/// once, before it can know the decision of the listener. The listener has no
-/// session, so its multiplexer never starts. The dialer reads the refusal
-/// instead of a frame.
+/// Both ends run the real multiplexer. The dialer writes its first two
+/// frames as soon as its own side completes, before it can know the
+/// decision of the listener. The listener refuses inside the handshake, so
+/// its multiplexer takes nothing. The dialer reads the alert in place of an
+/// answer.
 ///
 /// Falsification: admit every key on the pairing arm of `verify_client_cert`.
-/// The dial then completes and the refusal assertion goes RED.
+/// The listener then completes the handshake, its multiplexer takes the two
+/// frames, and the zero-byte assertion goes RED.
 #[tokio::test]
 async fn unknown_key_gate_closed() {
     let dialer = Party::new();
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), false);
 
-    let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
-        .expect("the dialer configuration must build");
-    let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let listen = tokio::spawn(accept_and_count(server_io, configs));
+    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    assert_refused(counted, "a pairing dial against a closed gate").await;
+}
 
-    let dial = connect(client_io, client_cfg, DialKind::Pairing).await;
-    let (listener_bytes, listen_result) = listen.await.expect("the listen task must finish");
+/// A paired dial from a key without a record delivers no plaintext byte.
+///
+/// The gate of the listener is open. Only the intent of the dialer keeps it
+/// out. A paired dial needs a record, and the trust store holds none. This
+/// is the second intent of the same rule.
+///
+/// Falsification: admit an `Unknown` key on the paired arm of
+/// `verify_client_cert`. The listener then completes the handshake, its
+/// multiplexer takes the two frames, and the zero-byte assertion goes RED.
+#[tokio::test]
+async fn unknown_key_paired_dial() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let counted = dial_and_count(
+        &dialer,
+        configs,
+        ClientPolicy::Target(listener.device_id()),
+        DialKind::Paired,
+    )
+    .await;
+    assert_refused(counted, "a paired dial from an unknown key").await;
+}
+
+/// An admitted dial delivers every byte of its first frames.
+///
+/// This case proves the counter of the two refusal cases. It runs the same
+/// helper against an open gate. The same counting code then reports the
+/// whole plaintext of the two frames.
+///
+/// Falsification: refuse every key on the pairing arm of
+/// `verify_client_cert`. The listener then refuses the dial, delivers
+/// nothing, and the byte assertion goes RED.
+#[tokio::test]
+async fn admitted_dial_delivers_bytes() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let configs = listener_configs(&listener, Vec::new(), true);
+
+    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+
+    if let Err(error) = counted.listened.result {
+        panic!("the listener must admit the pairing dial: {error:?}");
+    }
     assert_eq!(
-        listener_bytes, 0,
-        "the listener must deliver no plaintext byte to its multiplexer"
+        counted.listened.delivered,
+        first_frames().bytes,
+        "the multiplexer of the listener must take both frames"
     );
-    assert!(
-        listen_result.is_err(),
-        "the listener must refuse the closed gate"
-    );
-
-    // The dialer can finish its own side before the refusal arrives. It then
-    // writes one frame and reads the alert in place of an answer.
-    match dial {
-        Ok((mut stream, outcome)) => {
-            let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), true);
-            let stream_id = session
-                .mux_mut()
-                .open_stream()
-                .expect("the pairing stream must open");
-            let frame = session
-                .mux()
-                .build_data_frame(stream_id, b"application frame")
-                .expect("the frame must build");
-            write_frame_best_effort(&mut stream, &frame).await;
-
-            let error = match feed_mux(&mut stream, &mut session).await {
-                Ok(count) => panic!("the dialer must read the refusal, it read {count} bytes"),
-                Err(error) => error,
-            };
-            assert!(
-                matches!(error, SecureError::PeerRejected),
-                "the alert must map to the peer refusal: {error:?}"
-            );
-            assert_eq!(
-                session.mux().data_stream_count(),
-                1,
-                "the dialer must receive no frame of the peer"
-            );
-        }
-        Err(error) => assert!(
-            matches!(error, SecureError::PeerRejected),
-            "the alert must map to the peer refusal: {error:?}"
-        ),
+    if let Err(error) = counted.dial {
+        panic!("the dial must complete: {error:?}");
     }
 }
 
@@ -531,7 +682,13 @@ async fn target_mismatch() {
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(other.device_id()))
         .expect("the dialer configuration must build");
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let listen = tokio::spawn(accept_and_count(server_io, configs));
+    let listen = tokio::spawn(accept_and_count(
+        server_io,
+        configs,
+        dialer.device_id(),
+        SessionMode::Paired,
+        1,
+    ));
 
     let dial_error = dial_error_of(
         connect(client_io, client_cfg, DialKind::Paired).await,
@@ -542,13 +699,13 @@ async fn target_mismatch() {
         "the dialer must name the binding failure: {dial_error:?}"
     );
 
-    let (listener_bytes, listen_result) = listen.await.expect("the listen task must finish");
+    let listened = listen.await.expect("the listen task must finish");
     assert_eq!(
-        listener_bytes, 0,
+        listened.delivered, 0,
         "the listener must receive no application byte"
     );
     assert!(
-        listen_result.is_err(),
+        listened.result.is_err(),
         "the listener must see the closed connection"
     );
 }
