@@ -12,6 +12,7 @@
 use std::sync::Arc;
 
 use lptr_identity::DeviceSigner;
+use lptr_proto::DialKind;
 use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
 use rustls::pki_types::ServerName;
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
@@ -91,21 +92,34 @@ pub fn client_config(
     Ok(Arc::new(config))
 }
 
-/// Build the TLS configuration of the listener.
+/// Build the TLS configuration of the listener for one dial intent.
 ///
-/// The listener requires a client key. It checks that key against the trust
-/// store and the pairing gate. It presents its own raw public key only to a
-/// dialer that offers [`ALPN_V2`].
+/// The listener requires a client key. The verifier of `intent` checks that
+/// key: a paired dial needs a record in the trust store, and a pairing dial
+/// needs an open pairing gate. The listener presents its own raw public key
+/// only to a dialer that offers [`ALPN_V2`].
 pub fn server_config(
     signer: Arc<dyn DeviceSigner>,
     trust: Arc<dyn TrustLookup>,
     gate: Arc<dyn PairingGate>,
+    intent: DialKind,
 ) -> Result<Arc<ServerConfig>, SecureError> {
-    let key = certified_key(signer);
+    server_config_with_key(certified_key(signer), trust, gate, intent)
+}
+
+/// Build the listener configuration of one intent over a ready key.
+///
+/// [`ServerConfigs`] builds one key and passes it to both intents.
+fn server_config_with_key(
+    key: Arc<CertifiedKey>,
+    trust: Arc<dyn TrustLookup>,
+    gate: Arc<dyn PairingGate>,
+    intent: DialKind,
+) -> Result<Arc<ServerConfig>, SecureError> {
     let mut config = ServerConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(&[&TLS13])
         .map_err(config_error)?
-        .with_client_cert_verifier(PeerVerifier::server(trust, gate))
+        .with_client_cert_verifier(PeerVerifier::server(intent, trust, gate))
         .with_cert_resolver(Arc::new(AlpnGatedResolver::new(key)));
 
     config.alpn_protocols = vec![ALPN_V2.to_vec()];
@@ -114,6 +128,48 @@ pub fn server_config(
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
     Ok(Arc::new(config))
+}
+
+/// The listener configurations of one service, one for each dial intent.
+///
+/// The service builds this value once at start. The listener reads the dial
+/// intent from the preamble and selects the configuration of that intent.
+/// Both configurations share the crypto provider and the raw public key of
+/// the service. Only the peer policy differs.
+#[derive(Debug)]
+pub struct ServerConfigs {
+    /// The configuration of a paired dial.
+    paired: Arc<ServerConfig>,
+    /// The configuration of a pairing dial.
+    pairing: Arc<ServerConfig>,
+}
+
+impl ServerConfigs {
+    /// Build both listener configurations from one identity and one policy.
+    pub fn new(
+        signer: Arc<dyn DeviceSigner>,
+        trust: Arc<dyn TrustLookup>,
+        gate: Arc<dyn PairingGate>,
+    ) -> Result<Self, SecureError> {
+        let key = certified_key(signer);
+        Ok(Self {
+            paired: server_config_with_key(
+                Arc::clone(&key),
+                Arc::clone(&trust),
+                Arc::clone(&gate),
+                DialKind::Paired,
+            )?,
+            pairing: server_config_with_key(key, trust, gate, DialKind::Pairing)?,
+        })
+    }
+
+    /// Return the configuration that serves the given dial intent.
+    pub fn of(&self, intent: DialKind) -> Arc<ServerConfig> {
+        match intent {
+            DialKind::Paired => Arc::clone(&self.paired),
+            DialKind::Pairing => Arc::clone(&self.pairing),
+        }
+    }
 }
 
 /// Turn a `rustls` builder failure into a channel error.
@@ -209,11 +265,37 @@ mod tests {
     #[test]
     fn server_config_rules() {
         let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
-        let config = server_config(signer, Arc::new(EmptyTrust), Arc::new(ClosedGate))
-            .expect("the configuration must build");
+        let config = server_config(
+            signer,
+            Arc::new(EmptyTrust),
+            Arc::new(ClosedGate),
+            DialKind::Paired,
+        )
+        .expect("the configuration must build");
 
         assert_eq!(config.alpn_protocols, vec![ALPN_V2.to_vec()]);
         assert_eq!(config.send_tls13_tickets, 0, "no ticket may leave");
         assert_eq!(config.max_early_data_size, 0, "early data must be off");
+    }
+
+    /// The service holds one configuration for each dial intent.
+    ///
+    /// Both configurations carry the fixed rules, and they are two values.
+    #[test]
+    fn server_configs_hold_one_per_intent() {
+        let signer = Arc::new(SoftwareSigner::generate().expect("generate must succeed"));
+        let configs = ServerConfigs::new(signer, Arc::new(EmptyTrust), Arc::new(ClosedGate))
+            .expect("both configurations must build");
+
+        let paired = configs.of(DialKind::Paired);
+        let pairing = configs.of(DialKind::Pairing);
+        assert!(
+            !Arc::ptr_eq(&paired, &pairing),
+            "each intent must have its own configuration"
+        );
+        for config in [&paired, &pairing] {
+            assert_eq!(config.alpn_protocols, vec![ALPN_V2.to_vec()]);
+            assert_eq!(config.send_tls13_tickets, 0, "no ticket may leave");
+        }
     }
 }

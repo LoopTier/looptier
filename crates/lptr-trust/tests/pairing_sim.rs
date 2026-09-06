@@ -3,7 +3,7 @@
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
-    ClientPolicy, HandshakeOutcome, PairingGate, SessionMode, TrustLookup, TrustState,
+    ClientPolicy, DialKind, HandshakeOutcome, PairingGate, SessionMode, TrustLookup, TrustState,
 };
 use lptr_trust::pairing::PairingManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
@@ -87,17 +87,16 @@ async fn pairing_link(requester: &Device, target: &Device) -> PairingLink {
     let listen = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
         let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
-        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
-            .expect("the listener configuration must build");
-        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
+        let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
+            .expect("the listener configurations must build");
+        lptr_secure::accept(server_io, &configs).await
     });
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (dial_stream, dial_outcome) =
-        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
-            .await
-            .expect("the dial must complete");
+    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+        .await
+        .expect("the dial must complete");
     let (listen_stream, listen_outcome) = listen
         .await
         .expect("the listen task must finish")
@@ -946,15 +945,15 @@ async fn spoofed_target_id_aborts() {
     let resp_task = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
         let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
-        let config = lptr_secure::server_config(signer_c, Arc::clone(&trust), Arc::clone(&gate))
-            .expect("the listener configuration must build");
-        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
+        let configs = lptr_secure::ServerConfigs::new(signer_c, trust, gate)
+            .expect("the listener configurations must build");
+        lptr_secure::accept(server_io, &configs).await
     });
 
     // The dial policy pins the key of the real target.
     let config = lptr_secure::client_config(device_a.signer(), ClientPolicy::Target(id_b.clone()))
         .expect("the dialer configuration must build");
-    let init_result = lptr_secure::connect(client_io, config, SessionMode::PairingOnly).await;
+    let init_result = lptr_secure::connect(client_io, config, DialKind::Pairing).await;
     assert!(
         matches!(
             init_result,
@@ -2653,28 +2652,29 @@ async fn requester_write_failure_prevents_ack() {
     assert!(!a_has_trust, "requester trust store must be empty");
 }
 
-/// A trust store that answers `Unknown` after a delay.
+/// A pairing gate that stays closed and answers after a delay.
 ///
-/// The lookup runs inside the handshake of the listener. The delay moves
+/// The gate answers inside the handshake of the listener. The delay moves
 /// the refusal behind the moment the dialer finishes its own handshake.
 /// The call blocks its thread, so the test needs more than one worker.
-struct SlowTrust {
-    /// How long the lookup takes.
+struct SlowGate {
+    /// How long the gate takes.
     delay: std::time::Duration,
 }
 
-impl TrustLookup for SlowTrust {
-    fn lookup(&self, _spki_der: &[u8]) -> TrustState {
+impl PairingGate for SlowGate {
+    fn may_pair_now(&self) -> bool {
         std::thread::sleep(self.delay);
-        TrustState::Unknown
+        false
     }
 }
 
 /// Run the initiator against a target that refuses the dial.
 ///
-/// The target keeps its pairing gate closed, so it refuses every key. Its
-/// trust lookup waits `delay`, which moves the alert behind any fixed
-/// window of the dialer. The function returns the error of the initiator.
+/// The target keeps its pairing gate closed, so it refuses every pairing
+/// dial. The gate answers after `delay`, which moves the alert behind any
+/// fixed window of the dialer. The function returns the error of the
+/// initiator.
 async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustError {
     let requester = make_device();
     let target = make_device();
@@ -2682,21 +2682,18 @@ async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustEr
 
     let signer = target.signer();
     let listen = tokio::spawn(async move {
-        let trust: Arc<dyn TrustLookup> = Arc::new(SlowTrust { delay });
-        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(false));
-        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
-            .expect("the listener configuration must build");
-        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref())
-            .await
-            .is_err()
+        let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
+        let gate: Arc<dyn PairingGate> = Arc::new(SlowGate { delay });
+        let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
+            .expect("the listener configurations must build");
+        lptr_secure::accept(server_io, &configs).await.is_err()
     });
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (mut dial_stream, outcome) =
-        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
-            .await
-            .expect("the dial must complete");
+    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+        .await
+        .expect("the dial must complete");
 
     let (mgr, _ts, _tmp) = make_manager(&requester.id);
     let result = wire::run_initiator(
@@ -2774,9 +2771,9 @@ async fn an_admitted_close_is_no_pairing_refusal() {
     let listen = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
         let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
-        let config = lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate))
-            .expect("the listener configuration must build");
-        let admitted = lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await;
+        let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
+            .expect("the listener configurations must build");
+        let admitted = lptr_secure::accept(server_io, &configs).await;
         assert!(admitted.is_ok(), "the target must admit the dialer");
         // Close the connection with no alert and no frame.
         drop(admitted);
@@ -2784,10 +2781,9 @@ async fn an_admitted_close_is_no_pairing_refusal() {
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (mut dial_stream, outcome) =
-        lptr_secure::connect(client_io, config, SessionMode::PairingOnly)
-            .await
-            .expect("the dial must complete");
+    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+        .await
+        .expect("the dial must complete");
     listen.await.expect("the listen task must finish");
 
     let (mgr, _ts, _tmp) = make_manager(&requester.id);

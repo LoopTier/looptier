@@ -8,6 +8,10 @@
 //! The inner frame protocol runs on the TLS byte stream. A frame is a
 //! length prefix, an inner header, and a body. The TLS record layer carries
 //! the encryption, the replay protection, and the key updates.
+//!
+//! The dialer declares its intent in the preamble: a pairing dial or a paired
+//! dial. The listener holds one configuration for each intent and selects one
+//! before any TLS byte.
 
 pub mod config;
 pub mod handshake;
@@ -15,18 +19,22 @@ pub mod mux;
 pub mod provider;
 pub mod session;
 pub mod signer_key;
+#[cfg(test)]
+mod test_log;
 pub mod verifier;
 
 pub use config::{
-    ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, client_config, require_alpn_v2, server_config,
-    server_name,
+    ALPN_V2, AlpnGatedResolver, SERVER_NAME_LABEL, ServerConfigs, client_config, require_alpn_v2,
+    server_config, server_name,
 };
 pub use handshake::{HandshakeOutcome, accept, connect};
+/// The dial intent of the preamble. The listener selects its policy by it.
+pub use lptr_proto::DialKind;
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
 pub use verifier::{
     ClientPolicy, PairingGate, PeerVerifier, RefusalReason, SessionMode, TrustLookup, TrustState,
-    admit_session, decide_session_mode, is_p256_spki,
+    is_p256_spki,
 };
 
 // ---------------------------------------------------------------------------

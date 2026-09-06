@@ -464,12 +464,9 @@ pub struct Daemon {
     overlay_semaphore: Arc<tokio::sync::Semaphore>,
     /// The listen port for inbound connections.
     listen_port: Arc<Mutex<u16>>,
-    /// The TLS configuration of the listener (set after service start).
-    server_config: Arc<Mutex<Option<Arc<rustls::ServerConfig>>>>,
-    /// The trust lookup of the listener (set after service start).
-    trust_lookup: Arc<Mutex<Option<Arc<dyn lptr_secure::TrustLookup>>>>,
-    /// The pairing gate of the listener (set after service start).
-    pairing_gate: Arc<Mutex<Option<Arc<dyn lptr_secure::PairingGate>>>>,
+    /// The TLS configurations of the listener, one for each dial intent
+    /// (set after service start).
+    server_configs: Arc<Mutex<Option<Arc<lptr_secure::ServerConfigs>>>>,
     /// The time the service started.
     started_at: Instant,
     /// Whether discovery advertising is active.
@@ -599,9 +596,7 @@ impl Daemon {
                 lptr_transport::PRE_HANDSHAKE_CAP,
             )),
             listen_port: Arc::new(Mutex::new(0)),
-            server_config: Arc::new(Mutex::new(None)),
-            trust_lookup: Arc::new(Mutex::new(None)),
-            pairing_gate: Arc::new(Mutex::new(None)),
+            server_configs: Arc::new(Mutex::new(None)),
             started_at: Instant::now(),
             advertising: Arc::new(Mutex::new(false)),
             dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
@@ -656,9 +651,7 @@ impl Daemon {
                         lptr_transport::PRE_HANDSHAKE_CAP,
                     )),
                     listen_port: Arc::new(Mutex::new(0)),
-                    server_config: Arc::new(Mutex::new(None)),
-                    trust_lookup: Arc::new(Mutex::new(None)),
-                    pairing_gate: Arc::new(Mutex::new(None)),
+                    server_configs: Arc::new(Mutex::new(None)),
                     started_at: Instant::now(),
                     advertising: Arc::new(Mutex::new(false)),
                     dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
@@ -744,27 +737,15 @@ impl Daemon {
 
     /// Set the handshake materials for the accept loops.
     ///
-    /// Call once from `cmd_service_run` after the identity, the trust
-    /// lookup, and the pairing gate are ready. The overlay accept loops use
-    /// the same materials as the Local listener.
-    pub fn set_handshake_materials(
-        &self,
-        port: u16,
-        server_config: Arc<rustls::ServerConfig>,
-        trust: Arc<dyn lptr_secure::TrustLookup>,
-        gate: Arc<dyn lptr_secure::PairingGate>,
-    ) {
+    /// Call once from `cmd_service_run` after the two listener
+    /// configurations are ready. The overlay accept loops use the same
+    /// materials as the Local listener.
+    pub fn set_handshake_materials(&self, port: u16, configs: Arc<lptr_secure::ServerConfigs>) {
         if let Ok(mut p) = self.listen_port.lock() {
             *p = port;
         }
-        if let Ok(mut c) = self.server_config.lock() {
-            *c = Some(server_config);
-        }
-        if let Ok(mut t) = self.trust_lookup.lock() {
-            *t = Some(trust);
-        }
-        if let Ok(mut g) = self.pairing_gate.lock() {
-            *g = Some(gate);
+        if let Ok(mut c) = self.server_configs.lock() {
+            *c = Some(configs);
         }
     }
 
@@ -798,9 +779,7 @@ impl Daemon {
         // its own virtual IP, so the port does not conflict with the LAN
         // listener even when both run on the same machine.
         let port = lptr_transport::DEFAULT_PORT;
-        let config = self.server_config.lock().ok().and_then(|c| c.clone())?;
-        let trust = self.trust_lookup.lock().ok().and_then(|t| t.clone())?;
-        let gate = self.pairing_gate.lock().ok().and_then(|g| g.clone())?;
+        let configs = self.server_configs.lock().ok().and_then(|c| c.clone())?;
         let display_name = self.identity.display_name().to_string();
 
         let sem = Arc::clone(&self.overlay_semaphore);
@@ -826,9 +805,7 @@ impl Daemon {
                     Err(_) => continue, // Cap reached; drop connection.
                 };
                 // Feed the connection into the inbound handler.
-                let config = Arc::clone(&config);
-                let trust = Arc::clone(&trust);
-                let gate = Arc::clone(&gate);
+                let configs = Arc::clone(&configs);
                 let sessions = Arc::clone(daemon.sessions());
                 let session_channels = Arc::clone(daemon.session_channels());
                 let trust_store = Arc::clone(daemon.trust_store());
@@ -838,8 +815,8 @@ impl Daemon {
                 let inbound_profile = overlay_profile_id.clone();
 
                 tokio::spawn(async move {
-                    let result =
-                        lptr_secure::accept(conn, config, trust.as_ref(), gate.as_ref()).await;
+                    // The preamble of the dialer selects the policy.
+                    let result = lptr_secure::accept(conn, configs.as_ref()).await;
 
                     // Release the pre-handshake permit now that the
                     // handshake resolved. The established session must
@@ -1978,7 +1955,7 @@ pub async fn dial_peer_by_id(
     // The listener checks our key after we finished our own handshake.
     // This call therefore returns before the listener decides. The session
     // task classifies the refusal on the first read or write.
-    let (stream, _outcome) = lptr_secure::connect(stream, config, lptr_secure::SessionMode::Paired)
+    let (stream, _outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Paired)
         .await
         .map_err(dial_secure_error)?;
 

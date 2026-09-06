@@ -18,19 +18,53 @@ pub const PROTOCOL_VERSION: u8 = 2;
 /// Total preamble length in bytes.
 pub const PREAMBLE_LEN: usize = 8;
 
+/// What the dialer asks the listener for.
+///
+/// The kind byte of the preamble carries this value. The listener reads it
+/// before any TLS byte and selects the peer policy of that intent. The two
+/// values keep the numbers of version 1.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DialKind {
+    /// The dialer asks for a pairing. The pairing gate decides.
+    Pairing = 1,
+    /// The dialer asks for a session with a paired peer. The trust store
+    /// decides.
+    Paired = 2,
+}
+
+impl DialKind {
+    /// The wire byte of this dial intent.
+    pub fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Parse a wire byte into a dial intent.
+    ///
+    /// Every other byte gives [`ProtoError::UnknownDialKind`]. The listener
+    /// then closes the connection before any TLS byte.
+    pub fn from_u8(b: u8) -> Result<Self, ProtoError> {
+        match b {
+            1 => Ok(Self::Pairing),
+            2 => Ok(Self::Paired),
+            _ => Err(ProtoError::UnknownDialKind { found: b }),
+        }
+    }
+}
+
 /// Build the 8-byte preamble of the version 2 channel.
 ///
-/// Layout: `"LPTR" (4 bytes) | version (1) | reserved (3, zeroed)`. The
-/// handshake kind of version 1 is gone. The TLS handshake that follows the
-/// preamble carries the version in the application protocol name.
-pub fn build_preamble() -> [u8; PREAMBLE_LEN] {
+/// Layout: `"LPTR" (4 bytes) | version (1) | dial intent (1) | reserved (2,
+/// zeroed)`. The TLS handshake that follows the preamble carries the version
+/// in the application protocol name.
+pub fn build_preamble(kind: DialKind) -> [u8; PREAMBLE_LEN] {
     [
         MAGIC[0],
         MAGIC[1],
         MAGIC[2],
         MAGIC[3],
         PROTOCOL_VERSION,
-        0x00,
+        kind.as_u8(),
         0x00,
         0x00,
     ]
@@ -38,20 +72,21 @@ pub fn build_preamble() -> [u8; PREAMBLE_LEN] {
 
 /// Parse and validate an 8-byte preamble.
 ///
-/// Returns an error when the magic, the version, or the reserved bytes are
-/// wrong. The listener closes the connection before any TLS byte on an
-/// error.
-pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<(), ProtoError> {
+/// Returns the dial intent of the connection. Returns an error when the
+/// magic, the version, the kind byte, or the reserved bytes are wrong. The
+/// listener closes the connection before any TLS byte on an error.
+pub fn parse_preamble(buf: &[u8; PREAMBLE_LEN]) -> Result<DialKind, ProtoError> {
     if buf[0..4] != MAGIC {
         return Err(ProtoError::BadMagic);
     }
     if buf[4] != PROTOCOL_VERSION {
         return Err(ProtoError::UnsupportedVersion { found: buf[4] });
     }
-    if buf[5] != 0 || buf[6] != 0 || buf[7] != 0 {
+    let kind = DialKind::from_u8(buf[5])?;
+    if buf[6] != 0 || buf[7] != 0 {
         return Err(ProtoError::NonZeroReserved);
     }
-    Ok(())
+    Ok(kind)
 }
 
 // ---------------------------------------------------------------------------
@@ -232,6 +267,13 @@ pub enum ProtoError {
         found: u8,
     },
 
+    /// The kind byte of the preamble names no dial intent.
+    #[error("unknown dial intent {found}")]
+    UnknownDialKind {
+        /// The received kind byte.
+        found: u8,
+    },
+
     /// The reserved bytes in the preamble are not zero.
     #[error("non-zero reserved bytes in preamble")]
     NonZeroReserved,
@@ -263,18 +305,62 @@ mod tests {
 
     // -- Preamble tests --
 
-    /// The version 2 preamble round-trips through build and parse.
+    /// Both dial intents round-trip through build and parse.
+    ///
+    /// Falsification: write `0x00` in place of the kind byte in
+    /// `build_preamble`. Both parse calls then fail, and the test goes RED.
     #[test]
     fn v2_roundtrip() {
-        let buf = build_preamble();
-        assert_eq!(buf, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x00, 0x00, 0x00]);
-        parse_preamble(&buf).expect("the version 2 preamble must parse");
+        let pairing = build_preamble(DialKind::Pairing);
+        assert_eq!(pairing, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x01, 0x00, 0x00]);
+        assert_eq!(
+            parse_preamble(&pairing).expect("the pairing preamble must parse"),
+            DialKind::Pairing
+        );
+
+        let paired = build_preamble(DialKind::Paired);
+        assert_eq!(paired, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x02, 0x00, 0x00]);
+        assert_eq!(
+            parse_preamble(&paired).expect("the paired preamble must parse"),
+            DialKind::Paired
+        );
+    }
+
+    /// The kind byte carries the wire numbers of the two intents.
+    #[test]
+    fn dial_kind_wire_values() {
+        assert_eq!(DialKind::Pairing.as_u8(), 1);
+        assert_eq!(DialKind::Paired.as_u8(), 2);
+        assert_eq!(
+            DialKind::from_u8(1).expect("kind 1 must parse"),
+            DialKind::Pairing
+        );
+        assert_eq!(
+            DialKind::from_u8(2).expect("kind 2 must parse"),
+            DialKind::Paired
+        );
+    }
+
+    /// A kind byte that names no intent is rejected.
+    ///
+    /// Falsification: return `Ok(Self::Paired)` for every byte in
+    /// `DialKind::from_u8`. The two matches then go RED.
+    #[test]
+    fn preamble_unknown_dial_kind() {
+        for found in [0u8, 3, 0xFF] {
+            let mut buf = build_preamble(DialKind::Paired);
+            buf[5] = found;
+            match parse_preamble(&buf) {
+                Err(ProtoError::UnknownDialKind { found: got }) => assert_eq!(got, found),
+                other => panic!("expected UnknownDialKind for {found}, got {other:?}"),
+            }
+        }
     }
 
     /// Bad magic is rejected.
     #[test]
     fn preamble_bad_magic() {
-        let mut buf = build_preamble();
+        let mut buf = build_preamble(DialKind::Paired);
         buf[0] = 0xFF;
         assert!(matches!(parse_preamble(&buf), Err(ProtoError::BadMagic)));
     }
@@ -285,7 +371,7 @@ mod tests {
     /// version 2.
     #[test]
     fn preamble_version_one_rejected() {
-        let mut buf = build_preamble();
+        let mut buf = build_preamble(DialKind::Paired);
         buf[4] = 1;
         match parse_preamble(&buf) {
             Err(ProtoError::UnsupportedVersion { found }) => {
@@ -298,7 +384,7 @@ mod tests {
     /// Any other version is rejected with the version number.
     #[test]
     fn preamble_wrong_version() {
-        let mut buf = build_preamble();
+        let mut buf = build_preamble(DialKind::Paired);
         buf[4] = 99;
         match parse_preamble(&buf) {
             Err(ProtoError::UnsupportedVersion { found }) => {
@@ -308,11 +394,11 @@ mod tests {
         }
     }
 
-    /// A non-zero byte in any of the three reserved bytes is rejected.
+    /// A non-zero byte in either reserved byte is rejected.
     #[test]
     fn preamble_nonzero_reserved() {
-        for index in 5..8 {
-            let mut buf = build_preamble();
+        for index in 6..8 {
+            let mut buf = build_preamble(DialKind::Paired);
             buf[index] = 1;
             assert!(
                 matches!(parse_preamble(&buf), Err(ProtoError::NonZeroReserved)),

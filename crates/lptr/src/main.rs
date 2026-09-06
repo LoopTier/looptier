@@ -586,12 +586,12 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     let trust_lookup: Arc<dyn lptr_secure::TrustLookup> = Arc::new(
         lptr_daemon::TrustPeerLookup::new(Arc::clone(daemon.trust_store())),
     );
-    let server_config = lptr_secure::server_config(
-        daemon.identity().signer(),
-        Arc::clone(&trust_lookup),
-        Arc::clone(&gate),
-    )
-    .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+    // One configuration for each dial intent. The listener reads the intent
+    // from the preamble and selects one of the two.
+    let server_configs = Arc::new(
+        lptr_secure::ServerConfigs::new(daemon.identity().signer(), trust_lookup, gate)
+            .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?,
+    );
 
     // Service log lines are English operator diagnostics, not catalog
     // output. Use plain format strings.
@@ -614,12 +614,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
         // Store the handshake materials so the overlay accept loops
         // started by `network add` can use them.
-        daemon.set_handshake_materials(
-            port,
-            Arc::clone(&server_config),
-            Arc::clone(&trust_lookup),
-            Arc::clone(&gate),
-        );
+        daemon.set_handshake_materials(port, Arc::clone(&server_configs));
 
         use tokio::signal::unix::{SignalKind, signal};
         let mut sigterm =
@@ -696,9 +691,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                 result = listener.accept() => {
                     match result {
                         Ok((stream, _addr, guard)) => {
-                            let config = Arc::clone(&server_config);
-                            let trust_lookup = Arc::clone(&trust_lookup);
-                            let gate = Arc::clone(&gate);
+                            let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
                             let mgr = Arc::clone(daemon.pairing_manager());
                             let sessions = Arc::clone(daemon.sessions());
@@ -708,12 +701,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             let svc_name = display_name.clone();
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
-                                let result = lptr_secure::accept(
-                                    stream,
-                                    config,
-                                    trust_lookup.as_ref(),
-                                    gate.as_ref(),
-                                ).await;
+                                // The preamble of the dialer selects the
+                                // policy of this connection.
+                                let result =
+                                    lptr_secure::accept(stream, configs.as_ref()).await;
 
                                 let (mut stream, outcome) = match result {
                                     Ok(pair) => pair,

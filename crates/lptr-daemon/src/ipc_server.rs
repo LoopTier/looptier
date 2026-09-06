@@ -734,7 +734,7 @@ async fn handle_pair_request_flow(
         let (mut overlay_stream, outcome) = match lptr_secure::connect(
             overlay_stream,
             config,
-            lptr_secure::SessionMode::PairingOnly,
+            lptr_secure::DialKind::Pairing,
         )
         .await
         {
@@ -1048,8 +1048,7 @@ async fn handle_pair_request_flow(
         }
     };
     let (mut tcp_stream, outcome) =
-        match lptr_secure::connect(tcp_stream, config, lptr_secure::SessionMode::PairingOnly).await
-        {
+        match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Pairing).await {
             Ok(pair) => pair,
             Err(e) => {
                 // The shared mapper of every dial path names the failure.

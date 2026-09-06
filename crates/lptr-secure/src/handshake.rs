@@ -4,22 +4,22 @@
 //! handshake follows it. Both ends present a raw public key, so the Device ID
 //! of the peer comes from the certificate message of the handshake.
 //!
-//! The listener reads the preamble first. A wrong magic or a wrong version
-//! closes the connection before any TLS byte.
+//! The listener reads the preamble first. A wrong magic, a wrong version, or
+//! a kind byte that names no dial intent closes the connection before any TLS
+//! byte. The kind byte carries the intent of the dialer, and the listener
+//! selects the peer policy of that intent.
 
 use std::sync::Arc;
 
 use lptr_identity::{DeviceId, SpkiDer};
-use lptr_proto::{PREAMBLE_LEN, build_preamble, parse_preamble};
-use rustls::{AlertDescription, CertificateError, ClientConfig, ServerConfig};
+use lptr_proto::{DialKind, PREAMBLE_LEN, build_preamble, parse_preamble};
+use rustls::{AlertDescription, CertificateError, ClientConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::{Duration, Instant, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 
-use crate::config::{require_alpn_v2, server_name};
-use crate::verifier::{
-    PairingGate, RefusalReason, SessionMode, TrustLookup, admit_session, is_p256_spki,
-};
+use crate::config::{ServerConfigs, require_alpn_v2, server_name};
+use crate::verifier::{RefusalReason, SessionMode, is_p256_spki};
 use crate::{HANDSHAKE_TIMEOUT_SECS, SecureError};
 
 /// The exporter label of the pairing symbols.
@@ -105,15 +105,16 @@ impl std::fmt::Debug for HandshakeOutcome {
 /// Dial a peer: send the preamble, then run the TLS handshake.
 ///
 /// `config` carries the policy of this dial: a target Device ID or the learn
-/// policy of an overlay pairing. `mode` says what the session may carry. A
-/// pairing-only dial exports the pairing material.
+/// policy of an overlay pairing. `intent` says what the dialer asks for. The
+/// preamble carries it to the listener, and it sets the mode of the session.
+/// A pairing dial exports the pairing material.
 ///
 /// The whole call runs under the handshake deadline, counted from the write
 /// of the preamble.
 pub async fn connect<S>(
     stream: S,
     config: Arc<ClientConfig>,
-    mode: SessionMode,
+    intent: DialKind,
 ) -> Result<(client::TlsStream<S>, HandshakeOutcome), SecureError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -121,7 +122,7 @@ where
     let deadline = Instant::now() + Duration::from_secs(HANDSHAKE_TIMEOUT_SECS);
     let mut stream = stream;
 
-    let preamble = build_preamble();
+    let preamble = build_preamble(intent);
     timeout_at(deadline, async {
         stream.write_all(&preamble).await?;
         stream.flush().await
@@ -143,15 +144,12 @@ where
     // The listener must select the application protocol of version 2.
     require_alpn_v2(connection)?;
     let peer_spki = peer_key(connection.peer_certificates())?;
-    let sas_material = match mode {
-        SessionMode::PairingOnly => Some(export_sas(connection)?),
-        SessionMode::Paired => None,
-    };
+    let sas_material = sas_material_of(intent, connection)?;
 
     let outcome = HandshakeOutcome {
         peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
         peer_spki,
-        mode,
+        mode: SessionMode::from(intent),
         sas_material,
     };
     Ok((tls, outcome))
@@ -159,15 +157,15 @@ where
 
 /// Accept a connection: read the preamble, then run the TLS handshake.
 ///
-/// The listener reads the 8 preamble bytes first. A wrong magic or a wrong
-/// version ends the call before any TLS byte. After the handshake one trust
-/// lookup decides the session mode. A refusal closes the connection and
-/// carries the log reason.
+/// The listener reads the 8 preamble bytes first. A wrong magic, a wrong
+/// version, or a kind byte that names no dial intent ends the call before any
+/// TLS byte. The kind byte selects the listener configuration of that intent,
+/// and its verifier decides. The mode of the session is the intent, so no
+/// lookup follows the handshake. A refusal closes the connection and carries
+/// the log reason.
 pub async fn accept<S>(
     stream: S,
-    config: Arc<ServerConfig>,
-    trust: &dyn TrustLookup,
-    gate: &dyn PairingGate,
+    configs: &ServerConfigs,
 ) -> Result<(server::TlsStream<S>, HandshakeOutcome), SecureError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -183,18 +181,9 @@ where
             context: "read preamble".to_string(),
             source: e,
         })?;
-    if let Err(error) = parse_preamble(&buf) {
-        // A version 1 dialer meets a version 2 listener. The listener names
-        // the reason and sends no TLS byte.
-        if matches!(error, lptr_proto::ProtoError::UnsupportedVersion { .. }) {
-            return Err(SecureError::PeerRefused {
-                reason: RefusalReason::ProtocolV2Required,
-            });
-        }
-        return Err(SecureError::Proto(error));
-    }
+    let intent = parse_preamble(&buf).map_err(preamble_failure)?;
 
-    let acceptor = TlsAcceptor::from(config);
+    let acceptor = TlsAcceptor::from(configs.of(intent));
     let tls = timeout_at(deadline, acceptor.accept(stream))
         .await
         .map_err(|_| deadline_error())?
@@ -204,20 +193,46 @@ where
 
     let (_, connection) = tls.get_ref();
     let peer_spki = peer_key(connection.peer_certificates())?;
-    let mode = admit_session(peer_spki.as_bytes(), trust, gate)
-        .map_err(|reason| SecureError::PeerRefused { reason })?;
-    let sas_material = match mode {
-        SessionMode::PairingOnly => Some(export_sas(connection)?),
-        SessionMode::Paired => None,
-    };
+    let sas_material = sas_material_of(intent, connection)?;
 
     let outcome = HandshakeOutcome {
         peer_device_id: DeviceId::from_spki(peer_spki.as_bytes()),
         peer_spki,
-        mode,
+        mode: SessionMode::from(intent),
         sas_material,
     };
     Ok((tls, outcome))
+}
+
+/// Map a preamble that the listener refuses.
+///
+/// A version 1 dialer and a kind byte that names no intent each get their own
+/// log reason. Both close the connection before any TLS byte. Every other
+/// fault keeps the protocol error.
+fn preamble_failure(error: lptr_proto::ProtoError) -> SecureError {
+    match error {
+        lptr_proto::ProtoError::UnsupportedVersion { .. } => SecureError::PeerRefused {
+            reason: RefusalReason::ProtocolV2Required,
+        },
+        lptr_proto::ProtoError::UnknownDialKind { .. } => SecureError::PeerRefused {
+            reason: RefusalReason::BadDialKind,
+        },
+        other => SecureError::Proto(other),
+    }
+}
+
+/// Export the pairing material of a pairing dial.
+///
+/// A paired dial needs no symbols, so it exports nothing. Both ends run this
+/// rule on the same intent, so both hold the same value.
+fn sas_material_of<T>(
+    intent: DialKind,
+    connection: &rustls::ConnectionCommon<T>,
+) -> Result<Option<[u8; SAS_MATERIAL_LEN]>, SecureError> {
+    match intent {
+        DialKind::Pairing => Ok(Some(export_sas(connection)?)),
+        DialKind::Paired => Ok(None),
+    }
 }
 
 /// Read the raw public key of the peer from the certificate message.
@@ -311,7 +326,8 @@ mod tests {
 
     use super::*;
     use crate::config::{client_config, server_config};
-    use crate::verifier::{ClientPolicy, TrustState};
+    use crate::test_log::{CaptureSubscriber, captured, lines};
+    use crate::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
 
     /// The buffer size of the in-memory connection.
     const DUPLEX_SIZE: usize = 64 * 1024;
@@ -363,6 +379,19 @@ mod tests {
         }
     }
 
+    /// Build both listener configurations of one end.
+    ///
+    /// The listener admits the keys of `known` on a paired dial. It answers
+    /// the pairing gate with `gate_open` on a pairing dial.
+    fn listener_configs(party: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> ServerConfigs {
+        ServerConfigs::new(
+            party.signer(),
+            Arc::new(TestTrust { known }),
+            Arc::new(TestGate(gate_open)),
+        )
+        .expect("the listener configurations must build")
+    }
+
     /// Take the error of a listen result.
     ///
     /// The accepted stream carries no `Debug` bound, so `expect_err` is not
@@ -389,23 +418,12 @@ mod tests {
 
         let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
             .expect("the dialer configuration must build");
-        let server_cfg = server_config(
-            listener.signer(),
-            Arc::new(TestTrust {
-                known: vec![dialer_spki.clone()],
-            }),
-            Arc::new(TestGate(false)),
-        )
-        .expect("the listener configuration must build");
+        let configs = listener_configs(&listener, vec![dialer_spki.clone()], false);
 
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
-        let known = dialer_spki.clone();
-        let listen = tokio::spawn(async move {
-            let trust = TestTrust { known: vec![known] };
-            accept(server_io, server_cfg, &trust, &TestGate(false)).await
-        });
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (dial_stream, dial_outcome) = connect(client_io, client_cfg, SessionMode::Paired)
+        let (dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Paired)
             .await
             .expect("the dial must complete");
         let (listen_stream, listen_outcome) = listen
@@ -418,45 +436,36 @@ mod tests {
             listener_spki.as_slice()
         );
         assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
-        assert_eq!(dial_outcome.mode(), SessionMode::Paired);
-        assert!(
-            dial_outcome.sas_material().is_none(),
-            "a paired session needs no pairing material"
-        );
-
         assert_eq!(
             listen_outcome.peer_spki().as_bytes(),
             dialer_spki.as_slice()
         );
         assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
-        assert_eq!(listen_outcome.mode(), SessionMode::Paired);
 
         drop(dial_stream);
         drop(listen_stream);
     }
 
-    /// A pairing-only handshake exports the same material on both ends.
+    /// A paired dial from a known key gives a paired session.
+    ///
+    /// Neither end exports the pairing material: a paired session needs no
+    /// symbols.
+    ///
+    /// Falsification: export the material for every intent in
+    /// `sas_material_of`. The two material assertions then go RED.
     #[tokio::test]
-    async fn pairing_handshake_exports_the_material() {
+    async fn known_key_paired_dial_is_paired() {
         let dialer = Party::new();
         let listener = Party::new();
 
-        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
             .expect("the dialer configuration must build");
-        let server_cfg = server_config(
-            listener.signer(),
-            Arc::new(TestTrust { known: Vec::new() }),
-            Arc::new(TestGate(true)),
-        )
-        .expect("the listener configuration must build");
+        let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
 
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen = tokio::spawn(async move {
-            let trust = TestTrust { known: Vec::new() };
-            accept(server_io, server_cfg, &trust, &TestGate(true)).await
-        });
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, SessionMode::PairingOnly)
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Paired)
             .await
             .expect("the dial must complete");
         let (_listen_stream, listen_outcome) = listen
@@ -464,6 +473,77 @@ mod tests {
             .expect("the listen task must finish")
             .expect("the listen must complete");
 
+        assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+        assert_eq!(listen_outcome.mode(), SessionMode::Paired);
+        assert!(
+            dial_outcome.sas_material().is_none(),
+            "a paired dial needs no pairing material"
+        );
+        assert!(
+            listen_outcome.sas_material().is_none(),
+            "a paired dial needs no pairing material on the listener"
+        );
+    }
+
+    /// A pairing dial from a known key gives a pairing-only session.
+    ///
+    /// The gate admits the key. The pairing layer then answers that the peer
+    /// is already paired, on the pairing stream.
+    #[tokio::test]
+    async fn known_key_pairing_dial_is_pairing_only() {
+        let dialer = Party::new();
+        let listener = Party::new();
+
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
+            .expect("the dialer configuration must build");
+        let configs = listener_configs(&listener, vec![dialer.spki.clone()], true);
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+            .await
+            .expect("the dial must complete");
+        let (_listen_stream, listen_outcome) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+
+        assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
+        assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+        assert!(
+            listen_outcome.sas_material().is_some(),
+            "a pairing dial must carry the material"
+        );
+    }
+
+    /// A pairing dial from an unknown key passes an open gate.
+    ///
+    /// Both ends export the same pairing material.
+    ///
+    /// Falsification: select the paired configuration for every intent in
+    /// `accept`. The dial then meets the refusal and the test goes RED.
+    #[tokio::test]
+    async fn unknown_key_gate_open_is_pairing_only() {
+        let dialer = Party::new();
+        let listener = Party::new();
+
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+        let configs = listener_configs(&listener, Vec::new(), true);
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+            .await
+            .expect("the dial must complete");
+        let (_listen_stream, listen_outcome) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+
+        assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
         assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
         assert_eq!(
             dial_outcome.sas_material(),
@@ -473,44 +553,104 @@ mod tests {
         assert!(dial_outcome.sas_material().is_some());
     }
 
-    /// An unknown key with a closed gate closes the session.
+    /// A paired dial from a key without a record is refused.
     ///
-    /// The dialer finishes its own handshake first, so [`connect`] can
-    /// return `Ok`. The alert then reaches the dialer on its first frame
-    /// read.
+    /// The peer removed the dialer, so its key left the trust store. The open
+    /// gate must not admit the dial: the dialer asked for a paired session.
+    /// The listener delivers no plaintext, and it names the reason in its
+    /// log.
+    ///
+    /// Falsification: admit an `Unknown` key on the paired arm of
+    /// `verify_client_cert`. The dial then completes and the test goes RED.
     #[tokio::test]
-    async fn unknown_key_with_a_closed_gate_is_refused() {
+    async fn unknown_key_paired_dial() {
         let dialer = Party::new();
         let listener = Party::new();
 
-        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
             .expect("the dialer configuration must build");
-        let server_cfg = server_config(
-            listener.signer(),
-            Arc::new(TestTrust { known: Vec::new() }),
-            Arc::new(TestGate(false)),
-        )
-        .expect("the listener configuration must build");
+        // The gate is open. Only the intent keeps the dialer out.
+        let configs = listener_configs(&listener, Vec::new(), true);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
 
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen = tokio::spawn(async move {
-            let trust = TestTrust { known: Vec::new() };
-            accept(server_io, server_cfg, &trust, &TestGate(false)).await
-        });
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        // The dialer finishes its own side, then reads the alert.
-        let dial = connect(client_io, client_cfg, SessionMode::Paired).await;
+        let dial = connect(client_io, client_cfg, DialKind::Paired).await;
         let listen_error = listen_error_of(
             listen.await.expect("the listen task must finish"),
-            "the listener must refuse the key",
+            "the listener must refuse the paired dial",
         );
         assert!(
             matches!(listen_error, SecureError::HandshakeFailed { .. }),
             "the verifier refuses inside the handshake: {listen_error:?}"
         );
+        assert_refused_dial(dial).await;
 
+        drop(guard);
+        let captured = captured(&lines);
+        assert!(
+            captured.contains(RefusalReason::PeerUnknown.as_str()),
+            "the listener must log the unknown peer: {captured}"
+        );
+    }
+
+    /// A pairing dial meets a closed gate.
+    ///
+    /// The listener delivers no plaintext, and it names the gate in its log.
+    ///
+    /// Falsification: admit every key on the pairing arm of
+    /// `verify_client_cert`. The dial then completes and the test goes RED.
+    #[tokio::test]
+    async fn unknown_key_gate_closed() {
+        let dialer = Party::new();
+        let listener = Party::new();
+
+        let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+        let configs = listener_configs(&listener, Vec::new(), false);
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+        let dial = connect(client_io, client_cfg, DialKind::Pairing).await;
+        let listen_error = listen_error_of(
+            listen.await.expect("the listen task must finish"),
+            "the listener must refuse the pairing dial",
+        );
+        assert!(
+            matches!(listen_error, SecureError::HandshakeFailed { .. }),
+            "the verifier refuses inside the handshake: {listen_error:?}"
+        );
+        assert_refused_dial(dial).await;
+
+        drop(guard);
+        let captured = captured(&lines);
+        assert!(
+            captured.contains(RefusalReason::GateClosed.as_str()),
+            "the listener must log the closed gate: {captured}"
+        );
+    }
+
+    /// Assert that the dialer reads the refusal and no frame.
+    ///
+    /// The dialer finishes its own handshake first, so [`connect`] can return
+    /// `Ok`. The alert then reaches the dialer on its first frame read.
+    async fn assert_refused_dial<S>(
+        dial: Result<(client::TlsStream<S>, HandshakeOutcome), SecureError>,
+    ) where
+        S: AsyncRead + AsyncWrite + Unpin,
+    {
         match dial {
             Ok((mut stream, _)) => {
+                // The dialer sends its first frame at once. The listener
+                // discards it and delivers nothing to its multiplexer.
+                let _ = stream.write_all(&[0u8; 4]).await;
                 let error = crate::session::read_frame(&mut stream)
                     .await
                     .expect_err("the dialer must see the refusal");
@@ -526,6 +666,51 @@ mod tests {
         }
     }
 
+    /// A kind byte that names no dial intent closes the connection.
+    ///
+    /// The listener sends no TLS byte, and it names the kind in its log.
+    ///
+    /// Falsification: accept every kind byte in `DialKind::from_u8`. The
+    /// listener then runs a TLS handshake, and the match on the refusal
+    /// reason goes RED.
+    #[tokio::test]
+    async fn bad_kind_closed_before_tls() {
+        for kind in [0x00u8, 0x03] {
+            let listener = Party::new();
+            let configs = listener_configs(&listener, Vec::new(), true);
+
+            let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
+            let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+
+            let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x02, kind, 0x00, 0x00];
+            client_io
+                .write_all(&preamble)
+                .await
+                .expect("the write must pass");
+            client_io.flush().await.expect("the flush must pass");
+
+            let error = listen_error_of(
+                listen.await.expect("the listen task must finish"),
+                "the listener must refuse the kind byte",
+            );
+            match error {
+                SecureError::PeerRefused { reason } => {
+                    assert_eq!(reason, RefusalReason::BadDialKind, "kind {kind}");
+                }
+                other => panic!("expected the kind refusal, got: {other:?}"),
+            }
+
+            // The listener sent no byte, so the dialer reads the closed
+            // stream.
+            let mut answer = [0u8; 1];
+            let read = client_io
+                .read(&mut answer)
+                .await
+                .expect("the read must finish");
+            assert_eq!(read, 0, "the listener must send no TLS byte");
+        }
+    }
+
     /// The listener refuses a version 1 preamble before any TLS byte.
     ///
     /// Falsification: drop the `parse_preamble` check in `accept`. The
@@ -534,23 +719,10 @@ mod tests {
     #[tokio::test]
     async fn version_one_preamble_is_refused_before_tls() {
         let listener = Party::new();
-        let server_cfg = server_config(
-            listener.signer(),
-            Arc::new(TestTrust { known: Vec::new() }),
-            Arc::new(TestGate(false)),
-        )
-        .expect("the listener configuration must build");
+        let configs = listener_configs(&listener, Vec::new(), false);
 
         let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen = tokio::spawn(async move {
-            accept(
-                server_io,
-                server_cfg,
-                &TestTrust { known: Vec::new() },
-                &TestGate(false),
-            )
-            .await
-        });
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
         // The version 1 preamble: the magic, the version 1 byte, and the
         // handshake kind byte of the retired channel.
@@ -582,23 +754,10 @@ mod tests {
     #[tokio::test]
     async fn bad_magic_is_refused_before_tls() {
         let listener = Party::new();
-        let server_cfg = server_config(
-            listener.signer(),
-            Arc::new(TestTrust { known: Vec::new() }),
-            Arc::new(TestGate(false)),
-        )
-        .expect("the listener configuration must build");
+        let configs = listener_configs(&listener, Vec::new(), false);
 
         let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
-        let listen = tokio::spawn(async move {
-            accept(
-                server_io,
-                server_cfg,
-                &TestTrust { known: Vec::new() },
-                &TestGate(false),
-            )
-            .await
-        });
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
         client_io
             .write_all(&[0xFF; PREAMBLE_LEN])
@@ -612,6 +771,22 @@ mod tests {
             matches!(error, SecureError::Proto(lptr_proto::ProtoError::BadMagic)),
             "the error must name the magic: {error:?}"
         );
+    }
+
+    /// The listener configuration of an intent carries its own policy.
+    #[test]
+    fn one_configuration_serves_one_intent() {
+        let listener = Party::new();
+        let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
+        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let single = server_config(
+            listener.signer(),
+            Arc::clone(&trust),
+            Arc::clone(&gate),
+            DialKind::Pairing,
+        )
+        .expect("the listener configuration must build");
+        assert_eq!(single.alpn_protocols, vec![crate::ALPN_V2.to_vec()]);
     }
 
     /// The outcome prints no pairing material.

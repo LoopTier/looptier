@@ -537,6 +537,83 @@ async fn a_paths_request_to_a_resetting_peer_reports_the_dial_failure() {
     assert_dial_failed(reply);
 }
 
+/// A removed peer refuses the paired dial and admits a new pairing.
+///
+/// The peer ran `point remove`, so its trust store holds no record of this
+/// device. Its pairing gate is open, because the user waits for a new
+/// pairing. The paired dial of the ping must still fail. The dialer asked
+/// for a paired session, and the peer holds no record. The user then reads
+/// the refusal with the recovery hint. The new pairing dial passes the open
+/// gate. That dial is the recovery of the pairing feature.
+///
+/// Falsification: admit an `Unknown` key on the paired arm of
+/// `verify_client_cert` (lptr-secure). The listener then admits the ping
+/// dial as a pairing-only session, the ping reports lost probes, and
+/// `assert_peer_rejected` goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
+
+    // Our store still holds the peer. The peer removed us.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("peer-b"));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let serve = tokio::spawn(async move {
+        // First connection: the paired dial of the ping.
+        let (paired_io, _) = listener.accept().await.unwrap();
+        let refused = accept_as(paired_io, &peer, Vec::new(), true).await;
+        assert!(
+            refused.is_err(),
+            "an open gate must not admit the paired dial of a removed peer"
+        );
+        // Second connection: the pairing dial of the recovery.
+        let (pairing_io, _) = listener.accept().await.unwrap();
+        let (_held, outcome) = accept_as(pairing_io, &peer, Vec::new(), true)
+            .await
+            .expect("the open gate must admit the new pairing dial");
+        assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+    });
+
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer_id.full(),
+    })
+    .expect("the command params must encode");
+    let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
+    assert_peer_rejected(reply);
+
+    // The recovery: the same peer admits a new pairing dial.
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("the recovery dial must connect");
+    let config =
+        lptr_secure::client_config(daemon.identity().signer(), lptr_secure::ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+    let (_stream, outcome) = lptr_secure::connect(tcp, config, lptr_secure::DialKind::Pairing)
+        .await
+        .expect("the pairing dial must complete");
+    assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+    assert!(
+        outcome.sas_material().is_some(),
+        "a pairing dial must carry the pairing material"
+    );
+
+    serve.await.expect("the listener task must finish");
+}
+
 /// A listener refusal maps to `error-peer-rejected`.
 ///
 /// The listener knows no key and keeps the pairing gate closed. The dialer
@@ -1013,9 +1090,8 @@ async fn link_daemon_with_peer(
             known: known.clone(),
         });
         let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
-        let config =
-            lptr_secure::server_config(signer, Arc::clone(&trust), Arc::clone(&gate)).unwrap();
-        lptr_secure::accept(server_io, config, trust.as_ref(), gate.as_ref()).await
+        let configs = lptr_secure::ServerConfigs::new(signer, trust, gate).unwrap();
+        lptr_secure::accept(server_io, &configs).await
     });
     let (dial_stream, _) = dial_as(client_io, peer, own_id)
         .await

@@ -7,11 +7,11 @@ use std::io;
 use std::sync::Arc;
 
 use lptr_identity::{DeviceId, DeviceSigner, KeyResidency, SignError, SoftwareSigner, SpkiDer};
+use lptr_secure::DialKind;
 use lptr_secure::config::{ALPN_V2, client_config, require_alpn_v2, server_config, server_name};
 use lptr_secure::signer_key::certified_key;
 use lptr_secure::verifier::{
     ClientPolicy, PairingGate, PeerVerifier, SessionMode, TrustLookup, TrustState,
-    decide_session_mode,
 };
 use lptr_secure::{SecureError, crypto_provider};
 use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
@@ -78,12 +78,21 @@ impl Party {
     }
 }
 
-/// Build a listener configuration over a known-key set and a gate state.
-fn listener_config(server: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> Arc<ServerConfig> {
+/// Build a listener configuration of one dial intent.
+///
+/// The trust store holds `known`, and the pairing gate answers `gate_open`.
+/// The verifier of `intent` reads one of the two.
+fn listener_config(
+    server: &Party,
+    known: Vec<Vec<u8>>,
+    gate_open: bool,
+    intent: DialKind,
+) -> Arc<ServerConfig> {
     server_config(
         server.signer(),
         Arc::new(TestTrust { known }),
         Arc::new(TestGate(gate_open)),
+        intent,
     )
     .expect("the listener configuration must build")
 }
@@ -132,6 +141,7 @@ fn silent_alpn_config(server: &Party, known: Vec<Vec<u8>>) -> Arc<ServerConfig> 
         .with_protocol_versions(&[&TLS13])
         .expect("the version list must build")
         .with_client_cert_verifier(PeerVerifier::server(
+            DialKind::Paired,
             Arc::new(TestTrust { known }),
             Arc::new(TestGate(false)),
         ))
@@ -187,7 +197,12 @@ async fn handshake_paired() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
     let dial_stream = dialed.expect("the dial must complete");
@@ -239,7 +254,12 @@ async fn exporter_equal() {
     for _ in 0..2 {
         let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
             .expect("the dialer configuration must build");
-        let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+        let server_cfg = listener_config(
+            &listener,
+            vec![dialer.spki.clone()],
+            false,
+            DialKind::Paired,
+        );
 
         let (dialed, listened) = handshake(client_cfg, server_cfg).await;
         let dial_stream = dialed.expect("the dial must complete");
@@ -282,7 +302,12 @@ async fn alpn_required() {
     )
     .expect("the configuration has one owner");
     without.alpn_protocols.clear();
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
     let (dialed, listened) = handshake(Arc::new(without), server_cfg).await;
     assert_alert(
         &dialed.expect_err("a dial without a protocol name must fail"),
@@ -297,7 +322,12 @@ async fn alpn_required() {
     )
     .expect("the configuration has one owner");
     version_one.alpn_protocols = vec![b"lptr/1".to_vec()];
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
     let (dialed, listened) = handshake(Arc::new(version_one), server_cfg).await;
     assert_alert(
         &dialed.expect_err("a dial with another protocol name must fail"),
@@ -366,8 +396,9 @@ async fn unknown_key_gate_closed() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
-    // The trust store knows no key and the gate is closed.
-    let server_cfg = listener_config(&listener, Vec::new(), false);
+    // The pairing gate is closed, so the pairing dial finds no policy that
+    // admits it.
+    let server_cfg = listener_config(&listener, Vec::new(), false, DialKind::Pairing);
 
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move {
@@ -420,7 +451,7 @@ async fn unknown_key_gate_open() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, Vec::new(), true);
+    let server_cfg = listener_config(&listener, Vec::new(), true, DialKind::Pairing);
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
     dialed.expect("the dial must complete");
@@ -433,12 +464,15 @@ async fn unknown_key_gate_open() {
         .expect("the listener must hold the dialer key")[0]
         .as_ref()
         .to_vec();
-
-    let trust = TestTrust { known: Vec::new() };
     assert_eq!(
-        decide_session_mode(&peer, &trust, &TestGate(true)),
-        Some(SessionMode::PairingOnly),
-        "an unknown key with an open gate gives a pairing-only session"
+        DeviceId::from_spki(&peer),
+        dialer.device_id(),
+        "the listener must derive the dialer Device ID"
+    );
+    assert_eq!(
+        SessionMode::from(DialKind::Pairing),
+        SessionMode::PairingOnly,
+        "a pairing dial gives a pairing-only session"
     );
 }
 
@@ -451,7 +485,12 @@ async fn target_mismatch() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(other.device_id()))
         .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
     let dial_error = dialed.expect_err("the dial must refuse the listener key");
@@ -475,7 +514,12 @@ async fn learn_policy() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
     let dial_stream = dialed.expect("the dial must complete");
@@ -506,7 +550,12 @@ async fn no_resumption() {
 
     // Both connections share one dialer and one listener configuration. A
     // ticket from the first connection would reach the second one.
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
     assert_eq!(server_cfg.max_early_data_size, 0, "early data must be off");
     assert_eq!(server_cfg.send_tls13_tickets, 0, "no ticket may leave");
 
@@ -550,7 +599,12 @@ async fn bad_client_signature_gets_the_uniform_alert() {
         ClientPolicy::Target(listener.device_id()),
     )
     .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, vec![dialer.spki.clone()], false);
+    let server_cfg = listener_config(
+        &listener,
+        vec![dialer.spki.clone()],
+        false,
+        DialKind::Paired,
+    );
 
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move { TlsAcceptor::from(server_cfg).accept(server_io).await });
@@ -608,6 +662,7 @@ async fn bad_server_signature_gets_the_uniform_alert() {
             known: vec![dialer.spki.clone()],
         }),
         Arc::new(TestGate(false)),
+        DialKind::Paired,
     )
     .expect("the listener configuration must build");
 

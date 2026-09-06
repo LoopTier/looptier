@@ -7,13 +7,17 @@
 //! The verifier decides accept or refuse only. It holds no per-connection
 //! state, so one shared handle serves every connection. Every refusal returns
 //! the same certificate error, so the alert leaks no state. A policy refusal
-//! and a signature failure are not distinguishable. The listener
-//! decides the session mode after the handshake with
-//! [`decide_session_mode`].
+//! and a signature failure are not distinguishable.
+//!
+//! The listener holds one server verifier for each dial intent. The paired
+//! verifier admits a key of the trust store. The pairing verifier admits any
+//! P-256 key while the pairing gate is open. The mode of the session is the
+//! dial intent, so no lookup follows the handshake.
 
 use std::sync::Arc;
 
 use lptr_identity::DeviceId;
+use lptr_proto::DialKind;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::{CryptoProvider, verify_tls13_signature_with_raw_key};
 use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, UnixTime};
@@ -59,12 +63,13 @@ pub fn is_p256_spki(spki_der: &[u8]) -> bool {
 }
 
 /// What the trust store knows about a peer key.
+///
+/// A removal deletes the record, so a removed key answers `Unknown`. The
+/// store keeps no third state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustState {
     /// The key belongs to a paired peer.
     Known,
-    /// The key belonged to a peer that the user removed.
-    Revoked,
     /// The trust store has no record of the key.
     Unknown,
 }
@@ -100,13 +105,26 @@ pub enum ClientPolicy {
 }
 
 /// What a session may carry after the handshake.
+///
+/// The mode equals the dial intent of the preamble. The verifier of that
+/// intent admitted the peer key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionMode {
     /// The peer is in the trust store. The session carries every stream.
     Paired,
-    /// The peer is unknown and the gate admitted it. The session carries at
+    /// The gate admitted the peer for a pairing. The session carries at
     /// most the pairing stream.
     PairingOnly,
+}
+
+impl From<DialKind> for SessionMode {
+    /// The mode of a session is the intent that its dialer declared.
+    fn from(kind: DialKind) -> Self {
+        match kind {
+            DialKind::Pairing => Self::PairingOnly,
+            DialKind::Paired => Self::Paired,
+        }
+    }
 }
 
 /// Why the listener closed a connection.
@@ -116,27 +134,24 @@ pub enum SessionMode {
 /// protocol. Each word names one moment of the connection:
 ///
 /// 1. `protocol_v2_required`: the preamble named protocol version 1.
-/// 2. `peer_unknown`: the key has no trust record, and the gate was closed
-///    at the moment of the handshake.
-/// 3. `peer_revoked`: the trust store reports a removed record.
-/// 4. `gate_closed`: the pairing layer refused the request after the
-///    handshake.
+/// 2. `bad_dial_kind`: the kind byte named no dial intent.
+/// 3. `peer_unknown`: a paired dial came from a key with no trust record.
+/// 4. `gate_closed`: a pairing dial met a closed pairing gate, or the
+///    pairing layer refused the request after the handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalReason {
-    /// The peer key has no trust record, and no pairing is open.
+    /// A paired dial carried a key that the trust store does not hold.
     PeerUnknown,
-    /// The trust store reports the key of a removed peer.
-    PeerRevoked,
-    /// The pairing gate refused the request after the handshake.
+    /// The pairing gate refused the connection or the request.
     ///
-    /// The listener admitted an unknown key for a pairing, and the pairing
-    /// layer then refused the request. A cooldown or a pending request
-    /// closes the gate. One trust lookup and one gate answer cannot
-    /// separate this case at the handshake, so the pairing layer reports
-    /// it.
+    /// The verifier of a pairing dial reads the gate at the handshake. The
+    /// pairing layer reads it again for the request itself. A cooldown or a
+    /// pending request closes the gate at both moments.
     GateClosed,
     /// The preamble named another protocol version.
     ProtocolV2Required,
+    /// The kind byte of the preamble named no dial intent.
+    BadDialKind,
 }
 
 impl RefusalReason {
@@ -144,9 +159,9 @@ impl RefusalReason {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::PeerUnknown => "peer_unknown",
-            Self::PeerRevoked => "peer_revoked",
             Self::GateClosed => "gate_closed",
             Self::ProtocolV2Required => "protocol_v2_required",
+            Self::BadDialKind => "bad_dial_kind",
         }
     }
 }
@@ -157,40 +172,12 @@ impl std::fmt::Display for RefusalReason {
     }
 }
 
-/// Decide the mode of a session from the peer key, or give the refusal.
-///
-/// The listener calls this once after the handshake, on the raw public key of
-/// that connection. One trust lookup decides. An error means the listener
-/// closes the session and logs the reason.
-pub fn admit_session(
-    peer_spki: &[u8],
-    trust: &dyn TrustLookup,
-    gate: &dyn PairingGate,
-) -> Result<SessionMode, RefusalReason> {
-    match trust.lookup(peer_spki) {
-        TrustState::Known => Ok(SessionMode::Paired),
-        TrustState::Revoked => Err(RefusalReason::PeerRevoked),
-        TrustState::Unknown if gate.may_pair_now() => Ok(SessionMode::PairingOnly),
-        TrustState::Unknown => Err(RefusalReason::PeerUnknown),
-    }
-}
-
-/// Decide the mode of a session from the peer key.
-///
-/// `None` means the listener closes the session. Use [`admit_session`] when
-/// the caller needs the reason of the refusal.
-pub fn decide_session_mode(
-    peer_spki: &[u8],
-    trust: &dyn TrustLookup,
-    gate: &dyn PairingGate,
-) -> Option<SessionMode> {
-    admit_session(peer_spki, trust, gate).ok()
-}
-
 /// The side that a verifier serves.
 enum Role {
-    /// The listener side: the trust store and the pairing gate decide.
+    /// The listener side: the policy of one dial intent decides.
     Server {
+        /// The intent that this verifier serves.
+        intent: DialKind,
         /// The trust store of the service.
         trust: Arc<dyn TrustLookup>,
         /// The pairing gate of the service.
@@ -216,10 +203,22 @@ pub struct PeerVerifier {
 }
 
 impl PeerVerifier {
-    /// Build the listener policy over the trust store and the pairing gate.
-    pub fn server(trust: Arc<dyn TrustLookup>, gate: Arc<dyn PairingGate>) -> Arc<Self> {
+    /// Build the listener policy of one dial intent.
+    ///
+    /// A paired dial needs a key of the trust store. A pairing dial needs an
+    /// open pairing gate. The gate admits a known key too. The pairing layer
+    /// then answers that the peer is already paired.
+    pub fn server(
+        intent: DialKind,
+        trust: Arc<dyn TrustLookup>,
+        gate: Arc<dyn PairingGate>,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            role: Role::Server { trust, gate },
+            role: Role::Server {
+                intent,
+                trust,
+                gate,
+            },
             provider: crypto_provider(),
         })
     }
@@ -302,26 +301,37 @@ impl ClientCertVerifier for PeerVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        let Role::Server { trust, gate } = &self.role else {
+        let Role::Server {
+            intent,
+            trust,
+            gate,
+        } = &self.role
+        else {
             return Err(refusal());
         };
         // The Device ID derivation also checks the key form.
         let device_id = Self::device_id_of(end_entity)?;
-        match trust.lookup(end_entity.as_ref()) {
-            TrustState::Known => Ok(ClientCertVerified::assertion()),
-            TrustState::Unknown if gate.may_pair_now() => Ok(ClientCertVerified::assertion()),
-            TrustState::Unknown => {
-                // The wire alert stays uniform. The listener names the
-                // reason in its own log, with the short Device ID only.
-                tracing::warn!(
-                    "inbound connection closed: {} (peer {})",
-                    RefusalReason::PeerUnknown.as_str(),
-                    device_id.short()
-                );
-                Err(refusal())
-            }
-            TrustState::Revoked => Err(refusal()),
+        let (admitted, reason) = match intent {
+            // A paired dial needs a record. A removed peer has none.
+            DialKind::Paired => (
+                trust.lookup(end_entity.as_ref()) == TrustState::Known,
+                RefusalReason::PeerUnknown,
+            ),
+            // A pairing dial needs an open gate. The key may be known: the
+            // pairing layer then answers that the peer is already paired.
+            DialKind::Pairing => (gate.may_pair_now(), RefusalReason::GateClosed),
+        };
+        if admitted {
+            return Ok(ClientCertVerified::assertion());
         }
+        // The wire alert stays uniform. The listener names the reason in
+        // its own log, with the short Device ID only.
+        tracing::warn!(
+            "inbound connection closed: {} (peer {})",
+            reason.as_str(),
+            device_id.short()
+        );
+        Err(refusal())
     }
 
     /// Refuse a TLS 1.2 signature.
@@ -418,71 +428,22 @@ impl std::fmt::Debug for PeerVerifier {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
     use lptr_identity::{DeviceSigner, SoftwareSigner};
     use rustls::internal::msgs::codec::{Codec, Reader};
 
     use super::*;
-
-    /// A subscriber that keeps the text of every event.
-    ///
-    /// The crate needs no subscriber crate for one log assertion. This type
-    /// holds the smallest subscriber that the trait allows.
-    struct CaptureSubscriber {
-        /// One line per event: the level and the fields.
-        lines: Arc<Mutex<Vec<String>>>,
-    }
-
-    /// A field visitor that writes one event into one line.
-    struct LineVisitor(String);
-
-    impl tracing::field::Visit for LineVisitor {
-        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-            self.0.push_str(&format!("{}={value:?} ", field.name()));
-        }
-    }
-
-    impl tracing::Subscriber for CaptureSubscriber {
-        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-
-        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-
-        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            let mut visitor = LineVisitor(format!("{} ", event.metadata().level()));
-            event.record(&mut visitor);
-            if let Ok(mut lines) = self.lines.lock() {
-                lines.push(visitor.0);
-            }
-        }
-
-        fn enter(&self, _span: &tracing::span::Id) {}
-
-        fn exit(&self, _span: &tracing::span::Id) {}
-    }
+    use crate::test_log::{CaptureSubscriber, captured, lines};
 
     /// A trust store over a fixed set of keys.
     struct TestTrust {
         /// The keys that answer `Known`.
         known: Vec<Vec<u8>>,
-        /// The keys that answer `Revoked`.
-        revoked: Vec<Vec<u8>>,
     }
 
     impl TrustLookup for TestTrust {
         fn lookup(&self, spki_der: &[u8]) -> TrustState {
             if self.known.iter().any(|key| key == spki_der) {
                 TrustState::Known
-            } else if self.revoked.iter().any(|key| key == spki_der) {
-                TrustState::Revoked
             } else {
                 TrustState::Unknown
             }
@@ -506,14 +467,11 @@ mod tests {
             .into_bytes()
     }
 
-    /// Build a server verifier over the given key sets.
-    fn server_verifier(
-        known: Vec<Vec<u8>>,
-        revoked: Vec<Vec<u8>>,
-        open: bool,
-    ) -> Arc<PeerVerifier> {
+    /// Build a server verifier of one dial intent over the given key set.
+    fn server_verifier(intent: DialKind, known: Vec<Vec<u8>>, open: bool) -> Arc<PeerVerifier> {
         PeerVerifier::server(
-            Arc::new(TestTrust { known, revoked }),
+            intent,
+            Arc::new(TestTrust { known }),
             Arc::new(TestGate(open)),
         )
     }
@@ -565,48 +523,71 @@ mod tests {
         assert!(!is_p256_spki(&[]), "an empty key must fail");
     }
 
-    /// The server accepts a known key and refuses a revoked key.
+    /// A paired dial needs a key of the trust store, gate or no gate.
+    ///
+    /// A removed peer keeps no record, so its key answers `Unknown` here.
+    /// The open gate must not admit it: the dialer asked for a paired
+    /// session.
+    ///
+    /// Falsification: admit an `Unknown` key on the paired arm of
+    /// `verify_client_cert`. The two refusal assertions then go RED.
     #[test]
-    fn server_policy_known_and_revoked() {
+    fn paired_intent_admits_a_known_key_only() {
         let known = fresh_spki();
-        let revoked = fresh_spki();
-        let verifier = server_verifier(vec![known.clone()], vec![revoked.clone()], true);
+        let removed = fresh_spki();
 
-        assert!(
-            verifier
-                .verify_client_cert(&CertificateDer::from(known), &[], now())
-                .is_ok(),
-            "a known key must pass"
-        );
-        let error = verifier
-            .verify_client_cert(&CertificateDer::from(revoked), &[], now())
-            .expect_err("a revoked key must fail");
-        assert!(matches!(
-            error,
-            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
-        ));
+        for gate_open in [false, true] {
+            let verifier = server_verifier(DialKind::Paired, vec![known.clone()], gate_open);
+            assert!(
+                verifier
+                    .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
+                    .is_ok(),
+                "a known key must pass a paired dial"
+            );
+            let error = verifier
+                .verify_client_cert(&CertificateDer::from(removed.clone()), &[], now())
+                .expect_err("a key without a record must fail a paired dial");
+            assert!(matches!(
+                error,
+                Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+            ));
+        }
     }
 
-    /// An unknown key passes only while the gate is open.
+    /// A pairing dial follows the gate for every key.
+    ///
+    /// The gate admits a known key too. The pairing layer then answers that
+    /// the peer is already paired.
+    ///
+    /// Falsification: read the trust store on the pairing arm of
+    /// `verify_client_cert`. The unknown-key assertion then goes RED.
     #[test]
-    fn server_policy_unknown_follows_the_gate() {
+    fn pairing_intent_follows_the_gate() {
+        let known = fresh_spki();
         let unknown = fresh_spki();
 
-        let open = server_verifier(Vec::new(), Vec::new(), true);
+        let open = server_verifier(DialKind::Pairing, vec![known.clone()], true);
         assert!(
             open.verify_client_cert(&CertificateDer::from(unknown.clone()), &[], now())
                 .is_ok(),
             "an open gate must admit an unknown key"
         );
+        assert!(
+            open.verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
+                .is_ok(),
+            "an open gate must admit a known key too"
+        );
 
-        let closed = server_verifier(Vec::new(), Vec::new(), false);
-        let error = closed
-            .verify_client_cert(&CertificateDer::from(unknown), &[], now())
-            .expect_err("a closed gate must refuse an unknown key");
-        assert!(matches!(
-            error,
-            Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
-        ));
+        let closed = server_verifier(DialKind::Pairing, vec![known.clone()], false);
+        for key in [unknown, known] {
+            let error = closed
+                .verify_client_cert(&CertificateDer::from(key), &[], now())
+                .expect_err("a closed gate must refuse a pairing dial");
+            assert!(matches!(
+                error,
+                Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
+            ));
+        }
     }
 
     /// A key that is not a P-256 SubjectPublicKeyInfo is refused.
@@ -614,7 +595,7 @@ mod tests {
     fn server_policy_refuses_a_foreign_key() {
         // The key is in the trust store, but its form is wrong.
         let foreign = vec![0x30u8; 91];
-        let verifier = server_verifier(vec![foreign.clone()], Vec::new(), true);
+        let verifier = server_verifier(DialKind::Paired, vec![foreign.clone()], true);
         let error = verifier
             .verify_client_cert(&CertificateDer::from(foreign), &[], now())
             .expect_err("a foreign key form must fail");
@@ -680,7 +661,7 @@ mod tests {
         let spki = fresh_spki();
         let name = ServerName::try_from("lptr").expect("the test name must parse");
 
-        let server = server_verifier(vec![spki.clone()], Vec::new(), true);
+        let server = server_verifier(DialKind::Paired, vec![spki.clone()], true);
         assert!(
             ServerCertVerifier::verify_server_cert(
                 server.as_ref(),
@@ -710,7 +691,7 @@ mod tests {
     /// Both sides refuse a TLS 1.2 signature and offer P-256 only.
     #[test]
     fn tls12_is_refused_and_p256_is_the_only_scheme() {
-        let server = server_verifier(Vec::new(), Vec::new(), false);
+        let server = server_verifier(DialKind::Paired, Vec::new(), false);
         let client = PeerVerifier::client(ClientPolicy::Learn);
 
         let cert = CertificateDer::from(fresh_spki());
@@ -771,7 +752,7 @@ mod tests {
     /// accepted its key.
     #[test]
     fn bad_signature_gives_the_uniform_refusal() {
-        let server = server_verifier(Vec::new(), Vec::new(), false);
+        let server = server_verifier(DialKind::Paired, Vec::new(), false);
         let client = PeerVerifier::client(ClientPolicy::Learn);
 
         let cert = CertificateDer::from(fresh_spki());
@@ -809,82 +790,32 @@ mod tests {
         );
     }
 
-    /// The session mode follows the trust state and the gate.
+    /// The session mode follows the dial intent.
+    ///
+    /// Falsification: swap the two arms of the `From<DialKind>` body. Both
+    /// assertions then go RED.
     #[test]
-    fn session_mode_decision() {
-        let known = fresh_spki();
-        let revoked = fresh_spki();
-        let unknown = fresh_spki();
-        let trust = TestTrust {
-            known: vec![known.clone()],
-            revoked: vec![revoked.clone()],
-        };
-
+    fn session_mode_follows_the_dial_intent() {
+        assert_eq!(SessionMode::from(DialKind::Paired), SessionMode::Paired);
         assert_eq!(
-            decide_session_mode(&known, &trust, &TestGate(false)),
-            Some(SessionMode::Paired),
-            "a known key gives a paired session even with a closed gate"
-        );
-        assert_eq!(
-            decide_session_mode(&unknown, &trust, &TestGate(true)),
-            Some(SessionMode::PairingOnly),
-            "an unknown key with an open gate gives a pairing-only session"
-        );
-        assert_eq!(
-            decide_session_mode(&unknown, &trust, &TestGate(false)),
-            None,
-            "an unknown key with a closed gate closes the session"
-        );
-        assert_eq!(
-            decide_session_mode(&revoked, &trust, &TestGate(true)),
-            None,
-            "a revoked key closes the session"
+            SessionMode::from(DialKind::Pairing),
+            SessionMode::PairingOnly
         );
     }
 
-    /// The refusal carries the log word of the reason.
-    ///
-    /// Falsification: return `PeerUnknown` for a revoked key in
-    /// `admit_session`. The revoked assertion then goes RED.
+    /// Each refusal carries its fixed log word.
     #[test]
     fn refusal_reasons() {
-        let known = fresh_spki();
-        let revoked = fresh_spki();
-        let unknown = fresh_spki();
-        let trust = TestTrust {
-            known: vec![known.clone()],
-            revoked: vec![revoked.clone()],
-        };
-
-        assert_eq!(
-            admit_session(&known, &trust, &TestGate(false)),
-            Ok(SessionMode::Paired)
-        );
-        assert_eq!(
-            admit_session(&unknown, &trust, &TestGate(true)),
-            Ok(SessionMode::PairingOnly)
-        );
-        assert_eq!(
-            admit_session(&unknown, &trust, &TestGate(false)),
-            Err(RefusalReason::PeerUnknown),
-            "an unknown key with a closed gate names the unknown peer"
-        );
-        assert_eq!(
-            admit_session(&revoked, &trust, &TestGate(true)),
-            Err(RefusalReason::PeerRevoked),
-            "a revoked key names the removed peer"
-        );
-
         assert_eq!(RefusalReason::PeerUnknown.as_str(), "peer_unknown");
-        assert_eq!(RefusalReason::PeerRevoked.as_str(), "peer_revoked");
         assert_eq!(RefusalReason::GateClosed.as_str(), "gate_closed");
+        assert_eq!(RefusalReason::BadDialKind.as_str(), "bad_dial_kind");
         assert_eq!(
             RefusalReason::ProtocolV2Required.to_string(),
             "protocol_v2_required"
         );
     }
 
-    /// The listener logs the refusal of an unknown key.
+    /// The listener logs the reason of each refusal.
     ///
     /// The alert on the wire stays uniform, so the log is the only record
     /// of the reason. The line names the reason word and the short Device
@@ -893,57 +824,57 @@ mod tests {
     /// Falsification: remove the log event from `verify_client_cert`. The
     /// assertion on the reason word then goes RED.
     #[test]
-    fn unknown_key_refusal_logs_the_reason() {
-        let unknown = fresh_spki();
-        let device_id = DeviceId::from_spki(&unknown);
-        let key_hex: String = unknown.iter().map(|byte| format!("{byte:02x}")).collect();
+    fn a_refusal_logs_its_reason() {
+        let cases = [
+            (DialKind::Paired, true, RefusalReason::PeerUnknown),
+            (DialKind::Pairing, false, RefusalReason::GateClosed),
+        ];
+        for (intent, gate_open, reason) in cases {
+            let refused = fresh_spki();
+            let device_id = DeviceId::from_spki(&refused);
+            let key_hex: String = refused.iter().map(|byte| format!("{byte:02x}")).collect();
 
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            lines: Arc::clone(&lines),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let closed = server_verifier(Vec::new(), Vec::new(), false);
-            closed
-                .verify_client_cert(&CertificateDer::from(unknown.clone()), &[], now())
-                .expect_err("a closed gate must refuse an unknown key");
-        });
+            let lines = lines();
+            tracing::subscriber::with_default(CaptureSubscriber::new(&lines), || {
+                let verifier = server_verifier(intent, Vec::new(), gate_open);
+                verifier
+                    .verify_client_cert(&CertificateDer::from(refused.clone()), &[], now())
+                    .expect_err("the verifier must refuse the key");
+            });
 
-        let captured = lines.lock().expect("the capture lock must hold").join("\n");
-        assert!(
-            captured.contains(RefusalReason::PeerUnknown.as_str()),
-            "the log must name the refusal reason: {captured}"
-        );
-        assert!(
-            captured.contains(&device_id.short()),
-            "the log must name the short Device ID: {captured}"
-        );
-        assert!(
-            captured.contains("WARN"),
-            "the refusal must reach the warning level: {captured}"
-        );
-        assert!(
-            !captured.contains(&key_hex[..32]),
-            "the log must hold no key bytes: {captured}"
-        );
+            let captured = captured(&lines);
+            assert!(
+                captured.contains(reason.as_str()),
+                "the log must name the refusal reason: {captured}"
+            );
+            assert!(
+                captured.contains(&device_id.short()),
+                "the log must name the short Device ID: {captured}"
+            );
+            assert!(
+                captured.contains("WARN"),
+                "the refusal must reach the warning level: {captured}"
+            );
+            assert!(
+                !captured.contains(&key_hex[..32]),
+                "the log must hold no key bytes: {captured}"
+            );
+        }
     }
 
     /// A known key produces no refusal log.
     #[test]
     fn an_admitted_key_logs_no_refusal() {
         let known = fresh_spki();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = CaptureSubscriber {
-            lines: Arc::clone(&lines),
-        };
-        tracing::subscriber::with_default(subscriber, || {
-            let verifier = server_verifier(vec![known.clone()], Vec::new(), false);
+        let lines = lines();
+        tracing::subscriber::with_default(CaptureSubscriber::new(&lines), || {
+            let verifier = server_verifier(DialKind::Paired, vec![known.clone()], false);
             verifier
                 .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
                 .expect("a known key must pass");
         });
 
-        let captured = lines.lock().expect("the capture lock must hold").join("\n");
+        let captured = captured(&lines);
         assert!(
             captured.is_empty(),
             "an admitted key must produce no log line: {captured}"
@@ -953,7 +884,7 @@ mod tests {
     /// The `Debug` output names the side only.
     #[test]
     fn debug_names_the_side() {
-        let server = server_verifier(Vec::new(), Vec::new(), false);
+        let server = server_verifier(DialKind::Paired, Vec::new(), false);
         assert!(format!("{server:?}").contains("server"));
         let target = DeviceId::from_spki(&fresh_spki());
         let client = PeerVerifier::client(ClientPolicy::Target(target.clone()));

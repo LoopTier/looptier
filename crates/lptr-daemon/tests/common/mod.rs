@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
-    ClientPolicy, HandshakeOutcome, PairingGate, SecureError, SessionMode, TrustLookup, TrustState,
+    ClientPolicy, DialKind, HandshakeOutcome, PairingGate, SecureError, ServerConfigs, TrustLookup,
+    TrustState,
 };
 use lptr_trust::store::{PeerRecord, TrustStore};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -83,8 +84,9 @@ impl PairingGate for TestGate {
 
 /// Accept one connection as the listener of `party`.
 ///
-/// The listener admits the keys of `known` and answers the pairing gate with
-/// `gate_open`.
+/// The listener admits the keys of `known` on a paired dial. It answers the
+/// pairing gate with `gate_open` on a pairing dial. The preamble of the
+/// dialer selects the policy.
 #[allow(dead_code)]
 pub async fn accept_as<S>(
     stream: S,
@@ -97,8 +99,8 @@ where
 {
     let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known });
     let gate: Arc<dyn PairingGate> = Arc::new(TestGate(gate_open));
-    let config = lptr_secure::server_config(party.signer(), Arc::clone(&trust), Arc::clone(&gate))?;
-    lptr_secure::accept(stream, config, trust.as_ref(), gate.as_ref()).await
+    let configs = ServerConfigs::new(party.signer(), trust, gate)?;
+    lptr_secure::accept(stream, &configs).await
 }
 
 /// A trust store that answers `Unknown` after a delay.
@@ -123,7 +125,8 @@ impl TrustLookup for SlowTrust {
 /// Accept one connection as a listener that refuses after `delay`.
 ///
 /// The listener knows no key and keeps its pairing gate closed, so it
-/// refuses every dialer. The delay holds the refusal back.
+/// refuses every dialer. On a paired dial the slow trust lookup holds the
+/// refusal back by `delay`.
 #[allow(dead_code)]
 pub async fn accept_as_refusing_late<S>(
     stream: S,
@@ -135,11 +138,14 @@ where
 {
     let trust: Arc<dyn TrustLookup> = Arc::new(SlowTrust { delay });
     let gate: Arc<dyn PairingGate> = Arc::new(TestGate(false));
-    let config = lptr_secure::server_config(party.signer(), Arc::clone(&trust), Arc::clone(&gate))?;
-    lptr_secure::accept(stream, config, trust.as_ref(), gate.as_ref()).await
+    let configs = ServerConfigs::new(party.signer(), trust, gate)?;
+    lptr_secure::accept(stream, &configs).await
 }
 
 /// Dial the listener as `party` and pin the target Device ID.
+///
+/// The dial declares the paired intent, as a session with a paired peer
+/// does.
 #[allow(dead_code)]
 pub async fn dial_as<S>(
     stream: S,
@@ -150,7 +156,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let config = lptr_secure::client_config(party.signer(), ClientPolicy::Target(target))?;
-    lptr_secure::connect(stream, config, SessionMode::Paired).await
+    lptr_secure::connect(stream, config, DialKind::Paired).await
 }
 
 /// Make the socket answer with a TCP reset when it closes.
