@@ -15,6 +15,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// How long the driver waits for the inbound request on the target.
@@ -305,6 +306,10 @@ struct RunningCommand {
     stderr_bytes: Arc<Mutex<Vec<u8>>>,
     /// The pipe to the standard input of the command.
     stdin: Option<ChildStdin>,
+    /// The reader thread of stdout, until the join takes it.
+    stdout_reader: Option<JoinHandle<()>>,
+    /// The reader thread of stderr, until the join takes it.
+    stderr_reader: Option<JoinHandle<()>>,
 }
 
 impl RunningCommand {
@@ -317,7 +322,7 @@ impl RunningCommand {
         let stdout = Arc::new(Mutex::new(Vec::new()));
         let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
         let (tx, lines) = mpsc::channel();
-        super::capture_stream(
+        let stdout_reader = super::capture_stream(
             out,
             Arc::clone(&stdout_bytes),
             Arc::clone(&stdout),
@@ -326,7 +331,8 @@ impl RunningCommand {
 
         let stderr = Arc::new(Mutex::new(Vec::new()));
         let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
-        super::capture_stream(err, Arc::clone(&stderr_bytes), Arc::clone(&stderr), None);
+        let stderr_reader =
+            super::capture_stream(err, Arc::clone(&stderr_bytes), Arc::clone(&stderr), None);
 
         Self {
             child,
@@ -336,6 +342,8 @@ impl RunningCommand {
             stdout_bytes,
             stderr_bytes,
             stdin,
+            stdout_reader: Some(stdout_reader),
+            stderr_reader: Some(stderr_reader),
         }
     }
 
@@ -403,10 +411,24 @@ impl RunningCommand {
     /// `bound` names the wait that produced `status`. The value reaches
     /// the assertion message of a case that expected an end.
     ///
-    /// The reader threads can lag the exit, so the call gives them a short
-    /// moment before it reads the buffers.
-    fn end(&self, status: Option<ExitStatus>, bound: Duration) -> CommandEnd {
-        std::thread::sleep(Duration::from_millis(200));
+    /// A command that still runs gets a kill first. The two pipes then
+    /// reach their end, and both reader threads finish. The call joins
+    /// them before it reads the buffers. A snapshot before the join can
+    /// miss the tail of the output. A negative scan on that snapshot is a
+    /// false green.
+    fn end(&mut self, status: Option<ExitStatus>, bound: Duration) -> CommandEnd {
+        if status.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        // The command holds the write end of both pipes. It has exited
+        // now, so both reader threads reach the end of their stream.
+        if let Some(handle) = self.stdout_reader.take() {
+            super::join_reader(handle, "command stdout");
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            super::join_reader(handle, "command stderr");
+        }
         CommandEnd {
             status,
             bound,

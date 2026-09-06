@@ -7,6 +7,7 @@ use assert_cmd::Command;
 use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
 #[allow(dead_code)]
@@ -26,13 +27,20 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
 ///
 /// `sender` receives every line as it arrives. A caller that waits for one
 /// line passes a channel; another caller passes `None`.
+///
+/// The caller must keep the returned handle and join the thread before it
+/// reads the buffers. The thread ends when the stream reaches its end. A
+/// snapshot that a caller takes earlier can miss the tail of the stream.
+/// [`join_reader`] holds the bound of that join.
 #[allow(dead_code)]
+#[must_use = "the reader thread must be joined before a snapshot"]
 pub fn capture_stream<R>(
     mut stream: R,
     bytes: Arc<Mutex<Vec<u8>>>,
     lines: Arc<Mutex<Vec<String>>>,
     sender: Option<std::sync::mpsc::Sender<String>>,
-) where
+) -> JoinHandle<()>
+where
     R: Read + Send + 'static,
 {
     std::thread::spawn(move || {
@@ -60,7 +68,53 @@ pub fn capture_stream<R>(
         if !pending.is_empty() {
             push_line(&lines, sender.as_ref(), &pending);
         }
-    });
+    })
+}
+
+/// How long a reader thread may take to reach the end of its stream.
+///
+/// The thread ends when the process closes the write end of the pipe. The
+/// bound covers the scheduling of that last read on a loaded host.
+#[allow(dead_code)]
+const READER_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long a service may take to exit after SIGTERM.
+///
+/// The shutdown closes the sessions, stops the discovery, and closes every
+/// overlay stack. The wait for the rejoin task alone carries a 10-second
+/// bound. The observed time of an idle service is 2.1 seconds.
+#[allow(dead_code)]
+const SERVICE_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// How long a service may take to exit inside a drop.
+///
+/// A drop runs on the failure path of a test, where the output no longer
+/// matters. It keeps a short bound and then sends SIGKILL.
+#[allow(dead_code)]
+const SERVICE_DROP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Wait for one reader thread to reach the end of its stream.
+///
+/// The caller must close the write end of the pipe first. It closes when
+/// the process that holds it exits.
+///
+/// The wait carries a bound. A thread that still runs at the bound fails
+/// the test with the name of its stream. Without the bound one stuck
+/// reader would hold the whole suite.
+#[allow(dead_code)]
+pub fn join_reader(handle: JoinHandle<()>, label: &str) {
+    let deadline = std::time::Instant::now() + READER_JOIN_BOUND;
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the {label} reader must reach the end of the stream within \
+             {READER_JOIN_BOUND:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    handle
+        .join()
+        .unwrap_or_else(|_| panic!("the {label} reader must not panic"));
 }
 
 /// Add one captured line to the buffer and to the channel.
@@ -96,6 +150,24 @@ pub struct ServiceProcess {
     stderr_bytes: Arc<Mutex<Vec<u8>>>,
     /// Every raw stdout byte of the process.
     stdout_bytes: Arc<Mutex<Vec<u8>>>,
+    /// The reader thread of stderr, until the join takes it.
+    stderr_reader: Option<JoinHandle<()>>,
+    /// The reader thread of stdout, until the join takes it.
+    stdout_reader: Option<JoinHandle<()>>,
+}
+
+/// Every raw byte that one service wrote before it stopped.
+///
+/// [`ServiceProcess::stop_and_collect`] is the only source of this value.
+/// The service has exited and both reader threads have joined, so each
+/// buffer holds the whole stream. A leak scan needs that guarantee: a
+/// missing tail byte would pass a negative scan.
+#[allow(dead_code)]
+pub struct ServiceCapture {
+    /// Every raw stdout byte of the service.
+    pub stdout: Vec<u8>,
+    /// Every raw stderr byte of the service.
+    pub stderr: Vec<u8>,
 }
 
 /// Builder for a `ServiceProcess` with extra configuration.
@@ -159,7 +231,7 @@ impl ServiceProcess {
         // Buffer stderr in the background, as bytes and as lines.
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-        capture_stream(
+        let stderr_reader = capture_stream(
             stderr,
             Arc::clone(&stderr_bytes),
             Arc::clone(&stderr_lines),
@@ -171,7 +243,7 @@ impl ServiceProcess {
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stdout_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        capture_stream(
+        let stdout_reader = capture_stream(
             stdout,
             Arc::clone(&stdout_bytes),
             Arc::clone(&stdout_lines),
@@ -220,6 +292,8 @@ impl ServiceProcess {
             stdout_lines,
             stderr_bytes,
             stdout_bytes,
+            stderr_reader: Some(stderr_reader),
+            stdout_reader: Some(stdout_reader),
         }
     }
 
@@ -247,25 +321,75 @@ impl ServiceProcess {
             .clone()
     }
 
-    /// Return every raw stderr byte of the process.
+    /// Stop the service and return every raw byte of both streams.
     ///
-    /// A leak scan reads the bytes, not the lines. A lossy conversion can
-    /// hide a raw key byte.
+    /// The call stops the process, joins both reader threads, and then
+    /// reads the buffers. A leak scan reads the bytes, not the lines: a
+    /// lossy conversion can hide a raw key byte.
+    ///
+    /// The stop comes first for a reason. The write ends of the two pipes
+    /// belong to the process. They close when it exits, and only then does
+    /// a reader thread reach the end of its stream. A snapshot before that
+    /// point can miss the tail of the log, which turns a negative scan
+    /// into a false green.
     #[allow(dead_code)]
-    pub fn raw_stderr(&self) -> Vec<u8> {
-        self.stderr_bytes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    pub fn stop_and_collect(&mut self) -> ServiceCapture {
+        assert!(
+            self.stop(SERVICE_STOP_BOUND),
+            "the service must exit on SIGTERM within {SERVICE_STOP_BOUND:?}; \
+             a killed service writes no tail, and a scan of that log is a \
+             false green"
+        );
+        if let Some(handle) = self.stdout_reader.take() {
+            join_reader(handle, "service stdout");
+        }
+        if let Some(handle) = self.stderr_reader.take() {
+            join_reader(handle, "service stderr");
+        }
+        ServiceCapture {
+            stdout: self
+                .stdout_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            stderr: self
+                .stderr_bytes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        }
     }
 
-    /// Return every raw stdout byte of the process.
-    #[allow(dead_code)]
-    pub fn raw_stdout(&self) -> Vec<u8> {
-        self.stdout_bytes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+    /// Stop the process and reap it.
+    ///
+    /// The call sends SIGTERM for a clean shutdown and waits `bound` for
+    /// the exit. It then sends SIGKILL. A process that already exited
+    /// keeps its state. The check before the signal avoids a signal to a
+    /// reused identifier.
+    ///
+    /// Returns true when the process exited by itself. A false return
+    /// means that SIGKILL ended it, so the tail of its output is lost.
+    fn stop(&mut self, bound: std::time::Duration) -> bool {
+        match self.child.try_wait() {
+            Ok(Some(_)) => return true, // already exited
+            Err(_) => return false,     // cannot determine state
+            Ok(None) => {}              // still running, continue to signal
+        }
+
+        let pid = self.child.id() as i32;
+        // SAFETY: the identifier belongs to the child of this process. The
+        // check above showed that the child did not exit yet. No other
+        // code reaps this child.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        if self.wait(bound).is_some() {
+            return true;
+        }
+        // SIGKILL as a fallback.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        false
     }
 
     /// Wait for one line of the service log.
@@ -325,36 +449,7 @@ impl ServiceProcess {
 
 impl Drop for ServiceProcess {
     fn drop(&mut self) {
-        // Check whether the process already exited before sending a
-        // signal. This avoids killing a reused PID.
-        match self.child.try_wait() {
-            Ok(Some(_)) => return, // already exited
-            Err(_) => return,      // cannot determine state
-            Ok(None) => {}         // still running, continue to signal
-        }
-
-        let pid = self.child.id() as i32;
-        // Send SIGTERM for a clean shutdown.
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        // Wait up to 2 seconds for the process to exit.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(_) => break,
-            }
-        }
-        // SIGKILL as a fallback.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop(SERVICE_DROP_BOUND);
     }
 }
 

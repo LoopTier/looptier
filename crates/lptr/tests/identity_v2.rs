@@ -658,26 +658,35 @@ fn localized() {
 /// Both services start on an empty directory, so the creation path of the
 /// store is the one under test.
 ///
+/// The case stops both services and joins their reader threads before it
+/// reads their logs. The tail of a log arrives only after the process
+/// closes its pipe.
+///
 /// Falsification: write the new PKCS#8 document to the standard error with
 /// `stderr().write_all` in `FileKeyStore::create`. The raw scan of the
 /// service log then goes RED.
+///
+/// Falsification of the drain: write the identity file to the standard
+/// error at the end of `cmd_service_run`, after `rt.shutdown_timeout`. The
+/// key material is then the tail of the stream, and the base64 scan of the
+/// service log goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn no_key_leak() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
 
-    let service_a = ServiceProcess::builder(tmp_a.path())
+    let mut service_a = ServiceProcess::builder(tmp_a.path())
         .env("RUST_LOG", "debug")
         .start();
-    let service_b = ServiceProcess::builder(tmp_b.path())
+    let mut service_b = ServiceProcess::builder(tmp_b.path())
         .env("RUST_LOG", "debug")
         .start();
 
     // Every command of the case runs against a proxy. The case then reads
     // the answers of the service as bytes, not only as rendered output.
-    let proxy_a = IpcProxy::start(tmp_a.path());
-    let proxy_b = IpcProxy::start(tmp_b.path());
+    let mut proxy_a = IpcProxy::start(tmp_a.path());
+    let mut proxy_b = IpcProxy::start(tmp_b.path());
 
     // Give the discovery of both services time to publish.
     std::thread::sleep(Duration::from_secs(4));
@@ -752,15 +761,21 @@ fn no_key_leak() {
 
     // The service log of both ends, at the debug level. The proxy adds
     // every byte that each service sent over its local socket.
-    for (index, service) in [&service_a, &service_b].into_iter().enumerate() {
-        captures.push((format!("the log of service {index}"), service.raw_stdout()));
-        captures.push((
-            format!("the errors of service {index}"),
-            service.raw_stderr(),
-        ));
+    //
+    // Each service stops before the case reads its log. The stop closes
+    // the write end of both pipes, and the reader threads then reach the
+    // end of the stream. A read before the stop can miss the tail of the
+    // log. The same rule holds for the recorded answers of the proxy.
+    for (index, service) in [&mut service_a, &mut service_b].into_iter().enumerate() {
+        let capture = service.stop_and_collect();
+        captures.push((format!("the log of service {index}"), capture.stdout));
+        captures.push((format!("the errors of service {index}"), capture.stderr));
     }
-    for (index, proxy) in [&proxy_a, &proxy_b].into_iter().enumerate() {
-        captures.push((format!("the answers of service {index}"), proxy.bytes()));
+    for (index, proxy) in [&mut proxy_a, &mut proxy_b].into_iter().enumerate() {
+        captures.push((
+            format!("the answers of service {index}"),
+            proxy.stop_and_collect(),
+        ));
     }
 
     let keys = [
@@ -828,7 +843,14 @@ struct IpcProxy {
     replies: Arc<Mutex<Vec<u8>>>,
     /// The stop flag of the accept loop.
     stop: Arc<AtomicBool>,
+    /// One recorder thread per accepted connection.
+    recorders: Recorders,
+    /// The accept loop, until the stop takes it.
+    accepter: Option<std::thread::JoinHandle<()>>,
 }
+
+/// The recorder threads of one proxy, one per accepted connection.
+type Recorders = Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>;
 
 impl IpcProxy {
     /// Start a proxy in front of the socket of one service.
@@ -842,18 +864,25 @@ impl IpcProxy {
 
         let replies = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let recorders: Recorders = Arc::new(Mutex::new(Vec::new()));
         let target = service_dir.join("lptr.sock");
         let thread_replies = Arc::clone(&replies);
         let thread_stop = Arc::clone(&stop);
+        let thread_recorders = Arc::clone(&recorders);
 
-        std::thread::spawn(move || {
+        let accepter = std::thread::spawn(move || {
             while !thread_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((client, _)) => {
                         client
                             .set_nonblocking(false)
                             .expect("the accepted socket must block");
-                        forward(client, &target, Arc::clone(&thread_replies));
+                        forward(
+                            client,
+                            &target,
+                            Arc::clone(&thread_replies),
+                            &thread_recorders,
+                        );
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(10));
@@ -863,7 +892,13 @@ impl IpcProxy {
             }
         });
 
-        Self { dir, replies, stop }
+        Self {
+            dir,
+            replies,
+            stop,
+            recorders,
+            accepter: Some(accepter),
+        }
     }
 
     /// The directory that a command uses to reach this proxy.
@@ -871,8 +906,25 @@ impl IpcProxy {
         self.dir.path()
     }
 
-    /// Every recorded byte of the service.
-    fn bytes(&self) -> Vec<u8> {
+    /// Stop the proxy and return every recorded byte of the service.
+    ///
+    /// The call stops the accept loop and joins every recorder thread.
+    /// Each thread ends when the service closes its side of that
+    /// connection. A read before the join can miss the tail of an answer.
+    fn stop_and_collect(&mut self) -> Vec<u8> {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.accepter.take() {
+            common::join_reader(handle, "proxy accept loop");
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = self
+            .recorders
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .drain(..)
+            .collect();
+        for handle in handles {
+            common::join_reader(handle, "proxy recorder");
+        }
         self.replies
             .lock()
             .unwrap_or_else(|held| held.into_inner())
@@ -887,7 +939,10 @@ impl Drop for IpcProxy {
 }
 
 /// Forward one accepted connection to the service and record the answers.
-fn forward(client: UnixStream, target: &Path, replies: Arc<Mutex<Vec<u8>>>) {
+///
+/// The recorder thread of the answer direction joins `recorders`. The
+/// caller joins it before it reads the recorded bytes.
+fn forward(client: UnixStream, target: &Path, replies: Arc<Mutex<Vec<u8>>>, recorders: &Recorders) {
     let Ok(service) = UnixStream::connect(target) else {
         return;
     };
@@ -900,9 +955,12 @@ fn forward(client: UnixStream, target: &Path, replies: Arc<Mutex<Vec<u8>>>) {
         copy_stream(client, service_out, None);
     });
     // The answer of the service to the command.
-    std::thread::spawn(move || {
+    let recorder = std::thread::spawn(move || {
         copy_stream(service, client_out, Some(replies));
     });
+    if let Ok(mut kept) = recorders.lock() {
+        kept.push(recorder);
+    }
 }
 
 /// Copy one direction of a connection and record it when asked.
