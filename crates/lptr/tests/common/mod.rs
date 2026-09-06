@@ -4,7 +4,7 @@ pub mod headscale;
 pub mod pairing;
 
 use assert_cmd::Command;
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 
@@ -14,6 +14,68 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
     let mut cmd = Command::cargo_bin("lptr").expect("lptr binary must exist");
     cmd.env("LPTR_DATA_DIR", data_dir);
     cmd
+}
+
+/// Read one stream to its end, keep every byte, and split the lines.
+///
+/// The call starts one thread and returns at once. The byte buffer holds
+/// the raw stream, which a leak scan needs. The line buffer holds the same
+/// content, split at every newline, with a lossy conversion of each line.
+/// A line reader alone stops at the first byte that is not UTF-8. A scan of
+/// its output would then miss the rest of the stream.
+///
+/// `sender` receives every line as it arrives. A caller that waits for one
+/// line passes a channel; another caller passes `None`.
+#[allow(dead_code)]
+pub fn capture_stream<R>(
+    mut stream: R,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    lines: Arc<Mutex<Vec<String>>>,
+    sender: Option<std::sync::mpsc::Sender<String>>,
+) where
+    R: Read + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        let mut pending: Vec<u8> = Vec::new();
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            if let Ok(mut kept) = bytes.lock() {
+                kept.extend_from_slice(&buffer[..read]);
+            }
+            pending.extend_from_slice(&buffer[..read]);
+            while let Some(index) = pending.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = pending.drain(..=index).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                push_line(&lines, sender.as_ref(), &line);
+            }
+        }
+        // The last line of a stream can arrive without a newline.
+        if !pending.is_empty() {
+            push_line(&lines, sender.as_ref(), &pending);
+        }
+    });
+}
+
+/// Add one captured line to the buffer and to the channel.
+fn push_line(
+    lines: &Arc<Mutex<Vec<String>>>,
+    sender: Option<&std::sync::mpsc::Sender<String>>,
+    line: &[u8],
+) {
+    let text = String::from_utf8_lossy(line).into_owned();
+    if let Ok(mut kept) = lines.lock() {
+        kept.push(text.clone());
+    }
+    if let Some(tx) = sender {
+        let _ = tx.send(text);
+    }
 }
 
 /// A running `lptr service run` process with RAII cleanup.
@@ -30,6 +92,10 @@ pub struct ServiceProcess {
     stderr_lines: Arc<Mutex<Vec<String>>>,
     /// Captured stdout lines, buffered by a background reader thread.
     stdout_lines: Arc<Mutex<Vec<String>>>,
+    /// Every raw stderr byte of the process.
+    stderr_bytes: Arc<Mutex<Vec<u8>>>,
+    /// Every raw stdout byte of the process.
+    stdout_bytes: Arc<Mutex<Vec<u8>>>,
 }
 
 /// Builder for a `ServiceProcess` with extra configuration.
@@ -90,42 +156,27 @@ impl ServiceProcess {
         let stdout = child.stdout.take().expect("stdout must be piped");
         let stderr = child.stderr.take().expect("stderr must be piped");
 
-        // Buffer stderr lines in the background.
+        // Buffer stderr in the background, as bytes and as lines.
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let stderr_lines_clone = Arc::clone(&stderr_lines);
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stderr);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        if let Ok(mut buf) = stderr_lines_clone.lock() {
-                            buf.push(l);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        capture_stream(
+            stderr,
+            Arc::clone(&stderr_bytes),
+            Arc::clone(&stderr_lines),
+            None,
+        );
 
-        // Buffer stdout lines in the background. Also send through a
-        // channel so the constructor can wait for the ready line.
+        // Buffer stdout the same way. The channel lets the constructor
+        // wait for the ready line.
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let stdout_lines_clone = Arc::clone(&stdout_lines);
+        let stdout_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                match line {
-                    Ok(l) => {
-                        if let Ok(mut buf) = stdout_lines_clone.lock() {
-                            buf.push(l.clone());
-                        }
-                        let _ = tx.send(l);
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
+        capture_stream(
+            stdout,
+            Arc::clone(&stdout_bytes),
+            Arc::clone(&stdout_lines),
+            Some(tx),
+        );
 
         let timeout = std::time::Duration::from_secs(15);
         let deadline = std::time::Instant::now() + timeout;
@@ -167,6 +218,8 @@ impl ServiceProcess {
             port,
             stderr_lines,
             stdout_lines,
+            stderr_bytes,
+            stdout_bytes,
         }
     }
 
@@ -189,6 +242,27 @@ impl ServiceProcess {
     #[allow(dead_code)]
     pub fn captured_stdout(&self) -> Vec<String> {
         self.stdout_lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return every raw stderr byte of the process.
+    ///
+    /// A leak scan reads the bytes, not the lines. A lossy conversion can
+    /// hide a raw key byte.
+    #[allow(dead_code)]
+    pub fn raw_stderr(&self) -> Vec<u8> {
+        self.stderr_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Return every raw stdout byte of the process.
+    #[allow(dead_code)]
+    pub fn raw_stdout(&self) -> Vec<u8> {
+        self.stdout_bytes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()

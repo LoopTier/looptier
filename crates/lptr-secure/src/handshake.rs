@@ -385,11 +385,15 @@ fn tls_error(error: &std::io::Error) -> Option<&rustls::Error> {
 mod tests {
     use std::io;
 
-    use lptr_identity::{DeviceSigner, SoftwareSigner};
+    use std::sync::Mutex;
+
+    use data_encoding::{BASE32_NOPAD, BASE64};
+    use lptr_identity::{DeviceSigner, KeyResidency, SignError, SoftwareSigner};
     use tokio::io::duplex;
 
     use super::*;
     use crate::config::{client_config, server_config};
+    use crate::session::Session;
     use crate::test_log::{CaptureSubscriber, captured, lines};
     use crate::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
 
@@ -571,6 +575,174 @@ mod tests {
             !captured.to_ascii_lowercase().contains(&key_hex[..32]),
             "the record must hold no key bytes: {captured}"
         );
+    }
+
+    /// A device signer that keeps every signature it made.
+    ///
+    /// The channel gives no interface for the signature bytes of a
+    /// handshake. The leak scan needs them, so the test wraps the software
+    /// signer and keeps each DER signature.
+    struct RecordingSigner {
+        /// The signer that holds the key and makes the signature.
+        inner: SoftwareSigner,
+        /// Every DER signature, in the order of production.
+        signatures: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl RecordingSigner {
+        /// Build a recording signer over a fresh software key.
+        fn generate() -> Self {
+            Self {
+                inner: SoftwareSigner::generate().expect("generate must succeed"),
+                signatures: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Return every signature that this signer made.
+        fn signatures(&self) -> Vec<Vec<u8>> {
+            self.signatures
+                .lock()
+                .unwrap_or_else(|held| held.into_inner())
+                .clone()
+        }
+    }
+
+    impl DeviceSigner for RecordingSigner {
+        fn public_key(&self) -> SpkiDer {
+            self.inner.public_key()
+        }
+
+        fn sign(&self, message: &[u8]) -> Result<Vec<u8>, SignError> {
+            let signature = self.inner.sign(message)?;
+            if let Ok(mut kept) = self.signatures.lock() {
+                kept.push(signature.clone());
+            }
+            Ok(signature)
+        }
+
+        fn residency(&self) -> KeyResidency {
+            self.inner.residency()
+        }
+    }
+
+    /// Assert that a text holds the bytes in none of five forms.
+    ///
+    /// The forms are base64, base32 without padding, hexadecimal, the
+    /// decimal list of `Debug`, and the raw bytes.
+    fn assert_no_bytes(text: &str, bytes: &[u8], label: &str) {
+        let lower = text.to_ascii_lowercase();
+        let base64 = BASE64.encode(bytes);
+        let base32 = BASE32_NOPAD.encode(bytes).to_ascii_lowercase();
+        let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        let decimal = format!("{bytes:?}");
+        let raw = bytes.len() <= text.len()
+            && text
+                .as_bytes()
+                .windows(bytes.len())
+                .any(|window| window == bytes);
+
+        assert!(
+            !text.contains(&base64),
+            "{label} must not print in the base64 form: {text}"
+        );
+        assert!(
+            !lower.contains(&base32),
+            "{label} must not print in the base32 form: {text}"
+        );
+        assert!(
+            !lower.contains(&hex),
+            "{label} must not print in the hexadecimal form: {text}"
+        );
+        assert!(
+            !text.contains(&decimal),
+            "{label} must not print in the decimal form: {text}"
+        );
+        assert!(!raw, "{label} must not appear as raw bytes: {text}");
+    }
+
+    /// A real handshake writes no secret to the log or the debug output.
+    ///
+    /// Both ends sign with a recording signer, so the case holds every DER
+    /// signature of the handshake. It also holds the exporter material of
+    /// both ends. The scan reads two texts. One is the log of the
+    /// handshake. The other is the debug text of the two outcomes, the
+    /// session, and the multiplexer. Neither may hold a secret, in none of
+    /// five forms.
+    ///
+    /// The two public keys stay out of this scan. Both ends send them in
+    /// the clear in the certificate message of the handshake.
+    ///
+    /// Falsification: log the signature with `tracing::debug!` in
+    /// `EcdsaP256Signer::sign`, or log the material with `tracing::debug!`
+    /// in `export_sas`. The scan of the log then goes RED.
+    #[tokio::test]
+    async fn no_material_in_output() {
+        let dialer = Arc::new(RecordingSigner::generate());
+        let listener = Arc::new(RecordingSigner::generate());
+        let listener_signer = Arc::clone(&listener) as Arc<dyn DeviceSigner>;
+        let dialer_signer = Arc::clone(&dialer) as Arc<dyn DeviceSigner>;
+
+        let configs = ServerConfigs::new(
+            listener_signer,
+            Arc::new(TestTrust { known: Vec::new() }),
+            Arc::new(TestGate(true)),
+        )
+        .expect("the listener configurations must build");
+        let client_cfg = client_config(dialer_signer, ClientPolicy::Learn)
+            .expect("the dialer configuration must build");
+
+        let lines = lines();
+        let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+            .await
+            .expect("the dial must complete");
+        let (_listen_stream, listen_outcome) = listen
+            .await
+            .expect("the listen task must finish")
+            .expect("the listen must complete");
+
+        drop(guard);
+        let log = captured(&lines);
+
+        // The scan says nothing about an empty log. Both ends write one
+        // record of the completed handshake, so both roles must appear.
+        for role in ["role=dial", "role=listen"] {
+            assert!(log.contains(role), "the log must hold {role}: {log}");
+        }
+
+        let session = Session::new(
+            listen_outcome.peer_device_id().clone(),
+            listen_outcome.mode(),
+            false,
+        );
+        let debug_text = format!(
+            "{dial_outcome:?} {listen_outcome:?} {session:?} {:?}",
+            session.mux()
+        );
+
+        // Both ends of a pairing handshake sign, so both recorders must
+        // hold at least one signature. An empty recorder would make the
+        // scan below say nothing.
+        let mut secrets: Vec<Vec<u8>> = Vec::new();
+        for (signer, role) in [(&dialer, "dialer"), (&listener, "listener")] {
+            let signatures = signer.signatures();
+            assert!(!signatures.is_empty(), "the {role} must sign the handshake");
+            secrets.extend(signatures);
+        }
+        for outcome in [&dial_outcome, &listen_outcome] {
+            let material = outcome
+                .sas_material()
+                .expect("a pairing handshake must export the material");
+            secrets.push(material.to_vec());
+        }
+
+        for secret in &secrets {
+            assert_no_bytes(&log, secret, "the handshake log");
+            assert_no_bytes(&debug_text, secret, "the debug output");
+        }
     }
 
     /// A paired dial from a known key gives a paired session.

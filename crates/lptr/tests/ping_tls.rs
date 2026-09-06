@@ -51,8 +51,18 @@ impl LogSink {
 
     /// Return the whole captured log as one text.
     fn text(&self) -> String {
-        let buffer = self.0.lock().unwrap_or_else(|held| held.into_inner());
-        String::from_utf8_lossy(&buffer).into_owned()
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+
+    /// Return every raw byte of the captured log.
+    ///
+    /// A leak scan reads the bytes. A lossy conversion can hide a raw key
+    /// byte.
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
     }
 }
 
@@ -335,6 +345,10 @@ async fn accept_loop(listener: TcpListener, configs: Arc<ServerConfigs>, daemon:
 /// parameters of the handshake and the time it took. The log holds no key
 /// material.
 ///
+/// The leak scan reads the raw bytes of the log and of both command
+/// streams. It covers the private key of both services. The five forms are
+/// base64, base32, hexadecimal, the decimal list, and the raw bytes.
+///
 /// Falsification: remove the `log_handshake` call from `connect` and from
 /// `accept` in `lptr-secure`. Every field assertion then goes RED.
 #[tokio::test]
@@ -362,6 +376,8 @@ async fn paired_ping() {
     let output = service_a.run_cli(&["point", "ping", &target]).await;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let raw_stdout = output.stdout.clone();
+    let raw_stderr = output.stderr.clone();
     assert!(
         output.status.success(),
         "the ping must succeed; stderr=[{stderr}]"
@@ -399,10 +415,18 @@ async fn paired_ping() {
     );
     println!("handshake time: {duration} ms");
 
-    assert_no_private_key(&log, service_a.dir());
-    assert_no_private_key(&log, service_b.dir());
-    assert_no_private_key(&stdout, service_a.dir());
-    assert_no_private_key(&stderr, service_a.dir());
+    // Both services log into one sink, so the sink is the log of both
+    // ends. The scan covers the key of each service in every capture.
+    let captures = [
+        ("the service log", sink.bytes()),
+        ("the command output", raw_stdout),
+        ("the command errors", raw_stderr),
+    ];
+    for dir in [service_a.dir(), service_b.dir()] {
+        for (label, capture) in &captures {
+            assert_no_private_key(capture, dir, label);
+        }
+    }
 }
 
 /// A dial to a service whose key derives to another Device ID is refused.
@@ -506,7 +530,7 @@ fn first_duration_ms(log: &str) -> Option<u128> {
 /// The scan covers five forms of the key. The first two are the base64 field
 /// of the identity file and the raw base64. The other three are the
 /// hexadecimal string, the decimal debug list, and the base32 form.
-fn assert_no_private_key(text: &str, data_dir: &Path) {
+fn assert_no_private_key(capture: &[u8], data_dir: &Path, label: &str) {
     let path = data_dir.join("identity").join("identity.toml");
     let content = std::fs::read_to_string(&path).expect("the identity file must exist");
     let table: toml::Table = content.parse().expect("the identity file must parse");
@@ -517,25 +541,29 @@ fn assert_no_private_key(text: &str, data_dir: &Path) {
         .decode(field.as_bytes())
         .expect("the private key must decode");
 
+    let text = String::from_utf8_lossy(capture);
     let lower = text.to_ascii_lowercase();
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let base32 = BASE32_NOPAD.encode(&bytes).to_ascii_lowercase();
     let decimal = format!("{bytes:?}");
+    let raw =
+        bytes.len() <= capture.len() && capture.windows(bytes.len()).any(|window| window == bytes);
 
     assert!(
         !text.contains(field),
-        "the text must hold no key from the file"
+        "{label} must hold no key in the base64 form"
     );
     assert!(
         !lower.contains(&hex),
-        "the text must hold no key in the hexadecimal form"
+        "{label} must hold no key in the hexadecimal form"
     );
     assert!(
         !lower.contains(&base32),
-        "the text must hold no key in the base32 form"
+        "{label} must hold no key in the base32 form"
     );
     assert!(
         !text.contains(&decimal),
-        "the text must hold no key in the decimal form"
+        "{label} must hold no key in the decimal form"
     );
+    assert!(!raw, "{label} must hold no raw key byte");
 }

@@ -3265,6 +3265,7 @@ name = "lptr-secure"
 version = "0.1.0"
 dependencies = [
  "ciborium",
+ "data-encoding",
  "lptr-identity",
  "lptr-proto",
  "rustls",

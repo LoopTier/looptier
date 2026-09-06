@@ -17,6 +17,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
 use lptr_proto::{PREAMBLE_LEN, build_preamble};
 use lptr_secure::config::client_config;
@@ -1228,19 +1229,47 @@ async fn outcome_debug_redacts() {
 // Shared helpers of the refusal cases
 // ---------------------------------------------------------------------------
 
-/// Assert that a text holds the bytes in neither the hexadecimal nor the
-/// decimal form.
+/// Assert that a text holds the bytes in none of five forms.
+///
+/// The forms are base64, base32 without padding, hexadecimal, the decimal
+/// list of `Debug`, and the raw bytes. The command line suite scans the
+/// same five forms in `identity_v2::assert_no_key`.
 fn assert_no_bytes(text: &str, bytes: &[u8], label: &str) {
+    let lower = text.to_ascii_lowercase();
+    let base64 = BASE64.encode(bytes);
+    let base32 = BASE32_NOPAD.encode(bytes).to_ascii_lowercase();
     let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
     let decimal = format!("{bytes:?}");
+
     assert!(
-        !text.to_ascii_lowercase().contains(&hex),
+        !text.contains(&base64),
+        "{label} must not print in the base64 form: {text}"
+    );
+    assert!(
+        !lower.contains(&base32),
+        "{label} must not print in the base32 form: {text}"
+    );
+    assert!(
+        !lower.contains(&hex),
         "{label} must not print in the hexadecimal form: {text}"
     );
     assert!(
         !text.contains(&decimal),
         "{label} must not print in the decimal form: {text}"
     );
+    assert!(
+        !holds_bytes(text.as_bytes(), bytes),
+        "{label} must not appear as raw bytes: {text}"
+    );
+}
+
+/// Report whether a byte sequence holds another one.
+fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 /// Send a preamble that the listener refuses and return its error.

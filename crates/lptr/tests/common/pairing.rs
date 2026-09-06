@@ -11,7 +11,7 @@
 //! Every command runs under a guard. A failed assertion therefore leaves no
 //! `lptr` process behind.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
@@ -66,6 +66,10 @@ pub struct CommandEnd {
     pub stdout: Vec<String>,
     /// Every line that the command wrote on stderr.
     pub stderr: Vec<String>,
+    /// Every raw byte that the command wrote on stdout.
+    pub stdout_bytes: Vec<u8>,
+    /// Every raw byte that the command wrote on stderr.
+    pub stderr_bytes: Vec<u8>,
 }
 
 #[allow(dead_code)]
@@ -295,6 +299,10 @@ struct RunningCommand {
     stdout: Arc<Mutex<Vec<String>>>,
     /// Every stderr line that arrived.
     stderr: Arc<Mutex<Vec<String>>>,
+    /// Every raw stdout byte that arrived.
+    stdout_bytes: Arc<Mutex<Vec<u8>>>,
+    /// Every raw stderr byte that arrived.
+    stderr_bytes: Arc<Mutex<Vec<u8>>>,
     /// The pipe to the standard input of the command.
     stdin: Option<ChildStdin>,
 }
@@ -307,32 +315,26 @@ impl RunningCommand {
         let stdin = child.stdin.take();
 
         let stdout = Arc::new(Mutex::new(Vec::new()));
+        let stdout_bytes = Arc::new(Mutex::new(Vec::new()));
         let (tx, lines) = mpsc::channel();
-        let stdout_buffer = Arc::clone(&stdout);
-        std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                if let Ok(mut buffer) = stdout_buffer.lock() {
-                    buffer.push(line.clone());
-                }
-                let _ = tx.send(line);
-            }
-        });
+        super::capture_stream(
+            out,
+            Arc::clone(&stdout_bytes),
+            Arc::clone(&stdout),
+            Some(tx),
+        );
 
         let stderr = Arc::new(Mutex::new(Vec::new()));
-        let stderr_buffer = Arc::clone(&stderr);
-        std::thread::spawn(move || {
-            for line in BufReader::new(err).lines().map_while(Result::ok) {
-                if let Ok(mut buffer) = stderr_buffer.lock() {
-                    buffer.push(line);
-                }
-            }
-        });
+        let stderr_bytes = Arc::new(Mutex::new(Vec::new()));
+        super::capture_stream(err, Arc::clone(&stderr_bytes), Arc::clone(&stderr), None);
 
         Self {
             child,
             lines,
             stdout,
             stderr,
+            stdout_bytes,
+            stderr_bytes,
             stdin,
         }
     }
@@ -348,6 +350,22 @@ impl RunningCommand {
     /// Return the stderr lines that arrived so far.
     fn stderr_snapshot(&self) -> Vec<String> {
         self.stderr
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Return every raw stdout byte that arrived so far.
+    fn stdout_bytes_snapshot(&self) -> Vec<u8> {
+        self.stdout_bytes
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Return every raw stderr byte that arrived so far.
+    fn stderr_bytes_snapshot(&self) -> Vec<u8> {
+        self.stderr_bytes
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .clone()
@@ -394,6 +412,8 @@ impl RunningCommand {
             bound,
             stdout: self.stdout_snapshot(),
             stderr: self.stderr_snapshot(),
+            stdout_bytes: self.stdout_bytes_snapshot(),
+            stderr_bytes: self.stderr_bytes_snapshot(),
         }
     }
 }

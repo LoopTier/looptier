@@ -651,13 +651,16 @@ fn localized() {
 ///
 /// The scan covers five forms of the key. Four forms are written: base64,
 /// hexadecimal, base32, and the decimal list. The fifth form is the raw
-/// bytes.
+/// bytes. Every capture stays a byte string. A lossy conversion can drop a
+/// raw key byte, and a line reader stops at the first byte that is not
+/// UTF-8.
 ///
 /// Both services start on an empty directory, so the creation path of the
 /// store is the one under test.
 ///
-/// Falsification: print the new PKCS#8 document on the standard error in
-/// `FileKeyStore::create`. The scan of the service log then goes RED.
+/// Falsification: write the new PKCS#8 document to the standard error with
+/// `stderr().write_all` in `FileKeyStore::create`. The raw scan of the
+/// service log then goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn no_key_leak() {
@@ -679,8 +682,10 @@ fn no_key_leak() {
     // Give the discovery of both services time to publish.
     std::thread::sleep(Duration::from_secs(4));
 
-    let mut views: Vec<String> = Vec::new();
-    for dir in [proxy_a.dir(), proxy_b.dir()] {
+    // Every capture stays a byte string. The scan reads the bytes, and it
+    // reads a lossy text of the same bytes for the written forms.
+    let mut captures: Vec<(String, Vec<u8>)> = Vec::new();
+    for (index, dir) in [proxy_a.dir(), proxy_b.dir()].into_iter().enumerate() {
         let output = lptr_cmd(dir)
             .env("LC_ALL", "C")
             .args(["point", "self"])
@@ -688,8 +693,14 @@ fn no_key_leak() {
             .output()
             .expect("point self must run");
         assert!(output.status.success(), "point self must succeed");
-        views.push(String::from_utf8_lossy(&output.stdout).into_owned());
-        views.push(String::from_utf8_lossy(&output.stderr).into_owned());
+        captures.push((
+            format!("the point self output of service {index}"),
+            output.stdout,
+        ));
+        captures.push((
+            format!("the point self errors of service {index}"),
+            output.stderr,
+        ));
     }
 
     let id_b = self_device_id(proxy_b.dir());
@@ -704,11 +715,26 @@ fn no_key_leak() {
         "the target must complete the pairing: {}",
         run.allow.stderr_text()
     );
-    views.push(run.request.stdout_text());
-    views.push(run.request.stderr_text());
-    views.push(run.allow.stdout_text());
-    views.push(run.allow.stderr_text());
-    views.push(run.requests_view.clone());
+    captures.push((
+        "the output of pair request".to_string(),
+        run.request.stdout_bytes.clone(),
+    ));
+    captures.push((
+        "the errors of pair request".to_string(),
+        run.request.stderr_bytes.clone(),
+    ));
+    captures.push((
+        "the output of access allow".to_string(),
+        run.allow.stdout_bytes.clone(),
+    ));
+    captures.push((
+        "the errors of access allow".to_string(),
+        run.allow.stderr_bytes.clone(),
+    ));
+    captures.push((
+        "the request view of the target".to_string(),
+        run.requests_view.clone().into_bytes(),
+    ));
 
     let ping = lptr_cmd(proxy_a.dir())
         .env("LC_ALL", "C")
@@ -721,37 +747,42 @@ fn no_key_leak() {
         "the ping must succeed: {}",
         String::from_utf8_lossy(&ping.stderr)
     );
-    views.push(String::from_utf8_lossy(&ping.stdout).into_owned());
-    views.push(String::from_utf8_lossy(&ping.stderr).into_owned());
+    captures.push(("the output of point ping".to_string(), ping.stdout));
+    captures.push(("the errors of point ping".to_string(), ping.stderr));
 
-    // The service log of both ends, at the debug level.
-    for service in [&service_a, &service_b] {
-        views.push(service.captured_stdout().join("\n"));
-        views.push(service.captured_stderr().join("\n"));
+    // The service log of both ends, at the debug level. The proxy adds
+    // every byte that each service sent over its local socket.
+    for (index, service) in [&service_a, &service_b].into_iter().enumerate() {
+        captures.push((format!("the log of service {index}"), service.raw_stdout()));
+        captures.push((
+            format!("the errors of service {index}"),
+            service.raw_stderr(),
+        ));
+    }
+    for (index, proxy) in [&proxy_a, &proxy_b].into_iter().enumerate() {
+        captures.push((format!("the answers of service {index}"), proxy.bytes()));
     }
 
     let keys = [
         identity_bytes(tmp_a.path(), "private_key_pkcs8"),
         identity_bytes(tmp_b.path(), "private_key_pkcs8"),
     ];
-    let text = views.join("\n");
     for key in &keys {
-        assert_no_key_text(&text, key, "the output and the log");
-        assert_no_key_text(&proxy_a.text(), key, "the answers of the first service");
-        assert_no_key_text(&proxy_b.text(), key, "the answers of the second service");
-        assert!(
-            !holds_bytes(&proxy_a.bytes(), key),
-            "the first service must send no raw key byte"
-        );
-        assert!(
-            !holds_bytes(&proxy_b.bytes(), key),
-            "the second service must send no raw key byte"
-        );
+        for (label, capture) in &captures {
+            assert_no_key(capture, key, label);
+        }
     }
 }
 
-/// Assert that a text holds a key in none of its four written forms.
-fn assert_no_key_text(text: &str, key: &[u8], label: &str) {
+/// Assert that a capture holds a key in none of five forms.
+///
+/// Four forms are written text: base64, base32 without padding,
+/// hexadecimal, and the decimal list of `Debug`. The fifth form is the raw
+/// bytes. The text forms come from a lossy conversion of the capture. The
+/// raw form comes from the bytes themselves, because a lossy conversion can
+/// drop a raw key byte.
+fn assert_no_key(capture: &[u8], key: &[u8], label: &str) {
+    let text = String::from_utf8_lossy(capture);
     let lower = text.to_ascii_lowercase();
     let base64 = BASE64.encode(key);
     let base32 = BASE32_NOPAD.encode(key).to_ascii_lowercase();
@@ -765,6 +796,10 @@ fn assert_no_key_text(text: &str, key: &[u8], label: &str) {
         "{label} must hold no hexadecimal key"
     );
     assert!(!text.contains(&decimal), "{label} must hold no decimal key");
+    assert!(
+        !holds_bytes(capture, key),
+        "{label} must hold no raw key byte"
+    );
 }
 
 /// Report whether a byte sequence holds another one.
@@ -842,11 +877,6 @@ impl IpcProxy {
             .lock()
             .unwrap_or_else(|held| held.into_inner())
             .clone()
-    }
-
-    /// The recorded bytes as text.
-    fn text(&self) -> String {
-        String::from_utf8_lossy(&self.bytes()).into_owned()
     }
 }
 
