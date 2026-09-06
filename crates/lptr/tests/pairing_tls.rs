@@ -170,7 +170,10 @@ fn full_pairing() {
 
 /// A wrong card aborts, and three of them start the cooldown.
 ///
-/// Each round picks a card that carries other symbols. No trust record
+/// Each round picks a card that carries other symbols. Both commands must
+/// end by themselves inside the bound of the driver, and both must report a
+/// failure. The target names the wrong pick. The requester learns the
+/// failed verification, which is the abort on both ends. No trust record
 /// appears. The counter of the target counts the three failures, because the
 /// cooldown protects the side that shows the cards.
 ///
@@ -193,8 +196,24 @@ fn wrong_card_aborts() {
     for round in 1..=3 {
         let run = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::Wrong);
         assert!(
-            !run.allow.success(),
-            "round {round}: the wrong card must abort the pairing"
+            run.allow.exited_with_failure(),
+            "round {round}: the wrong card must abort the pairing on the target: {}",
+            run.allow.end_text()
+        );
+        assert!(
+            run.allow.stderr_text().contains("wrong pick"),
+            "round {round}: the target must name the wrong pick: {}",
+            run.allow.stderr_text()
+        );
+        assert!(
+            run.request.exited_with_failure(),
+            "round {round}: the wrong card must abort the pairing on the requester: {}",
+            run.request.end_text()
+        );
+        assert!(
+            run.request.stderr_text().contains("pairing failed"),
+            "round {round}: the requester must report the failed pairing: {}",
+            run.request.stderr_text()
         );
         assert_eq!(
             paired_count(tmp_a.path()),
@@ -265,15 +284,26 @@ fn wrong_card_aborts() {
 /// A pairing without a pick aborts at the verification window.
 ///
 /// The target never sends a card number. The service of the target ends the
-/// verification at its window, and the requester learns that the pairing
-/// failed. Neither end writes a record.
+/// verification at its window, and the requester aborts. The requester must
+/// end by itself inside the bound of the driver. A requester that the driver
+/// has to end fails the case. Neither end writes a record.
+///
+/// The case asserts the failed exit, not one message. Two aborts race in the
+/// requester. One is its own read timeout. The other is the negative result
+/// of the target at the end of the window. Both bounds are 30 seconds, so
+/// either text can appear.
 ///
 /// The case waits the real window. The window is a service value, and no
 /// build of the command line can shorten it.
 ///
-/// Falsification: remove the pick timeout from the access handler of
-/// `lptr-daemon/src/ipc_server.rs`. The requester then waits for a pick that
-/// never comes, and the case ends at its budget.
+/// Falsification: the abort has two sources, so it needs two mutations.
+/// Multiply the pick timeout of the access handler in
+/// `lptr-daemon/src/ipc_server.rs` by 1000. Then give the verification wait
+/// of the requester in `lptr-trust/src/wire.rs` an hour on both of its
+/// bounds. No end then reaches the requester. The observed failure is:
+/// `the requester must abort without a pick: the command still ran after
+/// 45s`. The mutation of the access handler alone leaves the case green:
+/// the requester ends on its own read bound.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn verify_timeout_aborts() {
@@ -285,8 +315,9 @@ fn verify_timeout_aborts() {
     let run = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::None);
 
     assert!(
-        !run.request.success(),
-        "the requester must abort without a pick: {}",
+        run.request.exited_with_failure(),
+        "the requester must abort without a pick: {}; stdout={}",
+        run.request.end_text(),
         run.request.stdout_text()
     );
     assert_eq!(

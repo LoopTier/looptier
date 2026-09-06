@@ -26,11 +26,20 @@ const CARD_BUDGET: Duration = Duration::from_secs(20);
 /// How long the driver waits for the symbols of the requester.
 const TRIPLE_BUDGET: Duration = Duration::from_secs(20);
 
-/// How long the driver waits for a command that must end by itself.
+/// How long a command may take to end after the target sends its pick.
 ///
-/// The value covers the pending window, the verification window, and the
-/// dial of the requester.
-const EXIT_BUDGET: Duration = Duration::from_secs(180);
+/// The two services exchange the result of the pick, and then both
+/// commands return. The observed time on the validation host is one poll
+/// step of the driver, 50 milliseconds. The bound keeps a wide margin for
+/// a loaded host.
+const PICK_BOUND: Duration = Duration::from_secs(20);
+
+/// How long the requester may take to end when the target sends no pick.
+///
+/// The verification window of the target is 30 seconds. The target ends
+/// the window, answers the requester, and the requester returns. The bound
+/// adds 15 seconds of margin to the window.
+const NO_PICK_BOUND: Duration = Duration::from_secs(45);
 
 /// What the target does when the three cards appear.
 #[derive(Clone, Copy, Debug)]
@@ -49,6 +58,10 @@ pub enum Pick {
 pub struct CommandEnd {
     /// The exit status, or `None` when the driver had to end the command.
     pub status: Option<ExitStatus>,
+    /// How long the driver waited for the command to end by itself.
+    ///
+    /// The value is zero when the driver waited for no end at all.
+    pub bound: Duration,
     /// Every line that the command wrote on stdout.
     pub stdout: Vec<String>,
     /// Every line that the command wrote on stderr.
@@ -60,6 +73,28 @@ impl CommandEnd {
     /// Report whether the command ended with success.
     pub fn success(&self) -> bool {
         matches!(self.status, Some(status) if status.success())
+    }
+
+    /// Report whether the command ended by itself with a failure status.
+    ///
+    /// A command that the driver had to end returns false here. Its status
+    /// is `None`, so a case that expects an abort of the service fails on
+    /// it. Use [`CommandEnd::end_text`] in the assertion message: it names
+    /// the bound that the command overran.
+    pub fn exited_with_failure(&self) -> bool {
+        matches!(self.status, Some(status) if !status.success())
+    }
+
+    /// Describe how the command ended, for an assertion message.
+    ///
+    /// The text names the exit status, or the bound that the command
+    /// overran.
+    pub fn end_text(&self) -> String {
+        match self.status {
+            Some(status) => format!("the command exited with {status}"),
+            None if self.bound.is_zero() => "the driver ended the command".to_string(),
+            None => format!("the command still ran after {:?}", self.bound),
+        }
     }
 
     /// Return the whole stdout as one text.
@@ -161,17 +196,23 @@ pub fn drive_pairing(
         Pick::None => {}
     }
 
-    let request_status = request.wait(EXIT_BUDGET);
+    // Each outcome carries its own bound. A pick ends both commands at
+    // once. Without a pick the requester waits out the window of the
+    // target. The target command then stays in its read of the standard
+    // input, so the driver ends it.
+    let (request_bound, allow_bound) = match pick {
+        Pick::None => (NO_PICK_BOUND, Duration::ZERO),
+        _ => (PICK_BOUND, PICK_BOUND),
+    };
+    let request_status = request.wait(request_bound);
     let allow_status = match pick {
-        // The command reads its pick from the standard input. Without a
-        // pick it stays in that read, so the driver ends it.
         Pick::None => None,
-        _ => allow.wait(EXIT_BUDGET),
+        _ => allow.wait(allow_bound),
     };
 
     PairingRun {
-        request: request.end(request_status),
-        allow: allow.end(allow_status),
+        request: request.end(request_status, request_bound),
+        allow: allow.end(allow_status, allow_bound),
         triple,
         peer_line,
         cards,
@@ -341,12 +382,16 @@ impl RunningCommand {
 
     /// Collect the end state of the command.
     ///
+    /// `bound` names the wait that produced `status`. The value reaches
+    /// the assertion message of a case that expected an end.
+    ///
     /// The reader threads can lag the exit, so the call gives them a short
     /// moment before it reads the buffers.
-    fn end(&self, status: Option<ExitStatus>) -> CommandEnd {
+    fn end(&self, status: Option<ExitStatus>, bound: Duration) -> CommandEnd {
         std::thread::sleep(Duration::from_millis(200));
         CommandEnd {
             status,
+            bound,
             stdout: self.stdout_snapshot(),
             stderr: self.stderr_snapshot(),
         }
