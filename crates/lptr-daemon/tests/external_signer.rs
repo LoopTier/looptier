@@ -10,277 +10,27 @@
 
 mod support;
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
-use lptr_daemon::{Daemon, SessionCmd, run_session};
+use lptr_daemon::Daemon;
 use lptr_identity::{DeviceId, DeviceSigner, KeyResidency, SignError, SpkiDer};
-use lptr_secure::session::{Session, SessionTable};
-use lptr_secure::{ClientPolicy, DialKind, ServerConfigs, SessionMode};
-use lptr_trust::wire;
-use lptr_trust::wire::ResponderDecision;
 use support::external_signer::{EXTERNAL_SIGNER_TYPE, ExternalSigner};
+use support::live_pair::{STEP_BOUND, Service, holds_bytes, pair_the_two, ping_the_target};
 use tempfile::TempDir;
-use tokio::io::duplex;
-
-/// The buffer size of the in-memory connection.
-const DUPLEX_SIZE: usize = 64 * 1024;
 
 /// The display name of the service that the external signer drives.
 const EXTERNAL_NAME: &str = "External App";
 
-/// How long a case waits for one step of the pairing or the ping.
-const STEP_BOUND: Duration = Duration::from_secs(10);
-
-/// One service under test: the daemon and the directories that hold it.
-struct Service {
-    /// The daemon itself.
-    daemon: Arc<Daemon>,
-    /// The data directory of the service.
-    #[allow(dead_code)]
-    data_dir: TempDir,
-    /// The key store of the external signer, when it has one.
-    #[allow(dead_code)]
-    key_dir: Option<TempDir>,
-}
-
-impl Service {
-    /// Return the Device ID of this service.
-    fn device_id(&self) -> DeviceId {
-        self.daemon.identity().device_id().clone()
-    }
-
-    /// Return the display name of this service.
-    fn display_name(&self) -> String {
-        self.daemon.identity().display_name().to_string()
-    }
-
-    /// Build the listener configurations of this service.
-    ///
-    /// The policy is the policy of the running service. The trust store
-    /// answers for a paired peer. The pairing manager holds the gate.
-    fn server_configs(&self) -> Arc<ServerConfigs> {
-        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
-            Arc::clone(self.daemon.pairing_manager()),
-        ));
-        let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(lptr_daemon::TrustPeerLookup::new(
-            Arc::clone(self.daemon.trust_store()),
-        ));
-        Arc::new(
-            ServerConfigs::new(self.daemon.identity().signer(), trust, gate)
-                .expect("the listener configurations must build"),
-        )
-    }
-
-    /// Build the dial configuration of this service for one target.
-    fn client_config(&self, target: DeviceId) -> Arc<rustls::ClientConfig> {
-        lptr_secure::client_config(
-            self.daemon.identity().signer(),
-            ClientPolicy::Target(target),
-        )
-        .expect("the dialer configuration must build")
-    }
-}
-
 /// Start a service that runs on the external signer.
-fn external_service() -> Service {
+///
+/// The key store of the signer stands beside the data directory. The
+/// caller keeps the returned directory for the life of the case.
+fn external_service() -> (Service, TempDir) {
     let key_dir = TempDir::new().expect("the key store directory must open");
-    let data_dir = TempDir::new().expect("the data directory must open");
     let signer: Arc<dyn DeviceSigner> =
         Arc::new(ExternalSigner::open(key_dir.path()).expect("the external key must open"));
-    let daemon = Daemon::start_with_signer(
-        data_dir.path().to_path_buf(),
-        EXTERNAL_SIGNER_TYPE,
-        signer,
-        EXTERNAL_NAME,
-    )
-    .expect("the service must start on the external signer");
-    Service {
-        daemon: Arc::new(daemon),
-        data_dir,
-        key_dir: Some(key_dir),
-    }
-}
-
-/// Start a service that runs on the software signer of the core.
-fn software_service() -> Service {
-    let data_dir = TempDir::new().expect("the data directory must open");
-    let daemon =
-        Daemon::start(data_dir.path().to_path_buf()).expect("the software service must start");
-    Service {
-        daemon: Arc::new(daemon),
-        data_dir,
-        key_dir: None,
-    }
-}
-
-/// Read the identity file of a service.
-fn identity_text(service: &Service) -> String {
-    let path = service
-        .data_dir
-        .path()
-        .join("identity")
-        .join("identity.toml");
-    std::fs::read_to_string(path).expect("the identity file must exist")
-}
-
-/// Report whether a byte sequence holds another one.
-fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack
-            .windows(needle.len())
-            .any(|window| window == needle)
-}
-
-/// Run one full pairing between the two services.
-///
-/// The external service is the requester. The software service opens its
-/// pairing gate, and its picker takes the true card.
-async fn pair_the_two(external: &Service, software: &Service) {
-    let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let configs = software.server_configs();
-    let listen = tokio::spawn(async move { lptr_secure::accept(server_io, &configs).await });
-
-    let target = software.device_id();
-    let config = external.client_config(target.clone());
-    let (mut dial_stream, dial_outcome) =
-        lptr_secure::connect(client_io, config, DialKind::Pairing)
-            .await
-            .expect("the pairing dial must complete");
-    let (mut listen_stream, listen_outcome) = listen
-        .await
-        .expect("the listen task must finish")
-        .expect("the listen must complete");
-
-    // Both ends of one handshake export the same pairing material.
-    assert_eq!(
-        dial_outcome.sas_material(),
-        listen_outcome.sas_material(),
-        "both ends must export the same pairing material"
-    );
-
-    let requester_manager = Arc::clone(external.daemon.pairing_manager());
-    let requester_name = external.display_name();
-    let initiator = tokio::spawn(async move {
-        wire::run_initiator(
-            &mut dial_stream,
-            dial_outcome,
-            &target,
-            &requester_name,
-            &requester_manager,
-            tokio::sync::oneshot::channel::<()>().1,
-            |_| {},
-            |_, _| {},
-        )
-        .await
-    });
-
-    let target_manager = Arc::clone(software.daemon.pairing_manager());
-    let target_name = software.display_name();
-    let responder = tokio::spawn(async move {
-        wire::run_responder(
-            &mut listen_stream,
-            listen_outcome,
-            &target_name,
-            &target_manager,
-            async { ResponderDecision::Allow },
-            |_request_id, _cards, true_index| async move { Some(true_index) },
-            |_| {},
-        )
-        .await
-    });
-
-    let requester = tokio::time::timeout(STEP_BOUND, initiator)
-        .await
-        .expect("the requester must finish")
-        .expect("the requester task must finish")
-        .expect("the requester must pair");
-    let responder = tokio::time::timeout(STEP_BOUND, responder)
-        .await
-        .expect("the target must finish")
-        .expect("the target task must finish")
-        .expect("the target must pair");
-
-    assert!(requester.paired, "the requester must report a pairing");
-    assert!(responder.paired, "the target must report a pairing");
-}
-
-/// Run one paired session between the two services and ping once.
-///
-/// The function returns the round trip time that the probe measured.
-async fn ping_the_target(external: &Service, software: &Service) -> Duration {
-    let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let configs = software.server_configs();
-    let listen = tokio::spawn(async move { lptr_secure::accept(server_io, &configs).await });
-
-    let target = software.device_id();
-    let config = external.client_config(target.clone());
-    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Paired)
-        .await
-        .expect("the paired dial must complete");
-    let (listen_stream, listen_outcome) = listen
-        .await
-        .expect("the listen task must finish")
-        .expect("the listen must complete");
-
-    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
-    assert_eq!(
-        listen_outcome.peer_device_id(),
-        &external.device_id(),
-        "the target must read the Device ID of the external signer"
-    );
-
-    let requester = external.device_id();
-    let cmd_tx = spawn_session(&external.daemon, dial_stream, target, true);
-    let _target_tx = spawn_session(&software.daemon, listen_stream, requester, false);
-
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    cmd_tx
-        .send(SessionCmd::PingProbe { reply: reply_tx })
-        .await
-        .expect("the command must reach the session");
-    tokio::time::timeout(STEP_BOUND, reply_rx)
-        .await
-        .expect("the probe must answer")
-        .expect("the answer channel must stay open")
-        .expect("the probe must measure a round trip")
-}
-
-/// Start one session task of a daemon and return its command channel.
-fn spawn_session<S>(
-    daemon: &Arc<Daemon>,
-    stream: S,
-    peer: DeviceId,
-    is_initiator: bool,
-) -> tokio::sync::mpsc::Sender<SessionCmd>
-where
-    S: tokio::io::AsyncRead
-        + tokio::io::AsyncWrite
-        + Unpin
-        + lptr_secure::TrafficKeys
-        + Send
-        + 'static,
-{
-    let session = Session::new(peer.clone(), SessionMode::Paired, is_initiator);
-    let established = session.established_at();
-    let sessions: Arc<Mutex<SessionTable>> = Arc::clone(daemon.sessions());
-    sessions
-        .lock()
-        .expect("the session table lock must hold")
-        .insert(session);
-
-    let channels = Arc::clone(daemon.session_channels());
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
-    channels
-        .lock()
-        .expect("the channel map lock must hold")
-        .insert(peer.clone(), cmd_tx.clone());
-
-    tokio::spawn(async move {
-        run_session(stream, peer, established, sessions, channels, cmd_rx).await;
-    });
-    cmd_tx
+    let service = Service::with_signer(EXTERNAL_SIGNER_TYPE, signer, EXTERNAL_NAME);
+    (service, key_dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -300,11 +50,11 @@ where
 /// pairing dial fails, and the case goes RED.
 #[tokio::test]
 async fn pairing_through_start_with_signer() {
-    let external = external_service();
-    let software = software_service();
+    let (external, _key_dir) = external_service();
+    let software = Service::software();
 
     // The identity file of the external service names its signer.
-    let text = identity_text(&external);
+    let text = external.identity_text();
     assert!(
         text.contains(&format!("signer = \"{EXTERNAL_SIGNER_TYPE}\"")),
         "the file must name the external signer: {text}"
