@@ -1663,3 +1663,164 @@ async fn a_failed_key_update_ends_the_session() {
         "the failed key update must remove the command channel"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The key update of the session task
+// ---------------------------------------------------------------------------
+
+/// The debug line of one key update.
+const UPDATE_LINE: &str = "key update sent";
+
+/// The captured lines of one case.
+type Lines = Arc<Mutex<Vec<String>>>;
+
+/// A subscriber that keeps the text of every event.
+///
+/// The case reads the debug line of the key update. The line comes from
+/// the session task, which runs on the thread of the case.
+struct CaptureSubscriber {
+    /// One line per event: the level and the fields.
+    lines: Lines,
+}
+
+/// A field visitor that writes one event into one line.
+struct LineVisitor(String);
+
+impl tracing::field::Visit for LineVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+impl tracing::Subscriber for CaptureSubscriber {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = LineVisitor(format!("{} ", event.metadata().level()));
+        event.record(&mut visitor);
+        if let Ok(mut lines) = self.lines.lock() {
+            lines.push(visitor.0);
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// Count the captured lines that hold the given text.
+fn count_lines(lines: &Lines, needle: &str) -> usize {
+    lines
+        .lock()
+        .expect("the capture lock must hold")
+        .iter()
+        .filter(|line| line.contains(needle))
+        .count()
+}
+
+/// Read the ping of the session task and answer it.
+///
+/// The peer end of these cases holds no session task, so the case builds
+/// the answer itself.
+async fn answer_the_ping(link: &mut SplitReadLink) {
+    let frame = lptr_secure::session::read_frame(&mut link.peer)
+        .await
+        .expect("the ping of the session must arrive");
+    let event = link
+        .peer_session
+        .mux_mut()
+        .process_frame(&frame)
+        .expect("the ping must pass the multiplexer");
+    let token = match event {
+        Some(lptr_secure::mux::MuxEvent::Ping { token }) => token,
+        other => panic!("the session must send a ping: {other:?}"),
+    };
+    let pong = link
+        .peer_session
+        .mux()
+        .build_pong(token)
+        .expect("the answer must build");
+    lptr_secure::session::write_frame(&mut link.peer, &pong)
+        .await
+        .expect("the answer must go out");
+}
+
+/// The session task updates the keys on the time trigger.
+///
+/// The case runs the real session task over a real TLS stream. One probe
+/// puts an application record on the stream, which arms the time trigger.
+/// The clock of the case stands still, so the case moves it past that
+/// trigger. The task must then write one key update line. A ping of the
+/// peer after the update proves that the frames still flow.
+///
+/// Falsification: remove the timer arm from the select of `run_session`
+/// (lib.rs). No update follows the trigger and the case goes RED. A
+/// second mutation: drop the `record_sent` call after the write of the
+/// probe. The trigger then stays unarmed and the case goes RED again.
+#[tokio::test(start_paused = true)]
+async fn the_session_task_updates_the_keys_on_the_timer() {
+    let store: Lines = Arc::new(Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(CaptureSubscriber {
+        lines: Arc::clone(&store),
+    });
+
+    let mut link = split_read_link().await;
+
+    // The probe writes one frame, which arms the time trigger.
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    link.cmd_tx
+        .send(SessionCmd::PingProbe { reply: reply_tx })
+        .await
+        .expect("the command must reach the session");
+    answer_the_ping(&mut link).await;
+    let probe = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+        .await
+        .expect("the probe must answer")
+        .expect("the answer channel must stay open");
+    assert!(probe.is_ok(), "the first probe must measure a round trip");
+    assert_eq!(
+        count_lines(&store, UPDATE_LINE),
+        0,
+        "no key update may run before the trigger"
+    );
+
+    // The clock stands still. The case moves it past the time trigger.
+    tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(
+        count_lines(&store, UPDATE_LINE),
+        1,
+        "the time trigger must send one key update"
+    );
+
+    // The frames still flow after the key install.
+    let ping = link
+        .peer_session
+        .mux_mut()
+        .build_ping(PEER_PING_TOKEN)
+        .expect("the ping frame must build");
+    lptr_secure::session::write_frame(&mut link.peer, &ping)
+        .await
+        .expect("the ping must go out");
+    let answered = tokio::time::timeout(Duration::from_secs(5), wait_for_pong(&mut link)).await;
+    assert!(
+        answered.is_ok(),
+        "the session must answer a ping after the key update"
+    );
+    assert_eq!(
+        count_lines(&store, UPDATE_LINE),
+        1,
+        "the trigger must send one key update only"
+    );
+    drop(guard);
+}
