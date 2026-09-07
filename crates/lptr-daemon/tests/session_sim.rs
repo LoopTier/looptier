@@ -1601,3 +1601,75 @@ async fn a_command_inside_the_prefix_keeps_the_codec_in_step() {
 async fn a_command_inside_the_body_keeps_the_codec_in_step() {
     a_ping_survives_an_interrupted_read(lptr_proto::FRAME_LEN_SIZE + 1).await;
 }
+
+/// A failed key update ends the session.
+///
+/// The stream of this case carries no TLS state, so it refuses the key
+/// refresh. One probe puts an application record on the stream, which
+/// arms the time trigger. The clock of the case stands still, so the
+/// runtime moves it to that trigger. The specification closes the
+/// session at once on a TLS failure. The task must therefore end, and
+/// the table must lose the session.
+///
+/// Falsification: restore the two parts of the old behaviour in
+/// production. Let `update_traffic_keys` (lib.rs) log the failure and
+/// return nothing, and call `install` before the refresh in
+/// `update_if_due` (keyupdate.rs). The session then stays open and the
+/// case goes RED. The first part alone leaves the trigger armed, and the
+/// loop then spins.
+#[tokio::test(start_paused = true)]
+async fn a_failed_key_update_ends_the_session() {
+    let (_peer_io, our_io) = duplex(DUPLEX_SIZE);
+    let stream = AlertAfterWrites::new(our_io, 100);
+    let id_a = test_id(130);
+    let id_b = test_id(131);
+
+    let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
+    let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let session = Session::new(id_b.clone(), SessionMode::Paired, true);
+    let established = session.established_at();
+    sessions.lock().unwrap().insert(session);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    channels
+        .lock()
+        .unwrap()
+        .insert(id_b.clone(), cmd_tx.clone());
+
+    let task_sessions = Arc::clone(&sessions);
+    let task_channels = Arc::clone(&channels);
+    let task_peer = id_b.clone();
+    let task = tokio::spawn(async move {
+        run_session(
+            stream,
+            task_peer,
+            established,
+            task_sessions,
+            task_channels,
+            cmd_rx,
+        )
+        .await;
+    });
+
+    // The probe writes one frame, which arms the time trigger.
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    cmd_tx
+        .send(SessionCmd::PingProbe { reply: reply_tx })
+        .await
+        .expect("the command must reach the session");
+
+    let ended = tokio::time::timeout(lptr_secure::TIME_TRIGGER * 2, task).await;
+    assert!(
+        ended.is_ok(),
+        "the failed key update must end the session task"
+    );
+    assert!(
+        sessions.lock().unwrap().get(&id_b).is_none(),
+        "the failed key update must remove the session"
+    );
+    assert!(
+        !channels.lock().unwrap().contains_key(&id_b),
+        "the failed key update must remove the command channel"
+    );
+}

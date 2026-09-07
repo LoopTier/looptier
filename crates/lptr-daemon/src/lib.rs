@@ -1554,17 +1554,26 @@ fn insert_pong_waiter(
 
 /// Refresh the traffic keys of one session when a trigger fired.
 ///
-/// A refusal of the TLS stack leaves the session open. The policy already
-/// counted the attempt, so the next attempt follows one full trigger
-/// later. The keys of a TLS 1.3 session stay valid meanwhile. The record
-/// layer of the provider refreshes them on its own bound.
-async fn update_traffic_keys<S>(policy: &mut lptr_secure::KeyUpdatePolicy, stream: &mut S)
+/// The specification says each end refreshes the keys when a trigger
+/// fires. A live TLS stream never refuses the refresh or the flush. A
+/// failure therefore means the connection already holds a fault. The
+/// rule for a TLS failure closes the session at once.
+///
+/// The function therefore writes one warning line and gives the failure
+/// to the caller. The caller ends its session loop. The line holds no key
+/// material.
+async fn update_traffic_keys<S>(
+    policy: &mut lptr_secure::KeyUpdatePolicy,
+    stream: &mut S,
+) -> Result<(), lptr_secure::SecureError>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
     if let Err(error) = policy.update_if_due(stream).await {
         tracing::warn!("key update failed: {error}");
+        return Err(error);
     }
+    Ok(())
 }
 
 /// Log the reason the listener closed an inbound connection.
@@ -1619,7 +1628,8 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 ///
 /// The task runs the key update policy of this end. It counts every
 /// application record that it writes, and it refreshes the traffic keys
-/// when a trigger fires. The stream therefore carries the
+/// when a trigger fires. A failed refresh ends the session, like every
+/// other failure of the stream. The stream therefore carries the
 /// [`lptr_secure::TrafficKeys`] bound.
 pub async fn run_session<S>(
     mut stream: S,
@@ -1716,7 +1726,12 @@ pub async fn run_session<S>(
                                     break;
                                 }
                                 key_update.record_sent(frame.len());
-                                update_traffic_keys(&mut key_update, &mut stream).await;
+                                if update_traffic_keys(&mut key_update, &mut stream)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                             Err(_) => break,
                         }
@@ -1737,7 +1752,9 @@ pub async fn run_session<S>(
                 }
             }
             _ = tokio::time::sleep_until(key_update_at) => {
-                update_traffic_keys(&mut key_update, &mut stream).await;
+                if update_traffic_keys(&mut key_update, &mut stream).await.is_err() {
+                    break;
+                }
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
@@ -1787,7 +1804,12 @@ pub async fn run_session<S>(
                                 }
                                 insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
                                 key_update.record_sent(frame.len());
-                                update_traffic_keys(&mut key_update, &mut stream).await;
+                                if update_traffic_keys(&mut key_update, &mut stream)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
                             Err(_) => break,
                         }

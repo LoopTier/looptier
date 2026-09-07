@@ -152,9 +152,11 @@ impl KeyUpdatePolicy {
     /// stream, so the KeyUpdate record leaves the buffer. It writes one
     /// debug line, and that line holds no key material.
     ///
-    /// Returns true when it sent an update. The state resets on every
-    /// attempt. A stream that refuses the refresh therefore gets the next
-    /// attempt one full trigger later.
+    /// Returns true when it sent an update. The state resets only after
+    /// the refresh and the flush both pass. A stream that fails one of
+    /// them stays due, and the failure goes back to the caller. The
+    /// caller then ends the session, because a live TLS stream refuses
+    /// neither call.
     pub async fn update_if_due<S>(&mut self, stream: &mut S) -> Result<bool, SecureError>
     where
         S: AsyncWrite + TrafficKeys + Unpin,
@@ -162,7 +164,6 @@ impl KeyUpdatePolicy {
         if !self.is_due() {
             return Ok(false);
         }
-        self.install();
         stream.refresh_traffic_keys()?;
         // The refresh only queues the record. The flush puts it on the
         // wire, so an idle session rolls its keys without more traffic.
@@ -170,6 +171,7 @@ impl KeyUpdatePolicy {
             context: "flush the key update".to_string(),
             source,
         })?;
+        self.install();
         tracing::debug!("key update sent");
         Ok(true)
     }
@@ -179,5 +181,146 @@ impl KeyUpdatePolicy {
         self.bytes_since = 0;
         self.installed_at = Instant::now();
         self.record_since = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// The volume trigger of these cases, in bytes.
+    const CASE_BYTES_TRIGGER: u64 = 64;
+
+    /// The time trigger of these cases.
+    const CASE_TIME_TRIGGER: Duration = Duration::from_secs(60);
+
+    /// A stream that answers the refresh and the flush as a case needs.
+    ///
+    /// The type carries no TLS state. It stands for a stream that holds
+    /// a failure, which is the only state that refuses these two calls.
+    struct FakeStream {
+        /// Whether the key refresh passes.
+        refresh_ok: bool,
+        /// Whether the flush passes.
+        flush_ok: bool,
+    }
+
+    impl TrafficKeys for FakeStream {
+        fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
+            if self.refresh_ok {
+                Ok(())
+            } else {
+                Err(SecureError::KeyUpdateFailed {
+                    detail: "the case refuses the refresh".to_string(),
+                })
+            }
+        }
+    }
+
+    impl AsyncWrite for FakeStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            if self.flush_ok {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Return a policy that one record puts over the volume trigger.
+    fn due_policy() -> KeyUpdatePolicy {
+        let mut policy = KeyUpdatePolicy::with_triggers(CASE_BYTES_TRIGGER, CASE_TIME_TRIGGER);
+        policy.record_sent(CASE_BYTES_TRIGGER as usize);
+        assert!(policy.is_due(), "the record must arm the trigger");
+        policy
+    }
+
+    /// A refused refresh keeps the trigger due.
+    ///
+    /// The specification says each end refreshes the keys when a trigger
+    /// fires. A reset before the refresh hides the failure and waits one
+    /// full trigger. The failure must reach the caller, and the trigger
+    /// must stay armed.
+    ///
+    /// Falsification: call `install` before `refresh_traffic_keys` in
+    /// `update_if_due`. The policy then resets, `is_due` answers false,
+    /// and the case goes RED.
+    #[tokio::test]
+    async fn a_refused_refresh_keeps_the_trigger_due() {
+        let mut policy = due_policy();
+        let mut stream = FakeStream {
+            refresh_ok: false,
+            flush_ok: true,
+        };
+        let error = policy
+            .update_if_due(&mut stream)
+            .await
+            .expect_err("the refused refresh must reach the caller");
+        assert!(
+            matches!(error, SecureError::KeyUpdateFailed { .. }),
+            "the error must name the failed key update: {error:?}"
+        );
+        assert!(policy.is_due(), "the trigger must stay armed");
+    }
+
+    /// A failed flush keeps the trigger due.
+    ///
+    /// The refresh only queues the record. The keys of this end change
+    /// only after the flush, so a failed flush leaves the update undone.
+    ///
+    /// Falsification: call `install` before the flush in `update_if_due`.
+    /// The policy then resets, `is_due` answers false, and the case goes
+    /// RED.
+    #[tokio::test]
+    async fn a_failed_flush_keeps_the_trigger_due() {
+        let mut policy = due_policy();
+        let mut stream = FakeStream {
+            refresh_ok: true,
+            flush_ok: false,
+        };
+        let error = policy
+            .update_if_due(&mut stream)
+            .await
+            .expect_err("the failed flush must reach the caller");
+        assert!(
+            matches!(error, SecureError::Io { .. }),
+            "the error must name the stream failure: {error:?}"
+        );
+        assert!(policy.is_due(), "the trigger must stay armed");
+    }
+
+    /// A key update that passes resets the trigger.
+    ///
+    /// Falsification: remove the `install` call from `update_if_due`. The
+    /// trigger then stays armed and the case goes RED.
+    #[tokio::test]
+    async fn a_passed_update_resets_the_trigger() {
+        let mut policy = due_policy();
+        let mut stream = FakeStream {
+            refresh_ok: true,
+            flush_ok: true,
+        };
+        assert!(
+            policy
+                .update_if_due(&mut stream)
+                .await
+                .expect("the key update must pass"),
+            "the armed trigger must send one update"
+        );
+        assert!(!policy.is_due(), "the update must disarm the trigger");
     }
 }
