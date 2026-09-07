@@ -93,6 +93,13 @@ const SERVICE_STOP_BOUND: std::time::Duration = std::time::Duration::from_secs(2
 #[allow(dead_code)]
 const SERVICE_DROP_BOUND: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long the stop waits for the reap after SIGKILL.
+///
+/// The kernel releases a killed child at once. A wait without a bound
+/// still holds the whole suite when that release stalls.
+#[allow(dead_code)]
+const SERVICE_KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Wait for one reader thread to reach the end of its stream.
 ///
 /// The caller must close the write end of the pipe first. It closes when
@@ -154,6 +161,12 @@ pub struct ServiceProcess {
     stderr_reader: Option<JoinHandle<()>>,
     /// The reader thread of stdout, until the join takes it.
     stdout_reader: Option<JoinHandle<()>>,
+    /// Whether the child stayed after SIGKILL.
+    ///
+    /// The reap after the kill carries a bound. A child that the system
+    /// does not release inside that bound sets this flag. The next stop
+    /// then returns at once, so the drop path starts no second wait.
+    unreaped: bool,
 }
 
 /// Every raw byte that one service wrote before it stopped.
@@ -294,6 +307,7 @@ impl ServiceProcess {
             stdout_bytes,
             stderr_reader: Some(stderr_reader),
             stdout_reader: Some(stdout_reader),
+            unreaped: false,
         }
     }
 
@@ -367,9 +381,16 @@ impl ServiceProcess {
     /// keeps its state. The check before the signal avoids a signal to a
     /// reused identifier.
     ///
+    /// The reap after SIGKILL carries its own bound. A child that stays
+    /// after that bound sets the `unreaped` flag, and every later stop
+    /// returns at once. A stalled reap therefore holds no test.
+    ///
     /// Returns true when the process exited by itself. A false return
     /// means that SIGKILL ended it, so the tail of its output is lost.
     fn stop(&mut self, bound: std::time::Duration) -> bool {
+        if self.unreaped {
+            return false;
+        }
         match self.child.try_wait() {
             Ok(Some(_)) => return true, // already exited
             Err(_) => return false,     // cannot determine state
@@ -386,9 +407,11 @@ impl ServiceProcess {
         if self.wait(bound).is_some() {
             return true;
         }
-        // SIGKILL as a fallback.
+        // SIGKILL as a fallback. The reap carries its own bound.
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        if self.wait(SERVICE_KILL_REAP_BOUND).is_none() {
+            self.unreaped = true;
+        }
         false
     }
 
