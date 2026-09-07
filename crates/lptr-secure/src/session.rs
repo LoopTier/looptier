@@ -124,7 +124,12 @@ impl std::fmt::Debug for Session {
 ///
 /// Every stream of protocol version 2 uses this codec: the control stream,
 /// a data stream, and the pairing stream. One frame format serves them all.
-pub async fn write_frame<S>(stream: &mut S, frame: &[u8]) -> Result<(), SecureError>
+///
+/// The call returns the bytes that it put on the stream. The number holds
+/// the prefix and the frame. Both travel inside the TLS records, so both
+/// are application data. A caller that counts the volume of application
+/// data takes this number.
+pub async fn write_frame<S>(stream: &mut S, frame: &[u8]) -> Result<usize, SecureError>
 where
     S: AsyncWrite + Unpin,
 {
@@ -137,7 +142,8 @@ where
     let prefix = encode_frame_len(frame.len() as u16);
     stream.write_all(&prefix).await.map_err(write_error)?;
     stream.write_all(frame).await.map_err(write_error)?;
-    stream.flush().await.map_err(write_error)
+    stream.flush().await.map_err(write_error)?;
+    Ok(prefix.len() + frame.len())
 }
 
 /// A reader of the frame codec that survives a dropped future.

@@ -1722,10 +1722,10 @@ pub async fn run_session<S>(
                         };
                         match reply {
                             Ok(frame) => {
-                                if write_frame(&mut stream, &frame).await.is_err() {
+                                let Ok(sent) = write_frame(&mut stream, &frame).await else {
                                     break;
-                                }
-                                key_update.record_sent(frame.len());
+                                };
+                                key_update.record_sent(sent);
                                 if update_traffic_keys(&mut key_update, &mut stream)
                                     .await
                                     .is_err()
@@ -1778,32 +1778,36 @@ pub async fn run_session<S>(
                         };
                         match probe {
                             Ok(frame) => {
-                                if let Err(error) = write_frame(&mut stream, &frame).await {
-                                    // The alert of the listener can wait
-                                    // in the stream. One read brings it
-                                    // out. Only that alert is a refusal.
-                                    if is_dialer && !peer_frame_seen {
-                                        let failure =
-                                            lptr_secure::session::refusal_after_write_failure(
-                                                &mut stream,
-                                                error,
-                                            )
-                                            .await;
-                                        dial_failure =
-                                            Some(probe_failure_before_first_frame(failure));
+                                let sent = match write_frame(&mut stream, &frame).await {
+                                    Ok(sent) => sent,
+                                    Err(error) => {
+                                        // The alert of the listener can
+                                        // wait in the stream. One read
+                                        // brings it out. Only that alert
+                                        // is a refusal.
+                                        if is_dialer && !peer_frame_seen {
+                                            let failure =
+                                                lptr_secure::session::refusal_after_write_failure(
+                                                    &mut stream,
+                                                    error,
+                                                )
+                                                .await;
+                                            dial_failure =
+                                                Some(probe_failure_before_first_frame(failure));
+                                        }
+                                        // The aftermath answers this
+                                        // request after the table cleanup.
+                                        insert_pong_waiter(
+                                            &mut pong_waiters,
+                                            &peer_id,
+                                            token,
+                                            reply,
+                                        );
+                                        break;
                                     }
-                                    // The aftermath answers this request
-                                    // after the table cleanup.
-                                    insert_pong_waiter(
-                                        &mut pong_waiters,
-                                        &peer_id,
-                                        token,
-                                        reply,
-                                    );
-                                    break;
-                                }
+                                };
                                 insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
-                                key_update.record_sent(frame.len());
+                                key_update.record_sent(sent);
                                 if update_traffic_keys(&mut key_update, &mut stream)
                                     .await
                                     .is_err()

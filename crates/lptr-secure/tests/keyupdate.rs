@@ -41,6 +41,12 @@ const TEST_TIME_TRIGGER: Duration = Duration::from_secs(60);
 /// The payload of one ordinary test frame.
 const FRAME_PAYLOAD: usize = 2000;
 
+/// The payload of one small frame of the counting case.
+const SMALL_PAYLOAD: usize = 100;
+
+/// How many small frames the counting case writes.
+const SMALL_FRAME_COUNT: usize = 10;
+
 /// The payload of the large frame, 60 KiB.
 const LARGE_PAYLOAD: usize = 60 * 1024;
 
@@ -374,10 +380,10 @@ async fn trigger_fires() {
     let mut updates = 0;
     for round in 1..=4 {
         let frame = test_frame(&session, stream_id, FRAME_PAYLOAD);
-        write_frame(&mut link.dial, &frame)
+        let sent = write_frame(&mut link.dial, &frame)
             .await
             .expect("the frame must go out");
-        policy.record_sent(frame.len());
+        policy.record_sent(sent);
 
         let before = link.written();
         if policy
@@ -439,18 +445,18 @@ async fn large_frame_intact() {
         .mux()
         .build_open_stream(stream_id, "test")
         .expect("the open frame must build");
-    write_frame(&mut link.dial, &open)
+    let sent = write_frame(&mut link.dial, &open)
         .await
         .expect("the open frame must go out");
-    policy.record_sent(open.len());
+    policy.record_sent(sent);
 
     // The large frame goes out and stays in the connection. The peer reads
     // nothing yet, so the update fires while the frame is in flight.
     let large = test_frame(&dial_session, stream_id, LARGE_PAYLOAD);
-    write_frame(&mut link.dial, &large)
+    let sent = write_frame(&mut link.dial, &large)
         .await
         .expect("the large frame must go out");
-    policy.record_sent(large.len());
+    policy.record_sent(sent);
     assert!(
         policy
             .update_if_due(&mut link.dial)
@@ -460,10 +466,10 @@ async fn large_frame_intact() {
     );
 
     let tail = test_frame(&dial_session, stream_id, FRAME_PAYLOAD);
-    write_frame(&mut link.dial, &tail)
+    let sent = write_frame(&mut link.dial, &tail)
         .await
         .expect("the tail frame must go out");
-    policy.record_sent(tail.len());
+    policy.record_sent(sent);
 
     // The peer reads the three frames in order. The key update record sits
     // between the second and the third, and it stays invisible here.
@@ -502,6 +508,54 @@ async fn large_frame_intact() {
     assert_eq!(count_lines(&store, UPDATE_LINE), 1);
     drop(guard);
     assert_no_key_material(&link, &captured(&store));
+}
+
+/// The volume count holds the length prefix of every frame.
+///
+/// The codec writes a two-byte length prefix before each frame. The
+/// prefix travels inside the TLS records, so it is application data. The
+/// case writes ten small frames and adds up what the writer reports. The
+/// total must be ten times the prefix and the body.
+///
+/// The trigger of the case is that exact total. The tenth frame must
+/// therefore fire it. A count without the prefix stays 20 bytes under the
+/// trigger, so nothing fires.
+///
+/// Falsification: return `frame.len()` from
+/// `lptr_secure::session::write_frame` instead of the prefix and the
+/// frame. The total then misses 20 bytes and the case goes RED.
+#[tokio::test]
+async fn the_volume_count_holds_the_frame_prefix() {
+    let mut link = paired_link().await;
+    let mut session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
+    let stream_id = session
+        .mux_mut()
+        .open_stream()
+        .expect("the stream must open");
+    let frame = test_frame(&session, stream_id, SMALL_PAYLOAD);
+    let wire = SMALL_FRAME_COUNT * (lptr_proto::FRAME_LEN_SIZE + frame.len());
+
+    let mut policy = KeyUpdatePolicy::with_triggers(wire as u64, TEST_TIME_TRIGGER);
+    let mut total = 0;
+    let mut fired = 0;
+    for round in 1..=SMALL_FRAME_COUNT {
+        let sent = write_frame(&mut link.dial, &frame)
+            .await
+            .expect("the frame must go out");
+        total += sent;
+        policy.record_sent(sent);
+        if policy
+            .update_if_due(&mut link.dial)
+            .await
+            .expect("the key update must succeed")
+        {
+            fired += 1;
+            assert_eq!(round, SMALL_FRAME_COUNT, "only the last frame may fire");
+        }
+    }
+
+    assert_eq!(total, wire, "the count must hold the prefix of every frame");
+    assert_eq!(fired, 1, "the exact volume must fire the trigger once");
 }
 
 /// An idle session sends no key update.

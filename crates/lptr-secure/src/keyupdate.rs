@@ -114,9 +114,10 @@ impl KeyUpdatePolicy {
 
     /// Report one application record that this end sent.
     ///
-    /// `bytes` counts the payload of the record. The framing overhead of
-    /// the caller stays out of the count, because the trigger is a coarse
-    /// volume bound.
+    /// `bytes` counts every byte that the caller put on the stream. The
+    /// length prefix of the frame codec travels inside the TLS records,
+    /// so it belongs to the count.
+    /// [`crate::session::write_frame`] returns that number.
     pub fn record_sent(&mut self, bytes: usize) {
         self.bytes_since = self.bytes_since.saturating_add(bytes as u64);
         self.record_since = true;

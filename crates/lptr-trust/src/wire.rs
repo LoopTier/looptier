@@ -265,6 +265,7 @@ where
 {
     lptr_secure::session::write_frame(stream, frame)
         .await
+        .map(|_sent| ())
         .map_err(stream_error("write frame"))
 }
 
