@@ -12,7 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -35,6 +35,9 @@ const CLI_BOUND: Duration = Duration::from_secs(60);
 
 /// The upper bound of one local area network handshake in milliseconds.
 const HANDSHAKE_BOUND_MS: u128 = 200;
+
+/// The answer count of a service that answers every probe.
+const ANSWER_EVERY_PROBE: usize = usize::MAX;
 
 // ---------------------------------------------------------------------------
 // Log capture
@@ -104,7 +107,7 @@ struct Service {
 impl Service {
     /// Start a service with a fresh identity in a fresh data directory.
     async fn start() -> Self {
-        Self::start_with_answer(true).await
+        Self::start_with_answer(true, ANSWER_EVERY_PROBE).await
     }
 
     /// Start a service that answers no probe.
@@ -112,7 +115,16 @@ impl Service {
     /// The service accepts and completes the handshake. It runs no session
     /// task, so no PONG leaves it.
     async fn start_silent() -> Self {
-        Self::start_with_answer(false).await
+        Self::start_with_answer(false, ANSWER_EVERY_PROBE).await
+    }
+
+    /// Start a service that answers the first `probes` probes only.
+    ///
+    /// The service answers that many probes and then holds the
+    /// connection open. The dialer reaches the peer, measures those
+    /// round trips, and loses the rest.
+    async fn start_answering(probes: usize) -> Self {
+        Self::start_with_answer(true, probes).await
     }
 
     /// Let the service answer every probe of a new connection.
@@ -121,8 +133,11 @@ impl Service {
     }
 
     /// Start a service with the given answer behaviour.
-    async fn start_with_answer(answer: bool) -> Self {
+    async fn start_with_answer(answer: bool, probes: usize) -> Self {
         let answer = Arc::new(AtomicBool::new(answer));
+        // The answer count of the accept loop. The service keeps no
+        // handle of its own, because no case changes the count later.
+        let answers = Arc::new(AtomicUsize::new(probes));
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
         ipc_server::ensure_dir_permissions(dir.path())
             .expect("the data directory permissions must apply");
@@ -155,6 +170,7 @@ impl Service {
             configs,
             accept_daemon,
             Arc::clone(&answer),
+            answers,
         ));
 
         Self {
@@ -330,6 +346,7 @@ async fn accept_loop(
     configs: Arc<ServerConfigs>,
     daemon: Arc<Daemon>,
     answer: Arc<AtomicBool>,
+    answers: Arc<AtomicUsize>,
 ) {
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
@@ -339,6 +356,7 @@ async fn accept_loop(
         let configs = Arc::clone(&configs);
         let daemon = Arc::clone(&daemon);
         let answer = Arc::clone(&answer);
+        let answers = Arc::clone(&answers);
         tokio::spawn(async move {
             let (stream, outcome) = match lptr_secure::accept(stream, configs.as_ref()).await {
                 Ok(pair) => pair,
@@ -357,6 +375,13 @@ async fn accept_loop(
                 return;
             }
             let peer_id = outcome.peer_device_id().clone();
+            let limit = answers.load(Ordering::SeqCst);
+            if limit != ANSWER_EVERY_PROBE {
+                // A peer of a partial loss. It answers the first probes
+                // and then holds the connection.
+                answer_probes(stream, peer_id, limit).await;
+                return;
+            }
             let session = Session::new(peer_id.clone(), SessionMode::Paired, false);
             let established = session.established_at();
             if let Ok(mut table) = daemon.sessions().lock() {
@@ -376,6 +401,40 @@ async fn accept_loop(
             )
             .await;
         });
+    }
+}
+
+/// Answer a fixed number of probes and then hold the connection.
+///
+/// The peer of a partial loss answers the first probes and reads the
+/// rest. It writes no answer after the limit, and it keeps the
+/// connection open. The dialer therefore measures a round trip for the
+/// answered probes and a timeout for the others.
+async fn answer_probes<S>(mut stream: S, peer: DeviceId, limit: usize)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut session = Session::new(peer, SessionMode::Paired, false);
+    let mut answered = 0usize;
+    while let Ok(frame) = lptr_secure::session::read_frame(&mut stream).await {
+        let Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) =
+            session.mux_mut().process_frame(&frame)
+        else {
+            continue;
+        };
+        if answered >= limit {
+            continue;
+        }
+        let Ok(pong) = session.mux_mut().build_pong(token) else {
+            return;
+        };
+        if lptr_secure::session::write_frame(&mut stream, &pong)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        answered += 1;
     }
 }
 
@@ -710,5 +769,55 @@ async fn unreachable_exit_code() {
     assert!(
         !stdout.contains("the peer did not answer"),
         "an answered ping must name no silence: {stdout}"
+    );
+}
+
+/// One answer of four probes keeps exit code 0.
+///
+/// The specification exits 1 only when no probe returns. A partial loss
+/// still proves that the peer is reachable, so the command exits 0. The
+/// summary names the two counts, and it names no silence.
+///
+/// The peer of this case answers the first probe and then holds the
+/// connection. The three later probes time out.
+///
+/// Falsification: demand every answer in the ping arm of `main.rs`, for
+/// example `answered.set(result.summary.received == result.summary.sent)`.
+/// The run then exits 1 and the case goes RED.
+#[tokio::test]
+async fn partial_loss_keeps_exit_zero() {
+    let service_a = Service::start().await;
+    let service_b = Service::start_answering(1).await;
+    service_a.seed_trust(service_b.device_id(), service_b.spki(), "point-b");
+    service_b.seed_trust(service_a.device_id(), service_a.spki(), "point-a");
+    service_a.seed_discovery(service_b.device_id(), service_b.port);
+
+    let target = service_b.device_id().short();
+    let output = service_a.run_cli(&["point", "ping", &target]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "one answer must keep exit code 0; stdout=[{stdout}] stderr=[{stderr}]"
+    );
+    assert!(
+        stdout.contains("4 probes sent, 1 received"),
+        "the summary must name four sent and one received: {stdout}"
+    );
+    let answered = stdout
+        .lines()
+        .filter(|line| line.contains("reply seq="))
+        .count();
+    assert_eq!(answered, 1, "one probe line must carry an answer: {stdout}");
+    let lost = stdout
+        .lines()
+        .filter(|line| line.contains("timeout seq="))
+        .count();
+    assert_eq!(lost, 3, "three probe lines must report a loss: {stdout}");
+    assert!(
+        !stdout.contains("the peer did not answer"),
+        "a partial loss must name no silence: {stdout}"
     );
 }
