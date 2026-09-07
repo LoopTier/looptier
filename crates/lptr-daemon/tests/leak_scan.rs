@@ -6,31 +6,58 @@
 //! real services pair, ping, and then answer every request of the local
 //! interface. The scan reads the whole log and every reply byte.
 //!
+//! The case reaches every reply path of the service. The router answers
+//! seventeen commands, and the IPC server answers two more on the
+//! connection itself. The case drives all nineteen. It builds the state
+//! that each one needs: an overlay profile with a stack, one pending
+//! inbound request, and one pending outbound request.
+//!
 //! The command line needs no scan of its own. It renders its output from
 //! the reply, and it holds no key. The two channels of this case
 //! therefore cover the rule for the whole service.
 
 mod support;
 
+use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 
 use data_encoding::{BASE32_NOPAD, BASE64};
+use lptr_daemon::network::NetworkType;
 use lptr_daemon::router;
 use lptr_identity::DeviceSigner;
 use lptr_ipc::{
-    CMD_ACCESS_REQUESTS, CMD_NETWORK_LIST, CMD_NETWORK_LOCAL, CMD_PATHS, CMD_PING, CMD_POINT_LIST,
-    CMD_SELF, CMD_SERVICE_INFO, CMD_STATUS, PointParams, encode_body, write_msg,
+    CMD_ACCESS_ALLOW, CMD_ACCESS_DENY, CMD_ACCESS_REQUESTS, CMD_DISCOVER, CMD_NETWORK_ADD,
+    CMD_NETWORK_LIST, CMD_NETWORK_LOCAL, CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, CMD_PAIR_CANCEL,
+    CMD_PAIR_REQUEST, CMD_PAIR_STATUS, CMD_PATHS, CMD_PING, CMD_POINT_LIST, CMD_POINT_REMOVE,
+    CMD_SELF, CMD_SERVICE_INFO, CMD_STATUS, ClientMsg, DiscoverParams, ERR_ALREADY_PAIRED,
+    ERR_DUPLICATE_NAME, ERR_REQUEST_NOT_FOUND, IdParams, NetworkAddParams, NetworkPeersParams,
+    NetworkShowParams, PROTOCOL_VERSION, PairRequestParams, PairStatusParams, PointParams,
+    ServerMsg, encode_body, read_msg, write_msg,
 };
+use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
 use support::external_signer::ExternalSigner;
-use support::live_pair::{Service, holds_bytes, pair_the_two, ping_the_target};
+use support::live_pair::{Service, holds_bytes, pair_the_two, pairing_outcomes, ping_the_target};
 use support::recording_signer::{RECORDING_SIGNER_TYPE, RecordingSigner};
 use tempfile::TempDir;
+use tokio::io::AsyncReadExt;
 
 /// The display name of the requester of this case.
 const REQUESTER_NAME: &str = "Recorder A";
 
 /// The display name of the target of this case.
 const TARGET_NAME: &str = "Recorder B";
+
+/// The display name of the third service of this case.
+const THIRD_NAME: &str = "Recorder C";
+
+/// The display name of the overlay profile of the scan.
+const SCAN_NET: &str = "scan-net";
+
+/// The profile identifier of the overlay profile of the scan.
+const SCAN_PROFILE_ID: &str = "easytier-scan";
+
+/// The overlay address of the one peer of the fake stack.
+const SCAN_PEER_ADDR: &str = "198.51.100.7";
 
 // ---------------------------------------------------------------------------
 // Log capture
@@ -134,39 +161,324 @@ fn recording_signer() -> (Arc<RecordingSigner>, TempDir) {
     (Arc::new(RecordingSigner::new(inner)), key_dir)
 }
 
-/// Ask one service for every request that needs no stream, and return the
-/// reply bytes of each one.
+// ---------------------------------------------------------------------------
+// The state of the requests
+// ---------------------------------------------------------------------------
+
+/// A fake overlay stack with one peer.
 ///
-/// The bytes are the bytes of the socket: the length header and the CBOR
-/// payload of the reply.
-async fn every_reply(service: &Service, peer_prefix: &str) -> Vec<(String, Vec<u8>)> {
+/// The network handlers read the peers and the state of a stack. This
+/// stack answers both without a join. It refuses a dial and a listen,
+/// because no request of the scan opens a connection over it.
+struct ScanStack;
+
+impl NetworkStack for ScanStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        vec![OverlayPeer {
+            name: "scan-node".to_string(),
+            address: SCAN_PEER_ADDR.to_string(),
+            presence: "online".to_string(),
+        }]
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the scan stack dials nothing".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the scan stack listens nowhere".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The state that the request set of one service needs.
+struct ReplyState {
+    /// The Device ID prefix of the paired peer.
+    peer_prefix: String,
+    /// The identifier of the pending inbound request.
+    inbound_id: String,
+    /// The identifier of the pending outbound request.
+    outbound_id: String,
+}
+
+/// Build the state that the full request set needs.
+///
+/// The registry takes one overlay profile, and the overlay state takes a
+/// stack for it. Two pairing handshakes with a third service give the
+/// pairing manager one pending inbound request and one pending outbound
+/// request. Every item is production state. The registry, the overlay
+/// map, and the pairing manager hold it.
+async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) -> ReplyState {
+    {
+        let mut registry = service
+            .daemon
+            .network_registry()
+            .lock()
+            .expect("the registry lock must hold");
+        registry
+            .add(
+                SCAN_PROFILE_ID.to_string(),
+                NetworkType::Easytier,
+                SCAN_NET.to_string(),
+                None,
+            )
+            .expect("the registry must accept the profile");
+    }
+    assert!(
+        service
+            .daemon
+            .insert_test_stack(SCAN_PROFILE_ID.to_string(), Arc::new(ScanStack) as _),
+        "the overlay state must take the stack"
+    );
+
+    // The third service dials first, so the service learns an inbound
+    // request. The service then dials, so it learns an outbound one.
+    let (_third_dial, listen_outcome) = pairing_outcomes(third, service).await;
+    let (dial_outcome, _third_listen) = pairing_outcomes(service, third).await;
+
+    let mut manager = service
+        .daemon
+        .pairing_manager()
+        .lock()
+        .expect("the pairing manager lock must hold");
+    let inbound_id = manager
+        .create_inbound(&third.device_id(), listen_outcome, THIRD_NAME)
+        .expect("the manager must take the inbound request");
+    let outbound_id = manager
+        .create_outbound(&third.device_id(), dial_outcome)
+        .expect("the manager must take the outbound request");
+    ReplyState {
+        peer_prefix: peer_prefix.to_string(),
+        inbound_id,
+        outbound_id,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The replies
+// ---------------------------------------------------------------------------
+
+/// One reply of the local interface.
+struct Reply {
+    /// The command that produced the reply.
+    cmd: String,
+    /// The bytes of the socket: the length header and the payload.
+    bytes: Vec<u8>,
+    /// The decoded reply.
+    msg: ServerMsg,
+}
+
+/// Assert that a reply comes from the arm that the case wants.
+///
+/// A reply of another arm would say nothing about the arm under scan.
+/// Three commands answer with a named error. The other commands answer
+/// with success.
+fn assert_reached(reply: &Reply) {
+    let expected_error = match reply.cmd.as_str() {
+        CMD_NETWORK_ADD => Some(ERR_DUPLICATE_NAME),
+        CMD_PAIR_REQUEST => Some(ERR_ALREADY_PAIRED),
+        CMD_ACCESS_ALLOW => Some(ERR_REQUEST_NOT_FOUND),
+        _ => None,
+    };
+    match (&reply.msg, expected_error) {
+        (ServerMsg::Final { ok: true, .. }, None) => {}
+        (
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            },
+            Some(code),
+        ) => {
+            assert_eq!(
+                error.code, code,
+                "the {} reply must carry the code {code}",
+                reply.cmd
+            );
+        }
+        _ => panic!(
+            "the {} reply must reach its arm: {:?}",
+            reply.cmd, reply.msg
+        ),
+    }
+}
+
+/// Ask one service for one routed command, and return the reply.
+async fn one_reply(service: &Service, cmd: &str, params: Vec<u8>) -> Reply {
+    let msg = router::route(&service.daemon, cmd, &params).await;
+    let mut bytes: Vec<u8> = Vec::new();
+    write_msg(&mut bytes, &msg)
+        .await
+        .expect("the reply must encode");
+    assert!(!bytes.is_empty(), "the reply of {cmd} must hold bytes");
+    Reply {
+        cmd: cmd.to_string(),
+        bytes,
+        msg,
+    }
+}
+
+/// Ask one service for every routed request except the removal.
+///
+/// The list holds sixteen of the seventeen commands of the router. The
+/// removal of a Point runs last in the case, because it closes the
+/// session of the peer.
+async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
     let point = encode_body(&PointParams {
-        point: peer_prefix.to_string(),
+        point: state.peer_prefix.clone(),
     })
     .expect("the parameters must encode");
+    let discover = encode_body(&DiscoverParams {
+        network: SCAN_NET.to_string(),
+    })
+    .expect("the parameters must encode");
+    let pair_status = encode_body(&PairStatusParams {
+        id: Some(state.outbound_id.clone()),
+    })
+    .expect("the parameters must encode");
+    let pair_cancel = encode_body(&IdParams {
+        id: state.outbound_id.clone(),
+    })
+    .expect("the parameters must encode");
+    let access_deny = encode_body(&IdParams {
+        id: state.inbound_id.clone(),
+    })
+    .expect("the parameters must encode");
+    let network_add = encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: SCAN_NET.to_string(),
+        secret: None,
+        params: None,
+    })
+    .expect("the parameters must encode");
+    let network_show = encode_body(&NetworkShowParams {
+        network: SCAN_NET.to_string(),
+    })
+    .expect("the parameters must encode");
+    let network_peers = encode_body(&NetworkPeersParams {
+        network: SCAN_NET.to_string(),
+    })
+    .expect("the parameters must encode");
+
     let requests: Vec<(&str, Vec<u8>)> = vec![
         (CMD_SELF, Vec::new()),
         (CMD_STATUS, Vec::new()),
         (CMD_SERVICE_INFO, Vec::new()),
         (CMD_POINT_LIST, Vec::new()),
         (CMD_ACCESS_REQUESTS, Vec::new()),
+        (CMD_PAIR_STATUS, pair_status),
+        (CMD_ACCESS_DENY, access_deny),
+        (CMD_PAIR_CANCEL, pair_cancel),
         (CMD_NETWORK_LIST, Vec::new()),
         (CMD_NETWORK_LOCAL, Vec::new()),
+        (CMD_NETWORK_ADD, network_add),
+        (CMD_NETWORK_SHOW, network_show),
+        (CMD_NETWORK_PEERS, network_peers),
+        (CMD_DISCOVER, discover),
         (CMD_PING, point.clone()),
         (CMD_PATHS, point),
     ];
 
     let mut replies = Vec::new();
     for (cmd, params) in requests {
-        let reply = router::route(&service.daemon, cmd, &params).await;
-        let mut bytes: Vec<u8> = Vec::new();
-        write_msg(&mut bytes, &reply)
-            .await
-            .expect("the reply must encode");
-        assert!(!bytes.is_empty(), "the reply of {cmd} must hold bytes");
-        replies.push((cmd.to_string(), bytes));
+        replies.push(one_reply(service, cmd, params).await);
     }
     replies
+}
+
+/// Ask one service for one streamed command over a real socket.
+///
+/// The IPC server writes the reply of these commands on the connection
+/// itself. The case therefore reads the bytes of a socket, not the bytes
+/// of a routed message. The server closes the connection after the final
+/// reply, so the read ends at the end of the stream.
+async fn one_streamed_reply(service: &Service, cmd: &str, params: Vec<u8>, index: u32) -> Reply {
+    // SAFETY: `getuid` reads the real user ID of the process. It takes no
+    // pointer, it changes no state, and it always succeeds.
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&service.daemon), uid);
+    let socket_path = service.data_dir.path().join(format!("scan-{index}.sock"));
+    let listener = tokio::net::UnixListener::bind(&socket_path).expect("the socket must bind");
+    let mut client = tokio::net::UnixStream::connect(&socket_path)
+        .await
+        .expect("the client must connect");
+    let (accepted, _addr) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+
+    write_msg(
+        &mut client,
+        &ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: cmd.to_string(),
+            params,
+        },
+    )
+    .await
+    .expect("the request must go out");
+
+    let mut bytes: Vec<u8> = Vec::new();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.read_to_end(&mut bytes),
+    )
+    .await
+    .expect("the reply must arrive in time")
+    .expect("the socket must read to the end");
+    assert!(!bytes.is_empty(), "the reply of {cmd} must hold bytes");
+
+    let msg: ServerMsg = read_msg(&mut bytes.as_slice())
+        .await
+        .expect("the reply must decode");
+    Reply {
+        cmd: cmd.to_string(),
+        bytes,
+        msg,
+    }
+}
+
+/// Ask one service for the two streamed replies.
+///
+/// The pair request names the paired peer, so the flow answers that the
+/// two are paired. The allow names a request that no responder waits
+/// for, so the flow answers that it found no request. Both answers come
+/// from the production flow.
+async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
+    let pair_request = encode_body(&PairRequestParams {
+        point: state.peer_prefix.clone(),
+        network: None,
+        peer: None,
+    })
+    .expect("the parameters must encode");
+    let access_allow = encode_body(&IdParams {
+        id: state.inbound_id.clone(),
+    })
+    .expect("the parameters must encode");
+
+    vec![
+        one_streamed_reply(service, CMD_PAIR_REQUEST, pair_request, 1).await,
+        one_streamed_reply(service, CMD_ACCESS_ALLOW, access_allow, 2).await,
+    ]
 }
 
 /// No signature and no pairing material leaves the two services.
@@ -184,7 +496,10 @@ async fn every_reply(service: &Service, peer_prefix: &str) -> Vec<(String, Vec<u
 ///
 /// Falsification: log the signature with `tracing::debug!` in
 /// `EcdsaP256Signer::sign` (`lptr-secure/src/signer_key.rs`). The scan of
-/// the log then goes RED.
+/// the log then goes RED. For a reply, sign a constant in
+/// `handle_pair_status` (`lptr-daemon/src/router.rs`) and write the
+/// signature into the peer name of the reply. The scan of that reply then
+/// goes RED, because the recorder holds the new signature.
 #[tokio::test]
 async fn no_secret_in_the_log_or_a_reply() {
     let (recorder_a, _key_dir_a) = recording_signer();
@@ -205,24 +520,50 @@ async fn no_secret_in_the_log_or_a_reply() {
         Arc::clone(&recorder_b) as Arc<dyn DeviceSigner>,
         TARGET_NAME,
     );
+    let third = Service::software();
 
     let materials = pair_the_two(&requester, &target).await;
     let rtt = ping_the_target(&requester, &target).await;
     assert!(rtt.as_nanos() > 0, "the probe must measure a round trip");
 
-    let requester_replies = every_reply(&requester, &target.device_id().short()).await;
-    let target_replies = every_reply(&target, &requester.device_id().short()).await;
+    let requester_state = prepare_state(&requester, &third, &target.device_id().short()).await;
+    let target_state = prepare_state(&target, &third, &requester.device_id().short()).await;
+
+    let mut replies = streamed_replies(&requester, &requester_state).await;
+    replies.extend(every_reply(&requester, &requester_state).await);
+    replies.extend(every_reply(&target, &target_state).await);
+    // The removal closes the session of the peer, so it runs last.
+    let removal = encode_body(&PointParams {
+        point: requester_state.peer_prefix.clone(),
+    })
+    .expect("the parameters must encode");
+    replies.push(one_reply(&requester, CMD_POINT_REMOVE, removal).await);
+
+    // Every reply must come from the arm under scan. A reply of another
+    // arm would leave that arm unscanned.
+    for reply in &replies {
+        assert_reached(reply);
+    }
 
     // The scan must read real content. The `self` reply carries the Point
     // ID of the service, so an empty or wrong buffer shows here.
-    let self_reply = requester_replies
+    let self_reply = replies
         .iter()
-        .find(|(cmd, _)| cmd == CMD_SELF)
-        .map(|(_, bytes)| bytes.clone())
+        .find(|reply| reply.cmd == CMD_SELF)
         .expect("the requester must answer the self request");
     assert!(
-        holds_bytes(&self_reply, requester.device_id().full().as_bytes()),
+        holds_bytes(&self_reply.bytes, requester.device_id().full().as_bytes()),
         "the self reply must carry the Point ID of the requester"
+    );
+    // The peers reply carries the address of the one overlay peer, so the
+    // network arms read the stack.
+    let peers_reply = replies
+        .iter()
+        .find(|reply| reply.cmd == CMD_NETWORK_PEERS)
+        .expect("the requester must answer the peers request");
+    assert!(
+        holds_bytes(&peers_reply.bytes, SCAN_PEER_ADDR.as_bytes()),
+        "the peers reply must carry the address of the overlay peer"
     );
 
     drop(guard);
@@ -255,8 +596,8 @@ async fn no_secret_in_the_log_or_a_reply() {
 
     for secret in &secrets {
         assert_no_secret(log.as_bytes(), secret, "the service log");
-        for (cmd, bytes) in requester_replies.iter().chain(target_replies.iter()) {
-            assert_no_secret(bytes, secret, &format!("the {cmd} reply"));
+        for reply in &replies {
+            assert_no_secret(&reply.bytes, secret, &format!("the {} reply", reply.cmd));
         }
     }
 }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use lptr_daemon::{Daemon, SessionCmd, run_session};
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_secure::session::{Session, SessionTable};
-use lptr_secure::{ClientPolicy, DialKind, ServerConfigs, SessionMode};
+use lptr_secure::{ClientPolicy, DialKind, HandshakeOutcome, ServerConfigs, SessionMode};
 use lptr_trust::wire;
 use lptr_trust::wire::ResponderDecision;
 use tempfile::TempDir;
@@ -191,6 +191,31 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
     );
     assert!(target_result.paired, "the target must report a pairing");
     materials
+}
+
+/// Run one pairing handshake between two services and return the outcomes.
+///
+/// The call runs the real handshake in pairing mode over an in-memory
+/// connection. It returns the outcome of the dialer and the outcome of
+/// the listener. No pairing runner takes part, so neither trust store
+/// changes. The caller registers one outcome in a pairing manager.
+pub async fn pairing_outcomes(
+    dialer: &Service,
+    listener: &Service,
+) -> (HandshakeOutcome, HandshakeOutcome) {
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let configs = listener.server_configs();
+    let listen = tokio::spawn(async move { lptr_secure::accept(server_io, &configs).await });
+
+    let config = dialer.client_config(listener.device_id());
+    let (_dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+        .await
+        .expect("the pairing dial must complete");
+    let (_listen_stream, listen_outcome) = listen
+        .await
+        .expect("the listen task must finish")
+        .expect("the listen must complete");
+    (dial_outcome, listen_outcome)
 }
 
 /// Run one paired session between two services and ping once.
