@@ -290,6 +290,20 @@ fn fresh_start_fields() {
         );
     }
 
+    // The English catalog prints the enclave word with capital letters.
+    // The machine values of the file and of the reply do not change.
+    let cat = lptr::i18n::Catalog::english();
+    assert_eq!(
+        cat.residency_word("software"),
+        "software",
+        "the software word must stay the machine value"
+    );
+    assert_eq!(
+        cat.residency_word("secure-enclave"),
+        "Secure Enclave",
+        "the English catalog must print the name of the hardware"
+    );
+
     println!("fresh start took {} ms", elapsed.as_millis());
     assert!(
         elapsed < FRESH_START_BOUND,

@@ -947,14 +947,20 @@ mod tests {
     /// A value the catalog does not know comes back unchanged. A newer
     /// service therefore never makes the command print a message key.
     ///
+    /// The English word of the enclave is the name of the Apple hardware,
+    /// so it carries capital letters. The machine value of the identity
+    /// file and of the reply stays `secure-enclave`.
+    ///
     /// Falsification: return `self.get(value)` for every value in
     /// `residency_word`. The unknown-value assertion then reads the key name
-    /// and goes RED.
+    /// and goes RED. A second mutation: write the machine value into
+    /// `residency-secure-enclave` of the English catalog. The word
+    /// assertion then goes RED.
     #[test]
     fn residency_words_come_from_the_catalog() {
         let cat = Catalog::english();
         assert_eq!(cat.residency_word("software"), "software");
-        assert_eq!(cat.residency_word("secure-enclave"), "secure-enclave");
+        assert_eq!(cat.residency_word("secure-enclave"), "Secure Enclave");
         assert_eq!(cat.residency_word("tpm"), "tpm");
         assert_eq!(cat.residency_word(""), "");
     }

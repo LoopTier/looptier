@@ -13,7 +13,7 @@ bool-yes = yes
 bool-no = no
 capabilities-none = none
 residency-software = software
-residency-secure-enclave = secure-enclave
+residency-secure-enclave = Secure Enclave
 
 # -- Error prefix --
 error-prefix = error
