@@ -21,6 +21,9 @@ cargo build --workspace
 cargo nextest run
 ```
 
+The secure channel uses the `aws-lc-rs` crypto provider. Its build needs a C
+compiler on the host. It needs no cmake and no bindgen.
+
 No shipped build uses `--all-features`. Two features of `lptr-transport` serve
 its tests alone: `tsnet-test-hooks` and `close-test-hooks`. Cargo offers no way
 to keep a feature out of `--all-features`. That flag therefore puts both test
@@ -33,11 +36,46 @@ The integration tests need the headscale test fixture. The tests read the
 absent fixture fails the test suite. The failure is loud by design, because a
 skip hides the overlay tests on a broken host.
 
+## Secure channel
+
+Every connection starts with an 8-byte plaintext preamble. The preamble carries
+the magic word `LPTR`, the protocol version 2, and one dial intent byte. The
+intent is a pairing dial or a paired dial. The listener reads the preamble and
+selects its policy before any TLS byte.
+
+A TLS 1.3 handshake follows the preamble. Both ends present a raw public key
+(RFC 7250), not an X.509 certificate. The application protocol name is
+`lptr/2`, and both ends require it. The signature scheme is
+`ecdsa_secp256r1_sha256`. The key exchange offers X25519. It prefers the
+post-quantum hybrid group when the provider carries it.
+
+The frames of the inner protocol run on the TLS byte stream. The TLS record
+layer carries the encryption, the replay protection, and the key updates.
+
+## Device identity
+
+The device key is a P-256 key pair. The Point ID is the base32 form of the
+SHA-256 hash over the public key document. The private key stays behind a
+signer interface. The interface gives the public key, a signature, and the
+place of the key. It returns no private key bytes.
+
+The identity file is `identity/identity.toml` in the data directory. It carries
+the schema version 2 and the name of the signer. It also carries the public
+key, the display name, and the creation time. The software signer stores its
+private key in that file. Another signer holds the key itself and writes none.
+
+### An old identity
+
+The service refuses an identity file of the retired version 1. It creates no
+key, and it converts no key. Move three items away and start the service again:
+the `identity` directory, `trust.json`, and `paths.json`. The network profiles
+stay. The service then creates a new identity with a new Point ID. Pair every
+device again after that move.
+
 ## Data directory
 
 LoopTier stores the device identity under `$XDG_DATA_HOME/looptier/identity/` on
-Linux and `~/Library/Application Support/LoopTier/identity/` on macOS. The identity
-file holds the X25519 private key.
+Linux and `~/Library/Application Support/LoopTier/identity/` on macOS.
 
 On Linux, exclude the `looptier/identity/` directory from system backups. The
 directory holds private key material that must not be duplicated. On macOS, the
