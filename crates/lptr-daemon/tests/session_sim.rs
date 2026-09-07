@@ -6,7 +6,7 @@
 mod common;
 
 use common::{Party, accept_as, accept_as_refusing_late, dial_as, seed_trust, set_reset_on_close};
-use lptr_daemon::{SessionCmd, run_session};
+use lptr_daemon::{SessionCmd, run_session, run_session_with_policy};
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
 use lptr_secure::session::{Session, SessionTable, write_frame};
@@ -1444,6 +1444,15 @@ struct SplitReadLink {
 
 /// Start the session task of the dial end and keep the peer end raw.
 async fn split_read_link() -> SplitReadLink {
+    split_read_link_with_policy(lptr_secure::KeyUpdatePolicy::new()).await
+}
+
+/// Start the session task with a chosen key update policy.
+///
+/// The triggers of the specification need a gigabyte or an hour. A case
+/// that drives the key update of the real task therefore hands the task a
+/// policy with lowered triggers.
+async fn split_read_link_with_policy(policy: lptr_secure::KeyUpdatePolicy) -> SplitReadLink {
     let link = paired_link().await;
     let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
@@ -1460,13 +1469,14 @@ async fn split_read_link() -> SplitReadLink {
         .insert(id_b.clone(), cmd_tx.clone());
 
     tokio::spawn(async move {
-        run_session(
+        run_session_with_policy(
             link.dial_stream,
             id_b,
             established,
             sessions,
             channels,
             cmd_rx,
+            policy,
         )
         .await;
     });
@@ -1821,6 +1831,158 @@ async fn the_session_task_updates_the_keys_on_the_timer() {
         count_lines(&store, UPDATE_LINE),
         1,
         "the trigger must send one key update only"
+    );
+    drop(guard);
+}
+
+// ---------------------------------------------------------------------------
+// The session task counts the wire bytes of every frame that it writes
+// ---------------------------------------------------------------------------
+
+/// How many frames the counting cases of the session task write.
+///
+/// The trigger of each case is the wire volume of exactly this many
+/// frames. The last frame therefore fires it.
+const COUNT_ROUNDS: usize = 10;
+
+/// Return the wire size of one frame: the length prefix and the frame.
+fn wire_size(frame: &[u8]) -> usize {
+    lptr_proto::FRAME_LEN_SIZE + frame.len()
+}
+
+/// Return a policy whose volume trigger is the given number of bytes.
+fn volume_policy(trigger: usize) -> lptr_secure::KeyUpdatePolicy {
+    lptr_secure::KeyUpdatePolicy::with_triggers(trigger as u64, lptr_secure::TIME_TRIGGER)
+}
+
+/// Start a log capture for one case and return the store and its guard.
+fn capture() -> (Lines, tracing::subscriber::DefaultGuard) {
+    let store: Lines = Arc::new(Mutex::new(Vec::new()));
+    let guard = tracing::subscriber::set_default(CaptureSubscriber {
+        lines: Arc::clone(&store),
+    });
+    (store, guard)
+}
+
+/// The probe arm of the session task counts the length prefix.
+///
+/// The command arm of the task writes one PING frame for each probe. The
+/// codec puts a two-byte length prefix before that frame, and the prefix
+/// travels inside the TLS records. The trigger of this case is the exact
+/// wire volume of ten probes, so the tenth probe must fire it. A count
+/// without the prefix stays 20 bytes under the trigger.
+///
+/// Each probe answers only after the task returns to its select. The task
+/// runs the key update before that return. The answer of a probe
+/// therefore proves that the key update of that probe finished.
+///
+/// Falsification: count `frame.len()` in place of the wire count in
+/// `KeyUpdatePolicy::write_frame` (lptr-secure `keyupdate.rs`). The tenth
+/// probe then leaves the trigger unarmed, the task writes no key update
+/// line, and the case goes RED.
+#[tokio::test]
+async fn the_probe_write_counts_the_frame_prefix() {
+    let (store, guard) = capture();
+
+    let mut reference = Session::new(test_id(1), SessionMode::Paired, true);
+    let first = reference
+        .mux_mut()
+        .build_ping(1)
+        .expect("the first probe frame must build");
+    let last = reference
+        .mux_mut()
+        .build_ping(COUNT_ROUNDS as u64)
+        .expect("the last probe frame must build");
+    assert_eq!(
+        first.len(),
+        last.len(),
+        "every probe of the case must have one size"
+    );
+    let trigger = COUNT_ROUNDS * wire_size(&first);
+
+    let mut link = split_read_link_with_policy(volume_policy(trigger)).await;
+
+    for round in 1..=COUNT_ROUNDS {
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        link.cmd_tx
+            .send(SessionCmd::PingProbe { reply: reply_tx })
+            .await
+            .expect("the command must reach the session");
+        answer_the_ping(&mut link).await;
+        let probe = tokio::time::timeout(Duration::from_secs(5), reply_rx)
+            .await
+            .expect("the probe must answer")
+            .expect("the answer channel must stay open");
+        assert!(probe.is_ok(), "probe {round} must measure a round trip");
+
+        let expected = usize::from(round == COUNT_ROUNDS);
+        assert_eq!(
+            count_lines(&store, UPDATE_LINE),
+            expected,
+            "the wire count must fire the trigger on probe {COUNT_ROUNDS}, seen at probe {round}"
+        );
+    }
+    drop(guard);
+}
+
+/// The answer arm of the session task counts the length prefix.
+///
+/// The peer pings the task ten times. The task answers each ping with one
+/// PONG frame on the same stream. The trigger of this case is the exact
+/// wire volume of those ten answers. The tenth answer must fire it.
+///
+/// The peer can read an answer before the task writes its key update
+/// line. The case therefore reads the count after the answer of the next
+/// round, which the task writes after that line.
+///
+/// Falsification: count `frame.len()` in place of the wire count in
+/// `KeyUpdatePolicy::write_frame` (lptr-secure `keyupdate.rs`). The ten
+/// answers then stay 20 bytes under the trigger. The task writes no key
+/// update line, and the case goes RED.
+#[tokio::test]
+async fn the_answer_write_counts_the_frame_prefix() {
+    let (store, guard) = capture();
+
+    let reference = Session::new(test_id(1), SessionMode::Paired, false);
+    let answer = reference
+        .mux()
+        .build_pong(PEER_PING_TOKEN)
+        .expect("the answer frame must build");
+    let trigger = COUNT_ROUNDS * wire_size(&answer);
+    assert!(
+        answer.len() < 2 * COUNT_ROUNDS,
+        "one extra answer must stay under the missing prefixes"
+    );
+
+    let mut link = split_read_link_with_policy(volume_policy(trigger)).await;
+
+    // One round more than the trigger needs. The extra answer proves that
+    // the task finished the key update of the tenth answer.
+    for round in 1..=COUNT_ROUNDS + 1 {
+        let ping = link
+            .peer_session
+            .mux_mut()
+            .build_ping(PEER_PING_TOKEN)
+            .expect("the ping frame must build");
+        lptr_secure::session::write_frame(&mut link.peer, &ping)
+            .await
+            .expect("the ping must go out");
+        tokio::time::timeout(Duration::from_secs(5), wait_for_pong(&mut link))
+            .await
+            .unwrap_or_else(|_| panic!("the session must answer ping {round}"));
+
+        if round < COUNT_ROUNDS {
+            assert_eq!(
+                count_lines(&store, UPDATE_LINE),
+                0,
+                "no key update may run before answer {COUNT_ROUNDS}, seen at answer {round}"
+            );
+        }
+    }
+    assert_eq!(
+        count_lines(&store, UPDATE_LINE),
+        1,
+        "the wire count of ten answers must fire the trigger once"
     );
     drop(guard);
 }

@@ -154,7 +154,7 @@ fn refresh_error(source: rustls::Error) -> SecureError {
 
 /// The key update state of one end of one session.
 ///
-/// The caller reports every application record that it sends. It then
+/// The caller writes every application record through the policy. It then
 /// asks the policy to update the keys. Each end holds its own value.
 pub struct KeyUpdatePolicy {
     /// Application bytes sent since the last key install.
@@ -203,13 +203,40 @@ impl KeyUpdatePolicy {
         }
     }
 
+    /// Write one frame to the stream and count what it put on the wire.
+    ///
+    /// This call is the only way to count application data. The policy
+    /// takes the number from the writer, so a caller cannot write a frame
+    /// and count a different number. It cannot write a frame and skip the
+    /// count either.
+    ///
+    /// The call returns the bytes that reached the stream. The number
+    /// holds the length prefix and the frame. The policy already counted
+    /// them, so the caller needs the number only to report it.
+    ///
+    /// The caller asks [`KeyUpdatePolicy::update_if_due`] after this call.
+    pub async fn write_frame<S>(
+        &mut self,
+        stream: &mut S,
+        frame: &[u8],
+    ) -> Result<usize, SecureError>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let sent = crate::session::write_frame(stream, frame).await?;
+        self.record_sent(sent);
+        Ok(sent)
+    }
+
     /// Report one application record that this end sent.
     ///
-    /// `bytes` counts every byte that the caller put on the stream. The
-    /// length prefix of the frame codec travels inside the TLS records,
-    /// so it belongs to the count.
-    /// [`crate::session::write_frame`] returns that number.
-    pub fn record_sent(&mut self, bytes: usize) {
+    /// `bytes` counts every byte that the frame writer put on the stream.
+    /// The length prefix of the frame codec travels inside the TLS
+    /// records, so it belongs to the count.
+    ///
+    /// The method is private. [`KeyUpdatePolicy::write_frame`] is the one
+    /// caller, and it takes the number from the writer itself.
+    fn record_sent(&mut self, bytes: usize) {
         self.bytes_since = self.bytes_since.saturating_add(bytes as u64);
         self.record_since = true;
     }

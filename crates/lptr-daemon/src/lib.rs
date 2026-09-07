@@ -1626,22 +1626,83 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 /// [`ProbeFailure::PeerRejected`] or [`ProbeFailure::DialFailed`]. After
 /// the first frame of the peer, the same alert closes a live session.
 ///
-/// The task runs the key update policy of this end. It counts every
-/// application record that it writes, and it refreshes the traffic keys
-/// when a trigger fires. A failed refresh ends the session, like every
-/// other failure of the stream. The stream therefore carries the
-/// [`lptr_secure::TrafficKeys`] bound.
+/// The task runs the key update policy of this end. It writes every
+/// application record through that policy, so the write and the count are
+/// one call. It refreshes the traffic keys when a trigger fires. A failed
+/// refresh ends the session, like every other failure of the stream. The
+/// stream therefore carries the [`lptr_secure::TrafficKeys`] bound.
 pub async fn run_session<S>(
+    stream: S,
+    peer_id: DeviceId,
+    established: Instant,
+    sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
+    session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    run_session_with_policy_inner(
+        stream,
+        peer_id,
+        established,
+        sessions,
+        session_channels,
+        cmd_rx,
+        lptr_secure::KeyUpdatePolicy::new(),
+    )
+    .await
+}
+
+/// Run the session loop with a chosen key update policy. Test use only.
+///
+/// The triggers of the specification are one gigabyte and one hour. A
+/// test crosses neither one in a reasonable time. This entry point takes
+/// a policy with lowered triggers. A case can then drive the key update
+/// of the real session task.
+///
+/// The `test-util` feature holds this function. The default feature set
+/// leaves it out, so no release build offers it.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn run_session_with_policy<S>(
+    stream: S,
+    peer_id: DeviceId,
+    established: Instant,
+    sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
+    session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
+    key_update: lptr_secure::KeyUpdatePolicy,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    run_session_with_policy_inner(
+        stream,
+        peer_id,
+        established,
+        sessions,
+        session_channels,
+        cmd_rx,
+        key_update,
+    )
+    .await
+}
+
+/// The body of the session loop. Both entry points call it.
+///
+/// The policy comes from the caller, and the loop writes every frame
+/// through it. The write and the count are therefore one call. No arm of
+/// the loop can put a frame on the stream without a count.
+async fn run_session_with_policy_inner<S>(
     mut stream: S,
     peer_id: DeviceId,
     established: Instant,
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
+    mut key_update: lptr_secure::KeyUpdatePolicy,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
-    use lptr_secure::session::{FrameReader, write_frame};
+    use lptr_secure::session::FrameReader;
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
@@ -1660,8 +1721,6 @@ pub async fn run_session<S>(
     let mut peer_frame_seen = false;
     // The failure of the dial before the first frame of the peer.
     let mut dial_failure: Option<ProbeFailure> = None;
-    // The key update policy of this end. The peer runs its own.
-    let mut key_update = lptr_secure::KeyUpdatePolicy::new();
     // The frame reader of this stream. It holds the bytes of the frame in
     // progress, so the loop can drop the read future on any turn. Two
     // other arms of the select below win from time to time, and each one
@@ -1722,10 +1781,11 @@ pub async fn run_session<S>(
                         };
                         match reply {
                             Ok(frame) => {
-                                let Ok(sent) = write_frame(&mut stream, &frame).await else {
+                                // The policy writes the frame and counts
+                                // the bytes of the wire in one call.
+                                if key_update.write_frame(&mut stream, &frame).await.is_err() {
                                     break;
-                                };
-                                key_update.record_sent(sent);
+                                }
                                 if update_traffic_keys(&mut key_update, &mut stream)
                                     .await
                                     .is_err()
@@ -1778,36 +1838,30 @@ pub async fn run_session<S>(
                         };
                         match probe {
                             Ok(frame) => {
-                                let sent = match write_frame(&mut stream, &frame).await {
-                                    Ok(sent) => sent,
-                                    Err(error) => {
-                                        // The alert of the listener can
-                                        // wait in the stream. One read
-                                        // brings it out. Only that alert
-                                        // is a refusal.
-                                        if is_dialer && !peer_frame_seen {
-                                            let failure =
-                                                lptr_secure::session::refusal_after_write_failure(
-                                                    &mut stream,
-                                                    error,
-                                                )
-                                                .await;
-                                            dial_failure =
-                                                Some(probe_failure_before_first_frame(failure));
-                                        }
-                                        // The aftermath answers this
-                                        // request after the table cleanup.
-                                        insert_pong_waiter(
-                                            &mut pong_waiters,
-                                            &peer_id,
-                                            token,
-                                            reply,
-                                        );
-                                        break;
+                                // The policy writes the frame and counts
+                                // the bytes of the wire in one call.
+                                if let Err(error) =
+                                    key_update.write_frame(&mut stream, &frame).await
+                                {
+                                    // The alert of the listener can wait
+                                    // in the stream. One read brings it
+                                    // out. Only that alert is a refusal.
+                                    if is_dialer && !peer_frame_seen {
+                                        let failure =
+                                            lptr_secure::session::refusal_after_write_failure(
+                                                &mut stream,
+                                                error,
+                                            )
+                                            .await;
+                                        dial_failure =
+                                            Some(probe_failure_before_first_frame(failure));
                                     }
-                                };
+                                    // The aftermath answers this request
+                                    // after the table cleanup.
+                                    insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
+                                    break;
+                                }
                                 insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
-                                key_update.record_sent(sent);
                                 if update_traffic_keys(&mut key_update, &mut stream)
                                     .await
                                     .is_err()

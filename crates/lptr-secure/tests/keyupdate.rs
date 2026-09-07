@@ -380,10 +380,10 @@ async fn trigger_fires() {
     let mut updates = 0;
     for round in 1..=4 {
         let frame = test_frame(&session, stream_id, FRAME_PAYLOAD);
-        let sent = write_frame(&mut link.dial, &frame)
+        policy
+            .write_frame(&mut link.dial, &frame)
             .await
             .expect("the frame must go out");
-        policy.record_sent(sent);
 
         let before = link.written();
         if policy
@@ -445,18 +445,18 @@ async fn large_frame_intact() {
         .mux()
         .build_open_stream(stream_id, "test")
         .expect("the open frame must build");
-    let sent = write_frame(&mut link.dial, &open)
+    policy
+        .write_frame(&mut link.dial, &open)
         .await
         .expect("the open frame must go out");
-    policy.record_sent(sent);
 
     // The large frame goes out and stays in the connection. The peer reads
     // nothing yet, so the update fires while the frame is in flight.
     let large = test_frame(&dial_session, stream_id, LARGE_PAYLOAD);
-    let sent = write_frame(&mut link.dial, &large)
+    policy
+        .write_frame(&mut link.dial, &large)
         .await
         .expect("the large frame must go out");
-    policy.record_sent(sent);
     assert!(
         policy
             .update_if_due(&mut link.dial)
@@ -466,10 +466,10 @@ async fn large_frame_intact() {
     );
 
     let tail = test_frame(&dial_session, stream_id, FRAME_PAYLOAD);
-    let sent = write_frame(&mut link.dial, &tail)
+    policy
+        .write_frame(&mut link.dial, &tail)
         .await
         .expect("the tail frame must go out");
-    policy.record_sent(sent);
 
     // The peer reads the three frames in order. The key update record sits
     // between the second and the third, and it stays invisible here.
@@ -521,9 +521,12 @@ async fn large_frame_intact() {
 /// therefore fire it. A count without the prefix stays 20 bytes under the
 /// trigger, so nothing fires.
 ///
-/// Falsification: return `frame.len()` from
-/// `lptr_secure::session::write_frame` instead of the prefix and the
-/// frame. The total then misses 20 bytes and the case goes RED.
+/// Falsification: count `frame.len()` in place of the wire count in
+/// `KeyUpdatePolicy::write_frame` (keyupdate.rs). The policy then stays
+/// 20 bytes under the trigger, nothing fires, and the case goes RED. A
+/// second mutation: return `frame.len()` from
+/// `lptr_secure::session::write_frame`. The total then misses 20 bytes
+/// and the case goes RED again.
 #[tokio::test]
 async fn the_volume_count_holds_the_frame_prefix() {
     let mut link = paired_link().await;
@@ -539,11 +542,11 @@ async fn the_volume_count_holds_the_frame_prefix() {
     let mut total = 0;
     let mut fired = 0;
     for round in 1..=SMALL_FRAME_COUNT {
-        let sent = write_frame(&mut link.dial, &frame)
+        let sent = policy
+            .write_frame(&mut link.dial, &frame)
             .await
             .expect("the frame must go out");
         total += sent;
-        policy.record_sent(sent);
         if policy
             .update_if_due(&mut link.dial)
             .await
@@ -600,11 +603,21 @@ async fn idle_session_no_update() {
     );
 
     // One application record makes the same elapsed time fire.
-    policy.record_sent(1);
+    let mut session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
+    let stream_id = session
+        .mux_mut()
+        .open_stream()
+        .expect("the stream must open");
+    let frame = test_frame(&session, stream_id, SMALL_PAYLOAD);
+    policy
+        .write_frame(&mut link.dial, &frame)
+        .await
+        .expect("the record must go out");
     assert!(
         policy.time_deadline().is_some(),
         "a record must give the policy its deadline"
     );
+    let record_mark = link.written();
     assert!(
         policy
             .update_if_due(&mut link.dial)
@@ -612,7 +625,10 @@ async fn idle_session_no_update() {
             .expect("the key update must succeed"),
         "the time trigger must fire after one record"
     );
-    assert!(link.written() > idle_mark, "the update must reach the wire");
+    assert!(
+        link.written() > record_mark,
+        "the update must reach the wire"
+    );
     assert_eq!(count_lines(&store, UPDATE_LINE), 1);
     drop(guard);
     assert_no_key_material(&link, &captured(&store));
