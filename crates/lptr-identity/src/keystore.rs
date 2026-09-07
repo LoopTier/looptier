@@ -329,6 +329,34 @@ impl FileKeyStore {
     /// - The identity directory has group or other access (only checked when
     ///   a key file exists; an empty directory is repaired by `create`).
     pub fn check_integrity(&self) -> Result<(), KeyStoreError> {
+        if self.check_paths_and_modes()? {
+            self.load()?;
+        }
+        Ok(())
+    }
+
+    /// Check the same conditions for an identity of an injected signer.
+    ///
+    /// The software loader refuses a file that names another signer, so the
+    /// injected path cannot use [`FileKeyStore::check_integrity`]. This
+    /// method reads the public fields of the file instead.
+    pub fn check_integrity_with_signer(
+        &self,
+        signer_type: &str,
+        public_key: &SpkiDer,
+    ) -> Result<(), KeyStoreError> {
+        if self.check_paths_and_modes()? {
+            self.read_with_signer(signer_type, public_key)?;
+        }
+        Ok(())
+    }
+
+    /// Run the checks that read no key material.
+    ///
+    /// The call answers whether a deep read of the file must follow. That
+    /// read happens when a trust file exists beside the identity file. A
+    /// corrupt identity must show at the start, not at the first dial.
+    fn check_paths_and_modes(&self) -> Result<bool, KeyStoreError> {
         let id_file = self.identity_file();
         let trust = self.trust_file();
 
@@ -349,12 +377,7 @@ impl FileKeyStore {
             self.check_dir_permissions(&id_dir)?;
         }
 
-        // Trust file present, key file exists but corrupt: detect early.
-        if trust.exists() && id_file.exists() {
-            self.load()?;
-        }
-
-        Ok(())
+        Ok(trust.exists() && id_file.exists())
     }
 
     /// Load or create the identity. This is the main entry point for service
@@ -381,6 +404,155 @@ impl FileKeyStore {
         // No identity exists; create one.
         let name = hostname_provider.hostname();
         self.create(name.as_deref())
+    }
+
+    /// Load or create the identity of an injected signer.
+    ///
+    /// The signer holds the private key outside this crate, so the file
+    /// carries the public fields only. `signer_type` names the backend, and
+    /// it goes into the `signer` field of the file.
+    ///
+    /// On a later start the file must name the same signer type and the same
+    /// public key. Another type gives
+    /// [`KeyStoreError::SignerUnavailable`]. Another key gives
+    /// [`KeyStoreError::CorruptIdentity`], because the file then belongs to
+    /// a different Device.
+    ///
+    /// An empty display name falls back to the short Device ID.
+    pub fn load_or_create_with_signer(
+        &self,
+        signer_type: &str,
+        signer: Arc<dyn DeviceSigner>,
+        display_name: &str,
+    ) -> Result<DeviceIdentity, KeyStoreError> {
+        self.ensure_identity_dir()?;
+        let _lock = self.acquire_lock()?;
+
+        let public_key = signer.public_key();
+        if let Some(record) = self.read_with_signer(signer_type, &public_key)? {
+            return Ok(DeviceIdentity::new(
+                signer,
+                record.display_name,
+                record.created_unix,
+            ));
+        }
+        self.create_with_signer(signer_type, signer, display_name)
+    }
+
+    /// Read the public fields of a file that an injected signer owns.
+    ///
+    /// The call answers `None` when no file exists.
+    fn read_with_signer(
+        &self,
+        signer_type: &str,
+        public_key: &SpkiDer,
+    ) -> Result<Option<PublicRecord>, KeyStoreError> {
+        let path = self.identity_file();
+        if !path.exists() {
+            return Ok(None);
+        }
+        self.check_file_permissions(&path)?;
+
+        let content = fs::read_to_string(&path).map_err(|e| KeyStoreError::Io {
+            context: format!("read {}", path.display()),
+            source: e,
+        })?;
+        let file = self.parse_version_two(&path, &content)?;
+
+        // The program that starts holds one signer backend only.
+        if file.signer != signer_type {
+            return Err(KeyStoreError::SignerUnavailable {
+                path,
+                signer: file.signer.clone(),
+            });
+        }
+
+        let stored_public = BASE64
+            .decode(file.public_key_spki.as_bytes())
+            .map_err(|e| KeyStoreError::CorruptIdentity {
+                path: path.clone(),
+                detail: format!("public key base64 is invalid: {e}"),
+            })?;
+        if stored_public.as_slice() != public_key.as_bytes() {
+            return Err(KeyStoreError::CorruptIdentity {
+                path,
+                detail: "the public key does not belong to the signer of this program".to_string(),
+            });
+        }
+
+        Ok(Some(PublicRecord {
+            display_name: file.display_name.clone(),
+            created_unix: file.created_unix,
+        }))
+    }
+
+    /// Write a new identity file for an injected signer.
+    ///
+    /// The file holds no private key. The signer keeps it.
+    fn create_with_signer(
+        &self,
+        signer_type: &str,
+        signer: Arc<dyn DeviceSigner>,
+        display_name: &str,
+    ) -> Result<DeviceIdentity, KeyStoreError> {
+        let id_file = self.identity_file();
+        if id_file.exists() {
+            return Err(KeyStoreError::IdentityExists { path: id_file });
+        }
+
+        let public_key = signer.public_key();
+        let device_id = DeviceId::from_spki(public_key.as_bytes());
+        let final_name = if display_name.is_empty() {
+            device_id.short()
+        } else {
+            display_name.to_string()
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        let file = IdentityFile {
+            schema_version: SCHEMA_VERSION,
+            signer: signer_type.to_string(),
+            public_key_spki: BASE64.encode(public_key.as_bytes()),
+            private_key_pkcs8: None,
+            display_name: final_name.clone(),
+            created_unix: now,
+        };
+        let content = toml::to_string_pretty(&file).map_err(|e| KeyStoreError::Io {
+            context: "serialize identity".to_string(),
+            source: std::io::Error::other(e),
+        })?;
+        self.atomic_write(content.as_bytes(), &id_file)?;
+
+        Ok(DeviceIdentity::new(signer, final_name, now))
+    }
+
+    /// Parse one identity file and refuse every version but two.
+    ///
+    /// A version 1 file gets the refusal that names the three items. The
+    /// software loader and the injected loader share this step.
+    fn parse_version_two(&self, path: &Path, content: &str) -> Result<IdentityFile, KeyStoreError> {
+        let probe: SchemaProbe =
+            toml::from_str(content).map_err(|e| KeyStoreError::CorruptIdentity {
+                path: path.to_path_buf(),
+                detail: toml_error_detail(content, &e),
+            })?;
+        if probe.schema_version != SCHEMA_VERSION {
+            // Version 0 covers a file that carries no version field.
+            if probe.schema_version <= 1 {
+                return Err(self.version_one_refusal());
+            }
+            return Err(KeyStoreError::CorruptIdentity {
+                path: path.to_path_buf(),
+                detail: format!("unsupported schema version {}", probe.schema_version),
+            });
+        }
+        toml::from_str(content).map_err(|e| KeyStoreError::CorruptIdentity {
+            path: path.to_path_buf(),
+            detail: toml_error_detail(content, &e),
+        })
     }
 
     /// Create the identity directory with 0700 permissions and set the backup
@@ -600,6 +772,17 @@ struct IdentityFile {
     created_unix: u64,
 }
 
+/// The public fields of an identity file that an injected signer owns.
+///
+/// The file of such a signer carries no private key, so the record holds
+/// the metadata only.
+struct PublicRecord {
+    /// The display name of the Device.
+    display_name: String,
+    /// When the identity was created, in seconds since the epoch.
+    created_unix: u64,
+}
+
 /// Zeroize the private key field when the struct is dropped.
 impl Drop for IdentityFile {
     fn drop(&mut self) {
@@ -625,28 +808,8 @@ impl KeyStore for FileKeyStore {
             source: e,
         })?);
 
-        // Read the schema version first. A version 1 file gets the refusal.
-        let probe: SchemaProbe =
-            toml::from_str(&content).map_err(|e| KeyStoreError::CorruptIdentity {
-                path: path.clone(),
-                detail: toml_error_detail(&content, &e),
-            })?;
-        if probe.schema_version != SCHEMA_VERSION {
-            // Version 0 covers a file that carries no version field.
-            if probe.schema_version <= 1 {
-                return Err(self.version_one_refusal());
-            }
-            return Err(KeyStoreError::CorruptIdentity {
-                path,
-                detail: format!("unsupported schema version {}", probe.schema_version),
-            });
-        }
-
-        let file: IdentityFile =
-            toml::from_str(&content).map_err(|e| KeyStoreError::CorruptIdentity {
-                path: path.clone(),
-                detail: toml_error_detail(&content, &e),
-            })?;
+        // The parse refuses a version 1 file with the three named items.
+        let file = self.parse_version_two(&path, &content)?;
 
         // Only the software backend lives in this program.
         if file.signer != SOFTWARE_SIGNER {
@@ -1211,5 +1374,226 @@ mod tests {
             1,
             "exactly one identity file must exist after the race"
         );
+    }
+}
+
+#[cfg(test)]
+mod injected_signer_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    /// The signer type name of these cases.
+    const CASE_SIGNER: &str = "case-signer";
+
+    /// Return a shared signer with a fresh key.
+    fn fresh_signer() -> Arc<dyn DeviceSigner> {
+        Arc::new(SoftwareSigner::generate().expect("the key must generate"))
+    }
+
+    /// Read the identity file of a store as text.
+    fn file_text(store: &FileKeyStore) -> String {
+        fs::read_to_string(store.identity_file()).expect("the identity file must exist")
+    }
+
+    /// The injected path writes the public fields and no private key.
+    ///
+    /// The signer of another crate holds the private key. A copy in the
+    /// file would give the key a second home, which the interface forbids.
+    ///
+    /// Falsification: write `Some(...)` into `private_key_pkcs8` in
+    /// `FileKeyStore::create_with_signer`. The file then carries a key
+    /// field and the case goes RED.
+    #[test]
+    fn injected_file_holds_no_private_key() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let signer = fresh_signer();
+
+        let identity = store
+            .load_or_create_with_signer(CASE_SIGNER, Arc::clone(&signer), "laptop")
+            .expect("the first start must write the file");
+        assert_eq!(identity.display_name(), "laptop");
+        assert_eq!(identity.public_key(), &signer.public_key());
+
+        let text = file_text(&store);
+        assert!(
+            text.contains("schema_version = 2"),
+            "the file must hold version 2: {text}"
+        );
+        assert!(
+            text.contains(&format!("signer = \"{CASE_SIGNER}\"")),
+            "the file must name the signer type: {text}"
+        );
+        assert!(
+            !text.contains("private_key_pkcs8"),
+            "the file must hold no private key: {text}"
+        );
+    }
+
+    /// A later start with the same signer loads the same identity.
+    ///
+    /// Falsification: return `Ok(None)` from
+    /// `FileKeyStore::read_with_signer` when the file exists. The second
+    /// start then tries to create the file again. The create refuses an
+    /// existing file, and the case goes RED.
+    #[test]
+    fn injected_reload_keeps_the_identity() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let signer = fresh_signer();
+
+        let first = store
+            .load_or_create_with_signer(CASE_SIGNER, Arc::clone(&signer), "laptop")
+            .expect("the first start must write the file");
+        let second = store
+            .load_or_create_with_signer(CASE_SIGNER, Arc::clone(&signer), "other name")
+            .expect("the second start must read the file");
+
+        assert_eq!(second.device_id(), first.device_id());
+        assert_eq!(
+            second.display_name(),
+            "laptop",
+            "the stored name must win over the argument"
+        );
+        assert_eq!(second.created_unix(), first.created_unix());
+    }
+
+    /// A signer with another key cannot take over the identity file.
+    ///
+    /// Falsification: drop the public key comparison from
+    /// `FileKeyStore::read_with_signer`. The second signer then loads the
+    /// stored name under its own key, and the case goes RED.
+    #[test]
+    fn injected_refuses_another_key() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        store
+            .load_or_create_with_signer(CASE_SIGNER, fresh_signer(), "laptop")
+            .expect("the first start must write the file");
+
+        let error = store
+            .load_or_create_with_signer(CASE_SIGNER, fresh_signer(), "laptop")
+            .expect_err("another key must be refused");
+        match error {
+            KeyStoreError::CorruptIdentity { ref detail, .. } => assert!(
+                detail.contains("does not belong to the signer"),
+                "the detail must name the signer: {detail}"
+            ),
+            other => panic!("expected a corrupt identity, got: {other:?}"),
+        }
+    }
+
+    /// A start with another signer type is refused.
+    ///
+    /// Falsification: drop the signer type comparison from
+    /// `FileKeyStore::read_with_signer`. The other type then loads the
+    /// identity and the case goes RED.
+    #[test]
+    fn injected_refuses_another_signer_type() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let signer = fresh_signer();
+        store
+            .load_or_create_with_signer(CASE_SIGNER, Arc::clone(&signer), "laptop")
+            .expect("the first start must write the file");
+
+        let error = store
+            .load_or_create_with_signer("other-signer", signer, "laptop")
+            .expect_err("another signer type must be refused");
+        match error {
+            KeyStoreError::SignerUnavailable { ref signer, .. } => {
+                assert_eq!(signer, CASE_SIGNER, "the message must name the stored type");
+            }
+            other => panic!("expected an unavailable signer, got: {other:?}"),
+        }
+    }
+
+    /// The software loader refuses a file that an injected signer wrote.
+    ///
+    /// The message names the signer type of the file. The program that
+    /// created the identity must start the service.
+    ///
+    /// Falsification: drop the signer type check from
+    /// `<FileKeyStore as KeyStore>::load`. The loader then looks for a
+    /// private key, reports a corrupt file, and the case goes RED.
+    #[test]
+    fn software_loader_refuses_an_injected_file() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        store
+            .load_or_create_with_signer(CASE_SIGNER, fresh_signer(), "laptop")
+            .expect("the first start must write the file");
+
+        let error = store.load().expect_err("the software loader must refuse");
+        match error {
+            KeyStoreError::SignerUnavailable { ref signer, .. } => {
+                assert_eq!(signer, CASE_SIGNER);
+            }
+            other => panic!("expected an unavailable signer, got: {other:?}"),
+        }
+        assert!(
+            error.to_string().contains(CASE_SIGNER),
+            "the message must name the signer: {error}"
+        );
+    }
+
+    /// The injected path refuses a version 1 file with the three items.
+    ///
+    /// Falsification: skip the version probe in
+    /// `FileKeyStore::parse_version_two`. The parse of a version 1 file
+    /// then fails on a missing field. The error names no item, and the
+    /// case goes RED.
+    #[test]
+    fn injected_refuses_a_version_one_file() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        store.create(Some("first")).unwrap();
+        fs::write(
+            store.identity_file(),
+            "schema_version = 1\npublic_key = \"aa\"\ndisplay_name = \"old\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(store.identity_file(), fs::Permissions::from_mode(0o600)).unwrap();
+
+        let error = store
+            .load_or_create_with_signer(CASE_SIGNER, fresh_signer(), "laptop")
+            .expect_err("a version 1 file must be refused");
+        match error {
+            KeyStoreError::IdentityV1 { .. } => {}
+            other => panic!("expected the version 1 refusal, got: {other:?}"),
+        }
+        assert!(
+            error.to_string().contains("trust.json"),
+            "the message must name the trust file: {error}"
+        );
+    }
+
+    /// The integrity check of the injected path reads the public fields.
+    ///
+    /// A trust file beside the identity file makes the check read the
+    /// file. The software check would refuse the injected signer type, so
+    /// the injected path needs its own check.
+    ///
+    /// Falsification: call `self.load()` in
+    /// `FileKeyStore::check_integrity_with_signer`. The software loader
+    /// then refuses the injected signer type and the case goes RED.
+    #[test]
+    fn injected_integrity_check_passes_with_a_trust_file() {
+        let tmp = TempDir::new().unwrap();
+        let store = FileKeyStore::new(tmp.path().to_path_buf());
+        let signer = fresh_signer();
+        store
+            .load_or_create_with_signer(CASE_SIGNER, Arc::clone(&signer), "laptop")
+            .expect("the first start must write the file");
+        fs::write(store.trust_file(), "{}").unwrap();
+
+        store
+            .check_integrity_with_signer(CASE_SIGNER, &signer.public_key())
+            .expect("the check must pass for the same signer");
+
+        let other = fresh_signer();
+        store
+            .check_integrity_with_signer(CASE_SIGNER, &other.public_key())
+            .expect_err("the check must refuse another key");
     }
 }

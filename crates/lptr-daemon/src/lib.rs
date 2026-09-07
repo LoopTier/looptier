@@ -8,10 +8,10 @@ pub mod ipc_server;
 pub mod network;
 pub mod router;
 
-use lptr_identity::DeviceId;
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
 };
+use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
     IpcError, SelfInfo, ServiceInfoResult, StatusDiscovery, StatusPeers, StatusPoint, StatusResult,
     StatusService, TransportErrorInfo, TransportErrorKind,
@@ -561,7 +561,40 @@ impl Daemon {
         store.check_integrity()?;
 
         let identity = store.load_or_create(hostname)?;
+        Self::with_identity(data_dir, identity)
+    }
 
+    /// Start the daemon with a signer that another crate holds.
+    ///
+    /// The App of a platform owns the private key of its Device. It builds
+    /// the signer and hands it to this constructor. `signer_type` names the
+    /// backend, and the identity file records it. The file holds no private
+    /// key, because the signer keeps it.
+    ///
+    /// The first start writes the file. A later start reads it and refuses
+    /// a file that names another signer type or another public key. An
+    /// empty display name falls back to the short Device ID.
+    pub fn start_with_signer(
+        data_dir: PathBuf,
+        signer_type: &str,
+        signer: Arc<dyn DeviceSigner>,
+        display_name: &str,
+    ) -> Result<Self, DaemonError> {
+        // Every constructor installs the provider first. See
+        // `start_with_hostname` for the reason.
+        lptr_secure::install_default_provider();
+
+        let store = FileKeyStore::new(data_dir.clone());
+        store.check_integrity_with_signer(signer_type, &signer.public_key())?;
+        let identity = store.load_or_create_with_signer(signer_type, signer, display_name)?;
+        Self::with_identity(data_dir, identity)
+    }
+
+    /// Build the daemon state around one identity.
+    ///
+    /// Every constructor ends here. The identity decides the Device ID of
+    /// the pairing manager and of the session table.
+    fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
         let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
@@ -616,49 +649,7 @@ impl Daemon {
         let store = FileKeyStore::new(data_dir.clone());
         store.check_integrity()?;
         match store.load()? {
-            Some(identity) => {
-                let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
-                let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
-                let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
-                    identity.device_id().clone(),
-                    Arc::clone(&trust_store),
-                    Arc::clone(&failure_counter),
-                )));
-                let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
-                    identity.device_id().clone(),
-                )));
-                let network_registry =
-                    Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
-                Ok(Some(Self {
-                    identity,
-                    trust_store,
-                    pairing_manager,
-                    failure_counter,
-                    sessions,
-                    decision_registry: Arc::new(InboundDecisionRegistry::new()),
-                    outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
-                    discovery_cache: Arc::new(Mutex::new(
-                        lptr_transport::dnssd::DiscoveryCache::new(),
-                    )),
-                    session_channels: Arc::new(Mutex::new(HashMap::new())),
-                    network_registry,
-                    overlay_state: Arc::new(Mutex::new(OverlayState {
-                        shutting_down: false,
-                        stacks: HashMap::new(),
-                        tasks: Vec::new(),
-                    })),
-                    overlay_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                        lptr_transport::PRE_HANDSHAKE_CAP,
-                    )),
-                    listen_port: Arc::new(Mutex::new(0)),
-                    server_configs: Arc::new(Mutex::new(None)),
-                    started_at: Instant::now(),
-                    advertising: Arc::new(Mutex::new(false)),
-                    dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
-                        DIAL_WALK_DEADLINE.as_millis() as u64,
-                    ),
-                }))
-            }
+            Some(identity) => Ok(Some(Self::with_identity(data_dir, identity)?)),
             None => Ok(None),
         }
     }
