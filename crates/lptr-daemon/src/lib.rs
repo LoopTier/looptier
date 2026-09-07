@@ -1652,7 +1652,9 @@ pub async fn run_session<S>(
 /// of the real session task.
 ///
 /// The `test-util` feature holds this function. The default feature set
-/// leaves it out, so no release build offers it.
+/// leaves it out, and no build of this repository asks for every
+/// feature. A build that asks for the feature holds the function in
+/// every profile.
 #[cfg(any(test, feature = "test-util"))]
 pub async fn run_session_with_policy<S>(
     stream: S,
