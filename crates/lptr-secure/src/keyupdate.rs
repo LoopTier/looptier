@@ -190,7 +190,10 @@ impl KeyUpdatePolicy {
     /// Start a policy with lowered triggers. Test use only.
     ///
     /// A test crosses a trigger of one gigabyte or one hour in no
-    /// reasonable time. This constructor never reaches a release build.
+    /// reasonable time. The constructor needs the `test-util` feature or
+    /// a test build. The default feature set leaves it out, and no build
+    /// of this repository asks for every feature. A build that asks for
+    /// the feature holds the constructor in every profile.
     #[cfg(any(test, feature = "test-util"))]
     pub fn with_triggers(bytes_trigger: u64, time_trigger: Duration) -> Self {
         Self {
