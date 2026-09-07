@@ -677,7 +677,7 @@ fn localized() {
 /// poll then goes RED, and no other capture of the case holds the name.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn no_key_leak() {
+fn lan_no_key_leak() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
 
