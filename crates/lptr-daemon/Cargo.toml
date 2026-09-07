@@ -33,6 +33,9 @@ tokio = { version = "1", features = ["net", "rt", "macros", "io-util", "time", "
 tracing = "0.1"
 
 [dev-dependencies]
+# The external signer of the tests builds its key with the crypto
+# provider of the workspace. It stands outside the identity crate.
+aws-lc-rs = { workspace = true }
 ciborium = "0.2.2"
 libc = "0.2"
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
