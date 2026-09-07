@@ -29,6 +29,9 @@ pub use config::{
     server_config, server_name,
 };
 pub use handshake::{HandshakeOutcome, accept, connect};
+/// The stream adapter that refuses every key refresh. Test use only.
+#[cfg(any(test, feature = "test-util"))]
+pub use keyupdate::NoTrafficKeys;
 pub use keyupdate::{BYTES_TRIGGER, KeyUpdatePolicy, TIME_TRIGGER, TrafficKeys};
 /// The dial intent of the preamble. The listener selects its policy by it.
 pub use lptr_proto::DialKind;

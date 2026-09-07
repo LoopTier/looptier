@@ -669,13 +669,17 @@ struct AlertAfterWrites {
 
 impl AlertAfterWrites {
     /// Wrap a stream and let `limit` frames of this end pass.
-    fn new(inner: tokio::io::DuplexStream, limit: usize) -> Self {
-        Self {
+    ///
+    /// The adapter carries no TLS state, so the session task needs the
+    /// key refresh answer of `NoTrafficKeys`. That trait is sealed, and
+    /// the wrapper answers every refresh with an error.
+    fn new(inner: tokio::io::DuplexStream, limit: usize) -> lptr_secure::NoTrafficKeys<Self> {
+        lptr_secure::NoTrafficKeys::new(Self {
             inner,
             limit,
             frames: 0,
             pending: Vec::new(),
-        }
+        })
     }
 
     /// Count the complete frames in the new bytes.
@@ -689,20 +693,6 @@ impl AlertAfterWrites {
             self.pending.drain(..len + 2);
             self.frames += 1;
         }
-    }
-}
-
-/// The adapter carries no TLS state, so it refreshes no key.
-///
-/// The session task holds the production triggers here. No case of this
-/// file sends a gigabyte or runs for an hour. The call therefore never
-/// happens. An error is the honest answer: a silent success would
-/// claim a key install that no connection made.
-impl lptr_secure::TrafficKeys for AlertAfterWrites {
-    fn refresh_traffic_keys(&mut self) -> Result<(), lptr_secure::SecureError> {
-        Err(lptr_secure::SecureError::KeyUpdateFailed {
-            detail: "the test adapter carries no TLS state".to_string(),
-        })
     }
 }
 

@@ -26,18 +26,33 @@ pub const BYTES_TRIGGER: u64 = 1 << 30;
 /// The time trigger: time since the last key install.
 pub const TIME_TRIGGER: Duration = Duration::from_secs(60 * 60);
 
+/// The seal of the key refresh.
+///
+/// The trait is private, so only this crate can name it. A type outside
+/// the crate therefore cannot implement [`TrafficKeys`].
+mod sealed {
+    /// The private supertrait of the key refresh.
+    pub trait Sealed {}
+}
+
 /// The refresh of the traffic keys of one TLS connection.
 ///
 /// The session task owns its stream, and the concrete stream type of the
 /// two sides differs. This trait gives the task one call for both sides.
-/// A type that carries no TLS state must answer with an error, never with
-/// a silent success.
-pub trait TrafficKeys {
+///
+/// The trait is sealed. The two TLS stream types of this crate implement
+/// it. The test adapter `NoTrafficKeys` implements it behind the
+/// `test-util` feature, and it answers with an error. A type outside the
+/// crate cannot answer the refresh with a silent success. Such an answer
+/// would claim a key install that no connection made.
+pub trait TrafficKeys: sealed::Sealed {
     /// Queue a KeyUpdate message and install the next send key.
     ///
     /// The message reaches the peer with the next flush of the stream.
     fn refresh_traffic_keys(&mut self) -> Result<(), SecureError>;
 }
+
+impl<S> sealed::Sealed for client::TlsStream<S> {}
 
 impl<S> TrafficKeys for client::TlsStream<S> {
     fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
@@ -48,12 +63,85 @@ impl<S> TrafficKeys for client::TlsStream<S> {
     }
 }
 
+impl<S> sealed::Sealed for server::TlsStream<S> {}
+
 impl<S> TrafficKeys for server::TlsStream<S> {
     fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
         self.get_mut()
             .1
             .refresh_traffic_keys()
             .map_err(refresh_error)
+    }
+}
+
+/// A stream that refuses every key refresh. Test use only.
+///
+/// The adapter passes every read and every write to the stream under it.
+/// It answers the key refresh with an error, because a raw stream holds
+/// no TLS state. A test that drives the session task over such a stream
+/// needs that answer.
+///
+/// [`TrafficKeys`] is sealed, so a test outside this crate cannot write
+/// the answer itself. The default feature set leaves this type out.
+#[cfg(any(test, feature = "test-util"))]
+pub struct NoTrafficKeys<S> {
+    /// The stream under the adapter.
+    inner: S,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S> NoTrafficKeys<S> {
+    /// Wrap one stream.
+    pub fn new(inner: S) -> Self {
+        Self { inner }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S> sealed::Sealed for NoTrafficKeys<S> {}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S> TrafficKeys for NoTrafficKeys<S> {
+    fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
+        Err(SecureError::KeyUpdateFailed {
+            detail: "the stream carries no TLS state".to_string(),
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for NoTrafficKeys<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S: AsyncWrite + Unpin> AsyncWrite for NoTrafficKeys<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
@@ -207,6 +295,8 @@ mod tests {
         /// Whether the flush passes.
         flush_ok: bool,
     }
+
+    impl sealed::Sealed for FakeStream {}
 
     impl TrafficKeys for FakeStream {
         fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
