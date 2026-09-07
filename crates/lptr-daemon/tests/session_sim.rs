@@ -11,6 +11,7 @@ use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
 use lptr_secure::session::{Session, SessionTable, write_frame};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncWriteExt, duplex};
@@ -1671,6 +1672,366 @@ async fn a_failed_key_update_ends_the_session() {
     assert!(
         !channels.lock().unwrap().contains_key(&id_b),
         "the failed key update must remove the command channel"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The loss of a key update record
+// ---------------------------------------------------------------------------
+
+/// The volume trigger of the loss case. One frame arms the update.
+const ONE_BYTE_TRIGGER: u64 = 1;
+
+/// How long the loss case waits for the session task to end.
+const TEARDOWN_BOUND: Duration = Duration::from_secs(10);
+
+/// The shared state of the wire cutter.
+#[derive(Default)]
+struct CutterState {
+    /// Whether the cutter counts the flush windows.
+    armed: AtomicBool,
+    /// The completed flush windows since the arm.
+    windows: AtomicUsize,
+    /// The bytes that the cutter discarded.
+    lost: AtomicUsize,
+}
+
+impl CutterState {
+    /// Start the count of the flush windows.
+    ///
+    /// The window after the next flush goes nowhere. The caller arms the
+    /// cutter while the stream is idle.
+    fn arm(&self) {
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Report whether the write of this moment goes nowhere.
+    fn discards_now(&self) -> bool {
+        self.armed.load(Ordering::SeqCst) && self.windows.load(Ordering::SeqCst) == 1
+    }
+
+    /// Count one completed flush.
+    fn count_flush(&self) {
+        if self.armed.load(Ordering::SeqCst) {
+            self.windows.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Count discarded bytes.
+    fn count_lost(&self, bytes: usize) {
+        self.lost.fetch_add(bytes, Ordering::SeqCst);
+    }
+
+    /// Return the bytes that the cutter discarded.
+    fn lost(&self) -> usize {
+        self.lost.load(Ordering::SeqCst)
+    }
+}
+
+/// A stream that loses the writes of one flush window.
+///
+/// The frame writer flushes after every frame. The key update flushes
+/// after its own record. The window that follows the first flush
+/// therefore holds the key update record and nothing else. The cutter
+/// reports those bytes as written and puts none of them on the wire. A
+/// network that loses one segment behaves the same way.
+struct WireCutter {
+    /// The stream under the cutter.
+    inner: tokio::io::DuplexStream,
+    /// The state that the case reads and arms.
+    state: Arc<CutterState>,
+}
+
+impl tokio::io::AsyncRead for WireCutter {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for WireCutter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let me = self.get_mut();
+        if me.state.discards_now() {
+            me.state.count_lost(buf.len());
+            return std::task::Poll::Ready(Ok(buf.len()));
+        }
+        std::pin::Pin::new(&mut me.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let me = self.get_mut();
+        let result = std::pin::Pin::new(&mut me.inner).poll_flush(cx);
+        if matches!(result, std::task::Poll::Ready(Ok(()))) {
+            me.state.count_flush();
+        }
+        result
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// One paired link whose listener side writes through the cutter.
+struct CutLink {
+    /// The stream of the dialer.
+    dial_stream: client::TlsStream<tokio::io::DuplexStream>,
+    /// The stream of the listener, over the cutter.
+    listen_stream: server::TlsStream<WireCutter>,
+    /// The state of the cutter of that stream.
+    state: Arc<CutterState>,
+}
+
+/// Run one paired handshake with the cutter under the listener.
+async fn cut_link(dialer: &Party, listener: &Party) -> CutLink {
+    let state: Arc<CutterState> = Arc::new(CutterState::default());
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let cut = WireCutter {
+        inner: server_io,
+        state: Arc::clone(&state),
+    };
+    let known = vec![dialer.spki.clone()];
+    let listener_id = listener.device_id();
+    // The two handshakes run together. Neither party moves into a task,
+    // so the case keeps both of them for the second link.
+    let (listened, dialed) = tokio::join!(
+        accept_as(cut, listener, known, false),
+        dial_as(client_io, dialer, listener_id),
+    );
+    let (listen_stream, _listen_outcome) = listened.expect("the listen must complete");
+    let (dial_stream, _dial_outcome) = dialed.expect("the dial must complete");
+    CutLink {
+        dial_stream,
+        listen_stream,
+        state,
+    }
+}
+
+/// Run one paired handshake over a plain connection.
+async fn plain_link(
+    dialer: &Party,
+    listener: &Party,
+) -> (
+    client::TlsStream<tokio::io::DuplexStream>,
+    server::TlsStream<tokio::io::DuplexStream>,
+) {
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let known = vec![dialer.spki.clone()];
+    let listener_id = listener.device_id();
+    let (listened, dialed) = tokio::join!(
+        accept_as(server_io, listener, known, false),
+        dial_as(client_io, dialer, listener_id),
+    );
+    let (listen_stream, _listen_outcome) = listened.expect("the listen must complete");
+    let (dial_stream, _dial_outcome) = dialed.expect("the dial must complete");
+    (dial_stream, listen_stream)
+}
+
+/// Start one session task and return its command channel.
+fn start_session<S>(
+    stream: S,
+    peer: DeviceId,
+    sessions: &Arc<Mutex<SessionTable>>,
+    channels: &Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    is_initiator: bool,
+    policy: Option<lptr_secure::KeyUpdatePolicy>,
+) -> tokio::sync::mpsc::Sender<SessionCmd>
+where
+    S: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + Unpin
+        + lptr_secure::TrafficKeys
+        + Send
+        + 'static,
+{
+    let session = Session::new(peer.clone(), SessionMode::Paired, is_initiator);
+    let established = session.established_at();
+    sessions.lock().unwrap().insert(session);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    channels
+        .lock()
+        .unwrap()
+        .insert(peer.clone(), cmd_tx.clone());
+    let task_sessions = Arc::clone(sessions);
+    let task_channels = Arc::clone(channels);
+    tokio::spawn(async move {
+        match policy {
+            Some(policy) => {
+                run_session_with_policy(
+                    stream,
+                    peer,
+                    established,
+                    task_sessions,
+                    task_channels,
+                    cmd_rx,
+                    policy,
+                )
+                .await
+            }
+            None => {
+                run_session(
+                    stream,
+                    peer,
+                    established,
+                    task_sessions,
+                    task_channels,
+                    cmd_rx,
+                )
+                .await
+            }
+        }
+    });
+    cmd_tx
+}
+
+/// Send one probe and return its answer.
+async fn probe_once(cmd_tx: &tokio::sync::mpsc::Sender<SessionCmd>) -> Option<Duration> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if cmd_tx
+        .send(SessionCmd::PingProbe { reply: reply_tx })
+        .await
+        .is_err()
+    {
+        return None;
+    }
+    match tokio::time::timeout(Duration::from_secs(10), reply_rx).await {
+        Ok(Ok(Ok(rtt))) => Some(rtt),
+        _ => None,
+    }
+}
+
+/// A lost key update record ends the session, and the next link pings.
+///
+/// The session task of the listener writes one probe frame and then its
+/// key update record. The cutter loses that record, so the peer keeps the
+/// old read key. The next frame of the listener carries the new key. The
+/// peer cannot read it, so its own session task ends and drops the
+/// connection. The listener then reads the end of the transport.
+///
+/// The case observes the close of the production task. The session table
+/// and the command channel must lose the peer. No test code closes that
+/// session. The case then builds a new link between the same two
+/// devices. One probe must measure a round trip on it. That is the
+/// recovery of the specification: a broken session ends, and the next
+/// request builds a new one.
+///
+/// Falsification: remove the `stream.flush()` from
+/// `KeyUpdatePolicy::update_if_due` (`lptr-secure/src/keyupdate.rs`). The
+/// record then stays in the buffer of the TLS stack. The cutter loses
+/// nothing, and the assertion on the lost bytes goes RED. Delete the
+/// cleanup block at the end of `run_session_with_policy_inner`
+/// (`lptr-daemon/src/lib.rs`). The table then keeps the session and the
+/// wait for the teardown goes RED.
+#[tokio::test]
+async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
+    let dialer = Party::new();
+    let listener = Party::new();
+    let id_a = dialer.device_id();
+    let id_b = listener.device_id();
+
+    // The tables of the listener. The case observes them.
+    let sessions = Arc::new(Mutex::new(SessionTable::new(id_b.clone())));
+    let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    // The tables of the peer.
+    let peer_sessions = Arc::new(Mutex::new(SessionTable::new(id_a.clone())));
+    let peer_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let link = cut_link(&dialer, &listener).await;
+    let state = Arc::clone(&link.state);
+    let cmd_tx = start_session(
+        link.listen_stream,
+        id_a.clone(),
+        &sessions,
+        &channels,
+        false,
+        Some(lptr_secure::KeyUpdatePolicy::with_triggers(
+            ONE_BYTE_TRIGGER,
+            lptr_secure::TIME_TRIGGER,
+        )),
+    );
+    let _peer_tx = start_session(
+        link.dial_stream,
+        id_b.clone(),
+        &peer_sessions,
+        &peer_channels,
+        true,
+        None,
+    );
+
+    // The next flush window of the listener holds the key update record.
+    state.arm();
+    let rtt = probe_once(&cmd_tx).await;
+    assert!(
+        rtt.is_some_and(|rtt| rtt.as_nanos() > 0),
+        "the peer must answer the probe before the loss"
+    );
+    assert!(
+        state.lost() > 0,
+        "the loss must take the key update record off the wire"
+    );
+
+    // The next frame carries the new key. The peer cannot read it.
+    let _lost_probe = probe_once(&cmd_tx).await;
+
+    // The production task must end and clear both entries.
+    let deadline = tokio::time::Instant::now() + TEARDOWN_BOUND;
+    while tokio::time::Instant::now() < deadline {
+        if sessions.lock().unwrap().get(&id_a).is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        sessions.lock().unwrap().get(&id_a).is_none(),
+        "the lost key update must remove the session"
+    );
+    assert!(
+        !channels.lock().unwrap().contains_key(&id_a),
+        "the lost key update must remove the command channel"
+    );
+
+    // The next link between the same two devices carries a probe.
+    let (dial_stream, listen_stream) = plain_link(&dialer, &listener).await;
+    let next_tx = start_session(
+        listen_stream,
+        id_a.clone(),
+        &sessions,
+        &channels,
+        false,
+        None,
+    );
+    let _next_peer_tx = start_session(
+        dial_stream,
+        id_b.clone(),
+        &peer_sessions,
+        &peer_channels,
+        true,
+        None,
+    );
+    let rtt = probe_once(&next_tx).await;
+    assert!(
+        rtt.is_some_and(|rtt| rtt.as_nanos() > 0),
+        "the new session must carry a probe"
+    );
+    assert!(
+        sessions.lock().unwrap().get(&id_a).is_some(),
+        "the new session must stand in the table"
     );
 }
 

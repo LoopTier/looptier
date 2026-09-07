@@ -390,6 +390,12 @@ fn drop_during_handshake() {
 /// of the specification: a broken session ends, and the next request
 /// builds a new one.
 ///
+/// This case owns the transport. The session task lives one layer above,
+/// in the service crate. The case
+/// `a_lost_key_update_record_ends_the_session_and_the_next_link_pings`
+/// drives that task over the same loss. It observes the close of the
+/// session and the reconnect.
+///
 /// Falsification: remove the `stream.flush()` from
 /// `KeyUpdatePolicy::update_if_due` (`keyupdate.rs`). The record then
 /// stays in the buffer of the TLS stack while the link is down. The next
