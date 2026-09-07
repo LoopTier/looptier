@@ -206,6 +206,12 @@ enum CliError {
     Daemon(DaemonError),
     /// A client IPC error.
     Client(ClientError),
+    /// The command ran, printed its report, and the report is a failure.
+    ///
+    /// The exit code is 1 and no second message follows. The report
+    /// already names the cause. `point ping` uses this value when no
+    /// probe returned.
+    Reported,
 }
 
 fn main() {
@@ -282,7 +288,11 @@ fn main() {
             }
             PointAction::Ping { point } => {
                 let params = encode_body(&PointParams { point }).ok();
-                cmd_ipc_with_params(
+                // The exit code follows the count of the summary. The
+                // closure keeps it here, because the reply lives only
+                // inside that closure.
+                let answered = std::cell::Cell::new(false);
+                let printed = cmd_ipc_with_params(
                     &cat,
                     &data_dir,
                     CMD_PING,
@@ -290,9 +300,16 @@ fn main() {
                     |body| {
                         let result: PingResultReply = decode_body(body)?;
                         commands::point_ping::print_ping_result(&cat, &result);
+                        answered.set(result.summary.received > 0);
                         Ok(())
                     },
-                )
+                );
+                // A silent peer is a failed command. The summary already
+                // named the silence, so the exit needs no second line.
+                match printed {
+                    Ok(()) if !answered.get() => Err(CliError::Reported),
+                    other => other,
+                }
             }
             PointAction::Paths { point } => {
                 let params = encode_body(&PointParams { point }).ok();
@@ -387,11 +404,16 @@ fn main() {
     };
 
     if let Err(e) = result {
-        let msg = match &e {
-            CliError::Daemon(de) => cat.render_daemon_error(de),
-            CliError::Client(ce) => cat.render_client_error(ce),
-        };
-        eprintln!("{}: {msg}", cat.error_prefix());
+        match &e {
+            CliError::Daemon(de) => {
+                eprintln!("{}: {}", cat.error_prefix(), cat.render_daemon_error(de));
+            }
+            CliError::Client(ce) => {
+                eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(ce));
+            }
+            // The handler printed the report. A second line would repeat it.
+            CliError::Reported => {}
+        }
         process::exit(1);
     }
 }

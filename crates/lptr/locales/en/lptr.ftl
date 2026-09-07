@@ -47,6 +47,7 @@ msg-ping-reply = reply
 msg-ping-timeout = timeout
 msg-ping-summary = { $sent } probes sent, { $received } received
 msg-ping-rtt-label = rtt
+msg-ping-no-answer = the peer did not answer
 
 # -- Paths output --
 header-network = NETWORK

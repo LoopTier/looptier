@@ -46,6 +46,8 @@ msg-ping-reply = 응답
 msg-ping-timeout = 시간 초과
 msg-ping-summary = 전송 { $sent }개, 수신 { $received }개
 msg-ping-rtt-label = rtt
+# The translation of this line is open. The English text stands in.
+msg-ping-no-answer = the peer did not answer
 
 # -- Paths output --
 header-network = 네트워크

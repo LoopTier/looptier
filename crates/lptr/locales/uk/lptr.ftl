@@ -46,6 +46,8 @@ msg-ping-reply = відповідь
 msg-ping-timeout = тайм-аут
 msg-ping-summary = надіслано зондів: { $sent }, отримано: { $received }
 msg-ping-rtt-label = rtt
+# The translation of this line is open. The English text stands in.
+msg-ping-no-answer = the peer did not answer
 
 # -- Paths output --
 header-network = МЕРЕЖА

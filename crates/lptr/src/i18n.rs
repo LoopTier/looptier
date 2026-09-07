@@ -500,6 +500,10 @@ impl Catalog {
     pub fn msg_ping_rtt_label(&self) -> String {
         self.get("msg-ping-rtt-label")
     }
+    /// Line that names the silence of a peer that answered no probe.
+    pub fn msg_ping_no_answer(&self) -> String {
+        self.get("msg-ping-no-answer")
+    }
 
     // -- Paths output --
 

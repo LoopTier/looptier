@@ -46,6 +46,8 @@ msg-ping-reply = 回應
 msg-ping-timeout = 逾時
 msg-ping-summary = 已傳送 { $sent } 個探測，已收到 { $received } 個
 msg-ping-rtt-label = rtt
+# The translation of this line is open. The English text stands in.
+msg-ping-no-answer = the peer did not answer
 
 # -- Paths output --
 header-network = 網路

@@ -51,12 +51,18 @@ fn format_probe(buf: &mut String, cat: &Catalog, probe: &PingProbeResult) {
 }
 
 /// Format the ping summary after all probes complete.
+///
+/// A summary without one answer names the silence of the peer. The
+/// command then exits with code 1, and that line says why.
 fn format_summary(buf: &mut String, cat: &Catalog, summary: &PingSummary) {
     let _ = writeln!(
         buf,
         "--- {} ---",
         cat.msg_ping_summary_header(summary.sent, summary.received)
     );
+    if summary.received == 0 {
+        let _ = writeln!(buf, "{}", cat.msg_ping_no_answer());
+    }
     if let (Some(min), Some(avg), Some(max)) = (summary.min_us, summary.avg_us, summary.max_us) {
         let min_ms = min as f64 / 1000.0;
         let avg_ms = avg as f64 / 1000.0;

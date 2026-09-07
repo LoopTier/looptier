@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -90,6 +91,12 @@ struct Service {
     port: u16,
     /// The accept task of the channel listener.
     accept_task: tokio::task::JoinHandle<()>,
+    /// Whether the accept loop runs a session on a new connection.
+    ///
+    /// A service with a false flag completes the handshake and then holds
+    /// the connection. The dialer then meets a peer that it reaches and
+    /// that answers no probe.
+    answer: Arc<AtomicBool>,
     /// The data directory. The service ends when it drops.
     dir: tempfile::TempDir,
 }
@@ -97,6 +104,25 @@ struct Service {
 impl Service {
     /// Start a service with a fresh identity in a fresh data directory.
     async fn start() -> Self {
+        Self::start_with_answer(true).await
+    }
+
+    /// Start a service that answers no probe.
+    ///
+    /// The service accepts and completes the handshake. It runs no session
+    /// task, so no PONG leaves it.
+    async fn start_silent() -> Self {
+        Self::start_with_answer(false).await
+    }
+
+    /// Let the service answer every probe of a new connection.
+    fn answer_again(&self) {
+        self.answer.store(true, Ordering::SeqCst);
+    }
+
+    /// Start a service with the given answer behaviour.
+    async fn start_with_answer(answer: bool) -> Self {
+        let answer = Arc::new(AtomicBool::new(answer));
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
         ipc_server::ensure_dir_permissions(dir.path())
             .expect("the data directory permissions must apply");
@@ -124,12 +150,18 @@ impl Service {
         daemon.set_handshake_materials(port, Arc::clone(&configs));
 
         let accept_daemon = Arc::clone(&daemon);
-        let accept_task = tokio::spawn(accept_loop(listener, configs, accept_daemon));
+        let accept_task = tokio::spawn(accept_loop(
+            listener,
+            configs,
+            accept_daemon,
+            Arc::clone(&answer),
+        ));
 
         Self {
             daemon,
             port,
             accept_task,
+            answer,
             dir,
         }
     }
@@ -293,7 +325,12 @@ async fn serve_until_exit(
 ///
 /// The loop mirrors the listener of `lptr service run` for a paired dial. A
 /// pairing dial needs the whole pairing flow, which these tests do not use.
-async fn accept_loop(listener: TcpListener, configs: Arc<ServerConfigs>, daemon: Arc<Daemon>) {
+async fn accept_loop(
+    listener: TcpListener,
+    configs: Arc<ServerConfigs>,
+    daemon: Arc<Daemon>,
+    answer: Arc<AtomicBool>,
+) {
     loop {
         let Ok((stream, _addr)) = listener.accept().await else {
             return;
@@ -301,6 +338,7 @@ async fn accept_loop(listener: TcpListener, configs: Arc<ServerConfigs>, daemon:
         let _ = stream.set_nodelay(true);
         let configs = Arc::clone(&configs);
         let daemon = Arc::clone(&daemon);
+        let answer = Arc::clone(&answer);
         tokio::spawn(async move {
             let (stream, outcome) = match lptr_secure::accept(stream, configs.as_ref()).await {
                 Ok(pair) => pair,
@@ -310,6 +348,12 @@ async fn accept_loop(listener: TcpListener, configs: Arc<ServerConfigs>, daemon:
                 }
             };
             if outcome.mode() != SessionMode::Paired {
+                return;
+            }
+            if !answer.load(Ordering::SeqCst) {
+                // A silent peer. The connection stays open and no session
+                // runs, so the dialer reaches the peer and gets no answer.
+                std::future::pending::<()>().await;
                 return;
             }
             let peer_id = outcome.peer_device_id().clone();
@@ -591,4 +635,80 @@ fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 fn scan_survives_an_empty_key() {
     assert!(!holds_bytes(b"any command output", b""));
     assert!(!holds_bytes(b"", b""));
+}
+
+/// A peer that answers no probe gives exit code 1.
+///
+/// The specification says the command exits 1 when no probe returns, and
+/// 0 when at least one returns. The summary must still print every probe
+/// line, and it must name the silence of the peer.
+///
+/// The peer of the first run reaches the handshake and then holds the
+/// connection. The dial therefore succeeds and every probe times out. The
+/// peer answers again for the second run.
+///
+/// Falsification: return `other` in place of `Err(CliError::Reported)` in
+/// the ping arm of `main.rs`. The first run then exits 0 and the case
+/// goes RED. A second mutation: drop the `msg_ping_no_answer` line from
+/// `format_summary` in `commands/point_ping.rs`. The summary then names
+/// no silence and the case goes RED again.
+#[tokio::test]
+async fn unreachable_exit_code() {
+    let service_a = Service::start().await;
+    let service_b = Service::start_silent().await;
+    service_a.seed_trust(service_b.device_id(), service_b.spki(), "point-b");
+    service_b.seed_trust(service_a.device_id(), service_a.spki(), "point-a");
+    service_a.seed_discovery(service_b.device_id(), service_b.port);
+
+    let target = service_b.device_id().short();
+    let output = service_a.run_cli(&["point", "ping", &target]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a silent peer must give exit code 1; stdout=[{stdout}] stderr=[{stderr}]"
+    );
+    let probe_lines = stdout
+        .lines()
+        .filter(|line| line.contains("timeout seq="))
+        .count();
+    assert_eq!(
+        probe_lines, 4,
+        "the command must print every probe line: {stdout}"
+    );
+    assert!(
+        stdout.contains("4 probes sent, 0 received"),
+        "the summary must report the loss: {stdout}"
+    );
+    assert!(
+        stdout.contains("the peer did not answer"),
+        "the summary must name the silence: {stdout}"
+    );
+    assert!(
+        !stderr.contains("error:"),
+        "the report carries the cause, so no error line follows: {stderr}"
+    );
+
+    // The peer answers again. The daemon tore the silent session down
+    // after the run above, so this run dials fresh.
+    service_b.answer_again();
+    let output = service_a.run_cli(&["point", "ping", &target]).await;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "an answering peer must give exit code 0; stdout=[{stdout}] stderr=[{stderr}]"
+    );
+    assert!(
+        stdout.contains("4 probes sent, 4 received"),
+        "the second run must report four round trips: {stdout}"
+    );
+    assert!(
+        !stdout.contains("the peer did not answer"),
+        "an answered ping must name no silence: {stdout}"
+    );
 }
