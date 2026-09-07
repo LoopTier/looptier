@@ -140,24 +140,115 @@ where
     stream.flush().await.map_err(write_error)
 }
 
+/// A reader of the frame codec that survives a dropped future.
+///
+/// The reader keeps the bytes of the frame in progress. Every wait inside
+/// [`FrameReader::read_frame`] is one `read` call, which tokio documents
+/// as cancel safe. A caller can therefore drop that future at any wait,
+/// and the next call continues at the same byte.
+///
+/// A `select!` arm needs this reader. The free [`read_frame`] holds the
+/// bytes of a partial frame inside its own future. A `select!` that drops
+/// that future loses those bytes. The codec then takes a body byte for a
+/// length prefix. The fault stays for the life of the connection.
+///
+/// One reader belongs to one stream. A failure leaves the reader on the
+/// frame in progress, and the caller ends the session.
+pub struct FrameReader {
+    /// The bytes of the length prefix that arrived.
+    prefix: [u8; FRAME_LEN_SIZE],
+    /// How many bytes of the length prefix arrived.
+    prefix_len: usize,
+    /// The body of the frame in progress.
+    body: Vec<u8>,
+    /// How many bytes of the body arrived.
+    body_len: usize,
+    /// Whether the reader waits for the body of a frame.
+    in_body: bool,
+}
+
+impl Default for FrameReader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FrameReader {
+    /// Create a reader with no frame in progress.
+    pub fn new() -> Self {
+        Self {
+            prefix: [0u8; FRAME_LEN_SIZE],
+            prefix_len: 0,
+            body: Vec::new(),
+            body_len: 0,
+            in_body: false,
+        }
+    }
+
+    /// Read one frame from the stream.
+    ///
+    /// The call is cancel safe. An empty frame carries no inner header, so
+    /// it is a protocol violation. A stream that ends inside a frame gives
+    /// an unexpected end of file.
+    pub async fn read_frame<S>(&mut self, stream: &mut S) -> Result<Vec<u8>, SecureError>
+    where
+        S: AsyncRead + Unpin,
+    {
+        if !self.in_body {
+            while self.prefix_len < FRAME_LEN_SIZE {
+                let count = stream
+                    .read(&mut self.prefix[self.prefix_len..])
+                    .await
+                    .map_err(read_error)?;
+                if count == 0 {
+                    return Err(read_error(early_end()));
+                }
+                self.prefix_len += count;
+            }
+            let len = decode_frame_len(&self.prefix) as usize;
+            if len == 0 {
+                return Err(SecureError::ProtocolViolation {
+                    detail: "the frame carries no inner header".to_string(),
+                });
+            }
+            self.body = vec![0u8; len];
+            self.body_len = 0;
+            self.in_body = true;
+        }
+        while self.body_len < self.body.len() {
+            let count = stream
+                .read(&mut self.body[self.body_len..])
+                .await
+                .map_err(read_error)?;
+            if count == 0 {
+                return Err(read_error(early_end()));
+            }
+            self.body_len += count;
+        }
+        self.prefix_len = 0;
+        self.body_len = 0;
+        self.in_body = false;
+        Ok(std::mem::take(&mut self.body))
+    }
+}
+
+/// The failure of a stream that ends inside a frame.
+fn early_end() -> std::io::Error {
+    std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
+}
+
 /// Read one frame from the stream.
 ///
 /// An empty frame carries no inner header, so it is a protocol violation.
+///
+/// The call is not cancel safe. It holds the bytes of the frame in
+/// progress inside its own future, so a caller that drops the future
+/// loses them. A `select!` arm uses [`FrameReader`] instead.
 pub async fn read_frame<S>(stream: &mut S) -> Result<Vec<u8>, SecureError>
 where
     S: AsyncRead + Unpin,
 {
-    let mut prefix = [0u8; FRAME_LEN_SIZE];
-    stream.read_exact(&mut prefix).await.map_err(read_error)?;
-    let len = decode_frame_len(&prefix) as usize;
-    if len == 0 {
-        return Err(SecureError::ProtocolViolation {
-            detail: "the frame carries no inner header".to_string(),
-        });
-    }
-    let mut frame = vec![0u8; len];
-    stream.read_exact(&mut frame).await.map_err(read_error)?;
-    Ok(frame)
+    FrameReader::new().read_frame(stream).await
 }
 
 /// Wrap a write failure.
@@ -553,6 +644,65 @@ mod tests {
             .expect("the write must pass");
         let read = read_frame(&mut server).await.expect("the read must pass");
         assert_eq!(read, frame, "the frame must arrive byte-identical");
+    }
+
+    /// Deliver bytes to the reader, drop the read future, and continue.
+    ///
+    /// The helper writes the first `split` bytes of one frame. It then
+    /// polls the read once and drops that future, exactly as a `select!`
+    /// arm does when another arm wins. It writes the rest and reads the
+    /// frame with a second call.
+    async fn read_across_a_dropped_future(split: usize) -> Vec<u8> {
+        let (mut peer, mut ours) = duplex(4096);
+        let frame = vec![0x37u8; 40];
+        let prefix = encode_frame_len(frame.len() as u16);
+        let mut wire = prefix.to_vec();
+        wire.extend_from_slice(&frame);
+
+        let mut reader = FrameReader::new();
+        peer.write_all(&wire[..split])
+            .await
+            .expect("the first part must go out");
+        // The zero bound polls the read once and then drops its future.
+        let interrupted =
+            tokio::time::timeout(std::time::Duration::ZERO, reader.read_frame(&mut ours)).await;
+        assert!(interrupted.is_err(), "the read must not finish yet");
+
+        peer.write_all(&wire[split..])
+            .await
+            .expect("the rest must go out");
+        // The bound turns a reader that lost its bytes into a failure.
+        // It waits for a frame that the stream cannot deliver.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            reader.read_frame(&mut ours),
+        )
+        .await
+        .expect("the reader must continue the frame after the dropped future")
+        .expect("the frame must arrive whole")
+    }
+
+    /// The reader keeps a half prefix across a dropped future.
+    ///
+    /// Falsification: clear the reader state at the start of
+    /// `FrameReader::read_frame`, which is what two `read_exact` calls
+    /// do. The reader then takes a body byte for a length prefix, and the
+    /// case goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_read_keeps_the_half_prefix() {
+        let frame = read_across_a_dropped_future(1).await;
+        assert_eq!(frame, vec![0x37u8; 40], "the frame must stay intact");
+    }
+
+    /// The reader keeps a partial body across a dropped future.
+    ///
+    /// Falsification: clear the reader state at the start of
+    /// `FrameReader::read_frame`. The reader then reads the rest of the
+    /// body as a new frame, and the case goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_read_keeps_the_partial_body() {
+        let frame = read_across_a_dropped_future(FRAME_LEN_SIZE + 10).await;
+        assert_eq!(frame, vec![0x37u8; 40], "the frame must stay intact");
     }
 
     /// The codec refuses a frame that the length prefix cannot carry.

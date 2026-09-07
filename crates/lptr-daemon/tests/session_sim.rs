@@ -13,7 +13,7 @@ use lptr_secure::session::{Session, SessionTable, write_frame};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::duplex;
+use tokio::io::{AsyncWriteExt, duplex};
 use tokio_rustls::{client, server};
 
 /// The buffer size of the in-memory connection.
@@ -1430,4 +1430,174 @@ async fn paired_session_violation_tears_down_session_and_connection() {
         !has_channel,
         "channel must be removed after a protocol violation"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The frame read of the session loop is cancel safe
+// ---------------------------------------------------------------------------
+
+/// The wire token of the ping that the peer of these cases sends.
+const PEER_PING_TOKEN: u64 = 7;
+
+/// One session task with the peer end in the hand of the test.
+///
+/// The test writes the bytes of the peer itself, so it can deliver one
+/// frame in two parts.
+struct SplitReadLink {
+    /// The command channel of the session task.
+    cmd_tx: tokio::sync::mpsc::Sender<SessionCmd>,
+    /// The raw stream of the peer.
+    peer: server::TlsStream<tokio::io::DuplexStream>,
+    /// The session record of the peer, for its multiplexer.
+    peer_session: Session,
+}
+
+/// Start the session task of the dial end and keep the peer end raw.
+async fn split_read_link() -> SplitReadLink {
+    let link = paired_link().await;
+    let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
+
+    let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
+    let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let established = link.dial_session.established_at();
+    sessions.lock().unwrap().insert(link.dial_session);
+
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
+    channels
+        .lock()
+        .unwrap()
+        .insert(id_b.clone(), cmd_tx.clone());
+
+    tokio::spawn(async move {
+        run_session(
+            link.dial_stream,
+            id_b,
+            established,
+            sessions,
+            channels,
+            cmd_rx,
+        )
+        .await;
+    });
+
+    SplitReadLink {
+        cmd_tx,
+        peer: link.listen_stream,
+        peer_session: link.listen_session,
+    }
+}
+
+/// Let the session task reach its next wait.
+///
+/// The clock of these cases stands still. The runtime moves it only when
+/// every task waits. The sleep therefore returns after the session task
+/// took the bytes of the stream and parked again.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+}
+
+/// Read the frames of the session task until its answer arrives.
+///
+/// The task also sends a ping of its own. That frame comes first, and
+/// this helper steps over it.
+async fn wait_for_pong(link: &mut SplitReadLink) {
+    loop {
+        let frame = match lptr_secure::session::read_frame(&mut link.peer).await {
+            Ok(frame) => frame,
+            Err(error) => panic!("the session must stay in step with the codec: {error}"),
+        };
+        let event = link
+            .peer_session
+            .mux_mut()
+            .process_frame(&frame)
+            .expect("the frame of the session must pass the multiplexer");
+        if let Some(lptr_secure::mux::MuxEvent::Pong(result)) = event {
+            assert_eq!(
+                result.token, PEER_PING_TOKEN,
+                "the answer must echo the token"
+            );
+            return;
+        }
+    }
+}
+
+/// Deliver one ping of the peer in two parts and interrupt the read.
+///
+/// The peer writes the first `split` bytes of the frame. The command then
+/// wins the select of the session task, which drops the read future. The
+/// peer writes the rest, and the session must still answer the ping.
+async fn a_ping_survives_an_interrupted_read(split: usize) {
+    let mut link = split_read_link().await;
+    let ping = link
+        .peer_session
+        .mux_mut()
+        .build_ping(PEER_PING_TOKEN)
+        .expect("the ping frame must build");
+    let mut wire = lptr_proto::encode_frame_len(ping.len() as u16).to_vec();
+    wire.extend_from_slice(&ping);
+    assert!(split < wire.len(), "the split must leave a rest");
+
+    link.peer
+        .write_all(&wire[..split])
+        .await
+        .expect("the first part must go out");
+    link.peer
+        .flush()
+        .await
+        .expect("the first part must reach the session");
+    settle().await;
+
+    // The command arm wins, because the read of the session waits for the
+    // rest of the frame. The select drops that read.
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    link.cmd_tx
+        .send(SessionCmd::PingProbe { reply: reply_tx })
+        .await
+        .expect("the command must reach the session");
+    settle().await;
+
+    link.peer
+        .write_all(&wire[split..])
+        .await
+        .expect("the rest must go out");
+    link.peer
+        .flush()
+        .await
+        .expect("the rest must reach the session");
+
+    let answered = tokio::time::timeout(Duration::from_secs(5), wait_for_pong(&mut link)).await;
+    assert!(
+        answered.is_ok(),
+        "the session must answer the ping after the interrupted read"
+    );
+}
+
+/// A command inside the length prefix does not break the codec.
+///
+/// The peer sends one byte of the two-byte prefix. The command then wins
+/// the select and drops the read future of the session task.
+///
+/// Falsification: read the frame with the free `read_frame` in
+/// `run_session` (lib.rs). That call holds the bytes in its own future,
+/// so the drop loses the first byte of the prefix. The session then reads
+/// a body byte as a length, the ping gets no answer, and the case goes
+/// RED.
+#[tokio::test(start_paused = true)]
+async fn a_command_inside_the_prefix_keeps_the_codec_in_step() {
+    a_ping_survives_an_interrupted_read(1).await;
+}
+
+/// A command inside the body does not break the codec.
+///
+/// The peer sends the whole prefix and one byte of the body. The command
+/// then wins the select and drops the read future of the session task.
+///
+/// Falsification: read the frame with the free `read_frame` in
+/// `run_session` (lib.rs). The drop loses the prefix and the first body
+/// byte. The session then reads the stream identifier as a length, sees
+/// an empty frame, and ends the session. The case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_command_inside_the_body_keeps_the_codec_in_step() {
+    a_ping_survives_an_interrupted_read(lptr_proto::FRAME_LEN_SIZE + 1).await;
 }

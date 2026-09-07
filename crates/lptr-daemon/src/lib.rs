@@ -1631,7 +1631,7 @@ pub async fn run_session<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
-    use lptr_secure::session::{read_frame, write_frame};
+    use lptr_secure::session::{FrameReader, write_frame};
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
@@ -1652,6 +1652,11 @@ pub async fn run_session<S>(
     let mut dial_failure: Option<ProbeFailure> = None;
     // The key update policy of this end. The peer runs its own.
     let mut key_update = lptr_secure::KeyUpdatePolicy::new();
+    // The frame reader of this stream. It holds the bytes of the frame in
+    // progress, so the loop can drop the read future on any turn. Two
+    // other arms of the select below win from time to time, and each one
+    // drops that future.
+    let mut reader = FrameReader::new();
 
     loop {
         // The time trigger needs a wake-up of its own. It never fires
@@ -1661,7 +1666,7 @@ pub async fn run_session<S>(
             .time_deadline()
             .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
         tokio::select! {
-            read_result = read_frame(&mut stream) => {
+            read_result = reader.read_frame(&mut stream) => {
                 let frame = match read_result {
                     Ok(f) => f,
                     // EOF, an I/O error, or an empty frame: the session ends.
