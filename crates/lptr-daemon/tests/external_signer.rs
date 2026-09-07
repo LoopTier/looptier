@@ -124,9 +124,12 @@ async fn pairing_through_start_with_signer() {
 /// second start must load the same identity. The other key and the
 /// default constructor must both be refused.
 ///
-/// Falsification: drop the public key comparison from
-/// `FileKeyStore::read_with_signer` (`lptr-identity/src/keystore.rs`). The
-/// signer with another key then takes over the file and the case goes RED.
+/// Falsification: write `Some(...)` into `private_key_pkcs8` in
+/// `FileKeyStore::create_with_signer` (`lptr-identity/src/keystore.rs`).
+/// The file then carries a key field and the read below goes RED. A
+/// second mutation: drop the public key comparison from
+/// `FileKeyStore::read_with_signer`. The signer with another key then
+/// takes over the file and the case goes RED again.
 #[tokio::test]
 async fn file_without_private_key() {
     let key_dir = TempDir::new().expect("the key store directory must open");
@@ -143,6 +146,19 @@ async fn file_without_private_key() {
     .expect("the first start must write the file");
     let first_id = first.identity().device_id().clone();
     drop(first);
+
+    // The file of the injected form holds the public fields only. The
+    // signer of another crate keeps the private key in its own store.
+    let text = std::fs::read_to_string(data_dir.path().join("identity").join("identity.toml"))
+        .expect("the identity file must exist");
+    assert!(
+        text.contains(&format!("signer = \"{EXTERNAL_SIGNER_TYPE}\"")),
+        "the file must name the injected signer: {text}"
+    );
+    assert!(
+        !text.contains("private_key_pkcs8"),
+        "the file must hold no private key: {text}"
+    );
 
     // The same signer loads the same identity.
     let again = Daemon::start_with_signer(
