@@ -316,7 +316,7 @@ struct Reply {
 /// Assert that a reply comes from the arm that the case wants.
 ///
 /// A reply of another arm would say nothing about the arm under scan.
-/// Three commands answer with a named error. The other commands answer
+/// Four commands answer with a named error. The other commands answer
 /// with success.
 fn assert_reached(reply: &Reply) {
     let expected_error = match reply.cmd.as_str() {
