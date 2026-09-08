@@ -224,6 +224,10 @@ struct ReplyState {
     inbound_id: String,
     /// The identifier of the pending outbound request.
     outbound_id: String,
+    /// The pairing material of the pending inbound request.
+    inbound_material: Vec<u8>,
+    /// The pairing material of the pending outbound request.
+    outbound_material: Vec<u8>,
 }
 
 /// Build the state that the full request set needs.
@@ -233,6 +237,9 @@ struct ReplyState {
 /// pairing manager one pending inbound request and one pending outbound
 /// request. Every item is production state. The registry, the overlay
 /// map, and the pairing manager hold it.
+///
+/// Each pending request carries a pairing material of its own. The call
+/// returns both values, so the scan of the case covers them.
 async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) -> ReplyState {
     {
         let mut registry = service
@@ -261,6 +268,17 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
     let (_third_dial, listen_outcome) = pairing_outcomes(third, service).await;
     let (dial_outcome, _third_listen) = pairing_outcomes(service, third).await;
 
+    // The two outcomes move into the manager below. The case reads the
+    // pairing material of each one first, and it keeps both values.
+    let inbound_material = listen_outcome
+        .sas_material()
+        .expect("a pairing listen must export the material")
+        .to_vec();
+    let outbound_material = dial_outcome
+        .sas_material()
+        .expect("a pairing dial must export the material")
+        .to_vec();
+
     let mut manager = service
         .daemon
         .pairing_manager()
@@ -276,6 +294,8 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
         peer_prefix: peer_prefix.to_string(),
         inbound_id,
         outbound_id,
+        inbound_material,
+        outbound_material,
     }
 }
 
@@ -492,7 +512,8 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
 /// Two services start on recording signers through the signer
 /// constructor. They pair, they ping, and they then answer every request
 /// of the local interface. The case holds every DER signature of both
-/// signers and the exporter material of both ends. None of them may
+/// signers and the exporter material of both ends. It also holds the
+/// pairing material of the four pending requests. None of them may
 /// appear in the log or in any reply, in five written forms or raw.
 ///
 /// The daemon layer holds no key material of its own. The identity gives
@@ -505,7 +526,9 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
 /// the log then goes RED. For a reply, sign a constant in
 /// `handle_pair_status` (`lptr-daemon/src/router.rs`) and write the
 /// signature into the peer name of the reply. The scan of that reply then
-/// goes RED, because the recorder holds the new signature.
+/// goes RED, because the recorder holds the new signature. For a pending
+/// value, write the pairing material of the request into the peer name in
+/// the same handler. The scan of the pair status reply then goes RED.
 #[tokio::test]
 async fn no_secret_in_the_log_or_a_reply() {
     let (recorder_a, _key_dir_a) = recording_signer();
@@ -597,8 +620,34 @@ async fn no_secret_in_the_log_or_a_reply() {
         materials.requester, materials.target,
         "both ends must export one material"
     );
+    let material_len = materials.requester.len();
     secrets.push(materials.requester);
     secrets.push(materials.target);
+
+    // Every pending request of the two services holds a pairing material
+    // of its own. The completed pairing above holds another one. A reply
+    // that leaks a pending value must fail the scan as well.
+    let mut pending: Vec<Vec<u8>> = Vec::new();
+    for state in [&requester_state, &target_state] {
+        pending.push(state.inbound_material.clone());
+        pending.push(state.outbound_material.clone());
+    }
+    for (index, material) in pending.iter().enumerate() {
+        assert_eq!(
+            material.len(),
+            material_len,
+            "a pending request must hold a full pairing material"
+        );
+        assert!(
+            !secrets.contains(material),
+            "a pending request must hold a material of its own"
+        );
+        assert!(
+            !pending[..index].contains(material),
+            "two pending requests must hold two materials"
+        );
+    }
+    secrets.extend(pending);
 
     for secret in &secrets {
         assert_no_secret(log.as_bytes(), secret, "the service log");
