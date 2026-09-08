@@ -4,9 +4,10 @@
 //! after the constructor returns, so a test checks the process default
 //! right after the constructor.
 //!
-//! Two constructors reach the install. The default constructor builds the
-//! software identity. The injected constructor takes a signer of another
-//! crate. Each one has its own case here.
+//! Three constructors reach the install. The default constructor builds
+//! the software identity. The injected constructor takes a signer of
+//! another crate. The loading constructor reads an identity that already
+//! exists. Each one has its own case here.
 //!
 //! nextest gives every test its own process. No other test installs a
 //! provider in that process, so the first assertion of each case holds.
@@ -15,13 +16,15 @@
 //! `Daemon::start_with_hostname` in `crates/lptr-daemon/src/lib.rs`. The
 //! process default stays empty and the "must install a default" assertion
 //! of the default case goes RED. Remove the same call from
-//! `Daemon::start_with_signer` and the injected case goes RED.
+//! `Daemon::start_with_signer` and the injected case goes RED. Remove the
+//! same call from `Daemon::load` and the loading case goes RED.
 
 mod support;
 
 use std::sync::Arc;
 
-use lptr_identity::DeviceSigner;
+use lptr_identity::keystore::SystemHostname;
+use lptr_identity::{DeviceSigner, FileKeyStore};
 use rustls::NamedGroup;
 use rustls::crypto::CryptoProvider;
 use support::external_signer::{EXTERNAL_SIGNER_TYPE, ExternalSigner};
@@ -107,6 +110,45 @@ fn default_installed_by_the_injected_constructor() {
         INJECTED_NAME,
     )
     .expect("the service must start on the injected signer");
+
+    assert_default_is_ours();
+
+    drop(daemon);
+}
+
+/// The loading constructor makes the LoopTier provider the process default.
+///
+/// The case writes the identity first, with the key store of the identity
+/// crate. That crate builds the key with the crypto library, so it
+/// installs no TLS provider of its own. The constructor then reads that
+/// identity, and it must install the process default on its own path.
+#[test]
+fn default_installed_by_the_loading_constructor() {
+    assert!(
+        CryptoProvider::get_default().is_none(),
+        "no provider may be installed before the daemon starts"
+    );
+
+    let tmp = tempfile::tempdir().expect("temporary data directory");
+    let store = FileKeyStore::new(tmp.path().to_path_buf());
+    let written = store
+        .load_or_create(&SystemHostname)
+        .expect("the key store must write an identity");
+    assert!(
+        CryptoProvider::get_default().is_none(),
+        "the key store may install no provider"
+    );
+
+    // The constructor loads the identity that already exists. It creates
+    // none, so a `None` answer would leave the install unproven.
+    let daemon = lptr_daemon::Daemon::load(tmp.path().to_path_buf())
+        .expect("the load must succeed")
+        .expect("the load must find the identity of the key store");
+    assert_eq!(
+        daemon.identity().device_id(),
+        written.device_id(),
+        "the load must return the identity that the key store wrote"
+    );
 
     assert_default_is_ours();
 
