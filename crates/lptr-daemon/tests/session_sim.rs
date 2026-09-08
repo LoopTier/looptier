@@ -1077,7 +1077,42 @@ struct PingTeardownHarness {
 
 /// Run one handshake between the daemon identity and a test peer.
 ///
-/// The daemon acts as the listener. The peer dials it.
+/// The daemon acts as the listener. The peer dials it. The caller gives
+/// the two ends of the connection, so it can put an adapter under the
+/// listener. The two handshakes run together in one task.
+async fn link_daemon_with_peer_over<S>(
+    daemon: &Arc<lptr_daemon::Daemon>,
+    peer: &Party,
+    client_io: tokio::io::DuplexStream,
+    server_io: S,
+) -> (
+    client::TlsStream<tokio::io::DuplexStream>,
+    server::TlsStream<S>,
+)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let own_id = daemon.identity().device_id().clone();
+    let signer = daemon.identity().signer();
+    let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::TestTrust {
+        known: vec![peer.spki.clone()],
+    });
+    let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
+    let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
+        .expect("the listener configurations must build");
+
+    let (listened, dialed) = tokio::join!(
+        lptr_secure::accept(server_io, &configs),
+        dial_as(client_io, peer, own_id),
+    );
+    let (listen_stream, _listen_outcome) = listened.expect("the listen must complete");
+    let (dial_stream, _dial_outcome) = dialed.expect("the peer dial must complete");
+    (dial_stream, listen_stream)
+}
+
+/// Run one handshake between the daemon identity and a test peer.
+///
+/// The connection is a plain duplex stream.
 async fn link_daemon_with_peer(
     daemon: &Arc<lptr_daemon::Daemon>,
     peer: &Party,
@@ -1085,27 +1120,8 @@ async fn link_daemon_with_peer(
     client::TlsStream<tokio::io::DuplexStream>,
     server::TlsStream<tokio::io::DuplexStream>,
 ) {
-    let own_id = daemon.identity().device_id().clone();
-    let signer = daemon.identity().signer();
-    let known = vec![peer.spki.clone()];
-
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let listen = tokio::spawn(async move {
-        let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::TestTrust {
-            known: known.clone(),
-        });
-        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
-        let configs = lptr_secure::ServerConfigs::new(signer, trust, gate).unwrap();
-        lptr_secure::accept(server_io, &configs).await
-    });
-    let (dial_stream, _) = dial_as(client_io, peer, own_id)
-        .await
-        .expect("the peer dial must complete");
-    let (listen_stream, _) = listen
-        .await
-        .expect("the listen task must finish")
-        .expect("the listen must complete");
-    (dial_stream, listen_stream)
+    link_daemon_with_peer_over(daemon, peer, client_io, server_io).await
 }
 
 async fn setup_ping_teardown_harness() -> PingTeardownHarness {
@@ -1786,61 +1802,6 @@ impl tokio::io::AsyncWrite for WireCutter {
     }
 }
 
-/// One paired link whose listener side writes through the cutter.
-struct CutLink {
-    /// The stream of the dialer.
-    dial_stream: client::TlsStream<tokio::io::DuplexStream>,
-    /// The stream of the listener, over the cutter.
-    listen_stream: server::TlsStream<WireCutter>,
-    /// The state of the cutter of that stream.
-    state: Arc<CutterState>,
-}
-
-/// Run one paired handshake with the cutter under the listener.
-async fn cut_link(dialer: &Party, listener: &Party) -> CutLink {
-    let state: Arc<CutterState> = Arc::new(CutterState::default());
-    let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let cut = WireCutter {
-        inner: server_io,
-        state: Arc::clone(&state),
-    };
-    let known = vec![dialer.spki.clone()];
-    let listener_id = listener.device_id();
-    // The two handshakes run together. Neither party moves into a task,
-    // so the case keeps both of them for the second link.
-    let (listened, dialed) = tokio::join!(
-        accept_as(cut, listener, known, false),
-        dial_as(client_io, dialer, listener_id),
-    );
-    let (listen_stream, _listen_outcome) = listened.expect("the listen must complete");
-    let (dial_stream, _dial_outcome) = dialed.expect("the dial must complete");
-    CutLink {
-        dial_stream,
-        listen_stream,
-        state,
-    }
-}
-
-/// Run one paired handshake over a plain connection.
-async fn plain_link(
-    dialer: &Party,
-    listener: &Party,
-) -> (
-    client::TlsStream<tokio::io::DuplexStream>,
-    server::TlsStream<tokio::io::DuplexStream>,
-) {
-    let (client_io, server_io) = duplex(DUPLEX_SIZE);
-    let known = vec![dialer.spki.clone()];
-    let listener_id = listener.device_id();
-    let (listened, dialed) = tokio::join!(
-        accept_as(server_io, listener, known, false),
-        dial_as(client_io, dialer, listener_id),
-    );
-    let (listen_stream, _listen_outcome) = listened.expect("the listen must complete");
-    let (dial_stream, _dial_outcome) = dialed.expect("the dial must complete");
-    (dial_stream, listen_stream)
-}
-
 /// Start one session task and return its command channel.
 fn start_session<S>(
     stream: S,
@@ -1916,16 +1877,20 @@ async fn probe_once(cmd_tx: &tokio::sync::mpsc::Sender<SessionCmd>) -> Option<Du
 
 /// A lost key update record ends the session, and the next link pings.
 ///
-/// The session task of the listener writes one probe frame and then its
+/// The session task of the service writes one probe frame and then its
 /// key update record. The cutter loses that record, so the peer keeps the
-/// old read key. The next frame of the listener carries the new key. The
+/// old read key. The next frame of the service carries the new key. The
 /// peer cannot read it, so its own session task ends and drops the
-/// connection. The listener then reads the end of the transport.
+/// connection. The service then reads the end of the transport.
 ///
 /// The case observes the close of the production task. The session table
-/// and the command channel must lose the peer. No test code closes that
-/// session. The case then builds a new link between the same two
-/// devices. One probe must measure a round trip on it. That is the
+/// and the command channel of the service must lose the peer. No test
+/// code closes that session.
+///
+/// The case then sends one ping request to the service. The service must
+/// select a path, dial the peer, and build the session again. No test
+/// code builds that link. The reply must report a full round trip for
+/// every probe, and both maps must hold the peer again. That is the
 /// recovery of the specification: a broken session ends, and the next
 /// request builds a new one.
 ///
@@ -1935,46 +1900,60 @@ async fn probe_once(cmd_tx: &tokio::sync::mpsc::Sender<SessionCmd>) -> Option<Du
 /// nothing, and the assertion on the lost bytes goes RED. Delete the
 /// cleanup block at the end of `run_session_with_policy_inner`
 /// (`lptr-daemon/src/lib.rs`). The table then keeps the session and the
-/// wait for the teardown goes RED.
+/// wait for the teardown goes RED. Delete the local candidate block of
+/// `dial_peer_by_id` (`lptr-daemon/src/lib.rs`). The dial then finds no
+/// address, the reply carries an error, and the match goes RED. Delete
+/// the `ch.insert` of the same function. The ping still answers, and the
+/// assertion on the command channel goes RED.
 #[tokio::test]
 async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
-    let dialer = Party::new();
-    let listener = Party::new();
-    let id_a = dialer.device_id();
-    let id_b = listener.device_id();
+    let tmp = tempfile::TempDir::new().expect("the data directory must open");
+    let daemon = Arc::new(
+        lptr_daemon::Daemon::start(tmp.path().to_path_buf()).expect("the service must start"),
+    );
+    let own_id = daemon.identity().device_id().clone();
+    let our_key = daemon.identity().public_key().clone();
 
-    // The tables of the listener. The case observes them.
-    let sessions = Arc::new(Mutex::new(SessionTable::new(id_b.clone())));
-    let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
-    // The tables of the peer.
-    let peer_sessions = Arc::new(Mutex::new(SessionTable::new(id_a.clone())));
-    let peer_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    // The peer is paired on both sides, so every dial passes the trust.
+    let peer = Party::new();
+    let peer_id = peer.device_id();
+    seed_trust(daemon.trust_store(), peer.record("Peer B"));
 
-    let link = cut_link(&dialer, &listener).await;
-    let state = Arc::clone(&link.state);
+    // The first link. The cutter sits under the service.
+    let state: Arc<CutterState> = Arc::new(CutterState::default());
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let cut = WireCutter {
+        inner: server_io,
+        state: Arc::clone(&state),
+    };
+    let (peer_stream, our_stream) =
+        link_daemon_with_peer_over(&daemon, &peer, client_io, cut).await;
+
     let cmd_tx = start_session(
-        link.listen_stream,
-        id_a.clone(),
-        &sessions,
-        &channels,
+        our_stream,
+        peer_id.clone(),
+        daemon.sessions(),
+        daemon.session_channels(),
         false,
         Some(lptr_secure::KeyUpdatePolicy::with_triggers(
             ONE_BYTE_TRIGGER,
             lptr_secure::TIME_TRIGGER,
         )),
     );
+    // The peer keeps its own tables. Its session task answers the probe.
+    let peer_sessions = Arc::new(Mutex::new(SessionTable::new(peer_id.clone())));
+    let peer_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let _peer_tx = start_session(
-        link.dial_stream,
-        id_b.clone(),
+        peer_stream,
+        own_id.clone(),
         &peer_sessions,
         &peer_channels,
         true,
         None,
     );
 
-    // The next flush window of the listener holds the key update record.
+    // The next flush window of the service holds the key update record.
     state.arm();
     let rtt = probe_once(&cmd_tx).await;
     assert!(
@@ -1992,46 +1971,101 @@ async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
     // The production task must end and clear both entries.
     let deadline = tokio::time::Instant::now() + TEARDOWN_BOUND;
     while tokio::time::Instant::now() < deadline {
-        if sessions.lock().unwrap().get(&id_a).is_none() {
+        if daemon.sessions().lock().unwrap().get(&peer_id).is_none() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        sessions.lock().unwrap().get(&id_a).is_none(),
+        daemon.sessions().lock().unwrap().get(&peer_id).is_none(),
         "the lost key update must remove the session"
     );
     assert!(
-        !channels.lock().unwrap().contains_key(&id_a),
+        !daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .contains_key(&peer_id),
         "the lost key update must remove the command channel"
     );
 
-    // The next link between the same two devices carries a probe.
-    let (dial_stream, listen_stream) = plain_link(&dialer, &listener).await;
-    let next_tx = start_session(
-        listen_stream,
-        id_a.clone(),
-        &sessions,
-        &channels,
-        false,
-        None,
-    );
-    let _next_peer_tx = start_session(
-        dial_stream,
-        id_b.clone(),
-        &peer_sessions,
-        &peer_channels,
-        true,
-        None,
-    );
-    let rtt = probe_once(&next_tx).await;
+    // The peer waits on a loopback port that the system picks. The
+    // discovery cache of the service names that port, so the dial of the
+    // request has one local candidate.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the peer must bind a port");
+    let port = listener
+        .local_addr()
+        .expect("the port must read back")
+        .port();
+    let peer_answer_id = own_id.clone();
+    let answer = tokio::spawn(async move {
+        let (stream, _addr) = listener.accept().await.expect("the peer must accept");
+        let (admitted, _outcome) = accept_as(stream, &peer, vec![our_key], false)
+            .await
+            .expect("the peer must admit the service");
+        // The session task of the peer answers every probe of the request.
+        let sessions = Arc::new(Mutex::new(SessionTable::new(peer.device_id())));
+        let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        start_session(admitted, peer_answer_id, &sessions, &channels, false, None);
+    });
+    if let Ok(mut cache) = daemon.discovery_cache().lock() {
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: peer_id.clone(),
+            addrs: vec![std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    // One request must rebuild the session and ping over it.
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer_id.short(),
+    })
+    .expect("the command parameters must encode");
+    let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
+
+    match &reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            let result: lptr_ipc::PingResultReply =
+                lptr_ipc::decode_body(body).expect("the reply must decode");
+            assert_eq!(
+                result.summary.sent,
+                lptr_secure::PING_PROBE_COUNT,
+                "the request must send every probe"
+            );
+            assert_eq!(
+                result.summary.received,
+                lptr_secure::PING_PROBE_COUNT,
+                "the new session must carry every probe"
+            );
+        }
+        other => panic!("the request must rebuild the session and ping: {other:?}"),
+    }
+    // The peer task ends when it starts its session task. A bound keeps a
+    // dial that never arrives out of an endless wait.
+    tokio::time::timeout(TEARDOWN_BOUND, answer)
+        .await
+        .expect("the peer must take the dial of the request")
+        .expect("the peer task must finish");
     assert!(
-        rtt.is_some_and(|rtt| rtt.as_nanos() > 0),
-        "the new session must carry a probe"
+        daemon.sessions().lock().unwrap().get(&peer_id).is_some(),
+        "the request must put the new session in the table"
     );
     assert!(
-        sessions.lock().unwrap().get(&id_a).is_some(),
-        "the new session must stand in the table"
+        daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .contains_key(&peer_id),
+        "the request must put the new command channel in the map"
     );
 }
 
