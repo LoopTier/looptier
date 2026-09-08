@@ -46,8 +46,7 @@ msg-ping-reply = yanıt
 msg-ping-timeout = zaman aşımı
 msg-ping-summary = { $sent } sonda gönderildi, { $received } alındı
 msg-ping-rtt-label = rtt
-# The translation of this line is open. The English text stands in.
-msg-ping-no-answer = the peer did not answer
+msg-ping-no-answer = eş yanıt vermedi
 
 # -- Paths output --
 header-network = AĞ

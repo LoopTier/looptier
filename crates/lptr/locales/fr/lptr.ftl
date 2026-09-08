@@ -46,8 +46,7 @@ msg-ping-reply = réponse
 msg-ping-timeout = délai dépassé
 msg-ping-summary = { $sent } sondes envoyées, { $received } reçues
 msg-ping-rtt-label = rtt
-# The translation of this line is open. The English text stands in.
-msg-ping-no-answer = the peer did not answer
+msg-ping-no-answer = le pair n'a pas répondu
 
 # -- Paths output --
 header-network = RÉSEAU

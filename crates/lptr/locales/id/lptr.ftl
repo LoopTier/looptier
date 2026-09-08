@@ -46,8 +46,7 @@ msg-ping-reply = balasan
 msg-ping-timeout = habis waktu
 msg-ping-summary = { $sent } probe terkirim, { $received } diterima
 msg-ping-rtt-label = rtt
-# The translation of this line is open. The English text stands in.
-msg-ping-no-answer = the peer did not answer
+msg-ping-no-answer = rekan tidak menjawab
 
 # -- Paths output --
 header-network = JARINGAN

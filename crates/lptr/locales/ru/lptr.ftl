@@ -46,8 +46,7 @@ msg-ping-reply = ответ
 msg-ping-timeout = тайм-аут
 msg-ping-summary = отправлено зондов: { $sent }, получено: { $received }
 msg-ping-rtt-label = rtt
-# The translation of this line is open. The English text stands in.
-msg-ping-no-answer = the peer did not answer
+msg-ping-no-answer = узел не ответил
 
 # -- Paths output --
 header-network = СЕТЬ
