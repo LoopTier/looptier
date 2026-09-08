@@ -7,10 +7,11 @@
 //! interface. The scan reads the whole log and every reply byte.
 //!
 //! The case reaches every reply path of the service. The router answers
-//! seventeen commands, and the IPC server answers two more on the
-//! connection itself. The case drives all nineteen. It builds the state
-//! that each one needs: an overlay profile with a stack, one pending
-//! inbound request, and one pending outbound request.
+//! seventeen commands and one unknown name. The IPC server answers two
+//! more commands on the connection itself. The case drives all twenty.
+//! It builds the state that each one needs: an overlay profile with a
+//! stack, one pending inbound request, and one pending outbound
+//! request.
 //!
 //! The command line needs no scan of its own. It renders its output from
 //! the reply, and it holds no key. The two channels of this case
@@ -30,9 +31,9 @@ use lptr_ipc::{
     CMD_NETWORK_LIST, CMD_NETWORK_LOCAL, CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, CMD_PAIR_CANCEL,
     CMD_PAIR_REQUEST, CMD_PAIR_STATUS, CMD_PATHS, CMD_PING, CMD_POINT_LIST, CMD_POINT_REMOVE,
     CMD_SELF, CMD_SERVICE_INFO, CMD_STATUS, ClientMsg, DiscoverParams, ERR_ALREADY_PAIRED,
-    ERR_DUPLICATE_NAME, ERR_REQUEST_NOT_FOUND, IdParams, NetworkAddParams, NetworkPeersParams,
-    NetworkShowParams, PROTOCOL_VERSION, PairRequestParams, PairStatusParams, PointParams,
-    ServerMsg, encode_body, read_msg, write_msg,
+    ERR_DUPLICATE_NAME, ERR_REQUEST_NOT_FOUND, ERR_UNKNOWN_COMMAND, IdParams, NetworkAddParams,
+    NetworkPeersParams, NetworkShowParams, PROTOCOL_VERSION, PairRequestParams, PairStatusParams,
+    PointParams, ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
 use support::external_signer::ExternalSigner;
@@ -58,6 +59,9 @@ const SCAN_PROFILE_ID: &str = "easytier-scan";
 
 /// The overlay address of the one peer of the fake stack.
 const SCAN_PEER_ADDR: &str = "198.51.100.7";
+
+/// A command name that the router does not know.
+const UNKNOWN_COMMAND: &str = "no-such-command";
 
 // ---------------------------------------------------------------------------
 // Log capture
@@ -299,6 +303,7 @@ fn assert_reached(reply: &Reply) {
         CMD_NETWORK_ADD => Some(ERR_DUPLICATE_NAME),
         CMD_PAIR_REQUEST => Some(ERR_ALREADY_PAIRED),
         CMD_ACCESS_ALLOW => Some(ERR_REQUEST_NOT_FOUND),
+        UNKNOWN_COMMAND => Some(ERR_UNKNOWN_COMMAND),
         _ => None,
     };
     match (&reply.msg, expected_error) {
@@ -341,9 +346,9 @@ async fn one_reply(service: &Service, cmd: &str, params: Vec<u8>) -> Reply {
 
 /// Ask one service for every routed request except the removal.
 ///
-/// The list holds sixteen of the seventeen commands of the router. The
-/// removal of a Point runs last in the case, because it closes the
-/// session of the peer.
+/// The list holds sixteen of the seventeen commands of the router, and
+/// one name that the router does not know. The removal of a Point runs
+/// last in the case, because it closes the session of the peer.
 async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
     let point = encode_body(&PointParams {
         point: state.peer_prefix.clone(),
@@ -398,6 +403,7 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         (CMD_DISCOVER, discover),
         (CMD_PING, point.clone()),
         (CMD_PATHS, point),
+        (UNKNOWN_COMMAND, Vec::new()),
     ];
 
     let mut replies = Vec::new();
