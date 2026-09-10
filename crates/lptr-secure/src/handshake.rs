@@ -389,13 +389,16 @@ mod tests {
 
     use data_encoding::{BASE32_NOPAD, BASE64};
     use lptr_identity::{DeviceSigner, KeyResidency, SignError, SoftwareSigner};
+    use rustls::NamedGroup;
+    use rustls::client::{AlwaysResolvesClientRawPublicKeys, Resumption};
+    use rustls::version::TLS13;
     use tokio::io::duplex;
 
     use super::*;
     use crate::config::{client_config, server_config};
     use crate::session::Session;
     use crate::test_log::{CaptureSubscriber, captured, lines};
-    use crate::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
+    use crate::verifier::{ClientPolicy, PairingGate, PeerVerifier, TrustLookup, TrustState};
 
     /// The buffer size of the in-memory connection.
     const DUPLEX_SIZE: usize = 64 * 1024;
@@ -460,6 +463,28 @@ mod tests {
         .expect("the listener configurations must build")
     }
 
+    /// Build a dialer configuration that offers X25519 only.
+    ///
+    /// The test provider starts from the production provider. Only its key
+    /// exchange list changes. The channel rules stay equal to `client_config`.
+    fn x25519_client_config(party: &Party, target: DeviceId) -> Arc<ClientConfig> {
+        let mut provider = (*crate::crypto_provider()).clone();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+
+        let key = crate::signer_key::certified_key(party.signer());
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&TLS13])
+            .expect("the TLS 1.3 version list must build")
+            .dangerous()
+            .with_custom_certificate_verifier(PeerVerifier::client(ClientPolicy::Target(target)))
+            .with_client_cert_resolver(Arc::new(AlwaysResolvesClientRawPublicKeys::new(key)));
+        config.alpn_protocols = vec![crate::ALPN_V2.to_vec()];
+        config.resumption = Resumption::disabled();
+        config.enable_early_data = false;
+        config.enable_sni = false;
+        Arc::new(config)
+    }
+
     /// Take the error of a listen result.
     ///
     /// The accepted stream carries no `Debug` bound, so `expect_err` is not
@@ -512,6 +537,94 @@ mod tests {
 
         drop(dial_stream);
         drop(listen_stream);
+    }
+
+    /// An X25519-only peer completes through the classical fallback.
+    ///
+    /// Both connection states and both production completion records name
+    /// X25519. The completed channel also carries application data.
+    #[tokio::test]
+    async fn x25519_fallback_reports_negotiated_group() {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let dialer = Party::new();
+            let listener = Party::new();
+            let client_cfg = x25519_client_config(&dialer, listener.device_id());
+            let configs = listener_configs(&listener, vec![dialer.spki.clone()], false);
+
+            let lines = lines();
+            let guard = tracing::subscriber::set_default(CaptureSubscriber::new(&lines));
+
+            let (client_io, server_io) = duplex(DUPLEX_SIZE);
+            let listen = tokio::spawn(async move { accept(server_io, &configs).await });
+            let (mut dial_stream, _) = connect(client_io, client_cfg, DialKind::Paired)
+                .await
+                .expect("the X25519 dial must complete");
+            let (mut listen_stream, _) = listen
+                .await
+                .expect("the listen task must finish")
+                .expect("the X25519 listen must complete");
+
+            let dial_group = dial_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            let listen_group = listen_stream
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name());
+            assert_eq!(dial_group, Some(NamedGroup::X25519));
+            assert_eq!(listen_group, Some(NamedGroup::X25519));
+
+            let application_data = b"classical fallback channel";
+            dial_stream
+                .write_all(application_data)
+                .await
+                .expect("the application write must pass");
+            dial_stream
+                .flush()
+                .await
+                .expect("the application flush must pass");
+            let mut received = vec![0u8; application_data.len()];
+            listen_stream
+                .read_exact(&mut received)
+                .await
+                .expect("the application read must pass");
+            assert_eq!(received, application_data);
+
+            drop(guard);
+            let log = captured(&lines);
+            for role in ["dial", "listen"] {
+                let role_field = format!("role={role}");
+                let records: Vec<_> = log
+                    .lines()
+                    .filter(|line| {
+                        line.contains("handshake complete:")
+                            && line
+                                .split_ascii_whitespace()
+                                .any(|field| field == role_field.as_str())
+                    })
+                    .collect();
+                assert_eq!(
+                    records.len(),
+                    1,
+                    "the log must hold one {role} completion record: {log}"
+                );
+                let group_fields: Vec<_> = records[0]
+                    .split_ascii_whitespace()
+                    .filter(|field| field.starts_with("key_exchange_group="))
+                    .collect();
+                assert_eq!(
+                    group_fields,
+                    vec!["key_exchange_group=X25519"],
+                    "the {role} completion record must report X25519 exactly: {}",
+                    records[0]
+                );
+            }
+        })
+        .await
+        .expect("the X25519 fallback case must finish within five seconds");
     }
 
     /// Each end writes one debug record of the completed handshake.

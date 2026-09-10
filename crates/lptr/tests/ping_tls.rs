@@ -383,23 +383,10 @@ async fn accept_loop(
                 return;
             }
             let session = Session::new(peer_id.clone(), SessionMode::Paired, false);
-            let established = session.established_at();
-            if let Ok(mut table) = daemon.sessions().lock() {
-                table.insert(session);
-            }
-            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
-            if let Ok(mut channels) = daemon.session_channels().lock() {
-                channels.insert(peer_id.clone(), cmd_tx);
-            }
-            lptr_daemon::run_session(
-                stream,
-                peer_id,
-                established,
-                Arc::clone(daemon.sessions()),
-                Arc::clone(daemon.session_channels()),
-                cmd_rx,
-            )
-            .await;
+            daemon
+                .admit_session(stream, outcome, session)
+                .await
+                .expect("the locally authenticated session must become ready");
         });
     }
 }

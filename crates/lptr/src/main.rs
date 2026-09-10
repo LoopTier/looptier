@@ -716,9 +716,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
                             let mgr = Arc::clone(daemon.pairing_manager());
-                            let sessions = Arc::clone(daemon.sessions());
-                            let session_channels = Arc::clone(daemon.session_channels());
-                            let trust = Arc::clone(daemon.trust_store());
+                            let admission_daemon = Arc::clone(&daemon);
                             let registry = Arc::clone(daemon.decision_registry());
                             let svc_name = display_name.clone();
                             tokio::spawn(async move {
@@ -860,45 +858,15 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             lptr_secure::SessionMode::Paired,
                                             false,
                                         );
-                                        let established = session.established_at();
-
-                                        // Update the trust store last-seen time.
-                                        if let Ok(mut ts) = trust.lock() {
-                                            ts.touch(&peer_id);
-                                        }
-
-                                        if let Ok(mut st) = sessions.lock() {
-                                            st.insert(session);
-                                        }
-
-                                        // Release the pre-handshake permit
-                                        // before the long read. Otherwise, 64
-                                        // live sessions exhaust the permits
-                                        // and block new inbound connections.
+                                        // Authentication already completed. Release its permit before local handover waits.
                                         drop(guard.take());
-
-                                        // Create a command channel and register it.
-                                        let (cmd_tx, cmd_rx) =
-                                            tokio::sync::mpsc::channel::<lptr_daemon::SessionCmd>(16);
-                                        if let Ok(mut ch) = session_channels.lock() {
-                                            ch.insert(peer_id.clone(), cmd_tx);
+                                        if let Err(error) = admission_daemon
+                                            .admit_session(stream, outcome, session)
+                                            .await
+                                        {
+                                            lptr_daemon::log_session_admission_failure(&error);
                                         }
 
-                                        // Run the shared session task that handles
-                                        // the mux read loop, control PINGs, and
-                                        // deregisters on close.
-                                        lptr_daemon::run_session(
-                                            stream,
-                                            peer_id,
-                                            established,
-                                            Arc::clone(&sessions),
-                                            Arc::clone(&session_channels),
-                                            cmd_rx,
-                                        )
-                                        .await;
-
-                                        // The task cleaned up; skip the
-                                        // manual stream/guard drop below.
                                         return;
                                     }
                                 }
@@ -927,6 +895,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         // registration, remove socket, exit 0. The close of the
         // overlay stacks runs beside the discovery teardown.
 
+        // Block pending admissions before removing active session metadata.
+        daemon.signal_shutdown();
+
         // 1. Close open sessions and drop command channels.
         if let Ok(mut ch) = daemon.session_channels().lock() {
             ch.clear();
@@ -942,7 +913,6 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         //     stops inserting stacks, then wait for it with a bounded
         //     timeout. JoinHandle::abort has no effect on a running
         //     spawn_blocking task, so cooperative cancellation is used.
-        daemon.signal_shutdown();
         let _ = tokio::time::timeout(
             tokio::time::Duration::from_secs(10),
             _rejoin_handle,

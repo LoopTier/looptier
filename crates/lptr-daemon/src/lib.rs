@@ -7,6 +7,10 @@
 pub mod ipc_server;
 pub mod network;
 pub mod router;
+/// Paired session admission, completion, and terminal request results.
+pub mod session_lifecycle;
+
+pub use session_lifecycle::{AdmissionError, SessionRequest};
 
 use lptr_identity::keystore::{
     DeviceIdentity, FileKeyStore, HostnameProvider, KeyStore, KeyStoreError, SystemHostname,
@@ -454,6 +458,8 @@ pub struct Daemon {
     discovery_cache: Arc<Mutex<lptr_transport::dnssd::DiscoveryCache>>,
     /// Command-channel senders for live session tasks, keyed by peer.
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+    /// Per-peer admission and completion owners, independent of table metadata.
+    session_admissions: session_lifecycle::AdmissionMap,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
     /// Running embedded network stack instances and accept task handles.
@@ -619,6 +625,7 @@ impl Daemon {
             outbound_cancel_registry: Arc::new(OutboundCancelRegistry::new()),
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
+            session_admissions: Mutex::new(HashMap::new()),
             network_registry,
             overlay_state: Arc::new(Mutex::new(OverlayState {
                 shutting_down: false,
@@ -797,9 +804,7 @@ impl Daemon {
                 };
                 // Feed the connection into the inbound handler.
                 let configs = Arc::clone(&configs);
-                let sessions = Arc::clone(daemon.sessions());
-                let session_channels = Arc::clone(daemon.session_channels());
-                let trust_store = Arc::clone(daemon.trust_store());
+                let admission_daemon = Arc::clone(&daemon);
                 let registry = Arc::clone(daemon.decision_registry());
                 let mgr = Arc::clone(daemon.pairing_manager());
                 let svc_name = display_name.clone();
@@ -834,26 +839,12 @@ impl Daemon {
                             // Record the overlay profile so point paths
                             // marks the active row for inbound sessions.
                             session.set_connected_via(inbound_profile.clone(), String::new(), port);
-                            let established = session.established_at();
-                            if let Ok(mut ts) = trust_store.lock() {
-                                ts.touch(&peer_id);
+                            if let Err(error) = admission_daemon
+                                .admit_session(stream, outcome, session)
+                                .await
+                            {
+                                log_session_admission_failure(&error);
                             }
-                            if let Ok(mut st) = sessions.lock() {
-                                st.insert(session);
-                            }
-                            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
-                            if let Ok(mut ch) = session_channels.lock() {
-                                ch.insert(peer_id.clone(), cmd_tx);
-                            }
-                            run_session(
-                                stream,
-                                peer_id,
-                                established,
-                                sessions,
-                                session_channels,
-                                cmd_rx,
-                            )
-                            .await;
                         }
                         lptr_secure::SessionMode::PairingOnly => {
                             let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
@@ -1597,6 +1588,276 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
     }
 }
 
+/// Log a paired candidate that local admission did not activate.
+pub fn log_session_admission_failure(error: &AdmissionError) {
+    tracing::debug!(%error, "paired candidate refused");
+}
+
+/// A non-secret reason for the end of the paired-session loop.
+#[derive(Clone, Copy)]
+enum SessionCloseReason {
+    ReadEof,
+    ReadReset,
+    ReadFailed,
+    WriteFailed,
+    ProtocolViolation,
+    KeyUpdateFailed,
+    PeerRejected,
+    SessionReplaced,
+    SessionRemoved,
+    CommandChannelClosed,
+    LockPoisoned,
+}
+
+impl SessionCloseReason {
+    /// Classify a read without retaining or formatting its error text.
+    fn from_read(error: &lptr_secure::SecureError) -> Self {
+        use lptr_secure::SecureError;
+        match error {
+            SecureError::PeerRejected => Self::PeerRejected,
+            SecureError::ProtocolViolation { .. } | SecureError::Proto(_) => {
+                Self::ProtocolViolation
+            }
+            SecureError::Io { source, .. } => match source.kind() {
+                std::io::ErrorKind::UnexpectedEof => Self::ReadEof,
+                std::io::ErrorKind::ConnectionReset => Self::ReadReset,
+                _ => Self::ReadFailed,
+            },
+            _ => Self::ReadFailed,
+        }
+    }
+
+    /// Stable log values contain no error, frame, or TLS state.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadEof => "read_eof",
+            Self::ReadReset => "read_reset",
+            Self::ReadFailed => "read_failed",
+            Self::WriteFailed => "write_failed",
+            Self::ProtocolViolation => "protocol_violation",
+            Self::KeyUpdateFailed => "key_update_failed",
+            Self::PeerRejected => "peer_rejected",
+            Self::SessionReplaced => "session_replaced",
+            Self::SessionRemoved => "session_removed",
+            Self::CommandChannelClosed => "command_channel_closed",
+            Self::LockPoisoned => "lock_poisoned",
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+const SESSION_CONTEXT_CAPTURE_HOOK_DEADLINE: Duration = Duration::from_secs(2);
+
+#[cfg(any(test, feature = "test-util"))]
+struct SessionContextCaptureHook {
+    table_address: usize,
+    peer: DeviceId,
+    established: Instant,
+    state: Arc<SessionContextCaptureState>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+struct SessionContextCaptureState {
+    reached: std::sync::atomic::AtomicBool,
+    reached_notify: tokio::sync::Notify,
+    released: Mutex<bool>,
+    released_cv: std::sync::Condvar,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl SessionContextCaptureState {
+    fn new() -> Self {
+        Self {
+            reached: std::sync::atomic::AtomicBool::new(false),
+            reached_notify: tokio::sync::Notify::new(),
+            released: Mutex::new(false),
+            released_cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn reach_and_wait(&self) {
+        self.reached
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.reached_notify.notify_one();
+        let Ok(released) = self.released.lock() else {
+            return;
+        };
+        let _ = self.released_cv.wait_timeout_while(
+            released,
+            SESSION_CONTEXT_CAPTURE_HOOK_DEADLINE,
+            |released| !*released,
+        );
+    }
+
+    fn release(&self) {
+        if let Ok(mut released) = self.released.lock() {
+            *released = true;
+            self.released_cv.notify_all();
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+static SESSION_CONTEXT_CAPTURE_HOOK: std::sync::LazyLock<Mutex<Option<SessionContextCaptureHook>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// A scoped pause before a caller-managed task captures its channel.
+#[cfg(any(test, feature = "test-util"))]
+pub struct SessionContextCaptureHold {
+    state: Arc<SessionContextCaptureState>,
+    active: bool,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl SessionContextCaptureHold {
+    /// Wait for the selected task to reach its channel-capture boundary.
+    pub async fn reached(&self) -> bool {
+        if self
+            .state
+            .reached
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return true;
+        }
+        tokio::time::timeout(
+            SESSION_CONTEXT_CAPTURE_HOOK_DEADLINE,
+            self.state.reached_notify.notified(),
+        )
+        .await
+        .is_ok()
+    }
+
+    /// Release the selected task.
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.state.release();
+        if let Ok(mut hook) = SESSION_CONTEXT_CAPTURE_HOOK.lock()
+            && hook
+                .as_ref()
+                .is_some_and(|hook| Arc::ptr_eq(&hook.state, &self.state))
+        {
+            hook.take();
+        }
+        self.active = false;
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for SessionContextCaptureHold {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Daemon {
+    /// Pause one caller-managed task before it captures its command channel.
+    pub fn hold_session_context_capture_for_test(
+        &self,
+        peer: DeviceId,
+        established: Instant,
+    ) -> Result<SessionContextCaptureHold, AdmissionError> {
+        let state = Arc::new(SessionContextCaptureState::new());
+        let mut hook = SESSION_CONTEXT_CAPTURE_HOOK
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?;
+        if hook.is_some() {
+            return Err(AdmissionError::Unavailable);
+        }
+        *hook = Some(SessionContextCaptureHook {
+            table_address: Arc::as_ptr(&self.sessions) as usize,
+            peer,
+            established,
+            state: Arc::clone(&state),
+        });
+        Ok(SessionContextCaptureHold {
+            state,
+            active: true,
+        })
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+fn pause_before_session_context_channel_capture(
+    sessions: &Mutex<lptr_secure::session::SessionTable>,
+    peer: &DeviceId,
+    established: Instant,
+) {
+    let hook = SESSION_CONTEXT_CAPTURE_HOOK
+        .lock()
+        .ok()
+        .and_then(|mut hook| {
+            let selected = hook.as_ref().is_some_and(|hook| {
+                hook.table_address == sessions as *const _ as usize
+                    && hook.peer == *peer
+                    && hook.established == established
+            });
+            selected.then(|| hook.take()).flatten()
+        });
+    if let Some(hook) = hook {
+        hook.state.reach_and_wait();
+    }
+}
+
+/// Identity and terminal state owned by one invocation of the shared session loop.
+struct SessionTaskContext {
+    id: Option<lptr_secure::session::SessionId>,
+    established: Instant,
+    terminal: Option<Arc<session_lifecycle::TerminalResult>>,
+    is_dialer: Option<bool>,
+    invalidation:
+        Option<tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>>,
+    channel_identity: Option<tokio::sync::mpsc::WeakSender<SessionCmd>>,
+}
+
+impl SessionTaskContext {
+    fn registered(
+        peer: &DeviceId,
+        session_id: lptr_secure::session::SessionId,
+        established: Instant,
+        sessions: &Mutex<lptr_secure::session::SessionTable>,
+        session_channels: &Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>,
+    ) -> Self {
+        // Keep identity and optional channel capture in the same registration interval.
+        let table = sessions.lock().ok();
+        let registration = table.as_ref().and_then(|table| {
+            table
+                .get(peer)
+                .filter(|session| session.id() == session_id)
+                .map(|session| (session.is_initiator(), session.invalidation_receiver()))
+        });
+        #[cfg(any(test, feature = "test-util"))]
+        if registration.is_some() {
+            pause_before_session_context_channel_capture(sessions, peer, established);
+        }
+        let channel_identity = registration.as_ref().and_then(|_| {
+            session_channels
+                .lock()
+                .ok()
+                .and_then(|channels| channels.get(peer).map(tokio::sync::mpsc::Sender::downgrade))
+        });
+        drop(table);
+        let (is_dialer, invalidation) = match registration {
+            Some((is_dialer, invalidation)) => (Some(is_dialer), Some(invalidation)),
+            None => (None, None),
+        };
+        Self {
+            id: Some(session_id),
+            established,
+            terminal: None,
+            is_dialer,
+            invalidation,
+            channel_identity,
+        }
+    }
+}
+
 /// Run the read/write loop for an established paired session.
 ///
 /// Both inbound and outbound sessions call this function. The task:
@@ -1605,8 +1866,17 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 /// - accepts [`SessionCmd`] commands to send outbound PINGs
 /// - deregisters the session from the table on close, error, or violation
 ///
-/// The caller inserts the session into the table and the channel map before
-/// spawning this function. On return the function removes both entries.
+/// The caller captures both values from one Session before registration can change.
+/// Pass `(session.id(), session.established_at())` as the third argument.
+/// Cleanup matches only the ID. The timestamp remains available for timing and logs.
+///
+/// The caller then inserts the session and channel before spawning this function.
+/// Cleanup removes only entries that still belong to this task.
+/// It releases the TLS stream before it emits the close record.
+/// A table invalidation cancels the whole loop, including a pending write or flush.
+///
+/// The third argument replaces the old timestamp-only argument.
+/// Existing callers must capture both values from their own Session.
 ///
 /// The task also classifies the first failure of a dialed session. The
 /// listener checks the dialer key after the dialer finished its own
@@ -1625,17 +1895,25 @@ pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
 pub async fn run_session<S>(
     stream: S,
     peer_id: DeviceId,
-    established: Instant,
+    session: (lptr_secure::session::SessionId, Instant),
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
+    let (session_id, established) = session;
+    let context = SessionTaskContext::registered(
+        &peer_id,
+        session_id,
+        established,
+        &sessions,
+        &session_channels,
+    );
     run_session_with_policy_inner(
         stream,
         peer_id,
-        established,
+        context,
         sessions,
         session_channels,
         cmd_rx,
@@ -1651,6 +1929,11 @@ pub async fn run_session<S>(
 /// a policy with lowered triggers. A case can then drive the key update
 /// of the real session task.
 ///
+/// Capture both values from one Session before registration can change.
+/// Pass `(session.id(), session.established_at())` as the third argument.
+/// Cleanup matches only the ID. The timestamp remains available for timing and logs.
+/// The third argument replaces the old timestamp-only argument.
+///
 /// The `test-util` feature holds this function. The default feature set
 /// leaves it out, and no build of this repository asks for every
 /// feature. A build that asks for the feature holds the function in
@@ -1659,7 +1942,7 @@ pub async fn run_session<S>(
 pub async fn run_session_with_policy<S>(
     stream: S,
     peer_id: DeviceId,
-    established: Instant,
+    session: (lptr_secure::session::SessionId, Instant),
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
@@ -1667,10 +1950,18 @@ pub async fn run_session_with_policy<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
+    let (session_id, established) = session;
+    let context = SessionTaskContext::registered(
+        &peer_id,
+        session_id,
+        established,
+        &sessions,
+        &session_channels,
+    );
     run_session_with_policy_inner(
         stream,
         peer_id,
-        established,
+        context,
         sessions,
         session_channels,
         cmd_rx,
@@ -1687,7 +1978,7 @@ pub async fn run_session_with_policy<S>(
 async fn run_session_with_policy_inner<S>(
     mut stream: S,
     peer_id: DeviceId,
-    established: Instant,
+    context: SessionTaskContext,
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
@@ -1695,7 +1986,15 @@ async fn run_session_with_policy_inner<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
-    use lptr_secure::session::FrameReader;
+    use lptr_secure::session::{FrameReader, SessionId};
+    let SessionTaskContext {
+        id: session_id,
+        established,
+        terminal,
+        is_dialer,
+        invalidation,
+        mut channel_identity,
+    } = context;
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
@@ -1703,13 +2002,26 @@ async fn run_session_with_policy_inner<S>(
     // token, so a second request never replaces the waiter of the first.
     let mut next_token: u64 = 1;
 
-    // Only the dialer can meet a handshake refusal on this stream. The
-    // listener made its decision before this task started.
-    let is_dialer = sessions
-        .lock()
-        .ok()
-        .and_then(|st| st.get(&peer_id).map(|s| s.is_initiator()))
-        .unwrap_or(false);
+    // Admission captures the signal before publishing the session. This closes the race
+    // where immediate replacement removes the table entry before the task can subscribe.
+    let state = match (is_dialer, invalidation) {
+        (Some(is_dialer), Some(invalidation)) => Ok((is_dialer, invalidation)),
+        _ => (|| {
+            let st = sessions
+                .lock()
+                .map_err(|_| SessionCloseReason::LockPoisoned)?;
+            let session = match st.get(&peer_id) {
+                Some(session) if Some(session.id()) == session_id => session,
+                Some(_) => return Err(SessionCloseReason::SessionReplaced),
+                None => return Err(SessionCloseReason::SessionRemoved),
+            };
+            let ch = session_channels
+                .lock()
+                .map_err(|_| SessionCloseReason::LockPoisoned)?;
+            channel_identity = ch.get(&peer_id).map(tokio::sync::mpsc::Sender::downgrade);
+            Ok((session.is_initiator(), session.invalidation_receiver()))
+        })(),
+    };
     // Whether a frame of the peer arrived on this session.
     let mut peer_frame_seen = false;
     // The failure of the dial before the first frame of the peer.
@@ -1720,187 +2032,235 @@ async fn run_session_with_policy_inner<S>(
     // drops that future.
     let mut reader = FrameReader::new();
 
-    loop {
-        // The time trigger needs a wake-up of its own. It never fires
-        // without an application record since the last key install. The
-        // wait then rests on the far deadline below.
-        let key_update_at = key_update
-            .time_deadline()
-            .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
-        tokio::select! {
-            read_result = reader.read_frame(&mut stream) => {
-                let frame = match read_result {
-                    Ok(f) => f,
-                    // EOF, an I/O error, or an empty frame: the session ends.
-                    Err(error) => {
-                        // Only the alert is a refusal. A plain close, a
-                        // reset, or a peer crash ends the dial as a
-                        // failed connection. Both answers reach the
-                        // request that started the dial.
-                        if is_dialer && !peer_frame_seen {
-                            dial_failure = Some(probe_failure_before_first_frame(error));
-                        }
-                        break;
-                    }
-                };
-                peer_frame_seen = true;
-
-                // Dispatch the frame through the mux of this session.
-                let event = {
-                    let mut st = match sessions.lock() {
-                        Ok(g) => g,
-                        Err(_) => break,
-                    };
-                    let session = match st.get_mut(&peer_id) {
-                        Some(s) if s.established_at() == established => s,
-                        _ => break, // Our session was replaced or removed.
-                    };
-                    session.mux_mut().process_frame(&frame)
-                };
-
-                match event {
-                    Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) => {
-                        // Build and send a PONG reply.
-                        let reply = {
-                            let mut st = match sessions.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
-                            let session = match st.get_mut(&peer_id) {
-                                Some(s) if s.established_at() == established => s,
-                                _ => break,
-                            };
-                            session.mux_mut().build_pong(token)
-                        };
-                        match reply {
-                            Ok(frame) => {
-                                // The policy writes the frame and counts
-                                // the bytes of the wire in one call.
-                                if key_update.write_frame(&mut stream, &frame).await.is_err() {
-                                    break;
-                                }
-                                if update_traffic_keys(&mut key_update, &mut stream)
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
-                        // Notify the waiting ping probe.
-                        if let Some(tx) = pong_waiters.remove(&ping_result.token) {
-                            let _ = tx.send(Ok(ping_result.rtt));
-                        }
-                    }
-                    Ok(Some(_)) => {
-                        // Other events (Data, StreamOpened, etc.) are
-                        // not expected on a control-only session.
-                        // Ignore them.
-                    }
-                    Ok(None) => {} // No event from this frame.
-                    Err(_) => break, // Protocol violation: close.
-                }
-            }
-            _ = tokio::time::sleep_until(key_update_at) => {
-                if update_traffic_keys(&mut key_update, &mut stream).await.is_err() {
-                    break;
-                }
-            }
-            cmd = cmd_rx.recv() => {
-                match cmd {
-                    Some(SessionCmd::PingProbe { reply }) => {
-                        // Take the next token of this session. The token
-                        // keys the waiter, so every probe keeps its own
-                        // answer.
-                        let token = next_token;
-                        next_token = next_token.wrapping_add(1);
-                        // Build and send a PING frame.
-                        let probe = {
-                            let mut st = match sessions.lock() {
-                                Ok(g) => g,
-                                Err(_) => break,
-                            };
-                            let session = match st.get_mut(&peer_id) {
-                                Some(s) if s.established_at() == established => s,
-                                _ => break,
-                            };
-                            session.mux_mut().build_ping(token)
-                        };
-                        match probe {
-                            Ok(frame) => {
-                                // The policy writes the frame and counts
-                                // the bytes of the wire in one call.
-                                if let Err(error) =
-                                    key_update.write_frame(&mut stream, &frame).await
-                                {
-                                    // The alert of the listener can wait
-                                    // in the stream. One read brings it
-                                    // out. Only that alert is a refusal.
+    let reason = match state {
+        Err(reason) => reason,
+        Ok((is_dialer, mut invalidated)) => {
+            let session_loop = async {
+                loop {
+                    // The time trigger needs a wake-up of its own. It never fires
+                    // without an application record since the last key install. The
+                    // wait then rests on the far deadline below.
+                    let key_update_at = key_update
+                        .time_deadline()
+                        .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
+                    tokio::select! {
+                        read_result = reader.read_frame(&mut stream) => {
+                            let frame = match read_result {
+                                Ok(f) => f,
+                                // EOF, an I/O error, or an empty frame: the session ends.
+                                Err(error) => {
+                                    // Only the alert is a refusal. A plain close, a
+                                    // reset, or a peer crash ends the dial as a
+                                    // failed connection. Both answers reach the
+                                    // request that started the dial.
+                                    let reason = SessionCloseReason::from_read(&error);
                                     if is_dialer && !peer_frame_seen {
-                                        let failure =
-                                            lptr_secure::session::refusal_after_write_failure(
-                                                &mut stream,
-                                                error,
-                                            )
-                                            .await;
-                                        dial_failure =
-                                            Some(probe_failure_before_first_frame(failure));
+                                        dial_failure = Some(probe_failure_before_first_frame(error));
                                     }
-                                    // The aftermath answers this request
-                                    // after the table cleanup.
-                                    insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
-                                    break;
+                                    break reason;
                                 }
-                                insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
-                                if update_traffic_keys(&mut key_update, &mut stream)
-                                    .await
-                                    .is_err()
-                                {
-                                    break;
+                            };
+                            peer_frame_seen = true;
+
+                            // Dispatch the frame through the mux of this session.
+                            let event = {
+                                let mut st = match sessions.lock() {
+                                    Ok(g) => g,
+                                    Err(_) => break SessionCloseReason::LockPoisoned,
+                                };
+                                let session = match st.get_mut(&peer_id) {
+                                    Some(s) if Some(s.id()) == session_id => s,
+                                    Some(_) => break SessionCloseReason::SessionReplaced,
+                                    None => break SessionCloseReason::SessionRemoved,
+                                };
+                                session.mux_mut().process_frame(&frame)
+                            };
+
+                            match event {
+                                Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) => {
+                                    // Build and send a PONG reply.
+                                    let reply = {
+                                        let mut st = match sessions.lock() {
+                                            Ok(g) => g,
+                                            Err(_) => break SessionCloseReason::LockPoisoned,
+                                        };
+                                        let session = match st.get_mut(&peer_id) {
+                                            Some(s) if Some(s.id()) == session_id => s,
+                                            Some(_) => break SessionCloseReason::SessionReplaced,
+                                            None => break SessionCloseReason::SessionRemoved,
+                                        };
+                                        session.mux_mut().build_pong(token)
+                                    };
+                                    match reply {
+                                        Ok(frame) => {
+                                            // The policy writes the frame and counts
+                                            // the bytes of the wire in one call.
+                                            if key_update.write_frame(&mut stream, &frame).await.is_err() {
+                                                break SessionCloseReason::WriteFailed;
+                                            }
+                                            if update_traffic_keys(&mut key_update, &mut stream)
+                                                .await
+                                                .is_err()
+                                            {
+                                                break SessionCloseReason::KeyUpdateFailed;
+                                            }
+                                        }
+                                        Err(_) => break SessionCloseReason::ProtocolViolation,
+                                    }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
+                                    // Notify the waiting ping probe.
+                                    if let Some(tx) = pong_waiters.remove(&ping_result.token) {
+                                        let _ = tx.send(Ok(ping_result.rtt));
+                                    }
+                                }
+                                Ok(Some(_)) => {
+                                    // Other events (Data, StreamOpened, etc.) are
+                                    // not expected on a control-only session.
+                                    // Ignore them.
+                                }
+                                Ok(None) => {} // No event from this frame.
+                                Err(_) => break SessionCloseReason::ProtocolViolation,
                             }
-                            Err(_) => break,
+                        }
+                        _ = tokio::time::sleep_until(key_update_at) => {
+                            if update_traffic_keys(&mut key_update, &mut stream).await.is_err() {
+                                break SessionCloseReason::KeyUpdateFailed;
+                            }
+                        }
+                        cmd = cmd_rx.recv() => {
+                            match cmd {
+                                Some(SessionCmd::PingProbe { reply }) => {
+                                    // Take the next token of this session. The token
+                                    // keys the waiter, so every probe keeps its own
+                                    // answer.
+                                    let token = next_token;
+                                    next_token = next_token.wrapping_add(1);
+                                    // Build and send a PING frame.
+                                    let probe = {
+                                        let mut st = match sessions.lock() {
+                                            Ok(g) => g,
+                                            Err(_) => break SessionCloseReason::LockPoisoned,
+                                        };
+                                        let session = match st.get_mut(&peer_id) {
+                                            Some(s) if Some(s.id()) == session_id => s,
+                                            Some(_) => break SessionCloseReason::SessionReplaced,
+                                            None => break SessionCloseReason::SessionRemoved,
+                                        };
+                                        session.mux_mut().build_ping(token)
+                                    };
+                                    match probe {
+                                        Ok(frame) => {
+                                            // The policy writes the frame and counts
+                                            // the bytes of the wire in one call.
+                                            if let Err(error) =
+                                                key_update.write_frame(&mut stream, &frame).await
+                                            {
+                                                let mut reason = SessionCloseReason::WriteFailed;
+                                                // The alert of the listener can wait
+                                                // in the stream. One read brings it
+                                                // out. Only that alert is a refusal.
+                                                if is_dialer && !peer_frame_seen {
+                                                    let failure =
+                                                        lptr_secure::session::refusal_after_write_failure(
+                                                            &mut stream,
+                                                            error,
+                                                        )
+                                                        .await;
+                                                    if matches!(failure, lptr_secure::SecureError::PeerRejected) {
+                                                        reason = SessionCloseReason::PeerRejected;
+                                                    }
+                                                    dial_failure =
+                                                        Some(probe_failure_before_first_frame(failure));
+                                                }
+                                                // The aftermath answers this request
+                                                // after the table cleanup.
+                                                insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
+                                                break reason;
+                                            }
+                                            insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
+                                            if update_traffic_keys(&mut key_update, &mut stream)
+                                                .await
+                                                .is_err()
+                                            {
+                                                break SessionCloseReason::KeyUpdateFailed;
+                                            }
+                                        }
+                                        Err(_) => break SessionCloseReason::ProtocolViolation,
+                                    }
+                                }
+                                None => break SessionCloseReason::CommandChannelClosed,
+                            }
                         }
                     }
-                    None => break, // All senders dropped: shut down.
                 }
+            };
+            tokio::select! {
+                biased;
+                _ = invalidated.changed() => {
+                    match *invalidated.borrow() {
+                        Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
+                        _ => SessionCloseReason::SessionRemoved,
+                    }
+                }
+                reason = session_loop => reason,
             }
         }
-    }
+    };
 
-    // Cleanup: remove the session and command channel only when the table
-    // entry still belongs to us (a reconnect may have replaced it).
-    let removed = if let Ok(mut st) = sessions.lock() {
-        st.remove_if_established_at(&peer_id, established)
+    // A published managed request cannot stay active after its task selects a terminal reason.
+    if let Some(terminal) = &terminal {
+        terminal.retire(dial_failure.clone());
+    }
+    // Table removal requests closure; it does not own or drop the TLS stream.
+    let table_cleanup_complete = if let Ok(mut st) = sessions.lock() {
+        if let Some(id) = session_id {
+            st.remove_if_id(&peer_id, id);
+        }
+        true
     } else {
         false
     };
-    // Remove the channel entry only when the session entry was ours.
-    // A replacement session may have inserted a new channel; removing
-    // it would orphan the replacement.
-    if removed && let Ok(mut ch) = session_channels.lock() {
-        ch.remove(&peer_id);
+    // Match the channel itself. An earlier invalidation can already have removed our table entry.
+    let channel_cleanup_complete = if let Ok(mut ch) = session_channels.lock() {
+        if let Some(identity) = channel_identity.and_then(|sender| sender.upgrade())
+            && ch
+                .get(&peer_id)
+                .is_some_and(|sender| identity.same_channel(sender))
+        {
+            ch.remove(&peer_id);
+        }
+        true
+    } else {
+        false
+    };
+    drop(reader);
+    drop(stream);
+    if let Some(terminal) = &terminal {
+        terminal.finish(dial_failure.clone());
     }
-
-    if let Some(failure) = dial_failure {
-        // The connection is dead. Release it before the answers.
-        drop(stream);
-        // The dial failed before the first frame. Answer every request
-        // that waits on this session, so the caller names the refusal or
-        // the failed dial.
-        for waiter in pong_waiters.into_values() {
+    // No sender can keep this network task alive. Shared terminal results answer later requests.
+    cmd_rx.close();
+    for waiter in pong_waiters.into_values() {
+        if let Some(failure) = &dial_failure {
             let _ = waiter.send(Err(failure.clone()));
         }
-        // The dial handed the sender to the caller before the failure
-        // arrived. Answer that request too. The loop ends when the last
-        // sender drops.
-        while let Some(SessionCmd::PingProbe { reply, .. }) = cmd_rx.recv().await {
+    }
+    while let Ok(SessionCmd::PingProbe { reply }) = cmd_rx.try_recv() {
+        if let Some(failure) = &dial_failure {
             let _ = reply.send(Err(failure.clone()));
         }
     }
+    drop(cmd_rx);
+    tracing::debug!(
+        peer = %peer_id.short(),
+        session = ?established,
+        session_id = session_id.map(SessionId::as_u64),
+        reason = reason.as_str(),
+        table_cleanup_complete,
+        channel_cleanup_complete,
+        "paired session closed"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1953,16 +2313,28 @@ impl std::fmt::Display for DialError {
     }
 }
 
+/// Dial a peer and return the original low-level command sender.
+///
+/// Use [`dial_session_by_id`] to retain terminal error mapping after the network task finishes.
+pub async fn dial_peer_by_id(
+    daemon: &Arc<Daemon>,
+    peer_id: &DeviceId,
+) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
+    dial_session_by_id(daemon, peer_id)
+        .await
+        .map(|request| request.sender())
+}
+
 /// Dial a specific paired peer by Device ID.
 ///
 /// Checks that the peer is in the trust store, resolves an address from the
 /// discovery cache and the hint store, opens a connection, runs the TLS
 /// handshake with the target policy, inserts the session into the table, and
 /// spawns the shared session task.
-pub async fn dial_peer_by_id(
+pub async fn dial_session_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
-) -> Result<tokio::sync::mpsc::Sender<SessionCmd>, DialError> {
+) -> Result<SessionRequest, DialError> {
     // The peer must be paired. The TLS policy pins its key.
     {
         let ts = daemon
@@ -2070,7 +2442,7 @@ pub async fn dial_peer_by_id(
     // The listener checks our key after we finished our own handshake.
     // This call therefore returns before the listener decides. The session
     // task classifies the refusal on the first read or write.
-    let (stream, _outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Paired)
+    let (stream, outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Paired)
         .await
         .map_err(dial_secure_error)?;
 
@@ -2084,13 +2456,6 @@ pub async fn dial_peer_by_id(
     {
         session.set_connected_via(profile.clone(), addr.clone(), port);
     }
-    let established = session.established_at();
-
-    // Update the trust store last-seen time.
-    if let Ok(mut ts) = daemon.trust_store().lock() {
-        ts.touch(peer_id);
-    }
-
     // Record the address hint for overlay paths (M2). Clone data
     // out of the lock and run the I/O on a blocking thread.
     if let Some(ref profile) = connected_profile
@@ -2124,70 +2489,20 @@ pub async fn dial_peer_by_id(
         }
     }
 
-    // Insert into the session table. The tie-break rule handles
-    // simultaneous connects.
-    let evicted = {
-        let mut st = daemon
-            .sessions()
-            .lock()
-            .map_err(|_| DialError::LockPoisoned)?;
-        st.insert(session)
-    };
+    daemon
+        .admit_session(stream, outcome, session)
+        .await
+        .map_err(admission_error_to_dial)
+}
 
-    // When the tie-break evicts the session we just inserted, the dial
-    // lost. Check whether the table entry is ours.
-    {
-        let st = daemon
-            .sessions()
-            .lock()
-            .map_err(|_| DialError::LockPoisoned)?;
-        match st.get(peer_id) {
-            Some(s) if s.established_at() == established => {} // We won.
-            _ => {
-                // The tie-break kept the inbound session. Return the
-                // existing command channel, or an error when none exists.
-                drop(evicted);
-                drop(st);
-                let ch = daemon
-                    .session_channels()
-                    .lock()
-                    .map_err(|_| DialError::LockPoisoned)?;
-                return ch.get(peer_id).cloned().ok_or(DialError::NoAddress);
-            }
-        }
+/// Keep admission failures within the existing dial and IPC error categories.
+pub(crate) fn admission_error_to_dial(error: AdmissionError) -> DialError {
+    match error {
+        AdmissionError::TrustChanged => DialError::NotPaired,
+        AdmissionError::PeerMismatch => DialError::PeerBindingMismatch,
+        AdmissionError::LockPoisoned => DialError::LockPoisoned,
+        other => DialError::ConnectFailed(other.to_string()),
     }
-
-    // Create the command channel and register it.
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
-    {
-        let mut ch = daemon
-            .session_channels()
-            .lock()
-            .map_err(|_| DialError::LockPoisoned)?;
-        ch.insert(peer_id.clone(), cmd_tx.clone());
-    }
-
-    // Spawn the shared session task.
-    let task_peer = peer_id.clone();
-    let task_sessions = Arc::clone(daemon.sessions());
-    let task_channels = Arc::clone(daemon.session_channels());
-    tokio::spawn(async move {
-        run_session(
-            stream,
-            task_peer,
-            established,
-            task_sessions,
-            task_channels,
-            cmd_rx,
-        )
-        .await;
-    });
-
-    // Drop the evicted session (if any). Its old task will notice that
-    // its entry is gone from the table and exit.
-    drop(evicted);
-
-    Ok(cmd_tx)
 }
 
 /// Map a channel error of the dial to the error that the user reads.

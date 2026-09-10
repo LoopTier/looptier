@@ -6,10 +6,12 @@
 mod common;
 
 use common::{Party, accept_as, accept_as_refusing_late, dial_as, seed_trust, set_reset_on_close};
-use lptr_daemon::{SessionCmd, run_session, run_session_with_policy};
+use lptr_daemon::{
+    AdmissionError, Daemon, SessionCmd, SessionRequest, run_session, run_session_with_policy,
+};
 use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
-use lptr_secure::session::{Session, SessionTable, write_frame};
+use lptr_secure::session::{Session, SessionId, SessionTable, write_frame};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,6 +91,7 @@ async fn outbound_ping_measures_four_rtts() {
     let init_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    let session_id_init = link.dial_session.id();
     let established_init = link.dial_session.established_at();
     init_sessions.lock().unwrap().insert(link.dial_session);
 
@@ -106,7 +109,7 @@ async fn outbound_ping_measures_four_rtts() {
         run_session(
             link.dial_stream,
             task_peer,
-            established_init,
+            (session_id_init, established_init),
             task_sessions,
             task_channels,
             cmd_rx,
@@ -119,6 +122,7 @@ async fn outbound_ping_measures_four_rtts() {
     let resp_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    let session_id_resp = link.listen_session.id();
     let established_resp = link.listen_session.established_at();
     resp_sessions.lock().unwrap().insert(link.listen_session);
 
@@ -135,7 +139,7 @@ async fn outbound_ping_measures_four_rtts() {
         run_session(
             link.listen_stream,
             resp_task_peer,
-            established_resp,
+            (session_id_resp, established_resp),
             resp_task_sessions,
             resp_task_channels,
             resp_cmd_rx,
@@ -773,6 +777,7 @@ async fn two_paths_requests_at_once_both_name_the_peer() {
 
     let (peer_io, our_io) = duplex(DUPLEX_SIZE);
     let session = Session::new(peer_id.clone(), SessionMode::Paired, true);
+    let session_id = session.id();
     let established = session.established_at();
     daemon.sessions().lock().unwrap().insert(session);
 
@@ -791,7 +796,7 @@ async fn two_paths_requests_at_once_both_name_the_peer() {
         run_session(
             stream,
             task_peer,
-            established,
+            (session_id, established),
             Arc::clone(task_daemon.sessions()),
             Arc::clone(task_daemon.session_channels()),
             cmd_rx,
@@ -962,6 +967,7 @@ async fn ping_without_pong_times_out() {
     let init_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    let session_id_init = link.dial_session.id();
     let established_init = link.dial_session.established_at();
     init_sessions.lock().unwrap().insert(link.dial_session);
 
@@ -978,7 +984,7 @@ async fn ping_without_pong_times_out() {
         run_session(
             link.dial_stream,
             task_peer,
-            established_init,
+            (session_id_init, established_init),
             task_sessions,
             task_channels,
             cmd_rx,
@@ -1135,6 +1141,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
     let (peer_stream, our_stream) = link_daemon_with_peer(&daemon, &peer).await;
 
     let session = Session::new(id_b.clone(), SessionMode::Paired, false);
+    let session_id = session.id();
     let established = session.established_at();
     daemon.sessions().lock().unwrap().insert(session);
 
@@ -1151,7 +1158,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
         run_session(
             our_stream,
             id_b2,
-            established,
+            (session_id, established),
             Arc::clone(d2.sessions()),
             Arc::clone(d2.session_channels()),
             cmd_rx,
@@ -1379,6 +1386,7 @@ async fn paired_session_violation_tears_down_session_and_connection() {
     let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
+    let session_id = link.dial_session.id();
     let established = link.dial_session.established_at();
     sessions.lock().unwrap().insert(link.dial_session);
 
@@ -1392,7 +1400,7 @@ async fn paired_session_violation_tears_down_session_and_connection() {
         run_session(
             link.dial_stream,
             task_peer,
-            established,
+            (session_id, established),
             task_sessions,
             task_channels,
             cmd_rx,
@@ -1476,6 +1484,7 @@ async fn split_read_link_with_policy(policy: lptr_secure::KeyUpdatePolicy) -> Sp
     let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
     let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let session_id = link.dial_session.id();
     let established = link.dial_session.established_at();
     sessions.lock().unwrap().insert(link.dial_session);
 
@@ -1489,7 +1498,7 @@ async fn split_read_link_with_policy(policy: lptr_secure::KeyUpdatePolicy) -> Sp
         run_session_with_policy(
             link.dial_stream,
             id_b,
-            established,
+            (session_id, established),
             sessions,
             channels,
             cmd_rx,
@@ -1645,6 +1654,7 @@ async fn a_failed_key_update_ends_the_session() {
     let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let session = Session::new(id_b.clone(), SessionMode::Paired, true);
+    let session_id = session.id();
     let established = session.established_at();
     sessions.lock().unwrap().insert(session);
 
@@ -1661,7 +1671,7 @@ async fn a_failed_key_update_ends_the_session() {
         run_session(
             stream,
             task_peer,
-            established,
+            (session_id, established),
             task_sessions,
             task_channels,
             cmd_rx,
@@ -1820,6 +1830,7 @@ where
         + 'static,
 {
     let session = Session::new(peer.clone(), SessionMode::Paired, is_initiator);
+    let session_id = session.id();
     let established = session.established_at();
     sessions.lock().unwrap().insert(session);
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
@@ -1835,7 +1846,7 @@ where
                 run_session_with_policy(
                     stream,
                     peer,
-                    established,
+                    (session_id, established),
                     task_sessions,
                     task_channels,
                     cmd_rx,
@@ -1847,7 +1858,7 @@ where
                 run_session(
                     stream,
                     peer,
-                    established,
+                    (session_id, established),
                     task_sessions,
                     task_channels,
                     cmd_rx,
@@ -2076,17 +2087,64 @@ async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
 /// The debug line of one key update.
 const UPDATE_LINE: &str = "key update sent";
 
-/// The captured lines of one case.
-type Lines = Arc<Mutex<Vec<String>>>;
+/// One value visited through its actual tracing type.
+#[derive(Clone, Debug, PartialEq)]
+enum CapturedValue {
+    Debug(String),
+    F64(f64),
+    I64(i64),
+    U64(u64),
+    I128(i128),
+    U128(u128),
+    Bool(bool),
+    Str(String),
+    Bytes(Vec<u8>),
+    Error(String),
+}
 
-/// A subscriber that keeps the text of every event.
+/// One event with its declared schema, visited values, and formatted line.
+#[derive(Clone, Debug)]
+struct CapturedEvent {
+    declared_fields: Vec<String>,
+    values: Vec<(String, CapturedValue)>,
+    line: String,
+}
+
+/// The captured lines and typed events of one case.
+#[derive(Clone, Default)]
+struct Capture {
+    lines: Arc<Mutex<Vec<String>>>,
+    events: Arc<Mutex<Vec<CapturedEvent>>>,
+}
+
+impl Capture {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Vec<String>>> {
+        self.lines.lock()
+    }
+
+    fn push(&self, event: CapturedEvent) {
+        let Ok(mut events) = self.events.lock() else {
+            return;
+        };
+        let Ok(mut lines) = self.lines.lock() else {
+            return;
+        };
+        events.push(event.clone());
+        lines.push(event.line);
+    }
+}
+
+/// A subscriber that keeps the text and typed fields of every event.
 ///
 /// The case reads the debug line of the key update. The line comes from
 /// the session task, which runs on the thread of the case.
 struct CaptureSubscriber {
-    /// One line per event: the level and the fields.
-    lines: Lines,
+    capture: Capture,
+    observer: Option<EventObserver>,
 }
+
+/// Observe a production event without replacing the production action.
+type EventObserver = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// A field visitor that writes one event into one line.
 struct LineVisitor(String);
@@ -2094,6 +2152,62 @@ struct LineVisitor(String);
 impl tracing::field::Visit for LineVisitor {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         self.0.push_str(&format!("{}={value:?} ", field.name()));
+    }
+}
+
+/// A field visitor that retains the method used to record each value.
+#[derive(Default)]
+struct ValueVisitor(Vec<(String, CapturedValue)>);
+
+impl ValueVisitor {
+    fn push(&mut self, field: &tracing::field::Field, value: CapturedValue) {
+        self.0.push((field.name().to_string(), value));
+    }
+}
+
+impl tracing::field::Visit for ValueVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.push(field, CapturedValue::Debug(format!("{value:?}")));
+    }
+
+    fn record_f64(&mut self, field: &tracing::field::Field, value: f64) {
+        self.push(field, CapturedValue::F64(value));
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.push(field, CapturedValue::I64(value));
+    }
+
+    fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+        self.push(field, CapturedValue::U64(value));
+    }
+
+    fn record_i128(&mut self, field: &tracing::field::Field, value: i128) {
+        self.push(field, CapturedValue::I128(value));
+    }
+
+    fn record_u128(&mut self, field: &tracing::field::Field, value: u128) {
+        self.push(field, CapturedValue::U128(value));
+    }
+
+    fn record_bool(&mut self, field: &tracing::field::Field, value: bool) {
+        self.push(field, CapturedValue::Bool(value));
+    }
+
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.push(field, CapturedValue::Str(value.to_string()));
+    }
+
+    fn record_bytes(&mut self, field: &tracing::field::Field, value: &[u8]) {
+        self.push(field, CapturedValue::Bytes(value.to_vec()));
+    }
+
+    fn record_error(
+        &mut self,
+        field: &tracing::field::Field,
+        value: &(dyn std::error::Error + 'static),
+    ) {
+        self.push(field, CapturedValue::Error(value.to_string()));
     }
 }
 
@@ -2111,11 +2225,24 @@ impl tracing::Subscriber for CaptureSubscriber {
     fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
 
     fn event(&self, event: &tracing::Event<'_>) {
-        let mut visitor = LineVisitor(format!("{} ", event.metadata().level()));
-        event.record(&mut visitor);
-        if let Ok(mut lines) = self.lines.lock() {
-            lines.push(visitor.0);
+        let mut line = LineVisitor(format!("{} ", event.metadata().level()));
+        event.record(&mut line);
+        let mut values = ValueVisitor::default();
+        event.record(&mut values);
+        let declared_fields = event
+            .metadata()
+            .fields()
+            .iter()
+            .map(|field| field.name().to_string())
+            .collect();
+        if let Some(observer) = &self.observer {
+            observer(&line.0);
         }
+        self.capture.push(CapturedEvent {
+            declared_fields,
+            values: values.0,
+            line: line.0,
+        });
     }
 
     fn enter(&self, _span: &tracing::span::Id) {}
@@ -2124,8 +2251,8 @@ impl tracing::Subscriber for CaptureSubscriber {
 }
 
 /// Count the captured lines that hold the given text.
-fn count_lines(lines: &Lines, needle: &str) -> usize {
-    lines
+fn count_lines(capture: &Capture, needle: &str) -> usize {
+    capture
         .lock()
         .expect("the capture lock must hold")
         .iter()
@@ -2174,9 +2301,10 @@ async fn answer_the_ping(link: &mut SplitReadLink) {
 /// probe. The trigger then stays unarmed and the case goes RED again.
 #[tokio::test(start_paused = true)]
 async fn the_session_task_updates_the_keys_on_the_timer() {
-    let store: Lines = Arc::new(Mutex::new(Vec::new()));
+    let store = Capture::default();
     let guard = tracing::subscriber::set_default(CaptureSubscriber {
-        lines: Arc::clone(&store),
+        capture: store.clone(),
+        observer: None,
     });
 
     let mut link = split_read_link().await;
@@ -2251,12 +2379,31 @@ fn volume_policy(trigger: usize) -> lptr_secure::KeyUpdatePolicy {
 }
 
 /// Start a log capture for one case and return the store and its guard.
-fn capture() -> (Lines, tracing::subscriber::DefaultGuard) {
-    let store: Lines = Arc::new(Mutex::new(Vec::new()));
+fn capture() -> (Capture, tracing::subscriber::DefaultGuard) {
+    let capture = Capture::default();
     let guard = tracing::subscriber::set_default(CaptureSubscriber {
-        lines: Arc::clone(&store),
+        capture: capture.clone(),
+        observer: None,
     });
-    (store, guard)
+    (capture, guard)
+}
+
+/// Captured events shared by multi-thread tests in one test process.
+static GLOBAL_CAPTURE: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+
+/// Capture events from every worker of one multi-thread test process.
+fn capture_across_threads() -> Capture {
+    GLOBAL_CAPTURE
+        .get_or_init(|| {
+            let capture = Capture::default();
+            tracing::subscriber::set_global_default(CaptureSubscriber {
+                capture: capture.clone(),
+                observer: None,
+            })
+            .expect("the test process must have no global tracing subscriber");
+            capture
+        })
+        .clone()
 }
 
 /// The probe arm of the session task counts the length prefix.
@@ -2380,4 +2527,3816 @@ async fn the_answer_write_counts_the_frame_prefix() {
         "the wire count of ten answers must fire the trigger once"
     );
     drop(guard);
+}
+
+// ---------------------------------------------------------------------------
+// Session closure releases the transport before its close record
+// ---------------------------------------------------------------------------
+
+/// The fault that the adapter applies below the real TLS stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum CloseFault {
+    None,
+    ReadReset,
+    WriteFailed,
+    WritePending,
+    FlushPending,
+    KeyUpdateFlushPending,
+    FlushFailed,
+}
+
+/// The adapter state stays readable after the TLS stream drops.
+#[derive(Default)]
+struct CloseIoState {
+    id: Mutex<Option<SessionId>>,
+    track_reads: AtomicBool,
+    read_pending: tokio::sync::Notify,
+    established: Mutex<Option<std::time::Instant>>,
+    fault: AtomicUsize,
+    pending: tokio::sync::Notify,
+    dropped: AtomicBool,
+    written: AtomicUsize,
+}
+
+impl CloseIoState {
+    fn set(&self, fault: CloseFault) {
+        self.fault.store(fault as usize, Ordering::SeqCst);
+    }
+
+    fn is(&self, fault: CloseFault) -> bool {
+        self.fault.load(Ordering::SeqCst) == fault as usize
+    }
+
+    fn written(&self) -> usize {
+        self.written.load(Ordering::SeqCst)
+    }
+}
+
+/// A transport adapter under TLS, with an observable release of its real stream.
+struct CloseIo {
+    inner: Option<tokio::io::DuplexStream>,
+    state: Arc<CloseIoState>,
+}
+
+impl Drop for CloseIo {
+    fn drop(&mut self) {
+        drop(self.inner.take());
+        self.state.dropped.store(true, Ordering::SeqCst);
+        tracing::debug!(session = ?*self.state.established.lock().unwrap(),
+            session_id = self.state.id.lock().unwrap().map(SessionId::as_u64), "test transport released");
+    }
+}
+
+impl tokio::io::AsyncRead for CloseIo {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.is(CloseFault::ReadReset) {
+            return std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()));
+        }
+        let result = std::pin::Pin::new(this.inner.as_mut().unwrap()).poll_read(cx, buf);
+        if result.is_pending() && this.state.track_reads.load(Ordering::SeqCst) {
+            this.state.read_pending.notify_one();
+        }
+        result
+    }
+}
+
+/// Error text must not enter the close record.
+const PRIVATE_IO_DETAIL: &str = "private transport error detail";
+
+impl tokio::io::AsyncWrite for CloseIo {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if this.state.is(CloseFault::WriteFailed) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                PRIVATE_IO_DETAIL,
+            )));
+        }
+        if this.state.is(CloseFault::WritePending) {
+            this.state.pending.notify_one();
+            return std::task::Poll::Pending;
+        }
+        match std::pin::Pin::new(this.inner.as_mut().unwrap()).poll_write(cx, buf) {
+            std::task::Poll::Ready(Ok(written)) => {
+                this.state.written.fetch_add(written, Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(written))
+            }
+            result => result,
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        if this.state.is(CloseFault::FlushFailed) {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                PRIVATE_IO_DETAIL,
+            )));
+        }
+        if this.state.is(CloseFault::FlushPending)
+            || this.state.is(CloseFault::KeyUpdateFlushPending)
+        {
+            this.state.pending.notify_one();
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(this.inner.as_mut().unwrap()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(self.get_mut().inner.as_mut().unwrap()).poll_shutdown(cx)
+    }
+}
+
+/// Complete a real handshake without any listener or discovery service.
+async fn close_link(
+    dialer: &Party,
+    listener: &Party,
+    state: &Arc<CloseIoState>,
+) -> (
+    client::TlsStream<tokio::io::DuplexStream>,
+    server::TlsStream<CloseIo>,
+) {
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let observed = CloseIo {
+        inner: Some(server_io),
+        state: Arc::clone(state),
+    };
+    let (dialed, accepted) = tokio::join!(
+        dial_as(client_io, dialer, listener.device_id()),
+        accept_as(observed, listener, vec![dialer.spki.clone()], false),
+    );
+    (dialed.unwrap().0, accepted.unwrap().0)
+}
+
+/// One running task, with the same table and channel registration as its callers.
+struct CloseTask {
+    id: SessionId,
+    established: std::time::Instant,
+    cmd_tx: tokio::sync::mpsc::Sender<SessionCmd>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+fn start_close_task(
+    stream: server::TlsStream<CloseIo>,
+    peer: &DeviceId,
+    sessions: &Arc<Mutex<SessionTable>>,
+    channels: &Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
+) -> CloseTask {
+    let session = Session::new(peer.clone(), SessionMode::Paired, false);
+    let id = session.id();
+    let established = session.established_at();
+    *stream.get_ref().0.state.id.lock().unwrap() = Some(id);
+    *stream.get_ref().0.state.established.lock().unwrap() = Some(established);
+    sessions.lock().unwrap().insert(session);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+    channels
+        .lock()
+        .unwrap()
+        .insert(peer.clone(), cmd_tx.clone());
+    let task = tokio::spawn(run_session(
+        stream,
+        peer.clone(),
+        (id, established),
+        Arc::clone(sessions),
+        Arc::clone(channels),
+        cmd_rx,
+    ));
+    CloseTask {
+        id,
+        established,
+        cmd_tx,
+        task,
+    }
+}
+
+/// The completion barrier is the actual task join, not a map entry or a log line.
+async fn join_close_task(task: tokio::task::JoinHandle<()>, state: &CloseIoState) {
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("the old session task must complete with the peer transport retained")
+        .expect("the old session task must not panic");
+    assert!(
+        state.dropped.load(Ordering::SeqCst),
+        "the task must release its real transport"
+    );
+}
+
+/// Check the close schema, reason, and order against the real transport release.
+fn assert_close_record(
+    capture: &Capture,
+    established: std::time::Instant,
+    peer: &DeviceId,
+    session_id: Option<SessionId>,
+    reason: &str,
+) {
+    let expected_session = format!("{established:?}");
+    let mut expected_values = vec![
+        (
+            "message".to_string(),
+            CapturedValue::Debug("paired session closed".to_string()),
+        ),
+        ("peer".to_string(), CapturedValue::Debug(peer.short())),
+        (
+            "session".to_string(),
+            CapturedValue::Debug(expected_session.clone()),
+        ),
+        ("reason".to_string(), CapturedValue::Str(reason.to_string())),
+        (
+            "table_cleanup_complete".to_string(),
+            CapturedValue::Bool(true),
+        ),
+        (
+            "channel_cleanup_complete".to_string(),
+            CapturedValue::Bool(true),
+        ),
+    ];
+    if let Some(id) = session_id {
+        expected_values.push(("session_id".to_string(), CapturedValue::U64(id.as_u64())));
+    }
+    expected_values.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let events = capture.events.lock().unwrap();
+    let closes: Vec<_> = events
+        .iter()
+        .filter(|event| {
+            event.values.iter().any(|(field, value)| {
+                field == "message"
+                    && value == &CapturedValue::Debug("paired session closed".to_string())
+            }) && event.values.iter().any(|(field, value)| {
+                field == "session" && value == &CapturedValue::Debug(expected_session.clone())
+            }) && session_id.is_none_or(|id| {
+                event.values.iter().any(|(field, value)| {
+                    field == "session_id" && value == &CapturedValue::U64(id.as_u64())
+                })
+            })
+        })
+        .collect();
+    assert_eq!(
+        closes.len(),
+        1,
+        "one typed close record must name this session: {events:?}"
+    );
+    let event = closes[0];
+    let mut declared_fields = event.declared_fields.clone();
+    declared_fields.sort();
+    let mut expected_fields = vec![
+        "channel_cleanup_complete".to_string(),
+        "message".to_string(),
+        "peer".to_string(),
+        "reason".to_string(),
+        "session".to_string(),
+        "session_id".to_string(),
+        "table_cleanup_complete".to_string(),
+    ];
+    expected_fields.sort();
+    assert_eq!(
+        declared_fields, expected_fields,
+        "the close event must declare only the approved fields: {event:?}"
+    );
+    let mut actual_values = event.values.clone();
+    actual_values.sort_by(|left, right| left.0.cmp(&right.0));
+    assert_eq!(
+        actual_values, expected_values,
+        "the close event must keep the approved typed values: {event:?}"
+    );
+    drop(events);
+
+    let lines = capture.lock().unwrap();
+    let closes: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| {
+            line.contains("paired session closed")
+                && line.contains(&expected_session)
+                && session_id.is_none_or(|id| has_session_field(line, "session_id", id))
+        })
+        .collect();
+    assert_eq!(
+        closes.len(),
+        1,
+        "one close record must name this session: {lines:?}"
+    );
+    let (close_at, line) = closes[0];
+    assert!(
+        line.contains(&format!("reason=\"{reason}\"")),
+        "the close must retain its actual reason: {line}"
+    );
+    assert!(
+        line.contains(&peer.short()),
+        "the close must name the non-secret peer identifier"
+    );
+    let release_at = lines
+        .iter()
+        .position(|line| {
+            line.contains("test transport released")
+                && line.contains(&expected_session)
+                && session_id.is_none_or(|id| has_session_field(line, "session_id", id))
+        })
+        .expect("the real transport release must be observed");
+    assert!(
+        release_at < close_at,
+        "transport release must precede the close record"
+    );
+    assert!(
+        line.contains("table_cleanup_complete=true"),
+        "the close must follow table cleanup"
+    );
+    assert!(
+        line.contains("channel_cleanup_complete=true"),
+        "the close must follow channel cleanup"
+    );
+    assert!(
+        !line.contains(PRIVATE_IO_DETAIL),
+        "the close must not format the transport error"
+    );
+}
+
+/// Drive a frame through the real task, then verify the peer's PONG token.
+async fn close_round_trip<S>(peer: &mut S, mux: &mut Session)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let ping = mux.mux_mut().build_ping(PEER_PING_TOKEN).unwrap();
+    write_frame(peer, &ping).await.unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        lptr_secure::session::read_frame(peer),
+    )
+    .await
+    .expect("the live task must answer the peer")
+    .unwrap();
+    let event = mux.mux_mut().process_frame(&frame).unwrap();
+    assert!(
+        matches!(event, Some(lptr_secure::mux::MuxEvent::Pong(ref result)) if result.token == PEER_PING_TOKEN)
+    );
+}
+
+/// The action that ends a paired session.
+enum CloseAction {
+    Eof,
+    ReadFailure,
+    Probe,
+    PeerPing,
+    ProtocolViolation,
+    EmptyFrame,
+    CommandChannelClosed,
+}
+
+/// Exercise ordinary exits with real TLS and an independently retained peer.
+async fn close_on_fault(fault: CloseFault, reason: &str, action: CloseAction) {
+    let (lines, _guard) = capture();
+    let dialer = Party::new();
+    let listener = Party::new();
+    let peer_id = dialer.device_id();
+    let state = Arc::new(CloseIoState::default());
+    let (mut peer, stream) = close_link(&dialer, &listener, &state).await;
+    let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
+    let channels = Arc::new(Mutex::new(HashMap::new()));
+    state.set(fault);
+    let running = start_close_task(stream, &peer_id, &sessions, &channels);
+    let established = running.established;
+    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+
+    match action {
+        CloseAction::CommandChannelClosed => {
+            // A round trip proves that the task captured its channel before its senders drop.
+            close_round_trip(&mut peer, &mut mux).await;
+            channels.lock().unwrap().remove(&peer_id);
+            drop(running.cmd_tx);
+        }
+        CloseAction::ProtocolViolation => {
+            let mut violation = [0u8; lptr_proto::INNER_HEADER_LEN];
+            violation[0] = 0x06;
+            write_frame(&mut peer, &violation).await.unwrap();
+        }
+        CloseAction::EmptyFrame => {
+            peer.write_all(&[0, 0]).await.unwrap();
+            peer.flush().await.unwrap();
+        }
+        CloseAction::PeerPing => {
+            let ping = mux.mux_mut().build_ping(PEER_PING_TOKEN).unwrap();
+            write_frame(&mut peer, &ping).await.unwrap();
+        }
+        CloseAction::Probe => {
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            running
+                .cmd_tx
+                .send(SessionCmd::PingProbe { reply })
+                .await
+                .unwrap();
+        }
+        CloseAction::Eof => peer.shutdown().await.unwrap(),
+        CloseAction::ReadFailure => {}
+    }
+    join_close_task(running.task, &state).await;
+    assert!(
+        sessions.lock().unwrap().get(&peer_id).is_none(),
+        "closure must remove the matching session"
+    );
+    assert!(
+        !channels.lock().unwrap().contains_key(&peer_id),
+        "closure must remove the matching channel"
+    );
+    assert_close_record(&lines, established, &peer_id, Some(running.id), reason);
+}
+
+#[tokio::test]
+async fn session_close_read_eof_releases_tls_before_reporting() {
+    close_on_fault(CloseFault::None, "read_eof", CloseAction::Eof).await;
+}
+
+#[tokio::test]
+async fn session_close_read_reset_releases_tls_before_reporting() {
+    close_on_fault(
+        CloseFault::ReadReset,
+        "read_reset",
+        CloseAction::ReadFailure,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_close_probe_write_failure_releases_tls_before_reporting() {
+    close_on_fault(CloseFault::WriteFailed, "write_failed", CloseAction::Probe).await;
+}
+
+#[tokio::test]
+async fn session_close_pong_write_failure_releases_tls_before_reporting() {
+    close_on_fault(
+        CloseFault::WriteFailed,
+        "write_failed",
+        CloseAction::PeerPing,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_close_flush_failure_releases_tls_before_reporting() {
+    close_on_fault(CloseFault::FlushFailed, "write_failed", CloseAction::Probe).await;
+}
+
+#[tokio::test]
+async fn session_close_protocol_failure_releases_tls_before_reporting() {
+    close_on_fault(
+        CloseFault::None,
+        "protocol_violation",
+        CloseAction::ProtocolViolation,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_close_empty_frame_releases_tls_before_reporting() {
+    close_on_fault(
+        CloseFault::None,
+        "protocol_violation",
+        CloseAction::EmptyFrame,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn session_close_command_channel_releases_tls_before_reporting() {
+    close_on_fault(
+        CloseFault::None,
+        "command_channel_closed",
+        CloseAction::CommandChannelClosed,
+    )
+    .await;
+}
+
+/// Replacement must cancel the whole old loop, including a pending write or flush.
+async fn close_on_replacement(fault: CloseFault) {
+    let (lines, _guard) = capture();
+    let dialer = Party::new();
+    let listener = Party::new();
+    let peer_id = dialer.device_id();
+    let state = Arc::new(CloseIoState::default());
+    let (mut old_peer, stream) = close_link(&dialer, &listener, &state).await;
+    let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
+    let channels = Arc::new(Mutex::new(HashMap::new()));
+    let old = start_close_task(stream, &peer_id, &sessions, &channels);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    close_round_trip(&mut old_peer, &mut mux).await;
+    state.set(fault);
+    if fault != CloseFault::None {
+        if fault == CloseFault::KeyUpdateFlushPending {
+            tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+        } else {
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            old.cmd_tx
+                .send(SessionCmd::PingProbe { reply })
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), state.pending.notified())
+            .await
+            .expect("the actual transport write or flush must reach Pending");
+    }
+    assert!(
+        !old.task.is_finished(),
+        "the retained old transport must keep the task alive before replacement"
+    );
+    assert!(!state.dropped.load(Ordering::SeqCst));
+    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+
+    // Keep the transport, command sender, and evicted metadata alive during the join.
+    let new_state = Arc::new(CloseIoState::default());
+    let (mut new_peer, new_stream) = close_link(&dialer, &listener, &new_state).await;
+    assert_eq!(
+        count_lines(&lines, "paired session closed"),
+        0,
+        "the new handshake alone must not claim closure of the retained old transport"
+    );
+    let new_session = Session::new(peer_id.clone(), SessionMode::Paired, false);
+    let new_session_id = new_session.id();
+    let new_established = new_session.established_at();
+    *new_state.id.lock().unwrap() = Some(new_session_id);
+    *new_state.established.lock().unwrap() = Some(new_established);
+    let evicted = sessions.lock().unwrap().insert(new_session).unwrap();
+    assert_eq!(evicted.established_at(), old.established);
+    let (new_tx, new_rx) = tokio::sync::mpsc::channel(16);
+    channels
+        .lock()
+        .unwrap()
+        .insert(peer_id.clone(), new_tx.clone());
+    let new_task = tokio::spawn(run_session(
+        new_stream,
+        peer_id.clone(),
+        (new_session_id, new_established),
+        Arc::clone(&sessions),
+        Arc::clone(&channels),
+        new_rx,
+    ));
+    join_close_task(old.task, &state).await;
+    assert!(
+        old.cmd_tx.is_closed(),
+        "the old task must release its command receiver"
+    );
+    assert_close_record(
+        &lines,
+        old.established,
+        &peer_id,
+        Some(old.id),
+        "session_replaced",
+    );
+    assert_eq!(
+        sessions
+            .lock()
+            .unwrap()
+            .get(&peer_id)
+            .unwrap()
+            .established_at(),
+        new_established
+    );
+    assert!(
+        channels
+            .lock()
+            .unwrap()
+            .get(&peer_id)
+            .unwrap()
+            .same_channel(&new_tx)
+    );
+    assert!(!new_state.dropped.load(Ordering::SeqCst));
+    let mut new_mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    close_round_trip(&mut new_peer, &mut new_mux).await;
+    new_peer.shutdown().await.unwrap();
+    join_close_task(new_task, &new_state).await;
+    assert!(sessions.lock().unwrap().is_empty());
+    assert!(channels.lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        new_established,
+        &peer_id,
+        Some(new_session_id),
+        "read_eof",
+    );
+    drop((evicted, old_peer));
+}
+
+#[tokio::test]
+async fn session_close_replacement_cancels_a_retained_transport() {
+    close_on_replacement(CloseFault::None).await;
+}
+
+#[tokio::test]
+async fn session_close_replacement_cancels_a_pending_write() {
+    close_on_replacement(CloseFault::WritePending).await;
+}
+
+#[tokio::test]
+async fn session_close_replacement_cancels_a_pending_flush() {
+    close_on_replacement(CloseFault::FlushPending).await;
+}
+
+/// Removal must wake a task even when its caller retains the metadata and command sender.
+#[tokio::test]
+async fn session_close_removal_cancels_a_pending_write_and_cleans_its_channel() {
+    let (lines, _guard) = capture();
+    let dialer = Party::new();
+    let listener = Party::new();
+    let peer_id = dialer.device_id();
+    let state = Arc::new(CloseIoState::default());
+    let (mut peer, stream) = close_link(&dialer, &listener, &state).await;
+    let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
+    let channels = Arc::new(Mutex::new(HashMap::new()));
+    let running = start_close_task(stream, &peer_id, &sessions, &channels);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    close_round_trip(&mut peer, &mut mux).await;
+    state.set(CloseFault::WritePending);
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    running
+        .cmd_tx
+        .send(SessionCmd::PingProbe { reply })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), state.pending.notified())
+        .await
+        .unwrap();
+    let removed = sessions.lock().unwrap().remove(&peer_id).unwrap();
+    assert_eq!(removed.established_at(), running.established);
+    // This task did not yield after invalidation. Removal alone proves no transport release.
+    assert!(!state.dropped.load(Ordering::SeqCst));
+    assert!(!running.task.is_finished());
+    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    join_close_task(running.task, &state).await;
+    assert!(
+        reply_rx.await.is_err(),
+        "cancellation must release the pending probe reply"
+    );
+    assert!(running.cmd_tx.is_closed());
+    assert!(sessions.lock().unwrap().is_empty());
+    assert!(
+        channels.lock().unwrap().is_empty(),
+        "cleanup must remove its channel after external table removal"
+    );
+    assert_close_record(
+        &lines,
+        running.established,
+        &peer_id,
+        Some(running.id),
+        "session_removed",
+    );
+    drop((peer, removed));
+}
+
+/// A failed key update flush must use the same cleanup and close record.
+#[tokio::test(start_paused = true)]
+async fn session_close_key_update_failure_releases_tls_before_reporting() {
+    let (lines, _guard) = capture();
+    let dialer = Party::new();
+    let listener = Party::new();
+    let peer_id = dialer.device_id();
+    let state = Arc::new(CloseIoState::default());
+    let (mut peer, stream) = close_link(&dialer, &listener, &state).await;
+    let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
+    let channels = Arc::new(Mutex::new(HashMap::new()));
+    let running = start_close_task(stream, &peer_id, &sessions, &channels);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    close_round_trip(&mut peer, &mut mux).await;
+    state.set(CloseFault::FlushFailed);
+    tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+    join_close_task(running.task, &state).await;
+    assert!(sessions.lock().unwrap().is_empty());
+    assert!(channels.lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        running.established,
+        &peer_id,
+        Some(running.id),
+        "key_update_failed",
+    );
+}
+
+/// The early dial failure keeps its late reply behavior without retaining TLS.
+#[tokio::test]
+async fn session_close_dial_failure_releases_tls_before_a_late_probe() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let candidate = h.outgoing().await;
+    let established = candidate.session.established_at();
+    let mut live = h.admit(candidate).await;
+    let retained = live.request.clone();
+    live.peer.shutdown().await.unwrap();
+    wait_task(&live.request).await;
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "read_eof",
+    );
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    retained.try_send(SessionCmd::PingProbe { reply }).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(lptr_daemon::ProbeFailure::DialFailed { .. })),
+        "a late probe must receive the original dial failure after actual task completion"
+    );
+    assert!(retained.task_is_finished());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "read_eof",
+    );
+}
+
+/// Table invalidation also cancels the pending flush of a timer-driven key update.
+#[tokio::test(start_paused = true)]
+async fn session_close_replacement_cancels_a_pending_key_update_flush() {
+    close_on_replacement(CloseFault::KeyUpdateFlushPending).await;
+}
+
+/// Peer removal retires a retained managed request before its task completes.
+#[tokio::test]
+async fn point_remove_closes_a_retained_managed_request_before_task_completion() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let mut live = h.admit(h.incoming().await).await;
+    close_round_trip(&mut live.peer, &mut live.peer_mux).await;
+    let established = live.state.established.lock().unwrap().unwrap();
+    let hold = live.request.hold_completion_for_test().unwrap();
+    let retained = live.request.clone();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.peer.device_id().short(),
+    })
+    .unwrap();
+
+    let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    assert!(
+        retained.is_closed(),
+        "successful removal must retire a retained request before task cleanup"
+    );
+    let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+    assert!(matches!(
+        retained.try_send(SessionCmd::PingProbe { reply }),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    ));
+    assert!(
+        !retained.task_is_finished(),
+        "peer removal must not await old task completion"
+    );
+
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "session_removed",
+    );
+    assert!(!retained.task_is_finished());
+
+    hold.release();
+    wait_task(&retained).await;
+    assert!(retained.task_is_finished());
+}
+
+/// Peer removal retires a retained request after natural table cleanup starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn point_remove_closes_a_retained_request_when_its_table_row_is_already_gone() {
+    let lines = capture_across_threads();
+    let h = HandoverFixture::new();
+    let mut live = h.admit(h.incoming().await).await;
+    close_round_trip(&mut live.peer, &mut live.peer_mux).await;
+    let established = live.state.established.lock().unwrap().unwrap();
+    let hold = live.request.hold_completion_for_test().unwrap();
+    let retained = live.request.clone();
+
+    let channels = Arc::clone(h.daemon.session_channels());
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let blocker = std::thread::spawn(move || {
+        let _channels = channels.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the channel-map blocker must take the lock");
+
+    live.peer.shutdown().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let table_absent = h
+                .daemon
+                .sessions()
+                .lock()
+                .unwrap()
+                .get(&h.peer.device_id())
+                .is_none();
+            if table_absent {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("natural cleanup must remove the table row");
+    assert!(!retained.task_is_finished());
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.peer.device_id().short(),
+    })
+    .unwrap();
+    let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    let is_closed = retained.is_closed();
+    let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+    let rejects_work = matches!(
+        retained.try_send(SessionCmd::PingProbe { reply }),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    );
+    assert!(
+        is_closed && rejects_work,
+        "table-absent removal must close retained work immediately: is_closed={is_closed}, rejects_work={rejects_work}"
+    );
+    assert!(!retained.task_is_finished());
+
+    let _ = release_tx.send(());
+    blocker.join().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "read_eof",
+    );
+    assert!(!retained.task_is_finished());
+
+    hold.release();
+    wait_task(&retained).await;
+    assert!(retained.task_is_finished());
+}
+
+async fn caller_managed_removal(register_channel: bool, hold_admission: bool) {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let admission = if hold_admission {
+        Some(
+            fixture
+                .daemon
+                .hold_admission_for_test(peer_id.clone())
+                .await
+                .unwrap(),
+        )
+    } else {
+        None
+    };
+    let pending = register_caller_session(&fixture, fixture.incoming().await, register_channel);
+    let no_eviction = pending.evicted.is_none();
+    let mut live = pending.start(&fixture.daemon);
+    let activity = observe_caller_activity(&mut live.peer, &mut live.peer_mux).await;
+    let removal = start_point_remove(&fixture);
+    let trust_removed_before_release = if admission.is_some() {
+        wait_for_trust_absence_without_assertion(&fixture.daemon, &peer_id).await
+    } else {
+        true
+    };
+    drop(admission);
+    let removal_result = join_or_abort(removal).await;
+    let invalidation = observe_invalidation(&mut live.invalidation).await;
+    let trust_removed = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_none();
+    let table_removed = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_none();
+    let channel_removed = !fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&peer_id);
+    let task = observe_task_completion(live.task, &live.state, &live.cmd_tx).await;
+    cleanup_caller_registration(&fixture.daemon, &peer_id, live.id, &live.cmd_tx);
+    drop((live.peer, live.peer_mux, live.cmd_tx, live.evicted));
+
+    assert!(
+        no_eviction,
+        "the caller registration must start without a prior row"
+    );
+    assert!(
+        activity,
+        "the caller-managed task must carry a real TLS round trip"
+    );
+    assert!(
+        trust_removed_before_release,
+        "trust removal must finish before the admission wait"
+    );
+    assert!(
+        point_remove_succeeded(&removal_result),
+        "the real remove command must succeed: {removal_result:?}"
+    );
+    assert!(trust_removed, "the remove command must delete trust");
+    assert_eq!(
+        invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Removed),
+        "removal must signal the captured Session allocation"
+    );
+    assert!(
+        table_removed,
+        "removal must delete the captured Session row"
+    );
+    assert!(
+        channel_removed,
+        "removal must delete only the captured command channel"
+    );
+    assert!(
+        task.cleanup_joined,
+        "task cleanup must join after any abort"
+    );
+    assert!(
+        task.completed,
+        "removal must complete the caller-owned task"
+    );
+    assert!(task.joined_cleanly, "the caller-owned task must not panic");
+    assert!(
+        task.stream_released,
+        "task completion must release the real TLS stream"
+    );
+    assert!(
+        task.receiver_closed,
+        "task completion must close the retained command sender"
+    );
+    assert_close_record(
+        &capture,
+        live.established,
+        &peer_id,
+        Some(live.id),
+        "session_removed",
+    );
+}
+
+/// Removal cancels a caller-managed Session with no admission slot.
+#[tokio::test]
+async fn point_remove_cancels_a_caller_managed_session_without_an_admission_owner() {
+    caller_managed_removal(true, false).await;
+}
+
+/// Removal cancels a caller-managed Session when its channel map has no sender.
+#[tokio::test]
+async fn point_remove_cancels_a_caller_managed_session_without_a_registered_channel() {
+    caller_managed_removal(false, false).await;
+}
+
+/// Removal falls back to the captured registration after an empty owner wait.
+#[tokio::test]
+async fn point_remove_cancels_a_caller_managed_session_with_an_empty_admission_owner() {
+    caller_managed_removal(true, true).await;
+}
+
+/// Removal before the first task poll still cancels the captured registration.
+#[tokio::test]
+async fn point_remove_before_first_poll_cancels_a_caller_managed_session() {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let mut pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let no_eviction = pending.evicted.is_none();
+    let handshake_writes = pending.state.written();
+    let stream_live_before_removal = !pending.state.dropped.load(Ordering::SeqCst);
+    let removal_result = join_or_abort(start_point_remove(&fixture)).await;
+    let invalidation = observe_invalidation(&mut pending.invalidation).await;
+    let table_removed = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_none();
+    let channel_removed = !fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&peer_id);
+    let live = pending.start(&fixture.daemon);
+    let task = observe_task_completion(live.task, &live.state, &live.cmd_tx).await;
+    let writes_after_task = live.state.written();
+    cleanup_caller_registration(&fixture.daemon, &peer_id, live.id, &live.cmd_tx);
+    drop((live.peer, live.peer_mux, live.cmd_tx, live.evicted));
+
+    assert!(
+        no_eviction,
+        "the first registration must not evict a Session"
+    );
+    assert!(
+        handshake_writes > 0 && stream_live_before_removal,
+        "the real TLS handshake must be active before removal"
+    );
+    assert!(
+        point_remove_succeeded(&removal_result),
+        "the real remove command must succeed: {removal_result:?}"
+    );
+    assert_eq!(
+        invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Removed),
+        "removal must signal the unpolled Session allocation"
+    );
+    assert!(
+        table_removed,
+        "removal must delete the unpolled Session row"
+    );
+    assert!(
+        channel_removed,
+        "removal must delete the unpolled Session channel"
+    );
+    assert!(
+        task.cleanup_joined,
+        "task cleanup must join after any abort"
+    );
+    assert!(
+        task.completed && task.joined_cleanly,
+        "the first poll must complete without network work"
+    );
+    assert_eq!(
+        writes_after_task, handshake_writes,
+        "the removed task must write no application data on its first poll"
+    );
+    assert!(
+        task.stream_released && task.receiver_closed,
+        "first-poll exit must release the stream and receiver"
+    );
+    assert_close_record(
+        &capture,
+        live.established,
+        &peer_id,
+        Some(live.id),
+        "session_removed",
+    );
+}
+
+/// The first poll captures one registration while replacement waits at the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn caller_first_poll_captures_matching_session_and_channel() {
+    let capture = capture_across_threads();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let old_pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let mut candidate = fixture.incoming().await;
+    candidate
+        .session
+        .set_established_at_for_test(old_pending.established + Duration::from_secs(1));
+    *candidate.state.established.lock().unwrap() = Some(candidate.session.established_at());
+    let hold = fixture
+        .daemon
+        .hold_session_context_capture_for_test(peer_id.clone(), old_pending.established)
+        .unwrap();
+    let old = old_pending.start(&fixture.daemon);
+    let boundary_reached = hold.reached().await;
+
+    // Try exactly once after the old identity capture. Release the worker on both paths.
+    let attempt = boundary_reached.then(|| fixture.daemon.sessions().try_lock());
+    let (pending, table_available_at_boundary) = match attempt {
+        Some(Ok(mut table)) => {
+            let pending = register_caller_session_with_table(&fixture, candidate, true, &mut table);
+            drop(table);
+            hold.release();
+            (pending, true)
+        }
+        _ => {
+            hold.release();
+            (register_caller_session(&fixture, candidate, true), false)
+        }
+    };
+    let evicted_id = pending.evicted.as_ref().map(Session::id);
+    let old_task = observe_task_completion(old.task, &old.state, &old.cmd_tx).await;
+    let row_preserved = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|session| session.id() == pending.id);
+    let mapped_channel_preserved = fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|sender| sender.same_channel(&pending.cmd_tx));
+    let request = fixture.daemon.session_request(&peer_id).unwrap();
+    let mut replacement = pending.start(&fixture.daemon);
+    let traffic = match &request {
+        Some(request) => {
+            observe_caller_request(request, &mut replacement.peer, &mut replacement.peer_mux).await
+        }
+        None => false,
+    };
+    cleanup_caller_registration(
+        &fixture.daemon,
+        &peer_id,
+        replacement.id,
+        &replacement.cmd_tx,
+    );
+    let replacement_task =
+        observe_task_completion(replacement.task, &replacement.state, &replacement.cmd_tx).await;
+    drop((
+        old.peer,
+        old.peer_mux,
+        old.evicted,
+        replacement.peer,
+        replacement.peer_mux,
+        replacement.evicted,
+    ));
+
+    assert!(
+        boundary_reached,
+        "the old task must reach the private capture boundary"
+    );
+    assert!(
+        !table_available_at_boundary,
+        "matching identity and channel capture must keep the table locked"
+    );
+    assert_ne!(
+        old.established, replacement.established,
+        "this case must use distinct timestamps"
+    );
+    assert_eq!(
+        evicted_id,
+        Some(old.id),
+        "replacement must evict the captured Session"
+    );
+    assert!(
+        old_task.cleanup_joined && old_task.completed && old_task.joined_cleanly,
+        "the old task must complete and join after boundary release"
+    );
+    assert!(
+        old_task.stream_released && old_task.receiver_closed,
+        "old completion must release its stream and command receiver"
+    );
+    assert!(
+        row_preserved,
+        "old completion must preserve the replacement row"
+    );
+    assert!(
+        mapped_channel_preserved,
+        "old completion must preserve the exact replacement channel in the map"
+    );
+    assert!(
+        traffic,
+        "the mapped replacement request must carry a real TLS probe and reply"
+    );
+    assert!(
+        replacement_task.cleanup_joined
+            && replacement_task.completed
+            && replacement_task.joined_cleanly
+            && replacement_task.stream_released
+            && replacement_task.receiver_closed,
+        "replacement cleanup must join and release its resources"
+    );
+    assert_close_record(
+        &capture,
+        old.established,
+        &peer_id,
+        Some(old.id),
+        "session_replaced",
+    );
+    assert_close_record(
+        &capture,
+        replacement.established,
+        &peer_id,
+        Some(replacement.id),
+        "session_removed",
+    );
+}
+
+/// Router removal closes independently obtained requests before the task first runs.
+#[tokio::test]
+async fn point_remove_closes_independent_caller_requests_before_first_poll() {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let requests = [
+        fixture.daemon.session_request(&peer_id).unwrap().unwrap(),
+        fixture.daemon.session_request(&peer_id).unwrap().unwrap(),
+    ];
+    let initially_active = requests.each_ref().map(|request| !request.is_closed());
+    let request_ids = requests.each_ref().map(|request| request.id());
+    let capacity_before = pending.cmd_tx.capacity();
+    let handshake_writes = pending.state.written();
+    let removal_result = join_or_abort(start_point_remove(&fixture)).await;
+    let observations = requests
+        .each_ref()
+        .map(|request| observe_caller_request_rejection(request, &pending.cmd_tx, &pending.state));
+    let queue_empty = pending.cmd_rx.is_empty();
+    let receiver_still_open = !pending.cmd_tx.is_closed();
+    let stream_still_live = !pending.state.dropped.load(Ordering::SeqCst);
+    let table_removed = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_none();
+    let channel_removed = !fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&peer_id);
+    let live = pending.start(&fixture.daemon);
+    let task = observe_task_completion(live.task, &live.state, &live.cmd_tx).await;
+    let writes_after_completion = live.state.written();
+    cleanup_caller_registration(&fixture.daemon, &peer_id, live.id, &live.cmd_tx);
+    drop((live.peer, live.peer_mux, live.evicted));
+
+    assert_eq!(
+        initially_active,
+        [true, true],
+        "both separately obtained handles must start active"
+    );
+    assert_eq!(
+        request_ids,
+        [live.id, live.id],
+        "both handles must name the original Session"
+    );
+    assert!(
+        point_remove_succeeded(&removal_result),
+        "the real router removal must succeed: {removal_result:?}"
+    );
+    assert!(
+        receiver_still_open && stream_still_live,
+        "availability must change before receiver or transport closure"
+    );
+    for observation in observations {
+        assert_caller_request_rejection(observation, capacity_before, handshake_writes);
+    }
+    assert!(
+        queue_empty,
+        "removal must leave the unpolled command queue empty"
+    );
+    assert!(
+        table_removed && channel_removed,
+        "router removal must clean both registrations"
+    );
+    assert!(
+        task.cleanup_joined
+            && task.completed
+            && task.joined_cleanly
+            && task.stream_released
+            && task.receiver_closed,
+        "the later first poll must complete and release all resources"
+    );
+    assert_eq!(
+        writes_after_completion, handshake_writes,
+        "the removed task must add no application writes"
+    );
+    assert_close_record(
+        &capture,
+        live.established,
+        &peer_id,
+        Some(live.id),
+        "session_removed",
+    );
+}
+
+/// Replacement closes old requests but leaves its own request available for traffic.
+#[tokio::test]
+async fn replacement_closes_independent_caller_requests_before_first_poll() {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let old_pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let requests = [
+        fixture.daemon.session_request(&peer_id).unwrap().unwrap(),
+        fixture.daemon.session_request(&peer_id).unwrap().unwrap(),
+    ];
+    let initially_active = requests.each_ref().map(|request| !request.is_closed());
+    let capacity_before = old_pending.cmd_tx.capacity();
+    let handshake_writes = old_pending.state.written();
+    let mut candidate = fixture.incoming().await;
+    candidate
+        .session
+        .set_established_at_for_test(old_pending.established + Duration::from_secs(1));
+    *candidate.state.established.lock().unwrap() = Some(candidate.session.established_at());
+    let pending = register_caller_session(&fixture, candidate, true);
+    let evicted_id = pending.evicted.as_ref().map(Session::id);
+    let invalidation = *old_pending.invalidation.borrow();
+    let watch_still_open = old_pending.invalidation.has_changed().is_ok();
+    let new_request = fixture.daemon.session_request(&peer_id).unwrap().unwrap();
+    let new_request_active = !new_request.is_closed();
+    let observations = requests.each_ref().map(|request| {
+        observe_caller_request_rejection(request, &old_pending.cmd_tx, &old_pending.state)
+    });
+    let queue_empty = old_pending.cmd_rx.is_empty();
+    let old_receiver_still_open = !old_pending.cmd_tx.is_closed();
+    let new_capacity_after_rejections = pending.cmd_tx.capacity();
+    let old = old_pending.start(&fixture.daemon);
+    let old_task = observe_task_completion(old.task, &old.state, &old.cmd_tx).await;
+    let old_writes_after_completion = old.state.written();
+    let mapped_channel_preserved = fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|sender| sender.same_channel(&pending.cmd_tx));
+    let new_request_active_after_old_completion = !new_request.is_closed();
+    let mut replacement = pending.start(&fixture.daemon);
+    let traffic = observe_caller_request(
+        &new_request,
+        &mut replacement.peer,
+        &mut replacement.peer_mux,
+    )
+    .await;
+    cleanup_caller_registration(
+        &fixture.daemon,
+        &peer_id,
+        replacement.id,
+        &replacement.cmd_tx,
+    );
+    let replacement_task =
+        observe_task_completion(replacement.task, &replacement.state, &replacement.cmd_tx).await;
+    drop((
+        old.peer,
+        old.peer_mux,
+        old.evicted,
+        replacement.peer,
+        replacement.peer_mux,
+        replacement.evicted,
+    ));
+
+    assert_eq!(
+        initially_active,
+        [true, true],
+        "both independent old requests must start active"
+    );
+    assert_ne!(
+        old.established, replacement.established,
+        "this case must use distinct timestamps"
+    );
+    assert_eq!(
+        evicted_id,
+        Some(old.id),
+        "replacement must retain the exact evicted Session"
+    );
+    assert_eq!(
+        invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Replaced)
+    );
+    assert!(
+        watch_still_open && old_receiver_still_open,
+        "the retained Session and unpolled task must keep both channels open"
+    );
+    for observation in observations {
+        assert_caller_request_rejection(observation, capacity_before, handshake_writes);
+    }
+    assert!(
+        queue_empty,
+        "replacement must leave the old command queue empty"
+    );
+    assert_eq!(
+        new_capacity_after_rejections, capacity_before,
+        "old requests must not consume the replacement queue"
+    );
+    assert_eq!(
+        old_writes_after_completion, handshake_writes,
+        "the replaced task must add no application writes"
+    );
+    assert!(
+        old_task.cleanup_joined
+            && old_task.completed
+            && old_task.joined_cleanly
+            && old_task.stream_released
+            && old_task.receiver_closed,
+        "old first-poll cleanup must complete and release its resources"
+    );
+    assert_eq!(
+        new_request.id(),
+        replacement.id,
+        "the new request must name the replacement allocation"
+    );
+    assert!(
+        new_request_active && new_request_active_after_old_completion,
+        "old retirement must not close the new request"
+    );
+    assert!(
+        mapped_channel_preserved,
+        "old completion must preserve the mapped replacement channel"
+    );
+    assert!(
+        traffic,
+        "the replacement request must complete a real TLS probe and reply"
+    );
+    assert!(
+        replacement_task.cleanup_joined
+            && replacement_task.completed
+            && replacement_task.joined_cleanly
+            && replacement_task.stream_released
+            && replacement_task.receiver_closed,
+        "replacement cleanup must join and release its resources"
+    );
+    assert_close_record(
+        &capture,
+        old.established,
+        &peer_id,
+        Some(old.id),
+        "session_replaced",
+    );
+    assert_close_record(
+        &capture,
+        replacement.established,
+        &peer_id,
+        Some(replacement.id),
+        "session_removed",
+    );
+}
+
+async fn startup_preserves_equal_timestamp_replacement(
+    policy: Option<lptr_secure::KeyUpdatePolicy>,
+) {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let old_pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let old_id = old_pending.id;
+    let established = old_pending.established;
+    let handshake_writes = old_pending.state.written();
+
+    let mut candidate = fixture.incoming().await;
+    candidate.session.set_established_at_for_test(established);
+    *candidate.state.established.lock().unwrap() = Some(established);
+    let replacement_pending = register_caller_session(&fixture, candidate, true);
+    let replacement_id = replacement_pending.id;
+    let equal_timestamps = replacement_pending.established == established;
+    let distinct_ids = replacement_id != old_id;
+    let evicted_id = replacement_pending.evicted.as_ref().map(Session::id);
+    let old_invalidation = *old_pending.invalidation.borrow();
+    let old_sender_retained = !old_pending.cmd_tx.is_closed();
+    let old_stream_live_before_start = !old_pending.state.dropped.load(Ordering::SeqCst);
+    let replacement_request = fixture.daemon.session_request(&peer_id).unwrap();
+
+    let old = old_pending.start_with_policy(&fixture.daemon, policy);
+    let old_task = observe_task_completion(old.task, &old.state, &old.cmd_tx).await;
+    let old_writes_after_completion = old.state.written();
+    let row_preserved = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|session| session.id() == replacement_id);
+    let channel_preserved = fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|sender| sender.same_channel(&replacement_pending.cmd_tx));
+    let replacement_invalidation = *replacement_pending.invalidation.borrow();
+    let replacement_watch_open = replacement_pending.invalidation.has_changed().is_ok();
+    let replacement_request_id = replacement_request.as_ref().map(SessionRequest::id);
+    let replacement_request_active = replacement_request
+        .as_ref()
+        .is_some_and(|request| !request.is_closed());
+
+    let mut replacement = replacement_pending.start(&fixture.daemon);
+    let replacement_traffic = match &replacement_request {
+        Some(request) => {
+            observe_caller_request(request, &mut replacement.peer, &mut replacement.peer_mux).await
+        }
+        None => false,
+    };
+    cleanup_caller_registration(
+        &fixture.daemon,
+        &peer_id,
+        replacement.id,
+        &replacement.cmd_tx,
+    );
+    let replacement_task =
+        observe_task_completion(replacement.task, &replacement.state, &replacement.cmd_tx).await;
+    drop((
+        old.peer,
+        old.peer_mux,
+        old.cmd_tx,
+        old.evicted,
+        replacement.peer,
+        replacement.peer_mux,
+        replacement.cmd_tx,
+        replacement.evicted,
+    ));
+
+    assert!(
+        equal_timestamps && distinct_ids,
+        "the replacement must share the timestamp but have another Session ID"
+    );
+    assert_eq!(
+        evicted_id,
+        Some(old_id),
+        "the replacement must evict the original Session allocation"
+    );
+    assert_eq!(
+        old_invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Replaced),
+        "replacement must invalidate only the original allocation"
+    );
+    assert!(
+        old_sender_retained && old_stream_live_before_start,
+        "the old sender and peer transport must remain live before the first poll"
+    );
+    assert!(
+        old_task.cleanup_joined && old_task.completed && old_task.joined_cleanly,
+        "the old task must complete and join while its sender and peer remain retained"
+    );
+    assert!(
+        old_task.stream_released && old_task.receiver_closed,
+        "old completion must release its stream and command receiver"
+    );
+    assert_eq!(
+        old_writes_after_completion, handshake_writes,
+        "the old task must write no application data"
+    );
+    assert!(
+        row_preserved,
+        "old cleanup must preserve the exact replacement row"
+    );
+    assert!(
+        channel_preserved,
+        "old cleanup must preserve the exact replacement channel"
+    );
+    assert!(
+        replacement_watch_open && replacement_invalidation.is_none(),
+        "old cleanup must not invalidate the replacement"
+    );
+    assert_eq!(
+        replacement_request_id,
+        Some(replacement_id),
+        "the mapped request must name the replacement allocation"
+    );
+    assert!(
+        replacement_request_active,
+        "the replacement request must remain active after old cleanup"
+    );
+    assert!(
+        replacement_traffic,
+        "the replacement must complete a real TLS probe and reply"
+    );
+    assert!(
+        replacement_task.cleanup_joined
+            && replacement_task.completed
+            && replacement_task.joined_cleanly
+            && replacement_task.stream_released
+            && replacement_task.receiver_closed,
+        "replacement cleanup must join and release its resources"
+    );
+    assert_close_record(
+        &capture,
+        established,
+        &peer_id,
+        Some(old_id),
+        "session_replaced",
+    );
+    assert_close_record(
+        &capture,
+        replacement.established,
+        &peer_id,
+        Some(replacement_id),
+        "session_removed",
+    );
+}
+
+/// The standard startup keeps an equal-timestamp replacement intact.
+#[tokio::test]
+async fn caller_startup_preserves_equal_timestamp_replacement() {
+    startup_preserves_equal_timestamp_replacement(None).await;
+}
+
+/// The policy startup keeps an equal-timestamp replacement intact.
+#[tokio::test]
+async fn caller_policy_startup_preserves_equal_timestamp_replacement() {
+    startup_preserves_equal_timestamp_replacement(Some(lptr_secure::KeyUpdatePolicy::new())).await;
+}
+
+struct CallerRequestRejection {
+    closed: bool,
+    rejected: bool,
+    capacity: usize,
+    writes: usize,
+}
+
+fn observe_caller_request_rejection(
+    request: &SessionRequest,
+    sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+    state: &CloseIoState,
+) -> CallerRequestRejection {
+    let closed = request.is_closed();
+    let (reply, _response) = tokio::sync::oneshot::channel();
+    let rejected = matches!(
+        request.try_send(SessionCmd::PingProbe { reply }),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    );
+    CallerRequestRejection {
+        closed,
+        rejected,
+        capacity: sender.capacity(),
+        writes: state.written(),
+    }
+}
+
+fn assert_caller_request_rejection(
+    observation: CallerRequestRejection,
+    capacity: usize,
+    writes: usize,
+) {
+    assert!(
+        observation.closed,
+        "each retained fallback request must report closed before task polling"
+    );
+    assert!(
+        observation.rejected,
+        "each retained fallback request must immediately reject new work"
+    );
+    assert_eq!(
+        observation.capacity, capacity,
+        "a rejected fallback request must not consume queue capacity"
+    );
+    assert_eq!(
+        observation.writes, writes,
+        "a rejected fallback request must not add application writes"
+    );
+}
+
+async fn observe_caller_request(
+    request: &SessionRequest,
+    peer: &mut DialPeerStream,
+    mux: &mut Session,
+) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        if request.try_send(SessionCmd::PingProbe { reply }).is_err() {
+            return false;
+        }
+        let Ok(frame) = lptr_secure::session::read_frame(peer).await else {
+            return false;
+        };
+        let Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) =
+            mux.mux_mut().process_frame(&frame)
+        else {
+            return false;
+        };
+        let Ok(pong) = mux.mux_mut().build_pong(token) else {
+            return false;
+        };
+        if write_frame(peer, &pong).await.is_err() {
+            return false;
+        }
+        matches!(response.await, Ok(Ok(_)))
+    })
+    .await
+    .unwrap_or(false)
+}
+
+async fn request_completed_without_assertion(request: &SessionRequest) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !request.task_is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Removal falls back when another Session still owns the admission slot.
+#[tokio::test]
+async fn point_remove_cancels_a_caller_managed_session_with_a_mismatched_admission_owner() {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let mut managed = fixture.admit(fixture.incoming().await).await;
+    let managed_id = managed.request.id();
+    let managed_established = managed.state.established.lock().unwrap().unwrap();
+    let managed_activity = observe_caller_activity(&mut managed.peer, &mut managed.peer_mux).await;
+    let admission = fixture
+        .daemon
+        .hold_admission_for_test(peer_id.clone())
+        .await
+        .unwrap();
+    let shutdown_ok = managed.peer.shutdown().await.is_ok();
+    let mut managed_completed = request_completed_without_assertion(&managed.request).await;
+    if !managed_completed {
+        let _ = fixture.daemon.invalidate_session(&managed.request);
+        managed_completed = request_completed_without_assertion(&managed.request).await;
+    }
+    let managed_released = managed.state.dropped.load(Ordering::SeqCst);
+
+    let pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let no_eviction = pending.evicted.is_none();
+    let mut live = pending.start(&fixture.daemon);
+    let activity = observe_caller_activity(&mut live.peer, &mut live.peer_mux).await;
+    let removal = start_point_remove(&fixture);
+    let trust_removed_before_release =
+        wait_for_trust_absence_without_assertion(&fixture.daemon, &peer_id).await;
+    drop(admission);
+    let removal_result = join_or_abort(removal).await;
+    let invalidation = observe_invalidation(&mut live.invalidation).await;
+    let table_removed = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_none();
+    let channel_removed = !fixture
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .contains_key(&peer_id);
+    let task = observe_task_completion(live.task, &live.state, &live.cmd_tx).await;
+    cleanup_caller_registration(&fixture.daemon, &peer_id, live.id, &live.cmd_tx);
+    drop((live.peer, live.peer_mux, live.cmd_tx, live.evicted));
+
+    assert!(
+        managed_activity,
+        "the managed owner must carry a TLS round trip"
+    );
+    assert!(shutdown_ok, "the managed peer transport must shut down");
+    assert!(
+        managed_completed,
+        "the managed owner task must complete first"
+    );
+    assert!(
+        managed_released,
+        "the managed owner must release its TLS stream"
+    );
+    assert!(
+        no_eviction,
+        "managed cleanup must remove its old Session row"
+    );
+    assert!(
+        activity,
+        "the caller-managed task must carry a TLS round trip"
+    );
+    assert!(
+        trust_removed_before_release,
+        "trust removal must finish before the mismatched owner wait"
+    );
+    assert!(
+        point_remove_succeeded(&removal_result),
+        "the real remove command must succeed: {removal_result:?}"
+    );
+    assert_eq!(
+        invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Removed),
+        "a mismatched owner must not suppress exact caller invalidation"
+    );
+    assert!(table_removed, "removal must delete the caller Session row");
+    assert!(channel_removed, "removal must delete the caller channel");
+    assert!(
+        task.cleanup_joined,
+        "task cleanup must join after any abort"
+    );
+    assert!(
+        task.completed && task.joined_cleanly,
+        "removal must complete the caller-owned task"
+    );
+    assert!(
+        task.stream_released && task.receiver_closed,
+        "completion must release the stream and receiver"
+    );
+    assert_close_record(
+        &capture,
+        managed_established,
+        &peer_id,
+        Some(managed_id),
+        "read_eof",
+    );
+    assert_close_record(
+        &capture,
+        live.established,
+        &peer_id,
+        Some(live.id),
+        "session_removed",
+    );
+}
+
+async fn stale_point_remove(replace_channel_before_release: bool) {
+    let (capture, _guard) = capture();
+    let fixture = HandoverFixture::new();
+    let peer_id = fixture.peer.device_id();
+    let admission = fixture
+        .daemon
+        .hold_admission_for_test(peer_id.clone())
+        .await
+        .unwrap();
+    let replacement_candidate = fixture.incoming().await;
+    let old_pending = register_caller_session(&fixture, fixture.incoming().await, true);
+    let mut old = old_pending.start(&fixture.daemon);
+    let old_activity = observe_caller_activity(&mut old.peer, &mut old.peer_mux).await;
+    let removal = start_point_remove(&fixture);
+    let trust_removed_before_release =
+        wait_for_trust_absence_without_assertion(&fixture.daemon, &peer_id).await;
+
+    let replacement_pending = register_caller_session(
+        &fixture,
+        replacement_candidate,
+        replace_channel_before_release,
+    );
+    let evicted_id = replacement_pending.evicted.as_ref().map(Session::id);
+    let old_invalidation = observe_invalidation(&mut old.invalidation).await;
+    let old_task = observe_task_completion(old.task, &old.state, &old.cmd_tx).await;
+    if !replace_channel_before_release {
+        fixture
+            .daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .insert(peer_id.clone(), old.cmd_tx.clone());
+    }
+    drop(admission);
+    let removal_result = join_or_abort(removal).await;
+
+    let replacement_invalidation_after_remove = *replacement_pending.invalidation.borrow();
+    let replacement_id = replacement_pending.id;
+    let replacement_established = replacement_pending.established;
+    let table_preserved = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .unwrap()
+        .get(&peer_id)
+        .is_some_and(|session| session.id() == replacement_id);
+    let channel_state_preserved = {
+        let channels = fixture.daemon.session_channels().lock().unwrap();
+        if replace_channel_before_release {
+            channels
+                .get(&peer_id)
+                .is_some_and(|sender| sender.same_channel(&replacement_pending.cmd_tx))
+        } else {
+            !channels.contains_key(&peer_id)
+        }
+    };
+    if !replace_channel_before_release {
+        fixture
+            .daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .insert(peer_id.clone(), replacement_pending.cmd_tx.clone());
+    }
+    let mut replacement = replacement_pending.start(&fixture.daemon);
+    let replacement_live_before_cleanup = !replacement.task.is_finished()
+        && !replacement.state.dropped.load(Ordering::SeqCst)
+        && !replacement.cmd_tx.is_closed();
+    let replacement_activity =
+        observe_caller_activity(&mut replacement.peer, &mut replacement.peer_mux).await;
+    let replacement_removed = fixture.daemon.sessions().lock().unwrap().invalidate_if_id(
+        &peer_id,
+        replacement.id,
+        lptr_secure::session::SessionInvalidation::Removed,
+    );
+    let replacement_cleanup_invalidation =
+        observe_invalidation(&mut replacement.invalidation).await;
+    let replacement_task =
+        observe_task_completion(replacement.task, &replacement.state, &replacement.cmd_tx).await;
+    cleanup_caller_registration(
+        &fixture.daemon,
+        &peer_id,
+        replacement.id,
+        &replacement.cmd_tx,
+    );
+    drop((
+        old.peer,
+        old.peer_mux,
+        old.cmd_tx,
+        old.evicted,
+        replacement.peer,
+        replacement.peer_mux,
+        replacement.cmd_tx,
+        replacement.evicted,
+    ));
+
+    assert!(
+        old_activity,
+        "the captured old task must carry a TLS round trip"
+    );
+    assert!(
+        trust_removed_before_release,
+        "trust removal must finish before the held admission slot"
+    );
+    assert_eq!(
+        evicted_id,
+        Some(old.id),
+        "the replacement must evict the captured old Session"
+    );
+    assert_eq!(
+        old_invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Replaced),
+        "the table replacement must signal only the old Session"
+    );
+    assert!(
+        old_task.cleanup_joined,
+        "old task cleanup must join after any abort"
+    );
+    assert!(
+        old_task.completed && old_task.joined_cleanly,
+        "the old caller-owned task must complete"
+    );
+    assert!(
+        old_task.stream_released && old_task.receiver_closed,
+        "old completion must release the stream and receiver"
+    );
+    assert!(
+        point_remove_succeeded(&removal_result),
+        "the stale remove command must succeed: {removal_result:?}"
+    );
+    assert_eq!(
+        replacement_invalidation_after_remove, None,
+        "stale removal must not invalidate the replacement Session"
+    );
+    assert!(
+        table_preserved,
+        "stale removal must preserve the replacement row"
+    );
+    assert!(
+        channel_state_preserved,
+        "stale removal must preserve a new channel or remove the captured old channel"
+    );
+    assert!(
+        replacement_live_before_cleanup,
+        "stale removal must leave the replacement task live"
+    );
+    assert!(
+        replacement_activity,
+        "the replacement must carry traffic after stale removal"
+    );
+    assert!(
+        replacement_removed,
+        "test cleanup must remove the replacement row"
+    );
+    assert_eq!(
+        replacement_cleanup_invalidation,
+        Some(lptr_secure::session::SessionInvalidation::Removed),
+        "test cleanup must signal the replacement"
+    );
+    assert!(
+        replacement_task.completed
+            && replacement_task.joined_cleanly
+            && replacement_task.stream_released
+            && replacement_task.receiver_closed,
+        "replacement cleanup must complete and release its resources"
+    );
+    assert_close_record(
+        &capture,
+        old.established,
+        &peer_id,
+        Some(old.id),
+        "session_replaced",
+    );
+    assert_close_record(
+        &capture,
+        replacement_established,
+        &peer_id,
+        Some(replacement_id),
+        "session_removed",
+    );
+}
+
+/// A stale remove operation preserves a newer Session and command channel.
+#[tokio::test]
+async fn stale_point_remove_preserves_a_replacement_session_and_channel() {
+    stale_point_remove(true).await;
+}
+
+/// A stale remove operation still removes its captured old channel.
+#[tokio::test]
+async fn stale_point_remove_cleans_its_channel_after_session_replacement() {
+    stale_point_remove(false).await;
+}
+
+/// A known dial failure stays available while cleanup blocks before finalization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_preserves_known_dial_failure_before_finish() {
+    let lines = capture_across_threads();
+    let h = HandoverFixture::new();
+    let mut live = h.admit(h.outgoing().await).await;
+    let established = live.state.established.lock().unwrap().unwrap();
+    let hold = live.request.hold_completion_for_test().unwrap();
+    let retained = live.request.clone();
+    let raw_sender = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    let blocker = block_channel_cleanup(&h.daemon);
+
+    live.peer.shutdown().await.unwrap();
+    wait_for_table_absence(&h.daemon, &h.peer.device_id()).await;
+    retained.retire_for_test(None);
+    assert_known_retirement_failure(
+        &retained,
+        &raw_sender,
+        &live.state,
+        ExpectedRetirementFailure::DialFailed,
+    );
+    assert!(!retained.task_is_finished());
+
+    blocker.release();
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "read_eof",
+    );
+    assert!(!retained.task_is_finished());
+
+    hold.release();
+    wait_task(&retained).await;
+    assert_known_retirement_failure(
+        &retained,
+        &raw_sender,
+        &live.state,
+        ExpectedRetirementFailure::DialFailed,
+    );
+}
+
+/// A known peer refusal stays available while cleanup blocks before finalization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retirement_preserves_known_peer_refusal_before_finish() {
+    let lines = capture_across_threads();
+    let h = HandoverFixture::new();
+    let (candidate, refusal) = h.outgoing_refused().await;
+    let live = h.admit(candidate).await;
+    let established = live.state.established.lock().unwrap().unwrap();
+    let hold = live.request.hold_completion_for_test().unwrap();
+    let retained = live.request.clone();
+    let raw_sender = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    let blocker = block_channel_cleanup(&h.daemon);
+
+    tokio::time::timeout(Duration::from_secs(2), refusal)
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_table_absence(&h.daemon, &h.peer.device_id()).await;
+    retained.retire_for_test(None);
+    assert_known_retirement_failure(
+        &retained,
+        &raw_sender,
+        &live.state,
+        ExpectedRetirementFailure::PeerRejected,
+    );
+    assert!(!retained.task_is_finished());
+
+    blocker.release();
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert_close_record(
+        &lines,
+        established,
+        &h.peer.device_id(),
+        Some(retained.id()),
+        "peer_rejected",
+    );
+    assert!(!retained.task_is_finished());
+
+    hold.release();
+    wait_task(&retained).await;
+    assert_known_retirement_failure(
+        &retained,
+        &raw_sender,
+        &live.state,
+        ExpectedRetirementFailure::PeerRejected,
+    );
+}
+
+/// The first terminal choice survives later retirement and finalization attempts.
+#[tokio::test]
+async fn retirement_preserves_the_first_terminal_choice() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let typed = h.admit(h.incoming().await).await;
+    let typed_established = typed.state.established.lock().unwrap().unwrap();
+    let typed_raw = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    typed
+        .request
+        .retire_for_test(Some(lptr_daemon::ProbeFailure::DialFailed {
+            detail: "first choice".to_string(),
+        }));
+    typed
+        .request
+        .retire_for_test(Some(lptr_daemon::ProbeFailure::PeerRejected));
+    typed.request.retire_for_test(None);
+    assert_known_retirement_failure(
+        &typed.request,
+        &typed_raw,
+        &typed.state,
+        ExpectedRetirementFailure::DialFailed,
+    );
+    h.daemon.invalidate_session(&typed.request).unwrap();
+    wait_task(&typed.request).await;
+    assert_known_retirement_failure(
+        &typed.request,
+        &typed_raw,
+        &typed.state,
+        ExpectedRetirementFailure::DialFailed,
+    );
+
+    let explicit = h.admit(h.incoming().await).await;
+    let explicit_established = explicit.state.established.lock().unwrap().unwrap();
+    let explicit_raw = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    explicit.request.retire_for_test(None);
+    explicit
+        .request
+        .retire_for_test(Some(lptr_daemon::ProbeFailure::PeerRejected));
+    explicit
+        .request
+        .retire_for_test(Some(lptr_daemon::ProbeFailure::DialFailed {
+            detail: "later choice".to_string(),
+        }));
+    assert_explicit_retirement(&explicit.request, &explicit_raw, &explicit.state);
+    h.daemon.invalidate_session(&explicit.request).unwrap();
+    wait_task(&explicit.request).await;
+    assert_explicit_retirement(&explicit.request, &explicit_raw, &explicit.state);
+    assert_close_record(
+        &lines,
+        typed_established,
+        &h.peer.device_id(),
+        Some(typed.request.id()),
+        "session_removed",
+    );
+    assert_close_record(
+        &lines,
+        explicit_established,
+        &h.peer.device_id(),
+        Some(explicit.request.id()),
+        "session_removed",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Authenticated admission and the real local completion barrier
+// ---------------------------------------------------------------------------
+
+type HandshakeResult<S> = Result<(S, lptr_secure::HandshakeOutcome), lptr_secure::SecureError>;
+type InboundStream = server::TlsStream<CloseIo>;
+type DialPeerStream = client::TlsStream<tokio::io::DuplexStream>;
+type OutboundStream = client::TlsStream<CloseIo>;
+type ListenPeerStream = server::TlsStream<tokio::io::DuplexStream>;
+
+/// Real daemon state and signers, without discovery or a network listener.
+struct HandoverFixture {
+    daemon: Arc<Daemon>,
+    peer: Party,
+    _directory: tempfile::TempDir,
+}
+
+struct HandoverCandidate<S, P> {
+    stream: S,
+    peer: P,
+    outcome: lptr_secure::HandshakeOutcome,
+    session: Session,
+    state: Arc<CloseIoState>,
+}
+
+struct LiveSession<P> {
+    request: SessionRequest,
+    peer: P,
+    peer_mux: Session,
+    state: Arc<CloseIoState>,
+}
+
+impl HandoverFixture {
+    fn new() -> Self {
+        let directory = tempfile::TempDir::new().unwrap();
+        let daemon = Arc::new(Daemon::start(directory.path().to_path_buf()).unwrap());
+        let peer = Party::new();
+        seed_trust(daemon.trust_store(), peer.record("peer"));
+        Self {
+            daemon,
+            peer,
+            _directory: directory,
+        }
+    }
+
+    fn configs(&self) -> lptr_secure::ServerConfigs {
+        lptr_secure::ServerConfigs::new(
+            self.daemon.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                self.daemon.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustPairingGate::new(Arc::clone(
+                self.daemon.pairing_manager(),
+            ))),
+        )
+        .unwrap()
+    }
+
+    /// Run the existing local verification over duplex TLS. No admission occurs on a failed handshake.
+    async fn incoming_attempt(
+        &self,
+        peer: &Party,
+        kind: lptr_secure::DialKind,
+    ) -> (
+        HandshakeResult<InboundStream>,
+        HandshakeResult<DialPeerStream>,
+        Arc<CloseIoState>,
+    ) {
+        let state = Arc::new(CloseIoState::default());
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let observed = CloseIo {
+            inner: Some(server_io),
+            state: Arc::clone(&state),
+        };
+        let configs = self.configs();
+        let config = lptr_secure::client_config(
+            peer.signer(),
+            lptr_secure::ClientPolicy::Target(self.daemon.identity().device_id().clone()),
+        )
+        .unwrap();
+        let (local, remote) = tokio::join!(
+            lptr_secure::accept(observed, &configs),
+            lptr_secure::connect(client_io, config, kind),
+        );
+        (local, remote, state)
+    }
+
+    async fn incoming(&self) -> HandoverCandidate<InboundStream, DialPeerStream> {
+        self.incoming_from(&self.peer, lptr_secure::DialKind::Paired)
+            .await
+    }
+
+    async fn incoming_from(
+        &self,
+        peer: &Party,
+        kind: lptr_secure::DialKind,
+    ) -> HandoverCandidate<InboundStream, DialPeerStream> {
+        let (local, remote, state) = self.incoming_attempt(peer, kind).await;
+        let (stream, outcome) = local.expect("local authentication must complete");
+        make_candidate(stream, remote.unwrap().0, outcome, state, false)
+    }
+
+    async fn outgoing(&self) -> HandoverCandidate<OutboundStream, ListenPeerStream> {
+        let state = Arc::new(CloseIoState::default());
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let observed = CloseIo {
+            inner: Some(client_io),
+            state: Arc::clone(&state),
+        };
+        let config = lptr_secure::client_config(
+            self.daemon.identity().signer(),
+            lptr_secure::ClientPolicy::Target(self.peer.device_id()),
+        )
+        .unwrap();
+        let (local, remote) = tokio::join!(
+            lptr_secure::connect(observed, config, lptr_secure::DialKind::Paired),
+            accept_as(
+                server_io,
+                &self.peer,
+                vec![self.daemon.identity().public_key().clone()],
+                false
+            ),
+        );
+        let (stream, outcome) = local.unwrap();
+        make_candidate(stream, remote.unwrap().0, outcome, state, true)
+    }
+
+    async fn outgoing_refused(
+        &self,
+    ) -> (
+        HandoverCandidate<OutboundStream, ()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let state = Arc::new(CloseIoState::default());
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let observed = CloseIo {
+            inner: Some(client_io),
+            state: Arc::clone(&state),
+        };
+        let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::SlowTrust {
+            delay: Duration::from_millis(400),
+        });
+        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
+        let configs = lptr_secure::ServerConfigs::new(self.peer.signer(), trust, gate).unwrap();
+        let refusal = tokio::spawn(async move {
+            let result = lptr_secure::accept(server_io, &configs).await;
+            assert!(result.is_err(), "the listener must refuse the dialer");
+        });
+        let config = lptr_secure::client_config(
+            self.daemon.identity().signer(),
+            lptr_secure::ClientPolicy::Target(self.peer.device_id()),
+        )
+        .unwrap();
+        let (stream, outcome) =
+            lptr_secure::connect(observed, config, lptr_secure::DialKind::Paired)
+                .await
+                .expect("the dialer must finish before the delayed refusal");
+        (make_candidate(stream, (), outcome, state, true), refusal)
+    }
+
+    async fn admit<S, P>(&self, candidate: HandoverCandidate<S, P>) -> LiveSession<P>
+    where
+        S: tokio::io::AsyncRead
+            + tokio::io::AsyncWrite
+            + Unpin
+            + lptr_secure::TrafficKeys
+            + Send
+            + 'static,
+    {
+        let id = candidate.session.id();
+        let peer_mux = Session::new(
+            self.daemon.identity().device_id().clone(),
+            candidate.session.mode(),
+            !candidate.session.is_initiator(),
+        );
+        let request = self
+            .daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+            .unwrap();
+        assert_eq!(
+            request.id(),
+            id,
+            "this candidate must become the active session"
+        );
+        LiveSession {
+            request,
+            peer: candidate.peer,
+            peer_mux,
+            state: candidate.state,
+        }
+    }
+}
+
+fn make_candidate<S, P>(
+    stream: S,
+    peer: P,
+    outcome: lptr_secure::HandshakeOutcome,
+    state: Arc<CloseIoState>,
+    initiator: bool,
+) -> HandoverCandidate<S, P> {
+    let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), initiator);
+    *state.id.lock().unwrap() = Some(session.id());
+    *state.established.lock().unwrap() = Some(session.established_at());
+    state.track_reads.store(true, Ordering::SeqCst);
+    HandoverCandidate {
+        stream,
+        peer,
+        outcome,
+        session,
+        state,
+    }
+}
+
+/// A caller-managed registration that has not started its public task.
+struct PendingCallerSession {
+    id: SessionId,
+    peer_id: DeviceId,
+    established: std::time::Instant,
+    invalidation: tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>,
+    cmd_tx: tokio::sync::mpsc::Sender<SessionCmd>,
+    cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
+    stream: InboundStream,
+    peer: DialPeerStream,
+    peer_mux: Session,
+    state: Arc<CloseIoState>,
+    evicted: Option<Session>,
+}
+
+/// A running caller-managed task whose caller still owns its join handle.
+struct CallerSession {
+    id: SessionId,
+    established: std::time::Instant,
+    invalidation: tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>,
+    cmd_tx: tokio::sync::mpsc::Sender<SessionCmd>,
+    task: tokio::task::JoinHandle<()>,
+    peer: DialPeerStream,
+    peer_mux: Session,
+    state: Arc<CloseIoState>,
+    evicted: Option<Session>,
+}
+
+impl PendingCallerSession {
+    fn start(self, daemon: &Arc<Daemon>) -> CallerSession {
+        self.start_with_policy(daemon, None)
+    }
+
+    fn start_with_policy(
+        self,
+        daemon: &Arc<Daemon>,
+        policy: Option<lptr_secure::KeyUpdatePolicy>,
+    ) -> CallerSession {
+        let Self {
+            id,
+            peer_id,
+            established,
+            invalidation,
+            cmd_tx,
+            cmd_rx,
+            stream,
+            peer,
+            peer_mux,
+            state,
+            evicted,
+        } = self;
+        let task = match policy {
+            Some(policy) => tokio::spawn(run_session_with_policy(
+                stream,
+                peer_id,
+                (id, established),
+                Arc::clone(daemon.sessions()),
+                Arc::clone(daemon.session_channels()),
+                cmd_rx,
+                policy,
+            )),
+            None => tokio::spawn(run_session(
+                stream,
+                peer_id,
+                (id, established),
+                Arc::clone(daemon.sessions()),
+                Arc::clone(daemon.session_channels()),
+                cmd_rx,
+            )),
+        };
+        CallerSession {
+            id,
+            established,
+            invalidation,
+            cmd_tx,
+            task,
+            peer,
+            peer_mux,
+            state,
+            evicted,
+        }
+    }
+}
+
+fn register_caller_session(
+    fixture: &HandoverFixture,
+    candidate: HandoverCandidate<InboundStream, DialPeerStream>,
+    register_channel: bool,
+) -> PendingCallerSession {
+    let mut table = fixture.daemon.sessions().lock().unwrap();
+    register_caller_session_with_table(fixture, candidate, register_channel, &mut table)
+}
+
+fn register_caller_session_with_table(
+    fixture: &HandoverFixture,
+    candidate: HandoverCandidate<InboundStream, DialPeerStream>,
+    register_channel: bool,
+    table: &mut SessionTable,
+) -> PendingCallerSession {
+    let HandoverCandidate {
+        stream,
+        peer,
+        outcome: _,
+        session,
+        state,
+    } = candidate;
+    let id = session.id();
+    let established = session.established_at();
+    let invalidation = session.invalidation_receiver();
+    let evicted = table.insert(session);
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(16);
+    if register_channel {
+        fixture
+            .daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .insert(fixture.peer.device_id(), cmd_tx.clone());
+    }
+    let peer_mux = Session::new(
+        fixture.daemon.identity().device_id().clone(),
+        SessionMode::Paired,
+        true,
+    );
+    PendingCallerSession {
+        id,
+        peer_id: fixture.peer.device_id(),
+        established,
+        invalidation,
+        cmd_tx,
+        cmd_rx,
+        stream,
+        peer,
+        peer_mux,
+        state,
+        evicted,
+    }
+}
+
+/// Drive one bounded peer round trip without asserting before task cleanup.
+async fn observe_caller_activity(peer: &mut DialPeerStream, mux: &mut Session) -> bool {
+    let Ok(ping) = mux.mux_mut().build_ping(PEER_PING_TOKEN) else {
+        return false;
+    };
+    if write_frame(peer, &ping).await.is_err() {
+        return false;
+    }
+    let Ok(Ok(frame)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        lptr_secure::session::read_frame(peer),
+    )
+    .await
+    else {
+        return false;
+    };
+    matches!(
+        mux.mux_mut().process_frame(&frame),
+        Ok(Some(lptr_secure::mux::MuxEvent::Pong(result)))
+            if result.token == PEER_PING_TOKEN
+    )
+}
+
+fn start_point_remove(fixture: &HandoverFixture) -> tokio::task::JoinHandle<lptr_ipc::ServerMsg> {
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: fixture.peer.device_id().short(),
+    })
+    .unwrap();
+    let daemon = Arc::clone(&fixture.daemon);
+    tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await
+    })
+}
+
+async fn join_or_abort<T>(mut task: tokio::task::JoinHandle<T>) -> Result<T, String> {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(format!("task join failed: {error}")),
+        Err(_) => {
+            task.abort();
+            match task.await {
+                Err(error) if error.is_cancelled() => {
+                    Err("task reached its deadline and was aborted".to_string())
+                }
+                Err(error) => Err(format!("task cleanup failed after its deadline: {error}")),
+                Ok(_) => Err("task completed only after its deadline".to_string()),
+            }
+        }
+    }
+}
+
+async fn wait_for_trust_absence_without_assertion(daemon: &Daemon, peer: &DeviceId) -> bool {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if daemon.trust_store().lock().unwrap().get(peer).is_none() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+async fn observe_invalidation(
+    invalidation: &mut tokio::sync::watch::Receiver<
+        Option<lptr_secure::session::SessionInvalidation>,
+    >,
+) -> Option<lptr_secure::session::SessionInvalidation> {
+    match tokio::time::timeout(Duration::from_millis(250), invalidation.changed()).await {
+        Ok(Ok(())) => *invalidation.borrow(),
+        _ => None,
+    }
+}
+
+struct TaskObservation {
+    completed: bool,
+    joined_cleanly: bool,
+    stream_released: bool,
+    receiver_closed: bool,
+    cleanup_joined: bool,
+}
+
+async fn observe_task_completion(
+    mut task: tokio::task::JoinHandle<()>,
+    state: &CloseIoState,
+    sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+) -> TaskObservation {
+    match tokio::time::timeout(Duration::from_secs(2), &mut task).await {
+        Ok(result) => TaskObservation {
+            completed: true,
+            joined_cleanly: result.is_ok(),
+            stream_released: state.dropped.load(Ordering::SeqCst),
+            receiver_closed: sender.is_closed(),
+            cleanup_joined: true,
+        },
+        Err(_) => {
+            let stream_released = state.dropped.load(Ordering::SeqCst);
+            let receiver_closed = sender.is_closed();
+            task.abort();
+            let cleanup_joined = task.await.is_err_and(|error| error.is_cancelled());
+            TaskObservation {
+                completed: false,
+                joined_cleanly: false,
+                stream_released,
+                receiver_closed,
+                cleanup_joined,
+            }
+        }
+    }
+}
+
+fn cleanup_caller_registration(
+    daemon: &Daemon,
+    peer: &DeviceId,
+    id: SessionId,
+    sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+) {
+    if let Ok(mut sessions) = daemon.sessions().lock() {
+        sessions.invalidate_if_id(peer, id, lptr_secure::session::SessionInvalidation::Removed);
+    }
+    if let Ok(mut channels) = daemon.session_channels().lock()
+        && channels
+            .get(peer)
+            .is_some_and(|current| current.same_channel(sender))
+    {
+        channels.remove(peer);
+    }
+}
+
+fn point_remove_succeeded(result: &Result<lptr_ipc::ServerMsg, String>) -> bool {
+    matches!(result, Ok(lptr_ipc::ServerMsg::Final { ok: true, .. }))
+}
+
+/// A separate thread that holds the channel map during task cleanup.
+struct ChannelCleanupBlocker {
+    release: std::sync::mpsc::Sender<()>,
+    task: std::thread::JoinHandle<()>,
+}
+
+impl ChannelCleanupBlocker {
+    fn release(self) {
+        let _ = self.release.send(());
+        self.task.join().unwrap();
+    }
+}
+
+fn block_channel_cleanup(daemon: &Daemon) -> ChannelCleanupBlocker {
+    let channels = Arc::clone(daemon.session_channels());
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel();
+    let task = std::thread::spawn(move || {
+        let _channels = channels.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = released.recv();
+    });
+    locked_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the channel-map blocker must take the lock");
+    ChannelCleanupBlocker { release, task }
+}
+
+async fn wait_for_table_absence(daemon: &Daemon, peer: &DeviceId) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let absent = daemon.sessions().lock().unwrap().get(peer).is_none();
+            if absent {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("task cleanup must remove the Session table row");
+}
+
+#[derive(Clone, Copy)]
+enum ExpectedRetirementFailure {
+    DialFailed,
+    PeerRejected,
+}
+
+fn assert_known_retirement_failure(
+    request: &SessionRequest,
+    raw_sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+    state: &CloseIoState,
+    expected: ExpectedRetirementFailure,
+) {
+    assert!(
+        request.is_closed(),
+        "a retiring request must be unavailable"
+    );
+    let capacity = raw_sender.capacity();
+    let written = state.written();
+    let (reply, mut reply_rx) = tokio::sync::oneshot::channel();
+    assert!(
+        request.try_send(SessionCmd::PingProbe { reply }).is_ok(),
+        "a known failure must answer through the local reply channel"
+    );
+    let result = reply_rx
+        .try_recv()
+        .expect("the known failure must answer without an await");
+    match (expected, result) {
+        (
+            ExpectedRetirementFailure::DialFailed,
+            Err(lptr_daemon::ProbeFailure::DialFailed { .. }),
+        )
+        | (ExpectedRetirementFailure::PeerRejected, Err(lptr_daemon::ProbeFailure::PeerRejected)) =>
+            {}
+        (_, other) => panic!("the local retirement reply has the wrong result: {other:?}"),
+    }
+    assert_eq!(
+        raw_sender.capacity(),
+        capacity,
+        "a local retirement reply must queue no Session command"
+    );
+    assert_eq!(
+        state.written(),
+        written,
+        "a local retirement reply must write no transport byte"
+    );
+}
+
+fn assert_explicit_retirement(
+    request: &SessionRequest,
+    raw_sender: &tokio::sync::mpsc::Sender<SessionCmd>,
+    state: &CloseIoState,
+) {
+    assert!(
+        request.is_closed(),
+        "explicit retirement must close requests"
+    );
+    let capacity = raw_sender.capacity();
+    let written = state.written();
+    let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+    assert!(matches!(
+        request.try_send(SessionCmd::PingProbe { reply }),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    ));
+    assert_eq!(raw_sender.capacity(), capacity);
+    assert_eq!(state.written(), written);
+}
+
+/// Poll Tokio's completion flag while allowing the test clock to advance.
+async fn wait_task(request: &SessionRequest) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !request.task_is_finished() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the actual network task must finish with retained request handles");
+}
+
+async fn wait_for_admission_references(daemon: &Daemon, peer: &DeviceId, minimum: usize) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let count = daemon
+                .admission_slot_reference_count_for_test(peer)
+                .unwrap()
+                .unwrap_or_default();
+            if count >= minimum {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the admission future must retain the peer slot");
+}
+
+async fn stop_live<P>(daemon: &Daemon, live: &LiveSession<P>) {
+    daemon.invalidate_session(&live.request).unwrap();
+    wait_task(&live.request).await;
+    assert!(
+        live.state.dropped.load(Ordering::SeqCst),
+        "actual completion must include transport release"
+    );
+}
+
+fn has_session_field(line: &str, field: &str, id: SessionId) -> bool {
+    let expected = format!("{field}={}", id.as_u64());
+    line.split_ascii_whitespace().any(|part| part == expected)
+}
+
+fn event_position(lines: &Capture, event: &str, id: SessionId) -> usize {
+    let lines = lines.lock().unwrap();
+    let positions: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains(event) && has_session_field(line, "session_id", id))
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        positions.len(),
+        1,
+        "one {event} record must name session {id}: {lines:?}"
+    );
+    positions[0]
+}
+
+fn assert_handover_order(lines: &Capture, old: SessionId, new: SessionId) {
+    let release = event_position(lines, "test transport released", old);
+    let closed = event_position(lines, "paired session closed", old);
+    let ready = event_position(lines, "paired session ready", new);
+    assert!(
+        release < closed && closed < ready,
+        "release and closure must precede replacement readiness"
+    );
+    assert!(
+        has_session_field(&lines.lock().unwrap()[ready], "retired_session_id", old),
+        "readiness must identify the retired session"
+    );
+}
+
+/// Observe actual old-task completion at the instant the production ready record appears.
+#[derive(Default)]
+struct ReadyObservation {
+    target: Mutex<Option<(SessionId, SessionRequest, Arc<CloseIoState>)>>,
+    seen: AtomicBool,
+    complete: AtomicBool,
+}
+
+fn capture_readiness(
+    observation: &Arc<ReadyObservation>,
+) -> (Capture, tracing::subscriber::DefaultGuard) {
+    let lines = Capture::default();
+    let observation = Arc::clone(observation);
+    let observer: EventObserver = Arc::new(move |line| {
+        if !line.contains("paired session ready") {
+            return;
+        }
+        let target = observation.target.lock().unwrap();
+        if let Some((id, old, state)) = target.as_ref()
+            && has_session_field(line, "session_id", *id)
+        {
+            observation.seen.store(true, Ordering::SeqCst);
+            observation.complete.store(
+                old.task_is_finished() && state.dropped.load(Ordering::SeqCst),
+                Ordering::SeqCst,
+            );
+        }
+    });
+    let guard = tracing::subscriber::set_default(CaptureSubscriber {
+        capture: lines.clone(),
+        observer: Some(observer),
+    });
+    (lines, guard)
+}
+
+async fn completion_before_ready(fault: CloseFault) {
+    let observation = Arc::new(ReadyObservation::default());
+    let (lines, _guard) = capture_readiness(&observation);
+    let h = HandoverFixture::new();
+    let mut old = h.admit(h.incoming().await).await;
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    tokio::time::timeout(Duration::from_secs(2), old.state.read_pending.notified())
+        .await
+        .unwrap();
+    let raw_sender = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    let hold = old.request.hold_completion_for_test().unwrap();
+    old.state.set(fault);
+    if fault != CloseFault::None {
+        if fault == CloseFault::KeyUpdateFlushPending {
+            tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+        } else {
+            let (reply, _rx) = tokio::sync::oneshot::channel();
+            old.request
+                .try_send(SessionCmd::PingProbe { reply })
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(2), old.state.pending.notified())
+            .await
+            .unwrap();
+    }
+    let candidate = h.incoming().await;
+    let new_id = candidate.session.id();
+    let new_state = Arc::clone(&candidate.state);
+    *observation.target.lock().unwrap() =
+        Some((new_id, old.request.clone(), Arc::clone(&old.state)));
+    let mut new_peer = candidate.peer;
+    let mut new_mux = Session::new(
+        h.daemon.identity().device_id().clone(),
+        SessionMode::Paired,
+        true,
+    );
+    let daemon = Arc::clone(&h.daemon);
+    let admission = tokio::spawn(async move {
+        daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(old.state.dropped.load(Ordering::SeqCst));
+    assert!(
+        !old.request.task_is_finished(),
+        "the hold must delay actual task completion, not transport release"
+    );
+    assert!(
+        !admission.is_finished(),
+        "replacement admission must wait for actual old-task completion"
+    );
+    assert!(
+        h.daemon.session_channels().lock().unwrap().is_empty(),
+        "no replacement channel before old task completion"
+    );
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(
+        h.daemon
+            .session_request(&h.peer.device_id())
+            .unwrap()
+            .is_none()
+    );
+    let (reply, _rx) = tokio::sync::oneshot::channel();
+    assert!(
+        old.request
+            .try_send(SessionCmd::PingProbe { reply })
+            .is_err(),
+        "retirement must stop new old-session requests"
+    );
+    let ping = new_mux.mux_mut().build_ping(PEER_PING_TOKEN).unwrap();
+    write_frame(&mut new_peer, &ping).await.unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::ZERO,
+            lptr_secure::session::read_frame(&mut new_peer)
+        )
+        .await
+        .is_err(),
+        "replacement application processing must wait for old task completion"
+    );
+    assert!(!observation.seen.load(Ordering::SeqCst));
+    hold.release();
+    let request = tokio::time::timeout(Duration::from_secs(2), admission)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(old.request.task_is_finished());
+    assert!(
+        raw_sender.is_closed(),
+        "retained raw senders must not retain the old task"
+    );
+    assert!(observation.seen.load(Ordering::SeqCst));
+    assert!(
+        observation.complete.load(Ordering::SeqCst),
+        "the ready event must observe actual old-task completion and stream release"
+    );
+    let answer = tokio::time::timeout(
+        Duration::from_secs(2),
+        lptr_secure::session::read_frame(&mut new_peer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(
+        matches!(new_mux.mux_mut().process_frame(&answer).unwrap(), Some(lptr_secure::mux::MuxEvent::Pong(ref result)) if result.token == PEER_PING_TOKEN)
+    );
+    assert_handover_order(&lines, old.request.id(), request.id());
+    close_round_trip(&mut new_peer, &mut new_mux).await;
+    h.daemon.invalidate_session(&request).unwrap();
+    wait_task(&request).await;
+    assert!(new_state.dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test(start_paused = true)]
+async fn handover_waits_for_old_session_completion() {
+    for fault in [
+        CloseFault::None,
+        CloseFault::WritePending,
+        CloseFault::FlushPending,
+        CloseFault::KeyUpdateFlushPending,
+    ] {
+        completion_before_ready(fault).await;
+    }
+}
+
+/// Replacement keeps its typed close reason when it starts before the old task runs.
+#[tokio::test]
+async fn handover_reports_an_immediate_replacement() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let old_candidate = h.incoming().await;
+    let replacement_candidate = h.incoming().await;
+    let old = h.admit(old_candidate).await;
+    let old_established = old.state.established.lock().unwrap().unwrap();
+    let mut replacement = h.admit(replacement_candidate).await;
+    let replacement_established = replacement.state.established.lock().unwrap().unwrap();
+
+    assert!(old.request.task_is_finished());
+    assert!(old.state.dropped.load(Ordering::SeqCst));
+    assert_handover_order(&lines, old.request.id(), replacement.request.id());
+    {
+        let lines = lines.lock().unwrap();
+        let close = lines
+            .iter()
+            .find(|line| {
+                line.contains("paired session closed")
+                    && has_session_field(line, "session_id", old.request.id())
+            })
+            .expect("the old session must have one close record");
+        assert!(
+            close.contains("reason=\"session_replaced\""),
+            "immediate replacement must keep its typed reason: {close}"
+        );
+    }
+
+    close_round_trip(&mut replacement.peer, &mut replacement.peer_mux).await;
+    stop_live(&h.daemon, &replacement).await;
+    assert_close_record(
+        &lines,
+        old_established,
+        &h.peer.device_id(),
+        Some(old.request.id()),
+        "session_replaced",
+    );
+    assert_close_record(
+        &lines,
+        replacement_established,
+        &h.peer.device_id(),
+        Some(replacement.request.id()),
+        "session_removed",
+    );
+}
+
+#[tokio::test]
+async fn handover_preserves_a_winner_after_authentication_failure() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let mut old = h.admit(h.incoming().await).await;
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    let unknown = Party::new();
+    let (local, remote, failed) = h
+        .incoming_attempt(&unknown, lptr_secure::DialKind::Paired)
+        .await;
+    assert!(
+        local.is_err(),
+        "an unknown key must fail actual local authentication"
+    );
+    assert!(failed.dropped.load(Ordering::SeqCst));
+    drop(remote);
+    // An incomplete handshake holds its peer transport instead of forcing EOF.
+    let (_held, io) = duplex(DUPLEX_SIZE);
+    let incomplete = Arc::new(CloseIoState::default());
+    let configs = h.configs();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(1),
+            lptr_secure::accept(
+                CloseIo {
+                    inner: Some(io),
+                    state: Arc::clone(&incomplete)
+                },
+                &configs
+            )
+        )
+        .await
+        .is_err()
+    );
+    assert!(incomplete.dropped.load(Ordering::SeqCst));
+    let (io, peer_io) = duplex(DUPLEX_SIZE);
+    let wrong_target = lptr_secure::client_config(
+        h.daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Target(unknown.device_id()),
+    )
+    .unwrap();
+    let (dialed, _) = tokio::join!(
+        lptr_secure::connect(io, wrong_target, lptr_secure::DialKind::Paired),
+        accept_as(
+            peer_io,
+            &h.peer,
+            vec![h.daemon.identity().public_key().clone()],
+            false
+        ),
+    );
+    assert!(
+        matches!(dialed, Err(lptr_secure::SecureError::PeerBindingMismatch)),
+        "target binding must fail before admission"
+    );
+    assert_eq!(
+        h.daemon
+            .sessions()
+            .lock()
+            .unwrap()
+            .get(&h.peer.device_id())
+            .unwrap()
+            .id(),
+        old.request.id()
+    );
+    assert!(!old.request.is_closed());
+    assert!(!old.state.dropped.load(Ordering::SeqCst));
+    assert_eq!(count_lines(&lines, "paired session ready"), 1);
+    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    stop_live(&h.daemon, &old).await;
+}
+
+async fn losing_candidate<S, P, T, Q>(
+    h: &HandoverFixture,
+    winner: HandoverCandidate<S, P>,
+    loser: HandoverCandidate<T, Q>,
+    lines: &Capture,
+) where
+    S: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + Unpin
+        + lptr_secure::TrafficKeys
+        + Send
+        + 'static,
+    T: tokio::io::AsyncRead
+        + tokio::io::AsyncWrite
+        + Unpin
+        + lptr_secure::TrafficKeys
+        + Send
+        + 'static,
+    P: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut old = h.admit(winner).await;
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    let state = Arc::clone(&loser.state);
+    let id = loser.session.id();
+    let result = h
+        .daemon
+        .admit_session(loser.stream, loser.outcome, loser.session)
+        .await
+        .unwrap();
+    assert_eq!(
+        result.id(),
+        old.request.id(),
+        "a losing authenticated candidate must keep the winner"
+    );
+    assert_ne!(id, result.id());
+    assert!(state.dropped.load(Ordering::SeqCst));
+    assert!(!old.state.dropped.load(Ordering::SeqCst));
+    assert!(!old.request.is_closed());
+    assert_eq!(
+        h.daemon
+            .sessions()
+            .lock()
+            .unwrap()
+            .get(&h.peer.device_id())
+            .unwrap()
+            .id(),
+        old.request.id()
+    );
+    assert_eq!(count_lines(lines, "paired session ready"), 1);
+    assert_eq!(count_lines(lines, "paired session closed"), 0);
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    stop_live(&h.daemon, &old).await;
+}
+
+#[tokio::test]
+async fn handover_preserves_a_winner_after_losing_tiebreak() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    if lptr_secure::session::tiebreak_keep_initiator(
+        h.daemon.identity().device_id(),
+        &h.peer.device_id(),
+    ) {
+        losing_candidate(&h, h.outgoing().await, h.incoming().await, &lines).await;
+    } else {
+        losing_candidate(&h, h.incoming().await, h.outgoing().await, &lines).await;
+    }
+}
+
+#[tokio::test]
+async fn handover_preserves_a_paired_session_during_pairing() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let mut old = h.admit(h.incoming().await).await;
+    let candidate = h
+        .incoming_from(&h.peer, lptr_secure::DialKind::Pairing)
+        .await;
+    assert_eq!(candidate.outcome.mode(), SessionMode::PairingOnly);
+    let state = Arc::clone(&candidate.state);
+    let result = h
+        .daemon
+        .admit_session(candidate.stream, candidate.outcome, candidate.session)
+        .await;
+    assert!(matches!(result, Err(AdmissionError::WrongMode)));
+    assert!(state.dropped.load(Ordering::SeqCst));
+    assert_eq!(
+        h.daemon
+            .sessions()
+            .lock()
+            .unwrap()
+            .get(&h.peer.device_id())
+            .unwrap()
+            .id(),
+        old.request.id()
+    );
+    assert!(!old.state.dropped.load(Ordering::SeqCst));
+    assert_eq!(count_lines(&lines, "paired session ready"), 1);
+    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    stop_live(&h.daemon, &old).await;
+}
+
+async fn stale_callbacks(equal_timestamps: bool) {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let mut old = h.admit(h.incoming().await).await;
+    close_round_trip(&mut old.peer, &mut old.peer_mux).await;
+    let old_at = *old.state.established.lock().unwrap();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.peer.device_id().short(),
+    })
+    .unwrap();
+    let daemon = Arc::clone(&h.daemon);
+    let failed_probes = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await
+    });
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        lptr_secure::session::read_frame(&mut old.peer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        old.peer_mux.mux_mut().process_frame(&frame).unwrap(),
+        Some(lptr_secure::mux::MuxEvent::Ping { .. })
+    ));
+    let mut candidate = h.incoming().await;
+    if equal_timestamps {
+        candidate
+            .session
+            .set_established_at_for_test(old_at.unwrap());
+        *candidate.state.established.lock().unwrap() = old_at;
+        assert_eq!(Some(candidate.session.established_at()), old_at);
+    }
+    assert_ne!(
+        candidate.session.id(),
+        old.request.id(),
+        "equal timestamps must not alias session identifiers"
+    );
+    candidate
+        .session
+        .set_connected_via("test-profile".into(), "127.0.0.1".into(), 12345);
+    let mut new = h.admit(candidate).await;
+    assert!(old.request.task_is_finished());
+    assert!(old.state.dropped.load(Ordering::SeqCst));
+    let raw = h
+        .daemon
+        .session_channels()
+        .lock()
+        .unwrap()
+        .get(&h.peer.device_id())
+        .unwrap()
+        .clone();
+    let (reply, mut pending) = tokio::sync::oneshot::channel();
+    new.request
+        .try_send(SessionCmd::PingProbe { reply })
+        .unwrap();
+    let frame = tokio::time::timeout(
+        Duration::from_secs(2),
+        lptr_secure::session::read_frame(&mut new.peer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let token = match new.peer_mux.mux_mut().process_frame(&frame).unwrap() {
+        Some(lptr_secure::mux::MuxEvent::Ping { token }) => token,
+        other => panic!("the replacement must send its pending probe: {other:?}"),
+    };
+    let response = tokio::time::timeout(Duration::from_secs(5), failed_probes)
+        .await
+        .unwrap()
+        .unwrap();
+    match response {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            let result: lptr_ipc::PingResultReply = lptr_ipc::decode_body(&body).unwrap();
+            assert_eq!(result.summary.received, 0);
+        }
+        other => panic!("the old probe failure must keep its original result: {other:?}"),
+    }
+    assert!(
+        !h.daemon.invalidate_session(&old.request).unwrap(),
+        "a stale callback must not invalidate the replacement"
+    );
+    {
+        let table = h.daemon.sessions().lock().unwrap();
+        let session = table
+            .get(&h.peer.device_id())
+            .expect("stale cleanup must preserve the replacement");
+        assert_eq!(session.id(), new.request.id());
+        assert_eq!(session.connected_profile(), Some("test-profile"));
+        assert_eq!(session.connected_addr(), Some(("127.0.0.1", 12345)));
+        assert!(session.invalidation_receiver().borrow().is_none());
+    }
+    assert!(
+        h.daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .get(&h.peer.device_id())
+            .unwrap()
+            .same_channel(&raw)
+    );
+    assert!(!new.request.is_closed());
+    assert!(!new.state.dropped.load(Ordering::SeqCst));
+    assert!(
+        matches!(
+            pending.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ),
+        "old failures must not fail a replacement's pending request"
+    );
+    let pong = new.peer_mux.mux_mut().build_pong(token).unwrap();
+    write_frame(&mut new.peer, &pong).await.unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), pending)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_ok()
+    );
+    close_round_trip(&mut new.peer, &mut new.peer_mux).await;
+    assert_handover_order(&lines, old.request.id(), new.request.id());
+    stop_live(&h.daemon, &new).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handover_ignores_late_cleanup_and_probe_failure() {
+    stale_callbacks(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn handover_distinguishes_sessions_with_equal_timestamps() {
+    stale_callbacks(true).await;
+}
+
+#[tokio::test]
+async fn handover_cancels_candidate_after_peer_removal() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let old = h.admit(h.incoming().await).await;
+    let hold = old.request.hold_completion_for_test().unwrap();
+    let candidate = h.incoming().await;
+    let candidate_id = candidate.session.id();
+    let candidate_state = Arc::clone(&candidate.state);
+    let daemon = Arc::clone(&h.daemon);
+    let admission = tokio::spawn(async move {
+        daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: h.peer.device_id().short(),
+    })
+    .unwrap();
+    let removal_daemon = Arc::clone(&h.daemon);
+    let removal = tokio::spawn(async move {
+        lptr_daemon::router::route(&removal_daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let removed = h
+                .daemon
+                .trust_store()
+                .lock()
+                .unwrap()
+                .get(&h.peer.device_id())
+                .is_none();
+            if removed {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("trust removal must precede the busy owner wait");
+    assert!(
+        !removal.is_finished(),
+        "the remove command must wait for the affected peer owner"
+    );
+    // Pairing the same key again must not authorize the already waiting candidate.
+    seed_trust(h.daemon.trust_store(), h.peer.record("paired again"));
+    hold.release();
+    let result = tokio::time::timeout(Duration::from_secs(2), admission)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(AdmissionError::TrustChanged)));
+    let response = tokio::time::timeout(Duration::from_secs(2), removal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    assert!(old.request.task_is_finished());
+    assert!(old.state.dropped.load(Ordering::SeqCst));
+    assert!(candidate_state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("paired session ready")
+                && has_session_field(line, "session_id", candidate_id))
+    );
+    let mut fresh = h.admit(h.incoming().await).await;
+    close_round_trip(&mut fresh.peer, &mut fresh.peer_mux).await;
+    stop_live(&h.daemon, &fresh).await;
+}
+
+#[tokio::test]
+async fn handover_for_one_peer_does_not_block_another_peer() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let old = h.admit(h.incoming().await).await;
+    let hold = old.request.hold_completion_for_test().unwrap();
+    let candidate = h.incoming().await;
+    let alpha_id = candidate.session.id();
+    let alpha_state = Arc::clone(&candidate.state);
+    let mut alpha_peer = candidate.peer;
+    let daemon = Arc::clone(&h.daemon);
+    let alpha = tokio::spawn(async move {
+        daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    let beta = Party::new();
+    seed_trust(h.daemon.trust_store(), beta.record("other peer"));
+    let candidate = h.incoming_from(&beta, lptr_secure::DialKind::Paired).await;
+    let mut other = tokio::time::timeout(Duration::from_secs(2), h.admit(candidate))
+        .await
+        .expect("one peer's completion hold must not block another peer's admission");
+    close_round_trip(&mut other.peer, &mut other.peer_mux).await;
+    assert!(!old.request.task_is_finished());
+    assert!(!alpha.is_finished());
+    assert!(
+        !h.daemon
+            .session_channels()
+            .lock()
+            .unwrap()
+            .contains_key(&h.peer.device_id())
+    );
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("paired session ready")
+                && has_session_field(line, "session_id", alpha_id))
+    );
+    hold.release();
+    let request = tokio::time::timeout(Duration::from_secs(2), alpha)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(old.request.task_is_finished());
+    let mut mux = Session::new(
+        h.daemon.identity().device_id().clone(),
+        SessionMode::Paired,
+        true,
+    );
+    close_round_trip(&mut alpha_peer, &mut mux).await;
+    assert_handover_order(&lines, old.request.id(), request.id());
+    h.daemon.invalidate_session(&request).unwrap();
+    wait_task(&request).await;
+    assert!(alpha_state.dropped.load(Ordering::SeqCst));
+    stop_live(&h.daemon, &other).await;
+}
+
+/// Dropping an admission future must not drop the old task's completion owner.
+#[tokio::test]
+async fn handover_keeps_completion_after_candidate_cancellation() {
+    let (lines, _guard) = capture();
+    let h = HandoverFixture::new();
+    let old = h.admit(h.incoming().await).await;
+    let hold = old.request.hold_completion_for_test().unwrap();
+    let candidate = h.incoming().await;
+    let abandoned_id = candidate.session.id();
+    let abandoned_state = Arc::clone(&candidate.state);
+    let daemon = Arc::clone(&h.daemon);
+    let cancelled = tokio::spawn(async move {
+        daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    cancelled.abort();
+    assert!(cancelled.await.unwrap_err().is_cancelled());
+    assert!(abandoned_state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    let candidate = h.incoming().await;
+    let mut peer = candidate.peer;
+    let state = Arc::clone(&candidate.state);
+    let daemon = Arc::clone(&h.daemon);
+    let next = tokio::spawn(async move {
+        daemon
+            .admit_session(candidate.stream, candidate.outcome, candidate.session)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(
+        !next.is_finished(),
+        "a later candidate must still wait for the retained old completion handle"
+    );
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    hold.release();
+    let request = tokio::time::timeout(Duration::from_secs(2), next)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(old.request.task_is_finished());
+    assert!(
+        !lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("paired session ready")
+                && has_session_field(line, "session_id", abandoned_id))
+    );
+    let mut mux = Session::new(
+        h.daemon.identity().device_id().clone(),
+        SessionMode::Paired,
+        true,
+    );
+    close_round_trip(&mut peer, &mut mux).await;
+    assert_handover_order(&lines, old.request.id(), request.id());
+    h.daemon.invalidate_session(&request).unwrap();
+    wait_task(&request).await;
+    assert!(state.dropped.load(Ordering::SeqCst));
+}
+
+/// Later lifecycle access reclaims completed owners for distinct removed peers.
+#[tokio::test]
+async fn completed_removed_admission_slots_are_reclaimed_on_lifecycle_access() {
+    let h = HandoverFixture::new();
+    let first_peer = h.peer.device_id();
+    let first = h.admit(h.incoming().await).await;
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: first_peer.short(),
+    })
+    .unwrap();
+    let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    wait_task(&first.request).await;
+    assert!(first.state.dropped.load(Ordering::SeqCst));
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+
+    let second_peer = Party::new();
+    let second_id = second_peer.device_id();
+    seed_trust(h.daemon.trust_store(), second_peer.record("second peer"));
+    let second_candidate = h
+        .incoming_from(&second_peer, lptr_secure::DialKind::Paired)
+        .await;
+    let second = h.admit(second_candidate).await;
+    assert_eq!(
+        h.daemon.admission_slot_count_for_test().unwrap(),
+        1,
+        "a later admission must reclaim the completed first owner"
+    );
+
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: second_id.short(),
+    })
+    .unwrap();
+    let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    wait_task(&second.request).await;
+    assert!(second.state.dropped.load(Ordering::SeqCst));
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+
+    let absent_peer = Party::new().device_id();
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+    assert_eq!(
+        h.daemon.admission_slot_count_for_test().unwrap(),
+        0,
+        "request lookup must reclaim every completed historical owner"
+    );
+    let (reply, _reply_rx) = tokio::sync::oneshot::channel();
+    assert!(matches!(
+        first.request.try_send(SessionCmd::PingProbe { reply }),
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_))
+    ));
+}
+
+/// Reclamation drops its map owner without dropping a retained terminal reply.
+#[tokio::test]
+async fn reclamation_preserves_a_retained_terminal_reply() {
+    let h = HandoverFixture::new();
+    let mut live = h.admit(h.outgoing().await).await;
+    let retained = live.request.clone();
+    live.peer.shutdown().await.unwrap();
+    wait_task(&retained).await;
+    assert!(live.state.dropped.load(Ordering::SeqCst));
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+
+    let absent_peer = Party::new().device_id();
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 0);
+
+    let (reply, reply_rx) = tokio::sync::oneshot::channel();
+    retained.try_send(SessionCmd::PingProbe { reply }).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(2), reply_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        result,
+        Err(lptr_daemon::ProbeFailure::DialFailed { .. })
+    ));
+}
+
+/// Reclamation preserves a queued same-key repair after another admission is cancelled.
+#[tokio::test]
+async fn reclamation_preserves_queued_same_key_repair_after_admission_cancellation() {
+    let h = HandoverFixture::new();
+    let peer = h.peer.device_id();
+    let old = h.admit(h.incoming().await).await;
+    let hold = old.request.hold_completion_for_test().unwrap();
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: peer.short(),
+    })
+    .unwrap();
+    let response = lptr_daemon::router::route(&h.daemon, lptr_ipc::CMD_POINT_REMOVE, &params).await;
+    assert!(matches!(
+        response,
+        lptr_ipc::ServerMsg::Final { ok: true, .. }
+    ));
+    tokio::time::timeout(Duration::from_secs(2), hold.reached())
+        .await
+        .unwrap();
+    assert!(old.state.dropped.load(Ordering::SeqCst));
+    assert!(!old.request.task_is_finished());
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+
+    seed_trust(h.daemon.trust_store(), h.peer.record("paired again"));
+    let first_candidate = h.incoming().await;
+    let first_id = first_candidate.session.id();
+    let first_state = Arc::clone(&first_candidate.state);
+    let first_daemon = Arc::clone(&h.daemon);
+    let first = tokio::spawn(async move {
+        first_daemon
+            .admit_session(
+                first_candidate.stream,
+                first_candidate.outcome,
+                first_candidate.session,
+            )
+            .await
+    });
+    wait_for_admission_references(&h.daemon, &peer, 2).await;
+    assert!(!first.is_finished());
+
+    let second_candidate = h.incoming().await;
+    let second_id = second_candidate.session.id();
+    let second_state = Arc::clone(&second_candidate.state);
+    let mut second_peer = second_candidate.peer;
+    let mut second_mux = Session::new(
+        h.daemon.identity().device_id().clone(),
+        SessionMode::Paired,
+        true,
+    );
+    let second_daemon = Arc::clone(&h.daemon);
+    let second = tokio::spawn(async move {
+        second_daemon
+            .admit_session(
+                second_candidate.stream,
+                second_candidate.outcome,
+                second_candidate.session,
+            )
+            .await
+    });
+    wait_for_admission_references(&h.daemon, &peer, 3).await;
+    assert!(!second.is_finished());
+
+    let absent_peer = Party::new().device_id();
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(first_state.dropped.load(Ordering::SeqCst));
+    wait_for_admission_references(&h.daemon, &peer, 2).await;
+    assert!(!second.is_finished());
+    assert!(!old.request.task_is_finished());
+    assert!(h.daemon.sessions().lock().unwrap().is_empty());
+    assert!(h.daemon.session_channels().lock().unwrap().is_empty());
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+
+    hold.release();
+    let request = tokio::time::timeout(Duration::from_secs(2), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(old.request.task_is_finished());
+    assert_eq!(request.id(), second_id);
+    assert_ne!(request.id(), first_id);
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+    let current = h.daemon.session_request(&peer).unwrap().unwrap();
+    assert_eq!(current.id(), request.id());
+
+    close_round_trip(&mut second_peer, &mut second_mux).await;
+    h.daemon.invalidate_session(&request).unwrap();
+    wait_task(&request).await;
+    assert!(second_state.dropped.load(Ordering::SeqCst));
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 0);
 }

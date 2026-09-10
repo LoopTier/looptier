@@ -16,6 +16,7 @@ use std::os::unix::fs::OpenOptionsExt;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Expected Unix permission mode for trust files.
@@ -120,10 +121,32 @@ pub struct ControlGrant {
     pub granted_at: u64,
 }
 
+/// An opaque version of one peer's current paired membership.
+///
+/// A removed and paired-again peer receives a different version, even with the same key.
+#[derive(Clone)]
+pub struct TrustVersion(Arc<()>);
+
+impl PartialEq for TrustVersion {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TrustVersion {}
+
+impl std::fmt::Debug for TrustVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TrustVersion").finish_non_exhaustive()
+    }
+}
+
 /// The in-memory trust store.
 pub struct TrustStore {
     /// Paired peers indexed by Device ID.
     peers: HashMap<DeviceId, PeerRecord>,
+    /// Process-local membership versions. The trust file stores no version token.
+    versions: HashMap<DeviceId, TrustVersion>,
     /// Path to the data directory.
     data_dir: PathBuf,
 }
@@ -211,7 +234,15 @@ impl TrustStore {
         } else {
             HashMap::new()
         };
-        Ok(Self { peers, data_dir })
+        let versions = peers
+            .keys()
+            .map(|id| (id.clone(), TrustVersion(Arc::new(()))))
+            .collect();
+        Ok(Self {
+            peers,
+            versions,
+            data_dir,
+        })
     }
 
     /// Save the trust store to disk with an atomic write.
@@ -248,6 +279,13 @@ impl TrustStore {
         self.peers.get(id)
     }
 
+    /// Return the current paired membership version for an activation check.
+    ///
+    /// Hold the store lock through the check and local activation.
+    pub fn version(&self, id: &DeviceId) -> Option<TrustVersion> {
+        self.versions.get(id).cloned()
+    }
+
     /// Insert or update a peer record and save to disk.
     ///
     /// The record is inserted into a clone of the map first. The disk
@@ -256,12 +294,13 @@ impl TrustStore {
     pub fn insert(&mut self, record: PeerRecord) -> Result<(), TrustError> {
         let id = record.device_id.clone();
         let mut trial = self.peers.clone();
-        trial.insert(id, record);
+        trial.insert(id.clone(), record);
         let old = std::mem::replace(&mut self.peers, trial);
         if let Err(e) = self.save() {
             self.peers = old;
             return Err(e);
         }
+        self.versions.insert(id, TrustVersion(Arc::new(())));
         Ok(())
     }
 
@@ -279,6 +318,7 @@ impl TrustStore {
                 self.peers = old;
                 return Err(e);
             }
+            self.versions.remove(id);
         }
         Ok(removed)
     }
@@ -748,6 +788,30 @@ mod tests {
             matches!(TrustStore::load(dir), Err(TrustError::Corrupt { .. })),
             "a key that does not derive the ID must be corrupt"
         );
+    }
+
+    #[test]
+    fn trust_version_changes_on_remove_and_repair() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = TrustStore::load(tmp.path().to_path_buf()).unwrap();
+        let (id, key) = make_test_id(28);
+        let record = PeerRecord {
+            device_id: id.clone(),
+            public_key_spki: key,
+            display_name: "peer".into(),
+            paired_at: 1,
+            last_seen: 1,
+            control_grant: None,
+        };
+        assert!(store.version(&id).is_none());
+        store.insert(record.clone()).unwrap();
+        let before = store.version(&id).unwrap();
+        store.touch(&id);
+        assert_eq!(store.version(&id), Some(before.clone()));
+        store.remove(&id).unwrap();
+        assert!(store.version(&id).is_none());
+        store.insert(record).unwrap();
+        assert_ne!(store.version(&id), Some(before));
     }
 
     #[test]

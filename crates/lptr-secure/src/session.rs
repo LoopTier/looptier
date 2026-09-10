@@ -14,12 +14,45 @@ use std::collections::HashMap;
 use std::time::Instant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+/// A process-local session identifier, independent of its establishment timestamp.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SessionId(u64);
+
+impl SessionId {
+    /// Return the non-secret allocation number for logs and local correlation.
+    pub fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// The next process-local allocation number. It does not identify a wire frame.
+static NEXT_SESSION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Why a session no longer belongs to its table.
+///
+/// Invalidation requests task cleanup. It does not prove that the task released its TLS stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionInvalidation {
+    /// The table removed this session.
+    Removed,
+    /// The table kept another session for this peer.
+    Replaced,
+}
+
 /// A live session with a remote peer.
 ///
 /// The session holds the peer identity, the session mode, and the
 /// multiplexer. The TLS stream that carries the frames stays with the task
 /// that reads it.
 pub struct Session {
+    /// The identity of this particular session, not its peer or timestamp.
+    id: SessionId,
     /// The remote peer's Device ID.
     peer: DeviceId,
     /// What this session may carry.
@@ -35,6 +68,8 @@ pub struct Session {
     connected_profile: Option<String>,
     /// The overlay address and port used to connect.
     connected_addr: Option<(String, u16)>,
+    /// The table signals invalidation even when a caller retains the old metadata.
+    invalidation: tokio::sync::watch::Sender<Option<SessionInvalidation>>,
 }
 
 impl Session {
@@ -44,6 +79,7 @@ impl Session {
     /// multiplexer enforces that limit.
     pub fn new(peer: DeviceId, mode: SessionMode, is_initiator: bool) -> Self {
         Self {
+            id: SessionId(NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             peer,
             mode,
             mux: Mux::new(is_initiator, mode == SessionMode::PairingOnly),
@@ -51,7 +87,19 @@ impl Session {
             established_at: Instant::now(),
             connected_profile: None,
             connected_addr: None,
+            invalidation: tokio::sync::watch::channel(None).0,
         }
+    }
+
+    /// Return the identity of this session allocation.
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Set the timing metadata without changing the session identity. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_established_at_for_test(&mut self, established: Instant) {
+        self.established_at = established;
     }
 
     /// Record the network profile and address used to connect.
@@ -90,6 +138,16 @@ impl Session {
         self.established_at
     }
 
+    /// Subscribe to removal or replacement of this session in its table.
+    ///
+    /// The task must cancel its pending I/O and release its stream when this value changes.
+    /// The signal itself reports no transport closure.
+    pub fn invalidation_receiver(
+        &self,
+    ) -> tokio::sync::watch::Receiver<Option<SessionInvalidation>> {
+        self.invalidation.subscribe()
+    }
+
     /// Return a mutable reference to the multiplexer.
     pub fn mux_mut(&mut self) -> &mut Mux {
         &mut self.mux
@@ -105,6 +163,7 @@ impl Session {
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
+            .field("id", &self.id)
             .field("peer", &self.peer)
             .field("mode", &self.mode)
             .field("is_initiator", &self.is_initiator)
@@ -358,6 +417,20 @@ impl SessionTable {
         }
     }
 
+    /// Apply the existing selection rule without changing either session.
+    ///
+    /// A pairing-only candidate cannot replace a paired session.
+    pub fn permits_replacement(&self, candidate: &Session) -> bool {
+        let Some(existing) = self.sessions.get(candidate.peer()) else {
+            return true;
+        };
+        if candidate.mode() != existing.mode() {
+            return candidate.mode() == SessionMode::Paired;
+        }
+        candidate.is_initiator() == existing.is_initiator()
+            || candidate.is_initiator() == tiebreak_keep_initiator(&self.local_id, existing.peer())
+    }
+
     /// Insert a session into the table.
     ///
     /// When no session exists for this peer, the session is stored and
@@ -366,64 +439,84 @@ impl SessionTable {
     /// ID is kept, and the other is returned to the caller for cleanup.
     pub fn insert(&mut self, session: Session) -> Option<Session> {
         use std::collections::hash_map::Entry;
+        let replace = self.permits_replacement(&session);
         let peer = session.peer().clone();
-        match self.sessions.entry(peer) {
+        let evicted = match self.sessions.entry(peer) {
             Entry::Vacant(e) => {
                 e.insert(session);
                 None
             }
             Entry::Occupied(mut e) => {
-                let existing = e.get();
-                if session.is_initiator() == existing.is_initiator() {
-                    // Same direction (a reconnect): the newer session wins.
+                if replace {
                     Some(e.insert(session))
                 } else {
-                    // Opposite directions (a simultaneous connect). Apply the
-                    // tie-break: keep the session whose initiator has the
-                    // smaller Device ID.
-                    let keep_local_initiated =
-                        tiebreak_keep_initiator(&self.local_id, existing.peer());
-
-                    if session.is_initiator() == keep_local_initiated {
-                        // The new session is the one to keep.
-                        Some(e.insert(session))
-                    } else {
-                        // The existing session is the one to keep.
-                        Some(session)
-                    }
+                    Some(session)
                 }
             }
+        };
+        if let Some(session) = &evicted {
+            session
+                .invalidation
+                .send_replace(Some(SessionInvalidation::Replaced));
         }
+        evicted
     }
 
-    /// Remove the session for a peer, if one exists.
+    /// Remove the session for a peer, if one exists, and signal its task.
+    ///
+    /// The caller can retain the returned metadata without delaying invalidation.
     pub fn remove(&mut self, peer: &DeviceId) -> Option<Session> {
-        self.sessions.remove(peer)
+        let session = self.sessions.remove(peer)?;
+        session
+            .invalidation
+            .send_replace(Some(SessionInvalidation::Removed));
+        Some(session)
     }
 
-    /// Remove the session for a peer only when its `established_at`
-    /// matches the given timestamp. A reconnect may have replaced the
-    /// old session with a newer one; the stale cleanup task must not
-    /// evict the live replacement.
+    /// Invalidate only the session that owns the operation.
     ///
-    /// `Instant` equality is sound here: two handshakes for one peer
-    /// cannot complete on the same monotonic tick because each
-    /// handshake takes multiple network round trips.
-    ///
-    /// Returns `true` when the entry was removed, `false` when the
-    /// entry was absent or had a different timestamp.
-    pub fn remove_if_established_at(
+    /// The signal requests cleanup. The caller must separately observe task completion.
+    pub fn invalidate_if_id(
         &mut self,
         peer: &DeviceId,
-        established: std::time::Instant,
+        id: SessionId,
+        reason: SessionInvalidation,
     ) -> bool {
-        match self.sessions.get(peer) {
-            Some(s) if s.established_at() == established => {
-                self.sessions.remove(peer);
-                true
-            }
-            _ => false,
+        if !self
+            .sessions
+            .get(peer)
+            .is_some_and(|session| session.id() == id)
+        {
+            return false;
         }
+        if let Some(session) = self.sessions.remove(peer) {
+            session.invalidation.send_replace(Some(reason));
+        }
+        true
+    }
+
+    /// Remove only the session with this allocation identifier.
+    ///
+    /// # Migration
+    ///
+    /// Capture the identifier from the caller's own [`Session`] before table insertion can replace that allocation.
+    /// Pass that identifier to stale cleanup callbacks. Timestamps do not identify overlapping allocations.
+    ///
+    /// The former timestamp-only cleanup method is unavailable.
+    ///
+    /// ```compile_fail
+    /// use lptr_secure::session::SessionTable;
+    ///
+    /// fn timestamp_cleanup(
+    ///     table: &mut SessionTable,
+    ///     peer: &lptr_identity::DeviceId,
+    ///     established: std::time::Instant,
+    /// ) {
+    ///     table.remove_if_established_at(peer, established);
+    /// }
+    /// ```
+    pub fn remove_if_id(&mut self, peer: &DeviceId, id: SessionId) -> bool {
+        self.invalidate_if_id(peer, id, SessionInvalidation::Removed)
     }
 
     /// Return a reference to the session for a peer, if one exists.
@@ -609,6 +702,77 @@ mod tests {
         assert!(!tiebreak_keep_initiator(&big, &small));
     }
 
+    /// Retained metadata cannot delay removal or replacement notifications.
+    #[test]
+    fn table_invalidation_reaches_retained_metadata() {
+        let local = test_id(30);
+        let peer = test_id(31);
+        let old = Session::new(peer.clone(), SessionMode::Paired, false);
+        let old_id = old.id();
+        let old_at = old.established_at();
+        let old_signal = old.invalidation_receiver();
+        let mut table = SessionTable::new(local);
+        table.insert(old);
+        let mut new = Session::new(peer.clone(), SessionMode::Paired, false);
+        new.set_established_at_for_test(old_at + std::time::Duration::from_secs(1));
+        let new_id = new.id();
+        let new_at = new.established_at();
+        assert_ne!(old_at, new_at);
+        let new_signal = new.invalidation_receiver();
+        let evicted = table.insert(new).unwrap();
+        assert_eq!(evicted.id(), old_id);
+        assert_eq!(evicted.established_at(), old_at);
+        assert_eq!(*old_signal.borrow(), Some(SessionInvalidation::Replaced));
+        assert_eq!(*new_signal.borrow(), None);
+        assert!(!table.remove_if_id(&peer, old_id));
+        assert_eq!(table.get(&peer).map(Session::id), Some(new_id));
+        assert_eq!(
+            *new_signal.borrow(),
+            None,
+            "stale cleanup must not invalidate the replacement"
+        );
+        let removed = table.remove(&peer).unwrap();
+        assert_eq!(removed.id(), new_id);
+        assert_eq!(removed.established_at(), new_at);
+        assert_eq!(*new_signal.borrow(), Some(SessionInvalidation::Removed));
+        assert_eq!(*old_signal.borrow(), Some(SessionInvalidation::Replaced));
+        assert!(table.is_empty());
+    }
+
+    /// The tie-break invalidates only its loser, in either insertion order.
+    #[test]
+    fn table_invalidation_preserves_the_tiebreak_winner() {
+        let local = test_id(32);
+        let peer = test_id(33);
+        let keep_initiator = tiebreak_keep_initiator(&local, &peer);
+        for winner_first in [true, false] {
+            let winner = Session::new(peer.clone(), SessionMode::Paired, keep_initiator);
+            let loser = Session::new(peer.clone(), SessionMode::Paired, !keep_initiator);
+            let winner_id = winner.id();
+            let loser_id = loser.id();
+            let winner_at = winner.established_at();
+            let loser_at = loser.established_at();
+            let winner_signal = winner.invalidation_receiver();
+            let loser_signal = loser.invalidation_receiver();
+            let mut table = SessionTable::new(local.clone());
+            let (first, second) = if winner_first {
+                (winner, loser)
+            } else {
+                (loser, winner)
+            };
+            assert!(table.insert(first).is_none());
+            let evicted = table.insert(second).unwrap();
+            assert_eq!(evicted.id(), loser_id);
+            assert_eq!(evicted.established_at(), loser_at);
+            assert_eq!(table.get(&peer).unwrap().id(), winner_id);
+            assert_eq!(table.get(&peer).unwrap().established_at(), winner_at);
+            assert_eq!(*winner_signal.borrow(), None);
+            assert_eq!(*loser_signal.borrow(), Some(SessionInvalidation::Replaced));
+            assert!(table.remove_if_id(&peer, winner_id));
+            assert_eq!(*winner_signal.borrow(), Some(SessionInvalidation::Removed));
+        }
+    }
+
     /// The session and the table print no address and no key.
     #[test]
     fn debug_impls_exist() {
@@ -786,42 +950,129 @@ mod tests {
         assert_eq!(table2.len(), 1);
     }
 
-    /// A stale cleanup task must not evict a newer session that a
-    /// reconnect placed into the table. `remove_if_established_at`
-    /// only removes when the timestamp matches.
+    /// Cleanup with an old identifier must not evict a newer session.
     ///
-    /// Falsification: use unconditional `remove` instead of the
-    /// guarded variant -> the newer session is evicted and the test
-    /// fails (RED).
+    /// Falsification: remove the identifier guard from `invalidate_if_id`.
+    /// The preservation assertion then fails because cleanup removes the newer session.
     #[test]
     fn stale_cleanup_does_not_evict_newer_session() {
         let local_id = test_id(20);
         let remote_id = test_id(21);
 
-        let s1 = Session::new(remote_id.clone(), SessionMode::Paired, true);
-        let old_ts = s1.established_at();
+        let old = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let old_id = old.id();
+        let old_ts = old.established_at();
 
         let mut table = SessionTable::new(local_id);
-        assert!(table.insert(s1).is_none());
+        assert!(table.insert(old).is_none());
 
-        // Simulate a reconnect: a newer session displaces the old one.
-        let s2 = Session::new(remote_id.clone(), SessionMode::Paired, true);
-        let new_ts = s2.established_at();
-        let _evicted = table.insert(s2);
+        // A reconnect displaces the old allocation.
+        let mut current = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        current.set_established_at_for_test(old_ts + std::time::Duration::from_secs(1));
+        let current_id = current.id();
+        let current_ts = current.established_at();
+        assert_ne!(old_ts, current_ts, "this case requires distinct timestamps");
+        let _old_metadata = table.insert(current);
 
-        // The stale cleanup task holds the OLD timestamp. It must
-        // NOT evict the new session.
-        let removed = table.remove_if_established_at(&remote_id, old_ts);
+        let removed = table.remove_if_id(&remote_id, old_id);
         assert!(!removed, "stale cleanup must not evict the newer session");
         assert_eq!(
-            table.len(),
-            1,
+            table.get(&remote_id).map(Session::id),
+            Some(current_id),
             "the table must still hold the newer session"
         );
+        assert_eq!(
+            table.get(&remote_id).map(Session::established_at),
+            Some(current_ts),
+            "cleanup must preserve the newer timing metadata"
+        );
 
-        // The newer timestamp DOES match and removes it.
-        let removed2 = table.remove_if_established_at(&remote_id, new_ts);
-        assert!(removed2, "matching timestamp must remove the session");
+        let removed2 = table.remove_if_id(&remote_id, current_id);
+        assert!(removed2, "current cleanup must remove the session");
         assert!(table.is_empty(), "the table must be empty");
+    }
+
+    /// Stale cleanup must preserve a replacement with the same timestamp.
+    ///
+    /// The allocation identifier selects the owner. The timestamp records timing only.
+    #[test]
+    fn stale_cleanup_does_not_evict_equal_timestamp_session() {
+        let local_id = test_id(34);
+        let remote_id = test_id(35);
+        let shared_at = Instant::now();
+
+        let mut old = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        old.set_established_at_for_test(shared_at);
+        let old_id = old.id();
+        let old_signal = old.invalidation_receiver();
+
+        let mut table = SessionTable::new(local_id);
+        assert!(table.insert(old).is_none(), "the first insert must succeed");
+
+        let mut replacement = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        replacement.set_established_at_for_test(shared_at);
+        let replacement_id = replacement.id();
+        let mut replacement_signal = replacement.invalidation_receiver();
+        assert_ne!(
+            old_id, replacement_id,
+            "distinct allocations must have distinct identifiers"
+        );
+
+        let old_metadata = table
+            .insert(replacement)
+            .expect("the replacement must return the old metadata");
+        assert_eq!(old_metadata.id(), old_id);
+        assert_eq!(old_metadata.established_at(), shared_at);
+        assert_eq!(
+            table.get(&remote_id).map(Session::id),
+            Some(replacement_id),
+            "the table must hold the replacement identifier"
+        );
+        assert_eq!(
+            *old_signal.borrow(),
+            Some(SessionInvalidation::Replaced),
+            "replacement must invalidate the old allocation"
+        );
+        assert_eq!(*replacement_signal.borrow(), None);
+
+        let stale_removed = table.remove_if_id(&remote_id, old_id);
+        assert_eq!(
+            table.get(&remote_id).map(Session::id),
+            Some(replacement_id),
+            "stale cleanup must preserve the equal-timestamp replacement"
+        );
+        assert!(!stale_removed, "stale cleanup must report no removal");
+        assert_eq!(
+            *replacement_signal.borrow_and_update(),
+            None,
+            "stale cleanup must not change the replacement signal"
+        );
+        assert!(
+            matches!(replacement_signal.has_changed(), Ok(false)),
+            "the replacement signal must stay open and unchanged"
+        );
+        assert_eq!(
+            *old_signal.borrow(),
+            Some(SessionInvalidation::Replaced),
+            "stale cleanup must preserve the old replacement reason"
+        );
+
+        assert!(
+            table.remove_if_id(&remote_id, replacement_id),
+            "current cleanup must remove the replacement"
+        );
+        assert!(table.is_empty(), "current cleanup must empty the table");
+        assert_eq!(
+            *replacement_signal.borrow(),
+            Some(SessionInvalidation::Removed),
+            "current cleanup must signal removal"
+        );
+        assert_eq!(
+            *old_signal.borrow(),
+            Some(SessionInvalidation::Replaced),
+            "current cleanup must not overwrite the old reason"
+        );
+        assert_eq!(old_metadata.id(), old_id);
+        assert_eq!(old_metadata.established_at(), shared_at);
     }
 }

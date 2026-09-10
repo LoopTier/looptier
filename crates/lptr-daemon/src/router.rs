@@ -5,8 +5,8 @@
 //! params, runs the logic, and returns a server message.
 
 use crate::{
-    Daemon, DialError, SessionCmd, dial_peer_by_id, filter_paired, format_unix_time,
-    transport_error_to_info, trust_error_to_ipc,
+    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, filter_paired,
+    format_unix_time, transport_error_to_info, trust_error_to_ipc,
 };
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
@@ -35,7 +35,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_ACCESS_REQUESTS => handle_access_requests(daemon),
         CMD_ACCESS_DENY => handle_access_deny(daemon, params),
         CMD_POINT_LIST => handle_point_list(daemon),
-        CMD_POINT_REMOVE => handle_point_remove(daemon, params),
+        CMD_POINT_REMOVE => handle_point_remove(daemon, params).await,
         CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
         CMD_NETWORK_LIST => handle_network_list(daemon).await,
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
@@ -247,7 +247,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Get or create a session command channel.
-    let (cmd_tx, established_at) = match get_or_dial(daemon, &peer_id).await {
+    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
         Ok(pair) => pair,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -316,22 +316,12 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         }
     }
 
-    // When every probe timed out, the peer is unreachable. Tear down
-    // the session so the next request dials fresh. Guard the removal
-    // against a replacement session that arrived during the probe
-    // window: remove only the session that was probed (matched by
-    // established_at) and only the channel that belongs to it
-    // (matched by same_channel).
-    if rtts.is_empty() && !probes.is_empty() {
-        if let Ok(mut ch) = daemon.session_channels().lock()
-            && ch.get(&peer_id).is_some_and(|tx| tx.same_channel(&cmd_tx))
-        {
-            ch.remove(&peer_id);
-        }
-        drop(cmd_tx);
-        if let Ok(mut st) = daemon.sessions().lock() {
-            st.remove_if_established_at(&peer_id, established_at);
-        }
+    // The failed operation owns only its captured session, never a later replacement.
+    if rtts.is_empty()
+        && !probes.is_empty()
+        && let Err(error) = daemon.invalidate_session(&cmd_tx)
+    {
+        tracing::debug!(%error, "session invalidation failed");
     }
 
     // Build the summary.
@@ -391,7 +381,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     };
 
     // Get or create a session.
-    let (cmd_tx, _established_at) = match get_or_dial(daemon, &peer_id).await {
+    let cmd_tx = match get_or_dial(daemon, &peer_id).await {
         Ok(pair) => pair,
         Err(e) => return dial_error_to_msg(e),
     };
@@ -401,6 +391,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         let st = daemon.sessions().lock().ok();
         st.as_ref()
             .and_then(|s| s.get(&peer_id))
+            .filter(|session| session.id() == cmd_tx.id())
             .and_then(|s| s.mux().last_latency())
             .map(|d| d.as_micros() as u64)
     };
@@ -448,6 +439,14 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
             .map(|(p, a)| (Some(p), a))
             .unwrap_or((None, None))
     };
+
+    let latency = latency.filter(|_| {
+        daemon.sessions().lock().ok().is_some_and(|table| {
+            table
+                .get(&peer_id)
+                .is_some_and(|session| session.id() == cmd_tx.id())
+        })
+    });
 
     let mut paths: Vec<PathInfo> = Vec::new();
 
@@ -715,7 +714,7 @@ fn handle_point_list(daemon: &Daemon) -> ServerMsg {
 }
 
 /// Handle the `point_remove` command.
-fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -725,36 +724,17 @@ fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(err);
     }
 
-    let mut ts = match daemon.trust_store().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
-    };
-
-    let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
-    match DeviceId::resolve_prefix(&pp.point, &known) {
-        Ok(idx) => {
-            let id = known[idx].clone();
-            match ts.remove(&id) {
-                Ok(Some(_)) => {
-                    // Close any live session for the removed peer.
-                    if let Ok(mut st) = daemon.sessions().lock() {
-                        st.remove(&id);
-                    }
-                    // Drop the command channel so the session task exits.
-                    if let Ok(mut ch) = daemon.session_channels().lock() {
-                        ch.remove(&id);
-                    }
-                    ServerMsg::ok_empty()
-                }
-                Ok(None) => ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
-                Err(e) => {
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    ServerMsg::err(IpcError::with_args("io_error", "error-io", args))
-                }
-            }
+    match daemon.remove_peer_by_prefix(&pp.point).await {
+        Ok(true) => ServerMsg::ok_empty(),
+        Ok(false) => ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+        Err(crate::session_lifecycle::PeerRemovalError::Trust(error)) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), error.to_string());
+            ServerMsg::err(IpcError::with_args("io_error", "error-io", args))
         }
-        Err(_) => ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+        Err(crate::session_lifecycle::PeerRemovalError::LockPoisoned) => {
+            internal_error("lock poisoned")
+        }
     }
 }
 
@@ -806,29 +786,14 @@ fn internal_ipc_error(detail: &str) -> IpcError {
 async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
-) -> Result<(tokio::sync::mpsc::Sender<SessionCmd>, std::time::Instant), DialError> {
-    // Check for an existing session command channel.
-    if let Ok(ch) = daemon.session_channels().lock()
-        && let Some(tx) = ch.get(peer_id).filter(|tx| !tx.is_closed())
+) -> Result<SessionRequest, DialError> {
+    if let Some(request) = daemon
+        .session_request(peer_id)
+        .map_err(crate::admission_error_to_dial)?
     {
-        let established = daemon
-            .sessions()
-            .lock()
-            .ok()
-            .and_then(|st| st.get(peer_id).map(|s| s.established_at()))
-            .unwrap_or_else(std::time::Instant::now);
-        return Ok((tx.clone(), established));
+        return Ok(request);
     }
-
-    // No live session: dial the peer.
-    let tx = dial_peer_by_id(daemon, peer_id).await?;
-    let established = daemon
-        .sessions()
-        .lock()
-        .ok()
-        .and_then(|st| st.get(peer_id).map(|s| s.established_at()))
-        .unwrap_or_else(std::time::Instant::now);
-    Ok((tx, established))
+    dial_session_by_id(daemon, peer_id).await
 }
 
 /// Convert a failed handshake of a dial to an IPC server message.

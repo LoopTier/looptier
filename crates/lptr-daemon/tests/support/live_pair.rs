@@ -4,12 +4,12 @@
 //! run the real handshake drivers, the real pairing runners, and the real
 //! session task between two such services. No stub takes part.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
-use lptr_daemon::{Daemon, SessionCmd, run_session};
+use lptr_daemon::{Daemon, SessionCmd, SessionRequest};
 use lptr_identity::{DeviceId, DeviceSigner};
-use lptr_secure::session::{Session, SessionTable};
+use lptr_secure::session::Session;
 use lptr_secure::{ClientPolicy, DialKind, HandshakeOutcome, ServerConfigs, SessionMode};
 use lptr_trust::wire;
 use lptr_trust::wire::ResponderDecision;
@@ -243,14 +243,12 @@ pub async fn ping_the_target(requester: &Service, target: &Service) -> Duration 
         "the target must read the Device ID of the requester"
     );
 
-    let requester_id = requester.device_id();
-    let cmd_tx = spawn_session(&requester.daemon, dial_stream, target_id, true);
-    let _target_tx = spawn_session(&target.daemon, listen_stream, requester_id, false);
+    let cmd_tx = spawn_session(&requester.daemon, dial_stream, dial_outcome, true).await;
+    let _target_tx = spawn_session(&target.daemon, listen_stream, listen_outcome, false).await;
 
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
     cmd_tx
-        .send(SessionCmd::PingProbe { reply: reply_tx })
-        .await
+        .try_send(SessionCmd::PingProbe { reply: reply_tx })
         .expect("the command must reach the session");
     tokio::time::timeout(STEP_BOUND, reply_rx)
         .await
@@ -259,13 +257,13 @@ pub async fn ping_the_target(requester: &Service, target: &Service) -> Duration 
         .expect("the probe must measure a round trip")
 }
 
-/// Start one session task of a daemon and return its command channel.
-pub fn spawn_session<S>(
+/// Admit one authenticated session through the daemon's production lifecycle.
+pub async fn spawn_session<S>(
     daemon: &Arc<Daemon>,
     stream: S,
-    peer: DeviceId,
+    outcome: HandshakeOutcome,
     is_initiator: bool,
-) -> tokio::sync::mpsc::Sender<SessionCmd>
+) -> SessionRequest
 where
     S: tokio::io::AsyncRead
         + tokio::io::AsyncWrite
@@ -274,25 +272,15 @@ where
         + Send
         + 'static,
 {
-    let session = Session::new(peer.clone(), SessionMode::Paired, is_initiator);
-    let established = session.established_at();
-    let sessions: Arc<Mutex<SessionTable>> = Arc::clone(daemon.sessions());
-    sessions
-        .lock()
-        .expect("the session table lock must hold")
-        .insert(session);
-
-    let channels = Arc::clone(daemon.session_channels());
-    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel::<SessionCmd>(16);
-    channels
-        .lock()
-        .expect("the channel map lock must hold")
-        .insert(peer.clone(), cmd_tx.clone());
-
-    tokio::spawn(async move {
-        run_session(stream, peer, established, sessions, channels, cmd_rx).await;
-    });
-    cmd_tx
+    let session = Session::new(
+        outcome.peer_device_id().clone(),
+        outcome.mode(),
+        is_initiator,
+    );
+    daemon
+        .admit_session(stream, outcome, session)
+        .await
+        .expect("the session must become ready")
 }
 
 /// Report whether a byte sequence holds another one.
