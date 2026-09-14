@@ -5,6 +5,15 @@
 mod common;
 
 use common::{ServiceProcess, lptr_cmd};
+use data_encoding::{BASE32_NOPAD, BASE64};
+use lptr_ipc::{
+    CMD_NETWORK_ADD, CMD_NETWORK_LIST, CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, ClientMsg,
+    NetworkAddExtraParams, NetworkAddParams, NetworkPeersParams, NetworkShowParams,
+    PROTOCOL_VERSION, ServerMsg, decode_frame, encode_body, encode_frame,
+};
+use std::hash::Hasher;
+use std::io::{Read, Write};
+use std::os::unix::net::UnixStream;
 
 /// The virtual address of the seed profile.
 const SEED_ADDR: &str = "198.51.100.1";
@@ -16,6 +25,308 @@ const JOIN_ADDR: &str = "198.51.100.2";
 /// not the EasyTier default port 11010, which a local EasyTier tool
 /// can already own on a validation host.
 const SEED_PORT: u16 = 21010;
+
+/// A synthetic credential with escaped and non-ASCII characters.
+const DEBUG_SECRET: &str = "credential-\"quoted\"\\path-雪-9c42";
+
+/// The network ID of the diagnostic regression.
+const DEBUG_NETWORK_ID: &str = "debug-redaction-network";
+
+/// Start a service with debug logging and local discovery disabled.
+fn debug_overlay_service(data_dir: &std::path::Path) -> ServiceProcess {
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+    ServiceProcess::builder(data_dir)
+        .env("RUST_LOG", "debug")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start()
+}
+
+/// Add both streams of one command to a scan set.
+fn capture_command(
+    captures: &mut Vec<(String, Vec<u8>)>,
+    label: &str,
+    output: &std::process::Output,
+) {
+    captures.push((format!("{label} stdout"), output.stdout.clone()));
+    captures.push((format!("{label} stderr"), output.stderr.clone()));
+}
+
+/// Report whether one byte string holds another byte string.
+fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+}
+
+/// Derive the digest that EasyTier stores for a network credential.
+fn easytier_secret_digest(network_name: &str, network_secret: &str) -> [u8; 32] {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(network_name.as_bytes());
+    hasher.write(network_secret.as_bytes());
+
+    let mut digest = [0u8; 32];
+    for index in 0..4 {
+        let end = (index + 1) * 8;
+        digest[index * 8..end].copy_from_slice(&hasher.finish().to_be_bytes());
+        hasher.write(&digest[..end]);
+    }
+    digest
+}
+
+/// Assert that one capture contains no encoded credential bytes.
+fn assert_no_material(capture: &[u8], material: &[u8], label: &str) {
+    let text = String::from_utf8_lossy(capture);
+    let lower = text.to_ascii_lowercase();
+    let base64 = BASE64.encode(material);
+    let base32 = BASE32_NOPAD.encode(material).to_ascii_lowercase();
+    let hex: String = material.iter().map(|byte| format!("{byte:02x}")).collect();
+    let decimal = format!("{material:?}");
+    let json = serde_json::to_string(material).expect("the byte list must serialize");
+    let toml = toml::Value::Array(
+        material
+            .iter()
+            .map(|byte| toml::Value::Integer(i64::from(*byte)))
+            .collect(),
+    )
+    .to_string();
+
+    assert!(!text.contains(&base64), "{label} contains base64 material");
+    assert!(!lower.contains(&base32), "{label} contains base32 material");
+    assert!(
+        !lower.contains(&hex),
+        "{label} contains hexadecimal material"
+    );
+    assert!(!text.contains(&decimal), "{label} contains Debug material");
+    assert!(!text.contains(&json), "{label} contains JSON material");
+    assert!(!text.contains(&toml), "{label} contains TOML material");
+    assert!(
+        !holds_bytes(capture, material),
+        "{label} contains raw material"
+    );
+}
+
+/// Assert that all outputs hide one network credential and its digest.
+fn assert_no_network_credential(captures: &[(String, Vec<u8>)], network_name: &str, secret: &str) {
+    let secret_debug = format!("{secret:?}");
+    let secret_json = serde_json::to_string(secret).expect("the secret must serialize");
+    let secret_toml = toml::Value::String(secret.to_string()).to_string();
+    let digest = easytier_secret_digest(network_name, secret);
+
+    for (label, capture) in captures {
+        let text = String::from_utf8_lossy(capture);
+        assert!(!text.contains(secret), "{label} contains the credential");
+        assert!(!text.contains(&secret_debug), "{label} contains Debug text");
+        assert!(!text.contains(&secret_json), "{label} contains JSON text");
+        assert!(!text.contains(&secret_toml), "{label} contains TOML text");
+        assert_no_material(capture, secret.as_bytes(), &format!("{label} credential"));
+        assert_no_material(capture, &digest, &format!("{label} digest"));
+    }
+}
+
+/// Send one IPC request and return every reply frame byte.
+fn ipc_reply(
+    data_dir: &std::path::Path,
+    command: &str,
+    params: Vec<u8>,
+    expected_ok: bool,
+) -> Vec<u8> {
+    let mut socket = UnixStream::connect(data_dir.join("lptr.sock"))
+        .expect("the service socket must accept the request");
+    let timeout = std::time::Duration::from_secs(40);
+    socket
+        .set_read_timeout(Some(timeout))
+        .expect("the reply timeout must apply");
+    socket
+        .set_write_timeout(Some(timeout))
+        .expect("the request timeout must apply");
+
+    let request = ClientMsg::Request {
+        v: PROTOCOL_VERSION,
+        cmd: command.to_string(),
+        params,
+    };
+    let request = encode_frame(&request).expect("the request must encode");
+    socket
+        .write_all(&request)
+        .expect("the service must read the request");
+    socket
+        .shutdown(std::net::Shutdown::Write)
+        .expect("the request stream must close");
+
+    let mut reply = Vec::new();
+    socket
+        .read_to_end(&mut reply)
+        .expect("the service must finish the reply");
+    assert!(!reply.is_empty(), "the service must send a reply");
+
+    let mut offset = 0usize;
+    let mut final_ok = None;
+    while offset < reply.len() {
+        let (message, used) = decode_frame::<ServerMsg>(&reply[offset..])
+            .expect("each service reply frame must decode");
+        offset += used;
+        if let ServerMsg::Final { ok, .. } = message {
+            assert!(final_ok.is_none(), "the service must send one final reply");
+            final_ok = Some(ok);
+        }
+    }
+    assert_eq!(
+        final_ok,
+        Some(expected_ok),
+        "the final reply result must match"
+    );
+    reply
+}
+
+/// Capture useful command output and complete IPC replies for one profile.
+fn capture_network_views(
+    data_dir: &std::path::Path,
+    profile: &str,
+    label: &str,
+    captures: &mut Vec<(String, Vec<u8>)>,
+) {
+    for args in [
+        vec!["network", "list"],
+        vec!["network", "show", profile],
+        vec!["network", "peers", profile],
+    ] {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(&args)
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("the network view must run");
+        assert!(
+            output.status.success(),
+            "the network view must succeed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        capture_command(captures, &format!("{label} {}", args.join(" ")), &output);
+    }
+
+    let list = ipc_reply(data_dir, CMD_NETWORK_LIST, Vec::new(), true);
+    captures.push((format!("{label} raw network list reply"), list));
+
+    let show = encode_body(&NetworkShowParams {
+        network: profile.to_string(),
+    })
+    .expect("the show parameters must encode");
+    captures.push((
+        format!("{label} raw network show reply"),
+        ipc_reply(data_dir, CMD_NETWORK_SHOW, show, true),
+    ));
+
+    let peers = encode_body(&NetworkPeersParams {
+        network: profile.to_string(),
+    })
+    .expect("the peers parameters must encode");
+    captures.push((
+        format!("{label} raw network peers reply"),
+        ipc_reply(data_dir, CMD_NETWORK_PEERS, peers, true),
+    ));
+}
+
+/// Require useful handshake and maintenance diagnostics.
+fn assert_useful_debug_diagnostics(
+    capture: &common::ServiceCapture,
+    network_name: &str,
+    handshake_message: &str,
+    label: &str,
+) {
+    let text = String::from_utf8_lossy(&capture.stdout).to_string()
+        + &String::from_utf8_lossy(&capture.stderr);
+    let maintenance = text
+        .lines()
+        .find(|line| line.contains("clear_expired_peer"))
+        .unwrap_or_else(|| panic!("{label} must contain route maintenance"));
+    assert!(
+        maintenance.contains("service_impl=PeerRouteServiceImpl"),
+        "{label} maintenance must contain the route service"
+    );
+    assert_redacted_network_identity(maintenance, network_name, label);
+
+    let route_drop = text
+        .lines()
+        .find(|line| line.contains("PeerRoute drop"))
+        .unwrap_or_else(|| panic!("{label} must contain PeerRoute drop"));
+    assert!(
+        route_drop.contains("service=PeerRouteServiceImpl"),
+        "{label} route drop must contain the route service"
+    );
+    assert_redacted_network_identity(route_drop, network_name, label);
+
+    let handshake = text
+        .lines()
+        .find(|line| line.contains(handshake_message))
+        .unwrap_or_else(|| panic!("{label} must contain {handshake_message}"));
+    for field in [
+        "INFO",
+        "magic",
+        "my_peer_id",
+        "version",
+        "features",
+        "network_name",
+        "network_secret_digest: Some(\"<redacted>\")",
+    ] {
+        assert!(handshake.contains(field), "{label} must contain {field}");
+    }
+}
+
+/// Require the expected redacted network identity on one event.
+fn assert_redacted_network_identity(line: &str, network_name: &str, label: &str) {
+    assert!(line.contains(network_name), "{label} must name the network");
+    assert!(
+        line.contains("network_secret: Some(\"<redacted>\")"),
+        "{label} must redact the network secret"
+    );
+    assert!(
+        line.contains("network_secret_digest: Some(\"<redacted>\")"),
+        "{label} must redact the network digest"
+    );
+}
+
+/// Require the remaining shutdown diagnostics from one Service.
+fn assert_complete_teardown(capture: &common::ServiceCapture, label: &str) {
+    let text = String::from_utf8_lossy(&capture.stdout).to_string()
+        + &String::from_utf8_lossy(&capture.stderr);
+    let peer_map_drop = text
+        .lines()
+        .find(|line| line.contains("PeerMap is dropped"))
+        .unwrap_or_else(|| panic!("{label} must contain PeerMap drop"));
+    assert!(
+        peer_map_drop.contains("network=NetworkIdentity"),
+        "{label} PeerMap drop must contain its network"
+    );
+    assert!(
+        !text.contains("did not close within the deadline"),
+        "{label} must complete the overlay close"
+    );
+}
+
+/// Require a successful child exit and complete pipe reads.
+fn assert_complete_capture(capture: &common::ServiceCapture, label: &str) {
+    assert!(capture.status.success(), "{label} must exit successfully");
+    assert_eq!(
+        capture.stdout_read_error, None,
+        "{label} stdout must reach EOF"
+    );
+    assert_eq!(
+        capture.stderr_read_error, None,
+        "{label} stderr must reach EOF"
+    );
+}
+
+/// Wait for the periodic route-maintenance record.
+fn wait_for_maintenance(service: &ServiceProcess, network_name: &str, label: &str) {
+    let line = service
+        .wait_for_log_line("clear_expired_peer", std::time::Duration::from_secs(70))
+        .unwrap_or_else(|| panic!("{label} must emit route maintenance"));
+    assert!(
+        line.contains(network_name),
+        "the record must name the network"
+    );
+}
 
 /// Wait until the seed listener accepts a connection.
 ///
@@ -100,6 +411,246 @@ fn wait_for_peer_address(dir: &std::path::Path, name: &str, address: &str, secs:
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
     false
+}
+
+/// Debug diagnostics retain useful records without exposing credentials.
+///
+/// Two embedded nodes add matching profiles and join over loopback.
+/// Both Services then restart and rejoin the same profiles.
+/// Local discovery stays disabled through an invalid D-Bus address.
+///
+/// The scan reads every command output and every raw IPC reply.
+/// It stops each Service before it reads the complete diagnostics.
+///
+/// Falsification: restore derived `Debug` on the runtime identity.
+/// The maintenance or teardown scan then finds the credential.
+#[test]
+fn lan_easytier_network_debug_output_redacts_secrets() {
+    let seed_dir = tempfile::TempDir::new().expect("the seed directory must exist");
+    let joiner_dir = tempfile::TempDir::new().expect("the joiner directory must exist");
+    let mut captures = Vec::<(String, Vec<u8>)>::new();
+
+    let mut seed_service = debug_overlay_service(seed_dir.path());
+    let mut joiner_service = debug_overlay_service(joiner_dir.path());
+
+    let seed_add = lptr_cmd(seed_dir.path())
+        .env("LC_ALL", "C")
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-debug-seed",
+            "--network-id",
+            DEBUG_NETWORK_ID,
+            "--secret-stdin",
+            "--address",
+            SEED_ADDR,
+        ])
+        .write_stdin(format!("{DEBUG_SECRET}\n"))
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("the seed add must run");
+    assert!(
+        seed_add.status.success(),
+        "the seed add must succeed: {}",
+        String::from_utf8_lossy(&seed_add.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&seed_add.stdout).contains("et-debug-seed"),
+        "the seed add must name its profile"
+    );
+    capture_command(&mut captures, "initial seed add", &seed_add);
+    assert!(
+        wait_for_listener(15),
+        "the seed must open the overlay listener"
+    );
+
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    let joiner_add = lptr_cmd(joiner_dir.path())
+        .env("LC_ALL", "C")
+        .args([
+            "network",
+            "add",
+            "easytier",
+            "--name",
+            "et-debug-joiner",
+            "--network-id",
+            DEBUG_NETWORK_ID,
+            "--secret-stdin",
+            "--peer",
+            &peer_url,
+            "--address",
+            JOIN_ADDR,
+        ])
+        .write_stdin(format!("{DEBUG_SECRET}\n"))
+        .timeout(std::time::Duration::from_secs(30))
+        .output()
+        .expect("the joiner add must run");
+    assert!(
+        joiner_add.status.success(),
+        "the joiner add must succeed: {}",
+        String::from_utf8_lossy(&joiner_add.stderr)
+    );
+    capture_command(&mut captures, "initial joiner add", &joiner_add);
+
+    let initial_seed = wait_for_joined(seed_dir.path(), "et-debug-seed", 40);
+    assert!(
+        initial_seed.contains(SEED_ADDR),
+        "the seed must show its virtual address: {initial_seed}"
+    );
+    let initial_joiner = wait_for_joined(joiner_dir.path(), "et-debug-joiner", 40);
+    assert!(
+        initial_joiner.contains(JOIN_ADDR),
+        "the joiner must show its virtual address: {initial_joiner}"
+    );
+    assert!(
+        wait_for_peer_address(seed_dir.path(), "et-debug-seed", JOIN_ADDR, 40),
+        "the seed must list the joiner address"
+    );
+    capture_network_views(
+        seed_dir.path(),
+        "et-debug-seed",
+        "initial seed",
+        &mut captures,
+    );
+    capture_network_views(
+        joiner_dir.path(),
+        "et-debug-joiner",
+        "initial joiner",
+        &mut captures,
+    );
+
+    wait_for_maintenance(&seed_service, DEBUG_NETWORK_ID, "the initial seed");
+    wait_for_maintenance(&joiner_service, DEBUG_NETWORK_ID, "the initial joiner");
+
+    let joiner_capture = joiner_service.stop_and_collect();
+    let seed_capture = seed_service.stop_and_collect();
+    let initial_outputs = vec![
+        (
+            "initial seed stdout".to_string(),
+            seed_capture.stdout.clone(),
+        ),
+        (
+            "initial seed stderr".to_string(),
+            seed_capture.stderr.clone(),
+        ),
+        (
+            "initial joiner stdout".to_string(),
+            joiner_capture.stdout.clone(),
+        ),
+        (
+            "initial joiner stderr".to_string(),
+            joiner_capture.stderr.clone(),
+        ),
+    ];
+    assert_no_network_credential(&captures, DEBUG_NETWORK_ID, DEBUG_SECRET);
+    assert_no_network_credential(&initial_outputs, DEBUG_NETWORK_ID, DEBUG_SECRET);
+    captures.extend(initial_outputs);
+
+    let mut restored_seed_service = debug_overlay_service(seed_dir.path());
+    let mut restored_joiner_service = debug_overlay_service(joiner_dir.path());
+    assert!(
+        wait_for_listener(20),
+        "the restored seed must open the overlay listener"
+    );
+
+    let restored_seed = wait_for_joined(seed_dir.path(), "et-debug-seed", 40);
+    assert!(
+        restored_seed.contains(SEED_ADDR),
+        "the restored seed must rejoin: {restored_seed}"
+    );
+    let restored_joiner = wait_for_joined(joiner_dir.path(), "et-debug-joiner", 40);
+    assert!(
+        restored_joiner.contains(JOIN_ADDR),
+        "the restored joiner must rejoin: {restored_joiner}"
+    );
+    assert!(
+        wait_for_peer_address(seed_dir.path(), "et-debug-seed", JOIN_ADDR, 40),
+        "the restored seed must list the joiner"
+    );
+    capture_network_views(
+        seed_dir.path(),
+        "et-debug-seed",
+        "restored seed",
+        &mut captures,
+    );
+    capture_network_views(
+        joiner_dir.path(),
+        "et-debug-joiner",
+        "restored joiner",
+        &mut captures,
+    );
+
+    wait_for_maintenance(
+        &restored_seed_service,
+        DEBUG_NETWORK_ID,
+        "the restored seed",
+    );
+    wait_for_maintenance(
+        &restored_joiner_service,
+        DEBUG_NETWORK_ID,
+        "the restored joiner",
+    );
+
+    let restored_joiner_capture = restored_joiner_service.stop_and_collect();
+    let restored_seed_capture = restored_seed_service.stop_and_collect();
+    let restored_outputs = vec![
+        (
+            "restored seed stdout".to_string(),
+            restored_seed_capture.stdout.clone(),
+        ),
+        (
+            "restored seed stderr".to_string(),
+            restored_seed_capture.stderr.clone(),
+        ),
+        (
+            "restored joiner stdout".to_string(),
+            restored_joiner_capture.stdout.clone(),
+        ),
+        (
+            "restored joiner stderr".to_string(),
+            restored_joiner_capture.stderr.clone(),
+        ),
+    ];
+    assert_no_network_credential(&restored_outputs, DEBUG_NETWORK_ID, DEBUG_SECRET);
+    captures.extend(restored_outputs);
+    assert_no_network_credential(&captures, DEBUG_NETWORK_ID, DEBUG_SECRET);
+
+    assert_complete_capture(&seed_capture, "initial seed capture");
+    assert_complete_capture(&joiner_capture, "initial joiner capture");
+    assert_complete_capture(&restored_seed_capture, "restored seed capture");
+    assert_complete_capture(&restored_joiner_capture, "restored joiner capture");
+
+    assert_useful_debug_diagnostics(
+        &seed_capture,
+        DEBUG_NETWORK_ID,
+        "handshake request:",
+        "initial seed diagnostics",
+    );
+    assert_useful_debug_diagnostics(
+        &joiner_capture,
+        DEBUG_NETWORK_ID,
+        "handshake response:",
+        "initial joiner diagnostics",
+    );
+    assert_useful_debug_diagnostics(
+        &restored_seed_capture,
+        DEBUG_NETWORK_ID,
+        "handshake request:",
+        "restored seed diagnostics",
+    );
+    assert_useful_debug_diagnostics(
+        &restored_joiner_capture,
+        DEBUG_NETWORK_ID,
+        "handshake response:",
+        "restored joiner diagnostics",
+    );
+
+    assert_complete_teardown(&seed_capture, "initial seed teardown");
+    assert_complete_teardown(&joiner_capture, "initial joiner teardown");
+    assert_complete_teardown(&restored_seed_capture, "restored seed teardown");
+    assert_complete_teardown(&restored_joiner_capture, "restored joiner teardown");
 }
 
 /// Two services with EasyTier profiles joined over localhost with a
@@ -326,9 +877,12 @@ fn two_profiles() {
 /// text for every failure -> the error carries no reason and the first
 /// assertion fails.
 #[test]
-fn add_failure_reports_the_stack_reason() {
+fn lan_add_failure_reports_the_stack_reason() {
     let tmp = tempfile::TempDir::new().unwrap();
-    let _svc = ServiceProcess::start(tmp.path());
+    let mut service = debug_overlay_service(tmp.path());
+    let network_name = "bad-net";
+    let secret = "bad-\"peer\"\\secret-雪-7f12";
+    let mut captures = Vec::new();
 
     // A peer value that is not a URL fails inside the config parser.
     let add = lptr_cmd(tmp.path())
@@ -340,12 +894,12 @@ fn add_failure_reports_the_stack_reason() {
             "--name",
             "et-bad-peer",
             "--network-id",
-            "bad-net",
+            network_name,
             "--secret-stdin",
             "--peer",
             "not-a-url",
         ])
-        .write_stdin("bad-net-secret\n")
+        .write_stdin(format!("{secret}\n"))
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add must run");
@@ -359,9 +913,40 @@ fn add_failure_reports_the_stack_reason() {
         "the error must carry the reason from the stack: {stderr}"
     );
     assert!(
-        !stderr.contains("bad-net-secret"),
+        !stderr.contains(secret),
         "the error must not carry the network secret: {stderr}"
     );
+    capture_command(&mut captures, "invalid peer add", &add);
+
+    let params = encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "et-bad-peer-reply".to_string(),
+        secret: Some(secret.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some(network_name.to_string()),
+            peer: Some("not-a-url".to_string()),
+            address: Some("auto".to_string()),
+        }),
+    })
+    .expect("the failed add parameters must encode");
+    captures.push((
+        "invalid peer raw reply".to_string(),
+        ipc_reply(tmp.path(), CMD_NETWORK_ADD, params, false),
+    ));
+
+    let service_capture = service.stop_and_collect();
+    assert_complete_capture(&service_capture, "invalid peer service capture");
+    captures.push((
+        "invalid peer service stdout".to_string(),
+        service_capture.stdout,
+    ));
+    captures.push((
+        "invalid peer service stderr".to_string(),
+        service_capture.stderr,
+    ));
+    assert_no_network_credential(&captures, network_name, secret);
 }
 
 /// A seed profile whose listener port is already taken must fail the
@@ -374,14 +959,17 @@ fn add_failure_reports_the_stack_reason() {
 /// EasyTier join -> the add reports success and the first assertion
 /// fails.
 #[test]
-fn occupied_listener_port_fails_the_add() {
+fn lan_occupied_listener_port_fails_the_add() {
     let tmp = tempfile::TempDir::new().unwrap();
+    let network_name = "busy-net";
+    let secret = "busy-\"port\"\\secret-雪-8a34";
+    let mut captures = Vec::new();
     // Hold the overlay port before the service starts, so the seed
     // listener cannot bind it.
     let blocker = std::net::TcpListener::bind(("0.0.0.0", SEED_PORT))
         .expect("the test must hold the overlay port");
 
-    let _svc = ServiceProcess::start(tmp.path());
+    let mut service = debug_overlay_service(tmp.path());
 
     let add = lptr_cmd(tmp.path())
         .env("LC_ALL", "C")
@@ -392,12 +980,12 @@ fn occupied_listener_port_fails_the_add() {
             "--name",
             "et-busy-port",
             "--network-id",
-            "busy-net",
+            network_name,
             "--secret-stdin",
             "--address",
             SEED_ADDR,
         ])
-        .write_stdin("busy-port-secret\n")
+        .write_stdin(format!("{secret}\n"))
         .timeout(std::time::Duration::from_secs(30))
         .output()
         .expect("add must run");
@@ -415,9 +1003,28 @@ fn occupied_listener_port_fails_the_add() {
         "the error must carry the bind reason from the stack: {stderr}"
     );
     assert!(
-        !stderr.contains("busy-port-secret"),
+        !stderr.contains(secret),
         "the error must not carry the network secret: {stderr}"
     );
+    capture_command(&mut captures, "occupied listener add", &add);
+
+    let params = encode_body(&NetworkAddParams {
+        network_type: "easytier".to_string(),
+        name: "et-busy-port-reply".to_string(),
+        secret: Some(secret.to_string()),
+        params: Some(NetworkAddExtraParams {
+            control_server: None,
+            hostname: None,
+            network_id: Some(network_name.to_string()),
+            peer: None,
+            address: Some(SEED_ADDR.to_string()),
+        }),
+    })
+    .expect("the occupied add parameters must encode");
+    captures.push((
+        "occupied listener raw reply".to_string(),
+        ipc_reply(tmp.path(), CMD_NETWORK_ADD, params, false),
+    ));
 
     // The failed add must roll the profile back, so the list stays empty
     // of the EasyTier row.
@@ -432,8 +1039,24 @@ fn occupied_listener_port_fails_the_add() {
         !list_out.contains("et-busy-port"),
         "a failed add must leave no profile behind: {list_out}"
     );
+    capture_command(&mut captures, "list after occupied add", &list);
+    captures.push((
+        "list reply after occupied add".to_string(),
+        ipc_reply(tmp.path(), CMD_NETWORK_LIST, Vec::new(), true),
+    ));
 
     drop(blocker);
+    let service_capture = service.stop_and_collect();
+    assert_complete_capture(&service_capture, "occupied listener service capture");
+    captures.push((
+        "occupied listener service stdout".to_string(),
+        service_capture.stdout,
+    ));
+    captures.push((
+        "occupied listener service stderr".to_string(),
+        service_capture.stderr,
+    ));
+    assert_no_network_credential(&captures, network_name, secret);
 }
 
 /// One isolation identity for a seed or a joiner profile.

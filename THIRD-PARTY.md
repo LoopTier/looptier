@@ -23,4 +23,7 @@ This file lists the third-party components that `lptr` links or embeds.
   LGPL-3.0 section 4(d)(0) is satisfied because recombination is
   possible from the published source. The project decision record covers the
   acceptance.
-- Crates: `easytier`, `easytier-ffi`, `easytier-proto`
+- Crates: `easytier`, `easytier-core`, `easytier-ffi`, `easytier-proto`
+- Local patch: `easytier-core` is vendored from the same pin.
+  Its network identity and handshake diagnostics redact credential values.
+  Operational values and serialization remain unchanged.

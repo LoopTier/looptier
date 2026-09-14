@@ -35,10 +35,24 @@ pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {
 #[allow(dead_code)]
 #[must_use = "the reader thread must be joined before a snapshot"]
 pub fn capture_stream<R>(
+    stream: R,
+    bytes: Arc<Mutex<Vec<u8>>>,
+    lines: Arc<Mutex<Vec<String>>>,
+    sender: Option<std::sync::mpsc::Sender<String>>,
+) -> JoinHandle<()>
+where
+    R: Read + Send + 'static,
+{
+    capture_stream_with_error(stream, bytes, lines, sender, None)
+}
+
+/// Read one stream and preserve a read error when requested.
+fn capture_stream_with_error<R>(
     mut stream: R,
     bytes: Arc<Mutex<Vec<u8>>>,
     lines: Arc<Mutex<Vec<String>>>,
     sender: Option<std::sync::mpsc::Sender<String>>,
+    read_error: Option<Arc<Mutex<Option<String>>>>,
 ) -> JoinHandle<()>
 where
     R: Read + Send + 'static,
@@ -48,8 +62,16 @@ where
         let mut pending: Vec<u8> = Vec::new();
         loop {
             let read = match stream.read(&mut buffer) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
                 Ok(count) => count,
+                Err(error) => {
+                    if let Some(sink) = read_error.as_ref()
+                        && let Ok(mut kept) = sink.lock()
+                    {
+                        *kept = Some(error.to_string());
+                    }
+                    break;
+                }
             };
             if let Ok(mut kept) = bytes.lock() {
                 kept.extend_from_slice(&buffer[..read]);
@@ -157,6 +179,10 @@ pub struct ServiceProcess {
     stderr_bytes: Arc<Mutex<Vec<u8>>>,
     /// Every raw stdout byte of the process.
     stdout_bytes: Arc<Mutex<Vec<u8>>>,
+    /// The first stderr read error, if one occurred.
+    stderr_read_error: Arc<Mutex<Option<String>>>,
+    /// The first stdout read error, if one occurred.
+    stdout_read_error: Arc<Mutex<Option<String>>>,
     /// The reader thread of stderr, until the join takes it.
     stderr_reader: Option<JoinHandle<()>>,
     /// The reader thread of stdout, until the join takes it.
@@ -181,6 +207,12 @@ pub struct ServiceCapture {
     pub stdout: Vec<u8>,
     /// Every raw stderr byte of the service.
     pub stderr: Vec<u8>,
+    /// The successful or failed status from the child process.
+    pub status: std::process::ExitStatus,
+    /// The stdout read error, if the capture ended with an error.
+    pub stdout_read_error: Option<String>,
+    /// The stderr read error, if the capture ended with an error.
+    pub stderr_read_error: Option<String>,
 }
 
 /// Builder for a `ServiceProcess` with extra configuration.
@@ -244,23 +276,27 @@ impl ServiceProcess {
         // Buffer stderr in the background, as bytes and as lines.
         let stderr_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stderr_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let stderr_reader = capture_stream(
+        let stderr_read_error = Arc::new(Mutex::new(None));
+        let stderr_reader = capture_stream_with_error(
             stderr,
             Arc::clone(&stderr_bytes),
             Arc::clone(&stderr_lines),
             None,
+            Some(Arc::clone(&stderr_read_error)),
         );
 
         // Buffer stdout the same way. The channel lets the constructor
         // wait for the ready line.
         let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let stdout_bytes = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let stdout_read_error = Arc::new(Mutex::new(None));
         let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let stdout_reader = capture_stream(
+        let stdout_reader = capture_stream_with_error(
             stdout,
             Arc::clone(&stdout_bytes),
             Arc::clone(&stdout_lines),
             Some(tx),
+            Some(Arc::clone(&stdout_read_error)),
         );
 
         let timeout = std::time::Duration::from_secs(15);
@@ -305,6 +341,8 @@ impl ServiceProcess {
             stdout_lines,
             stderr_bytes,
             stdout_bytes,
+            stderr_read_error,
+            stdout_read_error,
             stderr_reader: Some(stderr_reader),
             stdout_reader: Some(stdout_reader),
             unreaped: false,
@@ -348,12 +386,13 @@ impl ServiceProcess {
     /// into a false green.
     #[allow(dead_code)]
     pub fn stop_and_collect(&mut self) -> ServiceCapture {
-        assert!(
-            self.stop(SERVICE_STOP_BOUND),
-            "the service must exit on SIGTERM within {SERVICE_STOP_BOUND:?}; \
-             a killed service writes no tail, and a scan of that log is a \
-             false green"
-        );
+        let Some(status) = self.stop_with_status(SERVICE_STOP_BOUND) else {
+            panic!(
+                "the service must exit on SIGTERM within {SERVICE_STOP_BOUND:?}; \
+                 a killed service writes no tail, and a scan of that log is a \
+                 false green"
+            );
+        };
         if let Some(handle) = self.stdout_reader.take() {
             join_reader(handle, "service stdout");
         }
@@ -371,6 +410,17 @@ impl ServiceProcess {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone(),
+            status,
+            stdout_read_error: self
+                .stdout_read_error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
+            stderr_read_error: self
+                .stderr_read_error
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone(),
         }
     }
 
@@ -385,16 +435,16 @@ impl ServiceProcess {
     /// after that bound sets the `unreaped` flag, and every later stop
     /// returns at once. A stalled reap therefore holds no test.
     ///
-    /// Returns true when the process exited by itself. A false return
-    /// means that SIGKILL ended it, so the tail of its output is lost.
-    fn stop(&mut self, bound: std::time::Duration) -> bool {
+    /// Returns the status when the process exited by itself.
+    /// `None` means that SIGKILL ended it or the reap failed.
+    fn stop_with_status(&mut self, bound: std::time::Duration) -> Option<std::process::ExitStatus> {
         if self.unreaped {
-            return false;
+            return None;
         }
         match self.child.try_wait() {
-            Ok(Some(_)) => return true, // already exited
-            Err(_) => return false,     // cannot determine state
-            Ok(None) => {}              // still running, continue to signal
+            Ok(Some(status)) => return Some(status), // already exited
+            Err(_) => return None,                   // cannot determine state
+            Ok(None) => {}                           // still running, continue to signal
         }
 
         let pid = self.child.id() as i32;
@@ -404,15 +454,15 @@ impl ServiceProcess {
         unsafe {
             libc::kill(pid, libc::SIGTERM);
         }
-        if self.wait(bound).is_some() {
-            return true;
+        if let Some(status) = self.wait(bound) {
+            return Some(status);
         }
         // SIGKILL as a fallback. The reap carries its own bound.
         let _ = self.child.kill();
         if self.wait(SERVICE_KILL_REAP_BOUND).is_none() {
             self.unreaped = true;
         }
-        false
+        None
     }
 
     /// Wait for one line of the service log.
@@ -472,7 +522,7 @@ impl ServiceProcess {
 
 impl Drop for ServiceProcess {
     fn drop(&mut self) {
-        self.stop(SERVICE_DROP_BOUND);
+        let _ = self.stop_with_status(SERVICE_DROP_BOUND);
     }
 }
 

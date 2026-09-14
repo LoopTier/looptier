@@ -42,7 +42,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=occupied_listener_port_fails_the_add) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
 test-group = "easytier-seed"
 
 # Each abandon test starts a real embedded Tailscale node. The node
@@ -92,7 +92,7 @@ test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=occupied_listener_port_fails_the_add) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
+filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
 test-group = "easytier-seed"
 
 [profile.evidence.junit]

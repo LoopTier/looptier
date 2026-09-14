@@ -1494,7 +1494,6 @@ dependencies = [
 [[package]]
 name = "easytier-core"
 version = "2.6.4"
-source = "git+https://github.com/EasyTier/EasyTier?rev=81487c3#81487c363a56779e745eae927e130a813535c71e"
 dependencies = [
  "aes-gcm",
  "anyhow",

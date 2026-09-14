@@ -10,7 +10,7 @@ members = [
     "crates/lptr-transport",
     "crates/lptr-trust",
 ]
-exclude = ["vendor/zeroconf"]
+exclude = ["vendor/zeroconf", "vendor/easytier-core"]
 
 [workspace.package]
 edition = "2024"
@@ -31,3 +31,6 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["aws_
 # directly. The feature set matches the set that rustls enables, so the
 # direct line adds no crate to the tree.
 aws-lc-rs = { version = "1.18.0", default-features = false, features = ["aws-lc-sys"] }
+
+[patch."https://github.com/EasyTier/EasyTier"]
+easytier-core = { path = "vendor/easytier-core" }

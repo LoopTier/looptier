@@ -1,6 +1,14 @@
 LoopTier
 Copyright 2026 the LoopTier contributors
 
+This product includes a modified EasyTier `easytier-core` crate:
+
+  Source: https://github.com/EasyTier/EasyTier
+  Commit: 81487c363a56779e745eae927e130a813535c71e
+  License: GNU Lesser General Public License, version 3 or later
+  License file: vendor/easytier-core/LICENSE
+  Modification: Network identity and handshake diagnostics redact credential values.
+
 This product includes data from the Matrix specification:
 
   File: crates/lptr-trust/data/sas-emoji.json
