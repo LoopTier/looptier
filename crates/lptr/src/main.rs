@@ -997,7 +997,17 @@ fn cmd_control_request_ipc(
                     ok: false,
                     error: Some(e),
                     ..
-                } => return Err(CliError::Client(ClientError::IpcError(e))),
+                } => {
+                    // This Point already controls the target. The
+                    // command reports the link and opens no connection.
+                    // The stop is not a failure, so the exit code is
+                    // zero.
+                    if e.code == lptr_ipc::ERR_LINK_EXISTS {
+                        println!("{}", cat.render_ipc_error(&e));
+                        return Ok(());
+                    }
+                    return Err(CliError::Client(ClientError::IpcError(e)));
+                }
                 ServerMsg::Final { .. } => {
                     return Err(CliError::Client(ClientError::Protocol(
                         cat.error_unexpected_reply(),

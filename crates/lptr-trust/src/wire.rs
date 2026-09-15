@@ -1406,9 +1406,10 @@ where
                 }),
             }
         }
-        LinkMsg::LinkDeny { .. } => {
+        LinkMsg::LinkDeny { reason } => {
             // A deny is not a verification failure. Set the state to
-            // Denied without bumping the cooldown counter.
+            // Denied without bumping the cooldown counter. The reason
+            // reaches the caller, so it can name the existing link.
             {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                     context: "lock link manager".to_string(),
@@ -1421,7 +1422,7 @@ where
                 linked: false,
                 cancelled: false,
                 triple: None,
-                deny_reason: None,
+                deny_reason: reason,
             })
         }
         LinkMsg::LinkCancel {} => {
