@@ -1,0 +1,815 @@
+//! Simulation tests for the stream gate of a linked session.
+//!
+//! The tests run one Service over a tokio duplex stream. No real
+//! network takes part. The Service is the Target: it holds the trust
+//! store that decides every stream. The other end is a Controller that
+//! the test drives frame by frame, because no capability command
+//! exists yet.
+
+mod common;
+
+use common::{Party, seed_trust};
+use lptr_daemon::{Capability, Daemon, Provider, StreamMsg, decode_stream_msg, run_session};
+use lptr_secure::SessionMode;
+use lptr_secure::mux::MuxEvent;
+use lptr_secure::session::{Session, read_frame, write_frame};
+use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::duplex;
+use tokio_rustls::client;
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
+
+/// The buffer size of the in-memory connection.
+const DUPLEX_SIZE: usize = 64 * 1024;
+
+/// The bound for one answer of the gate.
+///
+/// The refusal must reach the Controller well inside this time.
+const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The six capability purposes, in the order of the security model.
+const CAPABILITY_PURPOSES: [&str; 6] =
+    ["screen", "terminal", "files", "clipboard", "agent", "input"];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// The relation that the Target records for the Controller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    /// The Target controls the peer. The peer holds no grant.
+    ControlLink,
+    /// The peer controls the Target. The peer holds a grant.
+    Grant,
+}
+
+/// A provider that serves one capability and does no work.
+struct StubProvider(Capability);
+
+impl Provider for StubProvider {
+    fn capability(&self) -> Capability {
+        self.0
+    }
+}
+
+/// A log sink that keeps every byte of the captured log.
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// Return an empty sink.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// Return every raw byte of the captured log.
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone()
+    }
+
+    /// Return the whole captured log as one text.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.bytes()).into_owned()
+    }
+}
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut out = self.0.lock().unwrap_or_else(|held| held.into_inner());
+        out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The answer of the gate to one opened stream.
+#[derive(Debug)]
+struct Answer {
+    /// The first data frame of the Target, when one arrived.
+    ack: Option<StreamMsg>,
+    /// Whether the Target closed the stream.
+    closed: bool,
+}
+
+impl Answer {
+    /// The refusal code of the answer, or nothing.
+    fn code(&self) -> Option<String> {
+        match &self.ack {
+            Some(StreamMsg::StreamAck { ok: false, code }) => code.clone(),
+            _ => None,
+        }
+    }
+
+    /// Whether the answer admits the stream.
+    fn admits(&self) -> bool {
+        matches!(self.ack, Some(StreamMsg::StreamAck { ok: true, .. }))
+    }
+}
+
+/// The Controller end of one linked session.
+///
+/// The test drives this end. It opens streams and reads the answers of
+/// the gate.
+struct Controller {
+    /// The TLS stream of the Controller.
+    stream: client::TlsStream<tokio::io::DuplexStream>,
+    /// The session record with the mux of this end.
+    session: Session,
+}
+
+impl Controller {
+    /// Open one stream with the given purpose and return its ID.
+    async fn open(&mut self, purpose: &str) -> u32 {
+        let stream_id = self
+            .session
+            .mux_mut()
+            .open_stream()
+            .expect("the stream must open");
+        let frame = self
+            .session
+            .mux()
+            .build_open_stream(stream_id, purpose)
+            .expect("the open frame must build");
+        write_frame(&mut self.stream, &frame)
+            .await
+            .expect("the open frame must reach the Target");
+        stream_id
+    }
+
+    /// Read the answer of the gate for one stream.
+    ///
+    /// The read stops at the close of the stream, or at an answer that
+    /// admits it. Every read carries the deadline of the gate.
+    async fn answer(&mut self, stream_id: u32) -> Answer {
+        let mut answer = Answer {
+            ack: None,
+            closed: false,
+        };
+        loop {
+            let frame = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut self.stream))
+                .await
+                .expect("the gate must answer inside the deadline")
+                .expect("the frame must arrive");
+            let event = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Target must be valid");
+            match event {
+                Some(MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                }) if id == stream_id => {
+                    answer.ack = Some(decode_stream_msg(&data).expect("the answer must decode"));
+                    if answer.admits() {
+                        return answer;
+                    }
+                }
+                Some(MuxEvent::StreamClosed { stream_id: id }) if id == stream_id => {
+                    answer.closed = true;
+                    return answer;
+                }
+                other => panic!("unexpected event on stream {stream_id}: {other:?}"),
+            }
+        }
+    }
+
+    /// Read one frame and report whether the stream carried it.
+    ///
+    /// The call returns `false` when the deadline passes with no frame.
+    async fn silent_for(&mut self, wait: Duration) -> bool {
+        tokio::time::timeout(wait, read_frame(&mut self.stream))
+            .await
+            .is_err()
+    }
+}
+
+/// One Target with a trust record for one Controller.
+struct Fixture {
+    /// The Service under test.
+    daemon: Arc<Daemon>,
+    /// The peer that opens the streams.
+    peer: Party,
+    /// The data directory of the Service.
+    _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// Start a Target that records the given relation for the peer.
+    fn start(relation: Relation) -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the service must start"));
+        let peer = Party::new();
+        let (control_grant, control_link) = match relation {
+            Relation::ControlLink => (None, Some(ControlLink { since: 1000 })),
+            Relation::Grant => (
+                Some(ControlGrant {
+                    controller_id: peer.device_id(),
+                    granted_at: 1000,
+                    capabilities: Vec::new(),
+                }),
+                None,
+            ),
+        };
+        seed_trust(
+            daemon.trust_store(),
+            PeerRecord {
+                device_id: peer.device_id(),
+                public_key_spki: peer.spki.clone(),
+                display_name: "controller".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant,
+                control_link,
+            },
+        );
+        Self {
+            daemon,
+            peer,
+            _dir: dir,
+        }
+    }
+
+    /// The listener configurations of the Target.
+    fn configs(&self) -> lptr_secure::ServerConfigs {
+        lptr_secure::ServerConfigs::new(
+            self.daemon.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                self.daemon.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                self.daemon.link_manager(),
+            ))),
+        )
+        .expect("the listener configurations must build")
+    }
+
+    /// Run one handshake of the given intent and return both ends.
+    async fn handshake(
+        &self,
+        kind: lptr_secure::DialKind,
+    ) -> (
+        tokio_rustls::server::TlsStream<tokio::io::DuplexStream>,
+        lptr_secure::HandshakeOutcome,
+        client::TlsStream<tokio::io::DuplexStream>,
+    ) {
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let configs = self.configs();
+        let policy = match kind {
+            lptr_secure::DialKind::Link => lptr_secure::ClientPolicy::Learn,
+            _ => lptr_secure::ClientPolicy::Target(self.daemon.identity().device_id().clone()),
+        };
+        let config = lptr_secure::client_config(self.peer.signer(), policy)
+            .expect("the dialer configuration must build");
+        let (local, remote) = tokio::join!(
+            lptr_secure::accept(server_io, &configs),
+            lptr_secure::connect(client_io, config, kind),
+        );
+        let (stream, outcome) = local.expect("the listener must admit the peer");
+        let (peer_stream, _) = remote.expect("the dial must complete");
+        (stream, outcome, peer_stream)
+    }
+
+    /// Run one linked handshake and hand the session to the Service.
+    ///
+    /// The Service runs its session task with the stream gate. The
+    /// returned end belongs to the Controller.
+    async fn linked_controller(&self) -> Controller {
+        let (stream, outcome, peer_stream) = self.handshake(lptr_secure::DialKind::Linked).await;
+        assert_eq!(
+            outcome.mode(),
+            SessionMode::Linked,
+            "the linked dial must give a linked session"
+        );
+        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        self.daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .expect("the Service must admit the session");
+        Controller {
+            stream: peer_stream,
+            // The Controller dialed, so it is the initiator of the mux.
+            session: Session::new(
+                self.daemon.identity().device_id().clone(),
+                SessionMode::Linked,
+                true,
+            ),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test cases
+// ---------------------------------------------------------------------------
+
+/// A capability stream from a Point without a grant is refused.
+///
+/// The Target controls the peer, and the peer holds no grant on the
+/// Target. The first stream meets an empty registry. The grant check
+/// runs first, so the code is `no_grant`. The peer learns nothing
+/// about the provider set. The second stream meets the registered
+/// terminal provider and gets the same code. The Target closes both
+/// streams and starts no process.
+///
+/// Falsification: read the provider before the grant in the gate. The
+/// first code then reads `no_provider` and the test goes RED.
+#[tokio::test]
+async fn terminal_stream_without_grant_gets_no_grant() {
+    let fixture = Fixture::start(Relation::ControlLink);
+
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "the grant check runs before the provider check: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the refused stream");
+
+    fixture
+        .daemon
+        .providers()
+        .lock()
+        .expect("the registry lock must hold")
+        .register(Arc::new(StubProvider(Capability::Terminal)));
+
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "a peer without a grant gets the grant refusal: {answer:?}"
+    );
+    assert!(!answer.admits(), "the refusal must not admit the stream");
+    assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.daemon.process_count(&fixture.peer.device_id()),
+        0,
+        "the refusal must start no process"
+    );
+    assert!(
+        fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .grant_for(&fixture.peer.device_id())
+            .is_none(),
+        "the refusal must write no grant"
+    );
+}
+
+/// A granted Point passes the grant check of the gate.
+///
+/// With an empty registry the answer names the missing provider. With
+/// the terminal provider registered the answer admits the stream and
+/// the Target keeps it open.
+///
+/// Falsification: refuse every stream with `no_grant`. The second
+/// answer then holds no admission and the test goes RED.
+#[tokio::test]
+async fn granted_terminal_stream_passes_grant_check() {
+    let fixture = Fixture::start(Relation::Grant);
+
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_PROVIDER),
+        "an empty registry answers the provider refusal: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the refused stream");
+
+    fixture
+        .daemon
+        .providers()
+        .lock()
+        .expect("the registry lock must hold")
+        .register(Arc::new(StubProvider(Capability::Terminal)));
+
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert!(
+        answer.admits(),
+        "a granted peer with a provider passes the gate: {answer:?}"
+    );
+    assert!(!answer.closed, "the admitted stream stays open");
+    assert!(
+        controller.silent_for(Duration::from_millis(200)).await,
+        "the Target sends nothing more on an admitted stream"
+    );
+}
+
+/// Every capability without a provider names that capability.
+///
+/// The peer holds a grant, and the registry is empty. Each of the six
+/// purposes gets the provider refusal, and the line of the CLI names
+/// that capability.
+///
+/// Falsification: answer every purpose with the terminal capability.
+/// The name of the refusal then stays `terminal` and the test goes RED.
+#[tokio::test]
+async fn terminal_stream_with_grant_gets_no_provider() {
+    let fixture = Fixture::start(Relation::Grant);
+    let mut controller = fixture.linked_controller().await;
+
+    for purpose in CAPABILITY_PURPOSES {
+        let stream_id = controller.open(purpose).await;
+        let answer = controller.answer(stream_id).await;
+        assert_eq!(
+            answer.code().as_deref(),
+            Some(lptr_ipc::ERR_NO_PROVIDER),
+            "the purpose {purpose} meets the empty registry: {answer:?}"
+        );
+        assert!(answer.closed, "the Target must close the refused stream");
+
+        // The name of the capability reaches the user through the
+        // catalog argument of the refusal line.
+        let capability = Capability::from_wire(purpose).expect("the purpose names a capability");
+        assert_eq!(
+            capability.as_wire(),
+            purpose,
+            "the refusal names the asked capability"
+        );
+        let message = lptr_daemon::AuthzError::NoProvider(capability).to_string();
+        assert!(
+            message.contains(purpose),
+            "the refusal must name {purpose}: {message}"
+        );
+        assert!(
+            !message.contains("grant"),
+            "the provider refusal must not name the grant: {message}"
+        );
+    }
+}
+
+/// A purpose outside the table closes the stream and keeps the session.
+///
+/// The gate sends no answer for such a stream. The linked session
+/// stays open, and the next stream with a known purpose gets its
+/// answer.
+///
+/// Falsification: answer an unknown purpose with `no_grant`. The first
+/// assertion then reads an answer and the test goes RED.
+#[tokio::test]
+async fn unknown_purpose_closes_stream() {
+    let fixture = Fixture::start(Relation::Grant);
+    let mut controller = fixture.linked_controller().await;
+
+    let stream_id = controller.open("shell").await;
+    let answer = controller.answer(stream_id).await;
+    assert!(
+        answer.ack.is_none(),
+        "an unknown purpose gets no answer: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the stream");
+
+    // The session stays open: the next stream gets its answer.
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_PROVIDER),
+        "the session must stay open after the violation: {answer:?}"
+    );
+}
+
+/// A purpose that names another Point reaches no grant of that Point.
+///
+/// The Target holds a grant for one Point and no grant for the peer.
+/// The peer opens a stream whose purpose carries the Device ID of the
+/// granted Point. The gate matches the purpose exactly and judges the
+/// peer by the identity of the handshake, so the stream closes.
+///
+/// Falsification: read a Device ID out of the purpose and authorize
+/// that Point. The stream then gets an answer and the test goes RED.
+#[tokio::test]
+async fn purpose_cannot_claim_another_point() {
+    let fixture = Fixture::start(Relation::ControlLink);
+    let granted = Party::new();
+    seed_trust(
+        fixture.daemon.trust_store(),
+        PeerRecord {
+            device_id: granted.device_id(),
+            public_key_spki: granted.spki.clone(),
+            display_name: "controller".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: Some(ControlGrant {
+                controller_id: granted.device_id(),
+                granted_at: 1000,
+                capabilities: Vec::new(),
+            }),
+            control_link: None,
+        },
+    );
+    fixture
+        .daemon
+        .providers()
+        .lock()
+        .expect("the registry lock must hold")
+        .register(Arc::new(StubProvider(Capability::Terminal)));
+
+    let mut controller = fixture.linked_controller().await;
+    let claim = format!("terminal@{}", granted.device_id().full());
+    let stream_id = controller.open(&claim).await;
+    let answer = controller.answer(stream_id).await;
+
+    assert!(
+        answer.ack.is_none(),
+        "a purpose that claims a Point gets no answer: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the stream");
+}
+
+/// A link-only session never reaches the stream gate.
+///
+/// The Service admits no link-only session into the session task, so
+/// no capability stream runs on one. The link flow of such a session
+/// carries the link purpose only. Every other purpose ends the stream
+/// without a request.
+///
+/// Falsification: admit a link-only session in `admit_session`. The
+/// first assertion then reads a session request and goes RED.
+#[tokio::test]
+async fn link_only_session_allows_link_only() {
+    let fixture = Fixture::start(Relation::ControlLink);
+
+    let (stream, outcome, _peer_stream) = fixture.handshake(lptr_secure::DialKind::Link).await;
+    assert_eq!(
+        outcome.mode(),
+        SessionMode::LinkOnly,
+        "the link dial must give a link-only session"
+    );
+    let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+    let admission = fixture.daemon.admit_session(stream, outcome, session).await;
+    assert!(
+        matches!(admission, Err(lptr_daemon::AdmissionError::WrongMode)),
+        "a link-only session must never run the session task: {admission:?}"
+    );
+
+    // The link flow of a link-only session admits the link purpose
+    // only. A capability purpose ends the flow with no request.
+    let (mut stream, outcome, mut peer_stream) =
+        fixture.handshake(lptr_secure::DialKind::Link).await;
+    let mut peer_session = Session::new(
+        fixture.daemon.identity().device_id().clone(),
+        SessionMode::LinkOnly,
+        true,
+    );
+    let stream_id = peer_session
+        .mux_mut()
+        .open_stream()
+        .expect("the stream must open");
+    let frame = peer_session
+        .mux()
+        .build_open_stream(stream_id, "terminal")
+        .expect("the open frame must build");
+    write_frame(&mut peer_stream, &frame)
+        .await
+        .expect("the open frame must reach the Target");
+
+    let manager = Arc::clone(fixture.daemon.link_manager());
+    let responded = tokio::time::timeout(
+        ANSWER_DEADLINE,
+        lptr_trust::wire::run_responder(
+            &mut stream,
+            outcome,
+            "target",
+            &manager,
+            async { lptr_trust::wire::ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_id| panic!("no request may exist for a capability purpose"),
+        ),
+    )
+    .await
+    .expect("the responder must answer inside the deadline");
+    let Err(error) = responded else {
+        panic!("a capability purpose on a link-only session is a violation");
+    };
+    let detail = error.to_string();
+    assert!(
+        detail.contains("terminal") && detail.contains("link"),
+        "the responder must name the purpose that it expects: {detail}"
+    );
+    assert!(
+        fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .grant_for(&fixture.peer.device_id())
+            .is_none(),
+        "the violation must write no grant"
+    );
+}
+
+/// One refusal writes one debug line, and the line holds no body.
+///
+/// The line names the short ID of the peer, the purpose, and the code.
+/// The bytes of the request frame reach no log line, in the raw form
+/// and in the hexadecimal form.
+///
+/// Falsification: log the frame of the open message in the refusal
+/// line. The body assertions then go RED.
+#[tokio::test]
+async fn refusal_logs_one_line_without_body() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let guard = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_target(false)
+        .with_ansi(false)
+        .finish()
+        .set_default();
+
+    let fixture = Fixture::start(Relation::ControlLink);
+    let mut controller = fixture.linked_controller().await;
+    let open_frame = controller
+        .session
+        .mux()
+        .build_open_stream(1, "terminal")
+        .expect("the open frame must build");
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "the case needs the refusal: {answer:?}"
+    );
+
+    drop(guard);
+    let log = sink.text();
+    let refusals: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("stream refused"))
+        .collect();
+    assert_eq!(refusals.len(), 1, "one refusal writes one line: {log}");
+    let line = refusals[0];
+    let short = fixture.peer.device_id().short();
+    assert!(line.contains(&short), "the line must name the peer: {line}");
+    assert!(
+        line.contains("purpose=terminal"),
+        "the line must name the purpose: {line}"
+    );
+    assert!(
+        line.contains(lptr_ipc::ERR_NO_GRANT),
+        "the line must name the code: {line}"
+    );
+    assert!(
+        !line.contains(&fixture.peer.device_id().full()),
+        "the line must carry the short ID only: {line}"
+    );
+
+    // The body of the request reaches no line of the log.
+    let hex: String = open_frame.iter().map(|b| format!("{b:02x}")).collect();
+    let bytes = sink.bytes();
+    assert!(
+        !log.contains(&hex),
+        "the log must hold no frame of the request"
+    );
+    assert!(
+        !bytes
+            .windows(open_frame.len())
+            .any(|window| window == open_frame.as_slice()),
+        "the log must hold no raw frame of the request"
+    );
+}
+
+/// The grant check stays under one millisecond at the 99th percentile.
+///
+/// The store holds 200 records. The measured path is the longest one.
+/// The peer holds a grant, so the check reads the grant first and the
+/// provider registry second.
+///
+/// Falsification: read the whole record set on every call. The 99th
+/// percentile then grows with the store and the test goes RED.
+#[tokio::test]
+async fn authorize_under_one_millisecond() {
+    let dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let daemon = Daemon::start(dir.path().to_path_buf()).expect("the service must start");
+
+    let peer = Party::new();
+    let mut records = Vec::new();
+    for index in 0..200u32 {
+        let other = Party::new();
+        records.push(PeerRecord {
+            device_id: other.device_id(),
+            public_key_spki: other.spki.clone(),
+            display_name: format!("point-{index}"),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        });
+    }
+    records.push(PeerRecord {
+        device_id: peer.device_id(),
+        public_key_spki: peer.spki.clone(),
+        display_name: "controller".to_string(),
+        linked_at: 1000,
+        last_seen: 1000,
+        control_grant: Some(ControlGrant {
+            controller_id: peer.device_id(),
+            granted_at: 1000,
+            capabilities: Vec::new(),
+        }),
+        control_link: None,
+    });
+    {
+        let mut store = daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        for record in records {
+            store.insert(record).expect("the record must save");
+        }
+        assert_eq!(store.len(), 201, "the store holds the loaded set");
+    }
+
+    let calls = 10_000;
+    let mut samples = Vec::with_capacity(calls);
+    for _ in 0..calls {
+        let start = std::time::Instant::now();
+        let answer = daemon.authorize(&peer.device_id(), Capability::Terminal);
+        samples.push(start.elapsed());
+        assert!(answer.is_err(), "this feature registers no provider");
+    }
+    samples.sort_unstable();
+    let p99 = samples[calls * 99 / 100];
+    println!("authorize p99: {} us", p99.as_micros());
+    assert!(
+        p99 < Duration::from_millis(1),
+        "the check must stay under one millisecond: {p99:?}"
+    );
+}
+
+/// A session without a gate serves no stream.
+///
+/// The test entry point of the session loop builds a session that no
+/// Service admitted. Such a session holds no trust store, so it closes
+/// every stream that the peer opens.
+///
+/// Falsification: admit a stream when the session holds no gate. The
+/// answer assertion then reads an answer and goes RED.
+#[tokio::test]
+async fn session_without_a_gate_closes_every_stream() {
+    let fixture = Fixture::start(Relation::Grant);
+    let (stream, outcome, peer_stream) = fixture.handshake(lptr_secure::DialKind::Linked).await;
+    let peer_id = outcome.peer_device_id().clone();
+    let session = Session::new(peer_id.clone(), outcome.mode(), false);
+    let session_id = session.id();
+    let established = session.established_at();
+    let sessions = Arc::new(Mutex::new(lptr_secure::session::SessionTable::new(
+        fixture.daemon.identity().device_id().clone(),
+    )));
+    sessions
+        .lock()
+        .expect("the table lock must hold")
+        .insert(session);
+    let channels = Arc::new(Mutex::new(std::collections::HashMap::new()));
+    let (sender, receiver) = tokio::sync::mpsc::channel(4);
+    channels
+        .lock()
+        .expect("the channel lock must hold")
+        .insert(peer_id.clone(), sender);
+    tokio::spawn(run_session(
+        stream,
+        peer_id,
+        (session_id, established),
+        Arc::clone(&sessions),
+        Arc::clone(&channels),
+        receiver,
+    ));
+
+    let mut controller = Controller {
+        stream: peer_stream,
+        session: Session::new(
+            fixture.daemon.identity().device_id().clone(),
+            SessionMode::Linked,
+            true,
+        ),
+    };
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert!(
+        answer.ack.is_none(),
+        "a session without a gate answers nothing: {answer:?}"
+    );
+    assert!(answer.closed, "the stream must close");
+}

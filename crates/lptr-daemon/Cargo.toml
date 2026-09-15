@@ -46,4 +46,6 @@ lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 tokio-rustls = { workspace = true }
+# The stream gate test reads the debug log of one refusal.
+tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 lptr-proto = { path = "../lptr-proto" }
