@@ -482,6 +482,158 @@ pub struct Daemon {
     /// Production keeps [`DIAL_WALK_DEADLINE`]. A simulation test
     /// shortens the budget through `set_dial_walk_deadline`.
     dial_walk_deadline_ms: std::sync::atomic::AtomicU64,
+    /// The providers of the Service, keyed by capability.
+    providers: Arc<Mutex<ProviderRegistry>>,
+}
+
+// ---------------------------------------------------------------------------
+// Capabilities, providers, and authorization
+// ---------------------------------------------------------------------------
+
+/// One controllable function of a Point.
+///
+/// The six values are the capability set of the security model. A grant
+/// covers every one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Capability {
+    /// The remote screen.
+    Screen,
+    /// The remote terminal.
+    Terminal,
+    /// The remote files.
+    Files,
+    /// The remote clipboard.
+    Clipboard,
+    /// The remote agent.
+    Agent,
+    /// The remote keyboard and pointer.
+    Input,
+}
+
+impl Capability {
+    /// Every capability, in the order of the security model.
+    pub const ALL: [Capability; 6] = [
+        Capability::Screen,
+        Capability::Terminal,
+        Capability::Files,
+        Capability::Clipboard,
+        Capability::Agent,
+        Capability::Input,
+    ];
+
+    /// The wire name of the capability.
+    ///
+    /// The name is the stream purpose on a linked Session.
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Capability::Screen => "screen",
+            Capability::Terminal => "terminal",
+            Capability::Files => "files",
+            Capability::Clipboard => "clipboard",
+            Capability::Agent => "agent",
+            Capability::Input => "input",
+        }
+    }
+
+    /// Parse a wire name into a capability.
+    ///
+    /// Every other name gives `None`. The stream gate then closes the
+    /// stream as a protocol violation.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        Capability::ALL
+            .into_iter()
+            .find(|capability| capability.as_wire() == name)
+    }
+}
+
+impl std::fmt::Display for Capability {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
+/// The Service component that serves one capability.
+///
+/// This feature registers no provider. A later feature registers the
+/// terminal provider.
+pub trait Provider: Send + Sync {
+    /// The capability that this provider serves.
+    fn capability(&self) -> Capability;
+}
+
+/// The providers of the Service, keyed by capability.
+///
+/// The registry starts empty. A capability without a provider gives
+/// [`AuthzError::NoProvider`].
+#[derive(Default)]
+pub struct ProviderRegistry {
+    /// The registered providers.
+    providers: HashMap<Capability, Arc<dyn Provider>>,
+}
+
+impl ProviderRegistry {
+    /// Build an empty registry.
+    pub fn new() -> Self {
+        Self {
+            providers: HashMap::new(),
+        }
+    }
+
+    /// Register one provider under the capability that it serves.
+    ///
+    /// A second provider for one capability replaces the first.
+    pub fn register(&mut self, provider: Arc<dyn Provider>) {
+        self.providers.insert(provider.capability(), provider);
+    }
+
+    /// Return the provider of a capability, or nothing.
+    pub fn get(&self, capability: Capability) -> Option<&Arc<dyn Provider>> {
+        self.providers.get(&capability)
+    }
+
+    /// Return true when a provider serves the capability.
+    pub fn has(&self, capability: Capability) -> bool {
+        self.providers.contains_key(&capability)
+    }
+
+    /// Return the number of registered providers.
+    pub fn len(&self) -> usize {
+        self.providers.len()
+    }
+
+    /// Return true when no provider is registered.
+    pub fn is_empty(&self) -> bool {
+        self.providers.is_empty()
+    }
+}
+
+impl std::fmt::Debug for ProviderRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProviderRegistry")
+            .field("provider_count", &self.providers.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why the Target refuses a capability request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AuthzError {
+    /// The peer holds no grant on this Point.
+    #[error("the peer holds no grant on this point")]
+    NoGrant,
+    /// No provider serves the asked capability.
+    #[error("no provider serves {0}")]
+    NoProvider(Capability),
+}
+
+impl AuthzError {
+    /// The stable IPC and wire code of the refusal.
+    pub fn code(self) -> &'static str {
+        match self {
+            AuthzError::NoGrant => lptr_ipc::ERR_NO_GRANT,
+            AuthzError::NoProvider(_) => lptr_ipc::ERR_NO_PROVIDER,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -642,6 +794,7 @@ impl Daemon {
             dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
                 DIAL_WALK_DEADLINE.as_millis() as u64,
             ),
+            providers: Arc::new(Mutex::new(ProviderRegistry::new())),
         })
     }
 
@@ -674,6 +827,53 @@ impl Daemon {
     /// Return the shared trust store.
     pub fn trust_store(&self) -> &Arc<Mutex<TrustStore>> {
         &self.trust_store
+    }
+
+    /// Return the shared provider registry.
+    pub fn providers(&self) -> &Arc<Mutex<ProviderRegistry>> {
+        &self.providers
+    }
+
+    /// Decide one capability request of a peer.
+    ///
+    /// The check reads the local trust store only. The Controller sends
+    /// no policy claim, and this Point reads none. The order is fixed:
+    /// the grant first, the provider second. A peer without a grant
+    /// therefore learns nothing about the provider set.
+    ///
+    /// A poisoned lock refuses the request: the check fails closed.
+    pub fn authorize(&self, peer: &DeviceId, capability: Capability) -> Result<(), AuthzError> {
+        let has_grant = match self.trust_store.lock() {
+            Ok(store) => store.grant_for(peer).is_some(),
+            Err(_) => false,
+        };
+        if !has_grant {
+            return Err(AuthzError::NoGrant);
+        }
+        let has_provider = match self.providers.lock() {
+            Ok(registry) => registry.has(capability),
+            Err(_) => false,
+        };
+        if !has_provider {
+            return Err(AuthzError::NoProvider(capability));
+        }
+        Ok(())
+    }
+
+    /// Return the number of processes that run for a peer.
+    ///
+    /// The hook answers 0 until the process registry arrives.
+    pub fn process_count(&self, peer: &DeviceId) -> usize {
+        let _ = peer;
+        0
+    }
+
+    /// End every process that runs for a peer and return the count.
+    ///
+    /// The hook answers 0 until the process registry arrives.
+    pub fn end_processes(&self, peer: &DeviceId) -> usize {
+        let _ = peer;
+        0
     }
 
     /// Return the shared failure counter.
@@ -2730,6 +2930,81 @@ mod tests {
         let error = trust_error_to_ipc(lptr_trust::TrustError::PeerRejected);
         assert_eq!(error.code, lptr_ipc::ERR_PEER_REJECTED);
         assert_eq!(error.key, "error-peer-rejected");
+    }
+
+    /// The six capabilities carry the wire names of the security model.
+    ///
+    /// Falsification: change one wire name. The round trip of that name
+    /// then goes RED.
+    #[test]
+    fn capability_wire_names_round_trip() {
+        let names = ["screen", "terminal", "files", "clipboard", "agent", "input"];
+        assert_eq!(Capability::ALL.len(), names.len());
+        for (capability, name) in Capability::ALL.into_iter().zip(names) {
+            assert_eq!(capability.as_wire(), name);
+            assert_eq!(Capability::from_wire(name), Some(capability));
+            assert_eq!(capability.to_string(), name);
+        }
+        assert_eq!(
+            Capability::from_wire("shell"),
+            None,
+            "a name outside the table gives nothing"
+        );
+    }
+
+    /// The check reads the grant first and the provider second.
+    ///
+    /// A peer without a grant gets `NoGrant`, even with an empty
+    /// registry. A peer with a grant gets `NoProvider`, and the error
+    /// names the capability. This feature registers no provider.
+    ///
+    /// Falsification: read the provider before the grant in `authorize`.
+    /// The first assertion then reads `NoProvider` and goes RED.
+    #[test]
+    fn authorize_checks_the_grant_before_the_provider() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+
+        let peer_pk = lptr_identity::SpkiDer::from(vec![7u8; 91]);
+        let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
+
+        assert!(
+            daemon.providers().lock().expect("registry lock").is_empty(),
+            "this feature registers no provider"
+        );
+        assert_eq!(
+            daemon.authorize(&peer_id, Capability::Terminal),
+            Err(AuthzError::NoGrant),
+            "a peer without a grant gets the grant refusal"
+        );
+
+        {
+            let mut store = daemon.trust_store().lock().expect("trust store lock");
+            store
+                .add_grant(&peer_id, &peer_pk, "granted", 100)
+                .expect("the grant must save");
+        }
+
+        assert_eq!(
+            daemon.authorize(&peer_id, Capability::Terminal),
+            Err(AuthzError::NoProvider(Capability::Terminal)),
+            "a granted peer meets the empty registry"
+        );
+        let message = AuthzError::NoProvider(Capability::Terminal).to_string();
+        assert!(
+            message.contains("terminal"),
+            "the refusal must name the capability: {message}"
+        );
+        assert_eq!(
+            AuthzError::NoGrant.code(),
+            lptr_ipc::ERR_NO_GRANT,
+            "the grant refusal carries the stable code"
+        );
+        assert_eq!(
+            AuthzError::NoProvider(Capability::Terminal).code(),
+            lptr_ipc::ERR_NO_PROVIDER,
+            "the provider refusal carries the stable code"
+        );
     }
 
     /// format_unix_time returns "never" for zero and a UTC date for nonzero.
