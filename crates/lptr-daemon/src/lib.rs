@@ -167,7 +167,7 @@ pub enum RegistryError {
         /// The request ID that was looked up.
         id: String,
     },
-    /// The decision channel was already consumed (a second `access allow`).
+    /// The decision channel was already consumed (a second `grant allow`).
     AlreadyInProgress {
         /// The request ID.
         id: String,
@@ -213,13 +213,13 @@ pub struct CardsPayload {
 /// channel to the IPC allow flow.
 #[derive(Debug, Clone, Copy)]
 pub struct ResponderOutcome {
-    /// Whether the pairing succeeded.
-    pub paired: bool,
+    /// Whether the link succeeded.
+    pub linked: bool,
     /// Whether the requester cancelled the flow.
     pub cancelled_by_requester: bool,
 }
 
-/// The channel handles that the IPC `access allow` handler uses after
+/// The channel handles that the IPC `grant allow` handler uses after
 /// it sends `Allow` on the decision channel.
 pub struct AllowHandles {
     /// Receive the cards from the wire responder.
@@ -233,7 +233,7 @@ pub struct AllowHandles {
 /// One rendezvous entry for a pending inbound link request.
 ///
 /// Each field is wrapped in `Option` so it can be consumed exactly once.
-/// A second `access allow` for the same ID finds the fields taken and
+/// A second `grant allow` for the same ID finds the fields taken and
 /// gets a clear error.
 struct RendezvousEntry {
     /// Sender for the allow/deny decision. Consumed by `resolve_allow`
@@ -248,7 +248,7 @@ struct RendezvousEntry {
 }
 
 /// Per-request decision registry that bridges the wire responder task
-/// and the IPC `access allow` / `access deny` handlers.
+/// and the IPC `grant allow` / `access deny` handlers.
 ///
 /// The registry holds at most one entry per request ID. The entry is
 /// registered by the wire task (via `on_request_created`) and consumed
@@ -300,7 +300,7 @@ impl InboundDecisionRegistry {
     /// channel handles.
     ///
     /// Returns an error when the entry does not exist, when the decision
-    /// channel was already consumed (a second `access allow`), or when
+    /// channel was already consumed (a second `grant allow`), or when
     /// the send fails (the wire task exited).
     pub fn resolve_allow(&self, request_id: &str) -> Result<AllowHandles, RegistryError> {
         let mut map = self.entries.lock().map_err(|_| RegistryError::Poisoned)?;
@@ -374,8 +374,8 @@ impl InboundDecisionRegistry {
 
 /// Per-request cancel registry for outbound link flows.
 ///
-/// The `link_cancel` handler sends on the channel to tell the running
-/// `handle_pair_request_flow` to send `LinkCancel` on the wire and abort.
+/// The `control_cancel` handler sends on the channel to tell the running
+/// `handle_control_request_flow` to send `LinkCancel` on the wire and abort.
 pub struct OutboundCancelRegistry {
     senders: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
@@ -445,12 +445,12 @@ pub struct Daemon {
     /// The shared trust store.
     trust_store: Arc<Mutex<TrustStore>>,
     /// The shared link manager.
-    pairing_manager: Arc<Mutex<LinkManager>>,
+    link_manager: Arc<Mutex<LinkManager>>,
     /// The shared failure counter.
     failure_counter: Arc<Mutex<FailureCounter>>,
     /// The session table for live secure-channel sessions.
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
-    /// The inbound decision registry for pairing rendezvous.
+    /// The inbound decision registry for link rendezvous.
     decision_registry: Arc<InboundDecisionRegistry>,
     /// The outbound cancel registry for outbound link flows.
     outbound_cancel_registry: Arc<OutboundCancelRegistry>,
@@ -603,7 +603,7 @@ impl Daemon {
     fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
-        let pairing_manager = Arc::new(Mutex::new(LinkManager::new(
+        let link_manager = Arc::new(Mutex::new(LinkManager::new(
             identity.device_id().clone(),
             Arc::clone(&trust_store),
             Arc::clone(&failure_counter),
@@ -618,7 +618,7 @@ impl Daemon {
         Ok(Self {
             identity,
             trust_store,
-            pairing_manager,
+            link_manager,
             failure_counter,
             sessions,
             decision_registry: Arc::new(InboundDecisionRegistry::new()),
@@ -667,8 +667,8 @@ impl Daemon {
     }
 
     /// Return the shared link manager.
-    pub fn pairing_manager(&self) -> &Arc<Mutex<LinkManager>> {
-        &self.pairing_manager
+    pub fn link_manager(&self) -> &Arc<Mutex<LinkManager>> {
+        &self.link_manager
     }
 
     /// Return the shared trust store.
@@ -806,7 +806,7 @@ impl Daemon {
                 let configs = Arc::clone(&configs);
                 let admission_daemon = Arc::clone(&daemon);
                 let registry = Arc::clone(daemon.decision_registry());
-                let mgr = Arc::clone(daemon.pairing_manager());
+                let mgr = Arc::clone(daemon.link_manager());
                 let svc_name = display_name.clone();
                 let inbound_profile = overlay_profile_id.clone();
 
@@ -821,7 +821,7 @@ impl Daemon {
                     drop(permit);
 
                     let (mut stream, outcome) = match result {
-                        Ok(pair) => pair,
+                        Ok(streams) => streams,
                         Err(e) => {
                             log_handshake_refusal(&e);
                             return;
@@ -910,18 +910,18 @@ impl Daemon {
                             .await;
 
                             if let Ok(Err(ref e)) = resp {
-                                log_pairing_refusal(e);
+                                log_link_refusal(e);
                             }
 
                             let registered_id = req_id_holder.lock().ok().and_then(|h| h.clone());
                             if let Some(ref id) = registered_id {
                                 let outcome = match &resp {
                                     Ok(Ok(r)) => ResponderOutcome {
-                                        paired: r.linked,
+                                        linked: r.linked,
                                         cancelled_by_requester: r.cancelled_by_requester,
                                     },
                                     _ => ResponderOutcome {
-                                        paired: false,
+                                        linked: false,
                                         cancelled_by_requester: false,
                                     },
                                 };
@@ -1359,7 +1359,7 @@ impl Daemon {
     }
 
     /// Return the set of linked Device IDs. When the set is non-empty, the
-    /// discover filter hides paired Points from the unpaired list.
+    /// discover filter hides linked Points from the unlinked list.
     pub fn linked_ids(&self) -> HashSet<String> {
         match self.trust_store.lock() {
             Ok(ts) => ts.linked_ids(),
@@ -1388,7 +1388,7 @@ impl Daemon {
     pub fn status_result(&self) -> StatusResult {
         let info = self.self_info();
         let uptime = self.started_at.elapsed().as_secs();
-        let (paired, online) = self.peer_counts();
+        let (linked, online) = self.link_counts();
         let advertising = self.advertising.lock().map(|v| *v).unwrap_or(false);
 
         StatusResult {
@@ -1404,7 +1404,7 @@ impl Daemon {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 uptime_seconds: uptime,
             },
-            peers: StatusPeers { paired, online },
+            peers: StatusPeers { linked, online },
             discovery: StatusDiscovery { advertising },
         }
     }
@@ -1418,16 +1418,16 @@ impl Daemon {
         }
     }
 
-    /// Count paired and online peers.
+    /// Count linked and online peers.
     ///
     /// A linked peer is online when it has a live session in the
     /// session table OR is present in the discovery cache.
-    fn peer_counts(&self) -> (usize, usize) {
+    fn link_counts(&self) -> (usize, usize) {
         let ts = match self.trust_store.lock() {
             Ok(g) => g,
             Err(_) => return (0, 0),
         };
-        let paired = ts.peers().count();
+        let linked = ts.peers().count();
         let sessions = self.sessions.lock().ok();
         let cache = self.discovery_cache.lock().ok();
         let online = ts
@@ -1444,7 +1444,7 @@ impl Daemon {
                 in_session || in_cache
             })
             .count();
-        (paired, online)
+        (linked, online)
     }
 
     /// Return true when a linked peer is online (has a session or is in
@@ -1573,26 +1573,26 @@ pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
 ///
 /// The listener admitted the key for a link, and the link layer then
 /// refused the request. A cooldown or a pending request closes the gate.
-pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
+pub fn log_link_refusal(error: &lptr_trust::TrustError) {
     match error {
         lptr_trust::TrustError::AlreadyPending
         | lptr_trust::TrustError::LinkExists
         | lptr_trust::TrustError::CooldownActive { .. } => {
             tracing::warn!(
-                "inbound pairing closed: {}",
+                "inbound link closed: {}",
                 lptr_secure::RefusalReason::GateClosed.as_str()
             );
         }
-        other => tracing::debug!("inbound pairing failed: {other}"),
+        other => tracing::debug!("inbound link failed: {other}"),
     }
 }
 
-/// Log a paired candidate that local admission did not activate.
+/// Log a linked candidate that local admission did not activate.
 pub fn log_session_admission_failure(error: &AdmissionError) {
-    tracing::debug!(%error, "paired candidate refused");
+    tracing::debug!(%error, "linked candidate refused");
 }
 
-/// A non-secret reason for the end of the paired-session loop.
+/// A non-secret reason for the end of the linked-session loop.
 #[derive(Clone, Copy)]
 enum SessionCloseReason {
     ReadEof,
@@ -2270,7 +2270,7 @@ async fn run_session_with_policy_inner<S>(
 #[derive(Debug)]
 pub enum DialError {
     /// The peer is not in the trust store.
-    NotPaired,
+    NoLink,
     /// No address is available for the peer.
     NoAddress,
     /// The connection to the peer failed.
@@ -2296,7 +2296,7 @@ pub enum DialError {
 impl std::fmt::Display for DialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotPaired => write!(f, "the peer is not paired"),
+            Self::NoLink => write!(f, "the peer is not linked"),
             Self::NoAddress => write!(f, "no address available for the peer"),
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
             Self::PeerRejected => write!(f, "the peer rejected the connection"),
@@ -2334,14 +2334,14 @@ pub async fn dial_session_by_id(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
 ) -> Result<SessionRequest, DialError> {
-    // The peer must be paired. The TLS policy pins its key.
+    // The peer must be linked. The TLS policy pins its key.
     {
         let ts = daemon
             .trust_store()
             .lock()
             .map_err(|_| DialError::LockPoisoned)?;
         if ts.get(peer_id).is_none() {
-            return Err(DialError::NotPaired);
+            return Err(DialError::NoLink);
         }
     }
 
@@ -2497,7 +2497,7 @@ pub async fn dial_session_by_id(
 /// Keep admission failures within the existing dial and IPC error categories.
 pub(crate) fn admission_error_to_dial(error: AdmissionError) -> DialError {
     match error {
-        AdmissionError::TrustChanged => DialError::NotPaired,
+        AdmissionError::TrustChanged => DialError::NoLink,
         AdmissionError::PeerMismatch => DialError::PeerBindingMismatch,
         AdmissionError::LockPoisoned => DialError::LockPoisoned,
         other => DialError::ConnectFailed(other.to_string()),
@@ -2528,16 +2528,16 @@ pub(crate) fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
     }
 }
 
-/// Filter discovered peers by the paired-device set.
+/// Filter discovered peers by the linked-device set.
 ///
-/// When the paired set is empty, all peers pass (no pairing filter active).
+/// When the linked set is empty, all peers pass (no link filter active).
 /// When the set is non-empty, only peers whose full Device ID is NOT in the
-/// set pass. Paired Points leave the discover result.
-pub fn filter_paired(device_id: &lptr_identity::DeviceId, paired: &HashSet<String>) -> bool {
-    if paired.is_empty() {
+/// set pass. Linked Points leave the discover result.
+pub fn filter_linked(device_id: &lptr_identity::DeviceId, linked: &HashSet<String>) -> bool {
+    if linked.is_empty() {
         return true;
     }
-    !paired.contains(&device_id.full())
+    !linked.contains(&device_id.full())
 }
 
 /// Map a transport error to the serializable IPC representation.
@@ -2587,9 +2587,7 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
         TrustError::AlreadyPending => {
             IpcError::simple(lptr_ipc::ERR_ALREADY_PENDING, "error-already-pending")
         }
-        TrustError::LinkExists => {
-            IpcError::simple(lptr_ipc::ERR_ALREADY_PAIRED, "error-already-paired")
-        }
+        TrustError::LinkExists => IpcError::simple(lptr_ipc::ERR_LINK_EXISTS, "error-link-exists"),
         TrustError::CooldownActive { remaining_secs } => {
             let mut args = std::collections::BTreeMap::new();
             args.insert("remaining".to_string(), remaining_secs.to_string());
@@ -2685,37 +2683,37 @@ mod tests {
     use super::*;
     use lptr_identity::DeviceId;
 
-    /// Paired IDs are excluded from the discover result; unpaired IDs pass.
+    /// Linked IDs are excluded from the discover result; unlinked IDs pass.
     #[test]
-    fn filter_paired_excludes_paired_ids() {
-        let pk_paired = [1u8; 32];
-        let pk_unpaired = [2u8; 32];
-        let id_paired = DeviceId::from_spki(&pk_paired);
-        let id_unpaired = DeviceId::from_spki(&pk_unpaired);
+    fn filter_linked_excludes_linked_ids() {
+        let pk_linked = [1u8; 32];
+        let pk_unlinked = [2u8; 32];
+        let id_linked = DeviceId::from_spki(&pk_linked);
+        let id_unlinked = DeviceId::from_spki(&pk_unlinked);
 
-        let mut paired = HashSet::new();
-        paired.insert(id_paired.full());
+        let mut linked = HashSet::new();
+        linked.insert(id_linked.full());
 
         assert!(
-            !filter_paired(&id_paired, &paired),
-            "paired ID must be excluded"
+            !filter_linked(&id_linked, &linked),
+            "linked ID must be excluded"
         );
         assert!(
-            filter_paired(&id_unpaired, &paired),
-            "unpaired ID must pass"
+            filter_linked(&id_unlinked, &linked),
+            "unlinked ID must pass"
         );
     }
 
-    /// An empty paired set passes all IDs.
+    /// An empty linked set passes all IDs.
     #[test]
-    fn filter_paired_empty_set_passes_all() {
+    fn filter_linked_empty_set_passes_all() {
         let pk = [3u8; 32];
         let id = DeviceId::from_spki(&pk);
         let empty: HashSet<String> = HashSet::new();
 
         assert!(
-            filter_paired(&id, &empty),
-            "empty paired set must pass all IDs"
+            filter_linked(&id, &empty),
+            "empty linked set must pass all IDs"
         );
     }
 
@@ -2728,7 +2726,7 @@ mod tests {
     /// `trust_error_to_ipc`. The error code then reads `internal_error` and
     /// the assertion goes RED.
     #[test]
-    fn a_pairing_refusal_maps_to_the_peer_message() {
+    fn a_link_refusal_maps_to_the_peer_message() {
         let error = trust_error_to_ipc(lptr_trust::TrustError::PeerRejected);
         assert_eq!(error.code, lptr_ipc::ERR_PEER_REJECTED);
         assert_eq!(error.key, "error-peer-rejected");
@@ -2776,7 +2774,7 @@ mod tests {
             !daemon.is_peer_online(&peer_id),
             "peer with no session and no cache entry must be offline"
         );
-        let (_, online) = daemon.peer_counts();
+        let (_, online) = daemon.link_counts();
         assert_eq!(online, 0, "online count must be 0 with no presence");
 
         // Cache-only: online via discovery presence.
@@ -2794,7 +2792,7 @@ mod tests {
             daemon.is_peer_online(&peer_id),
             "peer in discovery cache must be online"
         );
-        let (_, online) = daemon.peer_counts();
+        let (_, online) = daemon.link_counts();
         assert_eq!(online, 1, "online count must be 1 with cache presence");
 
         // Remove from cache: offline again.
@@ -2806,7 +2804,7 @@ mod tests {
             !daemon.is_peer_online(&peer_id),
             "peer removed from cache must be offline"
         );
-        let (_, online) = daemon.peer_counts();
+        let (_, online) = daemon.link_counts();
         assert_eq!(online, 0, "online count must be 0 after cache removal");
     }
 }

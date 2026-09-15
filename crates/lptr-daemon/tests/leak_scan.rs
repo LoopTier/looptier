@@ -3,7 +3,7 @@
 //! The specification forbids a session secret or a signature in a log,
 //! in output, or in an IPC reply. The unit cases of the channel cover one
 //! handshake in one process. This case covers the process boundary: two
-//! real services pair, ping, and then answer every request of the local
+//! real services link, ping, and then answer every request of the local
 //! interface. The scan reads the whole log and every reply byte.
 //!
 //! The case reaches every reply path of the service. The router answers
@@ -27,17 +27,17 @@ use lptr_daemon::network::NetworkType;
 use lptr_daemon::router;
 use lptr_identity::DeviceSigner;
 use lptr_ipc::{
-    CMD_ACCESS_ALLOW, CMD_ACCESS_DENY, CMD_ACCESS_REQUESTS, CMD_DISCOVER, CMD_NETWORK_ADD,
-    CMD_NETWORK_LIST, CMD_NETWORK_LOCAL, CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, CMD_PAIR_CANCEL,
-    CMD_PAIR_REQUEST, CMD_PAIR_STATUS, CMD_PATHS, CMD_PING, CMD_POINT_LIST, CMD_POINT_REMOVE,
-    CMD_SELF, CMD_SERVICE_INFO, CMD_STATUS, ClientMsg, DiscoverParams, ERR_ALREADY_PAIRED,
-    ERR_DUPLICATE_NAME, ERR_REQUEST_NOT_FOUND, ERR_UNKNOWN_COMMAND, IdParams, NetworkAddParams,
-    NetworkPeersParams, NetworkShowParams, PROTOCOL_VERSION, PairRequestParams, PairStatusParams,
-    PointParams, ServerMsg, encode_body, read_msg, write_msg,
+    CMD_CONTROL_CANCEL, CMD_CONTROL_REQUEST, CMD_CONTROL_STATUS, CMD_DISCOVER, CMD_GRANT_ALLOW,
+    CMD_GRANT_DENY, CMD_GRANT_REQUESTS, CMD_NETWORK_ADD, CMD_NETWORK_LIST, CMD_NETWORK_LOCAL,
+    CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, CMD_PATHS, CMD_PING, CMD_POINT_REMOVE, CMD_SELF,
+    CMD_SERVICE_INFO, CMD_STATUS, ClientMsg, ControlRequestParams, ControlStatusParams,
+    DiscoverParams, ERR_DUPLICATE_NAME, ERR_LINK_EXISTS, ERR_REQUEST_NOT_FOUND,
+    ERR_UNKNOWN_COMMAND, IdParams, NetworkAddParams, NetworkPeersParams, NetworkShowParams,
+    PROTOCOL_VERSION, PointParams, ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
 use support::external_signer::ExternalSigner;
-use support::live_pair::{Service, holds_bytes, pair_the_two, pairing_outcomes, ping_the_target};
+use support::live_link::{Service, holds_bytes, link_outcomes, link_the_two, ping_the_target};
 use support::recording_signer::{RECORDING_SIGNER_TYPE, RecordingSigner};
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -265,14 +265,14 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
 
     // The third service dials first, so the service learns an inbound
     // request. The service then dials, so it learns an outbound one.
-    let (_third_dial, listen_outcome) = pairing_outcomes(third, service).await;
-    let (dial_outcome, _third_listen) = pairing_outcomes(service, third).await;
+    let (_third_dial, listen_outcome) = link_outcomes(third, service).await;
+    let (dial_outcome, _third_listen) = link_outcomes(service, third).await;
 
     // The two outcomes move into the manager below. The case reads the
     // SAS material of each one first, and it keeps both values.
     let inbound_material = listen_outcome
         .sas_material()
-        .expect("a pairing listen must export the material")
+        .expect("a link listen must export the material")
         .to_vec();
     let outbound_material = dial_outcome
         .sas_material()
@@ -281,7 +281,7 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
 
     let mut manager = service
         .daemon
-        .pairing_manager()
+        .link_manager()
         .lock()
         .expect("the link manager lock must hold");
     let inbound_id = manager
@@ -321,8 +321,8 @@ struct Reply {
 fn assert_reached(reply: &Reply) {
     let expected_error = match reply.cmd.as_str() {
         CMD_NETWORK_ADD => Some(ERR_DUPLICATE_NAME),
-        CMD_PAIR_REQUEST => Some(ERR_ALREADY_PAIRED),
-        CMD_ACCESS_ALLOW => Some(ERR_REQUEST_NOT_FOUND),
+        CMD_CONTROL_REQUEST => Some(ERR_LINK_EXISTS),
+        CMD_GRANT_ALLOW => Some(ERR_REQUEST_NOT_FOUND),
         UNKNOWN_COMMAND => Some(ERR_UNKNOWN_COMMAND),
         _ => None,
     };
@@ -378,7 +378,7 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         network: SCAN_NET.to_string(),
     })
     .expect("the parameters must encode");
-    let pair_status = encode_body(&PairStatusParams {
+    let control_status = encode_body(&ControlStatusParams {
         id: Some(state.outbound_id.clone()),
     })
     .expect("the parameters must encode");
@@ -386,7 +386,7 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         id: state.outbound_id.clone(),
     })
     .expect("the parameters must encode");
-    let access_deny = encode_body(&IdParams {
+    let grant_deny = encode_body(&IdParams {
         id: state.inbound_id.clone(),
     })
     .expect("the parameters must encode");
@@ -410,11 +410,10 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         (CMD_SELF, Vec::new()),
         (CMD_STATUS, Vec::new()),
         (CMD_SERVICE_INFO, Vec::new()),
-        (CMD_POINT_LIST, Vec::new()),
-        (CMD_ACCESS_REQUESTS, Vec::new()),
-        (CMD_PAIR_STATUS, pair_status),
-        (CMD_ACCESS_DENY, access_deny),
-        (CMD_PAIR_CANCEL, link_cancel),
+        (CMD_GRANT_REQUESTS, Vec::new()),
+        (CMD_CONTROL_STATUS, control_status),
+        (CMD_GRANT_DENY, grant_deny),
+        (CMD_CONTROL_CANCEL, link_cancel),
         (CMD_NETWORK_LIST, Vec::new()),
         (CMD_NETWORK_LOCAL, Vec::new()),
         (CMD_NETWORK_ADD, network_add),
@@ -485,12 +484,12 @@ async fn one_streamed_reply(service: &Service, cmd: &str, params: Vec<u8>, index
 
 /// Ask one service for the two streamed replies.
 ///
-/// The pair request names the linked peer, so the flow answers that the
-/// two are paired. The allow names a request that no responder waits
+/// The link request names the linked peer, so the flow answers that the
+/// two are linked. The allow names a request that no responder waits
 /// for, so the flow answers that it found no request. Both answers come
 /// from the production flow.
 async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
-    let pair_request = encode_body(&PairRequestParams {
+    let pair_request = encode_body(&ControlRequestParams {
         point: state.peer_prefix.clone(),
         network: None,
         peer: None,
@@ -502,15 +501,15 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
     .expect("the parameters must encode");
 
     vec![
-        one_streamed_reply(service, CMD_PAIR_REQUEST, pair_request, 1).await,
-        one_streamed_reply(service, CMD_ACCESS_ALLOW, access_allow, 2).await,
+        one_streamed_reply(service, CMD_CONTROL_REQUEST, pair_request, 1).await,
+        one_streamed_reply(service, CMD_GRANT_ALLOW, access_allow, 2).await,
     ]
 }
 
 /// No signature and no SAS material leaves the two services.
 ///
 /// Two services start on recording signers through the signer
-/// constructor. They pair, they ping, and they then answer every request
+/// constructor. They link, they ping, and they then answer every request
 /// of the local interface. The case holds every DER signature of both
 /// signers and the exporter material of both ends. It also holds the
 /// SAS material of the four pending requests. None of them may
@@ -524,11 +523,11 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
 /// Falsification: log the signature with `tracing::debug!` in
 /// `EcdsaP256Signer::sign` (`lptr-secure/src/signer_key.rs`). The scan of
 /// the log then goes RED. For a reply, sign a constant in
-/// `handle_pair_status` (`lptr-daemon/src/router.rs`) and write the
+/// `handle_control_status` (`lptr-daemon/src/router.rs`) and write the
 /// signature into the peer name of the reply. The scan of that reply then
 /// goes RED, because the recorder holds the new signature. For a pending
 /// value, write the SAS material of the request into the peer name in
-/// the same handler. The scan of the pair status reply then goes RED.
+/// the same handler. The scan of the control status reply then goes RED.
 #[tokio::test]
 async fn no_secret_in_the_log_or_a_reply() {
     let (recorder_a, _key_dir_a) = recording_signer();
@@ -551,7 +550,7 @@ async fn no_secret_in_the_log_or_a_reply() {
     );
     let third = Service::software();
 
-    let materials = pair_the_two(&requester, &target).await;
+    let materials = link_the_two(&requester, &target).await;
     let rtt = ping_the_target(&requester, &target).await;
     assert!(rtt.as_nanos() > 0, "the probe must measure a round trip");
 
@@ -612,7 +611,7 @@ async fn no_secret_in_the_log_or_a_reply() {
         let signatures = recorder.signatures();
         assert!(
             signatures.len() >= 2,
-            "the {role} must sign the pairing and the linked handshake"
+            "the {role} must sign the link and the linked handshake"
         );
         secrets.extend(signatures);
     }
@@ -625,7 +624,7 @@ async fn no_secret_in_the_log_or_a_reply() {
     secrets.push(materials.target);
 
     // Every pending request of the two services holds a SAS material
-    // of its own. The completed pairing above holds another one. A reply
+    // of its own. The completed link above holds another one. A reply
     // that leaks a pending value must fail the scan as well.
     let mut pending: Vec<Vec<u8>> = Vec::new();
     for state in [&requester_state, &target_state] {

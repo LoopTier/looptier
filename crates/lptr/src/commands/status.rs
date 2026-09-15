@@ -31,7 +31,7 @@ pub fn print_status(cat: &Catalog, result: &StatusResult) {
     );
     println!(
         "{}",
-        cat.status_peers_line(result.peers.paired, result.peers.online)
+        cat.status_links_line(result.peers.linked, result.peers.online)
     );
     let adv = cat.format_bool(result.discovery.advertising);
     println!("{}", cat.status_discovery_line(&adv));
@@ -53,7 +53,7 @@ pub fn print_status_json(result: &StatusResult) {
             "uptime_seconds": result.service.uptime_seconds,
         },
         "peers": {
-            "paired": result.peers.paired,
+            "linked": result.peers.linked,
             "online": result.peers.online,
         },
         "discovery": {

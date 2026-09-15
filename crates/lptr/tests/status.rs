@@ -5,7 +5,7 @@ mod common;
 use common::{ServiceProcess, lptr_cmd};
 use tempfile::TempDir;
 
-/// `lptr status` shows the Point, service, peers, and discovery fields.
+/// `lptr status` shows the Point, service, link, and discovery fields.
 #[test]
 fn overview_fields() {
     let tmp = TempDir::new().unwrap();
@@ -21,7 +21,7 @@ fn overview_fields() {
 
     assert!(stdout.contains("Point ID"), "must show Point ID: {stdout}");
     assert!(stdout.contains("service:"), "must show service: {stdout}");
-    assert!(stdout.contains("peers:"), "must show peers: {stdout}");
+    assert!(stdout.contains("links:"), "must show links: {stdout}");
     assert!(
         stdout.contains("discovery:"),
         "must show discovery: {stdout}"
@@ -71,8 +71,8 @@ fn json_shape() {
         "service.uptime_seconds must exist"
     );
     assert!(
-        json["peers"]["paired"].is_number(),
-        "peers.paired must exist"
+        json["peers"]["linked"].is_number(),
+        "peers.linked must exist"
     );
     assert!(
         json["peers"]["online"].is_number(),

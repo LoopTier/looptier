@@ -12,7 +12,7 @@ mod common;
 
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_one};
-use common::link::{Pick, drive_pairing, self_device_id};
+use common::link::{Pick, drive_link, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceSigner, SoftwareSigner};
@@ -658,7 +658,7 @@ fn localized() {
 /// No private key appears in the output, the log, or an answer of the
 /// service.
 ///
-/// The case runs `point self`, a full pairing, and a ping at the debug log
+/// The case runs `point self`, a full link, and a ping at the debug log
 /// level. It reads every line of every command and the whole log of both
 /// services. It also reads every byte that the two services sent over their
 /// local socket. The private key of neither Device may appear.
@@ -687,7 +687,7 @@ fn localized() {
 ///
 /// Falsification of the poll capture: give the row of the request list the
 /// key of the service in `handle_access_requests`, and write that name to
-/// the standard error alone in `print_access_requests`. The scan of the
+/// the standard error alone in `print_grant_requests`. The scan of the
 /// poll then goes RED, and no other capture of the case holds the name.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
@@ -732,31 +732,31 @@ fn lan_no_key_leak() {
     }
 
     let id_b = self_device_id(proxy_b.dir());
-    let run = drive_pairing(proxy_a.dir(), proxy_b.dir(), &id_b, None, Pick::True);
+    let run = drive_link(proxy_a.dir(), proxy_b.dir(), &id_b, None, Pick::True);
     assert!(
         run.request.success(),
-        "the pairing must complete: {}",
+        "the link must complete: {}",
         run.request.stderr_text()
     );
     assert!(
         run.allow.success(),
-        "the target must complete the pairing: {}",
+        "the target must complete the link: {}",
         run.allow.stderr_text()
     );
     captures.push((
-        "the output of pair request".to_string(),
+        "the output of control request".to_string(),
         run.request.stdout_bytes.clone(),
     ));
     captures.push((
-        "the errors of pair request".to_string(),
+        "the errors of control request".to_string(),
         run.request.stderr_bytes.clone(),
     ));
     captures.push((
-        "the output of access allow".to_string(),
+        "the output of grant allow".to_string(),
         run.allow.stdout_bytes.clone(),
     ));
     captures.push((
-        "the errors of access allow".to_string(),
+        "the errors of grant allow".to_string(),
         run.allow.stderr_bytes.clone(),
     ));
     captures.push((

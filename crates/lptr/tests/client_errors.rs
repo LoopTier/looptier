@@ -7,6 +7,9 @@ use tempfile::TempDir;
 
 /// Every command without a running service shows "lptr service run".
 /// The assertion requires the exact start command, not a fallback.
+///
+/// `point list` is removed. It prints the usage hint and exits 2, so it
+/// never reaches the client.
 #[test]
 fn no_service_names_start_command() {
     let tmp = TempDir::new().unwrap();
@@ -16,14 +19,13 @@ fn no_service_names_start_command() {
         vec!["point", "discover"],
         vec!["point", "ping", "abcdabcd"],
         vec!["point", "paths", "abcdabcd"],
-        vec!["point", "list"],
         vec!["point", "remove", "abcdabcd"],
-        vec!["pair", "status"],
-        vec!["pair", "cancel", "abcd1234"],
-        vec!["pair", "request", "abcdabcd"],
-        vec!["access", "requests"],
-        vec!["access", "allow", "abcd1234"],
-        vec!["access", "deny", "abcd1234"],
+        vec!["control", "status"],
+        vec!["control", "cancel", "abcd1234"],
+        vec!["control", "request", "abcdabcd"],
+        vec!["grant", "requests"],
+        vec!["grant", "allow", "abcd1234"],
+        vec!["grant", "deny", "abcd1234"],
         vec!["status"],
     ];
 

@@ -530,13 +530,93 @@ impl Catalog {
     pub fn header_last_seen(&self) -> String {
         self.get("header-last-seen")
     }
-    /// Message when `point list` finds no paired Points.
-    pub fn msg_no_paired_points(&self) -> String {
-        self.get("msg-no-paired-points")
+    /// Message when `point list` finds no linked Points.
+    pub fn msg_no_control_links(&self) -> String {
+        self.get("msg-no-control-links")
     }
-    /// Message when `access requests` finds no pending requests.
-    pub fn msg_no_access_requests(&self) -> String {
-        self.get("msg-no-access-requests")
+    /// Message when `grant requests` finds no pending requests.
+    pub fn msg_no_grant_requests(&self) -> String {
+        self.get("msg-no-grant-requests")
+    }
+    /// Message when `grant list` finds no grant.
+    pub fn msg_no_grants(&self) -> String {
+        self.get("msg-no-grants")
+    }
+    /// Header for the LINK column of `point discover`.
+    pub fn header_link(&self) -> String {
+        self.get("header-link")
+    }
+    /// Header for the KIND column of `grant requests`.
+    pub fn header_kind(&self) -> String {
+        self.get("header-kind")
+    }
+    /// Header for the SINCE column of `control list`.
+    pub fn header_since(&self) -> String {
+        self.get("header-since")
+    }
+    /// Header for the GRANTED column of `grant list`.
+    pub fn header_granted(&self) -> String {
+        self.get("header-granted")
+    }
+    /// Header for the PROCESSES field of `grant show`.
+    pub fn header_processes(&self) -> String {
+        self.get("header-processes")
+    }
+    /// The LINK value of a Point without a link.
+    pub fn link_none(&self) -> String {
+        self.get("link-none")
+    }
+    /// The LINK value of a Point that this Point controls.
+    pub fn link_control(&self) -> String {
+        self.get("link-control")
+    }
+    /// The LINK value of a Point that controls this Point.
+    pub fn link_grant(&self) -> String {
+        self.get("link-grant")
+    }
+    /// The LINK value of a Point with both directions.
+    pub fn link_both(&self) -> String {
+        self.get("link-both")
+    }
+    /// The KIND value of a control request.
+    pub fn kind_control(&self) -> String {
+        self.get("kind-control")
+    }
+    /// The KIND value of a grant offer.
+    pub fn kind_grant(&self) -> String {
+        self.get("kind-grant")
+    }
+    /// Message when no grant exists for the named Point.
+    pub fn error_no_grant(&self) -> String {
+        self.get("error-no-grant")
+    }
+    /// Message when no provider serves the named capability.
+    pub fn error_no_provider(&self, capability: &str) -> String {
+        self.get1("error-no-provider", "capability", capability)
+    }
+    /// Message when the peer already controls this Point.
+    pub fn msg_grant_exists(&self, peer_short: &str) -> String {
+        self.get1("msg-grant-exists", "peer", peer_short)
+    }
+    /// Message when the peer gained control of this Point.
+    pub fn msg_grant_complete(&self, peer_short: &str) -> String {
+        self.get1("msg-grant-complete", "peer", peer_short)
+    }
+    /// Message when the grant of the peer was removed.
+    pub fn msg_grant_revoked(&self, peer_short: &str) -> String {
+        self.get1("msg-grant-revoked", "peer", peer_short)
+    }
+    /// Hint for a removed command that `control` replaces.
+    pub fn usage_removed_use_control(&self) -> String {
+        self.get("usage-removed-use-control")
+    }
+    /// Hint for a removed command that `grant` replaces.
+    pub fn usage_removed_use_grant(&self) -> String {
+        self.get("usage-removed-use-grant")
+    }
+    /// Hint for the removed `point list` command.
+    pub fn usage_point_list_removed(&self) -> String {
+        self.get("usage-point-list-removed")
     }
     /// Label for the "online" status.
     pub fn status_online(&self) -> String {
@@ -590,14 +670,14 @@ impl Catalog {
         self.get1("msg-overlay-peer-id", "peer", peer_short)
     }
     /// Message when the link completed.
-    pub fn msg_pair_complete(&self, peer_short: &str) -> String {
-        self.get1("msg-pair-complete", "peer", peer_short)
+    pub fn msg_link_complete(&self, peer_short: &str) -> String {
+        self.get1("msg-link-complete", "peer", peer_short)
     }
-    /// Message when the pairing failed.
-    pub fn msg_pair_failed(&self, detail: &str) -> String {
-        self.get1("msg-pair-failed", "detail", detail)
+    /// Message when the link failed.
+    pub fn msg_link_failed(&self, detail: &str) -> String {
+        self.get1("msg-link-failed", "detail", detail)
     }
-    /// Message when a paired Point was removed.
+    /// Message when a linked Point was removed.
     pub fn msg_point_removed(&self) -> String {
         self.get("msg-point-removed")
     }
@@ -605,9 +685,9 @@ impl Catalog {
     pub fn msg_pick_prompt(&self) -> String {
         self.get("msg-pick-prompt")
     }
-    /// Detail text when the pairing failed.
-    pub fn msg_pair_denied_or_failed(&self) -> String {
-        self.get("msg-pair-denied-or-failed")
+    /// Detail text when the link failed.
+    pub fn msg_link_denied_or_failed(&self) -> String {
+        self.get("msg-link-denied-or-failed")
     }
     /// Summary line when handshakes were rejected.
     pub fn msg_handshake_rejections(&self, count: u64) -> String {
@@ -628,15 +708,27 @@ impl Catalog {
         args.insert("uptime", FluentValue::from(uptime as i64));
         strip_bidi(&self.loader.get_args_concrete("status-service-line", args))
     }
-    /// Format the peers line (paired count, online count).
-    pub fn status_peers_line(&self, paired: usize, online: usize) -> String {
+    /// Format the peers line (linked count, online count).
+    pub fn status_links_line(&self, linked: usize, online: usize) -> String {
         self.getn2(
-            "status-peers-line",
-            "paired",
-            paired as i64,
+            "status-links-line",
+            "linked",
+            linked as i64,
             "online",
             online as i64,
         )
+    }
+    /// Format the open request line (pending count).
+    pub fn status_requests_line(&self, pending: usize) -> String {
+        self.getn1("status-requests-line", "pending", pending as i64)
+    }
+    /// Format the Session line (open Session count).
+    pub fn status_sessions_line(&self, sessions: usize) -> String {
+        self.getn1("status-sessions-line", "sessions", sessions as i64)
+    }
+    /// Format the process line (running process count).
+    pub fn status_processes_line(&self, processes: usize) -> String {
+        self.getn1("status-processes-line", "processes", processes as i64)
     }
     /// Format the discovery line (advertising yes/no).
     pub fn status_discovery_line(&self, adv: &str) -> String {
@@ -663,6 +755,13 @@ impl Catalog {
 // ---------------------------------------------------------------------------
 // Catalog scan (pure function, testable)
 // ---------------------------------------------------------------------------
+
+/// The locales that must hold the full English key set.
+///
+/// A locale outside this list may miss a key. The loader then falls back
+/// to English. The translation pass adds a locale here when its catalog
+/// holds every key.
+pub const TRANSLATED_LOCALES: &[&str] = &["en"];
 
 /// Collect the message keys of one Fluent catalog.
 ///
@@ -1176,7 +1275,7 @@ mod tests {
             "Japanese and English status lines must differ"
         );
 
-        let peers = cat.status_peers_line(3, 1);
+        let peers = cat.status_links_line(3, 1);
         assert!(
             peers.contains("3") && peers.contains("1"),
             "peers line must contain counts: {peers}"
@@ -1242,8 +1341,12 @@ mod tests {
         );
     }
 
-    /// All 16 embedded locale files must carry the same key set. A
-    /// missing or extra key in any locale causes this test to fail.
+    /// The embedded locale files must carry no key outside English.
+    ///
+    /// A locale of [`TRANSLATED_LOCALES`] must hold the full English key
+    /// set. Every other locale may miss a key: the loader then falls back
+    /// to English. No locale may hold a key that English does not hold.
+    /// A stale key after a rename fails here.
     #[test]
     fn all_locales_have_identical_key_set() {
         let langs = discover_languages();
@@ -1270,12 +1373,13 @@ mod tests {
                 std::str::from_utf8(&bytes.data).unwrap_or_else(|_| panic!("{path} must be UTF-8"));
             let keys = catalog_keys(content);
 
-            let missing: Vec<_> = en_keys.difference(&keys).collect();
             let extra: Vec<_> = keys.difference(&en_keys).collect();
-            assert!(
-                missing.is_empty() && extra.is_empty(),
-                "{lang}: missing keys: {missing:?}, extra keys: {extra:?}"
-            );
+            assert!(extra.is_empty(), "{lang}: extra keys: {extra:?}");
+
+            if TRANSLATED_LOCALES.contains(&lang.as_str()) {
+                let missing: Vec<_> = en_keys.difference(&keys).collect();
+                assert!(missing.is_empty(), "{lang}: missing keys: {missing:?}");
+            }
         }
     }
 

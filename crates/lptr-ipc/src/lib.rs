@@ -46,6 +46,9 @@ pub const CLIENT_CONNECT_TIMEOUT_SECS: u64 = 2;
 /// Exit code for the "stopped" state reported by `service status`.
 pub const EXIT_CODE_STOPPED: i32 = 3;
 
+/// Exit code for a usage error, such as a removed command.
+pub const EXIT_CODE_USAGE: i32 = 2;
+
 // ---------------------------------------------------------------------------
 // Envelope types
 // ---------------------------------------------------------------------------
@@ -111,7 +114,7 @@ pub enum ServerMsg {
 /// substitution arguments for the message template.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcError {
-    /// A stable error code (e.g. `"not_paired"`, `"unknown_command"`).
+    /// A stable error code (e.g. `"no_link"`, `"unknown_command"`).
     pub code: String,
     /// A Fluent message key for client-side rendering.
     pub key: String,
@@ -301,8 +304,12 @@ impl IpcError {
 // Well-known error codes
 // ---------------------------------------------------------------------------
 
-/// Error code: the target Point is not paired.
-pub const ERR_NOT_PAIRED: &str = "not_paired";
+/// Error code: no link with the target Point exists.
+pub const ERR_NO_LINK: &str = "no_link";
+/// Error code: the peer holds no grant on this Point.
+pub const ERR_NO_GRANT: &str = "no_grant";
+/// Error code: no provider serves the asked capability.
+pub const ERR_NO_PROVIDER: &str = "no_provider";
 /// Error code: the point prefix argument is empty.
 pub const ERR_PREFIX_EMPTY: &str = "prefix_empty";
 /// Error code: the point prefix argument is too long.
@@ -314,7 +321,7 @@ pub const ERR_PREFIX_NOT_BASE32: &str = "prefix_not_base32";
 /// Error code: a link request is already pending.
 pub const ERR_ALREADY_PENDING: &str = "already_pending";
 /// Error code: the target Point is already linked.
-pub const ERR_ALREADY_PAIRED: &str = "already_paired";
+pub const ERR_LINK_EXISTS: &str = "link_exists";
 /// Error code: a cooldown is active after failed verifications.
 pub const ERR_COOLDOWN_ACTIVE: &str = "cooldown_active";
 /// Error code: the link request ID was not found.
@@ -365,20 +372,28 @@ pub const CMD_PING: &str = "ping";
 /// Command name: list the connection paths to a peer.
 pub const CMD_PATHS: &str = "paths";
 /// Command name: start a link request.
-pub const CMD_PAIR_REQUEST: &str = "pair_request";
+pub const CMD_CONTROL_REQUEST: &str = "control_request";
 /// Command name: query the status of a link request.
-pub const CMD_PAIR_STATUS: &str = "pair_status";
+pub const CMD_CONTROL_STATUS: &str = "control_status";
 /// Command name: cancel a pending link request.
-pub const CMD_PAIR_CANCEL: &str = "link_cancel";
+pub const CMD_CONTROL_CANCEL: &str = "control_cancel";
+/// Command name: list the Points that this Point controls.
+pub const CMD_CONTROL_LIST: &str = "control_list";
 /// Command name: list inbound link requests.
-pub const CMD_ACCESS_REQUESTS: &str = "access_requests";
+pub const CMD_GRANT_REQUESTS: &str = "grant_requests";
 /// Command name: allow an inbound link request.
-pub const CMD_ACCESS_ALLOW: &str = "access_allow";
+pub const CMD_GRANT_ALLOW: &str = "grant_allow";
 /// Command name: deny an inbound link request.
-pub const CMD_ACCESS_DENY: &str = "access_deny";
-/// Command name: list all paired Points.
-pub const CMD_POINT_LIST: &str = "point_list";
-/// Command name: remove a paired Point.
+pub const CMD_GRANT_DENY: &str = "grant_deny";
+/// Command name: list the Points that hold a grant on this Point.
+pub const CMD_GRANT_LIST: &str = "grant_list";
+/// Command name: show one Point that holds a grant on this Point.
+pub const CMD_GRANT_SHOW: &str = "grant_show";
+/// Command name: grant control of this Point to another Point.
+pub const CMD_GRANT_ADD: &str = "grant_add";
+/// Command name: revoke the grant of one Point.
+pub const CMD_GRANT_REVOKE: &str = "grant_revoke";
+/// Command name: remove a linked Point.
 pub const CMD_POINT_REMOVE: &str = "point_remove";
 /// Command name: list all network profiles.
 pub const CMD_NETWORK_LIST: &str = "network_list";
@@ -442,9 +457,9 @@ pub struct PointParams {
     pub point: String,
 }
 
-/// Parameters for the `pair_request` command.
+/// Parameters for the `control_request` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairRequestParams {
+pub struct ControlRequestParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
     /// The overlay network name (for overlay link).
@@ -455,14 +470,14 @@ pub struct PairRequestParams {
     pub peer: Option<String>,
 }
 
-/// Parameters for the `pair_status` command.
+/// Parameters for the `control_status` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairStatusParams {
+pub struct ControlStatusParams {
     /// The request ID (8 hex characters), or empty for the current.
     pub id: Option<String>,
 }
 
-/// Parameters for the `link_cancel` command.
+/// Parameters for the `control_cancel` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdParams {
     /// The request ID (8 hex characters).
@@ -476,13 +491,13 @@ pub struct PickInput {
     pub pick: usize,
 }
 
-/// An update sent during the `pair_request` flow.
+/// An update sent during the `control_request` flow.
 ///
 /// The service streams these to the client so the client can render the
 /// emoji verification display. The triple is the requester's own emoji
 /// indices; the requester legitimately shows them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairRequestUpdate {
+pub struct ControlRequestUpdate {
     /// The request ID (8 hex characters).
     pub id: String,
     /// The phase of the link flow.
@@ -500,15 +515,15 @@ pub struct PairRequestUpdate {
     pub peer_short_id: Option<String>,
 }
 
-/// The result returned when the `pair_request` flow completes.
+/// The result returned when the `control_request` flow completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairRequestResult {
+pub struct ControlRequestResult {
     /// The request ID.
     pub id: String,
     /// The peer's short (12-character) Device ID.
     pub peer_short_id: String,
-    /// Whether the pairing succeeded.
-    pub paired: bool,
+    /// Whether the link was made.
+    pub linked: bool,
     /// The final state label.
     pub state: String,
 }
@@ -843,23 +858,12 @@ pub struct NetworkPeersResult {
 }
 
 // ---------------------------------------------------------------------------
-// Pairing IPC types
+// Link IPC types
 // ---------------------------------------------------------------------------
-
-/// Information about a created link request.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairRequestInfo {
-    /// The request ID (8 hex characters).
-    pub id: String,
-    /// The target's short Point ID.
-    pub target_short_id: String,
-    /// Seconds until the pending window expires.
-    pub remaining_secs: u64,
-}
 
 /// The status of a link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairStatusInfo {
+pub struct ControlStatusInfo {
     /// The request ID (8 hex characters).
     pub id: String,
     /// The peer's short Point ID.
@@ -876,7 +880,7 @@ pub struct PairStatusInfo {
 
 /// Information about an ended link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairEndedInfo {
+pub struct ControlEndedInfo {
     /// The request ID.
     pub id: String,
     /// The final state label.
@@ -885,27 +889,32 @@ pub struct PairEndedInfo {
 
 /// The list of inbound link requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessRequestsList {
+pub struct GrantRequestsList {
     /// The pending inbound requests.
-    pub requests: Vec<AccessRequestInfo>,
+    pub requests: Vec<GrantRequestInfo>,
 }
 
 /// One inbound link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessRequestInfo {
+pub struct GrantRequestInfo {
     /// The request ID (8 hex characters).
     pub id: String,
     /// The peer's short Point ID.
     pub peer_short_id: String,
     /// The peer's claimed display name.
     pub peer_name: String,
+    /// The kind of the request: `control` or `grant`.
+    ///
+    /// `control` means the peer asks for control of this Point.
+    /// `grant` means the peer offers control of itself.
+    pub kind: String,
     /// Seconds remaining in the pending window.
     pub remaining_secs: u64,
 }
 
-/// The verification cards from `access allow`.
+/// The verification cards from `grant allow`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessAllowResult {
+pub struct GrantAllowResult {
     /// The request ID.
     pub id: String,
     /// The three verification cards. Each card is three indices into
@@ -918,7 +927,7 @@ pub struct AccessAllowResult {
 
 /// The result of a verification pick.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AccessPickResult {
+pub struct GrantPickResult {
     /// Whether the pick was correct.
     pub correct: bool,
     /// The request ID.
@@ -928,28 +937,6 @@ pub struct AccessPickResult {
     /// cancelled the request). Absent in the normal path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
-}
-
-/// The list of paired Points.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PointListResult {
-    /// The paired Points.
-    pub points: Vec<PairedPointInfo>,
-}
-
-/// One paired Point.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PairedPointInfo {
-    /// The short (12-character) Device ID.
-    pub short_id: String,
-    /// The display name.
-    pub name: String,
-    /// Whether the Point is currently online.
-    pub online: bool,
-    /// The network name ("local"), or empty if offline.
-    pub network: String,
-    /// The last-seen time as a human-readable string.
-    pub last_seen: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -963,7 +950,7 @@ pub struct StatusResult {
     pub point: StatusPoint,
     /// The service state.
     pub service: StatusService,
-    /// Paired and online peer counts.
+    /// Linked and online peer counts.
     pub peers: StatusPeers,
     /// The discovery state.
     pub discovery: StatusDiscovery,
@@ -998,8 +985,8 @@ pub struct StatusService {
 /// Peer counts in the status overview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusPeers {
-    /// The number of paired Points.
-    pub paired: usize,
+    /// The number of linked Points.
+    pub linked: usize,
     /// The number of Points currently online.
     pub online: usize,
 }
@@ -1101,6 +1088,107 @@ mod option_serde_bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The request kinds and the error codes say link, not pair.
+    ///
+    /// The eleven request kinds of the two command groups exist. The
+    /// removed `point_list` kind is gone. The codes `no_link` and
+    /// `link_exists` replace the two old codes, and `no_grant` and
+    /// `no_provider` join them. No kind and no code holds the word pair
+    /// or the word access.
+    ///
+    /// Falsification: set `CMD_CONTROL_REQUEST` to `"pair_request"`.
+    /// The word check and the kind list then go RED.
+    #[test]
+    fn kinds_and_codes_say_link() {
+        let kinds = [
+            CMD_CONTROL_REQUEST,
+            CMD_CONTROL_STATUS,
+            CMD_CONTROL_CANCEL,
+            CMD_CONTROL_LIST,
+            CMD_GRANT_REQUESTS,
+            CMD_GRANT_ALLOW,
+            CMD_GRANT_DENY,
+            CMD_GRANT_LIST,
+            CMD_GRANT_SHOW,
+            CMD_GRANT_ADD,
+            CMD_GRANT_REVOKE,
+        ];
+        assert_eq!(kinds.len(), 11, "the two groups hold eleven kinds");
+        assert_eq!(
+            kinds,
+            [
+                "control_request",
+                "control_status",
+                "control_cancel",
+                "control_list",
+                "grant_requests",
+                "grant_allow",
+                "grant_deny",
+                "grant_list",
+                "grant_show",
+                "grant_add",
+                "grant_revoke",
+            ]
+        );
+
+        let all_kinds = [
+            CMD_STATUS,
+            CMD_SERVICE_INFO,
+            CMD_SELF,
+            CMD_DISCOVER,
+            CMD_PING,
+            CMD_PATHS,
+            CMD_POINT_REMOVE,
+            CMD_NETWORK_LIST,
+            CMD_NETWORK_LOCAL,
+            CMD_NETWORK_SHOW,
+            CMD_NETWORK_PEERS,
+            CMD_NETWORK_ADD,
+        ];
+        for kind in all_kinds.iter().chain(kinds.iter()) {
+            assert_ne!(*kind, "point_list", "the point list kind is gone");
+            assert!(!kind.contains("pair"), "kind says pair: {kind}");
+            assert!(!kind.contains("access"), "kind says access: {kind}");
+        }
+
+        assert_eq!(ERR_NO_LINK, "no_link");
+        assert_eq!(ERR_LINK_EXISTS, "link_exists");
+        assert_eq!(ERR_NO_GRANT, "no_grant");
+        assert_eq!(ERR_NO_PROVIDER, "no_provider");
+
+        let codes = [
+            ERR_NO_LINK,
+            ERR_LINK_EXISTS,
+            ERR_NO_GRANT,
+            ERR_NO_PROVIDER,
+            ERR_PREFIX_EMPTY,
+            ERR_PREFIX_TOO_LONG,
+            ERR_PREFIX_TOO_SHORT,
+            ERR_PREFIX_NOT_BASE32,
+            ERR_ALREADY_PENDING,
+            ERR_COOLDOWN_ACTIVE,
+            ERR_REQUEST_NOT_FOUND,
+            ERR_WRONG_STATE,
+            ERR_WRONG_PICK,
+            ERR_VERIFICATION_TIMEOUT,
+            ERR_PEER_BINDING_MISMATCH,
+            ERR_PEER_REJECTED,
+            ERR_TARGET_NOT_FOUND,
+            ERR_VERSION_MISMATCH,
+            ERR_UNKNOWN_COMMAND,
+            ERR_DIAL_FAILED,
+            ERR_DIAL_WALK_TIMEOUT,
+            ERR_UNKNOWN_NETWORK,
+            ERR_PEERS_LOCAL,
+            ERR_DUPLICATE_NAME,
+            ERR_JOIN_FAILED,
+        ];
+        for code in codes {
+            assert!(!code.contains("pair"), "code says pair: {code}");
+            assert!(!code.contains("access"), "code says access: {code}");
+        }
+    }
 
     /// Encode and decode a Request envelope through the frame codec.
     #[test]
@@ -1225,7 +1313,7 @@ mod tests {
     /// Encode and decode an Update message.
     #[test]
     fn update_roundtrip() {
-        let body = encode_body(&AccessAllowResult {
+        let body = encode_body(&GrantAllowResult {
             id: "abcd1234".to_string(),
             cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
             remaining_secs: 30,
@@ -1236,7 +1324,7 @@ mod tests {
         let (decoded, _): (ServerMsg, usize) = decode_frame(&frame).unwrap();
         match decoded {
             ServerMsg::Update { body } => {
-                let result: AccessAllowResult = decode_body(&body).unwrap();
+                let result: GrantAllowResult = decode_body(&body).unwrap();
                 assert_eq!(result.id, "abcd1234");
                 assert_eq!(result.cards.len(), 3);
             }
@@ -1320,7 +1408,7 @@ mod tests {
         );
     }
 
-    /// Async read/write roundtrip through a socketpair.
+    /// Async read/write roundtrip through two connected sockets.
     #[tokio::test]
     async fn async_roundtrip() {
         let (mut client, mut server) = tokio::io::duplex(8192);

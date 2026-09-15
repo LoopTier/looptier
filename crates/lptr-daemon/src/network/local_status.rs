@@ -40,7 +40,7 @@ pub struct LocalProbe {
     /// The primary local IP address.
     pub primary_ip: Option<String>,
     /// The type and the name of the primary interface, in that order.
-    /// An example pair is `(Some("Wi-Fi"), Some("wlan0"))`.
+    /// An example value is `(Some("Wi-Fi"), Some("wlan0"))`.
     pub interface: (Option<String>, Option<String>),
 }
 

@@ -5,7 +5,7 @@
 //! store, and the core sees the three operations of the interface only.
 //!
 //! The cases drive two real services. One starts through the signer
-//! constructor, the other through the default constructor. They pair over
+//! constructor, the other through the default constructor. They link over
 //! a real TLS 1.3 handshake and then ping each other.
 
 mod support;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use lptr_daemon::Daemon;
 use lptr_identity::{DeviceId, DeviceSigner, KeyResidency, SignError, SpkiDer};
 use support::external_signer::{EXTERNAL_SIGNER_TYPE, ExternalSigner};
-use support::live_pair::{STEP_BOUND, Service, holds_bytes, pair_the_two, ping_the_target};
+use support::live_link::{STEP_BOUND, Service, holds_bytes, link_the_two, ping_the_target};
 use tempfile::TempDir;
 
 /// The display name of the service that the external signer drives.
@@ -37,11 +37,11 @@ fn external_service() -> (Service, TempDir) {
 // The cases
 // ---------------------------------------------------------------------------
 
-/// A service on an external signer pairs and pings a software service.
+/// A service on an external signer links and pings a software service.
 ///
 /// The signer of the requester lives outside the identity crate. It signs
 /// every handshake of the requester. The two services must derive their
-/// Device IDs the same way. They must pair over the exporter symbols, and
+/// Device IDs the same way. They must link over the exporter symbols, and
 /// then carry a ping on a linked session.
 ///
 /// Falsification: let `EcdsaP256Signer::sign` return a fixed byte string
@@ -49,7 +49,7 @@ fn external_service() -> (Service, TempDir) {
 /// signer. The listener then cannot verify the key of the requester, the
 /// link dial fails, and the case goes RED.
 #[tokio::test]
-async fn pairing_through_start_with_signer() {
+async fn link_through_start_with_signer() {
     let (external, _key_dir) = external_service();
     let software = Service::software();
 
@@ -81,7 +81,7 @@ async fn pairing_through_start_with_signer() {
         "the two services must hold two identities"
     );
 
-    pair_the_two(&external, &software).await;
+    link_the_two(&external, &software).await;
 
     // Both trust stores hold the peer, with the pinned key.
     let stored = software

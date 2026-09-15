@@ -7,7 +7,7 @@
 //!
 //! The trust store and the discovery cache of each service are seeded
 //! directly. No DNS-SD daemon takes part, so these tests run in the normal
-//! suite. The live pairing cases stay in `pairing_live.rs`.
+//! suite. The live link cases stay in `link_live.rs`.
 
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -147,7 +147,7 @@ impl Service {
         // answers for a linked peer. The link gate answers for an unknown
         // key.
         let gate: Arc<dyn LinkGate> =
-            Arc::new(TrustLinkGate::new(Arc::clone(daemon.pairing_manager())));
+            Arc::new(TrustLinkGate::new(Arc::clone(daemon.link_manager())));
         let trust: Arc<dyn TrustLookup> =
             Arc::new(TrustPeerLookup::new(Arc::clone(daemon.trust_store())));
         let configs = Arc::new(
@@ -359,7 +359,7 @@ async fn accept_loop(
         let answers = Arc::clone(&answers);
         tokio::spawn(async move {
             let (stream, outcome) = match lptr_secure::accept(stream, configs.as_ref()).await {
-                Ok(pair) => pair,
+                Ok(streams) => streams,
                 Err(error) => {
                     lptr_daemon::log_handshake_refusal(&error);
                     return;
@@ -429,7 +429,7 @@ where
 // Test cases
 // ---------------------------------------------------------------------------
 
-/// Two paired services ping each other over the TLS channel.
+/// Two linked services ping each other over the TLS channel.
 ///
 /// The command reports four round trips. The service log names the channel
 /// parameters of the handshake and the time it took. The log holds no key
@@ -442,7 +442,7 @@ where
 /// Falsification: remove the `log_handshake` call from `connect` and from
 /// `accept` in `lptr-secure`. Every field assertion then goes RED.
 #[tokio::test]
-async fn paired_ping() {
+async fn linked_ping() {
     // Capture the service log of this test at the debug level. The guard
     // holds the subscriber for the current thread. Every task of the test
     // runtime runs on that thread, so the capture covers both ends.

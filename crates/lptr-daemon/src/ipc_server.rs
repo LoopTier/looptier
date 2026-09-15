@@ -245,10 +245,10 @@ async fn handle_one_request(
                 return Ok(());
             }
 
-            if cmd == CMD_ACCESS_ALLOW {
-                handle_access_allow_flow(daemon, &params, &mut reader, &mut writer).await?;
-            } else if cmd == CMD_PAIR_REQUEST {
-                handle_pair_request_flow(daemon, &params, &mut reader, &mut writer).await?;
+            if cmd == CMD_GRANT_ALLOW {
+                handle_grant_allow_flow(daemon, &params, &mut reader, &mut writer).await?;
+            } else if cmd == CMD_CONTROL_REQUEST {
+                handle_control_request_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -276,7 +276,7 @@ async fn handle_one_request(
 /// 5. Read the pick from the CLI.
 /// 6. Send the pick to the wire responder.
 /// 7. Wait for the result and send the IPC final.
-async fn handle_access_allow_flow(
+async fn handle_grant_allow_flow(
     daemon: &Daemon,
     params: &[u8],
     reader: &mut tokio::net::unix::OwnedReadHalf,
@@ -302,10 +302,10 @@ async fn handle_access_allow_flow(
         Err(e) => {
             let reply = match &e {
                 crate::RegistryError::AlreadyInProgress { id } => {
-                    // Look up the actual request state from the pairing
+                    // Look up the actual request state from the link
                     // manager for an accurate error message.
                     let state = daemon
-                        .pairing_manager()
+                        .link_manager()
                         .lock()
                         .ok()
                         .and_then(|mgr| mgr.find(id).map(|r| r.state.to_string()))
@@ -367,7 +367,7 @@ async fn handle_access_allow_flow(
     };
 
     // Send the cards as an update (no true-card marker).
-    let card_result = AccessAllowResult {
+    let card_result = GrantAllowResult {
         id: payload.request_id.clone(),
         cards: payload.cards,
         remaining_secs: payload.remaining_secs,
@@ -443,7 +443,7 @@ async fn handle_access_allow_flow(
     let wire_outcome = match tokio::time::timeout(result_timeout, handles.result_rx).await {
         Ok(Ok(o)) => o,
         _ => crate::ResponderOutcome {
-            paired: false,
+            linked: false,
             cancelled_by_requester: false,
         },
     };
@@ -456,16 +456,16 @@ async fn handle_access_allow_flow(
     }
 
     // Look up the peer short ID from the link manager so the CLI
-    // prints "paired with <peer>" instead of the request ID.
+    // prints "linked with <peer>" instead of the request ID.
     let peer_short_id = daemon
-        .pairing_manager()
+        .link_manager()
         .lock()
         .ok()
         .and_then(|mgr| mgr.find(&ip.id).map(|r| r.peer.short()))
         .unwrap_or_else(|| ip.id.clone());
 
-    let result = AccessPickResult {
-        correct: wire_outcome.paired,
+    let result = GrantPickResult {
+        correct: wire_outcome.linked,
         id: peer_short_id,
         state: None,
     };
@@ -494,7 +494,7 @@ async fn send_cancelled_final<W>(writer: &mut W, request_id: &str) -> Result<(),
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let result = AccessPickResult {
+    let result = GrantPickResult {
         correct: false,
         id: request_id.to_string(),
         state: Some("cancelled".to_string()),
@@ -517,7 +517,7 @@ where
     Ok(())
 }
 
-/// Cancel exactly the outbound pairing slot identified by `id` on a
+/// Cancel exactly the outbound link slot identified by `id` on a
 /// client disconnect. When `id` is `None` (no outbound was registered
 /// yet), this function does nothing. It never uses `current_or_recent`
 /// so it cannot hit an unrelated inbound request.
@@ -532,7 +532,7 @@ fn cancel_on_disconnect(
     }
 }
 
-/// Handle the `pair_request` command.
+/// Handle the `control_request` command.
 ///
 /// The service drives the full outbound link flow:
 ///
@@ -542,14 +542,14 @@ fn cancel_on_disconnect(
 /// 4. Drive `run_initiator` in a `select!` loop, streaming the emoji
 ///    triple as an update the moment it arrives and detecting client
 ///    disconnect.
-/// 5. Send the final result (paired, denied, failed, timed out).
-async fn handle_pair_request_flow(
+/// 5. Send the final result (linked, denied, failed, timed out).
+async fn handle_control_request_flow(
     daemon: &Daemon,
     params: &[u8],
     reader: &mut tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Result<(), CodecError> {
-    let pp: PairRequestParams = match decode_body(params) {
+    let pp: ControlRequestParams = match decode_body(params) {
         Ok(v) => v,
         Err(_) => {
             let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
@@ -562,7 +562,7 @@ async fn handle_pair_request_flow(
     // hostname or address in pp.point, not a Device ID prefix, so the
     // precheck applies only to the LAN form.
     if pp.network.is_none() {
-        let already_paired = {
+        let link_exists = {
             daemon
                 .trust_store()
                 .lock()
@@ -574,9 +574,8 @@ async fn handle_pair_request_flow(
                 })
                 .unwrap_or(false)
         };
-        if already_paired {
-            let reply =
-                ServerMsg::err(IpcError::simple(ERR_ALREADY_PAIRED, "error-already-paired"));
+        if link_exists {
+            let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "error-link-exists"));
             timed_write_msg(writer, &reply).await?;
             return Ok(());
         }
@@ -670,7 +669,7 @@ async fn handle_pair_request_flow(
             }
         };
         let port = lptr_transport::DEFAULT_PORT;
-        // Bound the dial. The pair request walks no candidate list, so
+        // Bound the dial. The link request walks no candidate list, so
         // this one dial carries the whole wait of the client. The
         // Tailscale stack also bounds the dial inside the FFI call;
         // this timeout covers every stack kind.
@@ -732,7 +731,7 @@ async fn handle_pair_request_flow(
         };
         let (mut overlay_stream, outcome) =
             match lptr_secure::connect(overlay_stream, config, lptr_secure::DialKind::Link).await {
-                Ok(pair) => pair,
+                Ok(streams) => streams,
                 Err(e) => {
                     // The shared mapper of every dial path names the failure.
                     let reply = crate::router::dial_secure_error_to_msg(e);
@@ -747,7 +746,7 @@ async fn handle_pair_request_flow(
 
         // Run the initiator link flow over the overlay stream.
         let local_name = daemon.identity().display_name().to_string();
-        let mgr = Arc::clone(daemon.pairing_manager());
+        let mgr = Arc::clone(daemon.link_manager());
 
         let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
 
@@ -788,7 +787,7 @@ async fn handle_pair_request_flow(
                 msg = triple_rx.recv(), if !triple_closed => {
                     match msg {
                         Some((req_id, triple)) => {
-                            let update = PairRequestUpdate {
+                            let update = ControlRequestUpdate {
                                 id: req_id,
                                 phase: "verifying".to_string(),
                                 triple: Some(triple.to_vec()),
@@ -810,11 +809,11 @@ async fn handle_pair_request_flow(
                 read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
                     match read_result {
                         Ok(0) | Err(_) => {
-                            tracing::warn!("IPC client disconnected during overlay pair request");
+                            tracing::warn!("IPC client disconnected during overlay link request");
                             break None;
                         }
                         Ok(_) => {
-                            tracing::warn!("unexpected data from IPC client during overlay pair request");
+                            tracing::warn!("unexpected data from IPC client during overlay link request");
                             break None;
                         }
                     }
@@ -874,12 +873,12 @@ async fn handle_pair_request_flow(
         // learned from the overlay handshake.
         match initiator_result {
             Ok(result) => {
-                let pr = PairRequestResult {
+                let pr = ControlRequestResult {
                     id: result.request_id.clone(),
                     peer_short_id: target_id.short(),
-                    paired: result.linked,
+                    linked: result.linked,
                     state: if result.linked {
-                        "paired".to_string()
+                        "linked".to_string()
                     } else if result.cancelled {
                         "cancelled".to_string()
                     } else {
@@ -1043,7 +1042,7 @@ async fn handle_pair_request_flow(
     };
     let (mut tcp_stream, outcome) =
         match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Link).await {
-            Ok(pair) => pair,
+            Ok(streams) => streams,
             Err(e) => {
                 // The shared mapper of every dial path names the failure.
                 let reply = crate::router::dial_secure_error_to_msg(e);
@@ -1057,7 +1056,7 @@ async fn handle_pair_request_flow(
     // running (the old oneshot + try_recv delivered it only after the
     // flow completed, defeating the live emoji comparison).
     let local_name = daemon.identity().display_name().to_string();
-    let mgr = Arc::clone(daemon.pairing_manager());
+    let mgr = Arc::clone(daemon.link_manager());
 
     let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
 
@@ -1069,7 +1068,7 @@ async fn handle_pair_request_flow(
         Arc::new(std::sync::Mutex::new(None));
     let id_holder = Arc::clone(&outbound_request_id);
 
-    // Cancel channel: `pair cancel` over IPC sends on this channel
+    // Cancel channel: `control cancel` over IPC sends on this channel
     // so the flow sends LinkCancel on the wire.
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let cancel_reg = Arc::clone(daemon.outbound_cancel_registry());
@@ -1121,7 +1120,7 @@ async fn handle_pair_request_flow(
             msg = triple_rx.recv(), if !triple_closed => {
                 match msg {
                     Some((req_id, triple)) => {
-                        let update = PairRequestUpdate {
+                        let update = ControlRequestUpdate {
                             id: req_id,
                             phase: "verifying".to_string(),
                             triple: Some(triple.to_vec()),
@@ -1145,11 +1144,11 @@ async fn handle_pair_request_flow(
             read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
                 match read_result {
                     Ok(0) | Err(_) => {
-                        tracing::warn!("IPC client disconnected during pair request");
+                        tracing::warn!("IPC client disconnected during link request");
                         break None;
                     }
                     Ok(_) => {
-                        tracing::warn!("unexpected data from IPC client during pair request");
+                        tracing::warn!("unexpected data from IPC client during link request");
                         break None;
                     }
                 }
@@ -1179,12 +1178,12 @@ async fn handle_pair_request_flow(
     // Send the final result.
     match initiator_result {
         Ok(result) => {
-            let pr = PairRequestResult {
+            let pr = ControlRequestResult {
                 id: result.request_id.clone(),
                 peer_short_id: target_id.short(),
-                paired: result.linked,
+                linked: result.linked,
                 state: if result.linked {
-                    "paired".to_string()
+                    "linked".to_string()
                 } else if result.cancelled {
                     "cancelled".to_string()
                 } else {
@@ -1437,7 +1436,7 @@ mod tests {
         }
     }
 
-    /// A client disconnect during the pair-request flow must not
+    /// A client disconnect during the link-request flow must not
     /// cancel an unrelated inbound link request.
     ///
     /// Calls the production `cancel_on_disconnect` function with
@@ -1461,23 +1460,23 @@ mod tests {
         );
 
         let inbound_id = {
-            let mut mgr = daemon.pairing_manager().lock().expect("lock");
+            let mut mgr = daemon.link_manager().lock().expect("lock");
             mgr.create_inbound(&peer_id, outcome, "fake-peer")
                 .expect("create inbound")
         };
 
         // Verify the inbound exists.
         {
-            let mgr = daemon.pairing_manager().lock().expect("lock");
+            let mgr = daemon.link_manager().lock().expect("lock");
             assert_eq!(mgr.inbound_requests().len(), 1);
         }
 
         // Call the production function with no outbound ID.
-        cancel_on_disconnect(daemon.pairing_manager(), None);
+        cancel_on_disconnect(daemon.link_manager(), None);
 
         // The inbound must still be alive.
         {
-            let mgr = daemon.pairing_manager().lock().expect("lock");
+            let mgr = daemon.link_manager().lock().expect("lock");
             let remaining = mgr.inbound_requests();
             assert_eq!(
                 remaining.len(),
@@ -1489,11 +1488,11 @@ mod tests {
 
         // Negative case: cancelling the actual inbound ID removes it.
         {
-            let mut mgr = daemon.pairing_manager().lock().expect("lock");
+            let mut mgr = daemon.link_manager().lock().expect("lock");
             let _ = mgr.cancel(&inbound_id);
         }
         {
-            let mgr = daemon.pairing_manager().lock().expect("lock");
+            let mgr = daemon.link_manager().lock().expect("lock");
             assert_eq!(
                 mgr.inbound_requests().len(),
                 0,
@@ -1572,7 +1571,7 @@ mod tests {
     ///
     /// Falsification: include the true index in the CardsPayload
     /// struct -> the struct does not compile (the field does not exist).
-    /// Alternatively, add a `true_index` field to AccessAllowResult
+    /// Alternatively, add a `true_index` field to GrantAllowResult
     /// and populate it -> the assertion on the serialized body finds
     /// the true index -> RED.
     #[tokio::test]
@@ -1582,7 +1581,7 @@ mod tests {
 
         let registry = InboundDecisionRegistry::new();
 
-        // Create the channel pairs. The decision receiver is unused because
+        // Create the channel ends. The decision receiver is unused because
         // resolve_allow consumes the sender internally.
         let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
         let (cards_tx, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
@@ -1611,21 +1610,21 @@ mod tests {
 
         // Verify the payload has NO true-index field. CardsPayload has
         // only request_id, cards, and remaining_secs. The CBOR body
-        // sent to the CLI is AccessAllowResult which also has no
+        // sent to the CLI is GrantAllowResult which also has no
         // true_index.
         assert_eq!(received.cards.len(), 3, "three cards must arrive");
         assert_eq!(received.request_id, "aabb1122");
 
         // Encode the IPC reply and verify the true index does not appear
         // in the serialized body.
-        let allow_result = AccessAllowResult {
+        let allow_result = GrantAllowResult {
             id: received.request_id.clone(),
             cards: received.cards.clone(),
             remaining_secs: received.remaining_secs,
         };
         let body = encode_body(&allow_result).expect("encode must succeed");
-        let decoded: AccessAllowResult = decode_body(&body).expect("decode must succeed");
-        // AccessAllowResult has no true_index field. Confirm the
+        let decoded: GrantAllowResult = decode_body(&body).expect("decode must succeed");
+        // GrantAllowResult has no true_index field. Confirm the
         // struct round-trips with exactly the same cards.
         assert_eq!(decoded.cards, allow_result.cards);
 
@@ -1661,12 +1660,12 @@ mod tests {
 
         // Send the result.
         let outcome = crate::ResponderOutcome {
-            paired: true,
+            linked: true,
             cancelled_by_requester: false,
         };
         result_tx.send(outcome).expect("result send must succeed");
         let result = handles.result_rx.await.expect("result recv must succeed");
-        assert!(result.paired, "result must be paired");
+        assert!(result.linked, "result must be linked");
 
         // Clean up.
         registry.remove("aabb1122");
@@ -1714,7 +1713,7 @@ mod tests {
     }
 
     /// `send_cancelled_final` writes an `ok_result` (ok=true) with an
-    /// `AccessPickResult` body that carries state "cancelled". The
+    /// `GrantPickResult` body that carries state "cancelled". The
     /// test calls the function against a duplex stream and decodes the
     /// serialized message to verify the fields.
     ///
@@ -1752,7 +1751,7 @@ mod tests {
             } => {
                 assert!(ok, "the final must be ok=true (not an error)");
                 assert!(error.is_none(), "the final must have no error field");
-                let pick: AccessPickResult = decode_body(&body).expect("decode pick result");
+                let pick: GrantPickResult = decode_body(&body).expect("decode pick result");
                 assert_eq!(
                     pick.state.as_deref(),
                     Some("cancelled"),
@@ -1804,7 +1803,7 @@ mod tests {
         // Simulate the wire task exiting: drop pick_rx, send result.
         drop(pick_rx);
         let outcome = crate::ResponderOutcome {
-            paired: false,
+            linked: false,
             cancelled_by_requester: true,
         };
         result_tx.send(outcome).expect("result send must succeed");

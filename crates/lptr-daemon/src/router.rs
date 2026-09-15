@@ -5,8 +5,8 @@
 //! params, runs the logic, and returns a server message.
 
 use crate::{
-    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, filter_paired,
-    format_unix_time, transport_error_to_info, trust_error_to_ipc,
+    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, filter_linked,
+    transport_error_to_info, trust_error_to_ipc,
 };
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
@@ -29,12 +29,11 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_DISCOVER => handle_discover(daemon, params).await,
         CMD_PING => handle_ping(daemon, params).await,
         CMD_PATHS => handle_paths(daemon, params).await,
-        // CMD_PAIR_REQUEST is handled inline in ipc_server (streaming flow).
-        CMD_PAIR_STATUS => handle_pair_status(daemon, params),
-        CMD_PAIR_CANCEL => handle_pair_cancel(daemon, params),
-        CMD_ACCESS_REQUESTS => handle_access_requests(daemon),
-        CMD_ACCESS_DENY => handle_access_deny(daemon, params),
-        CMD_POINT_LIST => handle_point_list(daemon),
+        // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
+        CMD_CONTROL_STATUS => handle_control_status(daemon, params),
+        CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
+        CMD_GRANT_REQUESTS => handle_grant_requests(daemon),
+        CMD_GRANT_DENY => handle_grant_deny(daemon, params),
         CMD_POINT_REMOVE => handle_point_remove(daemon, params).await,
         CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
         CMD_NETWORK_LIST => handle_network_list(daemon).await,
@@ -164,7 +163,7 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     let device_id = daemon.identity().device_id().clone();
-    let paired = daemon.linked_ids();
+    let linked = daemon.linked_ids();
 
     // Run the blocking browse on a plain thread. The browse_once function
     // creates its own tokio runtime internally, so it must not run on a
@@ -182,7 +181,7 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             let infos: Vec<DiscoveredPointInfo> = points
                 .into_iter()
                 .filter(|p| p.target_capable)
-                .filter(|p| filter_paired(&p.device_id, &paired))
+                .filter(|p| filter_linked(&p.device_id, &linked))
                 .map(|p| {
                     let ordered = lptr_transport::local::order_addresses(&p.addrs);
                     DiscoveredPointInfo {
@@ -242,13 +241,13 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
         match DeviceId::resolve_prefix(&pp.point, &known) {
             Ok(idx) => known[idx].clone(),
-            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
         }
     };
 
     // Get or create a session command channel.
     let cmd_tx = match get_or_dial(daemon, &peer_id).await {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
 
@@ -376,13 +375,13 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         let known: Vec<DeviceId> = ts.peers().map(|p| p.device_id.clone()).collect();
         match DeviceId::resolve_prefix(&pp.point, &known) {
             Ok(idx) => known[idx].clone(),
-            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+            Err(_) => return ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
         }
     };
 
     // Get or create a session.
     let cmd_tx = match get_or_dial(daemon, &peer_id).await {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(e) => return dial_error_to_msg(e),
     };
 
@@ -531,14 +530,14 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Handle the `pair_status` command.
-fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
-    let ps: PairStatusParams = match decode_params(params) {
+/// Handle the `control_status` command.
+fn handle_control_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let ps: ControlStatusParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
     };
 
-    let mgr = match daemon.pairing_manager().lock() {
+    let mgr = match daemon.link_manager().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
     };
@@ -550,7 +549,7 @@ fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
     match req {
         Some(r) => {
-            let info = PairStatusInfo {
+            let info = ControlStatusInfo {
                 id: r.id_hex(),
                 peer_short_id: r.peer.short(),
                 peer_name: r.claimed_name.clone(),
@@ -578,16 +577,16 @@ fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Handle the `link_cancel` command.
+/// Handle the `control_cancel` command.
 ///
-/// For outbound requests: signals the running `handle_pair_request_flow`
+/// For outbound requests: signals the running `handle_control_request_flow`
 /// to send `LinkCancel` on the link stream and abort the flow. The
 /// flow task handles the wire message; this handler only transitions the
 /// link manager state.
 ///
 /// For inbound requests: transitions the state to Cancelled. The wire
 /// responder detects the state change or the decision-channel close.
-fn handle_pair_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+fn handle_control_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -596,14 +595,14 @@ fn handle_pair_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     // Signal the outbound flow to send LinkCancel on the wire.
     daemon.outbound_cancel_registry().cancel(&ip.id);
 
-    let mut mgr = match daemon.pairing_manager().lock() {
+    let mut mgr = match daemon.link_manager().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
     };
 
     match mgr.cancel(&ip.id) {
         Ok(_dir) => {
-            let info = PairEndedInfo {
+            let info = ControlEndedInfo {
                 id: ip.id,
                 state: "cancelled".to_string(),
             };
@@ -616,38 +615,39 @@ fn handle_pair_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Handle the `access_requests` command.
-fn handle_access_requests(daemon: &Daemon) -> ServerMsg {
-    let mgr = match daemon.pairing_manager().lock() {
+/// Handle the `grant_requests` command.
+fn handle_grant_requests(daemon: &Daemon) -> ServerMsg {
+    let mgr = match daemon.link_manager().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
     };
 
-    let requests: Vec<AccessRequestInfo> = mgr
+    let requests: Vec<GrantRequestInfo> = mgr
         .inbound_requests()
         .iter()
-        .map(|r| AccessRequestInfo {
+        .map(|r| GrantRequestInfo {
             id: r.id_hex(),
             peer_short_id: r.peer.short(),
             peer_name: r.claimed_name.clone(),
+            kind: "control".to_string(),
             remaining_secs: r.remaining().as_secs(),
         })
         .collect();
 
-    let list = AccessRequestsList { requests };
+    let list = GrantRequestsList { requests };
     match encode_result(&list) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }
 }
 
-/// Handle the `access_deny` command.
+/// Handle the `grant_deny` command.
 ///
 /// Sends `Deny` to the wire responder via the decision registry, then
 /// transitions the link manager state to Denied. The registry
 /// notify is best-effort: the wire responder will deny on the decision
 /// channel or on the pending-window timeout.
-fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+fn handle_grant_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let ip: IdParams = match decode_params(params) {
         Ok(v) => v,
         Err(msg) => return msg,
@@ -657,15 +657,15 @@ fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     daemon.decision_registry().resolve_deny(&ip.id);
 
     // Transition the link manager state immediately so that
-    // `pair status` shows the updated state right away.
-    let mut mgr = match daemon.pairing_manager().lock() {
+    // `control status` shows the updated state right away.
+    let mut mgr = match daemon.link_manager().lock() {
         Ok(g) => g,
         Err(_) => return internal_error("lock poisoned"),
     };
 
     match mgr.deny(&ip.id) {
         Ok(()) => {
-            let info = PairEndedInfo {
+            let info = ControlEndedInfo {
                 id: ip.id,
                 state: "denied".to_string(),
             };
@@ -675,41 +675,6 @@ fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             }
         }
         Err(e) => ServerMsg::err(trust_error_to_ipc(e)),
-    }
-}
-
-/// Handle the `point_list` command.
-///
-/// Online = a live session OR presence in the discovery cache.
-fn handle_point_list(daemon: &Daemon) -> ServerMsg {
-    let ts = match daemon.trust_store().lock() {
-        Ok(g) => g,
-        Err(_) => return internal_error("lock poisoned"),
-    };
-
-    let points: Vec<PairedPointInfo> = ts
-        .peers()
-        .map(|r| {
-            let last_seen = format_unix_time(r.last_seen);
-            let online = daemon.is_peer_online(&r.device_id);
-            PairedPointInfo {
-                short_id: r.device_id.short(),
-                name: r.display_name.clone(),
-                online,
-                network: if online {
-                    "local".to_string()
-                } else {
-                    String::new()
-                },
-                last_seen,
-            }
-        })
-        .collect();
-
-    let result = PointListResult { points };
-    match encode_result(&result) {
-        Ok(body) => ServerMsg::ok_result(body),
-        Err(e) => internal_error(&e),
     }
 }
 
@@ -726,7 +691,7 @@ async fn handle_point_remove(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
     match daemon.remove_peer_by_prefix(&pp.point).await {
         Ok(true) => ServerMsg::ok_empty(),
-        Ok(false) => ServerMsg::err(IpcError::simple(ERR_NOT_PAIRED, "error-not-paired")),
+        Ok(false) => ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
         Err(crate::session_lifecycle::PeerRemovalError::Trust(error)) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), error.to_string());
@@ -818,7 +783,7 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
 /// this one mapping, so one failure keeps one error code.
 pub fn dial_error_to_ipc(err: DialError) -> IpcError {
     match err {
-        DialError::NotPaired => IpcError::simple(ERR_NOT_PAIRED, "error-not-paired"),
+        DialError::NoLink => IpcError::simple(ERR_NO_LINK, "error-no-link"),
         DialError::PeerRejected => IpcError::simple(ERR_PEER_REJECTED, "error-peer-rejected"),
         DialError::PeerBindingMismatch => {
             IpcError::simple(ERR_PEER_BINDING_MISMATCH, "error-peer-binding-mismatch")
@@ -1289,7 +1254,7 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
     let mut live: std::collections::HashMap<usize, (String, String)> =
         std::collections::HashMap::new();
     for (i, stack) in stack_map {
-        let pair = tokio::task::spawn_blocking(move || {
+        let state_and_addr = tokio::task::spawn_blocking(move || {
             let st = stack.state_sync().to_string();
             let addrs = stack.self_addrs_sync();
             let a = addrs.first().map(|ip| ip.to_string()).unwrap_or_default();
@@ -1297,7 +1262,7 @@ async fn handle_network_list(daemon: &Daemon) -> ServerMsg {
         })
         .await
         .unwrap_or_default();
-        live.insert(i, pair);
+        live.insert(i, state_and_addr);
     }
     let rows: Vec<lptr_ipc::NetworkListRow> = profiles
         .iter()

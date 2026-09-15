@@ -54,13 +54,13 @@ header-latency = 延遲
 msg-no-paths = 沒有路徑
 
 # -- IPC errors --
-error-not-paired = 目標節點尚未配對。請先執行 `lptr pair request <point>`。
+error-no-link = 目標節點尚未配對。請先執行 `lptr pair request <point>`。
 error-prefix-empty = 節點引數為空
 error-prefix-too-long = 節點引數太長（{ $len } 個字元，上限為 { $max }）
 error-prefix-too-short = 節點前置字串太短（{ $len } 個字元，下限為 { $min }）
 error-prefix-not-base32 = 節點引數包含 base32 字母表以外的字元
 error-already-pending = 已有一個配對請求正在等待中
-error-already-paired = 目標已配對
+error-link-exists = 目標已配對
 error-cooldown-active = 冷卻時間仍在進行: 距離下次嘗試還剩 { $remaining } 秒
 error-request-not-found = 找不到請求: { $id }
 error-wrong-state = 請求 { $id } 目前狀態為 { $state }，預期狀態為 { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = 對方: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = 狀態
 header-last-seen = 最後上線
-msg-no-paired-points = 沒有已配對的節點
-msg-no-access-requests = 沒有待處理的請求
+msg-no-control-links = 沒有已配對的節點
+msg-no-grant-requests = 沒有待處理的請求
 status-online = 上線
 status-offline = 離線
-msg-pair-complete = 已與 { $peer } 配對
-msg-pair-failed = 配對失敗: { $detail }
+msg-link-complete = 已與 { $peer } 配對
+msg-link-failed = 配對失敗: { $detail }
 msg-point-removed = 節點已移除
 msg-pick-prompt = 請選擇 1、2 或 3:
-msg-pair-denied-or-failed = 目標拒絕了請求，或驗證失敗
+msg-link-denied-or-failed = 目標拒絕了請求，或驗證失敗
 msg-handshake-rejections-one = 上一秒有 1 次交握遭拒絕
 msg-handshake-rejections = 上一秒有 { $count } 次交握遭拒絕
 error-ping-connection-failed = 連線至對方失敗
@@ -201,7 +201,7 @@ emoji-63 = 圖釘
 
 # -- Status screen --
 status-service-line = 服務: { $state }（v{ $version }，執行時間 { $uptime } 秒）
-status-peers-line = 對方: 已配對 { $paired }，上線 { $online }
+status-links-line = 對方: 已配對 { $linked }，上線 { $online }
 status-discovery-line = 探索: 正在廣播 { $adv }
 service-status-stopped = 服務: 已停止。請執行: lptr service run
 service-status-not-responding = 服務: 無回應
@@ -217,8 +217,8 @@ error-invalid-pick-number = 選擇編號無效
 
 error-wire-responder-exited = 配對回應方在交換完成前已退出
 error-expected-input = 預期收到選擇輸入訊息
-msg-pair-cancelled = 配對請求已取消
-msg-pair-cancelled-by-requester = 請求方取消了配對請求
+msg-link-cancelled = 配對請求已取消
+msg-link-cancelled-by-requester = 請求方取消了配對請求
 
 error-peer-rejected = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr pair request`。
 error-dial-failed = 連線失敗: { $detail }

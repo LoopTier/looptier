@@ -28,7 +28,7 @@ fn test_id(seed: u8) -> DeviceId {
 }
 
 /// The two ends of one linked handshake over a duplex stream.
-struct PairedLink {
+struct LinkedEnds {
     /// The stream of the dialer.
     dial_stream: client::TlsStream<tokio::io::DuplexStream>,
     /// The stream of the listener.
@@ -44,7 +44,7 @@ struct PairedLink {
 }
 
 /// Run one linked handshake and build a session record on each end.
-async fn paired_link() -> PairedLink {
+async fn linked_ends() -> LinkedEnds {
     let dialer = Party::new();
     let listener = Party::new();
     let id_a = dialer.device_id();
@@ -66,7 +66,7 @@ async fn paired_link() -> PairedLink {
     assert_eq!(dial_outcome.mode(), SessionMode::Linked);
     assert_eq!(listen_outcome.peer_device_id(), &id_a);
 
-    PairedLink {
+    LinkedEnds {
         dial_stream,
         listen_stream,
         dial_session: Session::new(id_b.clone(), SessionMode::Linked, true),
@@ -83,7 +83,7 @@ async fn paired_link() -> PairedLink {
 /// -> the probes time out -> RED (received == 0).
 #[tokio::test]
 async fn outbound_ping_measures_four_rtts() {
-    let link = paired_link().await;
+    let link = linked_ends().await;
     let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
     // Set up the initiator side (simulates the dialer).
@@ -268,7 +268,7 @@ async fn closed_connection_maps_to_the_dial_failure() {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    // The peer is paired on our side. Its listener speaks the retired
+    // The peer is linked on our side. Its listener speaks the retired
     // version, so it sends no TLS byte.
     let peer = Party::new();
     let peer_id = peer.device_id();
@@ -354,7 +354,7 @@ async fn route_to_a_refusing_listener(
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    // The peer is paired on our side, but it knows no key of ours.
+    // The peer is linked on our side, but it knows no key of ours.
     let peer = Party::new();
     let peer_id = peer.device_id();
     seed_trust(daemon.trust_store(), peer.record("peer-b"));
@@ -542,21 +542,21 @@ async fn a_paths_request_to_a_resetting_peer_reports_the_dial_failure() {
     assert_dial_failed(reply);
 }
 
-/// A removed peer refuses the linked dial and admits a new pairing.
+/// A removed peer refuses the linked dial and admits a new link.
 ///
 /// The peer ran `point remove`, so its trust store holds no record of this
 /// device. Its link gate is open, because the user waits for a new
-/// pairing. The linked dial of the ping must still fail. The dialer asked
+/// link. The linked dial of the ping must still fail. The dialer asked
 /// for a linked session, and the peer holds no record. The user then reads
 /// the refusal with the recovery hint. The new link dial passes the open
-/// gate. That dial is the recovery of the pairing feature.
+/// gate. That dial is the recovery of the link feature.
 ///
 /// Falsification: admit an `Unknown` key on the linked arm of
 /// `verify_client_cert` (lptr-secure). The listener then admits the ping
 /// dial as a link-only session, the ping reports lost probes, and
 /// `assert_peer_rejected` goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
+async fn a_removed_peer_refuses_the_ping_and_links_again() {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
@@ -569,15 +569,15 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
     let port = listener.local_addr().unwrap().port();
     let serve = tokio::spawn(async move {
         // First connection: the linked dial of the ping.
-        let (paired_io, _) = listener.accept().await.unwrap();
-        let refused = accept_as(paired_io, &peer, Vec::new(), true).await;
+        let (linked_io, _) = listener.accept().await.unwrap();
+        let refused = accept_as(linked_io, &peer, Vec::new(), true).await;
         assert!(
             refused.is_err(),
             "an open gate must not admit the linked dial of a removed peer"
         );
         // Second connection: the link dial of the recovery.
-        let (pairing_io, _) = listener.accept().await.unwrap();
-        let (_held, outcome) = accept_as(pairing_io, &peer, Vec::new(), true)
+        let (link_io, _) = listener.accept().await.unwrap();
+        let (_held, outcome) = accept_as(link_io, &peer, Vec::new(), true)
             .await
             .expect("the open gate must admit the new link dial");
         assert_eq!(outcome.mode(), SessionMode::LinkOnly);
@@ -769,7 +769,7 @@ async fn two_paths_requests_at_once_both_name_the_peer() {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(lptr_daemon::Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    // The peer is paired on our side. This end dialed the session, so a
+    // The peer is linked on our side. This end dialed the session, so a
     // refusal of the listener can still arrive on it.
     let peer = Party::new();
     let peer_id = peer.device_id();
@@ -958,7 +958,7 @@ async fn an_admitted_peer_close_is_no_refusal() {
 /// requires active PONGs.
 #[tokio::test]
 async fn ping_without_pong_times_out() {
-    let link = paired_link().await;
+    let link = linked_ends().await;
     let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
     // Set up the initiator side only. The responder stream is dropped,
@@ -1066,7 +1066,7 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
     );
 }
 
-/// Shared setup for the ping-teardown tests. Creates a Daemon, pairs
+/// Shared setup for the ping-teardown tests. Creates a Daemon, links
 /// it with a peer, establishes a session where the peer never answers
 /// PONGs, and returns the handles needed by both test cases.
 struct PingTeardownHarness {
@@ -1373,10 +1373,10 @@ async fn a_probe_without_a_reader_leaves_no_waiter() {
 /// keeps the connection alive, so the EOF read times out (Elapsed)
 /// and "peer must read EOF after the violation" goes RED.
 #[tokio::test]
-async fn paired_session_violation_tears_down_session_and_connection() {
+async fn linked_session_violation_tears_down_session_and_connection() {
     use tokio::io::AsyncReadExt;
 
-    let link = paired_link().await;
+    let link = linked_ends().await;
     let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
     let mut peer_stream = link.listen_stream;
 
@@ -1478,7 +1478,7 @@ async fn split_read_link() -> SplitReadLink {
 /// that drives the key update of the real task therefore hands the task a
 /// policy with lowered triggers.
 async fn split_read_link_with_policy(policy: lptr_secure::KeyUpdatePolicy) -> SplitReadLink {
-    let link = paired_link().await;
+    let link = linked_ends().await;
     let (id_a, id_b) = (link.id_a.clone(), link.id_b.clone());
 
     let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
@@ -1925,7 +1925,7 @@ async fn a_lost_key_update_record_ends_the_session_and_the_next_link_pings() {
     let own_id = daemon.identity().device_id().clone();
     let our_key = daemon.identity().public_key().clone();
 
-    // The peer is paired on both sides, so every dial passes the trust.
+    // The peer is linked on both sides, so every dial passes the trust.
     let peer = Party::new();
     let peer_id = peer.device_id();
     seed_trust(daemon.trust_store(), peer.record("Peer B"));
@@ -4804,7 +4804,7 @@ impl HandoverFixture {
                 self.daemon.trust_store(),
             ))),
             Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
-                self.daemon.pairing_manager(),
+                self.daemon.link_manager(),
             ))),
         )
         .unwrap()
@@ -5780,7 +5780,7 @@ async fn handover_preserves_a_winner_after_losing_tiebreak() {
 }
 
 #[tokio::test]
-async fn handover_preserves_a_paired_session_during_pairing() {
+async fn handover_preserves_a_linked_session_during_a_link() {
     let (lines, _guard) = capture();
     let h = HandoverFixture::new();
     let mut old = h.admit(h.incoming().await).await;
@@ -5995,8 +5995,8 @@ async fn handover_cancels_candidate_after_peer_removal() {
         !removal.is_finished(),
         "the remove command must wait for the affected peer owner"
     );
-    // Pairing the same key again must not authorize the already waiting candidate.
-    seed_trust(h.daemon.trust_store(), h.peer.record("paired again"));
+    // A link with the same key again must not authorize the already waiting candidate.
+    seed_trust(h.daemon.trust_store(), h.peer.record("linked again"));
     hold.release();
     let result = tokio::time::timeout(Duration::from_secs(2), admission)
         .await
@@ -6243,9 +6243,9 @@ async fn reclamation_preserves_a_retained_terminal_reply() {
     ));
 }
 
-/// Reclamation preserves a queued same-key repair after another admission is cancelled.
+/// Reclamation preserves a queued same-key relink after another admission is cancelled.
 #[tokio::test]
-async fn reclamation_preserves_queued_same_key_repair_after_admission_cancellation() {
+async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellation() {
     let h = HandoverFixture::new();
     let peer = h.peer.device_id();
     let old = h.admit(h.incoming().await).await;
@@ -6266,7 +6266,7 @@ async fn reclamation_preserves_queued_same_key_repair_after_admission_cancellati
     assert!(!old.request.task_is_finished());
     assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
 
-    seed_trust(h.daemon.trust_store(), h.peer.record("paired again"));
+    seed_trust(h.daemon.trust_store(), h.peer.record("linked again"));
     let first_candidate = h.incoming().await;
     let first_id = first_candidate.session.id();
     let first_state = Arc::clone(&first_candidate.state);

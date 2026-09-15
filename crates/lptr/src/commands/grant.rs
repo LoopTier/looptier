@@ -1,13 +1,13 @@
-//! Handlers for `lptr access requests`, `lptr access allow`, and
-//! `lptr access deny`.
+//! Handlers for `lptr grant requests`, `lptr grant allow`, and
+//! `lptr grant deny`.
 
 use lptr::i18n::Catalog;
-use lptr_ipc::{AccessAllowResult, AccessRequestsList};
+use lptr_ipc::{GrantAllowResult, GrantRequestsList};
 
 /// Print the list of inbound link requests.
-pub fn print_access_requests(cat: &Catalog, list: &AccessRequestsList) {
+pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     if list.requests.is_empty() {
-        println!("{}", cat.msg_no_access_requests());
+        println!("{}", cat.msg_no_grant_requests());
         return;
     }
     for r in &list.requests {
@@ -18,8 +18,8 @@ pub fn print_access_requests(cat: &Catalog, list: &AccessRequestsList) {
     }
 }
 
-/// Print the verification cards for `access allow`.
-pub fn print_access_allow(cat: &Catalog, result: &AccessAllowResult) {
+/// Print the verification cards for `grant allow`.
+pub fn print_grant_allow(cat: &Catalog, result: &GrantAllowResult) {
     for (i, card) in result.cards.iter().enumerate() {
         println!("{}", cat.format_card(i + 1, card));
     }

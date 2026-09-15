@@ -54,13 +54,13 @@ header-latency = LATENSI
 msg-no-paths = tidak ada jalur
 
 # -- IPC errors --
-error-not-paired = titik tujuan belum dipasangkan. Jalankan `lptr pair request <point>` terlebih dahulu.
+error-no-link = titik tujuan belum dipasangkan. Jalankan `lptr pair request <point>` terlebih dahulu.
 error-prefix-empty = argumen titik kosong
 error-prefix-too-long = argumen titik terlalu panjang ({ $len } karakter, maksimum { $max })
 error-prefix-too-short = awalan titik terlalu pendek ({ $len } karakter, minimum { $min })
 error-prefix-not-base32 = argumen titik berisi karakter di luar alfabet base32
 error-already-pending = permintaan pemasangan sudah menunggu
-error-already-paired = tujuan sudah dipasangkan
+error-link-exists = tujuan sudah dipasangkan
 error-cooldown-active = masa jeda aktif: { $remaining } detik lagi sebelum percobaan berikutnya
 error-request-not-found = permintaan tidak ditemukan: { $id }
 error-wrong-state = permintaan { $id } berada dalam status { $state }, seharusnya { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = rekan: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = TERLIHAT TERAKHIR
-msg-no-paired-points = tidak ada titik yang dipasangkan
-msg-no-access-requests = tidak ada permintaan tertunda
+msg-no-control-links = tidak ada titik yang dipasangkan
+msg-no-grant-requests = tidak ada permintaan tertunda
 status-online = daring
 status-offline = luring
-msg-pair-complete = dipasangkan dengan { $peer }
-msg-pair-failed = pemasangan gagal: { $detail }
+msg-link-complete = dipasangkan dengan { $peer }
+msg-link-failed = pemasangan gagal: { $detail }
 msg-point-removed = titik dihapus
 msg-pick-prompt = Pilih 1, 2, atau 3:
-msg-pair-denied-or-failed = tujuan menolak atau verifikasi gagal
+msg-link-denied-or-failed = tujuan menolak atau verifikasi gagal
 msg-handshake-rejections-one = 1 jabat tangan ditolak dalam detik terakhir
 msg-handshake-rejections = { $count } jabat tangan ditolak dalam detik terakhir
 error-ping-connection-failed = koneksi ke rekan gagal
@@ -201,7 +201,7 @@ emoji-63 = pin
 
 # -- Status screen --
 status-service-line = layanan: { $state } (v{ $version }, waktu aktif { $uptime }s)
-status-peers-line = rekan: { $paired } dipasangkan, { $online } daring
+status-links-line = rekan: { $linked } dipasangkan, { $online } daring
 status-discovery-line = penemuan: penyiaran { $adv }
 service-status-stopped = layanan: berhenti. Mulai dengan: lptr service run
 service-status-not-responding = layanan: tidak merespons
@@ -217,8 +217,8 @@ error-invalid-pick-number = nomor pilihan tidak valid
 
 error-wire-responder-exited = penangan pemasangan keluar sebelum pertukaran selesai
 error-expected-input = pesan input pilihan seharusnya diterima
-msg-pair-cancelled = permintaan pemasangan dibatalkan
-msg-pair-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
+msg-link-cancelled = permintaan pemasangan dibatalkan
+msg-link-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
 
 error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
 error-dial-failed = koneksi gagal: { $detail }

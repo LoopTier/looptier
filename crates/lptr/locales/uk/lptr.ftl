@@ -54,13 +54,13 @@ header-latency = ЗАТРИМКА
 msg-no-paths = немає шляхів
 
 # -- IPC errors --
-error-not-paired = цільову точку не спряжено. Спочатку виконайте `lptr pair request <point>`.
+error-no-link = цільову точку не спряжено. Спочатку виконайте `lptr pair request <point>`.
 error-prefix-empty = аргумент точки порожній
 error-prefix-too-long = аргумент точки задовгий (символів: { $len }, максимум { $max })
 error-prefix-too-short = префікс точки закороткий (символів: { $len }, мінімум { $min })
 error-prefix-not-base32 = аргумент точки містить символи поза алфавітом base32
 error-already-pending = запит на спарювання вже очікує на відповідь
-error-already-paired = ціль уже спряжено
+error-link-exists = ціль уже спряжено
 error-cooldown-active = діє затримка: до наступної спроби залишилося секунд: { $remaining }
 error-request-not-found = запит не знайдено: { $id }
 error-wrong-state = запит { $id } перебуває у стані { $state }, очікувалося { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = вузол: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ОСТАННЯ АКТИВНІСТЬ
-msg-no-paired-points = немає спряжених точок
-msg-no-access-requests = немає запитів, що очікують
+msg-no-control-links = немає спряжених точок
+msg-no-grant-requests = немає запитів, що очікують
 status-online = у мережі
 status-offline = не в мережі
-msg-pair-complete = спряжено з { $peer }
-msg-pair-failed = спарювання не вдалося: { $detail }
+msg-link-complete = спряжено з { $peer }
+msg-link-failed = спарювання не вдалося: { $detail }
 msg-point-removed = точку видалено
 msg-pick-prompt = Виберіть 1, 2 або 3:
-msg-pair-denied-or-failed = ціль відхилила запит або перевірка не вдалася
+msg-link-denied-or-failed = ціль відхилила запит або перевірка не вдалася
 msg-handshake-rejections-one = за останню секунду відхилено рукостискань: 1
 msg-handshake-rejections = за останню секунду відхилено рукостискань: { $count }
 error-ping-connection-failed = не вдалося з'єднатися з вузлом
@@ -201,7 +201,7 @@ emoji-63 = кнопка
 
 # -- Status screen --
 status-service-line = служба: { $state } (v{ $version }, час роботи { $uptime } с)
-status-peers-line = вузли: спряжено { $paired }, у мережі { $online }
+status-links-line = вузли: спряжено { $linked }, у мережі { $online }
 status-discovery-line = виявлення: оголошення { $adv }
 service-status-stopped = служба: зупинено. Запустіть: lptr service run
 service-status-not-responding = служба: не відповідає
@@ -222,8 +222,8 @@ error-invalid-pick-number = недопустимий номер вибору
 
 error-wire-responder-exited = обробник спарювання завершив роботу до завершення обміну
 error-expected-input = очікувалося повідомлення з вибором
-msg-pair-cancelled = запит на спарювання скасовано
-msg-pair-cancelled-by-requester = ініціатор скасував запит на спарювання
+msg-link-cancelled = запит на спарювання скасовано
+msg-link-cancelled-by-requester = ініціатор скасував запит на спарювання
 
 error-peer-rejected = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
 error-dial-failed = не вдалося з'єднатися: { $detail }

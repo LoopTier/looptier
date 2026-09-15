@@ -54,13 +54,13 @@ header-latency = LATÊNCIA
 msg-no-paths = nenhum caminho
 
 # -- IPC errors --
-error-not-paired = o ponto de destino não está pareado. Execute primeiro `lptr pair request <point>`.
+error-no-link = o ponto de destino não está pareado. Execute primeiro `lptr pair request <point>`.
 error-prefix-empty = o argumento do ponto está vazio
 error-prefix-too-long = o argumento do ponto é longo demais ({ $len } caracteres, máximo { $max })
 error-prefix-too-short = o prefixo do ponto é curto demais ({ $len } caracteres, mínimo { $min })
 error-prefix-not-base32 = o argumento do ponto contém caracteres fora do alfabeto base32
 error-already-pending = já existe uma solicitação de pareamento pendente
-error-already-paired = o destino já está pareado
+error-link-exists = o destino já está pareado
 error-cooldown-active = tempo de espera ativo: faltam { $remaining } segundos para a próxima tentativa
 error-request-not-found = solicitação não encontrada: { $id }
 error-wrong-state = a solicitação { $id } está no estado { $state }, esperava-se { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = VISTO PELA ÚLTIMA VEZ
-msg-no-paired-points = nenhum ponto pareado
-msg-no-access-requests = nenhuma solicitação pendente
+msg-no-control-links = nenhum ponto pareado
+msg-no-grant-requests = nenhuma solicitação pendente
 status-online = on-line
 status-offline = off-line
-msg-pair-complete = pareado com { $peer }
-msg-pair-failed = falha no pareamento: { $detail }
+msg-link-complete = pareado com { $peer }
+msg-link-failed = falha no pareamento: { $detail }
 msg-point-removed = ponto removido
 msg-pick-prompt = Escolha 1, 2 ou 3:
-msg-pair-denied-or-failed = o destino recusou, ou a verificação falhou
+msg-link-denied-or-failed = o destino recusou, ou a verificação falhou
 msg-handshake-rejections-one = 1 handshake rejeitado no último segundo
 msg-handshake-rejections = { $count } handshakes rejeitados no último segundo
 error-ping-connection-failed = a conexão com o peer falhou
@@ -201,7 +201,7 @@ emoji-63 = alfinete
 
 # -- Status screen --
 status-service-line = serviço: { $state } (v{ $version }, tempo de atividade { $uptime } s)
-status-peers-line = peers: { $paired } pareados, { $online } on-line
+status-links-line = peers: { $linked } pareados, { $online } on-line
 status-discovery-line = descoberta: anúncio { $adv }
 service-status-stopped = serviço: parado. Inicie com: lptr service run
 service-status-not-responding = serviço: sem resposta
@@ -221,8 +221,8 @@ error-invalid-pick-number = número de seleção inválido
 
 error-wire-responder-exited = o respondedor de pareamento encerrou antes que a troca fosse concluída
 error-expected-input = esperava-se uma mensagem de entrada de seleção
-msg-pair-cancelled = a solicitação de pareamento foi cancelada
-msg-pair-cancelled-by-requester = o solicitante cancelou a solicitação de pareamento
+msg-link-cancelled = a solicitação de pareamento foi cancelada
+msg-link-cancelled-by-requester = o solicitante cancelou a solicitação de pareamento
 
 error-peer-rejected = o peer recusou a conexão. O peer pode ter removido este dispositivo. Execute `lptr point remove <point>` e envie uma nova `lptr pair request`.
 error-dial-failed = a conexão falhou: { $detail }

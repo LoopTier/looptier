@@ -37,15 +37,15 @@ enum Command {
         #[command(subcommand)]
         action: PointAction,
     },
-    /// Pairing operations.
-    Pair {
+    /// The Points that this Point controls.
+    Control {
         #[command(subcommand)]
-        action: PairAction,
+        action: ControlAction,
     },
-    /// Access control operations.
-    Access {
+    /// The Points that control this Point.
+    Grant {
         #[command(subcommand)]
-        action: AccessAction,
+        action: GrantAction,
     },
     /// Network profile operations.
     Network {
@@ -149,9 +149,10 @@ enum PointAction {
         /// The target Point (prefix or full Device ID).
         point: String,
     },
-    /// List all paired Points.
+    /// Removed. Use `control list`, `grant list`, or `point discover`.
+    #[command(hide = true)]
     List,
-    /// Remove a paired Point.
+    /// Remove a linked Point.
     Remove {
         /// The target Point (prefix or full Device ID).
         point: String,
@@ -159,7 +160,7 @@ enum PointAction {
 }
 
 #[derive(Subcommand)]
-enum PairAction {
+enum ControlAction {
     /// Send a link request to a target Point.
     ///
     /// On the overlay path (`--network`), the positional argument is the
@@ -185,7 +186,7 @@ enum PairAction {
 }
 
 #[derive(Subcommand)]
-enum AccessAction {
+enum GrantAction {
     /// List inbound link requests.
     Requests,
     /// Allow a link request and start verification.
@@ -325,11 +326,10 @@ fn main() {
                     },
                 )
             }
-            PointAction::List => cmd_ipc_simple(&cat, &data_dir, CMD_POINT_LIST, |body| {
-                let result: PointListResult = decode_body(body)?;
-                commands::point_list::print_point_list(&cat, &result);
-                Ok(())
-            }),
+            PointAction::List => {
+                eprintln!("{}: {}", cat.error_prefix(), cat.usage_point_list_removed());
+                process::exit(lptr_ipc::EXIT_CODE_USAGE);
+            }
             PointAction::Remove { point } => {
                 let params = encode_body(&PointParams { point }).ok();
                 cmd_ipc_with_params(
@@ -344,57 +344,55 @@ fn main() {
                 )
             }
         },
-        Command::Pair { action } => match action {
-            PairAction::Request { point, network } => {
-                cmd_pair_request_ipc(&cat, &data_dir, &point, network.as_deref())
+        Command::Control { action } => match action {
+            ControlAction::Request { point, network } => {
+                cmd_control_request_ipc(&cat, &data_dir, &point, network.as_deref())
             }
-            PairAction::Status { id } => {
-                let params = encode_body(&PairStatusParams { id }).ok();
+            ControlAction::Status { id } => {
+                let params = encode_body(&ControlStatusParams { id }).ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
-                    CMD_PAIR_STATUS,
+                    CMD_CONTROL_STATUS,
                     params.as_deref().unwrap_or(&[]),
                     |body| {
-                        let info: PairStatusInfo = decode_body(body)?;
-                        commands::pair::print_pair_status(&cat, &info);
+                        let info: ControlStatusInfo = decode_body(body)?;
+                        commands::control::print_control_status(&cat, &info);
                         Ok(())
                     },
                 )
             }
-            PairAction::Cancel { id } => {
+            ControlAction::Cancel { id } => {
                 let params = encode_body(&IdParams { id }).ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
-                    CMD_PAIR_CANCEL,
+                    CMD_CONTROL_CANCEL,
                     params.as_deref().unwrap_or(&[]),
                     |body| {
-                        let info: PairEndedInfo = decode_body(body)?;
+                        let info: ControlEndedInfo = decode_body(body)?;
                         println!("{}", cat.msg_request_ended(&info.id, &info.state));
                         Ok(())
                     },
                 )
             }
         },
-        Command::Access { action } => match action {
-            AccessAction::Requests => {
-                cmd_ipc_simple(&cat, &data_dir, CMD_ACCESS_REQUESTS, |body| {
-                    let list: AccessRequestsList = decode_body(body)?;
-                    commands::access::print_access_requests(&cat, &list);
-                    Ok(())
-                })
-            }
-            AccessAction::Allow { id } => cmd_access_allow(&cat, &data_dir, &id),
-            AccessAction::Deny { id } => {
+        Command::Grant { action } => match action {
+            GrantAction::Requests => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
+                let list: GrantRequestsList = decode_body(body)?;
+                commands::grant::print_grant_requests(&cat, &list);
+                Ok(())
+            }),
+            GrantAction::Allow { id } => cmd_grant_allow(&cat, &data_dir, &id),
+            GrantAction::Deny { id } => {
                 let params = encode_body(&IdParams { id }).ok();
                 cmd_ipc_with_params(
                     &cat,
                     &data_dir,
-                    CMD_ACCESS_DENY,
+                    CMD_GRANT_DENY,
                     params.as_deref().unwrap_or(&[]),
                     |body| {
-                        let info: PairEndedInfo = decode_body(body)?;
+                        let info: ControlEndedInfo = decode_body(body)?;
                         println!("{}", cat.msg_request_ended(&info.id, &info.state));
                         Ok(())
                     },
@@ -479,10 +477,10 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 }
 
 /// Status read timeout in seconds. An accepting-but-silent socket must
-/// not hang `lptr status` indefinitely. The long-running flows (pair,
-/// access) carry their own, longer deadlines:
-/// `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` for the first message of the
-/// link stream and `PAIR_STREAM_READ_TIMEOUT_SECS` for a later one.
+/// not hang `lptr status` indefinitely. The long-running flows (control,
+/// grant) carry their own, longer deadlines:
+/// `LINK_STREAM_FIRST_READ_TIMEOUT_SECS` for the first message of the
+/// link stream and `LINK_STREAM_READ_TIMEOUT_SECS` for a later one.
 const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
 /// The bound for the runtime shutdown at the end of `service run`.
@@ -603,7 +601,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     // The listener policy: the trust store answers for a linked peer, and
     // the link gate answers for an unknown key.
     let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustLinkGate::new(
-        Arc::clone(daemon.pairing_manager()),
+        Arc::clone(daemon.link_manager()),
     ));
     let trust_lookup: Arc<dyn lptr_secure::TrustLookup> = Arc::new(
         lptr_daemon::TrustPeerLookup::new(Arc::clone(daemon.trust_store())),
@@ -678,7 +676,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         };
 
         // Start a background browse that keeps the discovery cache
-        // up to date. The cache feeds the online status for paired
+        // up to date. The cache feeds the online status for linked
         // peers (online = live session OR discovery presence).
         let _browse = match lptr_transport::dnssd::browse_continuous(
             &device_id,
@@ -715,7 +713,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                         Ok((stream, _addr, guard)) => {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
-                            let mgr = Arc::clone(daemon.pairing_manager());
+                            let mgr = Arc::clone(daemon.link_manager());
                             let admission_daemon = Arc::clone(&daemon);
                             let registry = Arc::clone(daemon.decision_registry());
                             let svc_name = display_name.clone();
@@ -727,7 +725,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                     lptr_secure::accept(stream, configs.as_ref()).await;
 
                                 let (mut stream, outcome) = match result {
-                                    Ok(pair) => pair,
+                                    Ok(streams) => streams,
                                     Err(e) => {
                                         lptr_daemon::log_handshake_refusal(&e);
                                         counter.fetch_add(1, Ordering::Relaxed);
@@ -829,11 +827,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         if let Some(ref id) = registered_id {
                                             let outcome = match &resp {
                                                 Ok(Ok(r)) => lptr_daemon::ResponderOutcome {
-                                                    paired: r.linked,
+                                                    linked: r.linked,
                                                     cancelled_by_requester: r.cancelled_by_requester,
                                                 },
                                                 _ => lptr_daemon::ResponderOutcome {
-                                                    paired: false,
+                                                    linked: false,
                                                     cancelled_by_requester: false,
                                                 },
                                             };
@@ -844,11 +842,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         match resp {
                                             Ok(Ok(_res)) => {}
                                             Ok(Err(e)) => {
-                                                lptr_daemon::log_pairing_refusal(&e);
-                                                eprintln!("pairing responder: {e}");
+                                                lptr_daemon::log_link_refusal(&e);
+                                                eprintln!("link responder: {e}");
                                             }
                                             Err(_) => {
-                                                eprintln!("pairing responder: timed out");
+                                                eprintln!("link responder: timed out");
                                             }
                                         }
                                     }
@@ -972,8 +970,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `lptr pair request <point>`: send the request over IPC.
-fn cmd_pair_request_ipc(
+/// `lptr control request <point>`: send the request over IPC.
+fn cmd_control_request_ipc(
     cat: &Catalog,
     data_dir: &Path,
     point: &str,
@@ -984,7 +982,7 @@ fn cmd_pair_request_ipc(
     rt.block_on(async {
         // On the overlay path the positional argument is the peer
         // candidate, not a Device ID prefix.
-        let params = lptr_ipc::encode_body(&PairRequestParams {
+        let params = lptr_ipc::encode_body(&ControlRequestParams {
             point: point.to_string(),
             network: network.map(|s| s.to_string()),
             peer: if network.is_some() {
@@ -999,7 +997,7 @@ fn cmd_pair_request_ipc(
             .await
             .map_err(CliError::Client)?;
 
-        client::send_request(&mut writer, CMD_PAIR_REQUEST, &params)
+        client::send_request(&mut writer, CMD_CONTROL_REQUEST, &params)
             .await
             .map_err(CliError::Client)?;
 
@@ -1019,7 +1017,7 @@ fn cmd_pair_request_ipc(
 
             match msg {
                 ServerMsg::Update { body } => {
-                    if let Ok(update) = lptr_ipc::decode_body::<PairRequestUpdate>(&body)
+                    if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
                         && let Some(triple) = &update.triple
                     {
                         if let Some(ref peer_id) = update.peer_short_id {
@@ -1034,23 +1032,23 @@ fn cmd_pair_request_ipc(
                     ok: true,
                     result: Some(body),
                     ..
-                } => match lptr_ipc::decode_body::<PairRequestResult>(&body) {
-                    Ok(pr) if pr.paired => {
-                        println!("{}", cat.msg_pair_complete(&pr.peer_short_id));
+                } => match lptr_ipc::decode_body::<ControlRequestResult>(&body) {
+                    Ok(pr) if pr.linked => {
+                        println!("{}", cat.msg_link_complete(&pr.peer_short_id));
                         return Ok(());
                     }
                     Ok(pr) if pr.state == "cancelled" => {
-                        eprintln!("{}", cat.get("msg-pair-cancelled"));
+                        eprintln!("{}", cat.get("msg-link-cancelled"));
                         process::exit(1);
                     }
                     Ok(_pr) => {
                         return Err(CliError::Client(ClientError::Protocol(
-                            cat.msg_pair_failed(&cat.msg_pair_denied_or_failed()),
+                            cat.msg_link_failed(&cat.msg_link_denied_or_failed()),
                         )));
                     }
                     Err(e) => {
                         return Err(CliError::Client(ClientError::Protocol(format!(
-                            "decode pair result: {e}"
+                            "decode control request result: {e}"
                         ))));
                     }
                 },
@@ -1069,9 +1067,9 @@ fn cmd_pair_request_ipc(
     })
 }
 
-/// `lptr access allow <id>`: allow a link request with the card/pick
+/// `lptr grant allow <id>`: allow a link request with the card/pick
 /// exchange over IPC.
-fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliError> {
+fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
     rt.block_on(async {
@@ -1082,7 +1080,7 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
             .await
             .map_err(CliError::Client)?;
 
-        client::send_request(&mut writer, CMD_ACCESS_ALLOW, &params)
+        client::send_request(&mut writer, CMD_GRANT_ALLOW, &params)
             .await
             .map_err(CliError::Client)?;
 
@@ -1092,9 +1090,9 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
 
         match msg {
             ServerMsg::Update { body } => {
-                let cards: AccessAllowResult = lptr_ipc::decode_body(&body)
+                let cards: GrantAllowResult = lptr_ipc::decode_body(&body)
                     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
-                commands::access::print_access_allow(cat, &cards);
+                commands::grant::print_grant_allow(cat, &cards);
 
                 let mut input = String::new();
                 std::io::stdin()
@@ -1114,14 +1112,14 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
                         .map_err(CliError::Client)?;
 
                 if let Some(body) = result {
-                    let pick_result: AccessPickResult = lptr_ipc::decode_body(&body)
+                    let pick_result: GrantPickResult = lptr_ipc::decode_body(&body)
                         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
                     if pick_result.state.as_deref() == Some("cancelled") {
-                        println!("{}", cat.get("msg-pair-cancelled-by-requester"));
+                        println!("{}", cat.get("msg-link-cancelled-by-requester"));
                         return Ok(());
                     }
                     if pick_result.correct {
-                        println!("{}", cat.msg_pair_complete(&pick_result.id));
+                        println!("{}", cat.msg_link_complete(&pick_result.id));
                     } else {
                         eprintln!("{}", cat.msg_wrong_pick());
                         process::exit(1);
@@ -1137,10 +1135,10 @@ fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliE
                 result: Some(body),
                 ..
             } => {
-                if let Ok(pick_result) = lptr_ipc::decode_body::<AccessPickResult>(&body)
+                if let Ok(pick_result) = lptr_ipc::decode_body::<GrantPickResult>(&body)
                     && pick_result.state.as_deref() == Some("cancelled")
                 {
-                    println!("{}", cat.get("msg-pair-cancelled-by-requester"));
+                    println!("{}", cat.get("msg-link-cancelled-by-requester"));
                     return Ok(());
                 }
                 Err(CliError::Client(ClientError::Protocol(

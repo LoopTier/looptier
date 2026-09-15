@@ -1,7 +1,7 @@
-//! Two real services, one pairing, and one ping.
+//! Two real services, one link, and one ping.
 //!
 //! The helpers here build a service around any device signer. They then
-//! run the real handshake drivers, the real pairing runners, and the real
+//! run the real handshake drivers, the real link runners, and the real
 //! session task between two such services. No stub takes part.
 
 use std::sync::Arc;
@@ -19,7 +19,7 @@ use tokio::io::duplex;
 /// The buffer size of the in-memory connection.
 const DUPLEX_SIZE: usize = 64 * 1024;
 
-/// How long a helper waits for one step of the pairing or the ping.
+/// How long a helper waits for one step of the link or the ping.
 pub const STEP_BOUND: Duration = Duration::from_secs(10);
 
 /// One service under test: the daemon and its data directory.
@@ -76,7 +76,7 @@ impl Service {
     /// answers for a linked peer. The link manager holds the gate.
     pub fn server_configs(&self) -> Arc<ServerConfigs> {
         let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustLinkGate::new(
-            Arc::clone(self.daemon.pairing_manager()),
+            Arc::clone(self.daemon.link_manager()),
         ));
         let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(lptr_daemon::TrustPeerLookup::new(
             Arc::clone(self.daemon.trust_store()),
@@ -98,19 +98,19 @@ impl Service {
 }
 
 /// The exporter material that one link handshake produced.
-pub struct PairingMaterials {
+pub struct LinkMaterials {
     /// The material of the requester.
     pub requester: Vec<u8>,
     /// The material of the target.
     pub target: Vec<u8>,
 }
 
-/// Run one full pairing between two services.
+/// Run one full link between two services.
 ///
 /// The first service is the requester. The second opens its link gate,
 /// and its picker takes the true card. The call returns the exporter
 /// material of both ends.
-pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMaterials {
+pub async fn link_the_two(requester: &Service, target: &Service) -> LinkMaterials {
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let configs = target.server_configs();
     let listen = tokio::spawn(async move { lptr_secure::accept(server_io, &configs).await });
@@ -131,18 +131,18 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
         listen_outcome.sas_material(),
         "both ends must export the same SAS material"
     );
-    let materials = PairingMaterials {
+    let materials = LinkMaterials {
         requester: dial_outcome
             .sas_material()
             .expect("a link dial must export the material")
             .to_vec(),
         target: listen_outcome
             .sas_material()
-            .expect("a pairing listen must export the material")
+            .expect("a link listen must export the material")
             .to_vec(),
     };
 
-    let requester_manager = Arc::clone(requester.daemon.pairing_manager());
+    let requester_manager = Arc::clone(requester.daemon.link_manager());
     let requester_name = requester.display_name();
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
@@ -158,7 +158,7 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
         .await
     });
 
-    let target_manager = Arc::clone(target.daemon.pairing_manager());
+    let target_manager = Arc::clone(target.daemon.link_manager());
     let target_name = target.display_name();
     let responder = tokio::spawn(async move {
         wire::run_responder(
@@ -177,7 +177,7 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
         .await
         .expect("the requester must finish")
         .expect("the requester task must finish")
-        .expect("the requester must pair");
+        .expect("the requester must link");
     let target_result = tokio::time::timeout(STEP_BOUND, responder)
         .await
         .expect("the target must finish")
@@ -191,11 +191,11 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
 
 /// Run one link handshake between two services and return the outcomes.
 ///
-/// The call runs the real handshake in pairing mode over an in-memory
+/// The call runs the real handshake in link mode over an in-memory
 /// connection. It returns the outcome of the dialer and the outcome of
-/// the listener. No pairing runner takes part, so neither trust store
+/// the listener. No link runner takes part, so neither trust store
 /// changes. The caller registers one outcome in a link manager.
-pub async fn pairing_outcomes(
+pub async fn link_outcomes(
     dialer: &Service,
     listener: &Service,
 ) -> (HandshakeOutcome, HandshakeOutcome) {

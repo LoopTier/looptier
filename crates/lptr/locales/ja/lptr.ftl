@@ -54,13 +54,13 @@ header-latency = レイテンシ
 msg-no-paths = パスがありません
 
 # -- IPC errors --
-error-not-paired = 対象のポイントはペアリングされていません。先に `lptr pair request <point>` を実行してください。
+error-no-link = 対象のポイントはペアリングされていません。先に `lptr pair request <point>` を実行してください。
 error-prefix-empty = ポイント引数が空です
 error-prefix-too-long = ポイント引数が長すぎます（{ $len } 文字、上限は { $max }）
 error-prefix-too-short = ポイントのプレフィックスが短すぎます（{ $len } 文字、下限は { $min }）
 error-prefix-not-base32 = ポイント引数に base32 アルファベット以外の文字が含まれています
 error-already-pending = ペアリングリクエストは既に保留中です
-error-already-paired = 対象は既にペアリング済みです
+error-link-exists = 対象は既にペアリング済みです
 error-cooldown-active = クールダウン中です: 次の試行まで残り { $remaining } 秒
 error-request-not-found = リクエストが見つかりません: { $id }
 error-wrong-state = リクエスト { $id } の状態は { $state } です（期待される状態: { $expected }）
@@ -86,15 +86,15 @@ msg-overlay-peer-id = 相手: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = ステータス
 header-last-seen = 最終確認
-msg-no-paired-points = ペアリング済みのポイントはありません
-msg-no-access-requests = 保留中のリクエストはありません
+msg-no-control-links = ペアリング済みのポイントはありません
+msg-no-grant-requests = 保留中のリクエストはありません
 status-online = オンライン
 status-offline = オフライン
-msg-pair-complete = { $peer } とペアリングしました
-msg-pair-failed = ペアリングに失敗しました: { $detail }
+msg-link-complete = { $peer } とペアリングしました
+msg-link-failed = ペアリングに失敗しました: { $detail }
 msg-point-removed = ポイントを削除しました
 msg-pick-prompt = 1、2、3 のいずれかを選択してください:
-msg-pair-denied-or-failed = 対象がリクエストを拒否したか、検証に失敗しました
+msg-link-denied-or-failed = 対象がリクエストを拒否したか、検証に失敗しました
 msg-handshake-rejections-one = 直前の1秒間に1件のハンドシェイクが拒否されました
 msg-handshake-rejections = 直前の1秒間に { $count } 件のハンドシェイクが拒否されました
 error-ping-connection-failed = 相手への接続に失敗しました
@@ -201,7 +201,7 @@ emoji-63 = ピン
 
 # -- Status screen --
 status-service-line = サービス: { $state }（v{ $version }、稼働時間 { $uptime } 秒）
-status-peers-line = 相手: ペアリング済み { $paired } 件、オンライン { $online } 件
+status-links-line = 相手: ペアリング済み { $linked } 件、オンライン { $online } 件
 status-discovery-line = 検出: 公開中 { $adv }
 service-status-stopped = サービス: 停止中。実行: lptr service run
 service-status-not-responding = サービス: 応答なし
@@ -217,8 +217,8 @@ error-invalid-pick-number = 選択番号が無効です
 
 error-wire-responder-exited = ペアリングのレスポンダーが、交換の完了前に終了しました
 error-expected-input = 選択の入力メッセージを期待していました
-msg-pair-cancelled = ペアリングリクエストはキャンセルされました
-msg-pair-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
+msg-link-cancelled = ペアリングリクエストはキャンセルされました
+msg-link-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
 
 error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }

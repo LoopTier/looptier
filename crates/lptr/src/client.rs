@@ -34,21 +34,21 @@ pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 /// seconds.
 ///
 /// The first message arrives only after the service completes the whole
-/// outbound pair flow. The pair request walks no candidate list, so the
+/// outbound link flow. The control request walks no candidate list, so the
 /// dial walk budget does not apply. The flow bounds are the ones of the
-/// pair handler:
+/// link handler:
 ///
 /// - The overlay path: the 30-second overlay dial
 ///   (`TAILSCALE_DIAL_TIMEOUT_SECS`), the 10-second handshake, the
 ///   30-second read of the target `link_info`, and the 120-second
 ///   pending window in which the human on the target runs
-///   `lptr access allow`. That is 190 seconds.
+///   `lptr grant allow`. That is 190 seconds.
 /// - The local path: the 3-second browse window, the 3-second TCP
 ///   connect, and the same handshake, read, and pending window. That is
 ///   166 seconds.
 ///
 /// The remainder is the margin.
-pub const PAIR_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
+pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 
 /// Read deadline for one later message of the link stream, in
 /// seconds.
@@ -57,7 +57,7 @@ pub const PAIR_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// verification window (30 seconds) plus a margin. The service-side
 /// windows stay the primary guards. This deadline only stops a client
 /// that waits forever on a service that never answers.
-pub const PAIR_STREAM_READ_TIMEOUT_SECS: u64 = 180;
+pub const LINK_STREAM_READ_TIMEOUT_SECS: u64 = 180;
 
 /// Errors from the IPC client.
 #[derive(Debug, thiserror::Error)]
@@ -192,7 +192,7 @@ async fn exchange(
 
 /// Send a command and receive the update + final, with an input step.
 ///
-/// This is used for `access allow`: the service sends an update with the
+/// This is used for `grant allow`: the service sends an update with the
 /// verification cards, the client reads stdin for the pick, sends the
 /// input, and receives the final.
 pub async fn call_with_input(
@@ -214,7 +214,7 @@ pub async fn call_with_input(
 
     // Read the first update (cards) or the final. The wait carries the
     // link stream deadline.
-    let msg: ServerMsg = read_bounded(&mut reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
+    let msg: ServerMsg = read_bounded(&mut reader, LINK_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
         ServerMsg::Update { body } => Ok((Some(body), None)),
@@ -244,7 +244,7 @@ pub async fn send_input_and_read_final(
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
     // Read the final. The wait carries the link stream deadline.
-    let msg: ServerMsg = read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
+    let msg: ServerMsg = read_bounded(reader, LINK_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
         ServerMsg::Final {
@@ -293,7 +293,7 @@ pub async fn send_request(
 
 /// Read one server message from an open connection.
 ///
-/// The wait is bounded by [`PAIR_STREAM_READ_TIMEOUT_SECS`]. A service
+/// The wait is bounded by [`LINK_STREAM_READ_TIMEOUT_SECS`]. A service
 /// that holds the connection open and never answers produces
 /// [`ClientError::NoReply`]. Use [`read_first_server_msg`] for the
 /// first message of the link stream: that one waits for the whole
@@ -301,16 +301,16 @@ pub async fn send_request(
 pub async fn read_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<ServerMsg, ClientError> {
-    read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await
+    read_bounded(reader, LINK_STREAM_READ_TIMEOUT_SECS).await
 }
 
 /// Read the first server message of the link stream.
 ///
-/// The wait is bounded by [`PAIR_STREAM_FIRST_READ_TIMEOUT_SECS`].
+/// The wait is bounded by [`LINK_STREAM_FIRST_READ_TIMEOUT_SECS`].
 pub async fn read_first_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
 ) -> Result<ServerMsg, ClientError> {
-    read_bounded(reader, PAIR_STREAM_FIRST_READ_TIMEOUT_SECS).await
+    read_bounded(reader, LINK_STREAM_FIRST_READ_TIMEOUT_SECS).await
 }
 
 /// Read one server message with the given deadline in seconds.
@@ -336,21 +336,21 @@ mod tests {
     /// two service-side windows. A shorter deadline would cut a
     /// legitimate link flow before the service closes it.
     ///
-    /// Falsification: set `PAIR_STREAM_READ_TIMEOUT_SECS` to 120 -> RED.
+    /// Falsification: set `LINK_STREAM_READ_TIMEOUT_SECS` to 120 -> RED.
     #[test]
-    fn pair_stream_deadline_covers_the_service_windows() {
+    fn link_stream_deadline_covers_the_service_windows() {
         let windows =
             lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS;
         assert!(
-            PAIR_STREAM_READ_TIMEOUT_SECS >= windows,
-            "the link stream deadline ({PAIR_STREAM_READ_TIMEOUT_SECS} s) must cover \
+            LINK_STREAM_READ_TIMEOUT_SECS >= windows,
+            "the link stream deadline ({LINK_STREAM_READ_TIMEOUT_SECS} s) must cover \
              the pending window plus the verification window ({windows} s)"
         );
     }
 
     /// The first read of the link stream waits for the whole
-    /// outbound pair flow. The pair handler walks no candidate list, so
-    /// the deadline follows the bounds of the pair paths, not the dial
+    /// outbound link flow. The link handler walks no candidate list, so
+    /// the deadline follows the bounds of the link paths, not the dial
     /// walk budget.
     ///
     /// The overlay path bounds are the overlay dial, the handshake,
@@ -360,12 +360,12 @@ mod tests {
     /// the two. A shorter deadline would blame the service while the
     /// human on the target still decides.
     ///
-    /// Falsification: set `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` to the
+    /// Falsification: set `LINK_STREAM_FIRST_READ_TIMEOUT_SECS` to the
     /// later-read value (180) -> RED. Raise
     /// `lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS` to 90 -> RED.
     #[test]
-    fn pair_stream_first_read_deadline_covers_the_whole_flow() {
-        // The part that both pair paths share: the handshake, the first
+    fn link_stream_first_read_deadline_covers_the_whole_flow() {
+        // The part that both link paths share: the handshake, the first
         // read of the target `link_info`, and the pending window.
         let after_dial = lptr_secure::HANDSHAKE_TIMEOUT_SECS
             + lptr_trust::wire::READ_TIMEOUT_SECS
@@ -377,9 +377,9 @@ mod tests {
             lptr_transport::BROWSE_WINDOW_SECS + lptr_transport::CONNECT_TIMEOUT_SECS + after_dial;
         let flow = overlay.max(local);
         assert!(
-            PAIR_STREAM_FIRST_READ_TIMEOUT_SECS >= flow,
-            "the first-read deadline ({PAIR_STREAM_FIRST_READ_TIMEOUT_SECS} s) must cover \
-             the longer pair path: the overlay path ({overlay} s) and the local path \
+            LINK_STREAM_FIRST_READ_TIMEOUT_SECS >= flow,
+            "the first-read deadline ({LINK_STREAM_FIRST_READ_TIMEOUT_SECS} s) must cover \
+             the longer link path: the overlay path ({overlay} s) and the local path \
              ({local} s)"
         );
     }

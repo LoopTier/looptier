@@ -27,7 +27,7 @@ error-missing-key-with-trust = the key file is missing: { $path }. A trust file 
 error-loose-permissions = the key file { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-loose-dir-permissions = the identity directory { $path } has mode { $mode }; group and other access must be removed. Run: chmod go= { $path }
 error-identity-exists = the identity file already exists: { $path }
-error-identity-v1 = the identity is in the retired version 1 form. Move these three items away, then start the service again: { $identity }, { $trust }, { $paths }. The network profiles stay. Pair the devices again after the move.
+error-identity-v1 = the identity is in the retired version 1 form. Move these three items away, then start the service again: { $identity }, { $trust }, { $paths }. The network profiles stay. Link the devices again after the move.
 error-identity-signer-unavailable = the identity file { $path } names the signer "{ $signer }". This identity needs the program that created it. The service will not create a new identity.
 
 # -- Informational messages --
@@ -55,17 +55,17 @@ header-latency = LATENCY
 msg-no-paths = no paths
 
 # -- IPC errors --
-error-not-paired = the target point is not paired. Run `lptr pair request <point>` first.
+error-no-link = no link with the target point exists. Run `lptr control request <point>` first.
 error-prefix-empty = the point argument is empty
 error-prefix-too-long = the point argument is too long ({ $len } characters, maximum { $max })
 error-prefix-too-short = the point prefix is too short ({ $len } characters, minimum { $min })
 error-prefix-not-base32 = the point argument contains characters outside the base32 alphabet
-error-already-pending = a pairing request is already pending
-error-already-paired = the target is already paired
+error-already-pending = a link request is already pending
+error-link-exists = a link with the target exists
 error-cooldown-active = cooldown active: { $remaining } seconds remain before the next attempt
 error-request-not-found = request not found: { $id }
 error-wrong-state = request { $id } is in state { $state }, expected { $expected }
-error-wrong-pick = wrong verification pick. The pairing did not complete.
+error-wrong-pick = wrong verification pick. The link did not complete.
 error-verification-timeout = the verification window expired
 error-peer-binding-mismatch = the peer's identity does not match the target
 error-target-not-found = no target found for "{ $prefix }" in the discovery result
@@ -84,29 +84,30 @@ error-transport-unknown-network = unknown network "{ $detail }"; only "local" is
 
 # -- Status screen --
 status-service-line = service: { $state } (v{ $version }, uptime { $uptime }s)
-status-peers-line = peers: { $paired } paired, { $online } online
+status-links-line = links: { $linked } linked, { $online } online
 status-discovery-line = discovery: advertising { $adv }
 service-status-stopped = service: stopped. Start with: lptr service run
 service-status-not-responding = service: not responding
-msg-wrong-pick = wrong pick: the pairing did not complete
+msg-wrong-pick = wrong pick: the link did not complete
 msg-request-ended = request { $id } { $state }
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = LAST SEEN
-msg-no-paired-points = no paired points
-msg-no-access-requests = no pending requests
+msg-no-control-links = no control links
+msg-no-grants = no grants
+msg-no-grant-requests = no pending requests
 status-online = online
 status-offline = offline
-msg-pair-complete = paired with { $peer }
-msg-pair-failed = pairing failed: { $detail }
+msg-link-complete = linked with { $peer }
+msg-link-failed = the link failed: { $detail }
 msg-point-removed = point removed
 msg-pick-prompt = Pick 1, 2, or 3:
-msg-pair-denied-or-failed = the target denied or the verification failed
-msg-pair-cancelled = the pairing request was cancelled
-msg-pair-cancelled-by-requester = the requester cancelled the pairing request
+msg-link-denied-or-failed = the target denied or the verification failed
+msg-link-cancelled = the link request was cancelled
+msg-link-cancelled-by-requester = the requester cancelled the link request
 msg-handshake-rejections-one = 1 handshake rejected in the last second
 msg-handshake-rejections = { $count } handshakes rejected in the last second
 error-ping-connection-failed = connection to the peer failed
@@ -127,8 +128,8 @@ error-internal = internal error: { $detail }
 error-handshake = handshake error: { $detail }
 error-invalid-params = invalid command parameters
 error-expected-input = expected a pick input message
-error-wire-responder-exited = the pairing responder exited before the exchange completed
-error-peer-rejected = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr pair request`.
+error-wire-responder-exited = the link responder exited before the exchange completed
+error-peer-rejected = the peer rejected the connection. The peer may have removed this device. Run `lptr point remove <point>` and send a new `lptr control request`.
 error-dial-failed = dial failed: { $detail }
 error-dial-walk-timeout =
     { $secs ->
@@ -230,5 +231,31 @@ emoji-60 = anchor
 emoji-61 = headphones
 emoji-62 = folder
 emoji-63 = pin
+# -- Link and grant output --
+header-link = LINK
+header-kind = KIND
+header-since = SINCE
+header-granted = GRANTED
+header-processes = PROCESSES
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+kind-control = control
+kind-grant = grant
+error-no-grant = no grant exists for that point
+error-no-provider = the target point serves no { $capability }
+msg-grant-exists = { $peer } already controls this point
+msg-grant-complete = { $peer } can now control this point
+msg-grant-revoked = the grant of { $peer } is removed
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = this command is removed. Use `control` instead.
+usage-removed-use-grant = this command is removed. Use `grant` instead.
+usage-point-list-removed = `point list` is removed. Use `control list`, `grant list`, or `point discover`.
+
 msg-discovery-no-point = no Point nearby
 msg-discovery-points-nearby = { $count } Point(s) nearby

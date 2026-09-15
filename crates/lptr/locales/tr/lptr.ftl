@@ -54,13 +54,13 @@ header-latency = GECİKME
 msg-no-paths = yol yok
 
 # -- IPC errors --
-error-not-paired = hedef nokta eşleştirilmemiş. Önce `lptr pair request <point>` komutunu çalıştırın.
+error-no-link = hedef nokta eşleştirilmemiş. Önce `lptr pair request <point>` komutunu çalıştırın.
 error-prefix-empty = nokta bağımsız değişkeni boş
 error-prefix-too-long = nokta bağımsız değişkeni çok uzun ({ $len } karakter, en fazla { $max })
 error-prefix-too-short = nokta öneki çok kısa ({ $len } karakter, en az { $min })
 error-prefix-not-base32 = nokta bağımsız değişkeni base32 alfabesi dışında karakterler içeriyor
 error-already-pending = bir eşleştirme isteği zaten beklemede
-error-already-paired = hedef zaten eşleştirilmiş
+error-link-exists = hedef zaten eşleştirilmiş
 error-cooldown-active = bekleme süresi aktif: sonraki denemeye { $remaining } saniye kaldı
 error-request-not-found = istek bulunamadı: { $id }
 error-wrong-state = { $id } isteği { $state } durumunda, { $expected } bekleniyordu
@@ -86,15 +86,15 @@ msg-overlay-peer-id = eş: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } sn
 header-status = DURUM
 header-last-seen = SON GÖRÜLME
-msg-no-paired-points = eşleştirilmiş nokta yok
-msg-no-access-requests = bekleyen istek yok
+msg-no-control-links = eşleştirilmiş nokta yok
+msg-no-grant-requests = bekleyen istek yok
 status-online = çevrimiçi
 status-offline = çevrimdışı
-msg-pair-complete = { $peer } ile eşleştirildi
-msg-pair-failed = eşleştirme başarısız oldu: { $detail }
+msg-link-complete = { $peer } ile eşleştirildi
+msg-link-failed = eşleştirme başarısız oldu: { $detail }
 msg-point-removed = nokta kaldırıldı
 msg-pick-prompt = 1, 2 veya 3 seçin:
-msg-pair-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
+msg-link-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
 msg-handshake-rejections-one = son bir saniyede 1 el sıkışma reddedildi
 msg-handshake-rejections = son bir saniyede { $count } el sıkışma reddedildi
 error-ping-connection-failed = eşe bağlantı başarısız oldu
@@ -201,7 +201,7 @@ emoji-63 = toplu iğne
 
 # -- Status screen --
 status-service-line = hizmet: { $state } (v{ $version }, çalışma süresi { $uptime } sn)
-status-peers-line = eşler: { $paired } eşleştirildi, { $online } çevrimiçi
+status-links-line = eşler: { $linked } eşleştirildi, { $online } çevrimiçi
 status-discovery-line = keşif: duyuru { $adv }
 service-status-stopped = hizmet: durduruldu. Başlatın: lptr service run
 service-status-not-responding = hizmet: yanıt vermiyor
@@ -217,8 +217,8 @@ error-invalid-pick-number = geçersiz seçim numarası
 
 error-wire-responder-exited = eşleştirme yanıtlayıcısı, değişim tamamlanmadan önce sonlandı
 error-expected-input = seçim girişi iletisi bekleniyordu
-msg-pair-cancelled = eşleştirme isteği iptal edildi
-msg-pair-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
+msg-link-cancelled = eşleştirme isteği iptal edildi
+msg-link-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
 
 error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }

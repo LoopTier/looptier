@@ -54,13 +54,13 @@ header-latency = OPÓŹNIENIE
 msg-no-paths = brak tras
 
 # -- IPC errors --
-error-not-paired = docelowy punkt nie jest sparowany. Najpierw uruchom `lptr pair request <point>`.
+error-no-link = docelowy punkt nie jest sparowany. Najpierw uruchom `lptr pair request <point>`.
 error-prefix-empty = argument punktu jest pusty
 error-prefix-too-long = argument punktu jest za długi (znaków: { $len }, maksymalnie { $max })
 error-prefix-too-short = przedrostek punktu jest za krótki (znaków: { $len }, minimalnie { $min })
 error-prefix-not-base32 = argument punktu zawiera znaki spoza alfabetu base32
 error-already-pending = żądanie parowania już oczekuje
-error-already-paired = cel jest już sparowany
+error-link-exists = cel jest już sparowany
 error-cooldown-active = trwa okres oczekiwania: do następnej próby pozostało sekund: { $remaining }
 error-request-not-found = nie znaleziono żądania: { $id }
 error-wrong-state = żądanie { $id } jest w stanie { $state }, oczekiwano { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = węzeł: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
 header-last-seen = OSTATNIO WIDZIANY
-msg-no-paired-points = brak sparowanych punktów
-msg-no-access-requests = brak oczekujących żądań
+msg-no-control-links = brak sparowanych punktów
+msg-no-grant-requests = brak oczekujących żądań
 status-online = online
 status-offline = offline
-msg-pair-complete = sparowano z { $peer }
-msg-pair-failed = parowanie nie powiodło się: { $detail }
+msg-link-complete = sparowano z { $peer }
+msg-link-failed = parowanie nie powiodło się: { $detail }
 msg-point-removed = punkt usunięty
 msg-pick-prompt = Wybierz 1, 2 lub 3:
-msg-pair-denied-or-failed = cel odrzucił żądanie lub weryfikacja nie powiodła się
+msg-link-denied-or-failed = cel odrzucił żądanie lub weryfikacja nie powiodła się
 msg-handshake-rejections-one = w ciągu ostatniej sekundy odrzucono uzgodnień: 1
 msg-handshake-rejections = w ciągu ostatniej sekundy odrzucono uzgodnień: { $count }
 error-ping-connection-failed = połączenie z węzłem nie powiodło się
@@ -201,7 +201,7 @@ emoji-63 = pinezka
 
 # -- Status screen --
 status-service-line = usługa: { $state } (v{ $version }, czas działania { $uptime } s)
-status-peers-line = węzły: { $paired } sparowanych, { $online } online
+status-links-line = węzły: { $linked } sparowanych, { $online } online
 status-discovery-line = wykrywanie: rozgłaszanie { $adv }
 service-status-stopped = usługa: zatrzymana. Uruchom: lptr service run
 service-status-not-responding = usługa: nie odpowiada
@@ -221,8 +221,8 @@ error-invalid-pick-number = nieprawidłowy numer wyboru
 
 error-wire-responder-exited = proces parowania zakończył działanie, zanim wymiana się zakończyła
 error-expected-input = oczekiwano komunikatu wejściowego z wyborem
-msg-pair-cancelled = żądanie parowania zostało anulowane
-msg-pair-cancelled-by-requester = żądający anulował żądanie parowania
+msg-link-cancelled = żądanie parowania zostało anulowane
+msg-link-cancelled-by-requester = żądający anulował żądanie parowania
 
 error-peer-rejected = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
 error-dial-failed = połączenie nie powiodło się: { $detail }

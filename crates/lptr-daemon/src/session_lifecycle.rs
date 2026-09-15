@@ -17,7 +17,7 @@ use crate::{Daemon, ProbeFailure, SessionCmd, SessionTaskContext};
 /// Errors from local session admission. None of these values contains TLS or frame data.
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
-    /// Only a linked handshake can enter paired admission.
+    /// Only a linked handshake can enter linked admission.
     #[error("the candidate is not a linked session")]
     WrongMode,
     /// The candidate metadata does not name the authenticated peer.
@@ -401,7 +401,7 @@ impl Daemon {
     /// Admit one locally authenticated candidate through the shared per-peer lifecycle.
     ///
     /// The stream and outcome must come from the same completed secure-channel handshake.
-    /// Local, overlay, and outbound callers use this path before running paired application work.
+    /// Local, overlay, and outbound callers use this path before running linked application work.
     /// Readiness waits for actual old-task completion, but not for remote certificate acceptance.
     pub async fn admit_session<S>(
         self: &Arc<Self>,
@@ -432,7 +432,7 @@ impl Daemon {
             )
         };
         let mut owner = slot.lock().await;
-        // A queued candidate does not inherit authority from a later pairing of the same key.
+        // A queued candidate does not inherit authority from a later link of the same key.
         if self.candidate_version(&outcome, &session)? != version {
             return Err(AdmissionError::TrustChanged);
         }

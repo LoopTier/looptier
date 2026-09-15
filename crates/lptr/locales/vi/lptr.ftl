@@ -54,13 +54,13 @@ header-latency = ĐỘ TRỄ
 msg-no-paths = không có đường dẫn nào
 
 # -- IPC errors --
-error-not-paired = điểm đích chưa được ghép cặp. Trước tiên, hãy chạy `lptr pair request <point>`.
+error-no-link = điểm đích chưa được ghép cặp. Trước tiên, hãy chạy `lptr pair request <point>`.
 error-prefix-empty = đối số điểm bị trống
 error-prefix-too-long = đối số điểm quá dài ({ $len } ký tự, tối đa { $max })
 error-prefix-too-short = tiền tố điểm quá ngắn ({ $len } ký tự, tối thiểu { $min })
 error-prefix-not-base32 = đối số điểm chứa ký tự ngoài bảng chữ cái base32
 error-already-pending = đã có một yêu cầu ghép cặp đang chờ xử lý
-error-already-paired = đích đã được ghép cặp
+error-link-exists = đích đã được ghép cặp
 error-cooldown-active = đang trong thời gian chờ: còn { $remaining } giây nữa mới đến lần thử tiếp theo
 error-request-not-found = không tìm thấy yêu cầu: { $id }
 error-wrong-state = yêu cầu { $id } đang ở trạng thái { $state }, trạng thái mong đợi là { $expected }
@@ -86,15 +86,15 @@ msg-overlay-peer-id = thiết bị ngang hàng: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } giây
 header-status = TRẠNG THÁI
 header-last-seen = LẦN CUỐI THẤY
-msg-no-paired-points = không có điểm nào đã ghép cặp
-msg-no-access-requests = không có yêu cầu nào đang chờ xử lý
+msg-no-control-links = không có điểm nào đã ghép cặp
+msg-no-grant-requests = không có yêu cầu nào đang chờ xử lý
 status-online = trực tuyến
 status-offline = ngoại tuyến
-msg-pair-complete = đã ghép cặp với { $peer }
-msg-pair-failed = ghép cặp thất bại: { $detail }
+msg-link-complete = đã ghép cặp với { $peer }
+msg-link-failed = ghép cặp thất bại: { $detail }
 msg-point-removed = đã xóa điểm
 msg-pick-prompt = Chọn 1, 2 hoặc 3:
-msg-pair-denied-or-failed = đích đã từ chối hoặc xác minh thất bại
+msg-link-denied-or-failed = đích đã từ chối hoặc xác minh thất bại
 msg-handshake-rejections-one = đã từ chối 1 lần bắt tay trong giây vừa qua
 msg-handshake-rejections = đã từ chối { $count } lần bắt tay trong giây vừa qua
 error-ping-connection-failed = kết nối đến thiết bị ngang hàng thất bại
@@ -201,7 +201,7 @@ emoji-63 = ghim
 
 # -- Status screen --
 status-service-line = dịch vụ: { $state } (v{ $version }, thời gian hoạt động { $uptime } giây)
-status-peers-line = thiết bị ngang hàng: { $paired } đã ghép cặp, { $online } trực tuyến
+status-links-line = thiết bị ngang hàng: { $linked } đã ghép cặp, { $online } trực tuyến
 status-discovery-line = khám phá: quảng bá { $adv }
 service-status-stopped = dịch vụ: đã dừng. Bắt đầu bằng: lptr service run
 service-status-not-responding = dịch vụ: không phản hồi
@@ -217,8 +217,8 @@ error-invalid-pick-number = số lựa chọn không hợp lệ
 
 error-wire-responder-exited = bên phản hồi ghép cặp đã thoát trước khi trao đổi hoàn tất
 error-expected-input = mong đợi một thông báo nhập lựa chọn
-msg-pair-cancelled = yêu cầu ghép cặp đã bị hủy
-msg-pair-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép cặp
+msg-link-cancelled = yêu cầu ghép cặp đã bị hủy
+msg-link-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép cặp
 
 error-peer-rejected = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr pair request` mới.
 error-dial-failed = kết nối thất bại: { $detail }

@@ -144,7 +144,7 @@ where
 
 /// Dial the listener as `party` and pin the target Device ID.
 ///
-/// The dial declares the paired intent, as a session with a linked peer
+/// The dial declares the linked intent, as a session with a linked peer
 /// does.
 #[allow(dead_code)]
 pub async fn dial_as<S>(

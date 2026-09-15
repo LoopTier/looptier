@@ -54,13 +54,13 @@ header-latency = LATENCE
 msg-no-paths = aucune route
 
 # -- IPC errors --
-error-not-paired = le point cible n'est pas appairé. Exécutez d'abord `lptr pair request <point>`.
+error-no-link = le point cible n'est pas appairé. Exécutez d'abord `lptr pair request <point>`.
 error-prefix-empty = l'argument du point est vide
 error-prefix-too-long = l'argument du point est trop long ({ $len } caractères, maximum { $max })
 error-prefix-too-short = le préfixe du point est trop court ({ $len } caractères, minimum { $min })
 error-prefix-not-base32 = l'argument du point contient des caractères hors de l'alphabet base32
 error-already-pending = une demande d'appairage est déjà en attente
-error-already-paired = la cible est déjà appairée
+error-link-exists = la cible est déjà appairée
 error-cooldown-active = délai de sécurité actif : { $remaining } secondes restantes avant la prochaine tentative
 error-request-not-found = demande introuvable : { $id }
 error-wrong-state = la demande { $id } est dans l'état { $state }, { $expected } était attendu
@@ -86,15 +86,15 @@ msg-overlay-peer-id = pair : { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUT
 header-last-seen = DERNIÈRE ACTIVITÉ
-msg-no-paired-points = aucun point appairé
-msg-no-access-requests = aucune demande en attente
+msg-no-control-links = aucun point appairé
+msg-no-grant-requests = aucune demande en attente
 status-online = en ligne
 status-offline = hors ligne
-msg-pair-complete = appairé avec { $peer }
-msg-pair-failed = l'appairage a échoué : { $detail }
+msg-link-complete = appairé avec { $peer }
+msg-link-failed = l'appairage a échoué : { $detail }
 msg-point-removed = point supprimé
 msg-pick-prompt = Choisissez 1, 2 ou 3 :
-msg-pair-denied-or-failed = la cible a refusé, ou la vérification a échoué
+msg-link-denied-or-failed = la cible a refusé, ou la vérification a échoué
 msg-handshake-rejections-one = 1 négociation rejetée au cours de la dernière seconde
 msg-handshake-rejections = { $count } négociations rejetées au cours de la dernière seconde
 error-ping-connection-failed = la connexion au pair a échoué
@@ -201,7 +201,7 @@ emoji-63 = punaise
 
 # -- Status screen --
 status-service-line = service : { $state } (v{ $version }, durée de fonctionnement { $uptime } s)
-status-peers-line = pairs : { $paired } appairés, { $online } en ligne
+status-links-line = pairs : { $linked } appairés, { $online } en ligne
 status-discovery-line = découverte : annonce { $adv }
 service-status-stopped = service : arrêté. Démarrez avec : lptr service run
 service-status-not-responding = service : ne répond pas
@@ -221,8 +221,8 @@ error-invalid-pick-number = numéro de choix invalide
 
 error-wire-responder-exited = le répondeur d'appairage s'est arrêté avant la fin de l'échange
 error-expected-input = un message de saisie de choix était attendu
-msg-pair-cancelled = la demande d'appairage a été annulée
-msg-pair-cancelled-by-requester = le demandeur a annulé la demande d'appairage
+msg-link-cancelled = la demande d'appairage a été annulée
+msg-link-cancelled-by-requester = le demandeur a annulé la demande d'appairage
 
 error-peer-rejected = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr pair request`.
 error-dial-failed = la connexion a échoué : { $detail }

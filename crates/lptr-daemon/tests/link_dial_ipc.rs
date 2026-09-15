@@ -1,6 +1,6 @@
 //! IPC tests for the error mapping of the link dial.
 //!
-//! The pair request dials over an overlay stack. The stack of these tests
+//! The link request dials over an overlay stack. The stack of these tests
 //! dials a local TCP stub, so the flow runs through the real IPC server
 //! and the real handshake.
 
@@ -10,7 +10,7 @@ use common::{Party, accept_as, accept_as_refusing_late, set_reset_on_close};
 use lptr_daemon::Daemon;
 use lptr_daemon::network::NetworkType;
 use lptr_ipc::{
-    CMD_PAIR_REQUEST, ClientMsg, PROTOCOL_VERSION, PairRequestParams, ServerMsg, encode_body,
+    CMD_CONTROL_REQUEST, ClientMsg, ControlRequestParams, PROTOCOL_VERSION, ServerMsg, encode_body,
     read_msg, write_msg,
 };
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
@@ -22,7 +22,7 @@ use std::time::Duration;
 const PEER_ADDR: &str = "198.51.100.2";
 
 /// The overlay network name of the fixture.
-const NET_NAME: &str = "pair-net";
+const NET_NAME: &str = "dial-net";
 
 /// A fake overlay stack that dials one local TCP port.
 struct LoopbackStack {
@@ -74,16 +74,16 @@ impl NetworkStack for LoopbackStack {
     }
 }
 
-/// Run one overlay pair request through the IPC server.
+/// Run one overlay link request through the IPC server.
 ///
 /// The stack of the daemon dials the given local port. The function
 /// returns the final reply. The directory keeps the data of the daemon
 /// alive for the assertions.
-async fn pair_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
+async fn link_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
     let tmp = tempfile::TempDir::new().unwrap();
     let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).unwrap());
 
-    let profile_id = "overlay-pair".to_string();
+    let profile_id = "overlay-link".to_string();
     {
         let mut reg = daemon.network_registry().lock().unwrap();
         reg.add(
@@ -102,7 +102,7 @@ async fn pair_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
     // Drive the request through the real IPC server.
     let my_uid = unsafe { libc::getuid() };
     let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&daemon), my_uid);
-    let sock_path = tmp.path().join("pair.sock");
+    let sock_path = tmp.path().join("link.sock");
     let listener = tokio::net::UnixListener::bind(&sock_path).expect("bind");
     let mut client = tokio::net::UnixStream::connect(&sock_path)
         .await
@@ -110,7 +110,7 @@ async fn pair_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
     let (accepted, _) = listener.accept().await.expect("accept");
     server.handle_connection(accepted).await;
 
-    let params = encode_body(&PairRequestParams {
+    let params = encode_body(&ControlRequestParams {
         point: "aaaaaaaa".to_string(),
         network: Some(NET_NAME.to_string()),
         peer: Some(PEER_ADDR.to_string()),
@@ -120,7 +120,7 @@ async fn pair_request_over_ipc(port: u16) -> (ServerMsg, tempfile::TempDir) {
         &mut client,
         &ClientMsg::Request {
             v: PROTOCOL_VERSION,
-            cmd: CMD_PAIR_REQUEST.to_string(),
+            cmd: CMD_CONTROL_REQUEST.to_string(),
             params,
         },
     )
@@ -163,7 +163,7 @@ fn assert_error(reply: ServerMsg, code: &str, key: &str) {
 /// in `ipc_server.rs`. The reply then carries `handshake_error` with the
 /// handshake key, and the assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_pairing_dial_to_a_closed_listener_reports_the_dial_failure() {
+async fn a_link_dial_to_a_closed_listener_reports_the_dial_failure() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let stub = tokio::spawn(async move {
@@ -175,7 +175,7 @@ async fn a_pairing_dial_to_a_closed_listener_reports_the_dial_failure() {
         drop(stream);
     });
 
-    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    let (reply, _tmp) = link_request_over_ipc(port).await;
     stub.await.expect("the stub listener must finish");
     assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
 }
@@ -190,7 +190,7 @@ async fn a_pairing_dial_to_a_closed_listener_reports_the_dial_failure() {
 /// connect site, or drop the refusal arm of `trust_error_to_ipc`. The
 /// assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
+async fn a_refused_link_dial_over_ipc_names_the_peer() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let stub = tokio::spawn(async move {
@@ -200,7 +200,7 @@ async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
         assert!(result.is_err(), "the listener must refuse the dialer");
     });
 
-    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    let (reply, _tmp) = link_request_over_ipc(port).await;
     stub.await.expect("the stub listener must finish");
     assert_error(reply, lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected");
 }
@@ -211,7 +211,7 @@ async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
 /// The listener opens its link gate, so it admits every dialer. It
 /// sends no frame. With `reset` the socket answers with a TCP reset;
 /// without it the socket closes. The function returns the final reply.
-async fn pair_request_to_an_ending_listener(reset: bool) -> ServerMsg {
+async fn link_request_to_an_ending_listener(reset: bool) -> ServerMsg {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let stub = tokio::spawn(async move {
@@ -227,7 +227,7 @@ async fn pair_request_to_an_ending_listener(reset: bool) -> ServerMsg {
         drop(held);
     });
 
-    let (reply, _tmp) = pair_request_over_ipc(port).await;
+    let (reply, _tmp) = link_request_over_ipc(port).await;
     stub.await.expect("the stub listener must finish");
     reply
 }
@@ -242,8 +242,8 @@ async fn pair_request_to_an_ending_listener(reset: bool) -> ServerMsg {
 /// read back to `TrustError::Io` in `wire.rs`. The reply then carries
 /// `internal_error` and the assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admitted_pairing_peer_that_closes_ends_the_dial() {
-    let reply = pair_request_to_an_ending_listener(false).await;
+async fn an_admitted_link_peer_that_closes_ends_the_dial() {
+    let reply = link_request_to_an_ending_listener(false).await;
     assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
 }
 
@@ -256,8 +256,8 @@ async fn an_admitted_pairing_peer_that_closes_ends_the_dial() {
 /// read back to `TrustError::Io` in `wire.rs`. The reply then carries
 /// `internal_error` and the assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admitted_pairing_peer_that_resets_ends_the_dial() {
-    let reply = pair_request_to_an_ending_listener(true).await;
+async fn an_admitted_link_peer_that_resets_ends_the_dial() {
+    let reply = link_request_to_an_ending_listener(true).await;
     assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
 }
 

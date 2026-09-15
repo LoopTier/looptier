@@ -1,7 +1,7 @@
 //! A driver for the two-service link flow over the command line.
 //!
-//! One side runs `lptr pair request`. The other side runs `lptr access
-//! requests` and then `lptr access allow`. The driver reads the symbols of
+//! One side runs `lptr control request`. The other side runs `lptr access
+//! requests` and then `lptr grant allow`. The driver reads the symbols of
 //! the requester and the three cards of the target. It picks one card and
 //! returns the output of every command.
 //!
@@ -113,19 +113,19 @@ impl CommandEnd {
     }
 }
 
-/// The result of one driven pairing.
+/// The result of one driven link.
 #[allow(dead_code)]
-pub struct PairingRun {
-    /// The end of `lptr pair request` on the requester.
+pub struct LinkRun {
+    /// The end of `lptr control request` on the requester.
     pub request: CommandEnd,
-    /// The end of `lptr access allow` on the target.
+    /// The end of `lptr grant allow` on the target.
     pub allow: CommandEnd,
     /// The symbol line that the requester showed.
     pub triple: String,
     /// The peer line that the requester showed before its symbols.
     ///
     /// An overlay link learns the peer identity from the key of the
-    /// handshake, and the command names it here. A local pairing already
+    /// handshake, and the command names it here. A local link already
     /// knows the identity and prints no such line.
     pub peer_line: String,
     /// The three card lines that the target showed.
@@ -136,11 +136,11 @@ pub struct PairingRun {
     pub true_pick: usize,
     /// How many of the three cards carry the requester symbols.
     pub matching_cards: usize,
-    /// The request identifier that `access requests` showed.
+    /// The request identifier that `grant requests` showed.
     pub request_id: String,
-    /// The stdout of the `access requests` call that found the request.
+    /// The stdout of the `grant requests` call that found the request.
     pub requests_view: String,
-    /// The raw output of every `access requests` call of the poll.
+    /// The raw output of every `grant requests` call of the poll.
     ///
     /// Each entry names one stream of one call and holds its bytes. A
     /// leak scan reads them. A lossy text of the last call alone can drop
@@ -148,26 +148,26 @@ pub struct PairingRun {
     pub request_polls: Vec<(String, Vec<u8>)>,
 }
 
-/// Drive one pairing from the requester to the target.
+/// Drive one link from the requester to the target.
 ///
-/// `peer` names the target for `pair request`. `network` holds the profile
+/// `peer` names the target for `control request`. `network` holds the profile
 /// name of an overlay link, or `None` for the local path. `pick` selects
 /// what the target answers.
 #[allow(dead_code)]
-pub fn drive_pairing(
+pub fn drive_link(
     requester: &Path,
     target: &Path,
     peer: &str,
     network: Option<&str>,
     pick: Pick,
-) -> PairingRun {
-    let mut request = spawn_pair_request(requester, peer, network);
+) -> LinkRun {
+    let mut request = spawn_control_request(requester, peer, network);
     let poll = wait_for_request(target, REQUEST_BUDGET);
     let (request_id, requests_view) = match poll.found {
         Some(found) => found,
         None => panic!(
             "the target must show the inbound request inside {REQUEST_BUDGET:?}; \
-             pair request stdout={:?} stderr={:?}",
+             control request stdout={:?} stderr={:?}",
             request.stdout_snapshot(),
             request.stderr_snapshot()
         ),
@@ -222,7 +222,7 @@ pub fn drive_pairing(
         _ => allow.wait(allow_bound),
     };
 
-    PairingRun {
+    LinkRun {
         request: request.end(request_status, request_bound),
         allow: allow.end(allow_status, allow_bound),
         triple,
@@ -461,20 +461,20 @@ impl Drop for RunningCommand {
 // The steps of the flow
 // ---------------------------------------------------------------------------
 
-/// Start `lptr pair request` on the requester.
-fn spawn_pair_request(data_dir: &Path, peer: &str, network: Option<&str>) -> RunningCommand {
+/// Start `lptr control request` on the requester.
+fn spawn_control_request(data_dir: &Path, peer: &str, network: Option<&str>) -> RunningCommand {
     let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
     command.env("LPTR_DATA_DIR", data_dir).env("LC_ALL", "C");
     match network {
-        Some(name) => command.args(["pair", "request", "--network", name, peer]),
-        None => command.args(["pair", "request", peer]),
+        Some(name) => command.args(["control", "request", "--network", name, peer]),
+        None => command.args(["control", "request", peer]),
     };
     let child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("pair request must start");
+        .expect("control request must start");
     RunningCommand::new(child)
 }
 
@@ -488,7 +488,7 @@ struct RequestPoll {
     captures: Vec<(String, Vec<u8>)>,
 }
 
-/// Poll `lptr access requests` on the target until the request appears.
+/// Poll `lptr grant requests` on the target until the request appears.
 ///
 /// The result keeps the raw output of every call, on both streams. A leak
 /// scan reads those bytes. The parsed view of the call that found the
@@ -501,10 +501,10 @@ fn wait_for_request(data_dir: &Path, budget: Duration) -> RequestPoll {
         std::thread::sleep(Duration::from_secs(2));
         let output = super::lptr_cmd(data_dir)
             .env("LC_ALL", "C")
-            .args(["access", "requests"])
+            .args(["grant", "requests"])
             .timeout(Duration::from_secs(20))
             .output()
-            .expect("access requests must run");
+            .expect("grant requests must run");
         call += 1;
         captures.push((
             format!("the output of request poll {call}"),
@@ -540,17 +540,17 @@ fn request_id_of(line: &str) -> Option<String> {
     }
 }
 
-/// Start `lptr access allow` on the target.
+/// Start `lptr grant allow` on the target.
 fn spawn_access_allow(data_dir: &Path, request_id: &str) -> RunningCommand {
     let child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
-        .args(["access", "allow", request_id])
+        .args(["grant", "allow", request_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("access allow must start");
+        .expect("grant allow must start");
     RunningCommand::new(child)
 }
 
@@ -580,8 +580,8 @@ fn read_cards(allow: &RunningCommand, budget: Duration) -> Vec<String> {
 /// Read the peer line and the symbol line of the requester.
 ///
 /// The requester prints its symbols before the target picks. An overlay
-/// pairing prints one `peer:` line first. It learns the identity of the peer
-/// from the key of the handshake. The first value of the pair holds that
+/// link prints one `peer:` line first. It learns the identity of the peer
+/// from the key of the handshake. The first value of the two holds that
 /// line, or an empty text when the flow printed none.
 fn read_triple(request: &RunningCommand, budget: Duration) -> (String, String) {
     let deadline = Instant::now() + budget;

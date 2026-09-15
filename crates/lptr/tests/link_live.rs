@@ -1,11 +1,11 @@
-//! Live two-service pairing test.
+//! Live two-service link test.
 //!
 //! Spawns two `lptr service run` instances with separate data directories
-//! and separate listen ports. Service A sends `pair request` to B.
-//! Service B runs `access requests` to see the inbound request, then
-//! `access allow <id>` with the deterministic correct pick on stdin.
+//! and separate listen ports. Service A sends `control request` to B.
+//! Service B runs `grant requests` to see the inbound request, then
+//! `grant allow <id>` with the deterministic correct pick on stdin.
 //! Both trust stores must hold the peer and `status` on both must show
-//! paired 1 / online 1 while the session is up.
+//! linked 1 / online 1 while the session is up.
 //!
 //! This test requires a running DNS-SD daemon (Avahi on Linux) because
 //! discovery runs over mDNS. It is gated with `#[ignore]` and the same
@@ -48,17 +48,20 @@ fn extract_emoji_body(line: &str) -> String {
     s.trim().to_string()
 }
 
-/// Spawn `lptr pair request` with stdout piped and a background reader
+/// Spawn `lptr control request` with stdout piped and a background reader
 /// that sends each stdout line to an mpsc channel.
-fn spawn_pair_request(data_dir: &std::path::Path, target: &str) -> (Child, mpsc::Receiver<String>) {
+fn spawn_control_request(
+    data_dir: &std::path::Path,
+    target: &str,
+) -> (Child, mpsc::Receiver<String>) {
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", data_dir)
-        .args(["pair", "request", target])
+        .args(["control", "request", target])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn pair request");
-    let stdout = child.stdout.take().expect("pair request stdout");
+        .expect("spawn control request");
+    let stdout = child.stdout.take().expect("control request stdout");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
@@ -74,7 +77,7 @@ fn spawn_pair_request(data_dir: &std::path::Path, target: &str) -> (Child, mpsc:
     (child, rx)
 }
 
-/// Full end-to-end pairing between two local services.
+/// Full end-to-end link between two local services.
 ///
 /// The test reads A's requester emoji triple and B's three verification
 /// cards, matches them deterministically, and picks the correct card.
@@ -84,7 +87,7 @@ fn spawn_pair_request(data_dir: &std::path::Path, target: &str) -> (Child, mpsc:
 /// deny immediately) -> the allow step finds no pending request -> RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn two_service_live_pairing() {
+fn two_service_live_link() {
     let tmp_a = tempfile::TempDir::new().expect("tmp dir A");
     let tmp_b = tempfile::TempDir::new().expect("tmp dir B");
 
@@ -110,10 +113,10 @@ fn two_service_live_pairing() {
         .expect("must find short ID for B")
         .to_string();
 
-    // Start A's pair request in the background with a stdout reader.
-    let (mut pair_child, pair_rx) = spawn_pair_request(tmp_a.path(), &short_b);
+    // Start A's control request in the background with a stdout reader.
+    let (mut request_child, request_rx) = spawn_control_request(tmp_a.path(), &short_b);
 
-    // Poll access requests on B until the inbound request appears.
+    // Poll grant requests on B until the inbound request appears.
     let mut req_id = String::new();
     let poll_end = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < poll_end {
@@ -121,9 +124,9 @@ fn two_service_live_pairing() {
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
             .env("LPTR_DATA_DIR", tmp_b.path())
-            .args(["access", "requests"])
+            .args(["grant", "requests"])
             .output()
-            .expect("access requests");
+            .expect("grant requests");
         let text = String::from_utf8_lossy(&reqs_out.stdout);
         if let Some(id) = text
             .lines()
@@ -141,20 +144,20 @@ fn two_service_live_pairing() {
     }
     assert!(
         !req_id.is_empty(),
-        "must find a request ID in access requests output within 30 s"
+        "must find a request ID in grant requests output within 30 s"
     );
 
-    // Spawn B's `access allow` with stdin and stdout piped.
+    // Spawn B's `grant allow` with stdin and stdout piped.
     // Read stdout in a background thread to avoid closing the pipe
     // before the process finishes.
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_b.path())
-        .args(["access", "allow", &req_id])
+        .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn access allow");
+        .expect("spawn grant allow");
 
     let allow_stdout = allow_child.stdout.take().expect("allow stdout");
     let (allow_tx, allow_rx) = mpsc::channel();
@@ -170,7 +173,7 @@ fn two_service_live_pairing() {
         }
     });
 
-    // Read B's card lines from access allow stdout. The output has
+    // Read B's card lines from grant allow stdout. The output has
     // three card lines followed by "Pick 1, 2, or 3:".
     let mut cards: Vec<String> = Vec::new();
     let card_deadline = std::time::Instant::now() + Duration::from_secs(15);
@@ -192,12 +195,12 @@ fn two_service_live_pairing() {
 
     // Read A's triple line. With VerifyStart sent before the decide
     // callback, A's triple arrives before B picks. The triple line is
-    // the first non-empty stdout line from the pair request process.
+    // the first non-empty stdout line from the control request process.
     let triple_line = {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            match pair_rx.recv_timeout(Duration::from_millis(500)) {
+            match request_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(l) if !l.trim().is_empty() => {
                     found = l;
                     break;
@@ -211,7 +214,7 @@ fn two_service_live_pairing() {
     };
     assert!(
         !triple_line.is_empty(),
-        "must read the triple line from A's pair request stdout"
+        "must read the triple line from A's control request stdout"
     );
 
     // Match the triple against the three cards.
@@ -234,24 +237,24 @@ fn two_service_live_pairing() {
         )
     });
 
-    // Write the correct pick to B's access allow stdin.
+    // Write the correct pick to B's grant allow stdin.
     if let Some(ref mut stdin) = allow_child.stdin {
         writeln!(stdin, "{pick}").expect("write pick to stdin");
     }
     drop(allow_child.stdin.take());
 
     // Wait for both processes to finish.
-    let allow_out = allow_child.wait_with_output().expect("wait access allow");
+    let allow_out = allow_child.wait_with_output().expect("wait grant allow");
     let allow_stderr = String::from_utf8_lossy(&allow_out.stderr);
-    let pair_status = pair_child.wait().expect("wait pair request");
+    let request_status = request_child.wait().expect("wait control request");
 
     assert!(
         allow_out.status.success(),
-        "access allow must succeed; stderr=[{allow_stderr}]"
+        "grant allow must succeed; stderr=[{allow_stderr}]"
     );
     assert!(
-        pair_status.success(),
-        "pair request must succeed; exit={pair_status}"
+        request_status.success(),
+        "control request must succeed; exit={request_status}"
     );
 
     // Verify both trust stores hold the peer via `status --json`.
@@ -275,12 +278,12 @@ fn two_service_live_pairing() {
     let sb = String::from_utf8_lossy(&status_b.stdout);
 
     assert!(
-        sa.contains("\"paired\":1") || sa.contains("\"paired\": 1"),
-        "A must show paired 1; got: {sa}"
+        sa.contains("\"linked\":1") || sa.contains("\"linked\": 1"),
+        "A must show linked 1; got: {sa}"
     );
     assert!(
-        sb.contains("\"paired\":1") || sb.contains("\"paired\": 1"),
-        "B must show paired 1; got: {sb}"
+        sb.contains("\"linked\":1") || sb.contains("\"linked\": 1"),
+        "B must show linked 1; got: {sb}"
     );
 
     // Online = live session OR discovery-cache presence.
@@ -342,7 +345,7 @@ fn two_service_wrong_pick_no_trust() {
         .expect("must find short ID for B")
         .to_string();
 
-    let (mut pair_child, pair_rx) = spawn_pair_request(tmp_a.path(), &short_b);
+    let (mut request_child, request_rx) = spawn_control_request(tmp_a.path(), &short_b);
 
     // Poll for the inbound request on B.
     let mut req_id = String::new();
@@ -352,9 +355,9 @@ fn two_service_wrong_pick_no_trust() {
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
             .env("LPTR_DATA_DIR", tmp_b.path())
-            .args(["access", "requests"])
+            .args(["grant", "requests"])
             .output()
-            .expect("access requests");
+            .expect("grant requests");
         let text = String::from_utf8_lossy(&reqs_out.stdout);
         if let Some(id) = text
             .lines()
@@ -374,12 +377,12 @@ fn two_service_wrong_pick_no_trust() {
 
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_b.path())
-        .args(["access", "allow", &req_id])
+        .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn access allow");
+        .expect("spawn grant allow");
 
     let allow_stdout = allow_child.stdout.take().expect("allow stdout");
     let (allow_tx, allow_rx) = mpsc::channel();
@@ -419,7 +422,7 @@ fn two_service_wrong_pick_no_trust() {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            match pair_rx.recv_timeout(Duration::from_millis(500)) {
+            match request_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(l) if !l.trim().is_empty() => {
                     found = l;
                     break;
@@ -447,13 +450,13 @@ fn two_service_wrong_pick_no_trust() {
     }
     drop(allow_child.stdin.take());
 
-    let allow_out = allow_child.wait_with_output().expect("wait access allow");
-    let _ = pair_child.wait();
+    let allow_out = allow_child.wait_with_output().expect("wait grant allow");
+    let _ = request_child.wait();
 
-    // The access allow command must exit with an error.
+    // The grant allow command must exit with an error.
     assert!(
         !allow_out.status.success(),
-        "access allow with wrong pick must fail"
+        "grant allow with wrong pick must fail"
     );
     let stderr = String::from_utf8_lossy(&allow_out.stderr);
     assert!(
@@ -470,8 +473,8 @@ fn two_service_wrong_pick_no_trust() {
         .expect("status A");
     let sa = String::from_utf8_lossy(&status_a.stdout);
     assert!(
-        sa.contains("\"paired\":0") || sa.contains("\"paired\": 0"),
-        "A must show paired 0 after wrong pick; got: {sa}"
+        sa.contains("\"linked\":0") || sa.contains("\"linked\": 0"),
+        "A must show linked 0 after wrong pick; got: {sa}"
     );
 
     let status_b = Command::cargo_bin("lptr")
@@ -482,12 +485,12 @@ fn two_service_wrong_pick_no_trust() {
         .expect("status B");
     let sb = String::from_utf8_lossy(&status_b.stdout);
     assert!(
-        sb.contains("\"paired\":0") || sb.contains("\"paired\": 0"),
-        "B must show paired 0 after wrong pick; got: {sb}"
+        sb.contains("\"linked\":0") || sb.contains("\"linked\": 0"),
+        "B must show linked 0 after wrong pick; got: {sb}"
     );
 }
 
-/// After pairing, `point ping` from A prints 4 round-trip lines and a
+/// After link, `point ping` from A prints 4 round-trip lines and a
 /// summary. `point paths` prints one local row with the active marker.
 /// `point list` on both shows the peer online via the session. Then
 /// `point remove` on B and `point ping` from A prints the recovery hint.
@@ -534,8 +537,8 @@ fn ping_paths_and_remove_recovery() {
         .expect("must find short ID for A")
         .to_string();
 
-    // Pair A and B.
-    let (mut pair_child, pair_rx) = spawn_pair_request(tmp_a.path(), &short_b);
+    // Link A and B.
+    let (mut request_child, request_rx) = spawn_control_request(tmp_a.path(), &short_b);
 
     let mut req_id = String::new();
     let poll_end = std::time::Instant::now() + Duration::from_secs(30);
@@ -544,9 +547,9 @@ fn ping_paths_and_remove_recovery() {
         let reqs_out = Command::cargo_bin("lptr")
             .unwrap()
             .env("LPTR_DATA_DIR", tmp_b.path())
-            .args(["access", "requests"])
+            .args(["grant", "requests"])
             .output()
-            .expect("access requests");
+            .expect("grant requests");
         let text = String::from_utf8_lossy(&reqs_out.stdout);
         if let Some(id) = text
             .lines()
@@ -566,12 +569,12 @@ fn ping_paths_and_remove_recovery() {
 
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_b.path())
-        .args(["access", "allow", &req_id])
+        .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn access allow");
+        .expect("spawn grant allow");
 
     let allow_stdout = allow_child.stdout.take().expect("allow stdout");
     let (allow_tx, allow_rx) = mpsc::channel();
@@ -609,7 +612,7 @@ fn ping_paths_and_remove_recovery() {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            match pair_rx.recv_timeout(Duration::from_millis(500)) {
+            match request_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(l) if !l.trim().is_empty() => {
                     found = l;
                     break;
@@ -635,10 +638,10 @@ fn ping_paths_and_remove_recovery() {
     }
     drop(allow_child.stdin.take());
 
-    let allow_out = allow_child.wait_with_output().expect("wait access allow");
-    assert!(allow_out.status.success(), "access allow must succeed");
-    let pair_status = pair_child.wait().expect("wait pair request");
-    assert!(pair_status.success(), "pair request must succeed");
+    let allow_out = allow_child.wait_with_output().expect("wait grant allow");
+    assert!(allow_out.status.success(), "grant allow must succeed");
+    let request_status = request_child.wait().expect("wait control request");
+    assert!(request_status.success(), "control request must succeed");
 
     // Give the background browse time to see the linked peer.
     std::thread::sleep(Duration::from_secs(3));

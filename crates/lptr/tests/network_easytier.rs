@@ -1133,7 +1133,7 @@ fn assert_profiles_stay_isolated(seed: Identity<'_>, joiner: Identity<'_>) {
         String::from_utf8_lossy(&add2.stderr)
     );
 
-    // Give the stack more time than a matching pair needs.
+    // Give the stack more time than a matching route needs.
     std::thread::sleep(std::time::Duration::from_secs(10));
 
     // The seed keeps the joiner out of its network, so it gets no

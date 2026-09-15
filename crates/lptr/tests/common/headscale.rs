@@ -100,7 +100,7 @@ impl HeadscaleFixture {
 
         let cfg = cfg_path.to_str().expect("the path must be text");
         let _ = Command::new(&hs_bin)
-            .args(["--config", cfg, "users", "create", "pair-test"])
+            .args(["--config", cfg, "users", "create", "lptr-test"])
             .output()
             .expect("the user must be created");
 

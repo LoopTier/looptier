@@ -5,10 +5,10 @@ mod common;
 use common::{ServiceProcess, lptr_cmd};
 use tempfile::TempDir;
 
-/// `point ping` against an unpaired Point fails with a clear error that
-/// names the correct pairing command: `lptr pair request <point>`.
+/// `point ping` against an unlinked Point fails with a clear error that
+/// names the correct link command: `lptr control request <point>`.
 #[test]
-fn ping_unpaired_error() {
+fn ping_without_link_error() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
@@ -20,8 +20,8 @@ fn ping_unpaired_error() {
 
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
     assert!(
-        stderr.contains("not paired"),
-        "error must indicate the target is not paired, got: {stderr}"
+        stderr.contains("no link with the target point"),
+        "error must report that no link exists, got: {stderr}"
     );
 }
 
@@ -103,10 +103,10 @@ fn ping_short_prefix() {
     );
 }
 
-/// `point paths` against an unpaired Point fails with a clear error that
-/// names the correct pairing command.
+/// `point paths` against an unlinked Point fails with a clear error that
+/// names the correct link command.
 #[test]
-fn paths_unpaired_error() {
+fn paths_without_link_error() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
@@ -118,8 +118,8 @@ fn paths_unpaired_error() {
 
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
     assert!(
-        stderr.contains("not paired"),
-        "error must indicate the target is not paired, got: {stderr}"
+        stderr.contains("no link with the target point"),
+        "error must report that no link exists, got: {stderr}"
     );
 }
 
@@ -262,10 +262,10 @@ fn no_key_material_in_ping_or_paths_output() {
     drop(svc);
 }
 
-/// The `point ping` command reports the not-paired message on stderr when
-/// the target peer is not paired.
+/// The `point ping` command reports the not-linked message on stderr when
+/// no link with the target peer exists.
 #[test]
-fn ping_error_reports_the_not_paired_message() {
+fn ping_error_reports_the_no_link_message() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
@@ -283,7 +283,7 @@ fn ping_error_reports_the_not_paired_message() {
     );
 
     assert!(
-        stderr.contains("not paired"),
-        "error output must contain the not-paired message, got: {stderr}"
+        stderr.contains("no link with the target point"),
+        "error output must contain the not-linked message, got: {stderr}"
     );
 }

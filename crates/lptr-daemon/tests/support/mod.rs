@@ -8,5 +8,5 @@
 #![allow(dead_code)]
 
 pub mod external_signer;
-pub mod live_pair;
+pub mod live_link;
 pub mod recording_signer;

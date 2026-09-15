@@ -54,13 +54,13 @@ header-latency = 지연 시간
 msg-no-paths = 경로가 없습니다
 
 # -- IPC errors --
-error-not-paired = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr pair request <point>`를 실행하세요.
+error-no-link = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr pair request <point>`를 실행하세요.
 error-prefix-empty = 포인트 인수가 비어 있습니다
 error-prefix-too-long = 포인트 인수가 너무 깁니다 ({ $len }자, 최대 { $max })
 error-prefix-too-short = 포인트 접두사가 너무 짧습니다 ({ $len }자, 최소 { $min })
 error-prefix-not-base32 = 포인트 인수에 base32 알파벳 이외의 문자가 포함되어 있습니다
 error-already-pending = 페어링 요청이 이미 대기 중입니다
-error-already-paired = 대상이 이미 페어링되어 있습니다
+error-link-exists = 대상이 이미 페어링되어 있습니다
 error-cooldown-active = 대기 시간이 진행 중입니다: 다음 시도까지 { $remaining }초 남음
 error-request-not-found = 요청을 찾을 수 없습니다: { $id }
 error-wrong-state = 요청 { $id }의 상태가 { $state }입니다 (예상 상태: { $expected })
@@ -86,15 +86,15 @@ msg-overlay-peer-id = 상대방: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }초
 header-status = 상태
 header-last-seen = 마지막 접속
-msg-no-paired-points = 페어링된 포인트가 없습니다
-msg-no-access-requests = 대기 중인 요청이 없습니다
+msg-no-control-links = 페어링된 포인트가 없습니다
+msg-no-grant-requests = 대기 중인 요청이 없습니다
 status-online = 온라인
 status-offline = 오프라인
-msg-pair-complete = { $peer }와(과) 페어링되었습니다
-msg-pair-failed = 페어링에 실패했습니다: { $detail }
+msg-link-complete = { $peer }와(과) 페어링되었습니다
+msg-link-failed = 페어링에 실패했습니다: { $detail }
 msg-point-removed = 포인트가 제거되었습니다
 msg-pick-prompt = 1, 2, 3 중에서 선택하세요:
-msg-pair-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
+msg-link-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
 msg-handshake-rejections-one = 지난 1초 동안 핸드셰이크 1건이 거부되었습니다
 msg-handshake-rejections = 지난 1초 동안 핸드셰이크 { $count }건이 거부되었습니다
 error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
@@ -201,7 +201,7 @@ emoji-63 = 압정
 
 # -- Status screen --
 status-service-line = 서비스: { $state } (v{ $version }, 가동 시간 { $uptime }초)
-status-peers-line = 상대방: { $paired }개 페어링됨, { $online }개 온라인
+status-links-line = 상대방: { $linked }개 페어링됨, { $online }개 온라인
 status-discovery-line = 검색: 광고 중 { $adv }
 service-status-stopped = 서비스: 중지됨. 실행: lptr service run
 service-status-not-responding = 서비스: 응답 없음
@@ -217,8 +217,8 @@ error-invalid-pick-number = 선택 번호가 유효하지 않습니다
 
 error-wire-responder-exited = 페어링 응답자가 교환이 완료되기 전에 종료되었습니다
 error-expected-input = 선택 입력 메시지를 예상했습니다
-msg-pair-cancelled = 페어링 요청이 취소되었습니다
-msg-pair-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
+msg-link-cancelled = 페어링 요청이 취소되었습니다
+msg-link-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
 
 error-peer-rejected = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
 error-dial-failed = 연결에 실패했습니다: { $detail }

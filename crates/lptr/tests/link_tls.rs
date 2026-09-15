@@ -1,8 +1,8 @@
-//! Command-line tests of the pairing on the TLS channel.
+//! Command-line tests of the link on the TLS channel.
 //!
-//! Every case starts two real services and drives the pairing through the
-//! real binaries. The shared driver of `common::pairing` runs the flow: the
-//! requester sends `pair request`, the target answers with `access allow`,
+//! Every case starts two real services and drives the link through the
+//! real binaries. The shared driver of `common::link` runs the flow: the
+//! requester sends `control request`, the target answers with `grant allow`,
 //! and one side picks a card.
 //!
 //! The symbols themselves have their own unit tests. `lptr-trust` holds
@@ -13,14 +13,14 @@
 //! two trust files keep.
 //!
 //! The local cases need a DNS-SD daemon, so they carry the `ignore` mark of
-//! the other live pairing cases. The overlay case needs the headscale
+//! the other live link cases. The overlay case needs the headscale
 //! fixture of the test host.
 
 mod common;
 
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_tailnet};
-use common::link::{Pick, drive_pairing, emoji_body, self_device_id};
+use common::link::{Pick, drive_link, emoji_body, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use sha2::{Digest, Sha256};
@@ -28,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
 
-/// How long the discovery of both services needs before a pairing.
+/// How long the discovery of both services needs before a link.
 const DISCOVERY_WAIT: Duration = Duration::from_secs(4);
 
 /// How long a session needs to close after `point remove`.
@@ -53,7 +53,7 @@ fn trust_file(data_dir: &Path) -> Option<serde_json::Value> {
 }
 
 /// Return how many peers the trust file of one service holds.
-fn paired_count(data_dir: &Path) -> usize {
+fn linked_count(data_dir: &Path) -> usize {
     match trust_file(data_dir) {
         Some(value) => value["peers"].as_array().map(Vec::len).unwrap_or(0),
         None => 0,
@@ -80,7 +80,7 @@ fn assert_trust_pins(data_dir: &Path, peer_data_dir: &Path) {
     let peers = value["peers"]
         .as_array()
         .expect("the trust file must hold a peer list");
-    assert_eq!(peers.len(), 1, "the pairing must write one record");
+    assert_eq!(peers.len(), 1, "the link must write one record");
 
     let identity = std::fs::read_to_string(peer_data_dir.join("identity").join("identity.toml"))
         .expect("the identity file of the peer must exist");
@@ -118,10 +118,10 @@ fn two_services(tmp_a: &TempDir, tmp_b: &TempDir) -> (ServiceProcess, ServicePro
 }
 
 // ---------------------------------------------------------------------------
-// The full pairing
+// The full link
 // ---------------------------------------------------------------------------
 
-/// Two services pair on the local network with matching symbols.
+/// Two services link on the local network with matching symbols.
 ///
 /// The requester shows three symbols. The target shows three cards, and one
 /// of them carries those symbols. The user picks that card, and both trust
@@ -135,22 +135,22 @@ fn two_services(tmp_a: &TempDir, tmp_b: &TempDir) -> (ServiceProcess, ServicePro
 /// matches, and the driver ends the case.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn full_pairing() {
+fn full_link() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
     let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
 
     let id_b = self_device_id(tmp_b.path());
-    let run = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
+    let run = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
 
     assert!(
         run.request.success(),
-        "the requester must complete the pairing: {}",
+        "the requester must complete the link: {}",
         run.request.stderr_text()
     );
     assert!(
         run.allow.success(),
-        "the target must complete the pairing: {}",
+        "the target must complete the link: {}",
         run.allow.stderr_text()
     );
     assert_eq!(
@@ -182,7 +182,7 @@ fn full_pairing() {
 /// the closed gate and reports the refusal.
 ///
 /// Falsification: compare the pick with any card index in the responder of
-/// `lptr-trust/src/wire.rs`. The first round then pairs and the case goes
+/// `lptr-trust/src/wire.rs`. The first round then links and the case goes
 /// RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
@@ -194,10 +194,10 @@ fn wrong_card_aborts() {
     let id_a = self_device_id(tmp_a.path());
     let id_b = self_device_id(tmp_b.path());
     for round in 1..=3 {
-        let run = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::Wrong);
+        let run = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::Wrong);
         assert!(
             run.allow.exited_with_failure(),
-            "round {round}: the wrong card must abort the pairing on the target: {}",
+            "round {round}: the wrong card must abort the link on the target: {}",
             run.allow.end_text()
         );
         assert!(
@@ -207,21 +207,21 @@ fn wrong_card_aborts() {
         );
         assert!(
             run.request.exited_with_failure(),
-            "round {round}: the wrong card must abort the pairing on the requester: {}",
+            "round {round}: the wrong card must abort the link on the requester: {}",
             run.request.end_text()
         );
         assert!(
-            run.request.stderr_text().contains("pairing failed"),
-            "round {round}: the requester must report the failed pairing: {}",
+            run.request.stderr_text().contains("link failed"),
+            "round {round}: the requester must report the failed link: {}",
             run.request.stderr_text()
         );
         assert_eq!(
-            paired_count(tmp_a.path()),
+            linked_count(tmp_a.path()),
             0,
             "round {round}: the requester must hold no record"
         );
         assert_eq!(
-            paired_count(tmp_b.path()),
+            linked_count(tmp_b.path()),
             0,
             "round {round}: the target must hold no record"
         );
@@ -248,10 +248,10 @@ fn wrong_card_aborts() {
     // A request of the target itself meets the cooldown message.
     let own = lptr_cmd(tmp_b.path())
         .env("LC_ALL", "C")
-        .args(["pair", "request", &id_a])
+        .args(["control", "request", &id_a])
         .timeout(COMMAND_BOUND)
         .output()
-        .expect("pair request must run");
+        .expect("control request must run");
     let own_stderr = String::from_utf8_lossy(&own.stderr).into_owned();
     assert!(
         !own.status.success(),
@@ -266,10 +266,10 @@ fn wrong_card_aborts() {
     // meets the refusal of the listener.
     let again = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")
-        .args(["pair", "request", &id_b])
+        .args(["control", "request", &id_b])
         .timeout(COMMAND_BOUND)
         .output()
-        .expect("pair request must run");
+        .expect("control request must run");
     let again_stderr = String::from_utf8_lossy(&again.stderr).into_owned();
     assert!(
         !again.status.success(),
@@ -281,7 +281,7 @@ fn wrong_card_aborts() {
     );
 }
 
-/// A pairing without a pick aborts at the verification window.
+/// A link without a pick aborts at the verification window.
 ///
 /// The target never sends a card number. The service of the target ends the
 /// verification at its window, and the requester aborts. The requester must
@@ -297,12 +297,12 @@ fn wrong_card_aborts() {
 /// build of the command line can shorten it.
 ///
 /// Falsification: the abort has two sources, so it needs two mutations.
-/// Multiply the pick timeout of the access handler in
+/// Multiply the pick timeout of the grant handler in
 /// `lptr-daemon/src/ipc_server.rs` by 1000. Then give the verification wait
 /// of the requester in `lptr-trust/src/wire.rs` an hour on both of its
 /// bounds. No end then reaches the requester. The observed failure is:
 /// `the requester must abort without a pick: the command still ran after
-/// 45s`. The mutation of the access handler alone leaves the case green:
+/// 45s`. The mutation of the grant handler alone leaves the case green:
 /// the requester ends on its own read bound.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
@@ -312,7 +312,7 @@ fn verify_timeout_aborts() {
     let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
 
     let id_b = self_device_id(tmp_b.path());
-    let run = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::None);
+    let run = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::None);
 
     assert!(
         run.request.exited_with_failure(),
@@ -321,12 +321,12 @@ fn verify_timeout_aborts() {
         run.request.stdout_text()
     );
     assert_eq!(
-        paired_count(tmp_a.path()),
+        linked_count(tmp_a.path()),
         0,
         "the requester must hold no record"
     );
     assert_eq!(
-        paired_count(tmp_b.path()),
+        linked_count(tmp_b.path()),
         0,
         "the target must hold no record"
     );
@@ -336,12 +336,12 @@ fn verify_timeout_aborts() {
 // The recovery after a removal
 // ---------------------------------------------------------------------------
 
-/// A removed peer is refused, and a new pairing brings it back.
+/// A removed peer is refused, and a new link brings it back.
 ///
 /// The target removes the peer, so its key leaves the trust store. The next
 /// linked dial of that peer meets the listener refusal. The message sends
-/// the user to `point remove` and to a new `pair request`, and that path
-/// pairs the two Devices again.
+/// the user to `point remove` and to a new `control request`, and that path
+/// links the two Devices again.
 ///
 /// Falsification: drop the recovery sentence from the `error-peer-rejected`
 /// message of the English catalog. The hint assertion then goes RED.
@@ -355,10 +355,10 @@ fn remove_then_refused() {
     let id_a = self_device_id(tmp_a.path());
     let id_b = self_device_id(tmp_b.path());
 
-    let first = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
+    let first = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
     assert!(
         first.request.success() && first.allow.success(),
-        "the first pairing must complete: {} {}",
+        "the first link must complete: {} {}",
         first.request.stderr_text(),
         first.allow.stderr_text()
     );
@@ -376,7 +376,7 @@ fn remove_then_refused() {
         String::from_utf8_lossy(&removed.stderr)
     );
     assert_eq!(
-        paired_count(tmp_b.path()),
+        linked_count(tmp_b.path()),
         0,
         "the removal must empty the trust file of the target"
     );
@@ -400,11 +400,11 @@ fn remove_then_refused() {
         "the message must name the refusal: {stderr}"
     );
     assert!(
-        stderr.contains("lptr point remove") && stderr.contains("lptr pair request"),
+        stderr.contains("lptr point remove") && stderr.contains("lptr control request"),
         "the message must hold the recovery hint: {stderr}"
     );
 
-    // The user follows the hint: remove the peer, then pair again.
+    // The user follows the hint: remove the peer, then link again.
     let remove_back = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")
         .args(["point", "remove", &id_b])
@@ -417,7 +417,7 @@ fn remove_then_refused() {
         String::from_utf8_lossy(&remove_back.stderr)
     );
 
-    let second = drive_pairing(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
+    let second = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
     assert!(
         second.requests_view.contains(&second.request_id),
         "the request view of the target must hold the new request: {}",
@@ -430,7 +430,7 @@ fn remove_then_refused() {
     );
     assert!(
         second.request.success() && second.allow.success(),
-        "the new pairing must complete: {} {}",
+        "the new link must complete: {} {}",
         second.request.stderr_text(),
         second.allow.stderr_text()
     );
@@ -442,13 +442,13 @@ fn remove_then_refused() {
 // The overlay path
 // ---------------------------------------------------------------------------
 
-/// A pairing over the tailnet learns the peer key from the handshake.
+/// A link over the tailnet learns the peer key from the handshake.
 ///
 /// The requester names an overlay candidate, not a Device ID. The dial
 /// therefore runs the learn policy, and the peer identity comes from the key
 /// of the handshake. The trust record then pins that key.
 ///
-/// The local discovery of both services is off, so the pairing can only use
+/// The local discovery of both services is off, so the link can only use
 /// the overlay path.
 ///
 /// Falsification: refuse every key in the `Learn` arm of `verify_server_cert`
@@ -456,13 +456,13 @@ fn remove_then_refused() {
 #[cfg(feature = "net-tailscale")]
 #[test]
 #[ignore = "requires the headscale fixture; included in the VM acceptance run"]
-fn overlay_pairing_learn() {
+fn overlay_link_learn() {
     let fixture = HeadscaleFixture::start();
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
 
     // An invalid bus address keeps the local discovery of both services
-    // away from the pairing. The overlay path is then the only one.
+    // away from the link. The overlay path is then the only one.
     let bus = format!("unix:path=/nonexistent-{}", std::process::id());
     let _service_a = ServiceProcess::builder(tmp_a.path())
         .env("DBUS_SYSTEM_BUS_ADDRESS", &bus)
@@ -479,7 +479,7 @@ fn overlay_pairing_learn() {
         &fixture.key2,
     );
 
-    let run = drive_pairing(
+    let run = drive_link(
         tmp_a.path(),
         tmp_b.path(),
         "node-b",

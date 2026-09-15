@@ -55,13 +55,13 @@ header-latency = LATENZA
 msg-no-paths = nessun percorso
 
 # -- IPC errors --
-error-not-paired = il punto di destinazione non è abbinato. Eseguire prima `lptr pair request <point>`.
+error-no-link = il punto di destinazione non è abbinato. Eseguire prima `lptr pair request <point>`.
 error-prefix-empty = l'argomento del punto è vuoto
 error-prefix-too-long = l'argomento del punto è troppo lungo ({ $len } caratteri, massimo { $max })
 error-prefix-too-short = il prefisso del punto è troppo corto ({ $len } caratteri, minimo { $min })
 error-prefix-not-base32 = l'argomento del punto contiene caratteri esterni all'alfabeto base32
 error-already-pending = una richiesta di abbinamento è già in sospeso
-error-already-paired = la destinazione è già abbinata
+error-link-exists = la destinazione è già abbinata
 error-cooldown-active = periodo di attesa attivo: mancano { $remaining } secondi al prossimo tentativo
 error-request-not-found = richiesta non trovata: { $id }
 error-wrong-state = la richiesta { $id } è nello stato { $state }, previsto { $expected }
@@ -87,15 +87,15 @@ msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATO
 header-last-seen = ULTIMO ACCESSO
-msg-no-paired-points = nessun punto abbinato
-msg-no-access-requests = nessuna richiesta in sospeso
+msg-no-control-links = nessun punto abbinato
+msg-no-grant-requests = nessuna richiesta in sospeso
 status-online = online
 status-offline = offline
-msg-pair-complete = abbinato con { $peer }
-msg-pair-failed = abbinamento non riuscito: { $detail }
+msg-link-complete = abbinato con { $peer }
+msg-link-failed = abbinamento non riuscito: { $detail }
 msg-point-removed = punto rimosso
 msg-pick-prompt = Scegliere 1, 2 o 3:
-msg-pair-denied-or-failed = la destinazione ha rifiutato o la verifica non è riuscita
+msg-link-denied-or-failed = la destinazione ha rifiutato o la verifica non è riuscita
 msg-handshake-rejections-one = 1 handshake rifiutato nell'ultimo secondo
 msg-handshake-rejections = { $count } handshake rifiutati nell'ultimo secondo
 error-ping-connection-failed = connessione al peer non riuscita
@@ -202,7 +202,7 @@ emoji-63 = puntina
 
 # -- Status screen --
 status-service-line = servizio: { $state } (v{ $version }, tempo di attività { $uptime }s)
-status-peers-line = peer: { $paired } abbinati, { $online } online
+status-links-line = peer: { $linked } abbinati, { $online } online
 status-discovery-line = rilevamento: annuncio { $adv }
 service-status-stopped = servizio: arrestato. Avviare con: lptr service run
 service-status-not-responding = servizio: non risponde
@@ -222,8 +222,8 @@ error-invalid-pick-number = numero di scelta non valido
 
 error-wire-responder-exited = il risponditore di abbinamento è uscito prima che lo scambio si completasse
 error-expected-input = previsto un messaggio di input di scelta
-msg-pair-cancelled = la richiesta di abbinamento è stata annullata
-msg-pair-cancelled-by-requester = il richiedente ha annullato la richiesta di abbinamento
+msg-link-cancelled = la richiesta di abbinamento è stata annullata
+msg-link-cancelled-by-requester = il richiedente ha annullato la richiesta di abbinamento
 
 error-peer-rejected = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr pair request`.
 error-dial-failed = connessione non riuscita: { $detail }

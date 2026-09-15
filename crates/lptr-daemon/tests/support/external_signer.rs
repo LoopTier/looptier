@@ -24,7 +24,7 @@ const KEY_FILE: &str = "external-signer.key";
 
 /// A P-256 signer with its own key store.
 pub struct ExternalSigner {
-    /// The key pair of the crypto provider.
+    /// The key of the crypto provider.
     key_pair: EcdsaKeyPair,
     /// The public key as SubjectPublicKeyInfo DER.
     public_key: SpkiDer,

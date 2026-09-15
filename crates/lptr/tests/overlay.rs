@@ -6,9 +6,9 @@
 //! joined state with IPs and that `point discover --network` lists the
 //! other node.
 //!
-//! `overlay_pair_and_ping` pairs two services through the overlay with
-//! `pair request --network`, runs the card verification, and then pings
-//! the paired device over the established channel.
+//! `overlay_link_and_ping` links two services through the overlay with
+//! `control request --network`, runs the card verification, and then pings
+//! the linked device over the established channel.
 
 mod common;
 
@@ -19,7 +19,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
 
-/// The budget of the pre-pair wait, in seconds.
+/// The budget of the pre-link wait, in seconds.
 #[cfg(target_os = "macos")]
 const LOCAL_WAIT_BUDGET_SECS: u64 = 30;
 
@@ -166,10 +166,10 @@ fn overlay_discover_and_show() {
 }
 
 /// Two services on one tailnet: list the overlay candidates with
-/// `point discover --network`, pair via `pair request --network`,
-/// complete the card verification, then ping the paired device.
+/// `point discover --network`, link via `control request --network`,
+/// complete the card verification, then ping the linked device.
 #[test]
-fn pair_ping_fixture_tailnet() {
+fn link_ping_fixture_tailnet() {
     let hs = HeadscaleFixture::start();
 
     let tmp_a = tempfile::TempDir::new().unwrap();
@@ -299,22 +299,22 @@ fn pair_ping_fixture_tailnet() {
     #[cfg(target_os = "macos")]
     wait_for_local_candidate(&_svc_a, &short_device_id(&short_b));
 
-    // Start A's pair request with --network in the background.
-    // The accepted CLI form is `pair request --network <name> <peer>`;
+    // Start A's control request with --network in the background.
+    // The accepted CLI form is `control request --network <name> <peer>`;
     // the positional is the overlay peer candidate (hostname or address).
-    let (mut pair_child, pair_rx, pair_err_rx) =
-        spawn_pair_request_network(tmp_a.path(), "node-b", "ts-a");
+    let (mut request_child, request_rx, request_err_rx) =
+        spawn_control_request_network(tmp_a.path(), "node-b", "ts-a");
 
-    // Poll access requests on B until the inbound request appears.
+    // Poll grant requests on B until the inbound request appears.
     let mut req_id = String::new();
     let poll_end = std::time::Instant::now() + Duration::from_secs(30);
     while std::time::Instant::now() < poll_end {
         std::thread::sleep(Duration::from_secs(2));
         let reqs_out = lptr_cmd(tmp_b.path())
-            .args(["access", "requests"])
+            .args(["grant", "requests"])
             .timeout(Duration::from_secs(10))
             .output()
-            .expect("access requests");
+            .expect("grant requests");
         let text = String::from_utf8_lossy(&reqs_out.stdout);
         if let Some(id) = text
             .lines()
@@ -331,28 +331,28 @@ fn pair_ping_fixture_tailnet() {
         }
     }
     if req_id.is_empty() {
-        // Collect diagnostics from the pair request process.
-        let mut pair_err_lines = Vec::new();
-        while let Ok(l) = pair_err_rx.try_recv() {
-            pair_err_lines.push(l);
+        // Collect diagnostics from the control request process.
+        let mut request_err_lines = Vec::new();
+        while let Ok(l) = request_err_rx.try_recv() {
+            request_err_lines.push(l);
         }
-        let exit_status = pair_child.try_wait().ok().flatten();
+        let exit_status = request_child.try_wait().ok().flatten();
         panic!(
             "must find a request ID within 30 s; \
-             pair request stderr={pair_err_lines:?} exit={exit_status:?}"
+             control request stderr={request_err_lines:?} exit={exit_status:?}"
         );
     }
 
-    // Spawn B's `access allow` with stdin and stdout piped.
+    // Spawn B's `grant allow` with stdin and stdout piped.
     let mut allow_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_b.path())
         .env("LC_ALL", "C")
-        .args(["access", "allow", &req_id])
+        .args(["grant", "allow", &req_id])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn access allow");
+        .expect("spawn grant allow");
 
     let allow_stdout = allow_child.stdout.take().expect("allow stdout");
     let (allow_tx, allow_rx) = mpsc::channel();
@@ -368,7 +368,7 @@ fn pair_ping_fixture_tailnet() {
         }
     });
 
-    // Read B's card lines from access allow stdout.
+    // Read B's card lines from grant allow stdout.
     let mut cards: Vec<String> = Vec::new();
     let card_deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < card_deadline {
@@ -387,14 +387,14 @@ fn pair_ping_fixture_tailnet() {
     }
     assert_eq!(cards.len(), 3, "must read exactly 3 card lines from B");
 
-    // Read A's pair request stdout. The overlay path prints a
+    // Read A's control request stdout. The overlay path prints a
     // `peer: <id>` line before the emoji triple. Capture both.
     let mut peer_id_line = String::new();
     let triple_line = {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let mut found = String::new();
         while std::time::Instant::now() < deadline {
-            match pair_rx.recv_timeout(Duration::from_millis(500)) {
+            match request_rx.recv_timeout(Duration::from_millis(500)) {
                 Ok(l) if l.starts_with("peer:") => {
                     peer_id_line = l;
                     continue;
@@ -412,12 +412,12 @@ fn pair_ping_fixture_tailnet() {
     };
     assert!(
         !triple_line.is_empty(),
-        "must read the triple line from A's pair request stdout"
+        "must read the triple line from A's control request stdout"
     );
     // The overlay path must show the learned Device ID before the triple.
     assert!(
         !peer_id_line.is_empty(),
-        "must read the peer: line from A's pair request stdout"
+        "must read the peer: line from A's control request stdout"
     );
 
     // Match the triple against the three cards.
@@ -440,24 +440,24 @@ fn pair_ping_fixture_tailnet() {
         )
     });
 
-    // Write the correct pick to B's access allow stdin.
+    // Write the correct pick to B's grant allow stdin.
     if let Some(ref mut stdin) = allow_child.stdin {
         writeln!(stdin, "{pick}").expect("write pick to stdin");
     }
     drop(allow_child.stdin.take());
 
     // Wait for both processes to finish.
-    let allow_out = allow_child.wait_with_output().expect("wait access allow");
+    let allow_out = allow_child.wait_with_output().expect("wait grant allow");
     let allow_stderr = String::from_utf8_lossy(&allow_out.stderr);
-    let pair_status = pair_child.wait().expect("wait pair request");
+    let request_status = request_child.wait().expect("wait control request");
 
     assert!(
         allow_out.status.success(),
-        "access allow must succeed; stderr=[{allow_stderr}]"
+        "grant allow must succeed; stderr=[{allow_stderr}]"
     );
     assert!(
-        pair_status.success(),
-        "pair request must succeed; exit={pair_status}"
+        request_status.success(),
+        "control request must succeed; exit={request_status}"
     );
 
     // Verify both trust stores hold the peer.
@@ -470,8 +470,8 @@ fn pair_ping_fixture_tailnet() {
         .expect("status A");
     let sa = String::from_utf8_lossy(&status_a.stdout);
     assert!(
-        sa.contains("\"paired\":1") || sa.contains("\"paired\": 1"),
-        "A must show paired 1; got: {sa}"
+        sa.contains("\"linked\":1") || sa.contains("\"linked\": 1"),
+        "A must show linked 1; got: {sa}"
     );
 
     let status_b = lptr_cmd(tmp_b.path())
@@ -481,11 +481,11 @@ fn pair_ping_fixture_tailnet() {
         .expect("status B");
     let sb = String::from_utf8_lossy(&status_b.stdout);
     assert!(
-        sb.contains("\"paired\":1") || sb.contains("\"paired\": 1"),
-        "B must show paired 1; got: {sb}"
+        sb.contains("\"linked\":1") || sb.contains("\"linked\": 1"),
+        "B must show linked 1; got: {sb}"
     );
 
-    // Ping B from A over the paired channel. Run in the background so
+    // Ping B from A over the linked channel. Run in the background so
     // the session stays alive while we query `point paths` on both.
     let ping_child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_a.path())
@@ -529,9 +529,9 @@ fn pair_ping_fixture_tailnet() {
     // DBUS_SYSTEM_BUS_ADDRESS silences Avahi, not Bonjour. On Linux
     // local discovery stops, so the overlay path is the only path. On
     // macOS local discovery stays alive, and the preferred Local
-    // candidate wins. The wait before the pair step makes that winner
+    // candidate wins. The wait before the link step makes that winner
     // deterministic: A holds B's Local candidate before the dial.
-    // Overlay discovery, pairing, and ping run the same way on both
+    // Overlay discovery, link, and ping run the same way on both
     // platforms.
     // Falsification: remove the active-marker logic in the paths
     // handler -> the * disappears and the assertion fails.
@@ -696,8 +696,8 @@ fn extract_emoji_body(line: &str) -> String {
     s.trim().to_string()
 }
 
-/// Spawn `lptr pair request` with `--network` and piped stdout/stderr readers.
-fn spawn_pair_request_network(
+/// Spawn `lptr control request` with `--network` and piped stdout/stderr readers.
+fn spawn_control_request_network(
     data_dir: &std::path::Path,
     target: &str,
     network: &str,
@@ -705,13 +705,13 @@ fn spawn_pair_request_network(
     let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", data_dir)
         .env("LC_ALL", "C")
-        .args(["pair", "request", target, "--network", network])
+        .args(["control", "request", target, "--network", network])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn pair request with --network");
-    let stdout = child.stdout.take().expect("pair request stdout");
-    let stderr = child.stderr.take().expect("pair request stderr");
+        .expect("spawn control request with --network");
+    let stdout = child.stdout.take().expect("control request stdout");
+    let stderr = child.stderr.take().expect("control request stderr");
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);

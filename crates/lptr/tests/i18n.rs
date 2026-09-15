@@ -215,7 +215,8 @@ fn en_catalog_keys() -> std::collections::BTreeSet<String> {
 /// in the crates directory. A key literal is a double-quoted string that
 /// matches the `error-*` / `msg-*` / `label-*` / `status-*` / `warn-*` /
 /// `header-*` / `bool-*` / `service-*` / `emoji-*` / `capabilities-*` /
-/// `residency-*` pattern used by the project's Fluent catalog.
+/// `residency-*` / `link-*` / `kind-*` / `usage-*` pattern used by the
+/// project's Fluent catalog.
 fn source_key_references() -> std::collections::HashSet<String> {
     use std::collections::HashSet;
 
@@ -235,6 +236,9 @@ fn source_key_references() -> std::collections::HashSet<String> {
         "capabilities-",
         "emoji-",
         "residency-",
+        "link-",
+        "kind-",
+        "usage-",
     ];
 
     fn walk_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {

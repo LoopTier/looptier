@@ -1,6 +1,6 @@
 //! Address hint store (`paths.json`).
 //!
-//! Per paired Device, per profile, the last working overlay address and
+//! Per linked Device, per profile, the last working overlay address and
 //! port with a timestamp. Hints are routing data, not trust data. They
 //! never enter `trust.json`. The file is mode 0600.
 
