@@ -562,8 +562,8 @@ async fn handle_control_request_flow(
     // applies per direction, so only a record with the control-link
     // marker stops the command. A record of the other direction runs the
     // full flow. The overlay path sends a hostname or address in
-    // pp.point, not a Device ID prefix, so the precheck applies only to
-    // the LAN form.
+    // pp.point, and not a Device ID prefix. The precheck therefore
+    // applies only to the LAN form.
     if pp.network.is_none() {
         let link_exists = {
             daemon
