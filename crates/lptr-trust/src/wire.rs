@@ -188,8 +188,8 @@ pub enum LinkMsg {
 
 /// The deny reason of a record that already holds the marker.
 ///
-/// The responder sends it instead of a request when its own record for
-/// the dialer already holds the marker that the flow writes.
+/// The responder sends it instead of a request. It sends it when its
+/// own record for the dialer holds the marker that the flow writes.
 pub const DENY_REASON_LINK_EXISTS: &str = "link_exists";
 
 impl LinkMsg {

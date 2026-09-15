@@ -558,9 +558,12 @@ async fn handle_control_request_flow(
         }
     };
 
-    // Check if the target is already linked. The overlay path sends a
-    // hostname or address in pp.point, not a Device ID prefix, so the
-    // precheck applies only to the LAN form.
+    // Check whether this Point already controls the target. The stop
+    // applies per direction, so only a record with the control-link
+    // marker stops the command. A record of the other direction runs the
+    // full flow. The overlay path sends a hostname or address in
+    // pp.point, not a Device ID prefix, so the precheck applies only to
+    // the LAN form.
     if pp.network.is_none() {
         let link_exists = {
             daemon
@@ -568,9 +571,9 @@ async fn handle_control_request_flow(
                 .lock()
                 .ok()
                 .map(|ts| {
-                    let known: Vec<lptr_identity::DeviceId> =
-                        ts.peers().map(|p| p.device_id.clone()).collect();
-                    lptr_identity::DeviceId::resolve_prefix(&pp.point, &known).is_ok()
+                    let controlled: Vec<lptr_identity::DeviceId> =
+                        ts.control_links().map(|p| p.device_id.clone()).collect();
+                    lptr_identity::DeviceId::resolve_prefix(&pp.point, &controlled).is_ok()
                 })
                 .unwrap_or(false)
         };

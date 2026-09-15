@@ -5,7 +5,7 @@
 //! manager holds at most one outbound and one inbound request at a time.
 
 use crate::sanitize;
-use crate::store::{self, ControlGrant, FailureCounter, PeerRecord, TrustStore};
+use crate::store::{self, FailureCounter, PeerRecord, TrustStore};
 use crate::verify;
 use lptr_identity::DeviceId;
 use lptr_secure::HandshakeOutcome;
@@ -234,21 +234,22 @@ impl LinkManager {
 
     /// Create an outbound link request.
     ///
-    /// Checks: not already linked, no outbound pending, peer binding via
-    /// the handshake outcome.
+    /// Checks: the local record holds no marker of this flow, no outbound
+    /// pending, peer binding via the handshake outcome.
     pub fn create_outbound(
         &mut self,
         peer: &DeviceId,
         outcome: HandshakeOutcome,
         kind: LinkKind,
     ) -> Result<String, crate::TrustError> {
-        // Check if already linked. Fail closed on a poisoned lock.
+        // The stop applies per direction. Only the marker that this
+        // flow writes stops the flow. Fail closed on a poisoned lock.
         {
             let ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
                 context: "lock trust store".to_string(),
                 source: std::io::Error::other("poisoned"),
             })?;
-            if ts.get(peer).is_some() {
+            if holds_flow_marker(ts.get(peer), Direction::Outbound, kind) {
                 return Err(crate::TrustError::LinkExists);
             }
         }
@@ -307,6 +308,10 @@ impl LinkManager {
 
     /// Register an inbound link request (after the handshake on the
     /// target side).
+    ///
+    /// A record that already holds the marker of this flow answers
+    /// [`crate::TrustError::LinkExists`]. The caller then denies the
+    /// request with that reason and writes nothing.
     pub fn create_inbound(
         &mut self,
         peer: &DeviceId,
@@ -314,13 +319,14 @@ impl LinkManager {
         claimed_name: &str,
         kind: LinkKind,
     ) -> Result<String, crate::TrustError> {
-        // Check if already linked. Fail closed on a poisoned lock.
+        // The stop applies per direction. Only the marker that this
+        // flow writes stops the flow. Fail closed on a poisoned lock.
         {
             let ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
                 context: "lock trust store".to_string(),
                 source: std::io::Error::other("poisoned"),
             })?;
-            if ts.get(peer).is_some() {
+            if holds_flow_marker(ts.get(peer), Direction::Inbound, kind) {
                 return Err(crate::TrustError::LinkExists);
             }
         }
@@ -543,11 +549,14 @@ impl LinkManager {
         }
     }
 
-    /// Complete the link: write the trust record of this side.
+    /// Complete the link: write the marker of this side.
     ///
-    /// Called after a successful pick. The record pins the public key of the
-    /// peer and the Device ID that the key derives. The inbound (target) side
-    /// also records the control grant.
+    /// Called after a successful pick. A new record pins the public key
+    /// of the peer and the Device ID that the key derives. A record of
+    /// the other direction gains the marker and keeps its Device ID,
+    /// key, name, and link time. The controlled side writes the grant of
+    /// the peer, and the controlling side writes the control-link
+    /// marker.
     pub fn complete_link(
         &mut self,
         request_id: &str,
@@ -580,43 +589,23 @@ impl LinkManager {
             .clone();
         let peer_name = req.claimed_name.clone();
         let now = store::now_unix();
-
-        // Determine the marker of this side. The target (inbound) side
-        // records the controller (outbound peer) as the grant holder. The
-        // requester (outbound) side records that it controls the peer.
-        let control_grant = if direction == Direction::Inbound {
-            Some(ControlGrant {
-                controller_id: peer_id.clone(),
-                granted_at: now,
-                capabilities: Vec::new(),
-            })
-        } else {
-            None
-        };
-        let control_link = if direction == Direction::Outbound {
-            Some(store::ControlLink { since: now })
-        } else {
-            None
-        };
-
-        let record = PeerRecord {
-            device_id: peer_id.clone(),
-            public_key_spki: peer_key,
-            display_name: peer_name,
-            linked_at: now,
-            last_seen: now,
-            control_grant,
-            control_link,
-        };
+        let grants_control = grants_control(direction, req.kind);
 
         // Write the trust record to disk first. Set state to Linked only
         // on success so the in-memory state does not advance past the disk.
+        //
+        // The write adds the marker of this side. A record of the other
+        // direction keeps its Device ID, key, name, and link time.
         {
             let mut ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
                 context: "lock trust store".to_string(),
                 source: std::io::Error::other("poisoned"),
             })?;
-            ts.insert(record)?;
+            if grants_control {
+                ts.add_grant(&peer_id, &peer_key, &peer_name, now)?;
+            } else {
+                ts.add_link(&peer_id, &peer_key, &peer_name, now)?;
+            }
         }
 
         // The store write succeeded. Set the state.
@@ -904,6 +893,34 @@ impl std::fmt::Debug for LinkManager {
             .field("outbound", &self.outbound)
             .field("inbound", &self.inbound)
             .finish_non_exhaustive()
+    }
+}
+
+/// Return true when this side of the flow writes the grant of the peer.
+///
+/// The controlled side writes the grant. The dialer of a control flow
+/// asks for control, so the responder is the controlled side. The dialer
+/// of a grant flow offers control of itself, so the dialer is the
+/// controlled side.
+fn grants_control(direction: Direction, kind: LinkKind) -> bool {
+    match kind {
+        LinkKind::Control => direction == Direction::Inbound,
+        LinkKind::Grant => direction == Direction::Outbound,
+    }
+}
+
+/// Return true when the record holds the marker that this side writes.
+///
+/// The stop of a flow applies per direction. A record with the marker of
+/// the other direction only runs the full flow.
+fn holds_flow_marker(record: Option<&PeerRecord>, direction: Direction, kind: LinkKind) -> bool {
+    let Some(record) = record else {
+        return false;
+    };
+    if grants_control(direction, kind) {
+        record.control_grant.is_some()
+    } else {
+        record.control_link.is_some()
     }
 }
 

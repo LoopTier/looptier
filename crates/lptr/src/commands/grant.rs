@@ -6,11 +6,12 @@ use lptr_ipc::{GrantAllowResult, GrantRequestsList};
 
 /// Print the list of inbound link requests as a table.
 ///
-/// Columns: ID (the request ID), POINT (the peer short ID), NAME, KIND,
-/// and REMAINING (the seconds left in the pending window). The KIND
-/// value is `control` when the peer asks for control of this Point, and
-/// `grant` when the peer offers control of itself. All labels and both
-/// kind values come from the message catalog.
+/// The columns are ID, POINT, NAME, KIND, and REMAINING. ID holds the
+/// request ID, and POINT holds the short ID of the peer. REMAINING holds
+/// the seconds left in the pending window. The KIND value is `control`
+/// when the peer asks for control of this Point. It is `grant` when the
+/// peer offers control of itself. All labels and both kind values come
+/// from the message catalog.
 pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     if list.requests.is_empty() {
         println!("{}", cat.msg_no_grant_requests());
