@@ -737,18 +737,46 @@ async fn refusal_logs_one_line_without_body() {
         "the line must carry the short ID only: {line}"
     );
 
-    // The body of the request reaches no line of the log.
-    let hex: String = open_frame.iter().map(|b| format!("{b:02x}")).collect();
-    let bytes = sink.bytes();
+    // No form of the request reaches the log. The scan reads the whole
+    // frame and the CBOR body of it. Each one goes in the raw, the
+    // hexadecimal, the debug, and the text form.
+    let body = &open_frame[lptr_proto::INNER_HEADER_LEN..];
     assert!(
-        !log.contains(&hex),
-        "the log must hold no frame of the request"
+        !body.is_empty(),
+        "the open message must carry a body: {open_frame:?}"
     );
-    assert!(
-        !bytes
-            .windows(open_frame.len())
-            .any(|window| window == open_frame.as_slice()),
-        "the log must hold no raw frame of the request"
+    let bytes = sink.bytes();
+    for (name, part) in [("frame", open_frame.as_slice()), ("body", body)] {
+        assert!(
+            !bytes.windows(part.len()).any(|window| window == part),
+            "the log must hold no raw {name} of the request"
+        );
+        let hex: String = part.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert!(
+            !log.contains(&hex),
+            "the log must hold no hexadecimal {name} of the request"
+        );
+        assert!(
+            !log.contains(&format!("{part:?}")),
+            "the log must hold no debug {name} of the request"
+        );
+        let text = String::from_utf8_lossy(part).into_owned();
+        assert!(
+            !log.contains(&text),
+            "the log must hold no text {name} of the request"
+        );
+    }
+    // The purpose reaches the line once, as the field of the refusal.
+    // A second copy would come from the body.
+    assert_eq!(
+        line.matches("terminal").count(),
+        1,
+        "the purpose must reach the line once: {line}"
+    );
+    assert_eq!(
+        line.matches("purpose").count(),
+        1,
+        "the field name must reach the line once: {line}"
     );
 }
 
