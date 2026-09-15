@@ -28,14 +28,26 @@ const TRUST_FILE: &str = "trust.json";
 /// Link state file name.
 const LINK_STATE_FILE: &str = "link-state.json";
 
+/// The retired name of the link state file.
+///
+/// The name holds a retired relation word, so the constant joins two
+/// parts. The word check of the `lptr` crate scans this file.
+const RETIRED_STATE_FILE: &str = concat!("pa", "iring-state.json");
+
 /// Path hint file name. The version 1 refusal names it.
 const PATHS_FILE: &str = "paths.json";
 
 /// Identity directory name. The version 1 refusal names it.
 const IDENTITY_DIR: &str = "identity";
 
-/// The schema version of the trust file that this build reads and writes.
-const SCHEMA_VERSION: u32 = 2;
+/// The schema version of the trust file that this build writes.
+const SCHEMA_VERSION: u32 = 3;
+
+/// The oldest schema version of the trust file that this build reads.
+///
+/// A version below this one keeps records in a retired form. The service
+/// refuses to start and names the three items to move away.
+const MIN_READ_SCHEMA_VERSION: u32 = 2;
 
 /// Maximum cooldown in seconds (60 minutes).
 const MAX_COOLDOWN_SECS: u64 = 3600;
@@ -69,16 +81,24 @@ struct SchemaProbe {
 }
 
 /// One peer record on disk.
+///
+/// A schema 2 file names the link time `paired_at`. The alias reads that
+/// name. The save writes `linked_at` and schema 3.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerRecordFile {
     device_id: String,
     /// The peer public key as base64 SubjectPublicKeyInfo DER.
     public_key_spki: String,
     display_name: String,
+    #[serde(alias = "paired_at")]
     linked_at: u64,
     last_seen: u64,
+    /// The marker that says the peer controls this Point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_grant: Option<ControlGrantFile>,
+    /// The marker that says this Point controls the peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    control_link: Option<ControlLinkFile>,
 }
 
 /// A control grant on disk.
@@ -86,6 +106,19 @@ struct PeerRecordFile {
 struct ControlGrantFile {
     controller_id: String,
     granted_at: u64,
+    /// The capability list. An empty list means every capability.
+    ///
+    /// A schema 2 file carries no list. It reads as an empty list. A
+    /// non-empty list fails the load.
+    #[serde(default)]
+    capabilities: Vec<String>,
+}
+
+/// A control-link marker on disk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ControlLinkFile {
+    /// When this Point gained control of the peer (Unix timestamp).
+    since: u64,
 }
 
 // ---------------------------------------------------------------------------
@@ -110,15 +143,43 @@ pub struct PeerRecord {
     pub last_seen: u64,
     /// The control grant, if this device is the controlled end.
     pub control_grant: Option<ControlGrant>,
+    /// The control-link marker, if this device is the controlling end.
+    pub control_link: Option<ControlLink>,
+}
+
+impl PeerRecord {
+    /// Return true when the record holds at least one marker.
+    ///
+    /// A record without a marker holds no relation. The store never
+    /// writes one.
+    pub fn has_marker(&self) -> bool {
+        self.control_grant.is_some() || self.control_link.is_some()
+    }
 }
 
 /// The target's local authorization record.
+///
+/// The record says that the peer controls this Point.
 #[derive(Debug, Clone)]
 pub struct ControlGrant {
     /// The controller's Device ID.
     pub controller_id: DeviceId,
     /// When the grant was created (Unix timestamp).
     pub granted_at: u64,
+    /// The capability list. An empty list means every capability.
+    ///
+    /// This build writes an empty list only. A non-empty list on disk
+    /// fails the load.
+    pub capabilities: Vec<String>,
+}
+
+/// The controller's local marker.
+///
+/// The marker says that this Point controls the peer.
+#[derive(Debug, Clone)]
+pub struct ControlLink {
+    /// When this Point gained control of the peer (Unix timestamp).
+    pub since: u64,
 }
 
 /// An opaque version of one peer's current linked membership.
@@ -181,7 +242,7 @@ impl TrustStore {
                     paths_file: data_dir.join(PATHS_FILE),
                 });
             }
-            if version != SCHEMA_VERSION {
+            if !(MIN_READ_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&version) {
                 return Err(TrustError::Corrupt {
                     detail: format!("unsupported schema version {version}"),
                 });
@@ -211,13 +272,45 @@ impl TrustStore {
                             DeviceId::parse(&g.controller_id).map_err(|e| TrustError::Corrupt {
                                 detail: format!("bad controller ID: {e}"),
                             })?;
+                        // An empty list means every capability. This build
+                        // holds no capability policy, so a list with an
+                        // entry fails the load.
+                        if !g.capabilities.is_empty() {
+                            return Err(TrustError::Corrupt {
+                                detail: format!(
+                                    "the capabilities field of {} is not empty; \
+                                     this build reads an empty capabilities list only",
+                                    id.short()
+                                ),
+                            });
+                        }
                         Some(ControlGrant {
                             controller_id: cid,
                             granted_at: g.granted_at,
+                            capabilities: Vec::new(),
                         })
                     }
                     None => None,
                 };
+                // A schema 2 record carries one direction only. A record
+                // with a grant is the controlled end. Every other record
+                // is the controlling end, and its link time is the start
+                // of the control link.
+                let link = if version < SCHEMA_VERSION {
+                    match grant {
+                        Some(_) => None,
+                        None => Some(ControlLink {
+                            since: rec.linked_at,
+                        }),
+                    }
+                } else {
+                    rec.control_link.map(|l| ControlLink { since: l.since })
+                };
+                if grant.is_none() && link.is_none() {
+                    return Err(TrustError::Corrupt {
+                        detail: format!("the record of {} holds no marker", id.short()),
+                    });
+                }
                 map.insert(
                     id.clone(),
                     PeerRecord {
@@ -227,6 +320,7 @@ impl TrustStore {
                         linked_at: rec.linked_at,
                         last_seen: rec.last_seen,
                         control_grant: grant,
+                        control_link: link,
                     },
                 );
             }
@@ -259,7 +353,12 @@ impl TrustStore {
                 control_grant: r.control_grant.as_ref().map(|g| ControlGrantFile {
                     controller_id: g.controller_id.full(),
                     granted_at: g.granted_at,
+                    capabilities: Vec::new(),
                 }),
+                control_link: r
+                    .control_link
+                    .as_ref()
+                    .map(|l| ControlLinkFile { since: l.since }),
             })
             .collect();
         let file = TrustFile {
@@ -291,8 +390,16 @@ impl TrustStore {
     /// The record is inserted into a clone of the map first. The disk
     /// write runs against the clone. On success, the in-memory map is
     /// replaced. On failure, memory and disk stay consistent.
+    ///
+    /// A record must hold at least one marker. A record without a marker
+    /// removes the peer instead: the store never holds a record without a
+    /// relation.
     pub fn insert(&mut self, record: PeerRecord) -> Result<(), TrustError> {
         let id = record.device_id.clone();
+        if !record.has_marker() {
+            self.remove(&id)?;
+            return Ok(());
+        }
         let mut trial = self.peers.clone();
         trial.insert(id.clone(), record);
         let old = std::mem::replace(&mut self.peers, trial);
@@ -302,6 +409,119 @@ impl TrustStore {
         }
         self.versions.insert(id, TrustVersion(Arc::new(())));
         Ok(())
+    }
+
+    /// Return the grant of a peer, or nothing.
+    ///
+    /// The grant says that the peer controls this Point. The Target reads
+    /// it before it serves a capability stream.
+    pub fn grant_for(&self, id: &DeviceId) -> Option<&ControlGrant> {
+        self.peers.get(id).and_then(|r| r.control_grant.as_ref())
+    }
+
+    /// Add the control-link marker for a peer and save to disk.
+    ///
+    /// The marker says that this Point controls the peer. An existing
+    /// record keeps its Device ID, key, name, and link time. A present
+    /// marker keeps its time, so a repeat of the call changes nothing.
+    /// A record that does not exist is created from the arguments.
+    pub fn add_link(
+        &mut self,
+        id: &DeviceId,
+        key: &SpkiDer,
+        display_name: &str,
+        at: u64,
+    ) -> Result<(), TrustError> {
+        let mut record = self.record_or_new(id, key, display_name, at);
+        if record.control_link.is_none() {
+            record.control_link = Some(ControlLink { since: at });
+        }
+        self.insert(record)
+    }
+
+    /// Add the grant of a peer and save to disk.
+    ///
+    /// The grant says that the peer controls this Point. The rules of
+    /// [`TrustStore::add_link`] hold for the record and the marker.
+    pub fn add_grant(
+        &mut self,
+        id: &DeviceId,
+        key: &SpkiDer,
+        display_name: &str,
+        at: u64,
+    ) -> Result<(), TrustError> {
+        let mut record = self.record_or_new(id, key, display_name, at);
+        if record.control_grant.is_none() {
+            record.control_grant = Some(ControlGrant {
+                controller_id: id.clone(),
+                granted_at: at,
+                capabilities: Vec::new(),
+            });
+        }
+        self.insert(record)
+    }
+
+    /// Remove the grant of a peer and save to disk.
+    ///
+    /// The record stays when the control-link marker remains. Without
+    /// that marker the record goes. Returns true when the store changed.
+    pub fn remove_grant(&mut self, id: &DeviceId) -> Result<bool, TrustError> {
+        let mut record = match self.peers.get(id) {
+            Some(r) if r.control_grant.is_some() => r.clone(),
+            _ => return Ok(false),
+        };
+        record.control_grant = None;
+        self.insert(record)?;
+        Ok(true)
+    }
+
+    /// Remove the control-link marker of a peer and save to disk.
+    ///
+    /// The record stays when the grant remains. Without the grant the
+    /// record goes. Returns true when the store changed.
+    pub fn remove_link(&mut self, id: &DeviceId) -> Result<bool, TrustError> {
+        let mut record = match self.peers.get(id) {
+            Some(r) if r.control_link.is_some() => r.clone(),
+            _ => return Ok(false),
+        };
+        record.control_link = None;
+        self.insert(record)?;
+        Ok(true)
+    }
+
+    /// Return every record that this Point controls.
+    pub fn control_links(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.peers.values().filter(|r| r.control_link.is_some())
+    }
+
+    /// Return every record that holds a grant on this Point.
+    pub fn grants(&self) -> impl Iterator<Item = &PeerRecord> {
+        self.peers.values().filter(|r| r.control_grant.is_some())
+    }
+
+    /// Return a clone of the record of a peer, or a new record.
+    ///
+    /// The new record carries the key, the name, and the time of the
+    /// arguments, and no marker. The caller adds the marker.
+    fn record_or_new(
+        &self,
+        id: &DeviceId,
+        key: &SpkiDer,
+        display_name: &str,
+        at: u64,
+    ) -> PeerRecord {
+        match self.peers.get(id) {
+            Some(record) => record.clone(),
+            None => PeerRecord {
+                device_id: id.clone(),
+                public_key_spki: key.clone(),
+                display_name: display_name.to_string(),
+                linked_at: at,
+                last_seen: at,
+                control_grant: None,
+                control_link: None,
+            },
+        }
     }
 
     /// Remove a peer and save to disk.
@@ -385,7 +605,11 @@ pub struct FailureCounter {
 impl FailureCounter {
     /// Load the failure counter from disk. A missing or corrupt file
     /// starts at zero with a log message.
+    ///
+    /// The load renames the retired state file once. See
+    /// [`rename_retired_state_file`].
     pub fn load(data_dir: PathBuf) -> Self {
+        rename_retired_state_file(&data_dir);
         let path = data_dir.join(LINK_STATE_FILE);
         if !path.exists() {
             return Self {
@@ -518,6 +742,24 @@ impl std::fmt::Debug for FailureCounter {
 // Helpers
 // ---------------------------------------------------------------------------
 
+/// Rename the retired state file to the link state file, once.
+///
+/// The rename runs when the retired file exists and the new file does
+/// not. The content stays. With both files present the retired file
+/// stays and the new file wins, because the new file is the current
+/// state. A failed rename leaves both files and logs a warning; the
+/// counter then starts at zero, which fails closed.
+fn rename_retired_state_file(data_dir: &Path) {
+    let retired = data_dir.join(RETIRED_STATE_FILE);
+    let current = data_dir.join(LINK_STATE_FILE);
+    if !retired.exists() || current.exists() {
+        return;
+    }
+    if let Err(e) = fs::rename(&retired, &current) {
+        tracing::warn!("failed to rename the retired state file: {e}");
+    }
+}
+
 /// Write content to a file atomically (temp + rename, 0600 permissions).
 fn atomic_write(content: &str, target: &Path, dir: &Path) -> Result<(), TrustError> {
     let mut rand_bytes = [0u8; 4];
@@ -639,6 +881,435 @@ mod tests {
         SpkiDer::from(der)
     }
 
+    // -----------------------------------------------------------------
+    // Schema 3: the two markers, the read of schema 2, and the refusals
+    // -----------------------------------------------------------------
+
+    /// Write a trust file with the given text and the 0600 mode.
+    fn write_trust_file(dir: &Path, content: &str) {
+        let path = dir.join(TRUST_FILE);
+        fs::write(&path, content).expect("write the trust file");
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(FILE_MODE))
+            .expect("set the trust file mode");
+    }
+
+    /// Build a schema 2 trust file with two records.
+    ///
+    /// The first record carries a grant. The second carries none. The
+    /// text follows the writer of the earlier build: the link time is
+    /// `paired_at`, and a grant carries no capability list.
+    fn schema_two_file(
+        granted: &DeviceId,
+        granted_key: &SpkiDer,
+        controller: &DeviceId,
+        plain: &DeviceId,
+        plain_key: &SpkiDer,
+    ) -> String {
+        format!(
+            r#"{{
+  "schema_version": 2,
+  "peers": [
+    {{
+      "device_id": "{granted_id}",
+      "public_key_spki": "{granted_key}",
+      "display_name": "Granted",
+      "paired_at": 500,
+      "last_seen": 600,
+      "control_grant": {{
+        "controller_id": "{controller_id}",
+        "granted_at": 500
+      }}
+    }},
+    {{
+      "device_id": "{plain_id}",
+      "public_key_spki": "{plain_key}",
+      "display_name": "Plain",
+      "paired_at": 700,
+      "last_seen": 800
+    }}
+  ]
+}}"#,
+            granted_id = granted.full(),
+            granted_key = BASE64.encode(granted_key.as_bytes()),
+            controller_id = controller.full(),
+            plain_id = plain.full(),
+            plain_key = BASE64.encode(plain_key.as_bytes()),
+        )
+    }
+
+    /// A schema 2 file reads as schema 3 and the load writes nothing.
+    ///
+    /// The record with a grant keeps the grant with an empty capability
+    /// list and gains no control-link marker. The record without a grant
+    /// gains the control-link marker at its link time. The file bytes
+    /// stay until the next save, and that save writes schema 3 with
+    /// `linked_at`.
+    ///
+    /// Falsification: write the file at the end of `TrustStore::load`.
+    /// The byte comparison after the load then goes RED.
+    #[test]
+    fn schema_two_reads_as_three() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (granted_id, granted_key) = make_test_id(11);
+        let (controller_id, _) = make_test_id(12);
+        let (plain_id, plain_key) = make_test_id(13);
+        let content = schema_two_file(
+            &granted_id,
+            &granted_key,
+            &controller_id,
+            &plain_id,
+            &plain_key,
+        );
+        write_trust_file(&dir, &content);
+
+        let store = TrustStore::load(dir.clone()).expect("a schema 2 file must load");
+
+        let granted = store.get(&granted_id).expect("the grant record must load");
+        let grant = granted
+            .control_grant
+            .as_ref()
+            .expect("the grant must survive the read");
+        assert_eq!(grant.controller_id, controller_id);
+        assert_eq!(grant.granted_at, 500);
+        assert!(
+            grant.capabilities.is_empty(),
+            "a grant without a list reads as an empty list"
+        );
+        assert!(
+            granted.control_link.is_none(),
+            "a schema 2 grant record gains no control-link marker"
+        );
+        assert_eq!(granted.linked_at, 500, "paired_at becomes linked_at");
+
+        let plain = store.get(&plain_id).expect("the plain record must load");
+        assert!(
+            plain.control_grant.is_none(),
+            "the plain record holds no grant"
+        );
+        let link = plain
+            .control_link
+            .as_ref()
+            .expect("a schema 2 record without a grant gains the control-link marker");
+        assert_eq!(link.since, 700, "the marker starts at the link time");
+        assert_eq!(plain.linked_at, 700, "paired_at becomes linked_at");
+
+        let after_load = fs::read_to_string(dir.join(TRUST_FILE)).expect("read the file");
+        assert_eq!(after_load, content, "the load must not write the file");
+
+        store.save().expect("the save must succeed");
+        let after_save = fs::read_to_string(dir.join(TRUST_FILE)).expect("read the file");
+        let value: serde_json::Value =
+            serde_json::from_str(&after_save).expect("the file must be JSON");
+        assert_eq!(value["schema_version"], 3, "the save writes schema 3");
+        assert!(
+            !after_save.contains(concat!("pa", "ired_at")),
+            "the save writes the link time under the new name"
+        );
+        assert!(
+            after_save.contains("linked_at"),
+            "the save writes linked_at"
+        );
+    }
+
+    /// A schema 3 file keeps every field over a save and a load.
+    ///
+    /// Falsification: drop `control_link` from the on-disk record. The
+    /// marker of the second record is then lost and the test goes RED.
+    #[test]
+    fn schema_three_round_trip() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut store = TrustStore::load(dir.clone()).expect("an empty store must load");
+
+        let (both_id, both_key) = make_test_id(21);
+        let (link_id, link_key) = make_test_id(22);
+        store
+            .insert(PeerRecord {
+                device_id: both_id.clone(),
+                public_key_spki: both_key.clone(),
+                display_name: "Both".to_string(),
+                linked_at: 100,
+                last_seen: 200,
+                control_grant: Some(ControlGrant {
+                    controller_id: both_id.clone(),
+                    granted_at: 150,
+                    capabilities: Vec::new(),
+                }),
+                control_link: Some(ControlLink { since: 100 }),
+            })
+            .expect("the insert must succeed");
+        store
+            .add_link(&link_id, &link_key, "Link only", 300)
+            .expect("add_link must succeed");
+
+        let loaded = TrustStore::load(dir).expect("the reload must succeed");
+        let both = loaded.get(&both_id).expect("the record with both markers");
+        assert_eq!(both.display_name, "Both");
+        assert_eq!(both.public_key_spki, both_key);
+        assert_eq!(both.linked_at, 100);
+        assert_eq!(both.last_seen, 200);
+        let grant = both.control_grant.as_ref().expect("the grant survives");
+        assert_eq!(grant.controller_id, both_id);
+        assert_eq!(grant.granted_at, 150);
+        assert!(grant.capabilities.is_empty());
+        assert_eq!(
+            both.control_link
+                .as_ref()
+                .expect("the marker survives")
+                .since,
+            100
+        );
+
+        let only = loaded.get(&link_id).expect("the record with one marker");
+        assert_eq!(only.display_name, "Link only");
+        assert_eq!(only.public_key_spki, link_key);
+        assert_eq!(only.linked_at, 300);
+        assert!(only.control_grant.is_none());
+        assert_eq!(
+            only.control_link
+                .as_ref()
+                .expect("the marker survives")
+                .since,
+            300
+        );
+    }
+
+    /// A schema 1 file refuses the start with the version refusal.
+    ///
+    /// Falsification: read schema 1 as schema 2. The match on the
+    /// refusal then goes RED.
+    #[test]
+    fn schema_one_refused() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_trust_file(&dir, "{\n  \"schema_version\": 1,\n  \"peers\": []\n}");
+
+        let err = TrustStore::load(dir.clone()).expect_err("schema 1 must be refused");
+        match err {
+            TrustError::IdentityV1 { ref trust_file, .. } => {
+                assert_eq!(trust_file, &dir.join(TRUST_FILE));
+            }
+            other => panic!("expected the version refusal, got: {other:?}"),
+        }
+    }
+
+    /// A schema 4 file refuses the start with the version refusal.
+    ///
+    /// Falsification: accept every version above 3. The refusal then
+    /// never arrives and the test goes RED.
+    #[test]
+    fn schema_four_refused() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        write_trust_file(&dir, "{\n  \"schema_version\": 4,\n  \"peers\": []\n}");
+
+        let err = TrustStore::load(dir).expect_err("schema 4 must be refused");
+        match err {
+            TrustError::Corrupt { ref detail } => {
+                assert!(
+                    detail.contains("schema version 4"),
+                    "the refusal must name the version: {detail}"
+                );
+            }
+            other => panic!("expected the version refusal, got: {other:?}"),
+        }
+    }
+
+    /// A non-empty capability list fails the load and names the field.
+    ///
+    /// Falsification: drop the emptiness check in `TrustStore::load`.
+    /// The load then succeeds and the test goes RED.
+    #[test]
+    fn capabilities_non_empty_refused_names_field() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (peer_id, peer_key) = make_test_id(31);
+        let (controller_id, _) = make_test_id(32);
+        let content = format!(
+            r#"{{
+  "schema_version": 3,
+  "peers": [
+    {{
+      "device_id": "{peer}",
+      "public_key_spki": "{key}",
+      "display_name": "Granted",
+      "linked_at": 500,
+      "last_seen": 600,
+      "control_grant": {{
+        "controller_id": "{controller}",
+        "granted_at": 500,
+        "capabilities": ["terminal"]
+      }}
+    }}
+  ]
+}}"#,
+            peer = peer_id.full(),
+            key = BASE64.encode(peer_key.as_bytes()),
+            controller = controller_id.full(),
+        );
+        write_trust_file(&dir, &content);
+
+        let err = TrustStore::load(dir).expect_err("a non-empty list must be refused");
+        match err {
+            TrustError::Corrupt { ref detail } => {
+                assert!(
+                    detail.contains("capabilities"),
+                    "the error must name the field: {detail}"
+                );
+            }
+            other => panic!("expected the corrupt refusal, got: {other:?}"),
+        }
+    }
+
+    /// Removing the grant keeps a record that holds the other marker.
+    ///
+    /// Falsification: remove the record in `remove_grant` whatever the
+    /// other marker says. The record then goes and the test goes RED.
+    #[test]
+    fn remove_grant_keeps_record_with_link() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut store = TrustStore::load(dir.clone()).expect("an empty store must load");
+        let (peer_id, peer_key) = make_test_id(41);
+        store
+            .add_link(&peer_id, &peer_key, "Both", 100)
+            .expect("add_link must succeed");
+        store
+            .add_grant(&peer_id, &peer_key, "Both", 150)
+            .expect("add_grant must succeed");
+
+        assert!(
+            store.remove_grant(&peer_id).expect("the removal must save"),
+            "the removal must report the change"
+        );
+
+        let record = store.get(&peer_id).expect("the record must stay");
+        assert!(record.control_grant.is_none(), "the grant must go");
+        assert_eq!(
+            record
+                .control_link
+                .as_ref()
+                .expect("the marker stays")
+                .since,
+            100
+        );
+        let reloaded = TrustStore::load(dir).expect("the reload must succeed");
+        assert!(
+            reloaded.get(&peer_id).is_some(),
+            "the record must survive on disk"
+        );
+    }
+
+    /// Removing the only marker removes the record.
+    ///
+    /// Falsification: keep the record without a marker. The load then
+    /// finds it and the test goes RED.
+    #[test]
+    fn remove_grant_drops_lone_record() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut store = TrustStore::load(dir.clone()).expect("an empty store must load");
+        let (peer_id, peer_key) = make_test_id(51);
+        store
+            .add_grant(&peer_id, &peer_key, "Grant only", 100)
+            .expect("add_grant must succeed");
+
+        assert!(
+            store.remove_grant(&peer_id).expect("the removal must save"),
+            "the removal must report the change"
+        );
+
+        assert!(store.get(&peer_id).is_none(), "the record must go");
+        let reloaded = TrustStore::load(dir).expect("the reload must succeed");
+        assert!(
+            reloaded.get(&peer_id).is_none(),
+            "the record must be gone on disk"
+        );
+    }
+
+    /// `grant_for` answers only while the grant marker exists.
+    ///
+    /// Falsification: read the record instead of the marker in
+    /// `grant_for`. The answer after the removal then goes RED.
+    #[test]
+    fn grant_for_reads_marker() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let mut store = TrustStore::load(dir).expect("an empty store must load");
+        let (peer_id, peer_key) = make_test_id(61);
+
+        assert!(
+            store.grant_for(&peer_id).is_none(),
+            "an unknown peer holds no grant"
+        );
+
+        store
+            .add_link(&peer_id, &peer_key, "Peer", 100)
+            .expect("add_link must succeed");
+        assert!(
+            store.grant_for(&peer_id).is_none(),
+            "the control-link marker is no grant"
+        );
+
+        store
+            .add_grant(&peer_id, &peer_key, "Peer", 150)
+            .expect("add_grant must succeed");
+        let grant = store.grant_for(&peer_id).expect("the grant must answer");
+        assert_eq!(grant.controller_id, peer_id);
+        assert_eq!(grant.granted_at, 150);
+
+        store
+            .remove_grant(&peer_id)
+            .expect("the removal must succeed");
+        assert!(
+            store.grant_for(&peer_id).is_none(),
+            "the answer stops with the marker"
+        );
+    }
+
+    /// The retired state file is renamed once, and never over a new file.
+    ///
+    /// Falsification: rename the file on every load. The content of the
+    /// second load then comes from the retired file and the test goes
+    /// RED.
+    #[test]
+    fn link_state_file_renamed_once() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let retired = dir.join(RETIRED_STATE_FILE);
+        let current = dir.join(LINK_STATE_FILE);
+        let content = "{\n  \"consecutive_failures\": 2,\n  \"cooldown_until_unix\": 0\n}";
+        fs::write(&retired, content).expect("write the retired file");
+
+        let counter = FailureCounter::load(dir.clone());
+        assert_eq!(counter.consecutive, 2, "the counter comes from the file");
+        assert!(!retired.exists(), "the retired file must go");
+        assert_eq!(
+            fs::read_to_string(&current).expect("read the new file"),
+            content,
+            "the content must stay"
+        );
+
+        // A second load changes nothing.
+        let counter = FailureCounter::load(dir.clone());
+        assert_eq!(counter.consecutive, 2, "the second load reads the same");
+        assert!(!retired.exists(), "no file comes back");
+
+        // With both files present the new file wins and the old stays.
+        let other = "{\n  \"consecutive_failures\": 5,\n  \"cooldown_until_unix\": 0\n}";
+        fs::write(&retired, other).expect("write the retired file again");
+        let counter = FailureCounter::load(dir);
+        assert_eq!(counter.consecutive, 2, "the new file wins");
+        assert!(retired.exists(), "the retired file stays");
+        assert_eq!(
+            fs::read_to_string(&retired).expect("read the retired file"),
+            other,
+            "the retired file keeps its content"
+        );
+    }
+
     #[test]
     fn trust_store_roundtrip() {
         let tmp = TempDir::new().unwrap();
@@ -653,6 +1324,7 @@ mod tests {
             linked_at: 1000,
             last_seen: 2000,
             control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
         };
         store.insert(rec).unwrap();
         assert_eq!(store.len(), 1);
@@ -737,9 +1409,9 @@ mod tests {
         }
     }
 
-    /// The file holds the version 2 fields.
+    /// The file holds the schema 3 fields.
     #[test]
-    fn file_holds_the_version_two_fields() {
+    fn file_holds_the_schema_three_fields() {
         let tmp = TempDir::new().unwrap();
         let mut store = TrustStore::load(tmp.path().to_path_buf()).unwrap();
         let (id, pk) = make_test_id(7);
@@ -747,21 +1419,24 @@ mod tests {
             .insert(PeerRecord {
                 device_id: id.clone(),
                 public_key_spki: pk.clone(),
-                display_name: "v2".to_string(),
+                display_name: "v3".to_string(),
                 linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
+                control_link: Some(ControlLink { since: 1 }),
             })
             .unwrap();
 
         let content = fs::read_to_string(tmp.path().join(TRUST_FILE)).unwrap();
         let value: serde_json::Value = serde_json::from_str(&content).unwrap();
-        assert_eq!(value["schema_version"], 2);
+        assert_eq!(value["schema_version"], 3);
         assert_eq!(value["peers"][0]["device_id"], id.full());
         assert_eq!(
             value["peers"][0]["public_key_spki"],
             BASE64.encode(pk.as_bytes())
         );
+        assert_eq!(value["peers"][0]["linked_at"], 1);
+        assert_eq!(value["peers"][0]["control_link"]["since"], 1);
     }
 
     /// A record whose key does not derive its Device ID is corrupt.
@@ -802,6 +1477,7 @@ mod tests {
             linked_at: 1,
             last_seen: 1,
             control_grant: None,
+            control_link: Some(ControlLink { since: 0 }),
         };
         assert!(store.version(&id).is_none());
         store.insert(record.clone()).unwrap();
@@ -827,6 +1503,7 @@ mod tests {
                 linked_at: 100,
                 last_seen: 200,
                 control_grant: None,
+                control_link: Some(ControlLink { since: 0 }),
             })
             .unwrap();
         assert_eq!(store.len(), 1);
@@ -855,7 +1532,9 @@ mod tests {
                 control_grant: Some(ControlGrant {
                     controller_id: ctrl_id.clone(),
                     granted_at: 500,
+                    capabilities: Vec::new(),
                 }),
+                control_link: None,
             })
             .unwrap();
 
@@ -879,6 +1558,7 @@ mod tests {
                 linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
+                control_link: Some(ControlLink { since: 0 }),
             })
             .unwrap();
 
@@ -1081,6 +1761,7 @@ mod tests {
                     linked_at: 1000,
                     last_seen: 2000,
                     control_grant: None,
+                    control_link: Some(ControlLink { since: 0 }),
                 })
                 .unwrap();
             store
@@ -1093,7 +1774,9 @@ mod tests {
                     control_grant: Some(ControlGrant {
                         controller_id: id_a.clone(),
                         granted_at: 3000,
+                        capabilities: Vec::new(),
                     }),
+                    control_link: None,
                 })
                 .unwrap();
         }

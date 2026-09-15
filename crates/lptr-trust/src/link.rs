@@ -512,13 +512,20 @@ impl LinkManager {
         let peer_name = req.claimed_name.clone();
         let now = store::now_unix();
 
-        // Determine the control grant. The target (inbound) side records
-        // the controller (outbound peer) as the grant holder.
+        // Determine the marker of this side. The target (inbound) side
+        // records the controller (outbound peer) as the grant holder. The
+        // requester (outbound) side records that it controls the peer.
         let control_grant = if direction == Direction::Inbound {
             Some(ControlGrant {
                 controller_id: peer_id.clone(),
                 granted_at: now,
+                capabilities: Vec::new(),
             })
+        } else {
+            None
+        };
+        let control_link = if direction == Direction::Outbound {
+            Some(store::ControlLink { since: now })
         } else {
             None
         };
@@ -530,6 +537,7 @@ impl LinkManager {
             linked_at: now,
             last_seen: now,
             control_grant,
+            control_link,
         };
 
         // Write the trust record to disk first. Set state to Linked only

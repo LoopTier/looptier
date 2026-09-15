@@ -2765,6 +2765,7 @@ mod tests {
                 linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1 }),
             };
             ts.insert(record).unwrap();
         }

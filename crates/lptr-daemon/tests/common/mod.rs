@@ -51,6 +51,7 @@ impl Party {
             linked_at: 1000,
             last_seen: 1000,
             control_grant: None,
+            control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
         }
     }
 }
