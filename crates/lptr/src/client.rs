@@ -65,35 +65,69 @@ pub const LINK_STREAM_READ_TIMEOUT_SECS: u64 = 180;
 /// provider. The Service sends the wire name of that capability.
 pub const CAPABILITY_ARG: &str = "capability";
 
-/// The catalog key that renders one refusal code.
+/// One refusal of a capability request.
 ///
 /// The Target answers a capability stream with a stable code. The
-/// Service carries that code to the CLI. Another code gives nothing:
-/// the caller then keeps its own error.
-pub fn refusal_catalog_key(code: &str) -> Option<&'static str> {
-    match code {
-        ERR_NO_GRANT => Some("error-no-grant"),
-        ERR_NO_PROVIDER => Some("error-no-provider"),
-        _ => None,
-    }
+/// Service carries the code and the asked capability to the CLI. The
+/// provider refusal names the capability, so the value holds it. The
+/// type carries a capability of the six, so no refusal can render a
+/// line without one.
+///
+/// The capability commands of a later feature build this value. This
+/// feature holds the type and its test only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// The peer holds no grant on the Target.
+    NoGrant,
+    /// The Target serves the capability with no provider.
+    NoProvider {
+        /// The capability that the command asked for.
+        capability: lptr_daemon::Capability,
+    },
 }
 
-/// Build the client error of one refused capability stream.
-///
-/// The CLI prints the catalog line of the code and exits with
-/// [`lptr_ipc::EXIT_CODE_ERROR`], like every other client error. The
-/// `no_provider` line names the capability, so the caller gives the
-/// wire name of it. A code outside the two gives nothing.
-///
-/// The capability commands of a later feature call this function. This
-/// feature holds the map and its test only.
-pub fn refusal_error(code: &str, capability: Option<&str>) -> Option<ClientError> {
-    let key = refusal_catalog_key(code)?;
-    let mut args = std::collections::BTreeMap::new();
-    if let Some(capability) = capability {
-        args.insert(CAPABILITY_ARG.to_string(), capability.to_string());
+impl Refusal {
+    /// Read one refusal of the Target.
+    ///
+    /// `code` comes from the answer of the Target. `capability` is the
+    /// capability that the command asked for. The caller always knows
+    /// it, because it opened that stream. A code outside the two gives
+    /// nothing: the caller then keeps its own error.
+    pub fn from_code(code: &str, capability: lptr_daemon::Capability) -> Option<Self> {
+        match code {
+            ERR_NO_GRANT => Some(Refusal::NoGrant),
+            ERR_NO_PROVIDER => Some(Refusal::NoProvider { capability }),
+            _ => None,
+        }
     }
-    Some(ClientError::IpcError(IpcError::with_args(code, key, args)))
+
+    /// The stable code of this refusal.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Refusal::NoGrant => ERR_NO_GRANT,
+            Refusal::NoProvider { .. } => ERR_NO_PROVIDER,
+        }
+    }
+
+    /// The catalog key that renders this refusal.
+    pub fn catalog_key(&self) -> &'static str {
+        match self {
+            Refusal::NoGrant => "error-no-grant",
+            Refusal::NoProvider { .. } => "error-no-provider",
+        }
+    }
+
+    /// The client error that the CLI prints.
+    ///
+    /// The CLI prints the catalog line and exits with
+    /// [`lptr_ipc::EXIT_CODE_ERROR`], like every other client error.
+    pub fn client_error(&self) -> ClientError {
+        let mut args = std::collections::BTreeMap::new();
+        if let Refusal::NoProvider { capability } = self {
+            args.insert(CAPABILITY_ARG.to_string(), capability.as_wire().to_string());
+        }
+        ClientError::IpcError(IpcError::with_args(self.code(), self.catalog_key(), args))
+    }
 }
 
 /// Errors from the IPC client.
@@ -374,50 +408,82 @@ mod tests {
     ///
     /// The Target refuses a capability stream with a stable code. The
     /// CLI prints the line of that code and exits with code 1. The
-    /// `no_provider` line names the capability.
+    /// provider line names the capability and never the grant. The
+    /// type carries a capability of the six, so no provider refusal
+    /// can render a line without a capability.
     ///
-    /// Falsification: map `no_provider` to the `no_grant` key. The
+    /// Falsification: give the provider refusal the grant key. The
     /// capability then leaves the line and the test goes RED.
     #[test]
     fn refusal_codes_reach_their_catalog_lines() {
         let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
 
-        let no_grant = refusal_error(ERR_NO_GRANT, None).expect("the code must map");
-        let ClientError::IpcError(error) = &no_grant else {
-            panic!("the refusal must be an IPC error: {no_grant:?}");
+        let no_grant = Refusal::from_code(ERR_NO_GRANT, lptr_daemon::Capability::Terminal)
+            .expect("the code must map");
+        assert_eq!(
+            no_grant,
+            Refusal::NoGrant,
+            "the grant refusal names no capability"
+        );
+        assert_eq!(no_grant.code(), ERR_NO_GRANT, "the code stays stable");
+        assert_eq!(
+            no_grant.catalog_key(),
+            "error-no-grant",
+            "the key names the line"
+        );
+        let error = no_grant.client_error();
+        let ClientError::IpcError(body) = &error else {
+            panic!("the refusal must be an IPC error: {error:?}");
         };
-        assert_eq!(error.code, ERR_NO_GRANT, "the code stays stable");
-        assert_eq!(error.key, "error-no-grant", "the key names the line");
-        let line = cat.render_client_error(&no_grant);
+        assert!(
+            body.args.is_empty(),
+            "the grant line takes no argument: {:?}",
+            body.args
+        );
+        let line = cat.render_client_error(&error);
         assert!(
             line.contains("no grant"),
             "the line must name the missing grant: {line}"
         );
 
-        let no_provider =
-            refusal_error(ERR_NO_PROVIDER, Some("terminal")).expect("the code must map");
-        let ClientError::IpcError(error) = &no_provider else {
-            panic!("the refusal must be an IPC error: {no_provider:?}");
-        };
-        assert_eq!(error.code, ERR_NO_PROVIDER, "the code stays stable");
-        assert_eq!(error.key, "error-no-provider", "the key names the line");
-        assert_eq!(
-            error.args.get(CAPABILITY_ARG).map(String::as_str),
-            Some("terminal"),
-            "the line takes the capability"
-        );
-        let line = cat.render_client_error(&no_provider);
-        assert!(
-            line.contains("terminal"),
-            "the line must name the capability: {line}"
-        );
-        assert!(
-            !line.contains('{'),
-            "the line must hold no open placeholder: {line}"
-        );
+        // Every capability renders its own name, and the line never
+        // names the grant.
+        for capability in lptr_daemon::Capability::ALL {
+            let refusal =
+                Refusal::from_code(ERR_NO_PROVIDER, capability).expect("the code must map");
+            assert_eq!(refusal, Refusal::NoProvider { capability });
+            assert_eq!(refusal.code(), ERR_NO_PROVIDER, "the code stays stable");
+            assert_eq!(
+                refusal.catalog_key(),
+                "error-no-provider",
+                "the key names the line"
+            );
+            let error = refusal.client_error();
+            let ClientError::IpcError(body) = &error else {
+                panic!("the refusal must be an IPC error: {error:?}");
+            };
+            assert_eq!(
+                body.args.get(CAPABILITY_ARG).map(String::as_str),
+                Some(capability.as_wire()),
+                "the line takes the asked capability"
+            );
+            let line = cat.render_client_error(&error);
+            assert!(
+                line.contains(capability.as_wire()),
+                "the line must name the capability: {line}"
+            );
+            assert!(
+                !line.contains("grant"),
+                "the provider line must not name the grant: {line}"
+            );
+            assert!(
+                !line.contains('{'),
+                "the line must hold no open placeholder: {line}"
+            );
+        }
 
         assert!(
-            refusal_error("dial_failed", None).is_none(),
+            Refusal::from_code("dial_failed", lptr_daemon::Capability::Terminal).is_none(),
             "another code keeps its own error"
         );
         assert_eq!(

@@ -2501,13 +2501,14 @@ where
 ///
 /// The line carries the short ID of the peer, the stream purpose, and
 /// the code. It carries no part of the request. A refused purpose that
-/// reaches this call is one of the names of the table.
+/// reaches this call is one of the names of the table. The reason text
+/// is the one of the listener log interface.
 pub fn log_stream_refusal(peer: &DeviceId, purpose: &str, code: &str) {
     tracing::debug!(
         peer = %peer.short(),
         purpose = %bounded_purpose(purpose),
         code = %code,
-        "stream refused"
+        "link refused"
     );
 }
 

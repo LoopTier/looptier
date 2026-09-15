@@ -718,7 +718,7 @@ async fn refusal_logs_one_line_without_body() {
     let log = sink.text();
     let refusals: Vec<&str> = log
         .lines()
-        .filter(|line| line.contains("stream refused"))
+        .filter(|line| line.contains("link refused"))
         .collect();
     assert_eq!(refusals.len(), 1, "one refusal writes one line: {log}");
     let line = refusals[0];
