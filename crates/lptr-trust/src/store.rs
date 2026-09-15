@@ -995,6 +995,22 @@ mod tests {
         assert_eq!(link.since, 700, "the marker starts at the link time");
         assert_eq!(plain.linked_at, 700, "paired_at becomes linked_at");
 
+        // The grant of a schema 2 file works after the read.
+        assert!(
+            store.grant_for(&granted_id).is_some(),
+            "the grant must answer after the read"
+        );
+        assert!(
+            store.grant_for(&plain_id).is_none(),
+            "the plain record holds no grant"
+        );
+        assert_eq!(store.grants().count(), 1, "one record holds a grant");
+        assert_eq!(
+            store.control_links().count(),
+            1,
+            "one record holds the control-link marker"
+        );
+
         let after_load = fs::read_to_string(dir.join(TRUST_FILE)).expect("read the file");
         assert_eq!(after_load, content, "the load must not write the file");
 
