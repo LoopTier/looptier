@@ -1764,6 +1764,75 @@ mod tests {
         assert!(meta.is_file(), "the recovery save wrote a state file");
     }
 
+    /// A metadata error other than not-found means the maximum cooldown.
+    ///
+    /// A parent directory without the execute bit hides every entry
+    /// below it. The metadata call then fails with a permission error.
+    /// Such an entry is not absent: the load cannot prove that no
+    /// counter exists. A load that reads the error as absent would
+    /// clear the cooldown that protects the verification ceremony.
+    ///
+    /// The case needs a process that the execute bit stops. The root
+    /// user passes every permission check, so the case skips there.
+    ///
+    /// Falsification: classify every metadata error as absent. The load
+    /// then starts at zero and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn metadata_error_means_max_cooldown() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("state");
+        fs::create_dir(&dir).expect("create the data directory");
+        let entry = dir.join(LINK_STATE_FILE);
+        // A counter of one failure and no cooldown. Both wrong answers,
+        // a fresh state and the content of this file, give no cooldown.
+        fs::write(
+            &entry,
+            "{\n  \"consecutive_failures\": 1,\n  \"cooldown_until_unix\": 0\n}",
+        )
+        .expect("write the state file");
+        // Without the execute bit no path below the directory can be
+        // reached. Every metadata call then fails with a permission
+        // error.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o600))
+            .expect("remove the execute bit");
+
+        if fs::symlink_metadata(&entry).is_ok() {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+                .expect("give the execute bit back");
+            eprintln!(
+                "skipped metadata_error_means_max_cooldown: this process reads a \
+                 directory without the execute bit, so it runs as root"
+            );
+            return;
+        }
+
+        let counter = FailureCounter::load(dir.clone());
+
+        // Give the execute bit back before the assertions, so the
+        // temporary directory always goes.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .expect("give the execute bit back");
+
+        assert_eq!(
+            counter.consecutive, COOLDOWN_THRESHOLD,
+            "an entry with a metadata error is no fresh state"
+        );
+        assert!(counter.is_in_cooldown(), "the cooldown is active");
+        let remaining = counter.remaining_cooldown().expect("a deadline exists");
+        assert!(
+            remaining.as_secs() >= MAX_COOLDOWN_SECS - 2,
+            "the cooldown must be near the cap: {remaining:?}"
+        );
+        // The save cannot reach the directory, so the file keeps its
+        // content and the next load fails closed again.
+        assert_eq!(
+            fs::read_to_string(&entry).expect("read the state file"),
+            "{\n  \"consecutive_failures\": 1,\n  \"cooldown_until_unix\": 0\n}",
+            "the unreachable file stays as it is"
+        );
+    }
+
     /// The recovery save persists the counter and the deadline.
     ///
     /// A corrupt file activates the maximum cooldown. The recovery save
