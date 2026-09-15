@@ -2063,10 +2063,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ChunkedStream<S
 /// the REQUESTER (the safe direction), never the TARGET.
 ///
 /// Falsification: move `complete_link` on the responder back
-/// before the LinkAck wait. The target writes trust before the ack
-/// and a cancel that arrives between verify_result and link_ack
-/// leaves the target linked and the requester empty. The assertion
-/// fails:
+/// before the LinkAck wait. The target then writes trust before the
+/// ack. A cancel between verify_result and link_ack then leaves the
+/// target linked and the requester empty. The assertion fails:
 /// "iteration N: target has trust without requester (a_empty=true,
 /// b_empty=false)".
 #[tokio::test]

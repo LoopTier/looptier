@@ -362,9 +362,9 @@ fn rejects_version_one_preamble_and_stays_up() {
 /// ClientHello. The listener passes the preamble check, fails the TLS
 /// handshake, counts the refusal, and keeps serving.
 ///
-/// A dial from an unknown key is not a refusal by itself: the link gate
-/// admits an unknown key while no cooldown runs, and the link flow then
-/// asks the user. The handshake tests of the secure crate cover the closed
+/// A dial from an unknown key is no refusal by itself. The link gate
+/// admits an unknown key while no cooldown runs. The link flow then asks
+/// the user. The handshake tests of the secure crate cover the closed
 /// gate.
 #[test]
 fn rejects_bad_tls_probe_stays_up() {
