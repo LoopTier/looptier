@@ -74,8 +74,8 @@ fn assert_trust_pins(data_dir: &Path, peer_data_dir: &Path) {
         )
     });
     assert_eq!(
-        value["schema_version"], 2,
-        "the trust file must carry the version 2 schema"
+        value["schema_version"], 3,
+        "the trust file must carry the version 3 schema"
     );
     let peers = value["peers"]
         .as_array()

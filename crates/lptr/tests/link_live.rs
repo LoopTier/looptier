@@ -699,29 +699,31 @@ fn ping_paths_and_remove_recovery() {
         "must contain the active-path marker; got: {paths_text}"
     );
 
-    // --- point list on both shows online ---
-    let list_a = Command::cargo_bin("lptr")
+    // --- status on both counts one online link ---
+    // The `control list` and `grant list` commands arrive with their own
+    // stories. The status overview holds the online count today.
+    let status_a = Command::cargo_bin("lptr")
         .unwrap()
         .env("LPTR_DATA_DIR", tmp_a.path())
-        .args(["point", "list"])
+        .args(["status"])
         .output()
-        .expect("point list A");
-    let list_a_text = String::from_utf8_lossy(&list_a.stdout);
+        .expect("status A");
+    let status_a_text = String::from_utf8_lossy(&status_a.stdout);
     assert!(
-        list_a_text.contains("online"),
-        "A's list must show B as online; got: {list_a_text}"
+        status_a_text.contains("1 online"),
+        "A's status must count B as online; got: {status_a_text}"
     );
 
-    let list_b = Command::cargo_bin("lptr")
+    let status_b = Command::cargo_bin("lptr")
         .unwrap()
         .env("LPTR_DATA_DIR", tmp_b.path())
-        .args(["point", "list"])
+        .args(["status"])
         .output()
-        .expect("point list B");
-    let list_b_text = String::from_utf8_lossy(&list_b.stdout);
+        .expect("status B");
+    let status_b_text = String::from_utf8_lossy(&status_b.stdout);
     assert!(
-        list_b_text.contains("online"),
-        "B's list must show A as online; got: {list_b_text}"
+        status_b_text.contains("1 online"),
+        "B's status must count A as online; got: {status_b_text}"
     );
 
     // --- point remove on B, then ping from A shows recovery hint ---
