@@ -54,7 +54,7 @@ header-latency = GECİKME
 msg-no-paths = yol yok
 
 # -- IPC errors --
-error-no-link = hedef nokta eşleştirilmemiş. Önce `lptr pair request <point>` komutunu çalıştırın.
+error-no-link = hedef nokta eşleştirilmemiş. Önce `lptr control request <point>` komutunu çalıştırın.
 error-prefix-empty = nokta bağımsız değişkeni boş
 error-prefix-too-long = nokta bağımsız değişkeni çok uzun ({ $len } karakter, en fazla { $max })
 error-prefix-too-short = nokta öneki çok kısa ({ $len } karakter, en az { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = { $port } portuna bağlanma başarısız oldu: { $
 error-transport-bind-failed-no-port = bağlanma başarısız oldu: { $detail }
 error-transport-unknown-network = bilinmeyen ağ "{ $detail }"; yalnızca "local" kullanılabilir
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = eş: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } sn
 header-status = DURUM
@@ -220,7 +220,7 @@ error-expected-input = seçim girişi iletisi bekleniyordu
 msg-link-cancelled = eşleştirme isteği iptal edildi
 msg-link-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
 
-error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr pair request` gönderin.
+error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr control request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }
 error-dial-walk-timeout = hiçbir aday { $secs } saniye içinde yanıt vermedi
 msg-discovery-no-point = yakında nokta yok

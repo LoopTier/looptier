@@ -54,7 +54,7 @@ header-latency = LATENZ
 msg-no-paths = keine Pfade
 
 # -- IPC errors --
-error-no-link = der Zielpunkt ist nicht gekoppelt. Führe zuerst `lptr pair request <point>` aus.
+error-no-link = der Zielpunkt ist nicht gekoppelt. Führe zuerst `lptr control request <point>` aus.
 error-prefix-empty = das Punkt-Argument ist leer
 error-prefix-too-long = das Punkt-Argument ist zu lang ({ $len } Zeichen, maximal { $max })
 error-prefix-too-short = das Punkt-Präfix ist zu kurz ({ $len } Zeichen, mindestens { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = die Bindung an Port { $port } ist fehlgeschlagen: 
 error-transport-bind-failed-no-port = die Bindung ist fehlgeschlagen: { $detail }
 error-transport-unknown-network = unbekanntes Netzwerk "{ $detail }"; nur "local" ist verfügbar
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = Peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
@@ -224,7 +224,7 @@ error-expected-input = eine Auswahl-Eingabenachricht wurde erwartet
 msg-link-cancelled = die Kopplungsanfrage wurde abgebrochen
 msg-link-cancelled-by-requester = der Anfragende hat die Kopplungsanfrage abgebrochen
 
-error-peer-rejected = der Peer hat die Verbindung abgelehnt. Der Peer hat dieses Gerät möglicherweise entfernt. Führe `lptr point remove <point>` aus und sende eine neue `lptr pair request`.
+error-peer-rejected = der Peer hat die Verbindung abgelehnt. Der Peer hat dieses Gerät möglicherweise entfernt. Führe `lptr point remove <point>` aus und sende eine neue `lptr control request`.
 error-dial-failed = die Verbindung ist fehlgeschlagen: { $detail }
 error-dial-walk-timeout =
     { $secs ->

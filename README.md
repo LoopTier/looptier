@@ -40,7 +40,7 @@ skip hides the overlay tests on a broken host.
 
 Every connection starts with an 8-byte plaintext preamble. The preamble carries
 the magic word `LPTR`, the protocol version 2, and one dial intent byte. The
-intent is a pairing dial or a paired dial. The listener reads the preamble and
+intent is a link dial or a linked dial. The listener reads the preamble and
 selects its policy before any TLS byte.
 
 A TLS 1.3 handshake follows the preamble. Both ends present a raw public key
@@ -54,7 +54,7 @@ layer carries the encryption, the replay protection, and the key updates.
 
 ## Device identity
 
-The device key is a P-256 key pair. The Point ID is the base32 form of the
+The device key is a P-256 signing key. The Point ID is the base32 form of the
 SHA-256 hash over the public key document. The private key stays behind a
 signer interface. The interface gives the public key, a signature, and the
 place of the key. It returns no private key bytes.
@@ -69,7 +69,7 @@ private key in that file. Another signer holds the key itself and writes none.
 The service refuses an identity file of the retired version 1. It creates no
 key, and it converts no key. Move three items away and start the service again:
 the `identity` directory, `trust.json`, and `paths.json`. The network profiles
-stay. The service then creates a new identity with a new Point ID. Pair every
+stay. The service then creates a new identity with a new Point ID. Link every
 device again after that move.
 
 ## Data directory

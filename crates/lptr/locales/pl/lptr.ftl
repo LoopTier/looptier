@@ -54,7 +54,7 @@ header-latency = OPÓŹNIENIE
 msg-no-paths = brak tras
 
 # -- IPC errors --
-error-no-link = docelowy punkt nie jest sparowany. Najpierw uruchom `lptr pair request <point>`.
+error-no-link = docelowy punkt nie jest sparowany. Najpierw uruchom `lptr control request <point>`.
 error-prefix-empty = argument punktu jest pusty
 error-prefix-too-long = argument punktu jest za długi (znaków: { $len }, maksymalnie { $max })
 error-prefix-too-short = przedrostek punktu jest za krótki (znaków: { $len }, minimalnie { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = powiązanie z portem { $port } nie powiodło się:
 error-transport-bind-failed-no-port = powiązanie nie powiodło się: { $detail }
 error-transport-unknown-network = nieznana sieć „{ $detail }”; dostępna jest tylko „local”
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = węzeł: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUS
@@ -224,7 +224,7 @@ error-expected-input = oczekiwano komunikatu wejściowego z wyborem
 msg-link-cancelled = żądanie parowania zostało anulowane
 msg-link-cancelled-by-requester = żądający anulował żądanie parowania
 
-error-peer-rejected = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr pair request`.
+error-peer-rejected = węzeł odrzucił połączenie. Węzeł mógł usunąć to urządzenie. Uruchom `lptr point remove <point>`, a następnie wyślij nowe `lptr control request`.
 error-dial-failed = połączenie nie powiodło się: { $detail }
 error-dial-walk-timeout =
     { $secs ->

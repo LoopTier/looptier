@@ -55,7 +55,7 @@ header-latency = LATENZA
 msg-no-paths = nessun percorso
 
 # -- IPC errors --
-error-no-link = il punto di destinazione non è abbinato. Eseguire prima `lptr pair request <point>`.
+error-no-link = il punto di destinazione non è abbinato. Eseguire prima `lptr control request <point>`.
 error-prefix-empty = l'argomento del punto è vuoto
 error-prefix-too-long = l'argomento del punto è troppo lungo ({ $len } caratteri, massimo { $max })
 error-prefix-too-short = il prefisso del punto è troppo corto ({ $len } caratteri, minimo { $min })
@@ -82,7 +82,7 @@ error-transport-bind-failed = bind non riuscito sulla porta { $port }: { $detail
 error-transport-bind-failed-no-port = bind non riuscito: { $detail }
 error-transport-unknown-network = rete sconosciuta "{ $detail }"; è disponibile solo "local"
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATO
@@ -225,7 +225,7 @@ error-expected-input = previsto un messaggio di input di scelta
 msg-link-cancelled = la richiesta di abbinamento è stata annullata
 msg-link-cancelled-by-requester = il richiedente ha annullato la richiesta di abbinamento
 
-error-peer-rejected = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr pair request`.
+error-peer-rejected = il peer ha rifiutato la connessione. Il peer potrebbe aver rimosso questo dispositivo. Eseguire `lptr point remove <point>` e inviare una nuova `lptr control request`.
 error-dial-failed = connessione non riuscita: { $detail }
 error-dial-walk-timeout =
     { $secs ->

@@ -54,7 +54,7 @@ header-latency = LATENSI
 msg-no-paths = tidak ada jalur
 
 # -- IPC errors --
-error-no-link = titik tujuan belum dipasangkan. Jalankan `lptr pair request <point>` terlebih dahulu.
+error-no-link = titik tujuan belum dipasangkan. Jalankan `lptr control request <point>` terlebih dahulu.
 error-prefix-empty = argumen titik kosong
 error-prefix-too-long = argumen titik terlalu panjang ({ $len } karakter, maksimum { $max })
 error-prefix-too-short = awalan titik terlalu pendek ({ $len } karakter, minimum { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = bind gagal pada port { $port }: { $detail }
 error-transport-bind-failed-no-port = bind gagal: { $detail }
 error-transport-unknown-network = jaringan tidak dikenal "{ $detail }"; hanya "local" yang tersedia
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = rekan: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
@@ -220,7 +220,7 @@ error-expected-input = pesan input pilihan seharusnya diterima
 msg-link-cancelled = permintaan pemasangan dibatalkan
 msg-link-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
 
-error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr pair request` baru.
+error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr control request` baru.
 error-dial-failed = koneksi gagal: { $detail }
 error-dial-walk-timeout = tidak ada kandidat yang menjawab dalam { $secs } detik
 msg-discovery-no-point = tidak ada titik di sekitar

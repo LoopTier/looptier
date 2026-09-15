@@ -54,7 +54,7 @@ header-latency = ЗАТРИМКА
 msg-no-paths = немає шляхів
 
 # -- IPC errors --
-error-no-link = цільову точку не спряжено. Спочатку виконайте `lptr pair request <point>`.
+error-no-link = цільову точку не спряжено. Спочатку виконайте `lptr control request <point>`.
 error-prefix-empty = аргумент точки порожній
 error-prefix-too-long = аргумент точки задовгий (символів: { $len }, максимум { $max })
 error-prefix-too-short = префікс точки закороткий (символів: { $len }, мінімум { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = не вдалося прив'язатися до �
 error-transport-bind-failed-no-port = не вдалося виконати прив'язку: { $detail }
 error-transport-unknown-network = невідома мережа "{ $detail }"; доступна лише "local"
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = вузол: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
@@ -225,7 +225,7 @@ error-expected-input = очікувалося повідомлення з виб
 msg-link-cancelled = запит на спарювання скасовано
 msg-link-cancelled-by-requester = ініціатор скасував запит на спарювання
 
-error-peer-rejected = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr pair request`.
+error-peer-rejected = вузол відхилив з'єднання. Вузол міг видалити цей пристрій. Виконайте `lptr point remove <point>` і надішліть новий `lptr control request`.
 error-dial-failed = не вдалося з'єднатися: { $detail }
 error-dial-walk-timeout =
     { $secs ->

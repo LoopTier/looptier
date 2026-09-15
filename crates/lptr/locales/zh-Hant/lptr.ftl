@@ -54,7 +54,7 @@ header-latency = 延遲
 msg-no-paths = 沒有路徑
 
 # -- IPC errors --
-error-no-link = 目標節點尚未配對。請先執行 `lptr pair request <point>`。
+error-no-link = 目標節點尚未配對。請先執行 `lptr control request <point>`。
 error-prefix-empty = 節點引數為空
 error-prefix-too-long = 節點引數太長（{ $len } 個字元，上限為 { $max }）
 error-prefix-too-short = 節點前置字串太短（{ $len } 個字元，下限為 { $min }）
@@ -81,7 +81,7 @@ error-transport-bind-failed = 繫結至連接埠 { $port } 失敗: { $detail }
 error-transport-bind-failed-no-port = 繫結失敗: { $detail }
 error-transport-unknown-network = 未知的網路「{ $detail }」；目前僅支援「local」
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = 對方: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = 狀態
@@ -220,7 +220,7 @@ error-expected-input = 預期收到選擇輸入訊息
 msg-link-cancelled = 配對請求已取消
 msg-link-cancelled-by-requester = 請求方取消了配對請求
 
-error-peer-rejected = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr pair request`。
+error-peer-rejected = 對方拒絕了連線。對方可能已移除這個裝置。請執行 `lptr point remove <point>`，然後傳送新的 `lptr control request`。
 error-dial-failed = 連線失敗: { $detail }
 error-dial-walk-timeout = 沒有候選位址在 { $secs } 秒內回應
 msg-discovery-no-point = 附近沒有節點

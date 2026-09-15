@@ -54,7 +54,7 @@ header-latency = 지연 시간
 msg-no-paths = 경로가 없습니다
 
 # -- IPC errors --
-error-no-link = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr pair request <point>`를 실행하세요.
+error-no-link = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr control request <point>`를 실행하세요.
 error-prefix-empty = 포인트 인수가 비어 있습니다
 error-prefix-too-long = 포인트 인수가 너무 깁니다 ({ $len }자, 최대 { $max })
 error-prefix-too-short = 포인트 접두사가 너무 짧습니다 ({ $len }자, 최소 { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = 포트 { $port }에 바인딩하지 못했습니�
 error-transport-bind-failed-no-port = 바인딩하지 못했습니다: { $detail }
 error-transport-unknown-network = 알 수 없는 네트워크 "{ $detail }"입니다. 현재 "local"만 사용할 수 있습니다
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = 상대방: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }초
 header-status = 상태
@@ -220,7 +220,7 @@ error-expected-input = 선택 입력 메시지를 예상했습니다
 msg-link-cancelled = 페어링 요청이 취소되었습니다
 msg-link-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
 
-error-peer-rejected = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr pair request`를 보내세요.
+error-peer-rejected = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr control request`를 보내세요.
 error-dial-failed = 연결에 실패했습니다: { $detail }
 error-dial-walk-timeout = { $secs }초 안에 응답한 후보가 없습니다
 msg-discovery-no-point = 근처에 포인트가 없습니다

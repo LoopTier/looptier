@@ -54,7 +54,7 @@ header-latency = ĐỘ TRỄ
 msg-no-paths = không có đường dẫn nào
 
 # -- IPC errors --
-error-no-link = điểm đích chưa được ghép cặp. Trước tiên, hãy chạy `lptr pair request <point>`.
+error-no-link = điểm đích chưa được ghép cặp. Trước tiên, hãy chạy `lptr control request <point>`.
 error-prefix-empty = đối số điểm bị trống
 error-prefix-too-long = đối số điểm quá dài ({ $len } ký tự, tối đa { $max })
 error-prefix-too-short = tiền tố điểm quá ngắn ({ $len } ký tự, tối thiểu { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = gắn kết cổng { $port } thất bại: { $deta
 error-transport-bind-failed-no-port = gắn kết thất bại: { $detail }
 error-transport-unknown-network = mạng không xác định "{ $detail }"; chỉ có "local" khả dụng
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = thiết bị ngang hàng: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } giây
 header-status = TRẠNG THÁI
@@ -220,7 +220,7 @@ error-expected-input = mong đợi một thông báo nhập lựa chọn
 msg-link-cancelled = yêu cầu ghép cặp đã bị hủy
 msg-link-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép cặp
 
-error-peer-rejected = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr pair request` mới.
+error-peer-rejected = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr control request` mới.
 error-dial-failed = kết nối thất bại: { $detail }
 error-dial-walk-timeout = không có ứng viên nào trả lời trong { $secs } giây
 msg-discovery-no-point = không có điểm nào ở gần

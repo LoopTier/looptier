@@ -54,7 +54,7 @@ header-latency = レイテンシ
 msg-no-paths = パスがありません
 
 # -- IPC errors --
-error-no-link = 対象のポイントはペアリングされていません。先に `lptr pair request <point>` を実行してください。
+error-no-link = 対象のポイントはペアリングされていません。先に `lptr control request <point>` を実行してください。
 error-prefix-empty = ポイント引数が空です
 error-prefix-too-long = ポイント引数が長すぎます（{ $len } 文字、上限は { $max }）
 error-prefix-too-short = ポイントのプレフィックスが短すぎます（{ $len } 文字、下限は { $min }）
@@ -81,7 +81,7 @@ error-transport-bind-failed = ポート { $port } へのバインドに失敗し
 error-transport-bind-failed-no-port = バインドに失敗しました: { $detail }
 error-transport-unknown-network = 不明なネットワーク「{ $detail }」。現在「local」のみ利用できます
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = 相手: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = ステータス
@@ -220,7 +220,7 @@ error-expected-input = 選択の入力メッセージを期待していました
 msg-link-cancelled = ペアリングリクエストはキャンセルされました
 msg-link-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
 
-error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr pair request` を送信してください。
+error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr control request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }
 error-dial-walk-timeout = { $secs } 秒以内に応答した候補はありませんでした
 msg-discovery-no-point = 近くにポイントはありません

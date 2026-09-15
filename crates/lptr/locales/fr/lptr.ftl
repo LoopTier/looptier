@@ -54,7 +54,7 @@ header-latency = LATENCE
 msg-no-paths = aucune route
 
 # -- IPC errors --
-error-no-link = le point cible n'est pas appairé. Exécutez d'abord `lptr pair request <point>`.
+error-no-link = le point cible n'est pas appairé. Exécutez d'abord `lptr control request <point>`.
 error-prefix-empty = l'argument du point est vide
 error-prefix-too-long = l'argument du point est trop long ({ $len } caractères, maximum { $max })
 error-prefix-too-short = le préfixe du point est trop court ({ $len } caractères, minimum { $min })
@@ -81,7 +81,7 @@ error-transport-bind-failed = la liaison au port { $port } a échoué : { $detai
 error-transport-bind-failed-no-port = la liaison a échoué : { $detail }
 error-transport-unknown-network = réseau inconnu "{ $detail }" ; seul "local" est disponible
 
-# -- Pairing messages --
+# -- Link messages --
 msg-overlay-peer-id = pair : { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUT
@@ -224,7 +224,7 @@ error-expected-input = un message de saisie de choix était attendu
 msg-link-cancelled = la demande d'appairage a été annulée
 msg-link-cancelled-by-requester = le demandeur a annulé la demande d'appairage
 
-error-peer-rejected = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr pair request`.
+error-peer-rejected = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr control request`.
 error-dial-failed = la connexion a échoué : { $detail }
 error-dial-walk-timeout =
     { $secs ->

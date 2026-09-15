@@ -363,12 +363,20 @@ fn no_dead_keys_in_en_catalog() {
 /// fifteen locales when their catalogs carry every key.
 const KEY_COMPLETE_LOCALES: &[&str] = lptr::i18n::TRANSLATED_LOCALES;
 
+/// The stem of the retired relation word, built from two parts.
+///
+/// The scan below reads this file too, so a literal here would report
+/// itself.
+fn retired_stem() -> String {
+    concat!("pa", "ir").to_string()
+}
+
 /// The three retired relation words, each built from two parts.
 ///
 /// No source file of the workspace may hold one of these words. The scan
 /// below reads this file too, so a literal here would report itself.
 fn retired_words() -> [String; 3] {
-    let stem = concat!("pa", "ir").to_string();
+    let stem = retired_stem();
     let past = format!("{stem}ed");
     let gerund = format!("{stem}ing");
     [stem, past, gerund]
@@ -401,26 +409,68 @@ fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-/// Collect every Rust source file under `core/crates/`.
-fn crate_rs_files() -> Vec<std::path::PathBuf> {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    walk(&path, out);
-                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-                    out.push(path);
-                }
-            }
-        }
-    }
-    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("parent of lptr is crates/");
-    let mut files = Vec::new();
-    walk(crates_dir, &mut files);
-    files
+/// The file kinds that the word check reads.
+const SCANNED_EXTENSIONS: &[&str] = &["rs", "ftl", "toml", "md", "go"];
+
+/// The path prefixes that the word check leaves out.
+///
+/// `vendor/` holds the source of two other projects. LoopTier changes
+/// no word of it. The Go package of the transport names the two file
+/// descriptors of one connection with the POSIX socket term. That term
+/// is not the relation word.
+const EXEMPT_PREFIXES: &[&str] = &["vendor/", "crates/lptr-transport/go/"];
+
+/// The catalog that translates the peer word with the retired stem.
+///
+/// The French word for a peer is the bare stem. That word is prose of
+/// the translation, not the relation word. The scan of this file
+/// therefore drops the bare stem and keeps the two other forms. The
+/// command form check below still covers the command names.
+const PROSE_STEM_CATALOG: &str = "crates/lptr/locales/fr/lptr.ftl";
+
+/// The lowest number of files that the word check must read.
+///
+/// The floor guards the scan itself: a broken file list would leave the
+/// test green with nothing to read.
+const MIN_SCANNED_FILES: usize = 60;
+
+/// The root of the `core` repository.
+fn core_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("the grandparent of the lptr crate is the repository root")
+        .to_path_buf()
+}
+
+/// Collect every tracked file of the repository with a scanned kind.
+///
+/// The list comes from `git ls-files`, so no build output and no
+/// untracked scratch file reaches the scan. The paths are relative to
+/// the repository root.
+fn tracked_scan_files() -> Vec<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(core_root())
+        .args(["ls-files", "-z"])
+        .output()
+        .expect("run git ls-files in the repository");
+    assert!(
+        output.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .filter(|path| {
+            std::path::Path::new(path)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| SCANNED_EXTENSIONS.contains(&e))
+        })
+        .map(|path| path.to_string())
+        .collect()
 }
 
 /// The path of the English catalog.
@@ -431,42 +481,62 @@ fn en_catalog_path() -> std::path::PathBuf {
         .join("lptr.ftl")
 }
 
-/// No Rust file and no English catalog line holds a retired word.
+/// No tracked text file of the repository holds a retired word.
 ///
-/// The relation is the link. The scan covers every `.rs` file under
-/// `core/crates/` and the English catalog. The match is case-insensitive
-/// and whole-word, so `keypair` and `repair` pass.
+/// The relation is the link. The scan reads every tracked file with a
+/// kind of [`SCANNED_EXTENSIONS`]: Rust, the 16 catalogs, TOML,
+/// Markdown, and Go. [`EXEMPT_PREFIXES`] names the two paths that stay
+/// out. The match is case-insensitive and whole-word, so `keypair` and
+/// `repair` pass. The scan also refuses the retired command form in
+/// every file. That rule covers the catalog with the prose stem.
 ///
 /// Falsification: write the retired past form in any source comment.
 /// This test then finds it and goes RED.
 #[test]
 fn no_old_words_in_core() {
     let words = retired_words();
+    let stem = retired_stem();
+    let command_form = format!("lptr {stem}");
+    let root = core_root();
     let mut hits: Vec<String> = Vec::new();
+    let mut scanned = 0usize;
 
-    let mut paths = crate_rs_files();
-    paths.push(en_catalog_path());
-
-    for path in &paths {
-        let content = match std::fs::read_to_string(path) {
+    for relative in tracked_scan_files() {
+        if EXEMPT_PREFIXES
+            .iter()
+            .any(|prefix| relative.starts_with(prefix))
+        {
+            continue;
+        }
+        let content = match std::fs::read_to_string(root.join(&relative)) {
             Ok(c) => c,
             Err(_) => continue,
         };
+        scanned += 1;
+        // The French catalog names a peer with the bare stem. That word
+        // is prose of the translation. The scan of that file therefore
+        // drops the stem and keeps the two other forms.
+        let prose_stem = relative == PROSE_STEM_CATALOG;
         for (number, line) in content.lines().enumerate() {
+            let mut found = false;
             for word in &words {
-                if holds_whole_word(line, word) {
-                    hits.push(format!(
-                        "{}:{}: {}",
-                        path.display(),
-                        number + 1,
-                        line.trim()
-                    ));
+                if prose_stem && word == &stem {
+                    continue;
                 }
+                found |= holds_whole_word(line, word);
+            }
+            found |= line.to_ascii_lowercase().contains(&command_form);
+            if found {
+                hits.push(format!("{relative}:{}: {}", number + 1, line.trim()));
             }
         }
     }
     hits.sort();
 
+    assert!(
+        scanned >= MIN_SCANNED_FILES,
+        "the scan read {scanned} files, fewer than the floor {MIN_SCANNED_FILES}"
+    );
     assert!(
         hits.is_empty(),
         "the retired relation words are still in the workspace:\n  {}",
