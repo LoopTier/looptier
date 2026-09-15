@@ -91,7 +91,7 @@ pub enum KeyStoreError {
     },
 
     /// The key file is missing but trust.json exists. The service must not
-    /// create a new key pair.
+    /// create a new key.
     #[error(
         "the key file is missing: {path}. A trust file exists, so the service \
          will not create a new identity. Restore the key file or remove the \

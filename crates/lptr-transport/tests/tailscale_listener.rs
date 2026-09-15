@@ -9,7 +9,7 @@
 //!
 //! The overlay also owns each connection of a node, on the accept
 //! path and on the dial path. The record of a connection carries its
-//! own id. A socket pair that takes the free descriptor number
+//! own id. Two connected sockets that take the free descriptor number
 //! therefore keeps its own record.
 //!
 //! The Go end of a connection is a socket of the Go runtime. A close
@@ -78,14 +78,14 @@ const READ_WAIT: Duration = Duration::from_secs(3);
 /// The mark that the unrelated socket carries.
 const MARK: &[u8] = b"ping";
 
-/// Make one stream socket pair.
+/// Make two connected stream sockets.
 ///
 /// The caller owns both descriptors.
 fn socket_pair() -> (i32, i32) {
     let mut fds = [-1i32; 2];
     // SAFETY: the call writes two descriptors into the array.
     let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
-    assert_eq!(rc, 0, "the socket pair must open");
+    assert_eq!(rc, 0, "the two sockets must open");
     (fds[0], fds[1])
 }
 
@@ -195,7 +195,7 @@ fn test_runtime() -> tokio::runtime::Runtime {
 
 /// A tracked listener delivers one connection descriptor.
 ///
-/// The overlay sends the descriptor through the socket pair of the
+/// The overlay sends the descriptor through the connected sockets of the
 /// listener, and the accept call receives it. The received descriptor
 /// names the same pipe, so a write of this test reaches it.
 ///
@@ -317,7 +317,7 @@ fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
 ///
 /// The forwarding step of the accept loop sends the descriptor of a
 /// connection. It then closes its own copy of that number. A
-/// later socket pair can take the free number. The record of the
+/// later socket set can take the free number. The record of the
 /// first connection must stay its own. Its cleanup must still close
 /// the Go end and the connection of the tailnet.
 ///

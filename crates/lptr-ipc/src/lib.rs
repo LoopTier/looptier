@@ -1089,16 +1089,20 @@ mod option_serde_bytes {
 mod tests {
     use super::*;
 
-    /// The request kinds and the error codes say link, not pair.
+    /// The request kinds and the error codes carry the link words.
     ///
     /// The eleven request kinds of the two command groups exist. The
-    /// removed `point_list` kind is gone. The codes `no_link` and
-    /// `link_exists` replace the two old codes, and `no_grant` and
-    /// `no_provider` join them. No kind and no code holds the word pair
-    /// or the word access.
+    /// removed point list kind is gone. The codes `no_link` and
+    /// `link_exists` replace the two retired codes, and `no_grant` and
+    /// `no_provider` join them. No kind and no code holds a retired
+    /// word.
     ///
-    /// Falsification: set `CMD_CONTROL_REQUEST` to `"pair_request"`.
-    /// The word check and the kind list then go RED.
+    /// The test builds each retired word from two parts. No source file
+    /// of the workspace may hold the whole word, and the word check of
+    /// the `lptr` crate scans this file too.
+    ///
+    /// Falsification: give `CMD_CONTROL_REQUEST` the value of the
+    /// retired kind. The word check and the kind list then go RED.
     #[test]
     fn kinds_and_codes_say_link() {
         let kinds = [
@@ -1146,10 +1150,14 @@ mod tests {
             CMD_NETWORK_PEERS,
             CMD_NETWORK_ADD,
         ];
+        // The two retired words, built from parts. See the note above.
+        let retired = [concat!("pa", "ir"), concat!("acc", "ess")];
+        let retired_kind = concat!("po", "int_list");
         for kind in all_kinds.iter().chain(kinds.iter()) {
-            assert_ne!(*kind, "point_list", "the point list kind is gone");
-            assert!(!kind.contains("pair"), "kind says pair: {kind}");
-            assert!(!kind.contains("access"), "kind says access: {kind}");
+            assert_ne!(*kind, retired_kind, "the point list kind is gone");
+            for word in retired {
+                assert!(!kind.contains(word), "kind holds {word}: {kind}");
+            }
         }
 
         assert_eq!(ERR_NO_LINK, "no_link");
@@ -1185,8 +1193,9 @@ mod tests {
             ERR_JOIN_FAILED,
         ];
         for code in codes {
-            assert!(!code.contains("pair"), "code says pair: {code}");
-            assert!(!code.contains("access"), "code says access: {code}");
+            for word in retired {
+                assert!(!code.contains(word), "code holds {word}: {code}");
+            }
         }
     }
 

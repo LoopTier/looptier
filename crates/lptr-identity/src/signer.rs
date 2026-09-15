@@ -82,8 +82,8 @@ pub enum SignError {
     #[error("the signer failed to sign the message")]
     SignFailed,
 
-    /// The signer could not create a key pair.
-    #[error("the signer failed to create a key pair")]
+    /// The signer could not create a key.
+    #[error("the signer failed to create a key")]
     KeyCreationFailed,
 
     /// The key material is not a valid P-256 private key.
@@ -228,7 +228,7 @@ mod tests {
         );
         assert_eq!(
             SignError::KeyCreationFailed.to_string(),
-            "the signer failed to create a key pair"
+            "the signer failed to create a key"
         );
         assert_eq!(
             SignError::InvalidKey.to_string(),

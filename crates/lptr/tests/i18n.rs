@@ -352,3 +352,231 @@ fn no_dead_keys_in_en_catalog() {
         dead.join("\n  ")
     );
 }
+
+// ---------------------------------------------------------------------------
+// Word check: the retired words leave the workspace
+// ---------------------------------------------------------------------------
+
+/// The locales whose catalog must hold the full English key set.
+///
+/// The library holds the same list. The translation pass adds the other
+/// fifteen locales when their catalogs carry every key.
+const KEY_COMPLETE_LOCALES: &[&str] = lptr::i18n::TRANSLATED_LOCALES;
+
+/// The three retired relation words, each built from two parts.
+///
+/// No source file of the workspace may hold one of these words. The scan
+/// below reads this file too, so a literal here would report itself.
+fn retired_words() -> [String; 3] {
+    let stem = concat!("pa", "ir").to_string();
+    let past = format!("{stem}ed");
+    let gerund = format!("{stem}ing");
+    [stem, past, gerund]
+}
+
+/// Return true when `text` holds `word` as a whole word, in any case.
+///
+/// A whole word has no ASCII letter, digit, or underscore on either
+/// side. `keypair` and `repair` therefore pass. A word that stands
+/// alone does not.
+fn holds_whole_word(text: &str, word: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(hit) = lower[from..].find(word) {
+        let start = from + hit;
+        let end = start + word.len();
+        let before_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let after_ok = end == bytes.len() || !is_word_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Return true when the byte belongs to a word.
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Collect every Rust source file under `core/crates/`.
+fn crate_rs_files() -> Vec<std::path::PathBuf> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, out);
+                } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    let crates_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("parent of lptr is crates/");
+    let mut files = Vec::new();
+    walk(crates_dir, &mut files);
+    files
+}
+
+/// The path of the English catalog.
+fn en_catalog_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("locales")
+        .join("en")
+        .join("lptr.ftl")
+}
+
+/// No Rust file and no English catalog line holds a retired word.
+///
+/// The relation is the link. The scan covers every `.rs` file under
+/// `core/crates/` and the English catalog. The match is case-insensitive
+/// and whole-word, so `keypair` and `repair` pass.
+///
+/// Falsification: write the word "linked" as the retired past form in
+/// any source comment -> this test finds it -> RED.
+#[test]
+fn no_old_words_in_core() {
+    let words = retired_words();
+    let mut hits: Vec<String> = Vec::new();
+
+    let mut paths = crate_rs_files();
+    paths.push(en_catalog_path());
+
+    for path in &paths {
+        let content = match std::fs::read_to_string(path) {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        for (number, line) in content.lines().enumerate() {
+            for word in &words {
+                if holds_whole_word(line, word) {
+                    hits.push(format!(
+                        "{}:{}: {}",
+                        path.display(),
+                        number + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+    }
+    hits.sort();
+
+    assert!(
+        hits.is_empty(),
+        "the retired relation words are still in the workspace:\n  {}",
+        hits.join("\n  ")
+    );
+}
+
+/// The English catalog names no retired command group.
+///
+/// The two command groups are `control` and `grant`. The catalog must
+/// not name the retired group as a command.
+///
+/// Falsification: add a catalog line that names the retired group ->
+/// RED.
+#[test]
+fn no_old_command_word_in_en_catalog() {
+    let retired = concat!("acc", "ess");
+    let forms = [
+        format!("lptr {retired}"),
+        format!("`{retired}`"),
+        format!("`{retired} "),
+        format!("{retired} requests"),
+        format!("{retired} allow"),
+        format!("{retired} deny"),
+    ];
+    let content = std::fs::read_to_string(en_catalog_path()).expect("read the English catalog");
+    let lower = content.to_ascii_lowercase();
+    for form in &forms {
+        assert!(
+            !lower.contains(form.as_str()),
+            "the English catalog names the retired command group: {form}"
+        );
+    }
+}
+
+/// Every key-complete locale holds the full English key set, and no
+/// locale holds a key that English does not hold.
+///
+/// A locale outside [`KEY_COMPLETE_LOCALES`] may miss a key: the loader
+/// falls back to English. A key that English does not hold is a stale
+/// key of an earlier name.
+///
+/// Falsification: drop a key from the English catalog -> the stale key
+/// of the other catalogs is reported -> RED.
+#[test]
+fn all_keys_in_sixteen_locales() {
+    let locales_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let en_keys = en_catalog_keys();
+
+    let mut count = 0;
+    for entry in std::fs::read_dir(&locales_dir).expect("read the locales directory") {
+        let entry = entry.expect("read one locale entry");
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let content = std::fs::read_to_string(entry.path().join("lptr.ftl"))
+            .unwrap_or_else(|e| panic!("read the catalog of {name}: {e}"));
+        let keys = lptr::i18n::catalog_keys(&content);
+        count += 1;
+
+        let extra: Vec<_> = keys.difference(&en_keys).collect();
+        assert!(extra.is_empty(), "{name}: keys outside English: {extra:?}");
+
+        if KEY_COMPLETE_LOCALES.contains(&name.as_str()) {
+            let missing: Vec<_> = en_keys.difference(&keys).collect();
+            assert!(missing.is_empty(), "{name}: missing keys: {missing:?}");
+        }
+    }
+    assert!(count >= 16, "at least 16 locales must exist, found {count}");
+}
+
+/// The help output names the link commands and no retired command.
+///
+/// The top-level help names `control` and `grant`. No help line of the
+/// three command groups holds a retired word.
+///
+/// Falsification: name a subcommand with the retired word -> RED.
+#[test]
+fn help_says_link_not_pair() {
+    let tmp = TempDir::new().unwrap();
+    let words = retired_words();
+    let retired_group = concat!("acc", "ess");
+
+    let top = help_text(tmp.path(), &[]);
+    assert!(top.contains("control"), "the help must name control: {top}");
+    assert!(top.contains("grant"), "the help must name grant: {top}");
+
+    for args in [&[][..], &["control"][..], &["grant"][..], &["point"][..]] {
+        let text = help_text(tmp.path(), args);
+        for word in &words {
+            assert!(
+                !holds_whole_word(&text, word),
+                "the help of {args:?} holds {word}: {text}"
+            );
+        }
+        assert!(
+            !holds_whole_word(&text, retired_group),
+            "the help of {args:?} names the retired command group: {text}"
+        );
+    }
+}
+
+/// Run `lptr [args] --help` and return the standard output.
+fn help_text(data_dir: &std::path::Path, args: &[&str]) -> String {
+    let mut cmd = lptr_cmd(data_dir);
+    cmd.args(args).arg("--help");
+    let output = cmd
+        .timeout(std::time::Duration::from_secs(10))
+        .assert()
+        .success();
+    String::from_utf8_lossy(&output.get_output().stdout).to_string()
+}

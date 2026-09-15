@@ -1,4 +1,4 @@
-//! The software signer: a P-256 key pair in process memory.
+//! The software signer: a P-256 private key in process memory.
 //!
 //! This is the only signer backend of the core. It keeps the private key in
 //! the crypto provider and exports it as a PKCS#8 document for the identity
@@ -16,17 +16,17 @@ use crate::signer::{DeviceSigner, KeyResidency, SignError, SpkiDer};
 
 /// A device signer with the P-256 private key in process memory.
 ///
-/// The signer holds the key pair of the crypto provider. It caches the
+/// The signer holds the private key of the crypto provider. It caches the
 /// SubjectPublicKeyInfo DER, so [`DeviceSigner::public_key`] cannot fail.
 pub struct SoftwareSigner {
-    /// The P-256 key pair. It signs with ECDSA, SHA-256, and DER output.
+    /// The P-256 private key. It signs with ECDSA, SHA-256, and DER output.
     key_pair: EcdsaKeyPair,
     /// The public key as SubjectPublicKeyInfo DER, read once at construction.
     public_key: SpkiDer,
 }
 
 impl SoftwareSigner {
-    /// Create a signer with a new random P-256 key pair.
+    /// Create a signer with a new random P-256 private key.
     pub fn generate() -> Result<Self, SignError> {
         let key_pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
             .map_err(|_| SignError::KeyCreationFailed)?;

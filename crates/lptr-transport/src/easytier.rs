@@ -294,8 +294,8 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
         None => return Vec::new(),
     };
     let mut result = Vec::new();
-    for pair in pairs {
-        let route = match pair.get("route") {
+    for entry in pairs {
+        let route = match entry.get("route") {
             Some(r) => r,
             None => continue,
         };
@@ -318,9 +318,9 @@ fn peers_from_info(info: &serde_json::Value) -> Vec<OverlayPeer> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        // A pair carries a live route, so the peer is reachable. A
+        // An entry carries a live route, so the peer is reachable. A
         // direct connection or a relay hop both count as online.
-        let direct = pair
+        let direct = entry
             .pointer("/peer/conns")
             .and_then(|v| v.as_array())
             .is_some_and(|conns| !conns.is_empty());
@@ -1347,7 +1347,7 @@ mod tests {
     }
 
     /// Build one peer_route_pair fixture.
-    fn pair(hostname: &str, addr: Option<u32>, public_server: bool) -> serde_json::Value {
+    fn route_entry(hostname: &str, addr: Option<u32>, public_server: bool) -> serde_json::Value {
         let mut route = serde_json::json!({
             "hostname": hostname,
             "cost": 1,
@@ -1367,7 +1367,7 @@ mod tests {
     fn peer_row_carries_the_route_data() {
         // 198.51.100.2 in big-endian integer form.
         let info = serde_json::json!({
-            "peer_route_pairs": [pair("node-two", Some(3325256706), false)],
+            "peer_route_pairs": [route_entry("node-two", Some(3325256706), false)],
         });
         let rows = peers_from_info(&info);
         assert_eq!(rows.len(), 1, "one route must give one row: {rows:?}");
@@ -1382,9 +1382,9 @@ mod tests {
     fn peer_rows_skip_a_public_server_and_a_route_without_an_address() {
         let info = serde_json::json!({
             "peer_route_pairs": [
-                pair("relay", Some(3325256705), true),
-                pair("no-address", None, false),
-                pair("node-two", Some(3325256706), false),
+                route_entry("relay", Some(3325256705), true),
+                route_entry("no-address", None, false),
+                route_entry("node-two", Some(3325256706), false),
             ],
         });
         let rows = peers_from_info(&info);

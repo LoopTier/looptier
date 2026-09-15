@@ -133,7 +133,7 @@ unsafe extern "C" {
     /// `go/looptier_listener.go`.
     ///
     /// The upstream `tailscale_listen` gives this side one end of a
-    /// socket pair. The upstream `tailscale_accept` then receives on
+    /// socket set. The upstream `tailscale_accept` then receives on
     /// that same number. This side owns the number, so a close here
     /// can free it under the accept call of the Go side. This form
     /// keeps the accept path on descriptors of the Go side.
@@ -552,7 +552,7 @@ pub fn last_join_code() -> c_int {
 
 /// One listener of the overlay, for a test of the accept path.
 ///
-/// The record carries the socket pair, the duplicate of the receive
+/// The record carries the socket set, the duplicate of the receive
 /// end, and the closed flag of a live listener. It carries no tailnet
 /// listener, so a test needs no control server.
 ///
@@ -683,7 +683,7 @@ pub fn open_test_conn(ld: c_int) -> Option<TestConn> {
 /// forwarded connection.
 ///
 /// The forwarding step of the overlay closes its own copy of the
-/// number after the send. A later socket pair can then take that
+/// number after the send. A later socket set can then take that
 /// number. The overlay holds every lower number, so the second
 /// connection takes the number of the first one.
 ///
@@ -704,7 +704,7 @@ pub fn reuse_test_conn_number(ld: c_int) -> Option<TestConn> {
 /// Build one connection of the dial path.
 ///
 /// The overlay calls the connection step of its bounded dial. A
-/// socket pair stands for the connection of the tailnet, so the call
+/// socket set stands for the connection of the tailnet, so the call
 /// needs no control server. The live dial path runs in the overlay
 /// test of the `lptr` crate, against the headscale fixture.
 ///
@@ -757,7 +757,7 @@ pub fn reuse_test_dial_number(host_fd: c_int) -> Option<TestDialConn> {
 
 /// Return the cleanup count of one connection record.
 ///
-/// The cleanup closes the Go end of the socket pair and the
+/// The cleanup closes the Go end of the socket set and the
 /// connection of the tailnet. It must run one time for one
 /// connection.
 ///
@@ -2071,7 +2071,7 @@ fn attach_log_route(sd: TailscaleHandle, log: Arc<NodeLog>) {
     use std::os::fd::{IntoRawFd, OwnedFd};
 
     let (reader, writer) = match std::io::pipe() {
-        Ok(pair) => pair,
+        Ok(sockets) => sockets,
         Err(e) => {
             tracing::debug!(target: "tsnet", "the node log route is unavailable: {e}");
             unsafe { tailscale_set_logfd_tracked(sd, -1) };
@@ -2268,7 +2268,7 @@ static TEST_LISTEN_RECORDS: std::sync::atomic::AtomicBool =
 
 /// Make every listen build a listener record of a test (test hook).
 ///
-/// The record of a test carries the socket pair, the duplicate, and
+/// The record of a test carries the socket set, the duplicate, and
 /// the closed flag of a live listener. It needs no tailnet and no
 /// control server. A test of the listener cache therefore drives the
 /// ordinary listen path of the node.
