@@ -477,10 +477,10 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 }
 
 /// Status read timeout in seconds. An accepting-but-silent socket must
-/// not hang `lptr status` indefinitely. The long-running flows (control,
-/// grant) carry their own, longer deadlines:
-/// `LINK_STREAM_FIRST_READ_TIMEOUT_SECS` for the first message of the
-/// link stream and `LINK_STREAM_READ_TIMEOUT_SECS` for a later one.
+/// not hang `lptr status` indefinitely. The long-running flows of the
+/// control group and the grant group carry their own, longer deadlines.
+/// `LINK_STREAM_FIRST_READ_TIMEOUT_SECS` bounds the first message of
+/// the link stream. `LINK_STREAM_READ_TIMEOUT_SECS` bounds a later one.
 const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
 /// The bound for the runtime shutdown at the end of `service run`.

@@ -455,7 +455,7 @@ async fn handle_grant_allow_flow(
         return send_cancelled_final(writer, &ip.id).await;
     }
 
-    // Look up the peer short ID from the link manager so the CLI
+    // Look up the peer short ID from the link manager. The CLI then
     // prints "linked with <peer>" instead of the request ID.
     let peer_short_id = daemon
         .link_manager()
