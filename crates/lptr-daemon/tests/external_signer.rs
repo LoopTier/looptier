@@ -42,12 +42,12 @@ fn external_service() -> (Service, TempDir) {
 /// The signer of the requester lives outside the identity crate. It signs
 /// every handshake of the requester. The two services must derive their
 /// Device IDs the same way. They must pair over the exporter symbols, and
-/// then carry a ping on a paired session.
+/// then carry a ping on a linked session.
 ///
 /// Falsification: let `EcdsaP256Signer::sign` return a fixed byte string
 /// in `lptr-secure/src/signer_key.rs`, in place of the call to the device
 /// signer. The listener then cannot verify the key of the requester, the
-/// pairing dial fails, and the case goes RED.
+/// link dial fails, and the case goes RED.
 #[tokio::test]
 async fn pairing_through_start_with_signer() {
     let (external, _key_dir) = external_service();
@@ -109,7 +109,7 @@ async fn pairing_through_start_with_signer() {
         "the requester must store the target"
     );
 
-    // The paired session carries a ping.
+    // The linked session carries a ping.
     let rtt = ping_the_target(&external, &software).await;
     assert!(
         rtt < STEP_BOUND,

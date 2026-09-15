@@ -9,9 +9,9 @@
 //! the same certificate error, so the alert leaks no state. A policy refusal
 //! and a signature failure are not distinguishable.
 //!
-//! The listener holds one server verifier for each dial intent. The paired
-//! verifier admits a key of the trust store. The pairing verifier admits any
-//! P-256 key while the pairing gate is open. The mode of the session is the
+//! The listener holds one server verifier for each dial intent. The linked
+//! verifier admits a key of the trust store. The link verifier admits any
+//! P-256 key while the link gate is open. The mode of the session is the
 //! dial intent, so no lookup follows the handshake.
 
 use std::sync::Arc;
@@ -68,7 +68,7 @@ pub fn is_p256_spki(spki_der: &[u8]) -> bool {
 /// store keeps no third state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrustState {
-    /// The key belongs to a paired peer.
+    /// The key belongs to a linked peer.
     Known,
     /// The trust store has no record of the key.
     Unknown,
@@ -83,13 +83,13 @@ pub trait TrustLookup: Send + Sync {
     fn lookup(&self, spki_der: &[u8]) -> TrustState;
 }
 
-/// The pairing gate as the channel sees it.
+/// The link gate as the channel sees it.
 ///
 /// The trust layer implements this trait. The gate is open only while the user
-/// waits for a pairing. No cooldown runs, and one request is pending at most.
-pub trait PairingGate: Send + Sync {
-    /// Return true when the service may start a pairing right now.
-    fn may_pair_now(&self) -> bool;
+/// waits for a link. No cooldown runs, and one request is pending at most.
+pub trait LinkGate: Send + Sync {
+    /// Return true when the service may start a link right now.
+    fn may_link_now(&self) -> bool;
 }
 
 /// How the dialer checks the key of the listener.
@@ -99,7 +99,7 @@ pub enum ClientPolicy {
     Target(DeviceId),
     /// Any P-256 key is accepted, and its Device ID becomes the peer identity.
     ///
-    /// The dial walk uses this policy for an overlay pairing that starts
+    /// The dial walk uses this policy for an overlay link that starts
     /// without a Device ID.
     Learn,
 }
@@ -111,18 +111,18 @@ pub enum ClientPolicy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionMode {
     /// The peer is in the trust store. The session carries every stream.
-    Paired,
-    /// The gate admitted the peer for a pairing. The session carries at
-    /// most the pairing stream.
-    PairingOnly,
+    Linked,
+    /// The gate admitted the peer for a link. The session carries at
+    /// most the link stream.
+    LinkOnly,
 }
 
 impl From<DialKind> for SessionMode {
     /// The mode of a session is the intent that its dialer declared.
     fn from(kind: DialKind) -> Self {
         match kind {
-            DialKind::Link => Self::PairingOnly,
-            DialKind::Linked => Self::Paired,
+            DialKind::Link => Self::LinkOnly,
+            DialKind::Linked => Self::Linked,
         }
     }
 }
@@ -135,17 +135,17 @@ impl From<DialKind> for SessionMode {
 ///
 /// 1. `protocol_v2_required`: the preamble named protocol version 1.
 /// 2. `bad_dial_kind`: the kind byte named no dial intent.
-/// 3. `peer_unknown`: a paired dial came from a key with no trust record.
-/// 4. `gate_closed`: a pairing dial met a closed pairing gate, or the
-///    pairing layer refused the request after the handshake.
+/// 3. `peer_unknown`: a linked dial came from a key with no trust record.
+/// 4. `gate_closed`: a link dial met a closed link gate, or the
+///    link layer refused the request after the handshake.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusalReason {
-    /// A paired dial carried a key that the trust store does not hold.
+    /// A linked dial carried a key that the trust store does not hold.
     PeerUnknown,
-    /// The pairing gate refused the connection or the request.
+    /// The link gate refused the connection or the request.
     ///
-    /// The verifier of a pairing dial reads the gate at the handshake. The
-    /// pairing layer reads it again for the request itself. A cooldown or a
+    /// The verifier of a link dial reads the gate at the handshake. The
+    /// link layer reads it again for the request itself. A cooldown or a
     /// pending request closes the gate at both moments.
     GateClosed,
     /// The preamble named another protocol version.
@@ -180,8 +180,8 @@ enum Role {
         intent: DialKind,
         /// The trust store of the service.
         trust: Arc<dyn TrustLookup>,
-        /// The pairing gate of the service.
-        gate: Arc<dyn PairingGate>,
+        /// The link gate of the service.
+        gate: Arc<dyn LinkGate>,
     },
     /// The dialer side: the dial policy decides.
     Client {
@@ -205,13 +205,13 @@ pub struct PeerVerifier {
 impl PeerVerifier {
     /// Build the listener policy of one dial intent.
     ///
-    /// A paired dial needs a key of the trust store. A pairing dial needs an
-    /// open pairing gate. The gate admits a known key too. The pairing layer
-    /// then answers that the peer is already paired.
+    /// A linked dial needs a key of the trust store. A link dial needs an
+    /// open link gate. The gate admits a known key too. The link layer
+    /// then answers that the peer is already linked.
     pub fn server(
         intent: DialKind,
         trust: Arc<dyn TrustLookup>,
-        gate: Arc<dyn PairingGate>,
+        gate: Arc<dyn LinkGate>,
     ) -> Arc<Self> {
         Arc::new(Self {
             role: Role::Server {
@@ -312,14 +312,14 @@ impl ClientCertVerifier for PeerVerifier {
         // The Device ID derivation also checks the key form.
         let device_id = Self::device_id_of(end_entity)?;
         let (admitted, reason) = match intent {
-            // A paired dial needs a record. A removed peer has none.
+            // A linked dial needs a record. A removed peer has none.
             DialKind::Linked => (
                 trust.lookup(end_entity.as_ref()) == TrustState::Known,
                 RefusalReason::PeerUnknown,
             ),
-            // A pairing dial needs an open gate. The key may be known: the
-            // pairing layer then answers that the peer is already paired.
-            DialKind::Link => (gate.may_pair_now(), RefusalReason::GateClosed),
+            // A link dial needs an open gate. The key may be known: the
+            // link layer then answers that the peer is already linked.
+            DialKind::Link => (gate.may_link_now(), RefusalReason::GateClosed),
         };
         if admitted {
             return Ok(ClientCertVerified::assertion());
@@ -450,11 +450,11 @@ mod tests {
         }
     }
 
-    /// A pairing gate with a fixed answer.
+    /// A link gate with a fixed answer.
     struct TestGate(bool);
 
-    impl PairingGate for TestGate {
-        fn may_pair_now(&self) -> bool {
+    impl LinkGate for TestGate {
+        fn may_link_now(&self) -> bool {
             self.0
         }
     }
@@ -523,16 +523,16 @@ mod tests {
         assert!(!is_p256_spki(&[]), "an empty key must fail");
     }
 
-    /// A paired dial needs a key of the trust store, gate or no gate.
+    /// A linked dial needs a key of the trust store, gate or no gate.
     ///
     /// A removed peer keeps no record, so its key answers `Unknown` here.
-    /// The open gate must not admit it: the dialer asked for a paired
+    /// The open gate must not admit it: the dialer asked for a linked
     /// session.
     ///
-    /// Falsification: admit an `Unknown` key on the paired arm of
+    /// Falsification: admit an `Unknown` key on the linked arm of
     /// `verify_client_cert`. The two refusal assertions then go RED.
     #[test]
-    fn paired_intent_admits_a_known_key_only() {
+    fn linked_intent_admits_a_known_key_only() {
         let known = fresh_spki();
         let removed = fresh_spki();
 
@@ -542,11 +542,11 @@ mod tests {
                 verifier
                     .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
                     .is_ok(),
-                "a known key must pass a paired dial"
+                "a known key must pass a linked dial"
             );
             let error = verifier
                 .verify_client_cert(&CertificateDer::from(removed.clone()), &[], now())
-                .expect_err("a key without a record must fail a paired dial");
+                .expect_err("a key without a record must fail a linked dial");
             assert!(matches!(
                 error,
                 Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
@@ -554,15 +554,15 @@ mod tests {
         }
     }
 
-    /// A pairing dial follows the gate for every key.
+    /// A link dial follows the gate for every key.
     ///
-    /// The gate admits a known key too. The pairing layer then answers that
-    /// the peer is already paired.
+    /// The gate admits a known key too. The link layer then answers that
+    /// the peer is already linked.
     ///
-    /// Falsification: read the trust store on the pairing arm of
+    /// Falsification: read the trust store on the link arm of
     /// `verify_client_cert`. The unknown-key assertion then goes RED.
     #[test]
-    fn pairing_intent_follows_the_gate() {
+    fn link_intent_follows_the_gate() {
         let known = fresh_spki();
         let unknown = fresh_spki();
 
@@ -582,7 +582,7 @@ mod tests {
         for key in [unknown, known] {
             let error = closed
                 .verify_client_cert(&CertificateDer::from(key), &[], now())
-                .expect_err("a closed gate must refuse a pairing dial");
+                .expect_err("a closed gate must refuse a link dial");
             assert!(matches!(
                 error,
                 Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
@@ -796,8 +796,8 @@ mod tests {
     /// assertions then go RED.
     #[test]
     fn session_mode_follows_the_dial_intent() {
-        assert_eq!(SessionMode::from(DialKind::Linked), SessionMode::Paired);
-        assert_eq!(SessionMode::from(DialKind::Link), SessionMode::PairingOnly);
+        assert_eq!(SessionMode::from(DialKind::Linked), SessionMode::Linked);
+        assert_eq!(SessionMode::from(DialKind::Link), SessionMode::LinkOnly);
     }
 
     /// Each refusal carries its fixed log word.

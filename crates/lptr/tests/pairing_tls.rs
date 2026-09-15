@@ -339,7 +339,7 @@ fn verify_timeout_aborts() {
 /// A removed peer is refused, and a new pairing brings it back.
 ///
 /// The target removes the peer, so its key leaves the trust store. The next
-/// paired dial of that peer meets the listener refusal. The message sends
+/// linked dial of that peer meets the listener refusal. The message sends
 /// the user to `point remove` and to a new `pair request`, and that path
 /// pairs the two Devices again.
 ///
@@ -382,7 +382,7 @@ fn remove_then_refused() {
     );
     std::thread::sleep(REMOVE_WAIT);
 
-    // The removed peer dials as a paired peer and meets the refusal.
+    // The removed peer dials as a linked peer and meets the refusal.
     let ping = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")
         .args(["point", "ping", &id_b])
@@ -499,12 +499,12 @@ fn overlay_pairing_learn() {
     );
     assert!(
         run.request.success(),
-        "the overlay pairing must complete: {}",
+        "the overlay link must complete: {}",
         run.request.stderr_text()
     );
     assert!(
         run.allow.success(),
-        "the target must complete the overlay pairing: {}",
+        "the target must complete the overlay link: {}",
         run.allow.stderr_text()
     );
     assert_eq!(

@@ -17,8 +17,8 @@ use crate::{Daemon, ProbeFailure, SessionCmd, SessionTaskContext};
 /// Errors from local session admission. None of these values contains TLS or frame data.
 #[derive(Debug, thiserror::Error)]
 pub enum AdmissionError {
-    /// Only a paired handshake can enter paired admission.
-    #[error("the candidate is not a paired session")]
+    /// Only a linked handshake can enter paired admission.
+    #[error("the candidate is not a linked session")]
     WrongMode,
     /// The candidate metadata does not name the authenticated peer.
     #[error("the candidate does not match the authenticated peer")]
@@ -46,7 +46,7 @@ pub enum AdmissionError {
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
-/// Errors from paired peer removal.
+/// Errors from linked peer removal.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PeerRemovalError {
     /// A local state lock is poisoned.
@@ -377,7 +377,7 @@ impl Daemon {
         outcome: &HandshakeOutcome,
         session: &Session,
     ) -> Result<TrustVersion, AdmissionError> {
-        if outcome.mode() != SessionMode::Paired || session.mode() != SessionMode::Paired {
+        if outcome.mode() != SessionMode::Linked || session.mode() != SessionMode::Linked {
             return Err(AdmissionError::WrongMode);
         }
         if outcome.peer_device_id() != session.peer() {
@@ -554,13 +554,13 @@ impl Daemon {
         table.insert(session);
         channels.insert(peer.clone(), sender);
         tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
-            retired_session_id = retired.map(SessionId::as_u64), "paired session ready");
+            retired_session_id = retired.map(SessionId::as_u64), "linked session ready");
         // The start gate prevents another worker from processing a frame before the ready record.
         let _ = activate.send(());
         Ok(request)
     }
 
-    /// Remove one paired peer and retire its captured managed Session.
+    /// Remove one linked peer and retire its captured managed Session.
     ///
     /// Trust removal finishes before this method waits for per-peer admission state.
     /// A later Session with another identifier remains active.
@@ -750,7 +750,7 @@ mod tests {
         let temp = tempfile::TempDir::new().unwrap();
         let daemon = Daemon::start(temp.path().to_path_buf()).unwrap();
         let peer = daemon.identity().device_id().clone();
-        let session = Session::new(peer.clone(), SessionMode::Paired, false);
+        let session = Session::new(peer.clone(), SessionMode::Linked, false);
         let invalidation = session.invalidation_receiver();
         daemon.sessions.lock().unwrap().insert(session);
         let (sender, mut receiver) = tokio::sync::mpsc::channel(16);

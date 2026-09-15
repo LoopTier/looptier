@@ -233,7 +233,7 @@ async fn handle_ping(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(err);
     }
 
-    // Resolve the prefix to a paired peer.
+    // Resolve the prefix to a linked peer.
     let peer_id = {
         let ts = match daemon.trust_store().lock() {
             Ok(g) => g,
@@ -367,7 +367,7 @@ async fn handle_paths(daemon: &Arc<Daemon>, params: &[u8]) -> ServerMsg {
         return ServerMsg::err(err);
     }
 
-    // Resolve the prefix to a paired peer.
+    // Resolve the prefix to a linked peer.
     let peer_id = {
         let ts = match daemon.trust_store().lock() {
             Ok(g) => g,
@@ -581,7 +581,7 @@ fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 /// Handle the `pair_cancel` command.
 ///
 /// For outbound requests: signals the running `handle_pair_request_flow`
-/// to send `PairCancel` on the pairing stream and abort the flow. The
+/// to send `PairCancel` on the link stream and abort the flow. The
 /// flow task handles the wire message; this handler only transitions the
 /// pairing manager state.
 ///
@@ -798,8 +798,8 @@ async fn get_or_dial(
 
 /// Convert a failed handshake of a dial to an IPC server message.
 ///
-/// Every dial path uses this function. The paths are the paired dial,
-/// the pairing dial on the local network, and the pairing dial over an
+/// Every dial path uses this function. The paths are the linked dial,
+/// the link dial on the local network, and the link dial over an
 /// overlay. One failure therefore reaches the user with one error code
 /// and one message key.
 pub fn dial_secure_error_to_msg(error: lptr_secure::SecureError) -> ServerMsg {

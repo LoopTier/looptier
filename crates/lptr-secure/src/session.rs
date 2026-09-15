@@ -75,14 +75,14 @@ pub struct Session {
 impl Session {
     /// Create a session for a completed handshake.
     ///
-    /// A pairing-only session carries at most the pairing stream. The
+    /// A link-only session carries at most the link stream. The
     /// multiplexer enforces that limit.
     pub fn new(peer: DeviceId, mode: SessionMode, is_initiator: bool) -> Self {
         Self {
             id: SessionId(NEXT_SESSION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
             peer,
             mode,
-            mux: Mux::new(is_initiator, mode == SessionMode::PairingOnly),
+            mux: Mux::new(is_initiator, mode == SessionMode::LinkOnly),
             is_initiator,
             established_at: Instant::now(),
             connected_profile: None,
@@ -182,7 +182,7 @@ impl std::fmt::Debug for Session {
 /// that frame as a big-endian `u16`.
 ///
 /// Every stream of protocol version 2 uses this codec: the control stream,
-/// a data stream, and the pairing stream. One frame format serves them all.
+/// a data stream, and the link stream. One frame format serves them all.
 ///
 /// The call returns the bytes that it put on the stream. The number holds
 /// the prefix and the frame. Both travel inside the TLS records, so both
@@ -400,7 +400,7 @@ pub fn tiebreak_keep_initiator(local: &DeviceId, remote: &DeviceId) -> bool {
 /// When a simultaneous connect produces two sessions for the same peer,
 /// [`insert`](SessionTable::insert) resolves the tie: it keeps the session
 /// whose initiator has the smaller Device ID and drops the other. Both ends
-/// compute the same winner, so exactly one session survives across the pair.
+/// compute the same winner, so exactly one session survives on both ends.
 pub struct SessionTable {
     /// Active sessions indexed by remote peer.
     sessions: HashMap<DeviceId, Session>,
@@ -419,13 +419,13 @@ impl SessionTable {
 
     /// Apply the existing selection rule without changing either session.
     ///
-    /// A pairing-only candidate cannot replace a paired session.
+    /// A link-only candidate cannot replace a linked session.
     pub fn permits_replacement(&self, candidate: &Session) -> bool {
         let Some(existing) = self.sessions.get(candidate.peer()) else {
             return true;
         };
         if candidate.mode() != existing.mode() {
-            return candidate.mode() == SessionMode::Paired;
+            return candidate.mode() == SessionMode::Linked;
         }
         candidate.is_initiator() == existing.is_initiator()
             || candidate.is_initiator() == tiebreak_keep_initiator(&self.local_id, existing.peer())
@@ -707,13 +707,13 @@ mod tests {
     fn table_invalidation_reaches_retained_metadata() {
         let local = test_id(30);
         let peer = test_id(31);
-        let old = Session::new(peer.clone(), SessionMode::Paired, false);
+        let old = Session::new(peer.clone(), SessionMode::Linked, false);
         let old_id = old.id();
         let old_at = old.established_at();
         let old_signal = old.invalidation_receiver();
         let mut table = SessionTable::new(local);
         table.insert(old);
-        let mut new = Session::new(peer.clone(), SessionMode::Paired, false);
+        let mut new = Session::new(peer.clone(), SessionMode::Linked, false);
         new.set_established_at_for_test(old_at + std::time::Duration::from_secs(1));
         let new_id = new.id();
         let new_at = new.established_at();
@@ -746,8 +746,8 @@ mod tests {
         let peer = test_id(33);
         let keep_initiator = tiebreak_keep_initiator(&local, &peer);
         for winner_first in [true, false] {
-            let winner = Session::new(peer.clone(), SessionMode::Paired, keep_initiator);
-            let loser = Session::new(peer.clone(), SessionMode::Paired, !keep_initiator);
+            let winner = Session::new(peer.clone(), SessionMode::Linked, keep_initiator);
+            let loser = Session::new(peer.clone(), SessionMode::Linked, !keep_initiator);
             let winner_id = winner.id();
             let loser_id = loser.id();
             let winner_at = winner.established_at();
@@ -776,32 +776,32 @@ mod tests {
     /// The session and the table print no address and no key.
     #[test]
     fn debug_impls_exist() {
-        let session = Session::new(test_id(1), SessionMode::Paired, true);
+        let session = Session::new(test_id(1), SessionMode::Linked, true);
         let text = format!("{session:?}");
-        assert!(text.contains("Paired"), "the mode must show: {text}");
+        assert!(text.contains("Linked"), "the mode must show: {text}");
 
         let table = SessionTable::new(test_id(2));
         assert!(format!("{table:?}").contains("session_count"));
     }
 
-    /// A pairing-only session drives the pairing-only multiplexer.
+    /// A link-only session drives the link-only multiplexer.
     #[test]
-    fn pairing_only_session_limits_the_mux() {
-        let mut session = Session::new(test_id(3), SessionMode::PairingOnly, true);
-        assert!(session.mux().is_pairing_only());
+    fn link_only_session_limits_the_mux() {
+        let mut session = Session::new(test_id(3), SessionMode::LinkOnly, true);
+        assert!(session.mux().is_link_only());
         session
             .mux_mut()
             .open_stream()
-            .expect("the pairing stream must open");
+            .expect("the link stream must open");
         assert!(
             session.mux_mut().open_stream().is_err(),
-            "a pairing-only session carries one stream"
+            "a link-only session carries one stream"
         );
 
-        let mut paired = Session::new(test_id(4), SessionMode::Paired, true);
-        assert!(!paired.mux().is_pairing_only());
-        paired.mux_mut().open_stream().expect("the first stream");
-        paired.mux_mut().open_stream().expect("the second stream");
+        let mut linked = Session::new(test_id(4), SessionMode::Linked, true);
+        assert!(!linked.mux().is_link_only());
+        linked.mux_mut().open_stream().expect("the first stream");
+        linked.mux_mut().open_stream().expect("the second stream");
     }
 
     /// A frame round-trips through the codec with its bytes intact.
@@ -913,9 +913,9 @@ mod tests {
         let local_id = test_id(10);
         let remote_id = test_id(11);
 
-        let s1 = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let s1 = Session::new(remote_id.clone(), SessionMode::Linked, true);
         let t1_time = s1.established_at();
-        let s2 = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let s2 = Session::new(remote_id.clone(), SessionMode::Linked, true);
 
         let mut table = SessionTable::new(local_id.clone());
         assert!(table.insert(s1).is_none(), "first insert must succeed");
@@ -937,9 +937,9 @@ mod tests {
         assert_eq!(table.len(), 1);
 
         // The same rule holds for two responder sessions.
-        let r1 = Session::new(remote_id.clone(), SessionMode::Paired, false);
+        let r1 = Session::new(remote_id.clone(), SessionMode::Linked, false);
         let r1_time = r1.established_at();
-        let r2 = Session::new(remote_id.clone(), SessionMode::Paired, false);
+        let r2 = Session::new(remote_id.clone(), SessionMode::Linked, false);
         let mut table2 = SessionTable::new(local_id);
         assert!(table2.insert(r1).is_none());
         let evicted2 = table2
@@ -959,7 +959,7 @@ mod tests {
         let local_id = test_id(20);
         let remote_id = test_id(21);
 
-        let old = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let old = Session::new(remote_id.clone(), SessionMode::Linked, true);
         let old_id = old.id();
         let old_ts = old.established_at();
 
@@ -967,7 +967,7 @@ mod tests {
         assert!(table.insert(old).is_none());
 
         // A reconnect displaces the old allocation.
-        let mut current = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let mut current = Session::new(remote_id.clone(), SessionMode::Linked, true);
         current.set_established_at_for_test(old_ts + std::time::Duration::from_secs(1));
         let current_id = current.id();
         let current_ts = current.established_at();
@@ -1001,7 +1001,7 @@ mod tests {
         let remote_id = test_id(35);
         let shared_at = Instant::now();
 
-        let mut old = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let mut old = Session::new(remote_id.clone(), SessionMode::Linked, true);
         old.set_established_at_for_test(shared_at);
         let old_id = old.id();
         let old_signal = old.invalidation_receiver();
@@ -1009,7 +1009,7 @@ mod tests {
         let mut table = SessionTable::new(local_id);
         assert!(table.insert(old).is_none(), "the first insert must succeed");
 
-        let mut replacement = Session::new(remote_id.clone(), SessionMode::Paired, true);
+        let mut replacement = Session::new(remote_id.clone(), SessionMode::Linked, true);
         replacement.set_established_at_for_test(shared_at);
         let replacement_id = replacement.id();
         let mut replacement_signal = replacement.invalidation_receiver();

@@ -218,27 +218,27 @@ impl NetworkStack for ScanStack {
 
 /// The state that the request set of one service needs.
 struct ReplyState {
-    /// The Device ID prefix of the paired peer.
+    /// The Device ID prefix of the linked peer.
     peer_prefix: String,
     /// The identifier of the pending inbound request.
     inbound_id: String,
     /// The identifier of the pending outbound request.
     outbound_id: String,
-    /// The pairing material of the pending inbound request.
+    /// The SAS material of the pending inbound request.
     inbound_material: Vec<u8>,
-    /// The pairing material of the pending outbound request.
+    /// The SAS material of the pending outbound request.
     outbound_material: Vec<u8>,
 }
 
 /// Build the state that the full request set needs.
 ///
 /// The registry takes one overlay profile, and the overlay state takes a
-/// stack for it. Two pairing handshakes with a third service give the
+/// stack for it. Two link handshakes with a third service give the
 /// pairing manager one pending inbound request and one pending outbound
 /// request. Every item is production state. The registry, the overlay
 /// map, and the pairing manager hold it.
 ///
-/// Each pending request carries a pairing material of its own. The call
+/// Each pending request carries a SAS material of its own. The call
 /// returns both values, so the scan of the case covers them.
 async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) -> ReplyState {
     {
@@ -269,14 +269,14 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
     let (dial_outcome, _third_listen) = pairing_outcomes(service, third).await;
 
     // The two outcomes move into the manager below. The case reads the
-    // pairing material of each one first, and it keeps both values.
+    // SAS material of each one first, and it keeps both values.
     let inbound_material = listen_outcome
         .sas_material()
         .expect("a pairing listen must export the material")
         .to_vec();
     let outbound_material = dial_outcome
         .sas_material()
-        .expect("a pairing dial must export the material")
+        .expect("a link dial must export the material")
         .to_vec();
 
     let mut manager = service
@@ -485,7 +485,7 @@ async fn one_streamed_reply(service: &Service, cmd: &str, params: Vec<u8>, index
 
 /// Ask one service for the two streamed replies.
 ///
-/// The pair request names the paired peer, so the flow answers that the
+/// The pair request names the linked peer, so the flow answers that the
 /// two are paired. The allow names a request that no responder waits
 /// for, so the flow answers that it found no request. Both answers come
 /// from the production flow.
@@ -507,13 +507,13 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
     ]
 }
 
-/// No signature and no pairing material leaves the two services.
+/// No signature and no SAS material leaves the two services.
 ///
 /// Two services start on recording signers through the signer
 /// constructor. They pair, they ping, and they then answer every request
 /// of the local interface. The case holds every DER signature of both
 /// signers and the exporter material of both ends. It also holds the
-/// pairing material of the four pending requests. None of them may
+/// SAS material of the four pending requests. None of them may
 /// appear in the log or in any reply, in five written forms or raw.
 ///
 /// The daemon layer holds no key material of its own. The identity gives
@@ -527,7 +527,7 @@ async fn streamed_replies(service: &Service, state: &ReplyState) -> Vec<Reply> {
 /// `handle_pair_status` (`lptr-daemon/src/router.rs`) and write the
 /// signature into the peer name of the reply. The scan of that reply then
 /// goes RED, because the recorder holds the new signature. For a pending
-/// value, write the pairing material of the request into the peer name in
+/// value, write the SAS material of the request into the peer name in
 /// the same handler. The scan of the pair status reply then goes RED.
 #[tokio::test]
 async fn no_secret_in_the_log_or_a_reply() {
@@ -612,7 +612,7 @@ async fn no_secret_in_the_log_or_a_reply() {
         let signatures = recorder.signatures();
         assert!(
             signatures.len() >= 2,
-            "the {role} must sign the pairing and the paired handshake"
+            "the {role} must sign the pairing and the linked handshake"
         );
         secrets.extend(signatures);
     }
@@ -624,7 +624,7 @@ async fn no_secret_in_the_log_or_a_reply() {
     secrets.push(materials.requester);
     secrets.push(materials.target);
 
-    // Every pending request of the two services holds a pairing material
+    // Every pending request of the two services holds a SAS material
     // of its own. The completed pairing above holds another one. A reply
     // that leaks a pending value must fail the scan as well.
     let mut pending: Vec<Vec<u8>> = Vec::new();
@@ -636,7 +636,7 @@ async fn no_secret_in_the_log_or_a_reply() {
         assert_eq!(
             material.len(),
             material_len,
-            "a pending request must hold a full pairing material"
+            "a pending request must hold a full SAS material"
         );
         assert!(
             !secrets.contains(material),

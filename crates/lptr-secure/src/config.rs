@@ -23,7 +23,7 @@ use rustls::{ClientConfig, ServerConfig};
 use crate::SecureError;
 use crate::crypto_provider;
 use crate::signer_key::certified_key;
-use crate::verifier::{ClientPolicy, PairingGate, PeerVerifier, TrustLookup};
+use crate::verifier::{ClientPolicy, LinkGate, PeerVerifier, TrustLookup};
 
 /// The application protocol name of the version 2 channel.
 ///
@@ -95,13 +95,13 @@ pub fn client_config(
 /// Build the TLS configuration of the listener for one dial intent.
 ///
 /// The listener requires a client key. The verifier of `intent` checks that
-/// key: a paired dial needs a record in the trust store, and a pairing dial
-/// needs an open pairing gate. The listener presents its own raw public key
+/// key: a linked dial needs a record in the trust store, and a link dial
+/// needs an open link gate. The listener presents its own raw public key
 /// only to a dialer that offers [`ALPN_V2`].
 pub fn server_config(
     signer: Arc<dyn DeviceSigner>,
     trust: Arc<dyn TrustLookup>,
-    gate: Arc<dyn PairingGate>,
+    gate: Arc<dyn LinkGate>,
     intent: DialKind,
 ) -> Result<Arc<ServerConfig>, SecureError> {
     server_config_with_key(certified_key(signer), trust, gate, intent)
@@ -113,7 +113,7 @@ pub fn server_config(
 fn server_config_with_key(
     key: Arc<CertifiedKey>,
     trust: Arc<dyn TrustLookup>,
-    gate: Arc<dyn PairingGate>,
+    gate: Arc<dyn LinkGate>,
     intent: DialKind,
 ) -> Result<Arc<ServerConfig>, SecureError> {
     let mut config = ServerConfig::builder_with_provider(crypto_provider())
@@ -138,10 +138,10 @@ fn server_config_with_key(
 /// the service. Only the peer policy differs.
 #[derive(Debug)]
 pub struct ServerConfigs {
-    /// The configuration of a paired dial.
-    paired: Arc<ServerConfig>,
-    /// The configuration of a pairing dial.
-    pairing: Arc<ServerConfig>,
+    /// The configuration of a linked dial.
+    linked: Arc<ServerConfig>,
+    /// The configuration of a link dial.
+    link: Arc<ServerConfig>,
 }
 
 impl ServerConfigs {
@@ -149,25 +149,25 @@ impl ServerConfigs {
     pub fn new(
         signer: Arc<dyn DeviceSigner>,
         trust: Arc<dyn TrustLookup>,
-        gate: Arc<dyn PairingGate>,
+        gate: Arc<dyn LinkGate>,
     ) -> Result<Self, SecureError> {
         let key = certified_key(signer);
         Ok(Self {
-            paired: server_config_with_key(
+            linked: server_config_with_key(
                 Arc::clone(&key),
                 Arc::clone(&trust),
                 Arc::clone(&gate),
                 DialKind::Linked,
             )?,
-            pairing: server_config_with_key(key, trust, gate, DialKind::Link)?,
+            link: server_config_with_key(key, trust, gate, DialKind::Link)?,
         })
     }
 
     /// Return the configuration that serves the given dial intent.
     pub fn of(&self, intent: DialKind) -> Arc<ServerConfig> {
         match intent {
-            DialKind::Linked => Arc::clone(&self.paired),
-            DialKind::Link => Arc::clone(&self.pairing),
+            DialKind::Linked => Arc::clone(&self.linked),
+            DialKind::Link => Arc::clone(&self.link),
         }
     }
 }
@@ -233,11 +233,11 @@ mod tests {
         }
     }
 
-    /// A pairing gate that stays closed.
+    /// A link gate that stays closed.
     struct ClosedGate;
 
-    impl PairingGate for ClosedGate {
-        fn may_pair_now(&self) -> bool {
+    impl LinkGate for ClosedGate {
+        fn may_link_now(&self) -> bool {
             false
         }
     }
@@ -287,13 +287,13 @@ mod tests {
         let configs = ServerConfigs::new(signer, Arc::new(EmptyTrust), Arc::new(ClosedGate))
             .expect("both configurations must build");
 
-        let paired = configs.of(DialKind::Linked);
-        let pairing = configs.of(DialKind::Link);
+        let linked = configs.of(DialKind::Linked);
+        let link = configs.of(DialKind::Link);
         assert!(
-            !Arc::ptr_eq(&paired, &pairing),
+            !Arc::ptr_eq(&linked, &link),
             "each intent must have its own configuration"
         );
-        for config in [&paired, &pairing] {
+        for config in [&linked, &link] {
             assert_eq!(config.alpn_protocols, vec![ALPN_V2.to_vec()]);
             assert_eq!(config.send_tls13_tickets, 0, "no ticket may leave");
         }

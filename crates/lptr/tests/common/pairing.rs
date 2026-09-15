@@ -124,7 +124,7 @@ pub struct PairingRun {
     pub triple: String,
     /// The peer line that the requester showed before its symbols.
     ///
-    /// An overlay pairing learns the peer identity from the key of the
+    /// An overlay link learns the peer identity from the key of the
     /// handshake, and the command names it here. A local pairing already
     /// knows the identity and prints no such line.
     pub peer_line: String,
@@ -151,7 +151,7 @@ pub struct PairingRun {
 /// Drive one pairing from the requester to the target.
 ///
 /// `peer` names the target for `pair request`. `network` holds the profile
-/// name of an overlay pairing, or `None` for the local path. `pick` selects
+/// name of an overlay link, or `None` for the local path. `pick` selects
 /// what the target answers.
 #[allow(dead_code)]
 pub fn drive_pairing(

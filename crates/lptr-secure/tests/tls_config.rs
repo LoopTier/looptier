@@ -11,7 +11,7 @@ use lptr_secure::DialKind;
 use lptr_secure::config::{ALPN_V2, client_config, require_alpn_v2, server_config, server_name};
 use lptr_secure::signer_key::certified_key;
 use lptr_secure::verifier::{
-    ClientPolicy, PairingGate, PeerVerifier, SessionMode, TrustLookup, TrustState,
+    ClientPolicy, LinkGate, PeerVerifier, SessionMode, TrustLookup, TrustState,
 };
 use lptr_secure::{SecureError, crypto_provider};
 use rustls::server::{AlwaysResolvesServerRawPublicKeys, NoServerSessionStorage};
@@ -23,7 +23,7 @@ use tokio_rustls::{TlsAcceptor, TlsConnector, client, server};
 /// The buffer size of the in-memory connection.
 const DUPLEX_SIZE: usize = 64 * 1024;
 
-/// The exporter label of the pairing symbols.
+/// The exporter label of the verification symbols.
 const SAS_LABEL: &[u8] = b"EXPERIMENTAL-LPTR-SAS-v3";
 
 /// A trust store over a fixed set of keys.
@@ -42,11 +42,11 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate with a fixed answer.
+/// A link gate with a fixed answer.
 struct TestGate(bool);
 
-impl PairingGate for TestGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for TestGate {
+    fn may_link_now(&self) -> bool {
         self.0
     }
 }
@@ -80,7 +80,7 @@ impl Party {
 
 /// Build a listener configuration of one dial intent.
 ///
-/// The trust store holds `known`, and the pairing gate answers `gate_open`.
+/// The trust store holds `known`, and the link gate answers `gate_open`.
 /// The verifier of `intent` reads one of the two.
 fn listener_config(
     server: &Party,
@@ -189,7 +189,7 @@ fn assert_alert(error: &io::Error, expected: AlertDescription) {
     }
 }
 
-/// A paired dial completes and reports the fixed channel rules.
+/// A linked dial completes and reports the fixed channel rules.
 #[tokio::test]
 async fn handshake_paired() {
     let dialer = Party::new();
@@ -244,7 +244,7 @@ async fn handshake_paired() {
     );
 }
 
-/// Both ends export the same pairing material, and two sessions differ.
+/// Both ends export the same SAS material, and two sessions differ.
 #[tokio::test]
 async fn exporter_equal() {
     let dialer = Party::new();
@@ -396,7 +396,7 @@ async fn unknown_key_gate_closed() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
-    // The pairing gate is closed, so the pairing dial finds no policy that
+    // The link gate is closed, so the link dial finds no policy that
     // admits it.
     let server_cfg = listener_config(&listener, Vec::new(), false, DialKind::Link);
 
@@ -443,7 +443,7 @@ async fn unknown_key_gate_closed() {
     );
 }
 
-/// An unknown key with an open gate gives a pairing-only session.
+/// An unknown key with an open gate gives a link-only session.
 #[tokio::test]
 async fn unknown_key_gate_open() {
     let dialer = Party::new();
@@ -471,8 +471,8 @@ async fn unknown_key_gate_open() {
     );
     assert_eq!(
         SessionMode::from(DialKind::Link),
-        SessionMode::PairingOnly,
-        "a pairing dial gives a pairing-only session"
+        SessionMode::LinkOnly,
+        "a link dial gives a link-only session"
     );
 }
 

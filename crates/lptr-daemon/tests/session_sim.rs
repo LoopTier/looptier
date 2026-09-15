@@ -1,4 +1,4 @@
-//! Simulation tests for the paired session task, the ping round trip, the
+//! Simulation tests for the linked session task, the ping round trip, the
 //! simultaneous-connect tie-break, and the peer-rejected error mapping.
 //!
 //! These tests run over tokio duplex streams. No real network traffic.
@@ -27,7 +27,7 @@ fn test_id(seed: u8) -> DeviceId {
     DeviceId::from_spki(&[seed; 91])
 }
 
-/// The two ends of one paired handshake over a duplex stream.
+/// The two ends of one linked handshake over a duplex stream.
 struct PairedLink {
     /// The stream of the dialer.
     dial_stream: client::TlsStream<tokio::io::DuplexStream>,
@@ -43,7 +43,7 @@ struct PairedLink {
     id_b: DeviceId,
 }
 
-/// Run one paired handshake and build a session record on each end.
+/// Run one linked handshake and build a session record on each end.
 async fn paired_link() -> PairedLink {
     let dialer = Party::new();
     let listener = Party::new();
@@ -63,14 +63,14 @@ async fn paired_link() -> PairedLink {
     let (listened, _listener) = listen.await.expect("the listen task must finish");
     let (listen_stream, listen_outcome) = listened.expect("the listen must complete");
 
-    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+    assert_eq!(dial_outcome.mode(), SessionMode::Linked);
     assert_eq!(listen_outcome.peer_device_id(), &id_a);
 
     PairedLink {
         dial_stream,
         listen_stream,
-        dial_session: Session::new(id_b.clone(), SessionMode::Paired, true),
-        listen_session: Session::new(id_a.clone(), SessionMode::Paired, false),
+        dial_session: Session::new(id_b.clone(), SessionMode::Linked, true),
+        listen_session: Session::new(id_a.clone(), SessionMode::Linked, false),
         id_a,
         id_b,
     }
@@ -201,8 +201,8 @@ async fn simultaneous_connect_tiebreak_agrees() {
     let a_is_smaller = id_a.as_bytes() < id_b.as_bytes();
 
     // A's view: A initiated to B (session_ab), B initiated to A (session_ba).
-    let session_ab = Session::new(id_b.clone(), SessionMode::Paired, true);
-    let session_ba_on_a = Session::new(id_b.clone(), SessionMode::Paired, false);
+    let session_ab = Session::new(id_b.clone(), SessionMode::Linked, true);
+    let session_ba_on_a = Session::new(id_b.clone(), SessionMode::Linked, false);
 
     let mut table_a = SessionTable::new(id_a.clone());
     let evicted_1 = table_a.insert(session_ab);
@@ -228,8 +228,8 @@ async fn simultaneous_connect_tiebreak_agrees() {
     }
 
     // B's view: same logic, mirror.
-    let session_ba_on_b = Session::new(id_a.clone(), SessionMode::Paired, true);
-    let session_ab_on_b = Session::new(id_a.clone(), SessionMode::Paired, false);
+    let session_ba_on_b = Session::new(id_a.clone(), SessionMode::Linked, true);
+    let session_ab_on_b = Session::new(id_a.clone(), SessionMode::Linked, false);
 
     let mut table_b = SessionTable::new(id_b.clone());
     table_b.insert(session_ba_on_b);
@@ -339,7 +339,7 @@ async fn closed_connection_maps_to_the_dial_failure() {
 
 /// Run one command against a listener that refuses this device.
 ///
-/// The listener knows no key and keeps its pairing gate closed. Its trust
+/// The listener knows no key and keeps its link gate closed. Its trust
 /// lookup waits `delay` before it answers. The caller can therefore move
 /// the refusal behind any fixed window of the dialer. The returned
 /// directory keeps the data of the daemon alive for the assertions.
@@ -542,18 +542,18 @@ async fn a_paths_request_to_a_resetting_peer_reports_the_dial_failure() {
     assert_dial_failed(reply);
 }
 
-/// A removed peer refuses the paired dial and admits a new pairing.
+/// A removed peer refuses the linked dial and admits a new pairing.
 ///
 /// The peer ran `point remove`, so its trust store holds no record of this
-/// device. Its pairing gate is open, because the user waits for a new
-/// pairing. The paired dial of the ping must still fail. The dialer asked
-/// for a paired session, and the peer holds no record. The user then reads
-/// the refusal with the recovery hint. The new pairing dial passes the open
+/// device. Its link gate is open, because the user waits for a new
+/// pairing. The linked dial of the ping must still fail. The dialer asked
+/// for a linked session, and the peer holds no record. The user then reads
+/// the refusal with the recovery hint. The new link dial passes the open
 /// gate. That dial is the recovery of the pairing feature.
 ///
-/// Falsification: admit an `Unknown` key on the paired arm of
+/// Falsification: admit an `Unknown` key on the linked arm of
 /// `verify_client_cert` (lptr-secure). The listener then admits the ping
-/// dial as a pairing-only session, the ping reports lost probes, and
+/// dial as a link-only session, the ping reports lost probes, and
 /// `assert_peer_rejected` goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
@@ -568,19 +568,19 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let serve = tokio::spawn(async move {
-        // First connection: the paired dial of the ping.
+        // First connection: the linked dial of the ping.
         let (paired_io, _) = listener.accept().await.unwrap();
         let refused = accept_as(paired_io, &peer, Vec::new(), true).await;
         assert!(
             refused.is_err(),
-            "an open gate must not admit the paired dial of a removed peer"
+            "an open gate must not admit the linked dial of a removed peer"
         );
-        // Second connection: the pairing dial of the recovery.
+        // Second connection: the link dial of the recovery.
         let (pairing_io, _) = listener.accept().await.unwrap();
         let (_held, outcome) = accept_as(pairing_io, &peer, Vec::new(), true)
             .await
-            .expect("the open gate must admit the new pairing dial");
-        assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+            .expect("the open gate must admit the new link dial");
+        assert_eq!(outcome.mode(), SessionMode::LinkOnly);
     });
 
     if let Ok(mut cache) = daemon.discovery_cache().lock() {
@@ -600,7 +600,7 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
     let reply = lptr_daemon::router::route(&daemon, lptr_ipc::CMD_PING, &params).await;
     assert_peer_rejected(reply);
 
-    // The recovery: the same peer admits a new pairing dial.
+    // The recovery: the same peer admits a new link dial.
     let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("the recovery dial must connect");
@@ -609,11 +609,11 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
             .expect("the dialer configuration must build");
     let (_stream, outcome) = lptr_secure::connect(tcp, config, lptr_secure::DialKind::Link)
         .await
-        .expect("the pairing dial must complete");
-    assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+        .expect("the link dial must complete");
+    assert_eq!(outcome.mode(), SessionMode::LinkOnly);
     assert!(
         outcome.sas_material().is_some(),
-        "a pairing dial must carry the pairing material"
+        "a link dial must carry the SAS material"
     );
 
     serve.await.expect("the listener task must finish");
@@ -621,7 +621,7 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
 
 /// A listener refusal maps to `error-peer-rejected`.
 ///
-/// The listener knows no key and keeps the pairing gate closed. The dialer
+/// The listener knows no key and keeps the link gate closed. The dialer
 /// finishes its own handshake first, so the `access_denied` alert reaches
 /// the session task on its first read. The task answers the waiting ping
 /// with the refusal, and the ping reports the catalog key.
@@ -776,7 +776,7 @@ async fn two_paths_requests_at_once_both_name_the_peer() {
     seed_trust(daemon.trust_store(), peer.record("peer-b"));
 
     let (peer_io, our_io) = duplex(DUPLEX_SIZE);
-    let session = Session::new(peer_id.clone(), SessionMode::Paired, true);
+    let session = Session::new(peer_id.clone(), SessionMode::Linked, true);
     let session_id = session.id();
     let established = session.established_at();
     daemon.sessions().lock().unwrap().insert(session);
@@ -840,7 +840,7 @@ async fn a_late_refusal_still_reports_the_peer_refusal() {
 
 /// An admitted dial returns with no fixed wait.
 ///
-/// The retired refusal probe added 200 ms to every paired dial. The dial
+/// The retired refusal probe added 200 ms to every linked dial. The dial
 /// now returns as soon as the handshake completes.
 ///
 /// Falsification: put a fixed wait back into `dial_peer_by_id` (lib.rs).
@@ -1026,8 +1026,8 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
     let a_is_smaller = id_a.as_bytes() < id_b.as_bytes();
 
     // A's table: correct tie-break.
-    let s_ab = Session::new(id_b.clone(), SessionMode::Paired, true); // A initiated
-    let s_ba_on_a = Session::new(id_b.clone(), SessionMode::Paired, false); // B initiated
+    let s_ab = Session::new(id_b.clone(), SessionMode::Linked, true); // A initiated
+    let s_ba_on_a = Session::new(id_b.clone(), SessionMode::Linked, false); // B initiated
     let mut table_a = SessionTable::new(id_a.clone());
     table_a.insert(s_ab);
     let _ = table_a.insert(s_ba_on_a);
@@ -1042,8 +1042,8 @@ async fn tiebreak_disagrees_when_one_side_inverts() {
     let mut table_b_inverted = SessionTable::new(inverted_local);
 
     // B sees: B initiated to A, and A initiated to B.
-    let s_ba_on_b = Session::new(id_a.clone(), SessionMode::Paired, true);
-    let s_ab_on_b = Session::new(id_a.clone(), SessionMode::Paired, false);
+    let s_ba_on_b = Session::new(id_a.clone(), SessionMode::Linked, true);
+    let s_ab_on_b = Session::new(id_a.clone(), SessionMode::Linked, false);
     table_b_inverted.insert(s_ba_on_b);
     let _ = table_b_inverted.insert(s_ab_on_b);
     let surviving_b_is_initiator = table_b_inverted.get(&id_a).unwrap().is_initiator();
@@ -1103,7 +1103,7 @@ where
     let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::TestTrust {
         known: vec![peer.spki.clone()],
     });
-    let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
+    let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(common::TestGate(false));
     let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
         .expect("the listener configurations must build");
 
@@ -1140,7 +1140,7 @@ async fn setup_ping_teardown_harness() -> PingTeardownHarness {
 
     let (peer_stream, our_stream) = link_daemon_with_peer(&daemon, &peer).await;
 
-    let session = Session::new(id_b.clone(), SessionMode::Paired, false);
+    let session = Session::new(id_b.clone(), SessionMode::Linked, false);
     let session_id = session.id();
     let established = session.established_at();
     daemon.sessions().lock().unwrap().insert(session);
@@ -1249,7 +1249,7 @@ async fn all_probes_timeout_replacement_survives() {
 
     let (peer2, our2) = link_daemon_with_peer(&h.daemon, &h.peer).await;
 
-    let new_session = Session::new(h.id_b.clone(), SessionMode::Paired, false);
+    let new_session = Session::new(h.id_b.clone(), SessionMode::Linked, false);
     let new_established = new_session.established_at();
     assert_ne!(h.established, new_established);
     h.daemon.sessions().lock().unwrap().insert(new_session);
@@ -1358,7 +1358,7 @@ async fn a_probe_without_a_reader_leaves_no_waiter() {
     );
 }
 
-/// A paired peer that sends a frame with the reserved type byte 0x06
+/// A linked peer that sends a frame with the reserved type byte 0x06
 /// causes the session loop to break. The session loop drops the
 /// stream (the peer reads EOF) and then removes the session table
 /// entry and the channel entry.
@@ -1653,7 +1653,7 @@ async fn a_failed_key_update_ends_the_session() {
     let sessions = Arc::new(Mutex::new(SessionTable::new(id_a)));
     let channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let session = Session::new(id_b.clone(), SessionMode::Paired, true);
+    let session = Session::new(id_b.clone(), SessionMode::Linked, true);
     let session_id = session.id();
     let established = session.established_at();
     sessions.lock().unwrap().insert(session);
@@ -1829,7 +1829,7 @@ where
         + Send
         + 'static,
 {
-    let session = Session::new(peer.clone(), SessionMode::Paired, is_initiator);
+    let session = Session::new(peer.clone(), SessionMode::Linked, is_initiator);
     let session_id = session.id();
     let established = session.established_at();
     sessions.lock().unwrap().insert(session);
@@ -2426,7 +2426,7 @@ fn capture_across_threads() -> Capture {
 async fn the_probe_write_counts_the_frame_prefix() {
     let (store, guard) = capture();
 
-    let mut reference = Session::new(test_id(1), SessionMode::Paired, true);
+    let mut reference = Session::new(test_id(1), SessionMode::Linked, true);
     let first = reference
         .mux_mut()
         .build_ping(1)
@@ -2485,7 +2485,7 @@ async fn the_probe_write_counts_the_frame_prefix() {
 async fn the_answer_write_counts_the_frame_prefix() {
     let (store, guard) = capture();
 
-    let reference = Session::new(test_id(1), SessionMode::Paired, false);
+    let reference = Session::new(test_id(1), SessionMode::Linked, false);
     let answer = reference
         .mux()
         .build_pong(PEER_PING_TOKEN)
@@ -2698,7 +2698,7 @@ fn start_close_task(
     sessions: &Arc<Mutex<SessionTable>>,
     channels: &Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
 ) -> CloseTask {
-    let session = Session::new(peer.clone(), SessionMode::Paired, false);
+    let session = Session::new(peer.clone(), SessionMode::Linked, false);
     let id = session.id();
     let established = session.established_at();
     *stream.get_ref().0.state.id.lock().unwrap() = Some(id);
@@ -2749,7 +2749,7 @@ fn assert_close_record(
     let mut expected_values = vec![
         (
             "message".to_string(),
-            CapturedValue::Debug("paired session closed".to_string()),
+            CapturedValue::Debug("linked session closed".to_string()),
         ),
         ("peer".to_string(), CapturedValue::Debug(peer.short())),
         (
@@ -2777,7 +2777,7 @@ fn assert_close_record(
         .filter(|event| {
             event.values.iter().any(|(field, value)| {
                 field == "message"
-                    && value == &CapturedValue::Debug("paired session closed".to_string())
+                    && value == &CapturedValue::Debug("linked session closed".to_string())
             }) && event.values.iter().any(|(field, value)| {
                 field == "session" && value == &CapturedValue::Debug(expected_session.clone())
             }) && session_id.is_none_or(|id| {
@@ -2822,7 +2822,7 @@ fn assert_close_record(
         .iter()
         .enumerate()
         .filter(|(_, line)| {
-            line.contains("paired session closed")
+            line.contains("linked session closed")
                 && line.contains(&expected_session)
                 && session_id.is_none_or(|id| has_session_field(line, "session_id", id))
         })
@@ -2887,7 +2887,7 @@ where
     );
 }
 
-/// The action that ends a paired session.
+/// The action that ends a linked session.
 enum CloseAction {
     Eof,
     ReadFailure,
@@ -2911,7 +2911,7 @@ async fn close_on_fault(fault: CloseFault, reason: &str, action: CloseAction) {
     state.set(fault);
     let running = start_close_task(stream, &peer_id, &sessions, &channels);
     let established = running.established;
-    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Linked, true);
 
     match action {
         CloseAction::CommandChannelClosed => {
@@ -3032,7 +3032,7 @@ async fn close_on_replacement(fault: CloseFault) {
     let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
     let channels = Arc::new(Mutex::new(HashMap::new()));
     let old = start_close_task(stream, &peer_id, &sessions, &channels);
-    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Linked, true);
     close_round_trip(&mut old_peer, &mut mux).await;
     state.set(fault);
     if fault != CloseFault::None {
@@ -3054,17 +3054,17 @@ async fn close_on_replacement(fault: CloseFault) {
         "the retained old transport must keep the task alive before replacement"
     );
     assert!(!state.dropped.load(Ordering::SeqCst));
-    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    assert_eq!(count_lines(&lines, "linked session closed"), 0);
 
     // Keep the transport, command sender, and evicted metadata alive during the join.
     let new_state = Arc::new(CloseIoState::default());
     let (mut new_peer, new_stream) = close_link(&dialer, &listener, &new_state).await;
     assert_eq!(
-        count_lines(&lines, "paired session closed"),
+        count_lines(&lines, "linked session closed"),
         0,
         "the new handshake alone must not claim closure of the retained old transport"
     );
-    let new_session = Session::new(peer_id.clone(), SessionMode::Paired, false);
+    let new_session = Session::new(peer_id.clone(), SessionMode::Linked, false);
     let new_session_id = new_session.id();
     let new_established = new_session.established_at();
     *new_state.id.lock().unwrap() = Some(new_session_id);
@@ -3114,7 +3114,7 @@ async fn close_on_replacement(fault: CloseFault) {
             .same_channel(&new_tx)
     );
     assert!(!new_state.dropped.load(Ordering::SeqCst));
-    let mut new_mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    let mut new_mux = Session::new(listener.device_id(), SessionMode::Linked, true);
     close_round_trip(&mut new_peer, &mut new_mux).await;
     new_peer.shutdown().await.unwrap();
     join_close_task(new_task, &new_state).await;
@@ -3157,7 +3157,7 @@ async fn session_close_removal_cancels_a_pending_write_and_cleans_its_channel() 
     let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
     let channels = Arc::new(Mutex::new(HashMap::new()));
     let running = start_close_task(stream, &peer_id, &sessions, &channels);
-    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Linked, true);
     close_round_trip(&mut peer, &mut mux).await;
     state.set(CloseFault::WritePending);
     let (reply, reply_rx) = tokio::sync::oneshot::channel();
@@ -3174,7 +3174,7 @@ async fn session_close_removal_cancels_a_pending_write_and_cleans_its_channel() 
     // This task did not yield after invalidation. Removal alone proves no transport release.
     assert!(!state.dropped.load(Ordering::SeqCst));
     assert!(!running.task.is_finished());
-    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    assert_eq!(count_lines(&lines, "linked session closed"), 0);
     join_close_task(running.task, &state).await;
     assert!(
         reply_rx.await.is_err(),
@@ -3208,7 +3208,7 @@ async fn session_close_key_update_failure_releases_tls_before_reporting() {
     let sessions = Arc::new(Mutex::new(SessionTable::new(listener.device_id())));
     let channels = Arc::new(Mutex::new(HashMap::new()));
     let running = start_close_task(stream, &peer_id, &sessions, &channels);
-    let mut mux = Session::new(listener.device_id(), SessionMode::Paired, true);
+    let mut mux = Session::new(listener.device_id(), SessionMode::Linked, true);
     close_round_trip(&mut peer, &mut mux).await;
     state.set(CloseFault::FlushFailed);
     tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
@@ -4894,7 +4894,7 @@ impl HandoverFixture {
         let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(common::SlowTrust {
             delay: Duration::from_millis(400),
         });
-        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(common::TestGate(false));
+        let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(common::TestGate(false));
         let configs = lptr_secure::ServerConfigs::new(self.peer.signer(), trust, gate).unwrap();
         let refusal = tokio::spawn(async move {
             let result = lptr_secure::accept(server_io, &configs).await;
@@ -5087,7 +5087,7 @@ fn register_caller_session_with_table(
     }
     let peer_mux = Session::new(
         fixture.daemon.identity().device_id().clone(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         true,
     );
     PendingCallerSession {
@@ -5408,8 +5408,8 @@ fn event_position(lines: &Capture, event: &str, id: SessionId) -> usize {
 
 fn assert_handover_order(lines: &Capture, old: SessionId, new: SessionId) {
     let release = event_position(lines, "test transport released", old);
-    let closed = event_position(lines, "paired session closed", old);
-    let ready = event_position(lines, "paired session ready", new);
+    let closed = event_position(lines, "linked session closed", old);
+    let ready = event_position(lines, "linked session ready", new);
     assert!(
         release < closed && closed < ready,
         "release and closure must precede replacement readiness"
@@ -5434,7 +5434,7 @@ fn capture_readiness(
     let lines = Capture::default();
     let observation = Arc::clone(observation);
     let observer: EventObserver = Arc::new(move |line| {
-        if !line.contains("paired session ready") {
+        if !line.contains("linked session ready") {
             return;
         }
         let target = observation.target.lock().unwrap();
@@ -5495,7 +5495,7 @@ async fn completion_before_ready(fault: CloseFault) {
     let mut new_peer = candidate.peer;
     let mut new_mux = Session::new(
         h.daemon.identity().device_id().clone(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         true,
     );
     let daemon = Arc::clone(&h.daemon);
@@ -5611,7 +5611,7 @@ async fn handover_reports_an_immediate_replacement() {
         let close = lines
             .iter()
             .find(|line| {
-                line.contains("paired session closed")
+                line.contains("linked session closed")
                     && has_session_field(line, "session_id", old.request.id())
             })
             .expect("the old session must have one close record");
@@ -5705,8 +5705,8 @@ async fn handover_preserves_a_winner_after_authentication_failure() {
     );
     assert!(!old.request.is_closed());
     assert!(!old.state.dropped.load(Ordering::SeqCst));
-    assert_eq!(count_lines(&lines, "paired session ready"), 1);
-    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    assert_eq!(count_lines(&lines, "linked session ready"), 1);
+    assert_eq!(count_lines(&lines, "linked session closed"), 0);
     close_round_trip(&mut old.peer, &mut old.peer_mux).await;
     stop_live(&h.daemon, &old).await;
 }
@@ -5759,8 +5759,8 @@ async fn losing_candidate<S, P, T, Q>(
             .id(),
         old.request.id()
     );
-    assert_eq!(count_lines(lines, "paired session ready"), 1);
-    assert_eq!(count_lines(lines, "paired session closed"), 0);
+    assert_eq!(count_lines(lines, "linked session ready"), 1);
+    assert_eq!(count_lines(lines, "linked session closed"), 0);
     close_round_trip(&mut old.peer, &mut old.peer_mux).await;
     stop_live(&h.daemon, &old).await;
 }
@@ -5785,7 +5785,7 @@ async fn handover_preserves_a_paired_session_during_pairing() {
     let h = HandoverFixture::new();
     let mut old = h.admit(h.incoming().await).await;
     let candidate = h.incoming_from(&h.peer, lptr_secure::DialKind::Link).await;
-    assert_eq!(candidate.outcome.mode(), SessionMode::PairingOnly);
+    assert_eq!(candidate.outcome.mode(), SessionMode::LinkOnly);
     let state = Arc::clone(&candidate.state);
     let result = h
         .daemon
@@ -5804,8 +5804,8 @@ async fn handover_preserves_a_paired_session_during_pairing() {
         old.request.id()
     );
     assert!(!old.state.dropped.load(Ordering::SeqCst));
-    assert_eq!(count_lines(&lines, "paired session ready"), 1);
-    assert_eq!(count_lines(&lines, "paired session closed"), 0);
+    assert_eq!(count_lines(&lines, "linked session ready"), 1);
+    assert_eq!(count_lines(&lines, "linked session closed"), 0);
     close_round_trip(&mut old.peer, &mut old.peer_mux).await;
     stop_live(&h.daemon, &old).await;
 }
@@ -6021,7 +6021,7 @@ async fn handover_cancels_candidate_after_peer_removal() {
             .lock()
             .unwrap()
             .iter()
-            .any(|line| line.contains("paired session ready")
+            .any(|line| line.contains("linked session ready")
                 && has_session_field(line, "session_id", candidate_id))
     );
     let mut fresh = h.admit(h.incoming().await).await;
@@ -6069,7 +6069,7 @@ async fn handover_for_one_peer_does_not_block_another_peer() {
             .lock()
             .unwrap()
             .iter()
-            .any(|line| line.contains("paired session ready")
+            .any(|line| line.contains("linked session ready")
                 && has_session_field(line, "session_id", alpha_id))
     );
     hold.release();
@@ -6081,7 +6081,7 @@ async fn handover_for_one_peer_does_not_block_another_peer() {
     assert!(old.request.task_is_finished());
     let mut mux = Session::new(
         h.daemon.identity().device_id().clone(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         true,
     );
     close_round_trip(&mut alpha_peer, &mut mux).await;
@@ -6142,12 +6142,12 @@ async fn handover_keeps_completion_after_candidate_cancellation() {
             .lock()
             .unwrap()
             .iter()
-            .any(|line| line.contains("paired session ready")
+            .any(|line| line.contains("linked session ready")
                 && has_session_field(line, "session_id", abandoned_id))
     );
     let mut mux = Session::new(
         h.daemon.identity().device_id().clone(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         true,
     );
     close_round_trip(&mut peer, &mut mux).await;
@@ -6289,7 +6289,7 @@ async fn reclamation_preserves_queued_same_key_repair_after_admission_cancellati
     let mut second_peer = second_candidate.peer;
     let mut second_mux = Session::new(
         h.daemon.identity().device_id().clone(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         true,
     );
     let second_daemon = Arc::clone(&h.daemon);

@@ -24,7 +24,7 @@ use lptr_secure::config::client_config;
 use lptr_secure::handshake::{SAS_MATERIAL_LEN, connect};
 use lptr_secure::mux::Mux;
 use lptr_secure::session::{Session, read_frame, write_frame};
-use lptr_secure::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
+use lptr_secure::verifier::{ClientPolicy, LinkGate, TrustLookup, TrustState};
 use lptr_secure::{
     ALPN_V2, DialKind, HandshakeOutcome, PeerVerifier, SecureError, ServerConfigs, SessionMode,
     accept, crypto_provider, server_name,
@@ -131,11 +131,11 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate with a fixed answer.
+/// A link gate with a fixed answer.
 struct TestGate(bool);
 
-impl PairingGate for TestGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for TestGate {
+    fn may_link_now(&self) -> bool {
         self.0
     }
 }
@@ -169,8 +169,8 @@ impl Party {
 
 /// Build both listener configurations of one end.
 ///
-/// The listener admits the keys of `known` on a paired dial. It answers the
-/// pairing gate with `gate_open` on a pairing dial.
+/// The listener admits the keys of `known` on a linked dial. It answers the
+/// link gate with `gate_open` on a link dial.
 fn listener_configs(party: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> ServerConfigs {
     ServerConfigs::new(
         party.signer(),
@@ -263,13 +263,13 @@ struct FirstFrames {
 /// Build the first two frames of a dialer.
 ///
 /// The dialer opens the first stream and sends one data frame on it. A
-/// pairing-only multiplexer and a paired multiplexer both take this pair,
-/// so one builder serves every intent. The helper multiplexer builds the
+/// link-only multiplexer and a linked multiplexer both take these two
+/// frames, so one builder serves every intent. The helper multiplexer builds the
 /// frames only; it processes none.
 fn first_frames() -> FirstFrames {
     let helper = Mux::new(true, false);
     let open = helper
-        .build_open_stream(1, "pairing")
+        .build_open_stream(1, "link")
         .expect("the open frame must build");
     let data = helper
         .build_data_frame(1, b"application frame")
@@ -415,9 +415,9 @@ async fn assert_refused(counted: Counted, label: &str) {
 // The two intents on the loopback stream
 // ---------------------------------------------------------------------------
 
-/// A paired dial completes and carries the peer key of each end.
+/// A linked dial completes and carries the peer key of each end.
 ///
-/// A paired session needs no pairing symbols, so neither end exports the
+/// A linked session needs no verification symbols, so neither end exports the
 /// material.
 ///
 /// Falsification: export the material for every intent in `sas_material_of`.
@@ -438,7 +438,7 @@ async fn loopback_paired() {
 
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(error) => panic!("the listen must complete: {error:?}"),
     };
 
@@ -447,10 +447,10 @@ async fn loopback_paired() {
         listener.spki.as_slice()
     );
     assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
-    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+    assert_eq!(dial_outcome.mode(), SessionMode::Linked);
     assert!(
         dial_outcome.sas_material().is_none(),
-        "a paired dial needs no pairing material"
+        "a linked dial needs no SAS material"
     );
 
     assert_eq!(
@@ -458,19 +458,19 @@ async fn loopback_paired() {
         dialer.spki.as_slice()
     );
     assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
-    assert_eq!(listen_outcome.mode(), SessionMode::Paired);
+    assert_eq!(listen_outcome.mode(), SessionMode::Linked);
     assert!(
         listen_outcome.sas_material().is_none(),
-        "a paired dial needs no pairing material on the listener"
+        "a linked dial needs no SAS material on the listener"
     );
 }
 
-/// A pairing dial completes and carries the material on both ends.
+/// A link dial completes and carries the material on both ends.
 ///
 /// The gate is open, and the trust store holds no key. The mode of both ends
 /// is the intent of the dialer.
 ///
-/// Falsification: select the paired configuration for every intent in
+/// Falsification: select the linked configuration for every intent in
 /// `accept`. The dial then meets the refusal and the test goes RED.
 #[tokio::test]
 async fn loopback_pairing() {
@@ -488,23 +488,23 @@ async fn loopback_pairing() {
 
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(error) => panic!("the listen must complete: {error:?}"),
     };
 
     assert_eq!(dial_outcome.peer_device_id(), &listener.device_id());
     assert_eq!(listen_outcome.peer_device_id(), &dialer.device_id());
-    assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
-    assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+    assert_eq!(dial_outcome.mode(), SessionMode::LinkOnly);
+    assert_eq!(listen_outcome.mode(), SessionMode::LinkOnly);
     assert_eq!(
         dial_outcome.sas_material(),
         listen_outcome.sas_material(),
-        "both ends of one pairing dial must hold the same material"
+        "both ends of one link dial must hold the same material"
     );
     assert_eq!(
         dial_outcome
             .sas_material()
-            .expect("a pairing dial must carry the material")
+            .expect("a link dial must carry the material")
             .len(),
         SAS_MATERIAL_LEN
     );
@@ -603,7 +603,7 @@ async fn x509_refused() {
     assert_handshake_detail(&listen_error, "IncorrectCertificateTypeExtension");
 }
 
-/// A pairing dial against a closed gate delivers no plaintext byte.
+/// A link dial against a closed gate delivers no plaintext byte.
 ///
 /// Both ends run the real multiplexer. The dialer writes its first two
 /// frames as soon as its own side completes, before it can know the
@@ -611,7 +611,7 @@ async fn x509_refused() {
 /// its multiplexer takes nothing. The dialer reads the alert in place of an
 /// answer.
 ///
-/// Falsification: admit every key on the pairing arm of `verify_client_cert`.
+/// Falsification: admit every key on the link arm of `verify_client_cert`.
 /// The listener then completes the handshake, its multiplexer takes the two
 /// frames, and the zero-byte assertion goes RED.
 #[tokio::test]
@@ -621,20 +621,20 @@ async fn unknown_key_gate_closed() {
     let configs = listener_configs(&listener, Vec::new(), false);
 
     let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
-    assert_refused(counted, "a pairing dial against a closed gate").await;
+    assert_refused(counted, "a link dial against a closed gate").await;
 }
 
-/// A paired dial from a key without a record delivers no plaintext byte.
+/// A linked dial from a key without a record delivers no plaintext byte.
 ///
 /// The gate of the listener is open. Only the intent of the dialer keeps it
-/// out. A paired dial needs a record, and the trust store holds none. This
+/// out. A linked dial needs a record, and the trust store holds none. This
 /// is the second intent of the same rule.
 ///
-/// Falsification: admit an `Unknown` key on the paired arm of
+/// Falsification: admit an `Unknown` key on the linked arm of
 /// `verify_client_cert`. The listener then completes the handshake, its
 /// multiplexer takes the two frames, and the zero-byte assertion goes RED.
 #[tokio::test]
-async fn unknown_key_paired_dial() {
+async fn unknown_key_linked_dial() {
     let dialer = Party::new();
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
@@ -646,7 +646,7 @@ async fn unknown_key_paired_dial() {
         DialKind::Linked,
     )
     .await;
-    assert_refused(counted, "a paired dial from an unknown key").await;
+    assert_refused(counted, "a linked dial from an unknown key").await;
 }
 
 /// An admitted dial delivers every byte of its first frames.
@@ -655,7 +655,7 @@ async fn unknown_key_paired_dial() {
 /// helper against an open gate. The same counting code then reports the
 /// whole plaintext of the two frames.
 ///
-/// Falsification: refuse every key on the pairing arm of
+/// Falsification: refuse every key on the link arm of
 /// `verify_client_cert`. The listener then refuses the dial, delivers
 /// nothing, and the byte assertion goes RED.
 #[tokio::test]
@@ -667,7 +667,7 @@ async fn admitted_dial_delivers_bytes() {
     let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
 
     if let Err(error) = counted.listened.result {
-        panic!("the listener must admit the pairing dial: {error:?}");
+        panic!("the listener must admit the link dial: {error:?}");
     }
     assert_eq!(
         counted.listened.delivered,
@@ -701,7 +701,7 @@ async fn target_mismatch() {
         server_io,
         configs,
         dialer.device_id(),
-        SessionMode::Paired,
+        SessionMode::Linked,
         1,
     ));
 
@@ -788,16 +788,16 @@ async fn bad_kind_refused() {
 }
 
 // ---------------------------------------------------------------------------
-// The pairing-only session limits
+// The link-only session limits
 // ---------------------------------------------------------------------------
 
-/// Send the frames of one peer to a pairing-only listener and expect a close.
+/// Send the frames of one peer to a link-only listener and expect a close.
 ///
-/// The case runs a real pairing handshake first. The peer then writes
+/// The case runs a real link handshake first. The peer then writes
 /// `frames`. The multiplexer of the listener must refuse one of them as a
 /// protocol violation. The listener must then close the connection.
 ///
-/// The frames come from a paired multiplexer, because a pairing-only
+/// The frames come from a linked multiplexer, because a link-only
 /// multiplexer refuses to build them.
 async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
     let dialer = Party::new();
@@ -810,7 +810,7 @@ async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
     let count = frames.len();
     let listen = tokio::spawn(async move {
         let (mut stream, outcome) = match accept(server_io, &configs).await {
-            Ok(pair) => pair,
+            Ok(streams) => streams,
             Err(error) => return Err(error),
         };
         let mut session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
@@ -831,7 +831,7 @@ async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
     let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Link)
         .await
         .expect("the dial must complete");
-    assert_eq!(outcome.mode(), SessionMode::PairingOnly);
+    assert_eq!(outcome.mode(), SessionMode::LinkOnly);
     for frame in &frames {
         write_frame_best_effort(&mut dial_stream, frame).await;
     }
@@ -854,21 +854,21 @@ async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
     );
 }
 
-/// A pairing-only session refuses a second stream.
+/// A link-only session refuses a second stream.
 ///
-/// The peer opens the pairing stream and then a second one. The pairing-only
+/// The peer opens the link stream and then a second one. The link-only
 /// arm of `process_frame` refuses the second OPEN_STREAM.
 ///
 /// The unit tests of `src/mux.rs` cover the multiplexer alone. This case
 /// covers the path through the handshake.
 ///
-/// Falsification: build the multiplexer with `pairing_only = false` in
+/// Falsification: build the multiplexer with `link_only = false` in
 /// `Session::new`. The second stream then opens and the case goes RED.
 #[tokio::test]
 async fn pairing_only_second_stream() {
     let helper = Mux::new(true, false);
     let open_first = helper
-        .build_open_stream(1, "pairing")
+        .build_open_stream(1, "link")
         .expect("the first open frame must build");
     let open_second = helper
         .build_open_stream(3, "extra")
@@ -876,11 +876,11 @@ async fn pairing_only_second_stream() {
     assert_pairing_only_close("a second stream", vec![open_first, open_second]).await;
 }
 
-/// A pairing-only session refuses a probe.
+/// A link-only session refuses a probe.
 ///
-/// The pairing-only arm of `process_frame` refuses PING and PONG.
+/// The link-only arm of `process_frame` refuses PING and PONG.
 ///
-/// Falsification: build the multiplexer with `pairing_only = false` in
+/// Falsification: build the multiplexer with `link_only = false` in
 /// `Session::new`. The probe then answers and the case goes RED.
 #[tokio::test]
 async fn pairing_only_ping() {
@@ -889,11 +889,11 @@ async fn pairing_only_ping() {
     assert_pairing_only_close("a probe", vec![probe]).await;
 }
 
-/// A pairing-only session refuses a frame for an unopened stream.
+/// A link-only session refuses a frame for an unopened stream.
 ///
-/// This rule belongs to `handle_data`, not to the pairing-only arm. A DATA
+/// This rule belongs to `handle_data`, not to the link-only arm. A DATA
 /// frame for a stream that no OPEN_STREAM created is a violation in every
-/// mode. The case holds the rule for the pairing-only session. A stray frame
+/// mode. The case holds the rule for the link-only session. A stray frame
 /// is the way a peer would try to carry other traffic there.
 ///
 /// Falsification: remove the `streams.contains_key` check from `handle_data`
@@ -912,7 +912,7 @@ async fn pairing_only_unopened_stream() {
 // The exporter
 // ---------------------------------------------------------------------------
 
-/// Both ends of one pairing handshake export the same material.
+/// Both ends of one link handshake export the same material.
 ///
 /// Falsification: give the listener a second exporter label in `export_sas`.
 /// The equality assertion then goes RED.
@@ -925,7 +925,7 @@ async fn exporter_equal() {
     let (dialed, listened) = handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(error) => panic!("the listen must complete: {error:?}"),
     };
 
@@ -943,7 +943,7 @@ async fn exporter_equal() {
 
 /// A relay in the middle gives the two ends two different materials.
 ///
-/// The relay holds its own signer. It runs one pairing handshake with each
+/// The relay holds its own signer. It runs one link handshake with each
 /// end, so each handshake has its own key exchange. The two exporter values
 /// therefore differ, and the two users read different symbols.
 ///
@@ -961,7 +961,7 @@ async fn mitm_materials_differ() {
     let (client_io, relay_in) = duplex(DUPLEX_SIZE);
     let relay_listen = tokio::spawn(async move { accept(relay_in, &relay_configs).await });
 
-    // The relay then opens its own pairing dial to the listener.
+    // The relay then opens its own link dial to the listener.
     let end_configs = listener_configs(&listener, Vec::new(), true);
     let (relay_out, server_io) = duplex(DUPLEX_SIZE);
     let end_listen = tokio::spawn(async move { accept(server_io, &end_configs).await });
@@ -1182,7 +1182,7 @@ async fn drop_during_handshake() {
 ///
 /// The unit test `handshake::tests::outcome_debug_holds_no_material` checks
 /// the same rule on a built value. This case checks it on the values of a
-/// real pairing handshake. The exporter material and the peer key are both
+/// real link handshake. The exporter material and the peer key are both
 /// live here.
 ///
 /// Falsification: derive the `Debug` of `HandshakeOutcome` in place of the
@@ -1196,7 +1196,7 @@ async fn outcome_debug_redacts() {
     let (dialed, listened) = handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
-        Ok(pair) => pair,
+        Ok(streams) => streams,
         Err(error) => panic!("the listen must complete: {error:?}"),
     };
 
@@ -1217,7 +1217,7 @@ async fn outcome_debug_redacts() {
         text.contains("has_sas_material: true"),
         "the outcome must report the presence of the material: {text}"
     );
-    assert_no_bytes(&text, &material, "the pairing material");
+    assert_no_bytes(&text, &material, "the SAS material");
     assert_no_bytes(&text, &listener.spki, "the listener key");
     assert_no_bytes(&text, &dialer.spki, "the dialer key");
 }

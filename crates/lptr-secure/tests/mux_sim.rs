@@ -1,5 +1,5 @@
 //! Simulation tests for the multiplexer: interleaved streams, the
-//! pairing-only limits, the frame codec, and CBOR recursion-limit
+//! link-only limits, the frame codec, and CBOR recursion-limit
 //! enforcement.
 //!
 //! The tests run the frames over an in-memory duplex stream. The TLS stack
@@ -22,13 +22,13 @@ fn test_id(seed: u8) -> DeviceId {
     DeviceId::from_spki(&[seed; 91])
 }
 
-/// Build a paired session on each end of one duplex stream.
+/// Build a linked session on each end of one duplex stream.
 fn paired_sessions() -> (Session, Session, DuplexStream, DuplexStream) {
     let id_a = test_id(80);
     let id_b = test_id(81);
     let (stream_a, stream_b) = duplex(DUPLEX_SIZE);
-    let session_a = Session::new(id_b, SessionMode::Paired, true);
-    let session_b = Session::new(id_a, SessionMode::Paired, false);
+    let session_a = Session::new(id_b, SessionMode::Linked, true);
+    let session_b = Session::new(id_a, SessionMode::Linked, false);
     (session_a, session_b, stream_a, stream_b)
 }
 
@@ -106,15 +106,15 @@ async fn two_streams_interleaved() {
     assert_eq!(s3_received, b"s3-firsts3-second");
 }
 
-/// Pairing-only session violations: a second stream and a PING.
+/// Link-only session violations: a second stream and a PING.
 #[test]
 fn pairing_session_violations() {
-    // Build a pairing-only mux.
+    // Build a link-only mux.
     let mut mux = Mux::new(false, true);
     let helper = Mux::new(true, false);
 
     // First stream opens: allowed.
-    let open1 = helper.build_open_stream(1, "pairing").unwrap();
+    let open1 = helper.build_open_stream(1, "link").unwrap();
     mux.process_frame(&open1).unwrap();
 
     // Second stream: violation.
@@ -125,16 +125,16 @@ fn pairing_session_violations() {
         "second stream must be a violation: {result:?}"
     );
 
-    // PING on pairing-only: violation.
+    // PING on link-only: violation.
     let mut mux2 = Mux::new(false, true);
     let ping_result = mux2.build_ping(42);
     assert!(
         matches!(ping_result, Err(SecureError::ProtocolViolation { .. })),
-        "PING on pairing-only must be a violation"
+        "PING on link-only must be a violation"
     );
 }
 
-/// A frame for an unopened stream closes a pairing-only session.
+/// A frame for an unopened stream closes a link-only session.
 ///
 /// Falsification: drop the `contains_key` check in `handle_data` (mux.rs).
 /// The frame then produces a Data event and the match goes RED.
@@ -162,7 +162,7 @@ fn pairing_only_split_control_message() {
     // is incomplete. This simulates a sender splitting a control message
     // across two frames.
     let helper = Mux::new(true, false);
-    let full = helper.build_open_stream(1, "pairing").unwrap();
+    let full = helper.build_open_stream(1, "link").unwrap();
     let truncated = &full[..full.len() - 2];
     assert!(truncated.len() > INNER_HEADER_LEN);
 

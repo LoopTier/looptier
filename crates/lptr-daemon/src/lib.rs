@@ -7,7 +7,7 @@
 pub mod ipc_server;
 pub mod network;
 pub mod router;
-/// Paired session admission, completion, and terminal request results.
+/// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
 pub use session_lifecycle::{AdmissionError, SessionRequest};
@@ -749,8 +749,8 @@ impl Daemon {
 
     /// Build the TLS configuration of a dial to one peer.
     ///
-    /// `policy` pins the target key. A paired dial names the Device ID. An
-    /// overlay pairing without an ID learns the key of the listener.
+    /// `policy` pins the target key. A linked dial names the Device ID. An
+    /// overlay link without an ID learns the key of the listener.
     fn dial_config(
         &self,
         policy: lptr_secure::ClientPolicy,
@@ -830,10 +830,10 @@ impl Daemon {
                     let peer_id = outcome.peer_device_id().clone();
 
                     match outcome.mode() {
-                        lptr_secure::SessionMode::Paired => {
+                        lptr_secure::SessionMode::Linked => {
                             let mut session = lptr_secure::session::Session::new(
                                 peer_id.clone(),
-                                lptr_secure::SessionMode::Paired,
+                                lptr_secure::SessionMode::Linked,
                                 false,
                             );
                             // Record the overlay profile so point paths
@@ -846,7 +846,7 @@ impl Daemon {
                                 log_session_admission_failure(&error);
                             }
                         }
-                        lptr_secure::SessionMode::PairingOnly => {
+                        lptr_secure::SessionMode::LinkOnly => {
                             let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
                             let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
                             let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
@@ -1421,7 +1421,7 @@ impl Daemon {
 
     /// Count paired and online peers.
     ///
-    /// A paired peer is online when it has a live session in the
+    /// A linked peer is online when it has a live session in the
     /// session table OR is present in the discovery cache.
     fn peer_counts(&self) -> (usize, usize) {
         let ts = match self.trust_store.lock() {
@@ -1448,7 +1448,7 @@ impl Daemon {
         (paired, online)
     }
 
-    /// Return true when a paired peer is online (has a session or is in
+    /// Return true when a linked peer is online (has a session or is in
     /// the discovery cache). Used by `handle_point_list` in the router.
     pub fn is_peer_online(&self, peer: &lptr_identity::DeviceId) -> bool {
         if let Ok(st) = self.sessions.lock()
@@ -1572,7 +1572,7 @@ pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
 
 /// Log the refusal of an inbound pairing request.
 ///
-/// The listener admitted the key for a pairing, and the pairing layer then
+/// The listener admitted the key for a link, and the link layer then
 /// refused the request. A cooldown or a pending request closes the gate.
 pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
     match error {
@@ -1858,7 +1858,7 @@ impl SessionTaskContext {
     }
 }
 
-/// Run the read/write loop for an established paired session.
+/// Run the read/write loop for an established linked session.
 ///
 /// Both inbound and outbound sessions call this function. The task:
 /// - reads frames from the TLS stream and dispatches them through the mux
@@ -2259,7 +2259,7 @@ async fn run_session_with_policy_inner<S>(
         reason = reason.as_str(),
         table_cleanup_complete,
         channel_cleanup_complete,
-        "paired session closed"
+        "linked session closed"
     );
 }
 
@@ -2325,7 +2325,7 @@ pub async fn dial_peer_by_id(
         .map(|request| request.sender())
 }
 
-/// Dial a specific paired peer by Device ID.
+/// Dial a specific linked peer by Device ID.
 ///
 /// Checks that the peer is in the trust store, resolves an address from the
 /// discovery cache and the hint store, opens a connection, runs the TLS
@@ -2448,7 +2448,7 @@ pub async fn dial_session_by_id(
 
     // Build the session (we are the initiator).
     let mut session =
-        lptr_secure::session::Session::new(peer_id.clone(), lptr_secure::SessionMode::Paired, true);
+        lptr_secure::session::Session::new(peer_id.clone(), lptr_secure::SessionMode::Linked, true);
     // Record which network profile and address the session connected
     // through so `point paths` can mark the active row.
     if let Some(ref profile) = connected_profile
@@ -2513,7 +2513,7 @@ pub(crate) fn admission_error_to_dial(error: AdmissionError) -> DialError {
 /// protocol, and the deadline are dial failures. Every other failure names
 /// the handshake.
 ///
-/// The paired dial and the two pairing dials share this mapping. One
+/// The linked dial and the two link dials share this mapping. One
 /// failure therefore gives one message on every dial path.
 pub(crate) fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
     use lptr_secure::SecureError;
@@ -2625,7 +2625,7 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
             lptr_ipc::ERR_PEER_BINDING_MISMATCH,
             "error-peer-binding-mismatch",
         ),
-        // The listener refused this device on the pairing stream. The
+        // The listener refused this device on the link stream. The
         // reply names the peer, never an internal fault.
         TrustError::PeerRejected => {
             IpcError::simple(lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected")
@@ -2720,7 +2720,7 @@ mod tests {
         );
     }
 
-    /// A refused pairing dial reaches the client as the peer refusal.
+    /// A refused link dial reaches the client as the peer refusal.
     ///
     /// The catch-all of the mapping reports an internal error. A refusal by
     /// the listener is no local fault, so it must not land there.
@@ -2756,7 +2756,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
 
-        // Create a fake paired peer.
+        // Create a fake linked peer.
         let peer_pk = lptr_identity::SpkiDer::from(vec![42u8; 91]);
         let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
         {

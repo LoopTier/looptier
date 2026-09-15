@@ -30,7 +30,7 @@ use tokio::time::Duration;
 /// deadline (`NETWORK_JOIN_DEADLINE`). The remainder is the margin.
 pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 
-/// Read deadline for the first message of the pairing stream, in
+/// Read deadline for the first message of the link stream, in
 /// seconds.
 ///
 /// The first message arrives only after the service completes the whole
@@ -50,7 +50,7 @@ pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 /// The remainder is the margin.
 pub const PAIR_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 
-/// Read deadline for one later message of the pairing stream, in
+/// Read deadline for one later message of the link stream, in
 /// seconds.
 ///
 /// The value comes from the pending window (120 seconds) plus the
@@ -213,7 +213,7 @@ pub async fn call_with_input(
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
     // Read the first update (cards) or the final. The wait carries the
-    // pairing stream deadline.
+    // link stream deadline.
     let msg: ServerMsg = read_bounded(&mut reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
@@ -243,7 +243,7 @@ pub async fn send_input_and_read_final(
         .await
         .map_err(|e| ClientError::Protocol(e.to_string()))?;
 
-    // Read the final. The wait carries the pairing stream deadline.
+    // Read the final. The wait carries the link stream deadline.
     let msg: ServerMsg = read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await?;
 
     match msg {
@@ -296,7 +296,7 @@ pub async fn send_request(
 /// The wait is bounded by [`PAIR_STREAM_READ_TIMEOUT_SECS`]. A service
 /// that holds the connection open and never answers produces
 /// [`ClientError::NoReply`]. Use [`read_first_server_msg`] for the
-/// first message of the pairing stream: that one waits for the whole
+/// first message of the link stream: that one waits for the whole
 /// outbound flow and carries a longer deadline.
 pub async fn read_server_msg(
     reader: &mut tokio::net::unix::OwnedReadHalf,
@@ -304,7 +304,7 @@ pub async fn read_server_msg(
     read_bounded(reader, PAIR_STREAM_READ_TIMEOUT_SECS).await
 }
 
-/// Read the first server message of the pairing stream.
+/// Read the first server message of the link stream.
 ///
 /// The wait is bounded by [`PAIR_STREAM_FIRST_READ_TIMEOUT_SECS`].
 pub async fn read_first_server_msg(
@@ -332,7 +332,7 @@ async fn read_bounded(
 mod tests {
     use super::*;
 
-    /// The pairing stream deadline must stay at or above the sum of the
+    /// The link stream deadline must stay at or above the sum of the
     /// two service-side windows. A shorter deadline would cut a
     /// legitimate pairing flow before the service closes it.
     ///
@@ -343,12 +343,12 @@ mod tests {
             + lptr_trust::pairing::VERIFICATION_WINDOW_SECS;
         assert!(
             PAIR_STREAM_READ_TIMEOUT_SECS >= windows,
-            "the pairing stream deadline ({PAIR_STREAM_READ_TIMEOUT_SECS} s) must cover \
+            "the link stream deadline ({PAIR_STREAM_READ_TIMEOUT_SECS} s) must cover \
              the pending window plus the verification window ({windows} s)"
         );
     }
 
-    /// The first read of the pairing stream waits for the whole
+    /// The first read of the link stream waits for the whole
     /// outbound pair flow. The pair handler walks no candidate list, so
     /// the deadline follows the bounds of the pair paths, not the dial
     /// walk budget.

@@ -73,9 +73,9 @@ impl Service {
     /// Build the listener configurations of this service.
     ///
     /// The policy is the policy of the running service. The trust store
-    /// answers for a paired peer. The pairing manager holds the gate.
+    /// answers for a linked peer. The pairing manager holds the gate.
     pub fn server_configs(&self) -> Arc<ServerConfigs> {
-        let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
+        let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
             Arc::clone(self.daemon.pairing_manager()),
         ));
         let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(lptr_daemon::TrustPeerLookup::new(
@@ -97,7 +97,7 @@ impl Service {
     }
 }
 
-/// The exporter material that one pairing handshake produced.
+/// The exporter material that one link handshake produced.
 pub struct PairingMaterials {
     /// The material of the requester.
     pub requester: Vec<u8>,
@@ -107,7 +107,7 @@ pub struct PairingMaterials {
 
 /// Run one full pairing between two services.
 ///
-/// The first service is the requester. The second opens its pairing gate,
+/// The first service is the requester. The second opens its link gate,
 /// and its picker takes the true card. The call returns the exporter
 /// material of both ends.
 pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMaterials {
@@ -119,22 +119,22 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
     let config = requester.client_config(target_id.clone());
     let (mut dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
-        .expect("the pairing dial must complete");
+        .expect("the link dial must complete");
     let (mut listen_stream, listen_outcome) = listen
         .await
         .expect("the listen task must finish")
         .expect("the listen must complete");
 
-    // Both ends of one handshake export the same pairing material.
+    // Both ends of one handshake export the same SAS material.
     assert_eq!(
         dial_outcome.sas_material(),
         listen_outcome.sas_material(),
-        "both ends must export the same pairing material"
+        "both ends must export the same SAS material"
     );
     let materials = PairingMaterials {
         requester: dial_outcome
             .sas_material()
-            .expect("a pairing dial must export the material")
+            .expect("a link dial must export the material")
             .to_vec(),
         target: listen_outcome
             .sas_material()
@@ -192,7 +192,7 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
     materials
 }
 
-/// Run one pairing handshake between two services and return the outcomes.
+/// Run one link handshake between two services and return the outcomes.
 ///
 /// The call runs the real handshake in pairing mode over an in-memory
 /// connection. It returns the outcome of the dialer and the outcome of
@@ -209,7 +209,7 @@ pub async fn pairing_outcomes(
     let config = dialer.client_config(listener.device_id());
     let (_dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
-        .expect("the pairing dial must complete");
+        .expect("the link dial must complete");
     let (_listen_stream, listen_outcome) = listen
         .await
         .expect("the listen task must finish")
@@ -217,7 +217,7 @@ pub async fn pairing_outcomes(
     (dial_outcome, listen_outcome)
 }
 
-/// Run one paired session between two services and ping once.
+/// Run one linked session between two services and ping once.
 ///
 /// The call returns the round trip time that the probe measured.
 pub async fn ping_the_target(requester: &Service, target: &Service) -> Duration {
@@ -229,13 +229,13 @@ pub async fn ping_the_target(requester: &Service, target: &Service) -> Duration 
     let config = requester.client_config(target_id.clone());
     let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Linked)
         .await
-        .expect("the paired dial must complete");
+        .expect("the linked dial must complete");
     let (listen_stream, listen_outcome) = listen
         .await
         .expect("the listen task must finish")
         .expect("the listen must complete");
 
-    assert_eq!(dial_outcome.mode(), SessionMode::Paired);
+    assert_eq!(dial_outcome.mode(), SessionMode::Linked);
     assert_eq!(
         listen_outcome.peer_device_id(),
         &requester.device_id(),

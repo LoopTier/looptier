@@ -20,7 +20,7 @@ use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_daemon::{Daemon, TrustPairingGate, TrustPeerLookup, ipc_server};
 use lptr_identity::{DeviceId, SoftwareSigner, SpkiDer};
 use lptr_secure::session::Session;
-use lptr_secure::{PairingGate, ServerConfigs, SessionMode, TrustLookup};
+use lptr_secure::{LinkGate, ServerConfigs, SessionMode, TrustLookup};
 use lptr_transport::DiscoveredPoint;
 use lptr_trust::store::PeerRecord;
 use tokio::net::{TcpListener, UnixListener};
@@ -144,9 +144,9 @@ impl Service {
         let daemon = Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the daemon starts"));
 
         // The listener policy of the service has two parts. The trust store
-        // answers for a paired peer. The pairing gate answers for an unknown
+        // answers for a linked peer. The link gate answers for an unknown
         // key.
-        let gate: Arc<dyn PairingGate> =
+        let gate: Arc<dyn LinkGate> =
             Arc::new(TrustPairingGate::new(Arc::clone(daemon.pairing_manager())));
         let trust: Arc<dyn TrustLookup> =
             Arc::new(TrustPeerLookup::new(Arc::clone(daemon.trust_store())));
@@ -337,10 +337,10 @@ async fn serve_until_exit(
     child.output()
 }
 
-/// Accept inbound connections and run a paired session for each one.
+/// Accept inbound connections and run a linked session for each one.
 ///
-/// The loop mirrors the listener of `lptr service run` for a paired dial. A
-/// pairing dial needs the whole pairing flow, which these tests do not use.
+/// The loop mirrors the listener of `lptr service run` for a linked dial. A
+/// link dial needs the whole pairing flow, which these tests do not use.
 async fn accept_loop(
     listener: TcpListener,
     configs: Arc<ServerConfigs>,
@@ -365,7 +365,7 @@ async fn accept_loop(
                     return;
                 }
             };
-            if outcome.mode() != SessionMode::Paired {
+            if outcome.mode() != SessionMode::Linked {
                 return;
             }
             if !answer.load(Ordering::SeqCst) {
@@ -382,7 +382,7 @@ async fn accept_loop(
                 answer_probes(stream, peer_id, limit).await;
                 return;
             }
-            let session = Session::new(peer_id.clone(), SessionMode::Paired, false);
+            let session = Session::new(peer_id.clone(), SessionMode::Linked, false);
             daemon
                 .admit_session(stream, outcome, session)
                 .await
@@ -401,7 +401,7 @@ async fn answer_probes<S>(mut stream: S, peer: DeviceId, limit: usize)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let mut session = Session::new(peer, SessionMode::Paired, false);
+    let mut session = Session::new(peer, SessionMode::Linked, false);
     let mut answered = 0usize;
     while let Ok(frame) = lptr_secure::session::read_frame(&mut stream).await {
         let Ok(Some(lptr_secure::mux::MuxEvent::Ping { token })) =

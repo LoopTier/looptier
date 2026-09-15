@@ -1,9 +1,9 @@
-//! Pairing stream wire protocol: CBOR message exchange over the pairing-only
+//! Pairing stream wire protocol: CBOR message exchange over the link-only
 //! session.
 //!
-//! The pairing stream carries CBOR messages between two ends during a
-//! pairing flow. Each message is a DATA frame on the pairing stream. The
-//! stream is opened by the initiator (requester) with purpose `"pairing"`.
+//! The link stream carries CBOR messages between two ends during a
+//! pairing flow. Each message is a DATA frame on the link stream. The
+//! stream is opened by the initiator (requester) with purpose `"link"`.
 //! The TLS stream under the frames carries the encryption.
 //!
 //! The frames use the one codec of protocol version 2
@@ -198,11 +198,11 @@ pub fn decode_msg(data: &[u8]) -> Result<PairingMsg, TrustError> {
 // Frame helpers on the TLS stream
 // ---------------------------------------------------------------------------
 
-/// Map a channel error of the pairing stream.
+/// Map a channel error of the link stream.
 ///
 /// The listener checks the dialer key after the dialer finished its own
 /// handshake. Its refusal reaches the initiator on the first read or write
-/// of the pairing stream. The refusal keeps its own variant, so the reply
+/// of the link stream. The refusal keeps its own variant, so the reply
 /// names the peer and not an internal fault.
 fn stream_error(context: &str) -> impl FnOnce(lptr_secure::SecureError) -> TrustError + '_ {
     move |error| match error {
@@ -319,7 +319,7 @@ where
     send_frame(stream, &frame).await
 }
 
-/// Per-read timeout for individual reads inside the pairing stream.
+/// Per-read timeout for individual reads inside the link stream.
 /// Prevents a silent peer from holding the slot indefinitely.
 ///
 /// The initiator applies this bound to the first read of the flow: the
@@ -327,11 +327,11 @@ where
 /// derive its own first-read deadline.
 pub const READ_TIMEOUT_SECS: u64 = 30;
 
-/// Wait for one DATA event on the pairing stream and decode it.
+/// Wait for one DATA event on the link stream and decode it.
 ///
 /// Each underlying read has a per-read timeout so a silent peer cannot
 /// hold the connection open forever. The first StreamOpened event sets the
-/// pairing stream ID (stored in `pairing_sid`); subsequent DATA frames on
+/// link stream ID (stored in `pairing_sid`); subsequent DATA frames on
 /// any other stream are rejected.
 async fn recv_pairing_msg<S>(
     stream: &mut S,
@@ -373,21 +373,19 @@ where
             })??;
         match event {
             Some(MuxEvent::Data { stream_id, data }) => {
-                // Reject DATA on any stream other than the pairing stream.
+                // Reject DATA on any stream other than the link stream.
                 if let Some(sid) = pairing_sid
                     && stream_id != *sid
                 {
                     return Err(TrustError::Io {
-                        context: format!(
-                            "data on stream {stream_id}, expected pairing stream {sid}"
-                        ),
+                        context: format!("data on stream {stream_id}, expected link stream {sid}"),
                         source: std::io::Error::other("protocol error"),
                     });
                 }
                 return decode_msg(&data);
             }
             Some(MuxEvent::StreamOpened { stream_id, purpose }) => {
-                if purpose != "pairing" {
+                if purpose != "link" {
                     return Err(TrustError::Io {
                         context: format!("expected purpose \"pairing\", got \"{purpose}\""),
                         source: std::io::Error::other("protocol error"),
@@ -398,7 +396,7 @@ where
             }
             Some(MuxEvent::StreamClosed { .. }) => {
                 return Err(TrustError::Io {
-                    context: "pairing stream closed by peer".to_string(),
+                    context: "link stream closed by peer".to_string(),
                     source: std::io::Error::other("stream closed"),
                 });
             }
@@ -447,8 +445,8 @@ pub struct ResponderResult {
 ///
 /// This function runs after the handshake completes on the inbound side.
 /// It:
-/// 1. Creates a pairing-only session for the peer of the handshake.
-/// 2. Waits for the initiator to open the pairing stream and send pair_info.
+/// 1. Creates a link-only session for the peer of the handshake.
+/// 2. Waits for the initiator to open the link stream and send pair_info.
 /// 3. Sends its own pair_info.
 /// 4. Creates the inbound pending request in the PairingManager.
 /// 5. Calls `on_request_created` with the request ID so the caller can
@@ -488,13 +486,13 @@ where
 {
     let peer_id = outcome.peer_device_id().clone();
 
-    // The session carries at most the pairing stream.
-    let mut session = Session::new(peer_id.clone(), SessionMode::PairingOnly, false);
+    // The session carries at most the link stream.
+    let mut session = Session::new(peer_id.clone(), SessionMode::LinkOnly, false);
 
-    // The pairing stream ID is set by the first StreamOpened event.
+    // The link stream ID is set by the first StreamOpened event.
     let mut pairing_sid: Option<u32> = None;
 
-    // Wait for the initiator to open the pairing stream and send pair_info.
+    // Wait for the initiator to open the link stream and send pair_info.
     let peer_name = {
         let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid).await?;
         match msg {
@@ -509,7 +507,7 @@ where
     };
 
     let pairing_stream_id = pairing_sid.ok_or_else(|| TrustError::Io {
-        context: "no pairing stream opened by initiator".to_string(),
+        context: "no link stream opened by initiator".to_string(),
         source: std::io::Error::other("protocol error"),
     })?;
     send_pairing_msg(
@@ -554,7 +552,7 @@ where
     let mut frame_reader = FrameReader::new();
 
     // Await the external decision, bounded by the pending window.
-    // Race against a read on the pairing stream so the responder
+    // Race against a read on the link stream so the responder
     // detects a requester disconnect (EOF or unexpected frame) and
     // aborts the request instead of parking for the full window.
     let resolved = {
@@ -675,7 +673,7 @@ where
     .await?;
 
     // Call the async decision callback (the human pick over IPC) while
-    // also polling the pairing stream for a PairCancel from the
+    // also polling the link stream for a PairCancel from the
     // requester. The same FrameReader from the pending-window select
     // carries any partial read state into this phase. The only
     // legitimate in-window message from the requester during
@@ -943,8 +941,8 @@ pub struct InitiatorResult {
 ///
 /// This function runs after the handshake completes on the outbound side.
 /// It:
-/// 1. Creates a pairing-only session for the peer of the handshake.
-/// 2. Opens the pairing stream and sends pair_info.
+/// 1. Creates a link-only session for the peer of the handshake.
+/// 2. Opens the link stream and sends pair_info.
 /// 3. Receives the target's pair_info.
 /// 4. Creates the outbound pending request in the PairingManager.
 /// 5. Calls `on_request_created` with the request ID so the daemon
@@ -976,7 +974,7 @@ pub async fn run_initiator<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    // Whether a frame of the target arrived on the pairing stream.
+    // Whether a frame of the target arrived on the link stream.
     let mut peer_frame_seen = false;
     let result = run_initiator_flow(
         &mut peer_frame_seen,
@@ -1021,20 +1019,20 @@ where
 {
     let peer_id = outcome.peer_device_id().clone();
 
-    // The session carries at most the pairing stream.
-    let mut session = Session::new(peer_id.clone(), SessionMode::PairingOnly, true);
+    // The session carries at most the link stream.
+    let mut session = Session::new(peer_id.clone(), SessionMode::LinkOnly, true);
 
-    // Open the pairing stream.
+    // Open the link stream.
     let pairing_stream_id = session
         .mux_mut()
         .open_stream()
         .map_err(|e| TrustError::Io {
-            context: format!("open pairing stream: {e}"),
+            context: format!("open link stream: {e}"),
             source: std::io::Error::other(e.to_string()),
         })?;
     let open_frame = session
         .mux()
-        .build_open_stream(pairing_stream_id, "pairing")
+        .build_open_stream(pairing_stream_id, "link")
         .map_err(|e| TrustError::Io {
             context: format!("build open stream: {e}"),
             source: std::io::Error::other(e.to_string()),
@@ -1053,7 +1051,7 @@ where
     )?;
     send_first_frame(stream, &info_frame).await?;
 
-    // The initiator opened the stream; set the pairing stream ID.
+    // The initiator opened the stream; set the link stream ID.
     let mut pairing_sid: Option<u32> = Some(pairing_stream_id);
 
     // Receive the target's pair_info. The connection can still end here

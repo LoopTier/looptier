@@ -313,7 +313,7 @@ pub const ERR_PREFIX_TOO_SHORT: &str = "prefix_too_short";
 pub const ERR_PREFIX_NOT_BASE32: &str = "prefix_not_base32";
 /// Error code: a pairing request is already pending.
 pub const ERR_ALREADY_PENDING: &str = "already_pending";
-/// Error code: the target Point is already paired.
+/// Error code: the target Point is already linked.
 pub const ERR_ALREADY_PAIRED: &str = "already_paired";
 /// Error code: a cooldown is active after failed verifications.
 pub const ERR_COOLDOWN_ACTIVE: &str = "cooldown_active";
@@ -364,7 +364,7 @@ pub const CMD_DISCOVER: &str = "discover";
 pub const CMD_PING: &str = "ping";
 /// Command name: list the connection paths to a peer.
 pub const CMD_PATHS: &str = "paths";
-/// Command name: start a pairing request.
+/// Command name: start a link request.
 pub const CMD_PAIR_REQUEST: &str = "pair_request";
 /// Command name: query the status of a pairing request.
 pub const CMD_PAIR_STATUS: &str = "pair_status";
@@ -447,10 +447,10 @@ pub struct PointParams {
 pub struct PairRequestParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
-    /// The overlay network name (for overlay pairing).
+    /// The overlay network name (for overlay link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
-    /// The overlay peer address (for overlay pairing).
+    /// The overlay peer address (for overlay link).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer: Option<String>,
 }

@@ -1,4 +1,4 @@
-//! IPC tests for the error mapping of the pairing dial.
+//! IPC tests for the error mapping of the link dial.
 //!
 //! The pair request dials over an overlay stack. The stack of these tests
 //! dials a local TCP stub, so the flow runs through the real IPC server
@@ -153,11 +153,11 @@ fn assert_error(reply: ServerMsg, code: &str, key: &str) {
     }
 }
 
-/// A pairing dial to a closed listener reports the dial failure.
+/// A link dial to a closed listener reports the dial failure.
 ///
 /// A listener of the retired protocol version reads the preamble and
-/// closes the connection before any TLS byte. The pairing dial must
-/// report that close the way the paired dial does.
+/// closes the connection before any TLS byte. The link dial must
+/// report that close the way the linked dial does.
 ///
 /// Falsification: restore the local error map at the overlay connect site
 /// in `ipc_server.rs`. The reply then carries `handshake_error` with the
@@ -180,9 +180,9 @@ async fn a_pairing_dial_to_a_closed_listener_reports_the_dial_failure() {
     assert_error(reply, lptr_ipc::ERR_DIAL_FAILED, "error-dial-failed");
 }
 
-/// A refused pairing dial reports the peer refusal.
+/// A refused link dial reports the peer refusal.
 ///
-/// The listener knows no key and keeps its pairing gate closed. The
+/// The listener knows no key and keeps its link gate closed. The
 /// dialer meets the `access_denied` alert, so the user reads the refusal
 /// with its own message key.
 ///
@@ -205,10 +205,10 @@ async fn a_refused_pairing_dial_over_ipc_names_the_peer() {
     assert_error(reply, lptr_ipc::ERR_PEER_REJECTED, "error-peer-rejected");
 }
 
-/// Run one pairing dial against a listener that admits and then ends the
+/// Run one link dial against a listener that admits and then ends the
 /// connection.
 ///
-/// The listener opens its pairing gate, so it admits every dialer. It
+/// The listener opens its link gate, so it admits every dialer. It
 /// sends no frame. With `reset` the socket answers with a TCP reset;
 /// without it the socket closes. The function returns the final reply.
 async fn pair_request_to_an_ending_listener(reset: bool) -> ServerMsg {
@@ -263,7 +263,7 @@ async fn an_admitted_pairing_peer_that_resets_ends_the_dial() {
 
 /// A target mismatch keeps its own error code and message key.
 ///
-/// The pairing dial on the local network pins the key of the discovered
+/// The link dial on the local network pins the key of the discovered
 /// target. A wrong key ends the handshake with an alert. The shared
 /// mapper of every dial path gives that failure its own message.
 ///

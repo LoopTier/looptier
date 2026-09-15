@@ -3,13 +3,13 @@
 //! This crate owns the channel: the TLS configuration, the peer policy, the
 //! handshake drivers, the session lifecycle, and the multiplexer. Both ends
 //! present a raw public key (RFC 7250). The trust layer enters through the
-//! [`TrustLookup`] and [`PairingGate`] traits.
+//! [`TrustLookup`] and [`LinkGate`] traits.
 //!
 //! The inner frame protocol runs on the TLS byte stream. A frame is a
 //! length prefix, an inner header, and a body. The TLS record layer carries
 //! the encryption, the replay protection, and the key updates.
 //!
-//! The dialer declares its intent in the preamble: a pairing dial or a paired
+//! The dialer declares its intent in the preamble: a link dial or a linked
 //! dial. The listener holds one configuration for each intent and selects one
 //! before any TLS byte.
 
@@ -38,7 +38,7 @@ pub use lptr_proto::DialKind;
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
 pub use verifier::{
-    ClientPolicy, PairingGate, PeerVerifier, RefusalReason, SessionMode, TrustLookup, TrustState,
+    ClientPolicy, LinkGate, PeerVerifier, RefusalReason, SessionMode, TrustLookup, TrustState,
     is_p256_spki,
 };
 
@@ -102,8 +102,8 @@ pub enum SecureError {
     #[error("the peer key is missing or is not a P-256 key")]
     BadPeerKey,
 
-    /// The TLS exporter did not give the pairing material.
-    #[error("the pairing material is not available")]
+    /// The TLS exporter did not give the SAS material.
+    #[error("the SAS material is not available")]
     ExporterFailed,
 
     /// The TLS stack refused to refresh the traffic keys.

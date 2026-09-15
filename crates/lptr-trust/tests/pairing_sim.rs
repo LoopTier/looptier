@@ -1,9 +1,9 @@
 //! Simulation tests for the pairing flow over real TLS 1.3 handshakes and
-//! CBOR messages on the pairing stream.
+//! CBOR messages on the link stream.
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
-    ClientPolicy, DialKind, HandshakeOutcome, PairingGate, SessionMode, TrustLookup, TrustState,
+    ClientPolicy, DialKind, HandshakeOutcome, LinkGate, SessionMode, TrustLookup, TrustState,
 };
 use lptr_trust::pairing::PairingManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
@@ -34,11 +34,11 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate with a fixed answer.
+/// A link gate with a fixed answer.
 struct TestGate(bool);
 
-impl PairingGate for TestGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for TestGate {
+    fn may_link_now(&self) -> bool {
         self.0
     }
 }
@@ -68,7 +68,7 @@ fn make_device() -> Device {
     Device { signer, spki, id }
 }
 
-/// The two ends of one pairing handshake.
+/// The two ends of one link handshake.
 type PairingLink = (
     client::TlsStream<tokio::io::DuplexStream>,
     server::TlsStream<tokio::io::DuplexStream>,
@@ -76,17 +76,17 @@ type PairingLink = (
     HandshakeOutcome,
 );
 
-/// Run one pairing-only handshake between two devices.
+/// Run one link-only handshake between two devices.
 ///
 /// The requester dials with the learn policy, because a pairing starts
-/// before the trust store knows the key. The target opens its pairing gate.
-async fn pairing_link(requester: &Device, target: &Device) -> PairingLink {
+/// before the trust store knows the key. The target opens its link gate.
+async fn link_pair_of_stores(requester: &Device, target: &Device) -> PairingLink {
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
 
     let signer = target.signer();
     let listen = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
-        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let gate: Arc<dyn LinkGate> = Arc::new(TestGate(true));
         let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
             .expect("the listener configurations must build");
         lptr_secure::accept(server_io, &configs).await
@@ -135,9 +135,9 @@ async fn happy_path_pairing() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
-    // Both ends of one handshake export the same pairing material.
+    // Both ends of one handshake export the same SAS material.
     assert_eq!(dial_outcome.sas_material(), listen_outcome.sas_material());
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -245,7 +245,7 @@ async fn wrong_pick_aborts() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -329,7 +329,7 @@ async fn deny_aborts() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -392,7 +392,7 @@ async fn remove_blocks_known_keys() {
 
     // First, pair the two devices.
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -459,7 +459,7 @@ async fn remove_blocks_known_keys() {
     );
 }
 
-/// The service-side inbound path: a pairing handshake creates the pending
+/// The service-side inbound path: a link handshake creates the pending
 /// request. Without IPC, the responder denies, and the initiator sees
 /// the denial.
 #[tokio::test]
@@ -473,7 +473,7 @@ async fn inbound_without_ipc_denies() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -540,7 +540,7 @@ async fn request_to_paired_target_stops() {
 
     // First, pair the two devices.
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -577,7 +577,7 @@ async fn request_to_paired_target_stops() {
 
     // The target is now paired. A second outbound request must fail.
     let (_pair_a2, _pair_b2, second_outcome, _second_listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     // Try to create a second outbound request to the same peer.
     let result = {
@@ -591,7 +591,7 @@ async fn request_to_paired_target_stops() {
     );
 }
 
-/// The pairing gate closes while a cooldown runs.
+/// The link gate closes while a cooldown runs.
 #[tokio::test]
 async fn cooldown_blocks_the_pairing_gate() {
     let device_a = make_device();
@@ -608,11 +608,11 @@ async fn cooldown_blocks_the_pairing_gate() {
         fc.record_failure().unwrap();
     }
 
-    // The pairing gate must close.
+    // The link gate must close.
     let gate = lptr_trust::TrustPairingGate::new(Arc::clone(&mgr_a));
     assert!(
-        !gate.may_pair_now(),
-        "the pairing gate must close during a cooldown"
+        !gate.may_link_now(),
+        "the link gate must close during a cooldown"
     );
 }
 
@@ -636,7 +636,7 @@ async fn verify_timeout_aborts() {
     }
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -736,10 +736,12 @@ async fn cooldown_rejects_globally() {
     }
 
     // Handshake B -> A.
-    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) = pairing_link(&device_b, &device_a).await;
+    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) =
+        link_pair_of_stores(&device_b, &device_a).await;
 
     // Handshake C -> A.
-    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) = pairing_link(&device_c, &device_a).await;
+    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) =
+        link_pair_of_stores(&device_c, &device_a).await;
 
     // Both inbound requests from B and C must be rejected.
     {
@@ -780,10 +782,12 @@ async fn one_pending_per_direction() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
 
     // Handshake B -> A.
-    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) = pairing_link(&device_b, &device_a).await;
+    let (_b_dial, _b_listen, _b_dial_outcome, b_outcome) =
+        link_pair_of_stores(&device_b, &device_a).await;
 
     // Handshake C -> A.
-    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) = pairing_link(&device_c, &device_a).await;
+    let (_c_dial, _c_listen, _c_dial_outcome, c_outcome) =
+        link_pair_of_stores(&device_c, &device_a).await;
 
     // Create the first inbound from B. It must succeed.
     {
@@ -820,11 +824,11 @@ async fn run_tiebreak_case() {
 
     // Handshake A -> B (A is the requester).
     let (_ab_dial, _ab_listen, ab_dial_outcome, ab_listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     // Handshake B -> A (B is the requester).
     let (_ba_dial, _ba_listen, ba_dial_outcome, ba_listen_outcome) =
-        pairing_link(&device_b, &device_a).await;
+        link_pair_of_stores(&device_b, &device_a).await;
 
     // Create outbound on both sides first.
     {
@@ -944,7 +948,7 @@ async fn spoofed_target_id_aborts() {
     let signer_c = device_c.signer();
     let resp_task = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
-        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let gate: Arc<dyn LinkGate> = Arc::new(TestGate(true));
         let configs = lptr_secure::ServerConfigs::new(signer_c, trust, gate)
             .expect("the listener configurations must build");
         lptr_secure::accept(server_io, &configs).await
@@ -974,7 +978,7 @@ async fn spoofed_target_id_aborts() {
 
     // A fresh request to the real target B must succeed.
     let (_real_dial, _real_listen, real_outcome, _real_listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     // The outbound request to the real target must succeed.
     {
@@ -1002,7 +1006,7 @@ async fn malicious_name_sanitized_in_store() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     // Build a malicious name: ANSI escapes, control characters, and
     // 500 code points.
@@ -1097,7 +1101,7 @@ async fn external_decision_allow_after_delay() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1179,7 +1183,7 @@ async fn external_decision_deny() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1246,7 +1250,7 @@ async fn external_decision_timeout() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1340,17 +1344,16 @@ async fn responder_detects_requester_abort() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     // The initiator sends pair_info and then drops the stream (abort).
     let initiator = tokio::spawn(async move {
         let peer_id = dial_outcome.peer_device_id().clone();
-        let mut session =
-            lptr_secure::session::Session::new(peer_id, SessionMode::PairingOnly, true);
+        let mut session = lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
         let pairing_stream_id = session.mux_mut().open_stream().unwrap();
         let open_frame = session
             .mux()
-            .build_open_stream(pairing_stream_id, "pairing")
+            .build_open_stream(pairing_stream_id, "link")
             .unwrap();
         // Send the open frame.
         lptr_secure::session::write_frame(&mut pair_a, &open_frame)
@@ -1429,7 +1432,7 @@ async fn initiator_silent_peer_overall_bound() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1507,7 +1510,7 @@ async fn verify_start_before_decide_callback() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1599,7 +1602,7 @@ async fn initiator_timeout_cleans_outbound_slot() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1696,7 +1699,7 @@ fn deny_verifying_request_returns_wrong_state() {
     let peer_id = device_b.id.clone();
     let outcome = HandshakeOutcome::from_parts(
         device_b.spki.clone(),
-        SessionMode::PairingOnly,
+        SessionMode::LinkOnly,
         Some([0u8; 32]),
     );
 
@@ -1738,7 +1741,7 @@ fn deny_verifying_request_returns_wrong_state() {
     // A Pending request must still be deniable.
     let outcome2 = HandshakeOutcome::from_parts(
         device_b.spki.clone(),
-        SessionMode::PairingOnly,
+        SessionMode::LinkOnly,
         Some([1u8; 32]),
     );
     // Cancel the old request first.
@@ -1775,7 +1778,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -1868,7 +1871,7 @@ async fn cancel_during_verification_no_trust() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -2078,7 +2081,7 @@ async fn cancel_race_50_iterations_never_asymmetric() {
         let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
         let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
-            pairing_link(&device_a, &device_b).await;
+            link_pair_of_stores(&device_a, &device_b).await;
         let mgr_a2 = Arc::clone(&mgr_a);
         let id_b2 = id_b.clone();
 
@@ -2190,7 +2193,7 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2285,7 +2288,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -2393,7 +2396,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
@@ -2585,7 +2588,7 @@ async fn requester_write_failure_prevents_ack() {
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
     let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&device_a, &device_b).await;
+        link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -2652,7 +2655,7 @@ async fn requester_write_failure_prevents_ack() {
     assert!(!a_has_trust, "requester trust store must be empty");
 }
 
-/// A pairing gate that stays closed and answers after a delay.
+/// A link gate that stays closed and answers after a delay.
 ///
 /// The gate answers inside the handshake of the listener. The delay moves
 /// the refusal behind the moment the dialer finishes its own handshake.
@@ -2662,8 +2665,8 @@ struct SlowGate {
     delay: std::time::Duration,
 }
 
-impl PairingGate for SlowGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for SlowGate {
+    fn may_link_now(&self) -> bool {
         std::thread::sleep(self.delay);
         false
     }
@@ -2671,7 +2674,7 @@ impl PairingGate for SlowGate {
 
 /// Run the initiator against a target that refuses the dial.
 ///
-/// The target keeps its pairing gate closed, so it refuses every pairing
+/// The target keeps its link gate closed, so it refuses every pairing
 /// dial. The gate answers after `delay`, which moves the alert behind any
 /// fixed window of the dialer. The function returns the error of the
 /// initiator.
@@ -2683,7 +2686,7 @@ async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustEr
     let signer = target.signer();
     let listen = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
-        let gate: Arc<dyn PairingGate> = Arc::new(SlowGate { delay });
+        let gate: Arc<dyn LinkGate> = Arc::new(SlowGate { delay });
         let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
             .expect("the listener configurations must build");
         lptr_secure::accept(server_io, &configs).await.is_err()
@@ -2719,7 +2722,7 @@ async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustEr
     error
 }
 
-/// A refused pairing dial reports the peer refusal, not an I/O fault.
+/// A refused link dial reports the peer refusal, not an I/O fault.
 ///
 /// The IPC reply maps the refusal to the peer message. An I/O fault would
 /// reach the user as an internal error.
@@ -2750,7 +2753,7 @@ async fn a_late_pairing_refusal_names_the_peer() {
 
 /// A target that admits the dialer and then closes is no refusal.
 ///
-/// The target opens its pairing gate, so the handshake completes. It then
+/// The target opens its link gate, so the handshake completes. It then
 /// drops the connection before any frame. The initiator meets an end of
 /// file, not the `access_denied` alert. The pair request therefore
 /// reports a failed dial, never a refusal of the peer and never an
@@ -2770,7 +2773,7 @@ async fn an_admitted_close_is_no_pairing_refusal() {
     let signer = target.signer();
     let listen = tokio::spawn(async move {
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
-        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let gate: Arc<dyn LinkGate> = Arc::new(TestGate(true));
         let configs = lptr_secure::ServerConfigs::new(signer, trust, gate)
             .expect("the listener configurations must build");
         let admitted = lptr_secure::accept(server_io, &configs).await;
@@ -2920,7 +2923,7 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
     let target_id = target.id.clone();
 
     let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
-        pairing_link(&requester, &target).await;
+        link_pair_of_stores(&requester, &target).await;
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&requester.id);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&target.id);
 

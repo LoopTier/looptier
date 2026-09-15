@@ -1,6 +1,6 @@
 //! On-disk trust store and pairing state persistence.
 //!
-//! `trust.json` holds the paired peer records. `pairing-state.json` holds the
+//! `trust.json` holds the linked peer records. `pairing-state.json` holds the
 //! failure counter and cooldown deadline. Both files use atomic writes (temp +
 //! rename) and 0600 permissions.
 
@@ -92,7 +92,7 @@ struct ControlGrantFile {
 // In-memory trust store
 // ---------------------------------------------------------------------------
 
-/// A paired peer record.
+/// A linked peer record.
 ///
 /// The record pins the public key of the peer and the Device ID that the key
 /// derives. The listener admits a connection only for a pinned key.
@@ -333,7 +333,7 @@ impl TrustStore {
         self.peers.values()
     }
 
-    /// Return the number of paired peers.
+    /// Return the number of linked peers.
     pub fn len(&self) -> usize {
         self.peers.len()
     }

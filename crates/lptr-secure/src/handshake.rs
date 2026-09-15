@@ -22,19 +22,19 @@ use crate::config::{ServerConfigs, require_alpn_v2, server_name};
 use crate::verifier::{RefusalReason, SessionMode, is_p256_spki};
 use crate::{HANDSHAKE_TIMEOUT_SECS, SecureError};
 
-/// The exporter label of the pairing symbols.
+/// The exporter label of the verification symbols.
 ///
 /// RFC 5705 section 4 reserves the `EXPERIMENTAL` prefix for a private label.
 /// Both ends of one handshake export the same bytes under it.
 pub const SAS_LABEL: &[u8] = b"EXPERIMENTAL-LPTR-SAS-v3";
 
-/// The byte length of the pairing material.
+/// The byte length of the SAS material.
 pub const SAS_MATERIAL_LEN: usize = 32;
 
 /// The result of a completed handshake.
 ///
 /// Both ends hold the raw public key of the peer and its Device ID. A
-/// pairing-only session also holds the exporter material of the pairing
+/// link-only session also holds the exporter material of the verification
 /// symbols.
 #[derive(Clone)]
 pub struct HandshakeOutcome {
@@ -44,7 +44,7 @@ pub struct HandshakeOutcome {
     peer_device_id: DeviceId,
     /// What the session may carry.
     mode: SessionMode,
-    /// The 32 exporter bytes of a pairing-only session.
+    /// The 32 exporter bytes of a link-only session.
     sas_material: Option<[u8; SAS_MATERIAL_LEN]>,
 }
 
@@ -64,9 +64,9 @@ impl HandshakeOutcome {
         self.mode
     }
 
-    /// The exporter material of the pairing symbols.
+    /// The exporter material of the verification symbols.
     ///
-    /// The value is set for a pairing-only session only. A paired session
+    /// The value is set for a link-only session only. A linked session
     /// needs no symbols.
     pub fn sas_material(&self) -> Option<&[u8; SAS_MATERIAL_LEN]> {
         self.sas_material.as_ref()
@@ -91,7 +91,7 @@ impl HandshakeOutcome {
     }
 }
 
-/// The pairing material never reaches the output.
+/// The SAS material never reaches the output.
 impl std::fmt::Debug for HandshakeOutcome {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HandshakeOutcome")
@@ -105,9 +105,9 @@ impl std::fmt::Debug for HandshakeOutcome {
 /// Dial a peer: send the preamble, then run the TLS handshake.
 ///
 /// `config` carries the policy of this dial: a target Device ID or the learn
-/// policy of an overlay pairing. `intent` says what the dialer asks for. The
+/// policy of an overlay link. `intent` says what the dialer asks for. The
 /// preamble carries it to the listener, and it sets the mode of the session.
-/// A pairing dial exports the pairing material.
+/// A link dial exports the SAS material.
 ///
 /// The whole call runs under the handshake deadline, counted from the write
 /// of the preamble.
@@ -225,7 +225,7 @@ const SIGNATURE_SCHEME_NAME: &str = "ecdsa_secp256r1_sha256";
 /// took. `role` is `dial` or `listen`. The duration starts at the preamble:
 /// the dialer counts from the write, and the listener counts from the read.
 ///
-/// The line holds no key material and no pairing material. The parameters
+/// The line holds no key material and no SAS material. The parameters
 /// come from the connection, so an operator can read what the two ends
 /// agreed on. A provider without X25519MLKEM768 falls back to X25519, and the
 /// group field then names that group.
@@ -285,9 +285,9 @@ fn preamble_failure(error: lptr_proto::ProtoError) -> SecureError {
     }
 }
 
-/// Export the pairing material of a pairing dial.
+/// Export the SAS material of a link dial.
 ///
-/// A paired dial needs no symbols, so it exports nothing. Both ends run this
+/// A linked dial needs no symbols, so it exports nothing. Both ends run this
 /// rule on the same intent, so both hold the same value.
 fn sas_material_of<T>(
     intent: DialKind,
@@ -312,7 +312,7 @@ fn peer_key(
     Ok(SpkiDer::from(first.as_ref().to_vec()))
 }
 
-/// Export the 32 bytes of the pairing symbols.
+/// Export the 32 bytes of the verification symbols.
 fn export_sas<T>(
     connection: &rustls::ConnectionCommon<T>,
 ) -> Result<[u8; SAS_MATERIAL_LEN], SecureError> {
@@ -398,7 +398,7 @@ mod tests {
     use crate::config::{client_config, server_config};
     use crate::session::Session;
     use crate::test_log::{CaptureSubscriber, captured, lines};
-    use crate::verifier::{ClientPolicy, PairingGate, PeerVerifier, TrustLookup, TrustState};
+    use crate::verifier::{ClientPolicy, LinkGate, PeerVerifier, TrustLookup, TrustState};
 
     /// The buffer size of the in-memory connection.
     const DUPLEX_SIZE: usize = 64 * 1024;
@@ -419,11 +419,11 @@ mod tests {
         }
     }
 
-    /// A pairing gate with a fixed answer.
+    /// A link gate with a fixed answer.
     struct TestGate(bool);
 
-    impl PairingGate for TestGate {
-        fn may_pair_now(&self) -> bool {
+    impl LinkGate for TestGate {
+        fn may_link_now(&self) -> bool {
             self.0
         }
     }
@@ -452,8 +452,8 @@ mod tests {
 
     /// Build both listener configurations of one end.
     ///
-    /// The listener admits the keys of `known` on a paired dial. It answers
-    /// the pairing gate with `gate_open` on a pairing dial.
+    /// The listener admits the keys of `known` on a linked dial. It answers
+    /// the link gate with `gate_open` on a link dial.
     fn listener_configs(party: &Party, known: Vec<Vec<u8>>, gate_open: bool) -> ServerConfigs {
         ServerConfigs::new(
             party.signer(),
@@ -499,11 +499,11 @@ mod tests {
         }
     }
 
-    /// A paired handshake gives both ends the key of the other end.
+    /// A linked handshake gives both ends the key of the other end.
     ///
-    /// The outcome of a paired session holds no pairing material.
+    /// The outcome of a linked session holds no SAS material.
     #[tokio::test]
-    async fn paired_handshake_carries_both_keys() {
+    async fn linked_handshake_carries_both_keys() {
         let dialer = Party::new();
         let listener = Party::new();
         let dialer_spki = dialer.spki.clone();
@@ -858,7 +858,7 @@ mod tests {
             session.mux()
         );
 
-        // Both ends of a pairing handshake sign, so both recorders must
+        // Both ends of a link handshake sign, so both recorders must
         // hold at least one signature. An empty recorder would make the
         // scan below say nothing.
         let mut secrets: Vec<Vec<u8>> = Vec::new();
@@ -870,7 +870,7 @@ mod tests {
         for outcome in [&dial_outcome, &listen_outcome] {
             let material = outcome
                 .sas_material()
-                .expect("a pairing handshake must export the material");
+                .expect("a link handshake must export the material");
             secrets.push(material.to_vec());
         }
 
@@ -880,15 +880,15 @@ mod tests {
         }
     }
 
-    /// A paired dial from a known key gives a paired session.
+    /// A linked dial from a known key gives a linked session.
     ///
-    /// Neither end exports the pairing material: a paired session needs no
+    /// Neither end exports the SAS material: a linked session needs no
     /// symbols.
     ///
     /// Falsification: export the material for every intent in
     /// `sas_material_of`. The two material assertions then go RED.
     #[tokio::test]
-    async fn known_key_paired_dial_is_paired() {
+    async fn known_key_linked_dial_is_linked() {
         let dialer = Party::new();
         let listener = Party::new();
 
@@ -907,24 +907,24 @@ mod tests {
             .expect("the listen task must finish")
             .expect("the listen must complete");
 
-        assert_eq!(dial_outcome.mode(), SessionMode::Paired);
-        assert_eq!(listen_outcome.mode(), SessionMode::Paired);
+        assert_eq!(dial_outcome.mode(), SessionMode::Linked);
+        assert_eq!(listen_outcome.mode(), SessionMode::Linked);
         assert!(
             dial_outcome.sas_material().is_none(),
-            "a paired dial needs no pairing material"
+            "a linked dial needs no SAS material"
         );
         assert!(
             listen_outcome.sas_material().is_none(),
-            "a paired dial needs no pairing material on the listener"
+            "a linked dial needs no SAS material on the listener"
         );
     }
 
-    /// A pairing dial from a known key gives a pairing-only session.
+    /// A link dial from a known key gives a link-only session.
     ///
-    /// The gate admits the key. The pairing layer then answers that the peer
-    /// is already paired, on the pairing stream.
+    /// The gate admits the key. The link layer then answers that the peer
+    /// is already linked, on the link stream.
     #[tokio::test]
-    async fn known_key_pairing_dial_is_pairing_only() {
+    async fn known_key_link_dial_is_link_only() {
         let dialer = Party::new();
         let listener = Party::new();
 
@@ -943,22 +943,22 @@ mod tests {
             .expect("the listen task must finish")
             .expect("the listen must complete");
 
-        assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
-        assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+        assert_eq!(dial_outcome.mode(), SessionMode::LinkOnly);
+        assert_eq!(listen_outcome.mode(), SessionMode::LinkOnly);
         assert!(
             listen_outcome.sas_material().is_some(),
-            "a pairing dial must carry the material"
+            "a link dial must carry the material"
         );
     }
 
-    /// A pairing dial from an unknown key passes an open gate.
+    /// A link dial from an unknown key passes an open gate.
     ///
-    /// Both ends export the same pairing material.
+    /// Both ends export the same SAS material.
     ///
-    /// Falsification: select the paired configuration for every intent in
+    /// Falsification: select the linked configuration for every intent in
     /// `accept`. The dial then meets the refusal and the test goes RED.
     #[tokio::test]
-    async fn unknown_key_gate_open_is_pairing_only() {
+    async fn unknown_key_gate_open_is_link_only() {
         let dialer = Party::new();
         let listener = Party::new();
 
@@ -977,27 +977,27 @@ mod tests {
             .expect("the listen task must finish")
             .expect("the listen must complete");
 
-        assert_eq!(dial_outcome.mode(), SessionMode::PairingOnly);
-        assert_eq!(listen_outcome.mode(), SessionMode::PairingOnly);
+        assert_eq!(dial_outcome.mode(), SessionMode::LinkOnly);
+        assert_eq!(listen_outcome.mode(), SessionMode::LinkOnly);
         assert_eq!(
             dial_outcome.sas_material(),
             listen_outcome.sas_material(),
-            "both ends must export the same pairing material"
+            "both ends must export the same SAS material"
         );
         assert!(dial_outcome.sas_material().is_some());
     }
 
-    /// A paired dial from a key without a record is refused.
+    /// A linked dial from a key without a record is refused.
     ///
     /// The peer removed the dialer, so its key left the trust store. The open
-    /// gate must not admit the dial: the dialer asked for a paired session.
+    /// gate must not admit the dial: the dialer asked for a linked session.
     /// The listener delivers no plaintext, and it names the reason in its
     /// log.
     ///
-    /// Falsification: admit an `Unknown` key on the paired arm of
+    /// Falsification: admit an `Unknown` key on the linked arm of
     /// `verify_client_cert`. The dial then completes and the test goes RED.
     #[tokio::test]
-    async fn unknown_key_paired_dial() {
+    async fn unknown_key_linked_dial() {
         let dialer = Party::new();
         let listener = Party::new();
 
@@ -1015,7 +1015,7 @@ mod tests {
         let dial = connect(client_io, client_cfg, DialKind::Linked).await;
         let listen_error = listen_error_of(
             listen.await.expect("the listen task must finish"),
-            "the listener must refuse the paired dial",
+            "the listener must refuse the linked dial",
         );
         assert!(
             matches!(listen_error, SecureError::HandshakeFailed { .. }),
@@ -1031,11 +1031,11 @@ mod tests {
         );
     }
 
-    /// A pairing dial meets a closed gate.
+    /// A link dial meets a closed gate.
     ///
     /// The listener delivers no plaintext, and it names the gate in its log.
     ///
-    /// Falsification: admit every key on the pairing arm of
+    /// Falsification: admit every key on the link arm of
     /// `verify_client_cert`. The dial then completes and the test goes RED.
     #[tokio::test]
     async fn unknown_key_gate_closed() {
@@ -1055,7 +1055,7 @@ mod tests {
         let dial = connect(client_io, client_cfg, DialKind::Link).await;
         let listen_error = listen_error_of(
             listen.await.expect("the listen task must finish"),
-            "the listener must refuse the pairing dial",
+            "the listener must refuse the link dial",
         );
         assert!(
             matches!(listen_error, SecureError::HandshakeFailed { .. }),
@@ -1212,7 +1212,7 @@ mod tests {
     fn one_configuration_serves_one_intent() {
         let listener = Party::new();
         let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known: Vec::new() });
-        let gate: Arc<dyn PairingGate> = Arc::new(TestGate(true));
+        let gate: Arc<dyn LinkGate> = Arc::new(TestGate(true));
         let single = server_config(
             listener.signer(),
             Arc::clone(&trust),
@@ -1223,12 +1223,12 @@ mod tests {
         assert_eq!(single.alpn_protocols, vec![crate::ALPN_V2.to_vec()]);
     }
 
-    /// The outcome prints no pairing material.
+    /// The outcome prints no SAS material.
     #[test]
     fn outcome_debug_holds_no_material() {
         let spki = SpkiDer::from(vec![0x30, 0x59]);
         let material = [0xABu8; SAS_MATERIAL_LEN];
-        let outcome = HandshakeOutcome::from_parts(spki, SessionMode::PairingOnly, Some(material));
+        let outcome = HandshakeOutcome::from_parts(spki, SessionMode::LinkOnly, Some(material));
         let text = format!("{outcome:?}");
         assert!(text.contains("has_sas_material: true"));
         // The base32 Device ID holds no digit below 2, so the decimal form

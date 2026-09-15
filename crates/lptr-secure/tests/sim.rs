@@ -18,7 +18,7 @@ use std::time::Duration;
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
 use lptr_secure::config::client_config;
 use lptr_secure::session::{read_frame, write_frame};
-use lptr_secure::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
+use lptr_secure::verifier::{ClientPolicy, LinkGate, TrustLookup, TrustState};
 use lptr_secure::{
     DialKind, KeyUpdatePolicy, SecureError, ServerConfigs, TIME_TRIGGER, accept, connect,
 };
@@ -123,11 +123,11 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate that refuses every pairing dial.
+/// A link gate that refuses every link dial.
 struct ClosedGate;
 
-impl PairingGate for ClosedGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for ClosedGate {
+    fn may_link_now(&self) -> bool {
         false
     }
 }
@@ -160,15 +160,15 @@ impl Party {
 }
 
 /// The configurations of one dialer and one listener that trust each other.
-struct Pair {
+struct ConfigSet {
     /// The configuration of the dialer.
     client: Arc<rustls::ClientConfig>,
     /// The configurations of the listener, one per dial intent.
     server: Arc<ServerConfigs>,
 }
 
-/// Build the configurations of one paired dialer and one listener.
-fn paired_configs() -> Pair {
+/// Build the configurations of one linked dialer and one listener.
+fn linked_configs() -> ConfigSet {
     let dialer = Party::new();
     let listener = Party::new();
     let client = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
@@ -181,7 +181,7 @@ fn paired_configs() -> Pair {
         Arc::new(ClosedGate),
     )
     .expect("the listener configurations must build");
-    Pair {
+    ConfigSet {
         client,
         server: Arc::new(server),
     }
@@ -214,7 +214,7 @@ fn test_frame(mark: u8) -> Vec<u8> {
 #[test]
 fn handshake_deadline() {
     let mut sim = simulation();
-    let pair = paired_configs();
+    let configs = linked_configs();
     let listener_report = report();
 
     // A host that accepts the connection and never speaks.
@@ -226,7 +226,7 @@ fn handshake_deadline() {
     });
 
     // A host that runs the real listener against a silent dialer.
-    let host_configs = Arc::clone(&pair.server);
+    let host_configs = Arc::clone(&configs.server);
     let host_report = Arc::clone(&listener_report);
     sim.host("listener", move || {
         let configs = Arc::clone(&host_configs);
@@ -250,7 +250,7 @@ fn handshake_deadline() {
         }
     });
 
-    let client_config = Arc::clone(&pair.client);
+    let client_config = Arc::clone(&configs.client);
     let client_report = Arc::clone(&listener_report);
     sim.client("dialer", async move {
         // The dialer meets the silent host.
@@ -304,10 +304,10 @@ fn handshake_deadline() {
 #[test]
 fn drop_during_handshake() {
     let mut sim = simulation();
-    let pair = paired_configs();
+    let configs = linked_configs();
     let listener_report = report();
 
-    let host_configs = Arc::clone(&pair.server);
+    let host_configs = Arc::clone(&configs.server);
     let host_report = Arc::clone(&listener_report);
     sim.host("listener", move || {
         let configs = Arc::clone(&host_configs);
@@ -327,8 +327,8 @@ fn drop_during_handshake() {
         }
     });
 
-    let first_config = Arc::clone(&pair.client);
-    let second_config = Arc::clone(&pair.client);
+    let first_config = Arc::clone(&configs.client);
+    let second_config = Arc::clone(&configs.client);
     let client_report = Arc::clone(&listener_report);
     sim.client("dialer", async move {
         // A task of the dialer drops the link inside the handshake.
@@ -404,10 +404,10 @@ fn drop_during_handshake() {
 #[test]
 fn drop_during_keyupdate() {
     let mut sim = simulation();
-    let pair = paired_configs();
+    let configs = linked_configs();
     let listener_report = report();
 
-    let host_configs = Arc::clone(&pair.server);
+    let host_configs = Arc::clone(&configs.server);
     let host_report = Arc::clone(&listener_report);
     sim.host("listener", move || {
         let configs = Arc::clone(&host_configs);
@@ -437,8 +437,8 @@ fn drop_during_keyupdate() {
         }
     });
 
-    let first_config = Arc::clone(&pair.client);
-    let second_config = Arc::clone(&pair.client);
+    let first_config = Arc::clone(&configs.client);
+    let second_config = Arc::clone(&configs.client);
     let client_report = Arc::clone(&listener_report);
     sim.client("dialer", async move {
         let stream = TcpStream::connect(("listener", PORT)).await?;

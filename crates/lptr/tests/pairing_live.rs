@@ -640,7 +640,7 @@ fn ping_paths_and_remove_recovery() {
     let pair_status = pair_child.wait().expect("wait pair request");
     assert!(pair_status.success(), "pair request must succeed");
 
-    // Give the background browse time to see the paired peer.
+    // Give the background browse time to see the linked peer.
     std::thread::sleep(Duration::from_secs(3));
 
     // --- point ping from A ---

@@ -1,5 +1,5 @@
 //! Multiplexer: stream table, interleaving, per-stream buffers, control
-//! message handling, PING/PONG, and the pairing-only mode.
+//! message handling, PING/PONG, and the link-only mode.
 //!
 //! The mux sits above the TLS stream. It reads the frames of the inner
 //! protocol and dispatches them by stream ID and message type.
@@ -95,8 +95,8 @@ impl Stream {
 /// Maximum number of concurrently open data streams (per mux).
 ///
 /// Each open stream holds state in the stream table and may carry data
-/// frames. This cap prevents a paired peer from exhausting memory by
-/// opening unbounded streams. The pairing-only mode has its own stricter
+/// frames. This cap prevents a linked peer from exhausting memory by
+/// opening unbounded streams. The link-only mode has its own stricter
 /// limit (one stream total). 256 is generous for the current protocol;
 /// the value aligns with other per-session bounds.
 pub const MAX_CONCURRENT_STREAMS: usize = 256;
@@ -115,9 +115,9 @@ pub struct Mux {
     next_id: u32,
     /// Whether this end is the initiator (odd stream IDs).
     is_initiator: bool,
-    /// Whether this is a pairing-only session. In pairing-only mode, at most
+    /// Whether this is a link-only session. In link-only mode, at most
     /// one data stream is allowed, and PING/PONG is forbidden.
-    pairing_only: bool,
+    link_only: bool,
     /// The highest stream ID opened by the peer. Used to reject reuse of
     /// closed stream IDs without keeping their entries in the table.
     peer_high_water: u32,
@@ -172,14 +172,14 @@ pub enum MuxEvent {
 
 impl Mux {
     /// Create a new multiplexer.
-    pub fn new(is_initiator: bool, pairing_only: bool) -> Self {
+    pub fn new(is_initiator: bool, link_only: bool) -> Self {
         let mut streams = HashMap::new();
         streams.insert(CONTROL_STREAM, Stream::new(CONTROL_STREAM));
         Self {
             streams,
             next_id: first_data_stream(is_initiator),
             is_initiator,
-            pairing_only,
+            link_only,
             peer_high_water: 0,
             pending_pings: HashMap::new(),
             completed_pings: Vec::new(),
@@ -187,21 +187,21 @@ impl Mux {
         }
     }
 
-    /// Whether this is a pairing-only session.
-    pub fn is_pairing_only(&self) -> bool {
-        self.pairing_only
+    /// Whether this is a link-only session.
+    pub fn is_link_only(&self) -> bool {
+        self.link_only
     }
 
     /// Allocate and open the next data stream for this end.
     ///
     /// Returns the stream ID. The caller sends an OPEN_STREAM message.
-    /// In pairing-only mode, only the first data stream is allowed (the
-    /// pairing stream). Returns an error when the cap is reached or the
+    /// In link-only mode, only the first data stream is allowed (the
+    /// link stream). Returns an error when the cap is reached or the
     /// stream ID space is exhausted.
     pub fn open_stream(&mut self) -> Result<u32, SecureError> {
-        if self.pairing_only && self.data_stream_count() > 0 {
+        if self.link_only && self.data_stream_count() > 0 {
             return Err(SecureError::ProtocolViolation {
-                detail: "only one stream is allowed on a pairing-only session".to_string(),
+                detail: "only one stream is allowed on a link-only session".to_string(),
             });
         }
         if self.data_stream_count() >= MAX_CONCURRENT_STREAMS {
@@ -248,9 +248,9 @@ impl Mux {
     /// an answer leaves one entry behind. The call drops the entries that
     /// no answer can complete, and the table stays small.
     pub fn build_ping(&mut self, token: u64) -> Result<Vec<u8>, SecureError> {
-        if self.pairing_only {
+        if self.link_only {
             return Err(SecureError::ProtocolViolation {
-                detail: "PING is not allowed on a pairing-only session".to_string(),
+                detail: "PING is not allowed on a link-only session".to_string(),
             });
         }
         let now = Instant::now();
@@ -338,22 +338,22 @@ impl Mux {
         // session loop closes the session on every error.
         let (msg_type, stream_id, payload) = decode_inner_header(plaintext)?;
 
-        // Pairing-only mode restrictions: PING/PONG forbidden; at most one
+        // Link-only mode restrictions: PING/PONG forbidden; at most one
         // data stream ever (checked via the peer high-water mark and the
         // current open count, so that close-and-reopen cannot bypass the
         // limit).
-        if self.pairing_only {
+        if self.link_only {
             match msg_type {
                 MessageType::Ping | MessageType::Pong => {
                     return Err(SecureError::ProtocolViolation {
-                        detail: "PING/PONG is not allowed on a pairing-only session".to_string(),
+                        detail: "PING/PONG is not allowed on a link-only session".to_string(),
                     });
                 }
                 MessageType::OpenStream
                     if self.peer_high_water > 0 || self.data_stream_count() > 0 =>
                 {
                     return Err(SecureError::ProtocolViolation {
-                        detail: "only one stream is allowed on a pairing-only session".to_string(),
+                        detail: "only one stream is allowed on a link-only session".to_string(),
                     });
                 }
                 _ => {}
@@ -473,8 +473,8 @@ impl Mux {
 
         if self.streams.remove(&stream_id).is_some() {
             Ok(Some(MuxEvent::StreamClosed { stream_id }))
-        } else if self.pairing_only {
-            // In pairing-only mode, any frame for an unopened stream is a
+        } else if self.link_only {
+            // In link-only mode, any frame for an unopened stream is a
             // protocol violation.
             Err(SecureError::ProtocolViolation {
                 detail: format!("CLOSE_STREAM for unopened stream {stream_id}"),
@@ -542,7 +542,7 @@ impl std::fmt::Debug for Mux {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Mux")
             .field("is_initiator", &self.is_initiator)
-            .field("pairing_only", &self.pairing_only)
+            .field("link_only", &self.link_only)
             .field("stream_count", &self.streams.len())
             .field("next_id", &self.next_id)
             .field("peer_high_water", &self.peer_high_water)
@@ -554,7 +554,7 @@ impl std::fmt::Debug for Mux {
 mod tests {
     use super::*;
 
-    /// PING/PONG round-trip on a paired mux.
+    /// PING/PONG round-trip on a linked mux.
     #[test]
     fn ping_pong_roundtrip() {
         let mut mux_a = Mux::new(true, false);
@@ -585,22 +585,22 @@ mod tests {
         }
     }
 
-    /// PING on a pairing-only session is a protocol violation.
+    /// PING on a link-only session is a protocol violation.
     #[test]
-    fn ping_denied_on_pairing_only() {
+    fn ping_denied_on_link_only() {
         let mut mux = Mux::new(true, true);
         let result = mux.build_ping(1);
         assert!(matches!(result, Err(SecureError::ProtocolViolation { .. })));
     }
 
-    /// A second OPEN_STREAM on a pairing-only session is a violation.
+    /// A second OPEN_STREAM on a link-only session is a violation.
     #[test]
-    fn second_stream_denied_on_pairing_only() {
+    fn second_stream_denied_on_link_only() {
         let mut mux = Mux::new(false, true);
 
         // First OPEN_STREAM: allowed (stream 1 from initiator peer).
         let helper = Mux::new(true, true);
-        let frame1 = helper.build_open_stream(1, "pairing").unwrap();
+        let frame1 = helper.build_open_stream(1, "link").unwrap();
         let event1 = mux.process_frame(&frame1).unwrap().unwrap();
         assert!(matches!(
             event1,
@@ -613,14 +613,14 @@ mod tests {
         assert!(matches!(result, Err(SecureError::ProtocolViolation { .. })));
     }
 
-    /// Close-and-reopen does not bypass the pairing-only one-stream limit.
+    /// Close-and-reopen does not bypass the link-only one-stream limit.
     #[test]
-    fn close_reopen_denied_on_pairing_only() {
+    fn close_reopen_denied_on_link_only() {
         let mut mux = Mux::new(false, true);
         let helper = Mux::new(true, true);
 
         // Open stream 1.
-        let open = helper.build_open_stream(1, "pairing").unwrap();
+        let open = helper.build_open_stream(1, "link").unwrap();
         mux.process_frame(&open).unwrap();
 
         // Close stream 1.
@@ -637,27 +637,27 @@ mod tests {
         );
     }
 
-    /// A received PING frame on a pairing-only session is a protocol
+    /// A received PING frame on a link-only session is a protocol
     /// violation. This covers the receive-side guard in process_frame,
-    /// while ping_denied_on_pairing_only covers the send side
+    /// while ping_denied_on_link_only covers the send side
     /// (build_ping).
     #[test]
-    fn pairing_only_ping_violation() {
+    fn link_only_ping_violation() {
         let mut mux = Mux::new(false, true);
-        // build_ping needs a non-pairing helper because build_ping
-        // itself rejects pairing-only sessions.
+        // build_ping needs a helper that is not link-only, because build_ping
+        // itself rejects link-only sessions.
         let mut helper = Mux::new(true, false);
         let ping_frame = helper.build_ping(1).unwrap();
         let result = mux.process_frame(&ping_frame);
         assert!(
             matches!(result, Err(SecureError::ProtocolViolation { .. })),
-            "received PING on pairing-only must be a violation: {result:?}"
+            "received PING on link-only must be a violation: {result:?}"
         );
     }
 
-    /// PING/PONG frame on a pairing-only session is a violation.
+    /// PING/PONG frame on a link-only session is a violation.
     #[test]
-    fn pong_denied_on_pairing_only() {
+    fn pong_denied_on_link_only() {
         let mut mux = Mux::new(false, true);
         let helper = Mux::new(true, false);
         let pong_frame = helper.build_pong(1).unwrap();
@@ -750,18 +750,18 @@ mod tests {
         );
     }
 
-    /// The first open_stream on a pairing-only session succeeds; the
+    /// The first open_stream on a link-only session succeeds; the
     /// second is denied.
     #[test]
-    fn open_stream_pairing_only_first_allowed() {
+    fn link_only_allows_first_stream() {
         let mut mux = Mux::new(true, true);
         let id = mux.open_stream();
-        assert!(id.is_ok(), "first open_stream on pairing-only must succeed");
+        assert!(id.is_ok(), "first open_stream on link-only must succeed");
 
         let second = mux.open_stream();
         assert!(
             matches!(second, Err(SecureError::ProtocolViolation { .. })),
-            "second open_stream on pairing-only must be a violation: {second:?}"
+            "second open_stream on link-only must be a violation: {second:?}"
         );
     }
 
@@ -866,16 +866,16 @@ mod tests {
         assert_eq!(mux.data_stream_count(), 0);
     }
 
-    /// CLOSE_STREAM for an unopened stream in pairing-only mode is a violation.
+    /// CLOSE_STREAM for an unopened stream in link-only mode is a violation.
     #[test]
-    fn close_unopened_violation_pairing_only() {
+    fn close_unopened_violation_link_only() {
         let mut mux = Mux::new(false, true);
         let helper = Mux::new(true, true);
         let frame = helper.build_close_stream(1).unwrap();
         let result = mux.process_frame(&frame);
         assert!(
             matches!(result, Err(SecureError::ProtocolViolation { .. })),
-            "CLOSE_STREAM for unopened stream must be a violation in pairing-only: {result:?}"
+            "CLOSE_STREAM for unopened stream must be a violation in link-only: {result:?}"
         );
     }
 

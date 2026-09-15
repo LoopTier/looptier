@@ -2,7 +2,7 @@
 //!
 //! This crate owns the pairing lifecycle, the SAS emoji verification, the
 //! on-disk trust store, and the escalating failure counter. It implements the
-//! [`TrustLookup`] and [`PairingGate`] traits so the secure channel can
+//! [`TrustLookup`] and [`LinkGate`] traits so the secure channel can
 //! delegate trust decisions.
 
 pub mod pairing;
@@ -12,15 +12,15 @@ pub mod verify;
 pub mod wire;
 
 use lptr_identity::DeviceId;
-use lptr_secure::{PairingGate, TrustLookup, TrustState};
+use lptr_secure::{LinkGate, TrustLookup, TrustState};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 // ---------------------------------------------------------------------------
-// PairingGate implementation
+// LinkGate implementation
 // ---------------------------------------------------------------------------
 
-/// The pairing gate of the service, backed by the pairing manager.
+/// The link gate of the service, backed by the pairing manager.
 ///
 /// The gate opens only when no cooldown runs and the inbound slot is free.
 pub struct TrustPairingGate {
@@ -35,11 +35,11 @@ impl TrustPairingGate {
     }
 }
 
-impl PairingGate for TrustPairingGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for TrustPairingGate {
+    fn may_link_now(&self) -> bool {
         // A poisoned lock closes the gate.
         match self.manager.lock() {
-            Ok(mgr) => mgr.may_pair_now(),
+            Ok(mgr) => mgr.may_link_now(),
             Err(_) => false,
         }
     }
@@ -132,8 +132,8 @@ pub enum TrustError {
     #[error("a request is already pending")]
     AlreadyPending,
 
-    /// The target Point is already paired.
-    #[error("the target is already paired")]
+    /// The target Point is already linked.
+    #[error("the target is already linked")]
     AlreadyPaired,
 
     /// The cooldown is active.
@@ -178,7 +178,7 @@ pub enum TrustError {
     ///
     /// The listener checks the dialer key after the dialer finished its own
     /// handshake. The refusal reaches the dialer on the first read or write
-    /// of the pairing stream. It is a refusal of the peer, not a local
+    /// of the link stream. It is a refusal of the peer, not a local
     /// fault, so it keeps its own variant.
     #[error("the peer rejected the connection")]
     PeerRejected,

@@ -105,7 +105,7 @@ impl PairingRequest {
     }
 
     /// Clear all verification material when the request reaches a
-    /// terminal state. Removes the handshake outcome (the pairing material
+    /// terminal state. Removes the handshake outcome (the SAS material
     /// and the peer key), the derived triple, and the card set.
     fn clear_secrets(&mut self) {
         self.handshake = None;
@@ -171,12 +171,12 @@ impl PairingManager {
         self.verification_window = duration;
     }
 
-    /// Return `true` when the service may start a pairing right now.
+    /// Return `true` when the service may start a link right now.
     ///
     /// This is the answer of the [`TrustPairingGate`](crate::TrustPairingGate).
     /// The gate opens when no cooldown runs and the inbound slot is free (or
     /// the existing inbound request has expired).
-    pub fn may_pair_now(&self) -> bool {
+    pub fn may_link_now(&self) -> bool {
         // Check cooldown.
         if let Ok(fc) = self.failure_counter.lock()
             && fc.is_in_cooldown()
@@ -192,14 +192,14 @@ impl PairingManager {
 
     /// Create an outbound pairing request.
     ///
-    /// Checks: not already paired, no outbound pending, peer binding via
+    /// Checks: not already linked, no outbound pending, peer binding via
     /// the handshake outcome.
     pub fn create_outbound(
         &mut self,
         peer: &DeviceId,
         outcome: HandshakeOutcome,
     ) -> Result<String, crate::TrustError> {
-        // Check if already paired. Fail closed on a poisoned lock.
+        // Check if already linked. Fail closed on a poisoned lock.
         {
             let ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
                 context: "lock trust store".to_string(),
@@ -269,7 +269,7 @@ impl PairingManager {
         outcome: HandshakeOutcome,
         claimed_name: &str,
     ) -> Result<String, crate::TrustError> {
-        // Check if already paired. Fail closed on a poisoned lock.
+        // Check if already linked. Fail closed on a poisoned lock.
         {
             let ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
                 context: "lock trust store".to_string(),
@@ -867,7 +867,7 @@ mod tests {
         lptr_identity::SpkiDer::from(der)
     }
 
-    /// Build a pairing-only outcome for a peer key.
+    /// Build a link-only outcome for a peer key.
     ///
     /// The material stands for the 32 exporter bytes of a real handshake.
     fn make_outcome(seed: u8) -> (DeviceId, HandshakeOutcome) {
@@ -875,7 +875,7 @@ mod tests {
         let peer_id = DeviceId::from_spki(spki.as_bytes());
         let outcome = HandshakeOutcome::from_parts(
             spki,
-            lptr_secure::SessionMode::PairingOnly,
+            lptr_secure::SessionMode::LinkOnly,
             Some([seed; 32]),
         );
         (peer_id, outcome)

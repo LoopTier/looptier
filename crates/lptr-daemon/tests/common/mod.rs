@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
-    ClientPolicy, DialKind, HandshakeOutcome, PairingGate, SecureError, ServerConfigs, TrustLookup,
+    ClientPolicy, DialKind, HandshakeOutcome, LinkGate, SecureError, ServerConfigs, TrustLookup,
     TrustState,
 };
 use lptr_trust::store::{PeerRecord, TrustStore};
@@ -72,20 +72,20 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate with a fixed answer.
+/// A link gate with a fixed answer.
 #[allow(dead_code)]
 pub struct TestGate(pub bool);
 
-impl PairingGate for TestGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for TestGate {
+    fn may_link_now(&self) -> bool {
         self.0
     }
 }
 
 /// Accept one connection as the listener of `party`.
 ///
-/// The listener admits the keys of `known` on a paired dial. It answers the
-/// pairing gate with `gate_open` on a pairing dial. The preamble of the
+/// The listener admits the keys of `known` on a linked dial. It answers the
+/// link gate with `gate_open` on a link dial. The preamble of the
 /// dialer selects the policy.
 #[allow(dead_code)]
 pub async fn accept_as<S>(
@@ -98,7 +98,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let trust: Arc<dyn TrustLookup> = Arc::new(TestTrust { known });
-    let gate: Arc<dyn PairingGate> = Arc::new(TestGate(gate_open));
+    let gate: Arc<dyn LinkGate> = Arc::new(TestGate(gate_open));
     let configs = ServerConfigs::new(party.signer(), trust, gate)?;
     lptr_secure::accept(stream, &configs).await
 }
@@ -124,8 +124,8 @@ impl TrustLookup for SlowTrust {
 
 /// Accept one connection as a listener that refuses after `delay`.
 ///
-/// The listener knows no key and keeps its pairing gate closed, so it
-/// refuses every dialer. On a paired dial the slow trust lookup holds the
+/// The listener knows no key and keeps its link gate closed, so it
+/// refuses every dialer. On a linked dial the slow trust lookup holds the
 /// refusal back by `delay`.
 #[allow(dead_code)]
 pub async fn accept_as_refusing_late<S>(
@@ -137,14 +137,14 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let trust: Arc<dyn TrustLookup> = Arc::new(SlowTrust { delay });
-    let gate: Arc<dyn PairingGate> = Arc::new(TestGate(false));
+    let gate: Arc<dyn LinkGate> = Arc::new(TestGate(false));
     let configs = ServerConfigs::new(party.signer(), trust, gate)?;
     lptr_secure::accept(stream, &configs).await
 }
 
 /// Dial the listener as `party` and pin the target Device ID.
 ///
-/// The dial declares the paired intent, as a session with a paired peer
+/// The dial declares the paired intent, as a session with a linked peer
 /// does.
 #[allow(dead_code)]
 pub async fn dial_as<S>(

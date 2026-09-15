@@ -1,6 +1,6 @@
 //! Tests of the key update policy over a real TLS session.
 //!
-//! Every case runs a real paired handshake over an in-memory duplex
+//! Every case runs a real linked handshake over an in-memory duplex
 //! stream. The dialer end drives the policy, exactly as the session task
 //! does: it reports every frame that it writes, and it then asks the
 //! policy to update the keys.
@@ -18,7 +18,7 @@ use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
 use lptr_secure::config::client_config;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
-use lptr_secure::verifier::{ClientPolicy, PairingGate, TrustLookup, TrustState};
+use lptr_secure::verifier::{ClientPolicy, LinkGate, TrustLookup, TrustState};
 use lptr_secure::{
     DialKind, KeyUpdatePolicy, SecureError, ServerConfigs, SessionMode, TrafficKeys, accept,
     connect,
@@ -198,11 +198,11 @@ impl TrustLookup for TestTrust {
     }
 }
 
-/// A pairing gate that refuses every pairing dial.
+/// A link gate that refuses every link dial.
 struct ClosedGate;
 
-impl PairingGate for ClosedGate {
-    fn may_pair_now(&self) -> bool {
+impl LinkGate for ClosedGate {
+    fn may_link_now(&self) -> bool {
         false
     }
 }
@@ -241,7 +241,7 @@ impl Party {
     }
 }
 
-/// One paired session over a duplex stream, with the wire counter.
+/// One linked session over a duplex stream, with the wire counter.
 struct Link {
     /// The stream of the dialer. The cases drive the policy on it.
     dial: client::TlsStream<CountingStream>,
@@ -262,7 +262,7 @@ impl Link {
     }
 }
 
-/// Run one paired handshake and return both ends.
+/// Run one linked handshake and return both ends.
 async fn paired_link() -> Link {
     let dialer = Party::new();
     let listener = Party::new();
@@ -295,7 +295,7 @@ async fn paired_link() -> Link {
         .expect("the listen task must finish")
         .expect("the listen must complete");
 
-    assert_eq!(outcome.mode(), SessionMode::Paired);
+    assert_eq!(outcome.mode(), SessionMode::Linked);
     Link {
         dial,
         listen,
@@ -371,7 +371,7 @@ async fn trigger_fires() {
 
     let mut link = paired_link().await;
     let mut policy = KeyUpdatePolicy::with_triggers(TEST_BYTES_TRIGGER, TEST_TIME_TRIGGER);
-    let mut session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
+    let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
         .open_stream()
@@ -434,8 +434,8 @@ async fn large_frame_intact() {
 
     let mut link = paired_link().await;
     let mut policy = KeyUpdatePolicy::with_triggers(TEST_BYTES_TRIGGER, TEST_TIME_TRIGGER);
-    let mut dial_session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
-    let mut listen_session = Session::new(link.listener_id.clone(), SessionMode::Paired, false);
+    let mut dial_session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
+    let mut listen_session = Session::new(link.listener_id.clone(), SessionMode::Linked, false);
 
     let stream_id = dial_session
         .mux_mut()
@@ -530,7 +530,7 @@ async fn large_frame_intact() {
 #[tokio::test]
 async fn the_volume_count_holds_the_frame_prefix() {
     let mut link = paired_link().await;
-    let mut session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
+    let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
         .open_stream()
@@ -603,7 +603,7 @@ async fn idle_session_no_update() {
     );
 
     // One application record makes the same elapsed time fire.
-    let mut session = Session::new(link.listener_id.clone(), SessionMode::Paired, true);
+    let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
         .open_stream()

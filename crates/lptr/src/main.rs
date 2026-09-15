@@ -482,7 +482,7 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 /// not hang `lptr status` indefinitely. The long-running flows (pair,
 /// access) carry their own, longer deadlines:
 /// `PAIR_STREAM_FIRST_READ_TIMEOUT_SECS` for the first message of the
-/// pairing stream and `PAIR_STREAM_READ_TIMEOUT_SECS` for a later one.
+/// link stream and `PAIR_STREAM_READ_TIMEOUT_SECS` for a later one.
 const STATUS_READ_TIMEOUT_SECS: u64 = 2;
 
 /// The bound for the runtime shutdown at the end of `service run`.
@@ -600,9 +600,9 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
     let short_id = device_id.short();
     let display_name = daemon.identity().display_name().to_string();
 
-    // The listener policy: the trust store answers for a paired peer, and
-    // the pairing gate answers for an unknown key.
-    let gate: Arc<dyn lptr_secure::PairingGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
+    // The listener policy: the trust store answers for a linked peer, and
+    // the link gate answers for an unknown key.
+    let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
         Arc::clone(daemon.pairing_manager()),
     ));
     let trust_lookup: Arc<dyn lptr_secure::TrustLookup> = Arc::new(
@@ -738,7 +738,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                 let peer_id = outcome.peer_device_id().clone();
 
                                 match outcome.mode() {
-                                    lptr_secure::SessionMode::PairingOnly => {
+                                    lptr_secure::SessionMode::LinkOnly => {
                                         // Safety timeout covers the pending
                                         // window plus the verification window
                                         // plus a margin. The internal timeouts
@@ -852,10 +852,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             }
                                         }
                                     }
-                                    lptr_secure::SessionMode::Paired => {
+                                    lptr_secure::SessionMode::Linked => {
                                         let session = lptr_secure::session::Session::new(
                                             peer_id.clone(),
-                                            lptr_secure::SessionMode::Paired,
+                                            lptr_secure::SessionMode::Linked,
                                             false,
                                         );
                                         // Authentication already completed. Release its permit before local handover waits.

@@ -559,7 +559,7 @@ async fn handle_pair_request_flow(
         }
     };
 
-    // Check if the target is already paired. The overlay path sends a
+    // Check if the target is already linked. The overlay path sends a
     // hostname or address in pp.point, not a Device ID prefix, so the
     // precheck applies only to the LAN form.
     if pp.network.is_none() {
@@ -837,7 +837,7 @@ async fn handle_pair_request_flow(
             }
         };
 
-        // Record the address hint after a successful overlay pairing.
+        // Record the address hint after a successful overlay link.
         // Clone the needed data out of the lock, then run the I/O on
         // a blocking thread.
         if let Ok(ref r) = initiator_result
@@ -1457,7 +1457,7 @@ mod tests {
         let peer_id = lptr_identity::DeviceId::from_spki(peer_pk.as_bytes());
         let outcome = lptr_secure::HandshakeOutcome::from_parts(
             peer_pk,
-            lptr_secure::SessionMode::PairingOnly,
+            lptr_secure::SessionMode::LinkOnly,
             Some([0u8; 32]),
         );
 
