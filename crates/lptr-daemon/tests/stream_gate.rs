@@ -243,6 +243,18 @@ impl Fixture {
         }
     }
 
+    /// The number of streams that the Service gave to a provider.
+    ///
+    /// The count is the start probe. Every refusal must leave it as it
+    /// is.
+    fn admitted_streams(&self) -> u64 {
+        self.daemon
+            .providers()
+            .lock()
+            .expect("the registry lock must hold")
+            .admitted_streams()
+    }
+
     /// The listener configurations of the Target.
     fn configs(&self) -> lptr_secure::ServerConfigs {
         lptr_secure::ServerConfigs::new(
@@ -339,6 +351,11 @@ async fn terminal_stream_without_grant_gets_no_grant() {
         "the grant check runs before the provider check: {answer:?}"
     );
     assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "a refused stream starts no work"
+    );
 
     fixture
         .daemon
@@ -357,6 +374,11 @@ async fn terminal_stream_without_grant_gets_no_grant() {
     );
     assert!(!answer.admits(), "the refusal must not admit the stream");
     assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "a refused stream starts no work, with a provider registered too"
+    );
     assert_eq!(
         fixture.daemon.process_count(&fixture.peer.device_id()),
         0,
@@ -395,6 +417,11 @@ async fn granted_terminal_stream_passes_grant_check() {
         "an empty registry answers the provider refusal: {answer:?}"
     );
     assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "a refused stream starts no work"
+    );
 
     fixture
         .daemon
@@ -410,6 +437,11 @@ async fn granted_terminal_stream_passes_grant_check() {
         "a granted peer with a provider passes the gate: {answer:?}"
     );
     assert!(!answer.closed, "the admitted stream stays open");
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the admitted stream starts the work of its provider"
+    );
     assert!(
         controller.silent_for(Duration::from_millis(200)).await,
         "the Target sends nothing more on an admitted stream"
@@ -438,6 +470,11 @@ async fn terminal_stream_with_grant_gets_no_provider() {
             "the purpose {purpose} meets the empty registry: {answer:?}"
         );
         assert!(answer.closed, "the Target must close the refused stream");
+        assert_eq!(
+            fixture.admitted_streams(),
+            0,
+            "the purpose {purpose} starts no work"
+        );
 
         // The name of the capability reaches the user through the
         // catalog argument of the refusal line.
@@ -479,6 +516,11 @@ async fn unknown_purpose_closes_stream() {
         "an unknown purpose gets no answer: {answer:?}"
     );
     assert!(answer.closed, "the Target must close the stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "an unknown purpose starts no work"
+    );
 
     // The session stays open: the next stream gets its answer.
     let stream_id = controller.open("terminal").await;
@@ -536,6 +578,11 @@ async fn purpose_cannot_claim_another_point() {
         "a purpose that claims a Point gets no answer: {answer:?}"
     );
     assert!(answer.closed, "the Target must close the stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "a purpose that claims a Point starts no work"
+    );
 }
 
 /// A link-only session never reaches the stream gate.

@@ -569,6 +569,8 @@ pub trait Provider: Send + Sync {
 pub struct ProviderRegistry {
     /// The registered providers.
     providers: HashMap<Capability, Arc<dyn Provider>>,
+    /// The number of streams that the gate gave to a provider.
+    admitted_streams: u64,
 }
 
 impl ProviderRegistry {
@@ -576,6 +578,7 @@ impl ProviderRegistry {
     pub fn new() -> Self {
         Self {
             providers: HashMap::new(),
+            admitted_streams: 0,
         }
     }
 
@@ -601,6 +604,22 @@ impl ProviderRegistry {
         self.providers.len()
     }
 
+    /// Count one stream that the gate gave to a provider.
+    ///
+    /// The gate calls this at the one point where a stream starts its
+    /// work. A refused stream never reaches that point.
+    pub fn record_admitted_stream(&mut self) {
+        self.admitted_streams = self.admitted_streams.saturating_add(1);
+    }
+
+    /// The number of streams that the gate gave to a provider.
+    ///
+    /// The count is the start probe of the Service. It stays at zero
+    /// while every stream meets a refusal.
+    pub fn admitted_streams(&self) -> u64 {
+        self.admitted_streams
+    }
+
     /// Return true when no provider is registered.
     pub fn is_empty(&self) -> bool {
         self.providers.is_empty()
@@ -611,6 +630,7 @@ impl std::fmt::Debug for ProviderRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderRegistry")
             .field("provider_count", &self.providers.len())
+            .field("admitted_streams", &self.admitted_streams)
             .finish_non_exhaustive()
     }
 }
@@ -685,6 +705,8 @@ enum GateAnswer {
     Refuse(&'static str),
     /// The purpose is outside the table. The Target sends no answer.
     UnknownPurpose,
+    /// The session holds no gate, so no stream can pass it.
+    NoGate,
 }
 
 /// The first frame that the Target sends on a gated stream.
@@ -780,6 +802,16 @@ impl StreamGate {
     /// See [`Daemon::authorize`] for the rules.
     pub fn authorize(&self, peer: &DeviceId, capability: Capability) -> Result<(), AuthzError> {
         authorize_from_state(&self.trust_store, &self.providers, peer, capability)
+    }
+
+    /// Count one stream that this gate gave to a provider.
+    ///
+    /// The count is the start probe of the Service. A poisoned lock
+    /// keeps the count as it is.
+    fn record_admitted_stream(&self) {
+        if let Ok(mut registry) = self.providers.lock() {
+            registry.record_admitted_stream();
+        }
     }
 
     /// Decide one stream that a peer opened on a linked Session.
@@ -2378,20 +2410,21 @@ where
     } = *live;
     let answer = match gate {
         Some(gate) => gate.answer(peer_id, purpose),
-        None => {
-            // A session that no Service admitted holds no state to
-            // decide with. It serves no stream.
-            tracing::debug!(
-                peer = %peer_id.short(),
-                stream = stream_id,
-                "stream closed: the session holds no stream gate"
-            );
-            GateAnswer::UnknownPurpose
-        }
+        // A session that no Service admitted holds no state to decide
+        // with. It serves no stream.
+        None => GateAnswer::NoGate,
     };
 
+    // Every answer writes one line, and one line only.
     match answer {
-        GateAnswer::Admit => {}
+        GateAnswer::Admit => {
+            // The stream now goes to the provider of its capability.
+            // This count is the start probe of the Service: a refused
+            // stream never reaches it.
+            if let Some(gate) = gate {
+                gate.record_admitted_stream();
+            }
+        }
         GateAnswer::Refuse(code) => log_stream_refusal(peer_id, purpose, code),
         GateAnswer::UnknownPurpose => {
             tracing::debug!(
@@ -2399,6 +2432,13 @@ where
                 stream = stream_id,
                 purpose = ?bounded_purpose(purpose),
                 "stream closed: the purpose is outside the table"
+            );
+        }
+        GateAnswer::NoGate => {
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                "stream closed: the session holds no stream gate"
             );
         }
     }
@@ -2417,7 +2457,7 @@ where
         let body = match answer {
             GateAnswer::Admit => Some(StreamMsg::admit()),
             GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
-            GateAnswer::UnknownPurpose => None,
+            GateAnswer::UnknownPurpose | GateAnswer::NoGate => None,
         };
         let ack = match body {
             Some(msg) => {
