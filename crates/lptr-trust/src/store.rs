@@ -82,16 +82,24 @@ struct SchemaProbe {
 
 /// One peer record on disk.
 ///
-/// A schema 2 file names the link time `paired_at`. The alias reads that
-/// name. The save writes `linked_at` and schema 3.
+/// A schema 2 file names the link time with the retired field. The load
+/// reads that name in schema 2 only. The save writes `linked_at` and
+/// schema 3. Both time fields are optional here, because the version
+/// decides which one the record must carry. [`TrustStore::load`] holds
+/// that rule.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PeerRecordFile {
     device_id: String,
     /// The peer public key as base64 SubjectPublicKeyInfo DER.
     public_key_spki: String,
     display_name: String,
-    #[serde(alias = "paired_at")]
-    linked_at: u64,
+    /// The link time. A schema 3 record must carry the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    linked_at: Option<u64>,
+    /// The retired name of the link time. A schema 2 record carries it.
+    /// The save never writes it, and a schema 3 record must not hold it.
+    #[serde(default, rename = "paired_at", skip_serializing_if = "Option::is_none")]
+    retired_link_time: Option<u64>,
     last_seen: u64,
     /// The marker that says the peer controls this Point.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -108,10 +116,12 @@ struct ControlGrantFile {
     granted_at: u64,
     /// The capability list. An empty list means every capability.
     ///
-    /// A schema 2 file carries no list. It reads as an empty list. A
-    /// non-empty list fails the load.
+    /// A schema 2 grant carries no list. It reads as an empty list. A
+    /// schema 3 grant must carry the list, because a missing list that
+    /// reads as every capability is fail-open. A non-empty list fails
+    /// the load.
     #[serde(default)]
-    capabilities: Vec<String>,
+    capabilities: Option<Vec<String>>,
 }
 
 /// A control-link marker on disk.
@@ -251,6 +261,10 @@ impl TrustStore {
                 serde_json::from_str(&content).map_err(|e| TrustError::Corrupt {
                     detail: format!("{}: {e}", path.display()),
                 })?;
+            // A file below the current version reads through the read
+            // rule. The current version is strict: it accepts the current
+            // field names only, and it accepts no missing field.
+            let retired_schema = version < SCHEMA_VERSION;
             let mut map = HashMap::new();
             for rec in file.peers {
                 let id = DeviceId::parse(&rec.device_id).map_err(|e| TrustError::Corrupt {
@@ -266,16 +280,51 @@ impl TrustStore {
                         detail: "the public key does not derive the Device ID".to_string(),
                     });
                 }
+                // The link time. A schema 2 record carries the retired
+                // field name. A record of the current version carries
+                // `linked_at` and no retired name.
+                if !retired_schema && rec.retired_link_time.is_some() {
+                    return Err(TrustError::Corrupt {
+                        detail: format!(
+                            "the record of {} names the link time with the retired field; \
+                             schema {SCHEMA_VERSION} needs the linked_at field",
+                            id.short()
+                        ),
+                    });
+                }
+                let linked_at = rec
+                    .linked_at
+                    .or(rec.retired_link_time.filter(|_| retired_schema))
+                    .ok_or_else(|| TrustError::Corrupt {
+                        detail: format!("the record of {} has no linked_at field", id.short()),
+                    })?;
                 let grant = match rec.control_grant {
                     Some(g) => {
                         let cid =
                             DeviceId::parse(&g.controller_id).map_err(|e| TrustError::Corrupt {
                                 detail: format!("bad controller ID: {e}"),
                             })?;
+                        // A schema 2 grant carries no capability list and
+                        // reads as an empty list. A grant of the current
+                        // version carries the list, because a missing list
+                        // that reads as every capability is fail-open.
+                        let capabilities = match g.capabilities {
+                            Some(list) => list,
+                            None if retired_schema => Vec::new(),
+                            None => {
+                                return Err(TrustError::Corrupt {
+                                    detail: format!(
+                                        "the control grant of {} has no capabilities field; \
+                                         schema {SCHEMA_VERSION} needs the field",
+                                        id.short()
+                                    ),
+                                });
+                            }
+                        };
                         // An empty list means every capability. This build
                         // holds no capability policy, so a list with an
                         // entry fails the load.
-                        if !g.capabilities.is_empty() {
+                        if !capabilities.is_empty() {
                             return Err(TrustError::Corrupt {
                                 detail: format!(
                                     "the capabilities field of {} is not empty; \
@@ -296,12 +345,10 @@ impl TrustStore {
                 // with a grant is the controlled end. Every other record
                 // is the controlling end, and its link time is the start
                 // of the control link.
-                let link = if version < SCHEMA_VERSION {
+                let link = if retired_schema {
                     match grant {
                         Some(_) => None,
-                        None => Some(ControlLink {
-                            since: rec.linked_at,
-                        }),
+                        None => Some(ControlLink { since: linked_at }),
                     }
                 } else {
                     rec.control_link.map(|l| ControlLink { since: l.since })
@@ -317,7 +364,7 @@ impl TrustStore {
                         device_id: id,
                         public_key_spki: SpkiDer::from(spki),
                         display_name: rec.display_name,
-                        linked_at: rec.linked_at,
+                        linked_at,
                         last_seen: rec.last_seen,
                         control_grant: grant,
                         control_link: link,
@@ -348,12 +395,13 @@ impl TrustStore {
                 device_id: r.device_id.full(),
                 public_key_spki: BASE64.encode(r.public_key_spki.as_bytes()),
                 display_name: r.display_name.clone(),
-                linked_at: r.linked_at,
+                linked_at: Some(r.linked_at),
+                retired_link_time: None,
                 last_seen: r.last_seen,
                 control_grant: r.control_grant.as_ref().map(|g| ControlGrantFile {
                     controller_id: g.controller_id.full(),
                     granted_at: g.granted_at,
-                    capabilities: Vec::new(),
+                    capabilities: Some(Vec::new()),
                 }),
                 control_link: r
                     .control_link
@@ -1173,6 +1221,209 @@ mod tests {
                 assert!(
                     detail.contains("capabilities"),
                     "the error must name the field: {detail}"
+                );
+            }
+            other => panic!("expected the corrupt refusal, got: {other:?}"),
+        }
+    }
+
+    /// The retired name of the link time field of a schema 2 record.
+    const RETIRED_TIME_FIELD: &str = "paired_at";
+
+    /// Build a trust file with one record that holds a grant.
+    ///
+    /// `version` is the schema version. `time_field` is the name of the
+    /// link time field. `grant_tail` is the text after the grant time,
+    /// which carries the capability field or nothing.
+    fn grant_record_file(
+        version: u32,
+        time_field: &str,
+        grant_tail: &str,
+        peer: &DeviceId,
+        key: &SpkiDer,
+        controller: &DeviceId,
+    ) -> String {
+        format!(
+            r#"{{
+  "schema_version": {version},
+  "peers": [
+    {{
+      "device_id": "{peer_id}",
+      "public_key_spki": "{peer_key}",
+      "display_name": "Granted",
+      "{time_field}": 500,
+      "last_seen": 600,
+      "control_grant": {{
+        "controller_id": "{controller_id}",
+        "granted_at": 500{grant_tail}
+      }}
+    }}
+  ]
+}}"#,
+            peer_id = peer.full(),
+            peer_key = BASE64.encode(key.as_bytes()),
+            controller_id = controller.full(),
+        )
+    }
+
+    /// A schema 3 grant must carry the capability field.
+    ///
+    /// A missing list reads as every capability, so the load of a grant
+    /// without the field is fail-open. The read rule that fills the
+    /// empty list belongs to schema 2 only.
+    ///
+    /// Falsification: read a missing list as an empty list in schema 3.
+    /// The load then succeeds and the test goes RED.
+    #[test]
+    fn schema_three_requires_capabilities() {
+        let (peer_id, peer_key) = make_test_id(33);
+        let (controller_id, _) = make_test_id(34);
+
+        // Schema 3 without the field: the load fails and names it.
+        let strict = TempDir::new().unwrap();
+        write_trust_file(
+            strict.path(),
+            &grant_record_file(3, "linked_at", "", &peer_id, &peer_key, &controller_id),
+        );
+        let err = TrustStore::load(strict.path().to_path_buf())
+            .expect_err("a schema 3 grant without the field must be refused");
+        match err {
+            TrustError::Corrupt { ref detail } => {
+                assert!(
+                    detail.contains("capabilities"),
+                    "the error must name the field: {detail}"
+                );
+            }
+            other => panic!("expected the corrupt refusal, got: {other:?}"),
+        }
+
+        // Schema 2 without the field: the read rule gives an empty list.
+        let old = TempDir::new().unwrap();
+        write_trust_file(
+            old.path(),
+            &grant_record_file(
+                2,
+                RETIRED_TIME_FIELD,
+                "",
+                &peer_id,
+                &peer_key,
+                &controller_id,
+            ),
+        );
+        let store = TrustStore::load(old.path().to_path_buf())
+            .expect("a schema 2 grant without the field must load");
+        let grant = store
+            .grant_for(&peer_id)
+            .expect("the schema 2 record keeps its grant");
+        assert!(
+            grant.capabilities.is_empty(),
+            "the schema 2 read rule gives an empty list"
+        );
+    }
+
+    /// A schema 3 record must name the link time with the current field.
+    ///
+    /// The retired field name belongs to schema 2. A schema 3 record
+    /// that carries it fails the load, and the error names the current
+    /// field.
+    ///
+    /// Falsification: read the retired name in schema 3 too. The load
+    /// then succeeds and the test goes RED.
+    #[test]
+    fn schema_three_rejects_paired_at() {
+        let (peer_id, peer_key) = make_test_id(35);
+        let (controller_id, _) = make_test_id(36);
+
+        // Schema 3 with the retired name: the load fails.
+        let strict = TempDir::new().unwrap();
+        write_trust_file(
+            strict.path(),
+            &grant_record_file(
+                3,
+                RETIRED_TIME_FIELD,
+                ",\n        \"capabilities\": []",
+                &peer_id,
+                &peer_key,
+                &controller_id,
+            ),
+        );
+        let err = TrustStore::load(strict.path().to_path_buf())
+            .expect_err("a schema 3 record with the retired field must be refused");
+        match err {
+            TrustError::Corrupt { ref detail } => {
+                assert!(
+                    detail.contains("linked_at"),
+                    "the error must name the current field: {detail}"
+                );
+            }
+            other => panic!("expected the corrupt refusal, got: {other:?}"),
+        }
+
+        // Schema 2 with the retired name: the read rule accepts it.
+        let old = TempDir::new().unwrap();
+        write_trust_file(
+            old.path(),
+            &grant_record_file(
+                2,
+                RETIRED_TIME_FIELD,
+                "",
+                &peer_id,
+                &peer_key,
+                &controller_id,
+            ),
+        );
+        let store = TrustStore::load(old.path().to_path_buf())
+            .expect("a schema 2 record with the retired field must load");
+        assert_eq!(
+            store
+                .get(&peer_id)
+                .expect("the record must exist")
+                .linked_at,
+            500,
+            "the retired field gives the link time of schema 2"
+        );
+    }
+
+    /// A schema 3 record without a marker fails the load.
+    ///
+    /// A record holds at least one marker. A record with neither marker
+    /// names no relation, so the store refuses the file.
+    ///
+    /// Falsification: drop the marker check in `TrustStore::load`. The
+    /// load then succeeds and the test goes RED.
+    #[test]
+    fn schema_three_marker_less_record_refused() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let (peer_id, peer_key) = make_test_id(37);
+        let content = format!(
+            r#"{{
+  "schema_version": 3,
+  "peers": [
+    {{
+      "device_id": "{peer}",
+      "public_key_spki": "{key}",
+      "display_name": "No marker",
+      "linked_at": 500,
+      "last_seen": 600
+    }}
+  ]
+}}"#,
+            peer = peer_id.full(),
+            key = BASE64.encode(peer_key.as_bytes()),
+        );
+        write_trust_file(&dir, &content);
+
+        let err = TrustStore::load(dir).expect_err("a record without a marker must be refused");
+        match err {
+            TrustError::Corrupt { ref detail } => {
+                assert!(
+                    detail.contains("no marker"),
+                    "the error must name the missing marker: {detail}"
+                );
+                assert!(
+                    detail.contains(&peer_id.short()),
+                    "the error must name the record: {detail}"
                 );
             }
             other => panic!("expected the corrupt refusal, got: {other:?}"),
