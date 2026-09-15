@@ -21,7 +21,7 @@ use lptr_ipc::{
     StatusService, TransportErrorInfo, TransportErrorKind,
 };
 use lptr_transport::TransportError;
-use lptr_trust::pairing::PairingManager;
+use lptr_trust::link::LinkManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire::ResponderDecision;
 use std::collections::{HashMap, HashSet};
@@ -36,7 +36,7 @@ pub use lptr_identity::keystore::KeyStoreError as IdentityError;
 pub use lptr_transport::TransportError as TransportErr;
 
 // Re-export the trust policy types so the CLI wires them.
-pub use lptr_trust::{TrustPairingGate, TrustPeerLookup};
+pub use lptr_trust::{TrustLinkGate, TrustPeerLookup};
 
 /// The time bound for one embedded stack join.
 ///
@@ -230,7 +230,7 @@ pub struct AllowHandles {
     pub result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
 }
 
-/// One rendezvous entry for a pending inbound pairing request.
+/// One rendezvous entry for a pending inbound link request.
 ///
 /// Each field is wrapped in `Option` so it can be consumed exactly once.
 /// A second `access allow` for the same ID finds the fields taken and
@@ -274,7 +274,7 @@ impl InboundDecisionRegistry {
     /// Register a new rendezvous entry for the given request ID.
     ///
     /// The wire task calls this from the `on_request_created` callback
-    /// right after `create_inbound` in the pairing manager.
+    /// right after `create_inbound` in the link manager.
     pub fn register(
         &self,
         request_id: &str,
@@ -372,10 +372,10 @@ impl InboundDecisionRegistry {
 // Outbound cancel registry
 // ---------------------------------------------------------------------------
 
-/// Per-request cancel registry for outbound pairing flows.
+/// Per-request cancel registry for outbound link flows.
 ///
-/// The `pair_cancel` handler sends on the channel to tell the running
-/// `handle_pair_request_flow` to send `PairCancel` on the wire and abort.
+/// The `link_cancel` handler sends on the channel to tell the running
+/// `handle_pair_request_flow` to send `LinkCancel` on the wire and abort.
 pub struct OutboundCancelRegistry {
     senders: Mutex<HashMap<String, tokio::sync::oneshot::Sender<()>>>,
 }
@@ -438,21 +438,21 @@ pub struct OverlayState {
     pub(crate) tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// The daemon holds the identity, the trust store, the pairing manager,
+/// The daemon holds the identity, the trust store, the link manager,
 /// the session table, and the service-level state needed by IPC handlers.
 pub struct Daemon {
     identity: DeviceIdentity,
     /// The shared trust store.
     trust_store: Arc<Mutex<TrustStore>>,
-    /// The shared pairing manager.
-    pairing_manager: Arc<Mutex<PairingManager>>,
+    /// The shared link manager.
+    pairing_manager: Arc<Mutex<LinkManager>>,
     /// The shared failure counter.
     failure_counter: Arc<Mutex<FailureCounter>>,
     /// The session table for live secure-channel sessions.
     sessions: Arc<Mutex<lptr_secure::session::SessionTable>>,
     /// The inbound decision registry for pairing rendezvous.
     decision_registry: Arc<InboundDecisionRegistry>,
-    /// The outbound cancel registry for outbound pairing flows.
+    /// The outbound cancel registry for outbound link flows.
     outbound_cancel_registry: Arc<OutboundCancelRegistry>,
     /// The discovery cache: peers currently visible on the network.
     discovery_cache: Arc<Mutex<lptr_transport::dnssd::DiscoveryCache>>,
@@ -599,11 +599,11 @@ impl Daemon {
     /// Build the daemon state around one identity.
     ///
     /// Every constructor ends here. The identity decides the Device ID of
-    /// the pairing manager and of the session table.
+    /// the link manager and of the session table.
     fn with_identity(data_dir: PathBuf, identity: DeviceIdentity) -> Result<Self, DaemonError> {
         let trust_store = Arc::new(Mutex::new(TrustStore::load(data_dir.clone())?));
         let failure_counter = Arc::new(Mutex::new(FailureCounter::load(data_dir.clone())));
-        let pairing_manager = Arc::new(Mutex::new(PairingManager::new(
+        let pairing_manager = Arc::new(Mutex::new(LinkManager::new(
             identity.device_id().clone(),
             Arc::clone(&trust_store),
             Arc::clone(&failure_counter),
@@ -666,8 +666,8 @@ impl Daemon {
         &self.identity
     }
 
-    /// Return the shared pairing manager.
-    pub fn pairing_manager(&self) -> &Arc<Mutex<PairingManager>> {
+    /// Return the shared link manager.
+    pub fn pairing_manager(&self) -> &Arc<Mutex<LinkManager>> {
         &self.pairing_manager
     }
 
@@ -881,8 +881,7 @@ impl Daemon {
                                     let payload = CardsPayload {
                                         request_id: id,
                                         cards: cards.iter().map(|c| c.to_vec()).collect(),
-                                        remaining_secs:
-                                            lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                        remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
                                     };
                                     if cards_tx.send(payload).is_err() {
                                         return None;
@@ -891,8 +890,8 @@ impl Daemon {
                                 };
 
                             let safety_dur = tokio::time::Duration::from_secs(
-                                lptr_trust::pairing::PENDING_WINDOW_SECS
-                                    + lptr_trust::pairing::VERIFICATION_WINDOW_SECS
+                                lptr_trust::link::PENDING_WINDOW_SECS
+                                    + lptr_trust::link::VERIFICATION_WINDOW_SECS
                                     + 30,
                             );
 
@@ -918,7 +917,7 @@ impl Daemon {
                             if let Some(ref id) = registered_id {
                                 let outcome = match &resp {
                                     Ok(Ok(r)) => ResponderOutcome {
-                                        paired: r.paired,
+                                        paired: r.linked,
                                         cancelled_by_requester: r.cancelled_by_requester,
                                     },
                                     _ => ResponderOutcome {
@@ -1359,11 +1358,11 @@ impl Daemon {
         }
     }
 
-    /// Return the set of paired Device IDs. When the set is non-empty, the
+    /// Return the set of linked Device IDs. When the set is non-empty, the
     /// discover filter hides paired Points from the unpaired list.
-    pub fn paired_ids(&self) -> HashSet<String> {
+    pub fn linked_ids(&self) -> HashSet<String> {
         match self.trust_store.lock() {
-            Ok(ts) => ts.paired_ids(),
+            Ok(ts) => ts.linked_ids(),
             Err(_) => HashSet::new(),
         }
     }
@@ -1570,14 +1569,14 @@ pub fn log_handshake_refusal(error: &lptr_secure::SecureError) {
     }
 }
 
-/// Log the refusal of an inbound pairing request.
+/// Log the refusal of an inbound link request.
 ///
 /// The listener admitted the key for a link, and the link layer then
 /// refused the request. A cooldown or a pending request closes the gate.
 pub fn log_pairing_refusal(error: &lptr_trust::TrustError) {
     match error {
         lptr_trust::TrustError::AlreadyPending
-        | lptr_trust::TrustError::AlreadyPaired
+        | lptr_trust::TrustError::LinkExists
         | lptr_trust::TrustError::CooldownActive { .. } => {
             tracing::warn!(
                 "inbound pairing closed: {}",
@@ -2588,7 +2587,7 @@ pub fn trust_error_to_ipc(err: lptr_trust::TrustError) -> IpcError {
         TrustError::AlreadyPending => {
             IpcError::simple(lptr_ipc::ERR_ALREADY_PENDING, "error-already-pending")
         }
-        TrustError::AlreadyPaired => {
+        TrustError::LinkExists => {
             IpcError::simple(lptr_ipc::ERR_ALREADY_PAIRED, "error-already-paired")
         }
         TrustError::CooldownActive { remaining_secs } => {
@@ -2765,7 +2764,7 @@ mod tests {
                 device_id: peer_id.clone(),
                 public_key_spki: peer_pk,
                 display_name: "test-peer".to_string(),
-                paired_at: 1,
+                linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
             };

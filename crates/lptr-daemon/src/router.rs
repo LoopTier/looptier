@@ -11,7 +11,7 @@ use crate::{
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
 use lptr_ipc::*;
-use lptr_trust::pairing::Direction;
+use lptr_trust::link::Direction;
 use serde::de::DeserializeOwned;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -164,7 +164,7 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     let device_id = daemon.identity().device_id().clone();
-    let paired = daemon.paired_ids();
+    let paired = daemon.linked_ids();
 
     // Run the blocking browse on a plain thread. The browse_once function
     // creates its own tokio runtime internally, so it must not run on a
@@ -578,12 +578,12 @@ fn handle_pair_status(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// Handle the `pair_cancel` command.
+/// Handle the `link_cancel` command.
 ///
 /// For outbound requests: signals the running `handle_pair_request_flow`
-/// to send `PairCancel` on the link stream and abort the flow. The
+/// to send `LinkCancel` on the link stream and abort the flow. The
 /// flow task handles the wire message; this handler only transitions the
-/// pairing manager state.
+/// link manager state.
 ///
 /// For inbound requests: transitions the state to Cancelled. The wire
 /// responder detects the state change or the decision-channel close.
@@ -593,7 +593,7 @@ fn handle_pair_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(msg) => return msg,
     };
 
-    // Signal the outbound flow to send PairCancel on the wire.
+    // Signal the outbound flow to send LinkCancel on the wire.
     daemon.outbound_cancel_registry().cancel(&ip.id);
 
     let mut mgr = match daemon.pairing_manager().lock() {
@@ -644,7 +644,7 @@ fn handle_access_requests(daemon: &Daemon) -> ServerMsg {
 /// Handle the `access_deny` command.
 ///
 /// Sends `Deny` to the wire responder via the decision registry, then
-/// transitions the pairing manager state to Denied. The registry
+/// transitions the link manager state to Denied. The registry
 /// notify is best-effort: the wire responder will deny on the decision
 /// channel or on the pending-window timeout.
 fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
@@ -656,7 +656,7 @@ fn handle_access_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     // Notify the wire responder (best-effort).
     daemon.decision_registry().resolve_deny(&ip.id);
 
-    // Transition the pairing manager state immediately so that
+    // Transition the link manager state immediately so that
     // `pair status` shows the updated state right away.
     let mut mgr = match daemon.pairing_manager().lock() {
         Ok(g) => g,
@@ -813,7 +813,7 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
 
 /// Convert a [`DialError`] to an IPC error.
 ///
-/// The pairing flow reports its failures as an [`IpcError`], and the two
+/// The link flow reports its failures as an [`IpcError`], and the two
 /// probe commands report theirs as a server message. Both forms come from
 /// this one mapping, so one failure keeps one error code.
 pub fn dial_error_to_ipc(err: DialError) -> IpcError {

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Trust store, pairing state machine, emoji verification, and failure counter."
+description = "Trust store, link state machine, emoji verification, and failure counter."
 
 [features]
 test-util = []

@@ -48,7 +48,7 @@ impl Party {
             device_id: self.device_id(),
             public_key_spki: self.spki.clone(),
             display_name: display_name.to_string(),
-            paired_at: 1000,
+            linked_at: 1000,
             last_seen: 1000,
             control_grant: None,
         }

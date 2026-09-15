@@ -363,7 +363,7 @@ fn rejects_version_one_preamble_and_stays_up() {
 /// handshake, counts the refusal, and keeps serving.
 ///
 /// A dial from an unknown key is not a refusal by itself: the link gate
-/// admits an unknown key while no cooldown runs, and the pairing flow then
+/// admits an unknown key while no cooldown runs, and the link flow then
 /// asks the user. The handshake tests of the secure crate cover the closed
 /// gate.
 #[test]

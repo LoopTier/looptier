@@ -1,7 +1,7 @@
 //! Shared test helpers for `lptr` CLI tests.
 
 pub mod headscale;
-pub mod pairing;
+pub mod link;
 
 use assert_cmd::Command;
 use std::io::Read;

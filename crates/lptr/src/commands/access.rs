@@ -4,7 +4,7 @@
 use lptr::i18n::Catalog;
 use lptr_ipc::{AccessAllowResult, AccessRequestsList};
 
-/// Print the list of inbound pairing requests.
+/// Print the list of inbound link requests.
 pub fn print_access_requests(cat: &Catalog, list: &AccessRequestsList) {
     if list.requests.is_empty() {
         println!("{}", cat.msg_no_access_requests());

@@ -10,4 +10,4 @@
 
 The file is part of the Matrix specification data definitions. LoopTier
 uses the 64-entry emoji table for SAS (Short Authentication String)
-verification during device pairing. The table is protocol-v1 fixed.
+verification when two devices link. The table is protocol-v1 fixed.

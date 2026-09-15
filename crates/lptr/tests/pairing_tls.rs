@@ -20,7 +20,7 @@ mod common;
 
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_tailnet};
-use common::pairing::{Pick, drive_pairing, emoji_body, self_device_id};
+use common::link::{Pick, drive_pairing, emoji_body, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use sha2::{Digest, Sha256};
@@ -228,10 +228,10 @@ fn wrong_card_aborts() {
     }
 
     // The three failures stand in the state file of the target.
-    let state = std::fs::read_to_string(tmp_b.path().join("pairing-state.json"))
-        .expect("the target must keep its pairing state");
+    let state = std::fs::read_to_string(tmp_b.path().join("link-state.json"))
+        .expect("the target must keep its link state");
     let state: serde_json::Value =
-        serde_json::from_str(&state).expect("the pairing state must be valid JSON");
+        serde_json::from_str(&state).expect("the link state must be valid JSON");
     assert_eq!(
         state["consecutive_failures"], 3,
         "the target must count the three failures: {state}"

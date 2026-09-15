@@ -311,13 +311,13 @@ pub const ERR_PREFIX_TOO_LONG: &str = "prefix_too_long";
 pub const ERR_PREFIX_TOO_SHORT: &str = "prefix_too_short";
 /// Error code: the point prefix argument is not base32.
 pub const ERR_PREFIX_NOT_BASE32: &str = "prefix_not_base32";
-/// Error code: a pairing request is already pending.
+/// Error code: a link request is already pending.
 pub const ERR_ALREADY_PENDING: &str = "already_pending";
 /// Error code: the target Point is already linked.
 pub const ERR_ALREADY_PAIRED: &str = "already_paired";
 /// Error code: a cooldown is active after failed verifications.
 pub const ERR_COOLDOWN_ACTIVE: &str = "cooldown_active";
-/// Error code: the pairing request ID was not found.
+/// Error code: the link request ID was not found.
 pub const ERR_REQUEST_NOT_FOUND: &str = "request_not_found";
 /// Error code: the request is in the wrong state.
 pub const ERR_WRONG_STATE: &str = "wrong_state";
@@ -366,15 +366,15 @@ pub const CMD_PING: &str = "ping";
 pub const CMD_PATHS: &str = "paths";
 /// Command name: start a link request.
 pub const CMD_PAIR_REQUEST: &str = "pair_request";
-/// Command name: query the status of a pairing request.
+/// Command name: query the status of a link request.
 pub const CMD_PAIR_STATUS: &str = "pair_status";
-/// Command name: cancel a pending pairing request.
-pub const CMD_PAIR_CANCEL: &str = "pair_cancel";
-/// Command name: list inbound pairing requests.
+/// Command name: cancel a pending link request.
+pub const CMD_PAIR_CANCEL: &str = "link_cancel";
+/// Command name: list inbound link requests.
 pub const CMD_ACCESS_REQUESTS: &str = "access_requests";
-/// Command name: allow an inbound pairing request.
+/// Command name: allow an inbound link request.
 pub const CMD_ACCESS_ALLOW: &str = "access_allow";
-/// Command name: deny an inbound pairing request.
+/// Command name: deny an inbound link request.
 pub const CMD_ACCESS_DENY: &str = "access_deny";
 /// Command name: list all paired Points.
 pub const CMD_POINT_LIST: &str = "point_list";
@@ -462,7 +462,7 @@ pub struct PairStatusParams {
     pub id: Option<String>,
 }
 
-/// Parameters for the `pair_cancel` command.
+/// Parameters for the `link_cancel` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdParams {
     /// The request ID (8 hex characters).
@@ -485,7 +485,7 @@ pub struct PickInput {
 pub struct PairRequestUpdate {
     /// The request ID (8 hex characters).
     pub id: String,
-    /// The phase of the pairing flow.
+    /// The phase of the link flow.
     pub phase: String,
     /// The verification triple (3 emoji indices, 0..63). Present only
     /// when `phase` is `"verifying"`.
@@ -846,7 +846,7 @@ pub struct NetworkPeersResult {
 // Pairing IPC types
 // ---------------------------------------------------------------------------
 
-/// Information about a created pairing request.
+/// Information about a created link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairRequestInfo {
     /// The request ID (8 hex characters).
@@ -857,7 +857,7 @@ pub struct PairRequestInfo {
     pub remaining_secs: u64,
 }
 
-/// The status of a pairing request.
+/// The status of a link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairStatusInfo {
     /// The request ID (8 hex characters).
@@ -874,7 +874,7 @@ pub struct PairStatusInfo {
     pub direction: String,
 }
 
-/// Information about an ended pairing request.
+/// Information about an ended link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairEndedInfo {
     /// The request ID.
@@ -883,14 +883,14 @@ pub struct PairEndedInfo {
     pub state: String,
 }
 
-/// The list of inbound pairing requests.
+/// The list of inbound link requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessRequestsList {
     /// The pending inbound requests.
     pub requests: Vec<AccessRequestInfo>,
 }
 
-/// One inbound pairing request.
+/// One inbound link request.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AccessRequestInfo {
     /// The request ID (8 hex characters).

@@ -1,11 +1,11 @@
-//! Trust store, pairing state machine, emoji verification, and failure counter.
+//! Trust store, link state machine, emoji verification, and failure counter.
 //!
-//! This crate owns the pairing lifecycle, the SAS emoji verification, the
+//! This crate owns the link lifecycle, the SAS emoji verification, the
 //! on-disk trust store, and the escalating failure counter. It implements the
 //! [`TrustLookup`] and [`LinkGate`] traits so the secure channel can
 //! delegate trust decisions.
 
-pub mod pairing;
+pub mod link;
 pub mod sanitize;
 pub mod store;
 pub mod verify;
@@ -20,22 +20,22 @@ use std::sync::{Arc, Mutex};
 // LinkGate implementation
 // ---------------------------------------------------------------------------
 
-/// The link gate of the service, backed by the pairing manager.
+/// The link gate of the service, backed by the link manager.
 ///
 /// The gate opens only when no cooldown runs and the inbound slot is free.
-pub struct TrustPairingGate {
-    /// Shared pairing manager state.
-    manager: Arc<Mutex<pairing::PairingManager>>,
+pub struct TrustLinkGate {
+    /// Shared link manager state.
+    manager: Arc<Mutex<link::LinkManager>>,
 }
 
-impl TrustPairingGate {
-    /// Create a new gate backed by the given pairing manager.
-    pub fn new(manager: Arc<Mutex<pairing::PairingManager>>) -> Self {
+impl TrustLinkGate {
+    /// Create a new gate backed by the given link manager.
+    pub fn new(manager: Arc<Mutex<link::LinkManager>>) -> Self {
         Self { manager }
     }
 }
 
-impl LinkGate for TrustPairingGate {
+impl LinkGate for TrustLinkGate {
     fn may_link_now(&self) -> bool {
         // A poisoned lock closes the gate.
         match self.manager.lock() {
@@ -94,7 +94,7 @@ impl TrustLookup for TrustPeerLookup {
 /// Errors from the trust layer.
 #[derive(Debug, thiserror::Error)]
 pub enum TrustError {
-    /// An I/O error on the trust store or pairing state file.
+    /// An I/O error on the trust store or link state file.
     #[error("{context}: {source}")]
     Io {
         /// What the operation tried to do.
@@ -113,7 +113,7 @@ pub enum TrustError {
     /// The trust file holds the retired version 1 schema.
     ///
     /// The service refuses to start. It converts no record. The user moves
-    /// the three named items away and pairs again.
+    /// the three named items away and links again.
     #[error(
         "the trust store is in the retired version 1 form. Move these three \
          items away, then start the service again: {identity_dir}, \
@@ -128,13 +128,13 @@ pub enum TrustError {
         paths_file: PathBuf,
     },
 
-    /// A pairing request is already pending in the given direction.
+    /// A link request is already pending in the given direction.
     #[error("a request is already pending")]
     AlreadyPending,
 
     /// The target Point is already linked.
     #[error("the target is already linked")]
-    AlreadyPaired,
+    LinkExists,
 
     /// The cooldown is active.
     #[error("cooldown active: {remaining_secs} seconds remain")]
@@ -186,7 +186,7 @@ pub enum TrustError {
     /// The connection ended before the first frame of the target.
     ///
     /// The target closed the connection, reset it, or sent no frame in
-    /// time. The pairing flow never began, so the caller reports a failed
+    /// time. The link flow never began, so the caller reports a failed
     /// dial and not a local fault.
     #[error("the dial failed: {detail}")]
     DialFailed {

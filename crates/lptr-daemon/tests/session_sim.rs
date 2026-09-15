@@ -4803,7 +4803,7 @@ impl HandoverFixture {
             Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
                 self.daemon.trust_store(),
             ))),
-            Arc::new(lptr_daemon::TrustPairingGate::new(Arc::clone(
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
                 self.daemon.pairing_manager(),
             ))),
         )

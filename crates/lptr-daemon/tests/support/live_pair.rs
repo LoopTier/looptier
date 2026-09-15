@@ -73,9 +73,9 @@ impl Service {
     /// Build the listener configurations of this service.
     ///
     /// The policy is the policy of the running service. The trust store
-    /// answers for a linked peer. The pairing manager holds the gate.
+    /// answers for a linked peer. The link manager holds the gate.
     pub fn server_configs(&self) -> Arc<ServerConfigs> {
-        let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
+        let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustLinkGate::new(
             Arc::clone(self.daemon.pairing_manager()),
         ));
         let trust: Arc<dyn lptr_secure::TrustLookup> = Arc::new(lptr_daemon::TrustPeerLookup::new(
@@ -182,13 +182,10 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
         .await
         .expect("the target must finish")
         .expect("the target task must finish")
-        .expect("the target must pair");
+        .expect("the target must link");
 
-    assert!(
-        requester_result.paired,
-        "the requester must report a pairing"
-    );
-    assert!(target_result.paired, "the target must report a pairing");
+    assert!(requester_result.linked, "the requester must report a link");
+    assert!(target_result.linked, "the target must report a link");
     materials
 }
 
@@ -197,7 +194,7 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
 /// The call runs the real handshake in pairing mode over an in-memory
 /// connection. It returns the outcome of the dialer and the outcome of
 /// the listener. No pairing runner takes part, so neither trust store
-/// changes. The caller registers one outcome in a pairing manager.
+/// changes. The caller registers one outcome in a link manager.
 pub async fn pairing_outcomes(
     dialer: &Service,
     listener: &Service,

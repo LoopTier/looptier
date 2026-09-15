@@ -234,9 +234,9 @@ struct ReplyState {
 ///
 /// The registry takes one overlay profile, and the overlay state takes a
 /// stack for it. Two link handshakes with a third service give the
-/// pairing manager one pending inbound request and one pending outbound
+/// link manager one pending inbound request and one pending outbound
 /// request. Every item is production state. The registry, the overlay
-/// map, and the pairing manager hold it.
+/// map, and the link manager hold it.
 ///
 /// Each pending request carries a SAS material of its own. The call
 /// returns both values, so the scan of the case covers them.
@@ -283,7 +283,7 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
         .daemon
         .pairing_manager()
         .lock()
-        .expect("the pairing manager lock must hold");
+        .expect("the link manager lock must hold");
     let inbound_id = manager
         .create_inbound(&third.device_id(), listen_outcome, THIRD_NAME)
         .expect("the manager must take the inbound request");
@@ -382,7 +382,7 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         id: Some(state.outbound_id.clone()),
     })
     .expect("the parameters must encode");
-    let pair_cancel = encode_body(&IdParams {
+    let link_cancel = encode_body(&IdParams {
         id: state.outbound_id.clone(),
     })
     .expect("the parameters must encode");
@@ -414,7 +414,7 @@ async fn every_reply(service: &Service, state: &ReplyState) -> Vec<Reply> {
         (CMD_ACCESS_REQUESTS, Vec::new()),
         (CMD_PAIR_STATUS, pair_status),
         (CMD_ACCESS_DENY, access_deny),
-        (CMD_PAIR_CANCEL, pair_cancel),
+        (CMD_PAIR_CANCEL, link_cancel),
         (CMD_NETWORK_LIST, Vec::new()),
         (CMD_NETWORK_LOCAL, Vec::new()),
         (CMD_NETWORK_ADD, network_add),

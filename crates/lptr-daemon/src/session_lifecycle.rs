@@ -23,8 +23,8 @@ pub enum AdmissionError {
     /// The candidate metadata does not name the authenticated peer.
     #[error("the candidate does not match the authenticated peer")]
     PeerMismatch,
-    /// Current paired membership no longer authorizes this candidate.
-    #[error("the candidate no longer has the same paired membership")]
+    /// Current linked membership no longer authorizes this candidate.
+    #[error("the candidate no longer has the same linked membership")]
     TrustChanged,
     /// The daemon has started shutdown.
     #[error("the service is shutting down")]

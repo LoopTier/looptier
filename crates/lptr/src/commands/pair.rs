@@ -3,7 +3,7 @@
 use lptr::i18n::Catalog;
 use lptr_ipc::PairStatusInfo;
 
-/// Print the status of a pairing request. The header label comes from
+/// Print the status of a link request. The header label comes from
 /// the catalog. State and direction values are stable protocol labels
 /// shared with `--json` output and stay in English.
 pub fn print_pair_status(cat: &Catalog, info: &PairStatusInfo) {

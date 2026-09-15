@@ -1,8 +1,8 @@
-//! Pairing stream wire protocol: CBOR message exchange over the link-only
+//! Link stream wire protocol: CBOR message exchange over the link-only
 //! session.
 //!
 //! The link stream carries CBOR messages between two ends during a
-//! pairing flow. Each message is a DATA frame on the link stream. The
+//! link flow. Each message is a DATA frame on the link stream. The
 //! stream is opened by the initiator (requester) with purpose `"link"`.
 //! The TLS stream under the frames carries the encryption.
 //!
@@ -11,7 +11,7 @@
 //! inner header, and the body.
 
 use crate::TrustError;
-use crate::pairing::{Direction, PairingManager, VERIFICATION_WINDOW_SECS};
+use crate::link::{Direction, LinkManager, VERIFICATION_WINDOW_SECS};
 use crate::verify;
 use lptr_identity::DeviceId;
 use lptr_secure::HandshakeOutcome;
@@ -21,7 +21,7 @@ use lptr_secure::verifier::SessionMode;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 
-/// CBOR recursion limit for pairing messages.
+/// CBOR recursion limit for link messages.
 const CBOR_RECURSION_LIMIT: usize = 4;
 
 // ---------------------------------------------------------------------------
@@ -135,16 +135,16 @@ impl FrameReader {
 }
 
 // ---------------------------------------------------------------------------
-// Pairing message types
+// Link message types
 // ---------------------------------------------------------------------------
 
-/// Envelope for pairing messages on the wire.
+/// Envelope for link messages on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
-pub enum PairingMsg {
+pub enum LinkMsg {
     /// Display name exchange (both directions).
-    #[serde(rename = "pair_info")]
-    PairInfo {
+    #[serde(rename = "link_info")]
+    LinkInfo {
         /// The sender's display name.
         display_name: String,
     },
@@ -158,37 +158,37 @@ pub enum PairingMsg {
         ok: bool,
     },
     /// The target denied the request.
-    #[serde(rename = "pair_deny")]
-    PairDeny {},
+    #[serde(rename = "link_deny")]
+    LinkDeny {},
     /// Either end cancelled the request.
-    #[serde(rename = "pair_cancel")]
-    PairCancel {},
+    #[serde(rename = "link_cancel")]
+    LinkCancel {},
     /// The requester acknowledges a successful verification and has
     /// written its own trust record. The target writes trust only
     /// after receiving this message.
-    #[serde(rename = "pair_ack")]
-    PairAck {},
+    #[serde(rename = "link_ack")]
+    LinkAck {},
 }
 
 // ---------------------------------------------------------------------------
 // Encode / decode helpers
 // ---------------------------------------------------------------------------
 
-/// Encode a pairing message to CBOR bytes.
-pub fn encode_msg(msg: &PairingMsg) -> Result<Vec<u8>, TrustError> {
+/// Encode a link message to CBOR bytes.
+pub fn encode_msg(msg: &LinkMsg) -> Result<Vec<u8>, TrustError> {
     let mut buf = Vec::new();
     ciborium::into_writer(msg, &mut buf).map_err(|e| TrustError::Io {
-        context: format!("encode pairing message: {e}"),
+        context: format!("encode link message: {e}"),
         source: std::io::Error::other(e.to_string()),
     })?;
     Ok(buf)
 }
 
-/// Decode a pairing message from CBOR bytes.
-pub fn decode_msg(data: &[u8]) -> Result<PairingMsg, TrustError> {
+/// Decode a link message from CBOR bytes.
+pub fn decode_msg(data: &[u8]) -> Result<LinkMsg, TrustError> {
     ciborium::de::from_reader_with_recursion_limit(data, CBOR_RECURSION_LIMIT).map_err(|e| {
         TrustError::Io {
-            context: format!("decode pairing message: {e}"),
+            context: format!("decode link message: {e}"),
             source: std::io::Error::other(e.to_string()),
         }
     })
@@ -226,7 +226,7 @@ fn stream_error(context: &str) -> impl FnOnce(lptr_secure::SecureError) -> Trust
 ///
 /// The refusal and the binding mismatch name the peer, so they keep their
 /// own variants. Every other failure ended the connection before the
-/// pairing flow began. It becomes a dial failure, so the user reads a
+/// link flow began. It becomes a dial failure, so the user reads a
 /// failed dial and not an internal fault.
 fn dial_failure_before_first_frame(error: TrustError) -> TrustError {
     match error {
@@ -289,11 +289,11 @@ where
         })
 }
 
-/// Build a DATA frame that carries a pairing message.
-fn build_pairing_frame(
+/// Build a DATA frame that carries a link message.
+fn build_link_frame(
     session: &Session,
     stream_id: u32,
-    msg: &PairingMsg,
+    msg: &LinkMsg,
 ) -> Result<Vec<u8>, TrustError> {
     let body = encode_msg(msg)?;
     session
@@ -305,17 +305,17 @@ fn build_pairing_frame(
         })
 }
 
-/// Build a DATA frame with a pairing message and send it.
-async fn send_pairing_msg<S>(
+/// Build a DATA frame with a link message and send it.
+async fn send_link_msg<S>(
     stream: &mut S,
     session: &mut Session,
     stream_id: u32,
-    msg: &PairingMsg,
+    msg: &LinkMsg,
 ) -> Result<(), TrustError>
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
-    let frame = build_pairing_frame(session, stream_id, msg)?;
+    let frame = build_link_frame(session, stream_id, msg)?;
     send_frame(stream, &frame).await
 }
 
@@ -323,7 +323,7 @@ where
 /// Prevents a silent peer from holding the slot indefinitely.
 ///
 /// The initiator applies this bound to the first read of the flow: the
-/// `pair_info` message from the target. The client uses the value to
+/// `link_info` message from the target. The client uses the value to
 /// derive its own first-read deadline.
 pub const READ_TIMEOUT_SECS: u64 = 30;
 
@@ -331,20 +331,20 @@ pub const READ_TIMEOUT_SECS: u64 = 30;
 ///
 /// Each underlying read has a per-read timeout so a silent peer cannot
 /// hold the connection open forever. The first StreamOpened event sets the
-/// link stream ID (stored in `pairing_sid`); subsequent DATA frames on
+/// link stream ID (stored in `link_sid`); subsequent DATA frames on
 /// any other stream are rejected.
-async fn recv_pairing_msg<S>(
+async fn recv_link_msg<S>(
     stream: &mut S,
     session: &mut Session,
-    pairing_sid: &mut Option<u32>,
-) -> Result<PairingMsg, TrustError>
+    link_sid: &mut Option<u32>,
+) -> Result<LinkMsg, TrustError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    recv_pairing_msg_timed(
+    recv_link_msg_timed(
         stream,
         session,
-        pairing_sid,
+        link_sid,
         std::time::Duration::from_secs(READ_TIMEOUT_SECS),
     )
     .await
@@ -352,15 +352,15 @@ where
 
 /// Wait for one DATA event with a caller-specified read timeout.
 ///
-/// The initiator uses [`PENDING_WINDOW_SECS`](crate::pairing::PENDING_WINDOW_SECS)
+/// The initiator uses [`PENDING_WINDOW_SECS`](crate::link::PENDING_WINDOW_SECS)
 /// for the "waiting for target decision" read so the human has the
 /// full pending window to run `access allow`.
-async fn recv_pairing_msg_timed<S>(
+async fn recv_link_msg_timed<S>(
     stream: &mut S,
     session: &mut Session,
-    pairing_sid: &mut Option<u32>,
+    link_sid: &mut Option<u32>,
     timeout: std::time::Duration,
-) -> Result<PairingMsg, TrustError>
+) -> Result<LinkMsg, TrustError>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -368,13 +368,13 @@ where
         let event = tokio::time::timeout(timeout, recv_event(stream, session))
             .await
             .map_err(|_| TrustError::Io {
-                context: "per-read timeout waiting for pairing message".to_string(),
+                context: "per-read timeout waiting for link message".to_string(),
                 source: std::io::Error::other("timeout"),
             })??;
         match event {
             Some(MuxEvent::Data { stream_id, data }) => {
                 // Reject DATA on any stream other than the link stream.
-                if let Some(sid) = pairing_sid
+                if let Some(sid) = link_sid
                     && stream_id != *sid
                 {
                     return Err(TrustError::Io {
@@ -387,11 +387,11 @@ where
             Some(MuxEvent::StreamOpened { stream_id, purpose }) => {
                 if purpose != "link" {
                     return Err(TrustError::Io {
-                        context: format!("expected purpose \"pairing\", got \"{purpose}\""),
+                        context: format!("expected purpose \"link\", got \"{purpose}\""),
                         source: std::io::Error::other("protocol error"),
                     });
                 }
-                *pairing_sid = Some(stream_id);
+                *link_sid = Some(stream_id);
                 continue;
             }
             Some(MuxEvent::StreamClosed { .. }) => {
@@ -417,7 +417,7 @@ fn io_err(ctx: &str) -> impl FnOnce(std::io::Error) -> TrustError + '_ {
 // Responder (target) side
 // ---------------------------------------------------------------------------
 
-/// The external decision for an inbound pairing request.
+/// The external decision for an inbound link request.
 ///
 /// The wire responder awaits a future that resolves to this value. The
 /// daemon delivers `Allow` when the human runs `access allow` and `Deny`
@@ -427,33 +427,33 @@ fn io_err(ctx: &str) -> impl FnOnce(std::io::Error) -> TrustError + '_ {
 pub enum ResponderDecision {
     /// Proceed to the verification step.
     Allow,
-    /// Deny the request and send `PairDeny`.
+    /// Deny the request and send `LinkDeny`.
     Deny,
 }
 
-/// Result of the responder pairing flow.
+/// Result of the responder link flow.
 pub struct ResponderResult {
-    /// The request ID in the pairing manager.
+    /// The request ID in the link manager.
     pub request_id: String,
-    /// Whether the pairing succeeded.
-    pub paired: bool,
+    /// Whether the link succeeded.
+    pub linked: bool,
     /// Whether the requester cancelled during the flow.
     pub cancelled_by_requester: bool,
 }
 
-/// Run the responder (target) side of the pairing flow.
+/// Run the responder (target) side of the link flow.
 ///
 /// This function runs after the handshake completes on the inbound side.
 /// It:
 /// 1. Creates a link-only session for the peer of the handshake.
-/// 2. Waits for the initiator to open the link stream and send pair_info.
-/// 3. Sends its own pair_info.
-/// 4. Creates the inbound pending request in the PairingManager.
+/// 2. Waits for the initiator to open the link stream and send link_info.
+/// 3. Sends its own link_info.
+/// 4. Creates the inbound pending request in the LinkManager.
 /// 5. Calls `on_request_created` with the request ID so the caller can
 ///    register the rendezvous channels in the decision registry.
 /// 6. Awaits the `decision` future for the allow/deny signal, bounded by
 ///    the remaining pending window. No decision within the window sends
-///    `PairDeny` and cleans the slot.
+///    `LinkDeny` and cleans the slot.
 ///
 /// The `decision` future resolves to [`ResponderDecision::Allow`] or
 /// [`ResponderDecision::Deny`]. The daemon builds this future from a
@@ -474,7 +474,7 @@ pub async fn run_responder<S, Dec, Fut>(
     stream: &mut S,
     outcome: HandshakeOutcome,
     local_display_name: &str,
-    manager: &Arc<Mutex<PairingManager>>,
+    manager: &Arc<Mutex<LinkManager>>,
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
     on_request_created: impl FnOnce(&str),
@@ -490,31 +490,31 @@ where
     let mut session = Session::new(peer_id.clone(), SessionMode::LinkOnly, false);
 
     // The link stream ID is set by the first StreamOpened event.
-    let mut pairing_sid: Option<u32> = None;
+    let mut link_sid: Option<u32> = None;
 
-    // Wait for the initiator to open the link stream and send pair_info.
+    // Wait for the initiator to open the link stream and send link_info.
     let peer_name = {
-        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid).await?;
+        let msg = recv_link_msg(stream, &mut session, &mut link_sid).await?;
         match msg {
-            PairingMsg::PairInfo { display_name } => display_name,
+            LinkMsg::LinkInfo { display_name } => display_name,
             _ => {
                 return Err(TrustError::Io {
-                    context: "expected pair_info from initiator".to_string(),
+                    context: "expected link_info from initiator".to_string(),
                     source: std::io::Error::other("protocol error"),
                 });
             }
         }
     };
 
-    let pairing_stream_id = pairing_sid.ok_or_else(|| TrustError::Io {
+    let link_stream_id = link_sid.ok_or_else(|| TrustError::Io {
         context: "no link stream opened by initiator".to_string(),
         source: std::io::Error::other("protocol error"),
     })?;
-    send_pairing_msg(
+    send_link_msg(
         stream,
         &mut session,
-        pairing_stream_id,
-        &PairingMsg::PairInfo {
+        link_stream_id,
+        &LinkMsg::LinkInfo {
             display_name: local_display_name.to_string(),
         },
     )
@@ -523,7 +523,7 @@ where
     // Create the inbound pending request.
     let request_id = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock pairing manager".to_string(),
+            context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         mgr.create_inbound(&peer_id, outcome.clone(), &peer_name)?
@@ -536,7 +536,7 @@ where
     // by create_inbound; use whatever time is left.
     let remaining = {
         let mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock pairing manager".to_string(),
+            context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         match mgr.find(&request_id) {
@@ -571,7 +571,7 @@ where
                 read_result = &mut peer_read => {
                     // The peer sent data, a cancel, or disconnected.
                     // The only legitimate in-window message from the
-                    // initiator is PairCancel. EOF and StreamClosed
+                    // initiator is LinkCancel. EOF and StreamClosed
                     // mean the requester dropped the connection.
                     match read_result {
                         Err(_) | Ok(None) => {
@@ -580,7 +580,7 @@ where
                             });
                             return Ok(ResponderResult {
                                 request_id,
-                                paired: false,
+                                linked: false,
                                 cancelled_by_requester: false,
                             });
                         }
@@ -590,20 +590,20 @@ where
                             });
                             return Ok(ResponderResult {
                                 request_id,
-                                paired: false,
+                                linked: false,
                                 cancelled_by_requester: false,
                             });
                         }
                         Ok(Some(MuxEvent::Data { data, .. })) => {
-                            // PairCancel is the one legitimate message
+                            // LinkCancel is the one legitimate message
                             // during the pending window.
-                            if let Ok(PairingMsg::PairCancel {}) = decode_msg(&data) {
+                            if let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data) {
                                 let _ = manager.lock().map(|mut m| {
                                     let _ = m.cancel(&request_id);
                                 });
                                 return Ok(ResponderResult {
                                     request_id,
-                                    paired: false,
+                                    linked: false,
                                     cancelled_by_requester: true,
                                 });
                             }
@@ -634,21 +634,15 @@ where
             });
             if deny_result.is_err() {
                 return Err(TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 });
             }
         }
-        send_pairing_msg(
-            stream,
-            &mut session,
-            pairing_stream_id,
-            &PairingMsg::PairDeny {},
-        )
-        .await?;
+        send_link_msg(stream, &mut session, link_stream_id, &LinkMsg::LinkDeny {}).await?;
         return Ok(ResponderResult {
             request_id,
-            paired: false,
+            linked: false,
             cancelled_by_requester: false,
         });
     }
@@ -656,7 +650,7 @@ where
     // Allow: start verification.
     let (_triple, cards, true_index) = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock pairing manager".to_string(),
+            context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         mgr.allow(&request_id)?
@@ -664,20 +658,20 @@ where
 
     // Send verify_start BEFORE the pick so the requester can show the
     // emoji triple while the target human chooses the card.
-    send_pairing_msg(
+    send_link_msg(
         stream,
         &mut session,
-        pairing_stream_id,
-        &PairingMsg::VerifyStart {},
+        link_stream_id,
+        &LinkMsg::VerifyStart {},
     )
     .await?;
 
     // Call the async decision callback (the human pick over IPC) while
-    // also polling the link stream for a PairCancel from the
+    // also polling the link stream for a LinkCancel from the
     // requester. The same FrameReader from the pending-window select
     // carries any partial read state into this phase. The only
     // legitimate in-window message from the requester during
-    // verification is PairCancel.
+    // verification is LinkCancel.
     let decision = {
         let decide_fut = decide(request_id.clone(), cards, true_index);
         tokio::pin!(decide_fut);
@@ -689,7 +683,7 @@ where
                 read_result = &mut read_event => {
                     match read_result {
                         Ok(Some(MuxEvent::Data { data, .. })) => {
-                            if let Ok(PairingMsg::PairCancel {}) = decode_msg(&data) {
+                            if let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data) {
                                 // The requester cancelled. Abort the
                                 // verification: no trust record.
                                 let _ = manager.lock().map(|mut m| {
@@ -697,7 +691,7 @@ where
                                 });
                                 return Ok(ResponderResult {
                                     request_id,
-                                    paired: false,
+                                    linked: false,
                                     cancelled_by_requester: true,
                                 });
                             }
@@ -714,7 +708,7 @@ where
                             });
                             return Ok(ResponderResult {
                                 request_id,
-                                paired: false,
+                                linked: false,
                                 cancelled_by_requester: true,
                             });
                         }
@@ -733,7 +727,7 @@ where
             // Validate the pick.
             let correct = {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
                 mgr.validate_pick(&request_id, pick)?
@@ -745,7 +739,7 @@ where
                 // have moved it to Cancelled.
                 {
                     let mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock pairing manager".to_string(),
+                        context: "lock link manager".to_string(),
                         source: std::io::Error::other("poisoned"),
                     })?;
                     match mgr.find(&request_id) {
@@ -753,7 +747,7 @@ where
                         _ => {
                             return Ok(ResponderResult {
                                 request_id,
-                                paired: false,
+                                linked: false,
                                 cancelled_by_requester: false,
                             });
                         }
@@ -761,7 +755,7 @@ where
                 }
 
                 // Non-blocking drain: if the decide arm won the same
-                // poll as a buffered PairCancel, check before sending
+                // poll as a buffered LinkCancel, check before sending
                 // the result.
                 {
                     use tokio::time::Duration;
@@ -771,14 +765,14 @@ where
                     )
                     .await;
                     if let Ok(Ok(Some(MuxEvent::Data { data, .. }))) = drain
-                        && let Ok(PairingMsg::PairCancel {}) = decode_msg(&data)
+                        && let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data)
                     {
                         let _ = manager.lock().map(|mut m| {
                             let _ = m.cancel(&request_id);
                         });
                         return Ok(ResponderResult {
                             request_id,
-                            paired: false,
+                            linked: false,
                             cancelled_by_requester: true,
                         });
                     }
@@ -786,22 +780,22 @@ where
 
                 // Send verify_result ok=true. Do NOT write trust yet.
                 // The requester writes trust first and then sends
-                // PairAck. The target writes trust only after PairAck.
+                // LinkAck. The target writes trust only after LinkAck.
                 // This guarantees the dangerous direction (target has
                 // trust + ControlGrant, requester has nothing) is
                 // impossible by construction.
-                send_pairing_msg(
+                send_link_msg(
                     stream,
                     &mut session,
-                    pairing_stream_id,
-                    &PairingMsg::VerifyResult { ok: true },
+                    link_stream_id,
+                    &LinkMsg::VerifyResult { ok: true },
                 )
                 .await?;
 
-                // Wait for PairAck, PairCancel, or EOF/timeout.
+                // Wait for LinkAck, LinkCancel, or EOF/timeout.
                 let remaining = {
                     let mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock pairing manager".to_string(),
+                        context: "lock link manager".to_string(),
                         source: std::io::Error::other("poisoned"),
                     })?;
                     match mgr.find(&request_id) {
@@ -820,27 +814,27 @@ where
                 match ack_read {
                     Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {
                         match decode_msg(&data) {
-                            Ok(PairingMsg::PairAck {}) => {
+                            Ok(LinkMsg::LinkAck {}) => {
                                 // The requester wrote trust and acked.
                                 // Now write trust on the target side.
                                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                                    context: "lock pairing manager".to_string(),
+                                    context: "lock link manager".to_string(),
                                     source: std::io::Error::other("poisoned"),
                                 })?;
-                                mgr.complete_pairing(&request_id, Direction::Inbound)?;
+                                mgr.complete_link(&request_id, Direction::Inbound)?;
                                 Ok(ResponderResult {
                                     request_id,
-                                    paired: true,
+                                    linked: true,
                                     cancelled_by_requester: false,
                                 })
                             }
-                            Ok(PairingMsg::PairCancel {}) => {
+                            Ok(LinkMsg::LinkCancel {}) => {
                                 let _ = manager.lock().map(|mut m| {
                                     let _ = m.cancel(&request_id);
                                 });
                                 Ok(ResponderResult {
                                     request_id,
-                                    paired: false,
+                                    linked: false,
                                     cancelled_by_requester: true,
                                 })
                             }
@@ -850,7 +844,7 @@ where
                                 });
                                 Ok(ResponderResult {
                                     request_id,
-                                    paired: false,
+                                    linked: false,
                                     cancelled_by_requester: false,
                                 })
                             }
@@ -863,7 +857,7 @@ where
                         });
                         Ok(ResponderResult {
                             request_id,
-                            paired: false,
+                            linked: false,
                             cancelled_by_requester: false,
                         })
                     }
@@ -872,24 +866,24 @@ where
                 // Wrong pick: record failure.
                 {
                     let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock pairing manager".to_string(),
+                        context: "lock link manager".to_string(),
                         source: std::io::Error::other("poisoned"),
                     })?;
                     let _ = mgr.record_failure(&request_id, Direction::Inbound);
                 }
 
                 // Send verify_result ok=false.
-                send_pairing_msg(
+                send_link_msg(
                     stream,
                     &mut session,
-                    pairing_stream_id,
-                    &PairingMsg::VerifyResult { ok: false },
+                    link_stream_id,
+                    &LinkMsg::VerifyResult { ok: false },
                 )
                 .await?;
 
                 Ok(ResponderResult {
                     request_id,
-                    paired: false,
+                    linked: false,
                     cancelled_by_requester: false,
                 })
             }
@@ -898,23 +892,23 @@ where
             // The callback declined to pick. Record a failure.
             {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
                 let _ = mgr.record_failure(&request_id, Direction::Inbound);
             }
 
-            send_pairing_msg(
+            send_link_msg(
                 stream,
                 &mut session,
-                pairing_stream_id,
-                &PairingMsg::VerifyResult { ok: false },
+                link_stream_id,
+                &LinkMsg::VerifyResult { ok: false },
             )
             .await?;
 
             Ok(ResponderResult {
                 request_id,
-                paired: false,
+                linked: false,
                 cancelled_by_requester: false,
             })
         }
@@ -925,26 +919,26 @@ where
 // Initiator (requester) side
 // ---------------------------------------------------------------------------
 
-/// Result of the initiator pairing flow.
+/// Result of the initiator link flow.
 pub struct InitiatorResult {
-    /// The request ID in the pairing manager.
+    /// The request ID in the link manager.
     pub request_id: String,
-    /// Whether the pairing succeeded.
-    pub paired: bool,
+    /// Whether the link succeeded.
+    pub linked: bool,
     /// Whether the user cancelled the request.
     pub cancelled: bool,
     /// The derived verification triple (set when verification starts).
     pub triple: Option<[u8; verify::TRIPLE_LEN]>,
 }
 
-/// Run the initiator (requester) side of the pairing flow.
+/// Run the initiator (requester) side of the link flow.
 ///
 /// This function runs after the handshake completes on the outbound side.
 /// It:
 /// 1. Creates a link-only session for the peer of the handshake.
-/// 2. Opens the link stream and sends pair_info.
-/// 3. Receives the target's pair_info.
-/// 4. Creates the outbound pending request in the PairingManager.
+/// 2. Opens the link stream and sends link_info.
+/// 3. Receives the target's link_info.
+/// 4. Creates the outbound pending request in the LinkManager.
 /// 5. Calls `on_request_created` with the request ID so the daemon
 ///    can capture the outbound slot for disconnect cancellation.
 /// 6. Waits for verify_start, then derives the triple and calls
@@ -953,20 +947,20 @@ pub struct InitiatorResult {
 /// 7. Waits for verify_result.
 ///
 /// The `cancel_rx` channel lets the daemon signal a user-initiated
-/// cancel (`pair cancel`). When the signal arrives during the pending
-/// window, the initiator sends `PairCancel` on the wire and returns
-/// with `paired = false`.
+/// cancel (`control cancel`). When the signal arrives during the pending
+/// window, the initiator sends `LinkCancel` on the wire and returns
+/// with `linked = false`.
 ///
 /// The refusal of the listener has one window. It arrives before the
 /// first frame of the target. An alert after that frame closes a live
-/// pairing session, so the flow reports an ordinary failure.
+/// link session, so the flow reports an ordinary failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator<S>(
     stream: &mut S,
     outcome: HandshakeOutcome,
     target: &DeviceId,
     local_display_name: &str,
-    manager: &Arc<Mutex<PairingManager>>,
+    manager: &Arc<Mutex<LinkManager>>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
     on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
@@ -991,8 +985,8 @@ where
     match result {
         // The target answered first, so this alert is a session close.
         Err(TrustError::PeerRejected) if peer_frame_seen => Err(TrustError::Io {
-            context: "the target closed the pairing session".to_string(),
-            source: std::io::Error::other("the pairing session closed"),
+            context: "the target closed the link session".to_string(),
+            source: std::io::Error::other("the link session closed"),
         }),
         other => other,
     }
@@ -1009,7 +1003,7 @@ async fn run_initiator_flow<S>(
     outcome: HandshakeOutcome,
     target: &DeviceId,
     local_display_name: &str,
-    manager: &Arc<Mutex<PairingManager>>,
+    manager: &Arc<Mutex<LinkManager>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
     on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
@@ -1023,7 +1017,7 @@ where
     let mut session = Session::new(peer_id.clone(), SessionMode::LinkOnly, true);
 
     // Open the link stream.
-    let pairing_stream_id = session
+    let link_stream_id = session
         .mux_mut()
         .open_stream()
         .map_err(|e| TrustError::Io {
@@ -1032,7 +1026,7 @@ where
         })?;
     let open_frame = session
         .mux()
-        .build_open_stream(pairing_stream_id, "link")
+        .build_open_stream(link_stream_id, "link")
         .map_err(|e| TrustError::Io {
             context: format!("build open stream: {e}"),
             source: std::io::Error::other(e.to_string()),
@@ -1041,40 +1035,40 @@ where
     // refusal of the listener ends the dial here.
     send_first_frame(stream, &open_frame).await?;
 
-    // Send pair_info.
-    let info_frame = build_pairing_frame(
+    // Send link_info.
+    let info_frame = build_link_frame(
         &session,
-        pairing_stream_id,
-        &PairingMsg::PairInfo {
+        link_stream_id,
+        &LinkMsg::LinkInfo {
             display_name: local_display_name.to_string(),
         },
     )?;
     send_first_frame(stream, &info_frame).await?;
 
     // The initiator opened the stream; set the link stream ID.
-    let mut pairing_sid: Option<u32> = Some(pairing_stream_id);
+    let mut link_sid: Option<u32> = Some(link_stream_id);
 
-    // Receive the target's pair_info. The connection can still end here
+    // Receive the target's link_info. The connection can still end here
     // before the target answers. That failure is a dial failure.
     let peer_name = {
-        let msg = recv_pairing_msg(stream, &mut session, &mut pairing_sid)
+        let msg = recv_link_msg(stream, &mut session, &mut link_sid)
             .await
             .map_err(dial_failure_before_first_frame)?;
         // The target answered. The refusal window closes here.
         *peer_frame_seen = true;
         match msg {
-            PairingMsg::PairInfo { display_name } => display_name,
-            PairingMsg::PairDeny {} => {
+            LinkMsg::LinkInfo { display_name } => display_name,
+            LinkMsg::LinkDeny {} => {
                 return Ok(InitiatorResult {
                     request_id: String::new(),
-                    paired: false,
+                    linked: false,
                     cancelled: false,
                     triple: None,
                 });
             }
             _ => {
                 return Err(TrustError::Io {
-                    context: "expected pair_info from target".to_string(),
+                    context: "expected link_info from target".to_string(),
                     source: std::io::Error::other("protocol error"),
                 });
             }
@@ -1084,7 +1078,7 @@ where
     // Create the outbound pending request.
     let request_id = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-            context: "lock pairing manager".to_string(),
+            context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
         let id = mgr.create_outbound(target, outcome.clone())?;
@@ -1108,16 +1102,16 @@ where
     enum PendingOutcome {
         /// The peer sent a message. The cancel receiver survives for
         /// the verification phase.
-        Msg(PairingMsg, tokio::sync::oneshot::Receiver<()>),
+        Msg(LinkMsg, tokio::sync::oneshot::Receiver<()>),
         UserCancel,
         ReadError(TrustError),
         Timeout,
     }
-    let pending_dur = std::time::Duration::from_secs(crate::pairing::PENDING_WINDOW_SECS);
+    let pending_dur = std::time::Duration::from_secs(crate::link::PENDING_WINDOW_SECS);
     let outcome = {
         let read_fut = tokio::time::timeout(
             pending_dur,
-            recv_pairing_msg_timed(stream, &mut session, &mut pairing_sid, pending_dur),
+            recv_link_msg_timed(stream, &mut session, &mut link_sid, pending_dur),
         );
         tokio::pin!(read_fut);
         tokio::select! {
@@ -1136,16 +1130,16 @@ where
             let _ = manager.lock().map(|mut mgr| {
                 let _ = mgr.cancel(&request_id);
             });
-            let _ = send_pairing_msg(
+            let _ = send_link_msg(
                 stream,
                 &mut session,
-                pairing_stream_id,
-                &PairingMsg::PairCancel {},
+                link_stream_id,
+                &LinkMsg::LinkCancel {},
             )
             .await;
             return Ok(InitiatorResult {
                 request_id,
-                paired: false,
+                linked: false,
                 cancelled: true,
                 triple: None,
             });
@@ -1176,11 +1170,11 @@ where
     };
 
     match msg {
-        PairingMsg::VerifyStart {} => {
+        LinkMsg::VerifyStart {} => {
             // Start verification on the requester side.
             let triple = {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
                 mgr.start_verification(&request_id)?
@@ -1191,13 +1185,13 @@ where
 
             // Wait for verify_result OR a user cancel. The cancel_rx
             // survives from the pending-window select so a user cancel
-            // during verification sends PairCancel and aborts.
+            // during verification sends LinkCancel and aborts.
             //
             // The cancel_rx must also survive into the ack phase: a
-            // cancel between verify_result and pair_ack sends PairCancel
-            // instead of PairAck (no trust write on either side).
+            // cancel between verify_result and link_ack sends LinkCancel
+            // instead of LinkAck (no trust write on either side).
             enum VerifyOutcome {
-                Msg(PairingMsg, tokio::sync::oneshot::Receiver<()>),
+                Msg(LinkMsg, tokio::sync::oneshot::Receiver<()>),
                 UserCancel,
                 Timeout,
                 ReadError(TrustError),
@@ -1205,7 +1199,7 @@ where
             let verify_outcome = {
                 let read_fut = tokio::time::timeout(
                     std::time::Duration::from_secs(VERIFICATION_WINDOW_SECS),
-                    recv_pairing_msg(stream, &mut session, &mut pairing_sid),
+                    recv_link_msg(stream, &mut session, &mut link_sid),
                 );
                 tokio::pin!(read_fut);
                 tokio::select! {
@@ -1225,16 +1219,16 @@ where
                     let _ = manager.lock().map(|mut mgr| {
                         let _ = mgr.cancel(&request_id);
                     });
-                    let _ = send_pairing_msg(
+                    let _ = send_link_msg(
                         stream,
                         &mut session,
-                        pairing_stream_id,
-                        &PairingMsg::PairCancel {},
+                        link_stream_id,
+                        &LinkMsg::LinkCancel {},
                     )
                     .await;
                     return Ok(InitiatorResult {
                         request_id,
-                        paired: false,
+                        linked: false,
                         cancelled: true,
                         triple: Some(triple),
                     });
@@ -1249,24 +1243,24 @@ where
             };
 
             match result_msg {
-                PairingMsg::VerifyResult { ok: true } => {
+                LinkMsg::VerifyResult { ok: true } => {
                     // Check if a cancel arrived between the read and
                     // now. A non-blocking poll on cancel_rx: if it
-                    // fires, send PairCancel instead of PairAck.
+                    // fires, send LinkCancel instead of LinkAck.
                     if cancel_rx.try_recv().is_ok() {
                         let _ = manager.lock().map(|mut mgr| {
                             let _ = mgr.cancel(&request_id);
                         });
-                        let _ = send_pairing_msg(
+                        let _ = send_link_msg(
                             stream,
                             &mut session,
-                            pairing_stream_id,
-                            &PairingMsg::PairCancel {},
+                            link_stream_id,
+                            &LinkMsg::LinkCancel {},
                         )
                         .await;
                         return Ok(InitiatorResult {
                             request_id,
-                            paired: false,
+                            linked: false,
                             cancelled: true,
                             triple: Some(triple),
                         });
@@ -1275,42 +1269,37 @@ where
                     // Write trust on the requester side FIRST.
                     {
                         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                            context: "lock pairing manager".to_string(),
+                            context: "lock link manager".to_string(),
                             source: std::io::Error::other("poisoned"),
                         })?;
-                        mgr.complete_pairing(&request_id, Direction::Outbound)?;
+                        mgr.complete_link(&request_id, Direction::Outbound)?;
                     }
 
-                    // Send PairAck so the target can write trust.
+                    // Send LinkAck so the target can write trust.
                     // Once the ack is sent, a later cancel is not a
-                    // cancel: the local state is paired and the user
+                    // cancel: the local state is linked and the user
                     // path is `point remove`.
-                    send_pairing_msg(
-                        stream,
-                        &mut session,
-                        pairing_stream_id,
-                        &PairingMsg::PairAck {},
-                    )
-                    .await?;
+                    send_link_msg(stream, &mut session, link_stream_id, &LinkMsg::LinkAck {})
+                        .await?;
 
                     Ok(InitiatorResult {
                         request_id,
-                        paired: true,
+                        linked: true,
                         cancelled: false,
                         triple: Some(triple),
                     })
                 }
-                PairingMsg::VerifyResult { ok: false } => {
+                LinkMsg::VerifyResult { ok: false } => {
                     {
                         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                            context: "lock pairing manager".to_string(),
+                            context: "lock link manager".to_string(),
                             source: std::io::Error::other("poisoned"),
                         })?;
                         let _ = mgr.record_failure(&request_id, Direction::Outbound);
                     }
                     Ok(InitiatorResult {
                         request_id,
-                        paired: false,
+                        linked: false,
                         cancelled: false,
                         triple: Some(triple),
                     })
@@ -1321,34 +1310,34 @@ where
                 }),
             }
         }
-        PairingMsg::PairDeny {} => {
+        LinkMsg::LinkDeny {} => {
             // A deny is not a verification failure. Set the state to
             // Denied without bumping the cooldown counter.
             {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
                 let _ = mgr.deny_outbound(&request_id);
             }
             Ok(InitiatorResult {
                 request_id,
-                paired: false,
+                linked: false,
                 cancelled: false,
                 triple: None,
             })
         }
-        PairingMsg::PairCancel {} => {
+        LinkMsg::LinkCancel {} => {
             {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock pairing manager".to_string(),
+                    context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
                 let _ = mgr.cancel(&request_id);
             }
             Ok(InitiatorResult {
                 request_id,
-                paired: false,
+                linked: false,
                 cancelled: true,
                 triple: None,
             })

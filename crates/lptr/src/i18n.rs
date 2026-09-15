@@ -520,7 +520,7 @@ impl Catalog {
         self.get("msg-no-paths")
     }
 
-    // -- Pairing messages --
+    // -- Link messages --
 
     /// Header for the STATUS column.
     pub fn header_status(&self) -> String {
@@ -589,7 +589,7 @@ impl Catalog {
     pub fn msg_overlay_peer_id(&self, peer_short: &str) -> String {
         self.get1("msg-overlay-peer-id", "peer", peer_short)
     }
-    /// Message when the pairing completed.
+    /// Message when the link completed.
     pub fn msg_pair_complete(&self, peer_short: &str) -> String {
         self.get1("msg-pair-complete", "peer", peer_short)
     }

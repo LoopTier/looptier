@@ -137,7 +137,7 @@ pub enum KeyStoreError {
     /// The identity file holds the retired version 1 schema.
     ///
     /// The service refuses to start. It creates no key, and it converts no
-    /// key. The user moves the three named items away and pairs again.
+    /// key. The user moves the three named items away and links again.
     #[error(
         "the identity is in the retired version 1 form. Move these three items \
          away, then start the service again: {identity_dir}, {trust_file}, \

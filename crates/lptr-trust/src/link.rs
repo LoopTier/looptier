@@ -1,4 +1,4 @@
-//! Pairing state machine: request lifecycle, pending window, tie-break, and
+//! Link state machine: request lifecycle, pending window, tie-break, and
 //! verification coordination.
 //!
 //! Pending requests live in memory only. A service restart drops them. The
@@ -21,7 +21,7 @@ pub const VERIFICATION_WINDOW_SECS: u64 = 30;
 /// Request ID length in bytes (displayed as 8 lowercase hex chars).
 const REQUEST_ID_BYTES: usize = 4;
 
-/// The direction of a pairing request.
+/// The direction of a link request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
     /// This device initiated the request.
@@ -30,15 +30,15 @@ pub enum Direction {
     Inbound,
 }
 
-/// The state of a pairing request.
+/// The state of a link request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestState {
     /// Waiting for the target to allow or deny.
     Pending,
     /// The verification step is running.
     Verifying,
-    /// The pairing completed.
-    Paired,
+    /// The link completed.
+    Linked,
     /// The target denied the request.
     Denied,
     /// The pending window expired.
@@ -54,7 +54,7 @@ impl std::fmt::Display for RequestState {
         let label = match self {
             Self::Pending => "pending",
             Self::Verifying => "verifying",
-            Self::Paired => "paired",
+            Self::Linked => "linked",
             Self::Denied => "denied",
             Self::Expired => "expired",
             Self::Cancelled => "cancelled",
@@ -64,8 +64,8 @@ impl std::fmt::Display for RequestState {
     }
 }
 
-/// A pairing request.
-pub struct PairingRequest {
+/// A link request.
+pub struct LinkRequest {
     /// The request ID (4 bytes, displayed as 8 hex characters).
     id: [u8; REQUEST_ID_BYTES],
     /// The peer's Device ID.
@@ -88,7 +88,7 @@ pub struct PairingRequest {
     pub cards: Option<([[u8; verify::TRIPLE_LEN]; verify::CARD_COUNT], usize)>,
 }
 
-impl PairingRequest {
+impl LinkRequest {
     /// The request ID as an 8-character lowercase hex string.
     pub fn id_hex(&self) -> String {
         self.id.iter().map(|b| format!("{b:02x}")).collect()
@@ -114,9 +114,9 @@ impl PairingRequest {
     }
 }
 
-impl std::fmt::Debug for PairingRequest {
+impl std::fmt::Debug for LinkRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairingRequest")
+        f.debug_struct("LinkRequest")
             .field("id", &self.id_hex())
             .field("peer", &self.peer)
             .field("direction", &self.direction)
@@ -125,17 +125,17 @@ impl std::fmt::Debug for PairingRequest {
     }
 }
 
-/// The pairing manager. Holds in-memory pairing state and references to
+/// The link manager. Holds in-memory link state and references to
 /// the trust store and failure counter.
-pub struct PairingManager {
+pub struct LinkManager {
     /// The local device's identity.
     local_id: DeviceId,
     /// The outbound request (at most one).
-    outbound: Option<PairingRequest>,
+    outbound: Option<LinkRequest>,
     /// The inbound request (at most one).
-    inbound: Option<PairingRequest>,
+    inbound: Option<LinkRequest>,
     /// The most recent terminal request (for status display).
-    last_terminal: Option<PairingRequest>,
+    last_terminal: Option<LinkRequest>,
     /// Shared trust store.
     trust_store: Arc<Mutex<TrustStore>>,
     /// Shared failure counter.
@@ -146,8 +146,8 @@ pub struct PairingManager {
     verification_window: Duration,
 }
 
-impl PairingManager {
-    /// Create a new pairing manager.
+impl LinkManager {
+    /// Create a new link manager.
     pub fn new(
         local_id: DeviceId,
         trust_store: Arc<Mutex<TrustStore>>,
@@ -173,7 +173,7 @@ impl PairingManager {
 
     /// Return `true` when the service may start a link right now.
     ///
-    /// This is the answer of the [`TrustPairingGate`](crate::TrustPairingGate).
+    /// This is the answer of the [`TrustLinkGate`](crate::TrustLinkGate).
     /// The gate opens when no cooldown runs and the inbound slot is free (or
     /// the existing inbound request has expired).
     pub fn may_link_now(&self) -> bool {
@@ -190,7 +190,7 @@ impl PairingManager {
         }
     }
 
-    /// Create an outbound pairing request.
+    /// Create an outbound link request.
     ///
     /// Checks: not already linked, no outbound pending, peer binding via
     /// the handshake outcome.
@@ -206,7 +206,7 @@ impl PairingManager {
                 source: std::io::Error::other("poisoned"),
             })?;
             if ts.get(peer).is_some() {
-                return Err(crate::TrustError::AlreadyPaired);
+                return Err(crate::TrustError::LinkExists);
             }
         }
 
@@ -244,7 +244,7 @@ impl PairingManager {
 
         let id = generate_request_id();
         let now = Instant::now();
-        let req = PairingRequest {
+        let req = LinkRequest {
             id,
             peer: peer.clone(),
             direction: Direction::Outbound,
@@ -261,7 +261,7 @@ impl PairingManager {
         Ok(id_hex)
     }
 
-    /// Register an inbound pairing request (after the handshake on the
+    /// Register an inbound link request (after the handshake on the
     /// target side).
     pub fn create_inbound(
         &mut self,
@@ -276,7 +276,7 @@ impl PairingManager {
                 source: std::io::Error::other("poisoned"),
             })?;
             if ts.get(peer).is_some() {
-                return Err(crate::TrustError::AlreadyPaired);
+                return Err(crate::TrustError::LinkExists);
             }
         }
 
@@ -335,7 +335,7 @@ impl PairingManager {
 
         let id = generate_request_id();
         let now = Instant::now();
-        let req = PairingRequest {
+        let req = LinkRequest {
             id,
             peer: peer.clone(),
             direction: Direction::Inbound,
@@ -353,7 +353,7 @@ impl PairingManager {
     }
 
     /// Set the claimed display name on the outbound request (received from
-    /// the peer's pair_info message).
+    /// the peer's link_info message).
     pub fn set_outbound_name(&mut self, name: &str) {
         if let Some(ref mut req) = self.outbound {
             let peer_id = req.peer.clone();
@@ -485,12 +485,12 @@ impl PairingManager {
         }
     }
 
-    /// Complete the pairing: write the trust record of this side.
+    /// Complete the link: write the trust record of this side.
     ///
     /// Called after a successful pick. The record pins the public key of the
     /// peer and the Device ID that the key derives. The inbound (target) side
     /// also records the control grant.
-    pub fn complete_pairing(
+    pub fn complete_link(
         &mut self,
         request_id: &str,
         direction: Direction,
@@ -527,12 +527,12 @@ impl PairingManager {
             device_id: peer_id.clone(),
             public_key_spki: peer_key,
             display_name: peer_name,
-            paired_at: now,
+            linked_at: now,
             last_seen: now,
             control_grant,
         };
 
-        // Write the trust record to disk first. Set state to Paired only
+        // Write the trust record to disk first. Set state to Linked only
         // on success so the in-memory state does not advance past the disk.
         {
             let mut ts = self.trust_store.lock().map_err(|_| crate::TrustError::Io {
@@ -559,15 +559,15 @@ impl PairingManager {
                     })?
             }
         };
-        req.state = RequestState::Paired;
+        req.state = RequestState::Linked;
 
-        // The pairing is committed. Reset the failure counter as a
-        // courtesy. A reset error must not fail the committed pairing
+        // The link is committed. Reset the failure counter as a
+        // courtesy. A reset error must not fail the committed link
         // or block the reply to the peer.
         if let Ok(mut fc) = self.failure_counter.lock()
             && let Err(e) = fc.reset()
         {
-            tracing::warn!("failure counter reset after pairing: {e}");
+            tracing::warn!("failure counter reset after the link: {e}");
         }
 
         // Move the request to the terminal archive.
@@ -694,7 +694,7 @@ impl PairingManager {
     }
 
     /// Look up a request by ID (either direction).
-    pub fn find(&self, request_id: &str) -> Option<&PairingRequest> {
+    pub fn find(&self, request_id: &str) -> Option<&LinkRequest> {
         if let Some(ref req) = self.outbound
             && req.id_hex() == request_id
         {
@@ -713,9 +713,9 @@ impl PairingManager {
         None
     }
 
-    /// Return the current or most recent request (for `pair status` with
+    /// Return the current or most recent request (for `control status` with
     /// no ID).
-    pub fn current_or_recent(&self) -> Option<&PairingRequest> {
+    pub fn current_or_recent(&self) -> Option<&LinkRequest> {
         // Prefer an active request.
         if let Some(ref req) = self.outbound
             && (req.state == RequestState::Pending || req.state == RequestState::Verifying)
@@ -732,7 +732,7 @@ impl PairingManager {
     }
 
     /// List all inbound pending requests (for `access requests`).
-    pub fn inbound_requests(&self) -> Vec<&PairingRequest> {
+    pub fn inbound_requests(&self) -> Vec<&LinkRequest> {
         let mut result = Vec::new();
         if let Some(ref req) = self.inbound
             && req.state == RequestState::Pending
@@ -762,7 +762,7 @@ impl PairingManager {
     /// Store a finished request in the terminal archive. Clear all
     /// verification material first so the archive never holds
     /// transport secrets, remote static keys, triples, or cards.
-    fn archive(&mut self, finished: Option<PairingRequest>) {
+    fn archive(&mut self, finished: Option<LinkRequest>) {
         if let Some(mut req) = finished {
             req.clear_secrets();
             self.last_terminal = Some(req);
@@ -794,7 +794,7 @@ impl PairingManager {
     fn find_inbound_mut(
         &mut self,
         request_id: &str,
-    ) -> Result<&mut PairingRequest, crate::TrustError> {
+    ) -> Result<&mut LinkRequest, crate::TrustError> {
         // Expire stale first.
         self.expire_stale_inbound();
         match self.inbound {
@@ -808,7 +808,7 @@ impl PairingManager {
     fn find_outbound_mut(
         &mut self,
         request_id: &str,
-    ) -> Result<&mut PairingRequest, crate::TrustError> {
+    ) -> Result<&mut LinkRequest, crate::TrustError> {
         // Expire stale first.
         self.expire_stale_outbound();
         match self.outbound {
@@ -820,9 +820,9 @@ impl PairingManager {
     }
 }
 
-impl std::fmt::Debug for PairingManager {
+impl std::fmt::Debug for LinkManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PairingManager")
+        f.debug_struct("LinkManager")
             .field("local_id", &self.local_id)
             .field("outbound", &self.outbound)
             .field("inbound", &self.inbound)
@@ -884,7 +884,7 @@ mod tests {
     #[test]
     fn outbound_request_lifecycle() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(2);
 
@@ -899,7 +899,7 @@ mod tests {
     #[test]
     fn duplicate_outbound_rejected() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(3);
 
@@ -913,7 +913,7 @@ mod tests {
     #[test]
     fn cancel_clears_slot() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(4);
 
@@ -932,7 +932,7 @@ mod tests {
     #[test]
     fn wrong_pick_clears_secrets_in_terminal() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(10);
 
@@ -966,18 +966,18 @@ mod tests {
         );
     }
 
-    /// A successful pairing must clear all verification material from
+    /// A successful link must clear all verification material from
     /// the archived terminal request. The trust record must exist on
     /// disk.
     #[test]
-    fn complete_pairing_clears_secrets_in_terminal() {
+    fn complete_link_clears_secrets_in_terminal() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(12);
 
         let id = mgr
-            .create_inbound(&peer_id, outcome, "paired-peer")
+            .create_inbound(&peer_id, outcome, "linked-peer")
             .unwrap();
 
         // Allow moves the request to Verifying and sets the cards.
@@ -987,14 +987,14 @@ mod tests {
         let result = mgr.validate_pick(&id, true_index).unwrap();
         assert!(result, "a correct pick must return true");
 
-        // Complete the pairing on the inbound (target) side.
-        mgr.complete_pairing(&id, Direction::Inbound).unwrap();
+        // Complete the link on the inbound (target) side.
+        mgr.complete_link(&id, Direction::Inbound).unwrap();
 
         // The trust record must exist.
         let store = mgr.trust_store().lock().unwrap();
         assert!(
             store.get(&peer_id).is_some(),
-            "trust record must exist after pairing"
+            "trust record must exist after the link"
         );
         drop(store);
 
@@ -1003,25 +1003,25 @@ mod tests {
             .last_terminal
             .as_ref()
             .expect("last_terminal must hold the finished request");
-        assert_eq!(terminal.state, RequestState::Paired);
+        assert_eq!(terminal.state, RequestState::Linked);
         assert!(
             terminal.handshake.is_none(),
-            "handshake must be cleared after pairing"
+            "handshake must be cleared after the link"
         );
         assert!(
             terminal.triple.is_none(),
-            "triple must be cleared after pairing"
+            "triple must be cleared after the link"
         );
         assert!(
             terminal.cards.is_none(),
-            "cards must be cleared after pairing"
+            "cards must be cleared after the link"
         );
     }
 
     #[test]
     fn display_name_sanitized() {
         let (local_id, ts, fc, _tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         let (peer_id, outcome) = make_outcome(5);
 
@@ -1034,12 +1034,12 @@ mod tests {
         assert!(!req.claimed_name.contains('\x1B'));
     }
 
-    /// A completed pairing clears the failure counter on disk. A
+    /// A completed link clears the failure counter on disk. A
     /// reloaded counter observes the cleared state.
     #[test]
     fn cooldown_escalates_and_caps() {
         let (local_id, ts, fc, tmp) = make_test_env();
-        let mut mgr = PairingManager::new(local_id, ts, fc);
+        let mut mgr = LinkManager::new(local_id, ts, fc);
 
         // Record 3 failures to trigger the cooldown.
         {
@@ -1050,7 +1050,7 @@ mod tests {
             assert!(fc.is_in_cooldown(), "3 failures must trigger cooldown");
         }
 
-        // Drive a full pairing to clear the counter.
+        // Drive a full link flow to clear the counter.
         let (peer_id, outcome) = make_outcome(20);
 
         // Reset the cooldown so create_inbound succeeds (the cooldown
@@ -1065,8 +1065,8 @@ mod tests {
         let result = mgr.validate_pick(&id, true_index).unwrap();
         assert!(result);
 
-        // Re-trigger failures before complete_pairing so the reset
-        // inside complete_pairing has work to do.
+        // Re-trigger failures before complete_link so the reset
+        // inside complete_link has work to do.
         {
             let mut fc = mgr.failure_counter().lock().unwrap();
             fc.record_failure().unwrap();
@@ -1075,24 +1075,24 @@ mod tests {
             assert!(fc.is_in_cooldown());
         }
 
-        mgr.complete_pairing(&id, Direction::Inbound).unwrap();
+        mgr.complete_link(&id, Direction::Inbound).unwrap();
 
         // The in-memory counter must be cleared.
         {
             let fc = mgr.failure_counter().lock().unwrap();
-            assert_eq!(fc.consecutive, 0, "complete_pairing must reset failures");
-            assert!(!fc.is_in_cooldown(), "complete_pairing must clear cooldown");
+            assert_eq!(fc.consecutive, 0, "complete_link must reset failures");
+            assert!(!fc.is_in_cooldown(), "complete_link must clear cooldown");
         }
 
         // Reload the counter from disk and verify the cleared state.
         let reloaded = FailureCounter::load(tmp.path().to_path_buf());
         assert_eq!(
             reloaded.consecutive, 0,
-            "persisted failures must be zero after pairing"
+            "persisted failures must be zero after the link"
         );
         assert!(
             !reloaded.is_in_cooldown(),
-            "persisted cooldown must be clear after pairing"
+            "persisted cooldown must be clear after the link"
         );
     }
 }

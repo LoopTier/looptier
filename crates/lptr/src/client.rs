@@ -40,7 +40,7 @@ pub const CLIENT_REPLY_TIMEOUT_SECS: u64 = 90;
 ///
 /// - The overlay path: the 30-second overlay dial
 ///   (`TAILSCALE_DIAL_TIMEOUT_SECS`), the 10-second handshake, the
-///   30-second read of the target `pair_info`, and the 120-second
+///   30-second read of the target `link_info`, and the 120-second
 ///   pending window in which the human on the target runs
 ///   `lptr access allow`. That is 190 seconds.
 /// - The local path: the 3-second browse window, the 3-second TCP
@@ -334,13 +334,13 @@ mod tests {
 
     /// The link stream deadline must stay at or above the sum of the
     /// two service-side windows. A shorter deadline would cut a
-    /// legitimate pairing flow before the service closes it.
+    /// legitimate link flow before the service closes it.
     ///
     /// Falsification: set `PAIR_STREAM_READ_TIMEOUT_SECS` to 120 -> RED.
     #[test]
     fn pair_stream_deadline_covers_the_service_windows() {
-        let windows = lptr_trust::pairing::PENDING_WINDOW_SECS
-            + lptr_trust::pairing::VERIFICATION_WINDOW_SECS;
+        let windows =
+            lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS;
         assert!(
             PAIR_STREAM_READ_TIMEOUT_SECS >= windows,
             "the link stream deadline ({PAIR_STREAM_READ_TIMEOUT_SECS} s) must cover \
@@ -354,7 +354,7 @@ mod tests {
     /// walk budget.
     ///
     /// The overlay path bounds are the overlay dial, the handshake,
-    /// the read of the target `pair_info`, and the pending window. The
+    /// the read of the target `link_info`, and the pending window. The
     /// local path replaces the overlay dial with the browse window plus
     /// the TCP connect timeout. The deadline must cover the longer of
     /// the two. A shorter deadline would blame the service while the
@@ -366,10 +366,10 @@ mod tests {
     #[test]
     fn pair_stream_first_read_deadline_covers_the_whole_flow() {
         // The part that both pair paths share: the handshake, the first
-        // read of the target `pair_info`, and the pending window.
+        // read of the target `link_info`, and the pending window.
         let after_dial = lptr_secure::HANDSHAKE_TIMEOUT_SECS
             + lptr_trust::wire::READ_TIMEOUT_SECS
-            + lptr_trust::pairing::PENDING_WINDOW_SECS;
+            + lptr_trust::link::PENDING_WINDOW_SECS;
         // The overlay path: one bounded dial through the stack.
         let overlay = lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS + after_dial;
         // The local path: one browse window, then one TCP connect.

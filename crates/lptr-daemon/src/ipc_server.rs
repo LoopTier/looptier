@@ -338,12 +338,12 @@ async fn handle_access_allow_flow(
     // Wait for the cards from the wire responder. The wire responder
     // derives the cards via mgr.allow() and sends them here.
     let cards_timeout =
-        tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
+        tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
     let payload = match tokio::time::timeout(cards_timeout, handles.cards_rx).await {
         Ok(Ok(p)) => p,
         Ok(Err(_)) => {
             // The wire task exited before sending cards. Check why:
-            // a PairCancel from the requester is not an error.
+            // a LinkCancel from the requester is not an error.
             if let Ok(outcome) = handles.result_rx.await
                 && outcome.cancelled_by_requester
             {
@@ -386,8 +386,7 @@ async fn handle_access_allow_flow(
     timed_write_msg(writer, &ServerMsg::Update { body }).await?;
 
     // Read the pick from the CLI with a timeout (verification window).
-    let pick_timeout =
-        tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
+    let pick_timeout = tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
     let input: ClientMsg = match tokio::time::timeout(pick_timeout, read_msg(reader)).await {
         Ok(Ok(msg)) => msg,
         Ok(Err(_)) | Err(_) => {
@@ -440,7 +439,7 @@ async fn handle_access_allow_flow(
 
     // Wait for the result from the wire responder.
     let result_timeout =
-        tokio::time::Duration::from_secs(lptr_trust::pairing::VERIFICATION_WINDOW_SECS);
+        tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
     let wire_outcome = match tokio::time::timeout(result_timeout, handles.result_rx).await {
         Ok(Ok(o)) => o,
         _ => crate::ResponderOutcome {
@@ -456,7 +455,7 @@ async fn handle_access_allow_flow(
         return send_cancelled_final(writer, &ip.id).await;
     }
 
-    // Look up the peer short ID from the pairing manager so the CLI
+    // Look up the peer short ID from the link manager so the CLI
     // prints "paired with <peer>" instead of the request ID.
     let peer_short_id = daemon
         .pairing_manager()
@@ -523,7 +522,7 @@ where
 /// yet), this function does nothing. It never uses `current_or_recent`
 /// so it cannot hit an unrelated inbound request.
 fn cancel_on_disconnect(
-    mgr: &Arc<std::sync::Mutex<lptr_trust::pairing::PairingManager>>,
+    mgr: &Arc<std::sync::Mutex<lptr_trust::link::LinkManager>>,
     id: Option<&str>,
 ) {
     if let Some(id) = id
@@ -535,7 +534,7 @@ fn cancel_on_disconnect(
 
 /// Handle the `pair_request` command.
 ///
-/// The service drives the full outbound pairing flow:
+/// The service drives the full outbound link flow:
 ///
 /// 1. Resolve the target from discovery (blocking browse on a thread).
 /// 2. Connect to the target over TCP (with a timeout).
@@ -746,7 +745,7 @@ async fn handle_pair_request_flow(
         // ceremony authenticates this identity.
         let target_id = outcome.peer_device_id().clone();
 
-        // Run the initiator pairing flow over the overlay stream.
+        // Run the initiator link flow over the overlay stream.
         let local_name = daemon.identity().display_name().to_string();
         let mgr = Arc::clone(daemon.pairing_manager());
 
@@ -793,7 +792,7 @@ async fn handle_pair_request_flow(
                                 id: req_id,
                                 phase: "verifying".to_string(),
                                 triple: Some(triple.to_vec()),
-                                remaining_secs: lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
                                 peer_short_id: Some(target_id.short()),
                             };
                             if let Ok(body) = encode_body(&update) {
@@ -841,7 +840,7 @@ async fn handle_pair_request_flow(
         // Clone the needed data out of the lock, then run the I/O on
         // a blocking thread.
         if let Ok(ref r) = initiator_result
-            && r.paired
+            && r.linked
         {
             let hint_data = daemon.network_registry().lock().ok().map(|reg| {
                 let data_dir = reg.data_dir().to_path_buf();
@@ -878,8 +877,8 @@ async fn handle_pair_request_flow(
                 let pr = PairRequestResult {
                     id: result.request_id.clone(),
                     peer_short_id: target_id.short(),
-                    paired: result.paired,
-                    state: if result.paired {
+                    paired: result.linked,
+                    state: if result.linked {
                         "paired".to_string()
                     } else if result.cancelled {
                         "cancelled".to_string()
@@ -1053,7 +1052,7 @@ async fn handle_pair_request_flow(
             }
         };
 
-    // Run the initiator pairing flow. Use an mpsc channel so the triple
+    // Run the initiator link flow. Use an mpsc channel so the triple
     // update can be delivered to the IPC client while the flow is still
     // running (the old oneshot + try_recv delivered it only after the
     // flow completed, defeating the live emoji comparison).
@@ -1071,7 +1070,7 @@ async fn handle_pair_request_flow(
     let id_holder = Arc::clone(&outbound_request_id);
 
     // Cancel channel: `pair cancel` over IPC sends on this channel
-    // so the flow sends PairCancel on the wire.
+    // so the flow sends LinkCancel on the wire.
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
     let cancel_reg = Arc::clone(daemon.outbound_cancel_registry());
 
@@ -1126,7 +1125,7 @@ async fn handle_pair_request_flow(
                             id: req_id,
                             phase: "verifying".to_string(),
                             triple: Some(triple.to_vec()),
-                            remaining_secs: lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                            remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
                             peer_short_id: None,
                         };
                         if let Ok(body) = encode_body(&update) {
@@ -1183,8 +1182,8 @@ async fn handle_pair_request_flow(
             let pr = PairRequestResult {
                 id: result.request_id.clone(),
                 peer_short_id: target_id.short(),
-                paired: result.paired,
-                state: if result.paired {
+                paired: result.linked,
+                state: if result.linked {
                     "paired".to_string()
                 } else if result.cancelled {
                     "cancelled".to_string()
@@ -1439,7 +1438,7 @@ mod tests {
     }
 
     /// A client disconnect during the pair-request flow must not
-    /// cancel an unrelated inbound pairing request.
+    /// cancel an unrelated inbound link request.
     ///
     /// Calls the production `cancel_on_disconnect` function with
     /// `id = None` (no outbound registered). The inbound must survive.

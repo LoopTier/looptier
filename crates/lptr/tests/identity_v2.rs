@@ -12,7 +12,7 @@ mod common;
 
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_one};
-use common::pairing::{Pick, drive_pairing, self_device_id};
+use common::link::{Pick, drive_pairing, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceSigner, SoftwareSigner};
@@ -127,7 +127,7 @@ fn plant_v1_trust(data_dir: &Path) {
             "device_id": device_id,
             "public_key": BASE64.encode(&peer_key),
             "display_name": "retired-peer",
-            "paired_at": 1000,
+            "linked_at": 1000,
             "last_seen": 1000
         }]
     });

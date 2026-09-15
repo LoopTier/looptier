@@ -160,7 +160,7 @@ enum PointAction {
 
 #[derive(Subcommand)]
 enum PairAction {
-    /// Send a pairing request to a target Point.
+    /// Send a link request to a target Point.
     ///
     /// On the overlay path (`--network`), the positional argument is the
     /// overlay peer address or hostname to dial.
@@ -172,12 +172,12 @@ enum PairAction {
         #[arg(long)]
         network: Option<String>,
     },
-    /// Show the status of a pairing request.
+    /// Show the status of a link request.
     Status {
         /// The request ID (8 hex characters). Omit for the current request.
         id: Option<String>,
     },
-    /// Cancel a pending pairing request.
+    /// Cancel a pending link request.
     Cancel {
         /// The request ID (8 hex characters).
         id: String,
@@ -186,14 +186,14 @@ enum PairAction {
 
 #[derive(Subcommand)]
 enum AccessAction {
-    /// List inbound pairing requests.
+    /// List inbound link requests.
     Requests,
-    /// Allow a pairing request and start verification.
+    /// Allow a link request and start verification.
     Allow {
         /// The request ID (8 hex characters).
         id: String,
     },
-    /// Deny a pairing request.
+    /// Deny a link request.
     Deny {
         /// The request ID (8 hex characters).
         id: String,
@@ -602,7 +602,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
     // The listener policy: the trust store answers for a linked peer, and
     // the link gate answers for an unknown key.
-    let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustPairingGate::new(
+    let gate: Arc<dyn lptr_secure::LinkGate> = Arc::new(lptr_daemon::TrustLinkGate::new(
         Arc::clone(daemon.pairing_manager()),
     ));
     let trust_lookup: Arc<dyn lptr_secure::TrustLookup> = Arc::new(
@@ -745,8 +745,8 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         // inside run_responder are the primary
                                         // guards.
                                         let safety_dur = tokio::time::Duration::from_secs(
-                                            lptr_trust::pairing::PENDING_WINDOW_SECS
-                                            + lptr_trust::pairing::VERIFICATION_WINDOW_SECS
+                                            lptr_trust::link::PENDING_WINDOW_SECS
+                                            + lptr_trust::link::VERIFICATION_WINDOW_SECS
                                             + 30,
                                         );
 
@@ -799,7 +799,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                                         .map(|c| c.to_vec())
                                                         .collect(),
                                                     remaining_secs:
-                                                        lptr_trust::pairing::VERIFICATION_WINDOW_SECS,
+                                                        lptr_trust::link::VERIFICATION_WINDOW_SECS,
                                                 };
                                                 if cards_tx.send(payload).is_err() {
                                                     return None;
@@ -829,7 +829,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         if let Some(ref id) = registered_id {
                                             let outcome = match &resp {
                                                 Ok(Ok(r)) => lptr_daemon::ResponderOutcome {
-                                                    paired: r.paired,
+                                                    paired: r.linked,
                                                     cancelled_by_requester: r.cancelled_by_requester,
                                                 },
                                                 _ => lptr_daemon::ResponderOutcome {
@@ -1069,7 +1069,7 @@ fn cmd_pair_request_ipc(
     })
 }
 
-/// `lptr access allow <id>`: allow a pairing request with the card/pick
+/// `lptr access allow <id>`: allow a link request with the card/pick
 /// exchange over IPC.
 fn cmd_access_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;

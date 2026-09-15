@@ -1,11 +1,11 @@
-//! Simulation tests for the pairing flow over real TLS 1.3 handshakes and
+//! Simulation tests for the link flow over real TLS 1.3 handshakes and
 //! CBOR messages on the link stream.
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
     ClientPolicy, DialKind, HandshakeOutcome, LinkGate, SessionMode, TrustLookup, TrustState,
 };
-use lptr_trust::pairing::PairingManager;
+use lptr_trust::link::LinkManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire;
 use lptr_trust::wire::ResponderDecision;
@@ -43,7 +43,7 @@ impl LinkGate for TestGate {
     }
 }
 
-/// One device of a pairing test.
+/// One device of a link test.
 struct Device {
     /// The signer that holds the private key.
     signer: Arc<SoftwareSigner>,
@@ -69,7 +69,7 @@ fn make_device() -> Device {
 }
 
 /// The two ends of one link handshake.
-type PairingLink = (
+type LinkedStreams = (
     client::TlsStream<tokio::io::DuplexStream>,
     server::TlsStream<tokio::io::DuplexStream>,
     HandshakeOutcome,
@@ -78,9 +78,9 @@ type PairingLink = (
 
 /// Run one link-only handshake between two devices.
 ///
-/// The requester dials with the learn policy, because a pairing starts
+/// The requester dials with the learn policy, because a link starts
 /// before the trust store knows the key. The target opens its link gate.
-async fn link_pair_of_stores(requester: &Device, target: &Device) -> PairingLink {
+async fn link_pair_of_stores(requester: &Device, target: &Device) -> LinkedStreams {
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
 
     let signer = target.signer();
@@ -105,16 +105,16 @@ async fn link_pair_of_stores(requester: &Device, target: &Device) -> PairingLink
     (dial_stream, listen_stream, dial_outcome, listen_outcome)
 }
 
-/// Set up a pairing manager with a fresh temp directory.
+/// Set up a link manager with a fresh temp directory.
 fn make_manager(
     device_id: &DeviceId,
-) -> (Arc<Mutex<PairingManager>>, Arc<Mutex<TrustStore>>, TempDir) {
+) -> (Arc<Mutex<LinkManager>>, Arc<Mutex<TrustStore>>, TempDir) {
     let tmp = TempDir::new().unwrap();
     let ts = Arc::new(Mutex::new(
         TrustStore::load(tmp.path().to_path_buf()).unwrap(),
     ));
     let fc = Arc::new(Mutex::new(FailureCounter::load(tmp.path().to_path_buf())));
-    let mgr = Arc::new(Mutex::new(PairingManager::new(
+    let mgr = Arc::new(Mutex::new(LinkManager::new(
         device_id.clone(),
         Arc::clone(&ts),
         Arc::clone(&fc),
@@ -122,10 +122,10 @@ fn make_manager(
     (mgr, ts, tmp)
 }
 
-/// The full happy-path pairing: the handshake, the pair_info exchange,
+/// The full happy-path link flow: the handshake, the link_info exchange,
 /// the correct pick, and both trust stores written.
 #[tokio::test]
-async fn happy_path_pairing() {
+async fn happy_path_link() {
     let device_a = make_device();
     let id_a = device_a.id.clone();
     let device_b = make_device();
@@ -134,7 +134,7 @@ async fn happy_path_pairing() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     // Both ends of one handshake export the same SAS material.
@@ -146,7 +146,7 @@ async fn happy_path_pairing() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             &name_a,
@@ -163,7 +163,7 @@ async fn happy_path_pairing() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             &name_b,
             &mgr_b2,
@@ -180,9 +180,9 @@ async fn happy_path_pairing() {
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
 
-    // Both ends report a successful pairing.
-    assert!(init_result.paired, "initiator must report paired");
-    assert!(resp_result.paired, "responder must report paired");
+    // Both ends report a successful link.
+    assert!(init_result.linked, "initiator must report linked");
+    assert!(resp_result.linked, "responder must report linked");
 
     // The derived triple must be set on the requester side.
     assert!(
@@ -244,7 +244,7 @@ async fn wrong_pick_aborts() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -252,7 +252,7 @@ async fn wrong_pick_aborts() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -268,7 +268,7 @@ async fn wrong_pick_aborts() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -285,9 +285,9 @@ async fn wrong_pick_aborts() {
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
 
-    // Neither end paired.
-    assert!(!init_result.paired, "initiator must not be paired");
-    assert!(!resp_result.paired, "responder must not be paired");
+    // Neither end linked.
+    assert!(!init_result.linked, "initiator must not be linked");
+    assert!(!resp_result.linked, "responder must not be linked");
 
     // No trust records.
     {
@@ -328,7 +328,7 @@ async fn deny_aborts() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -336,7 +336,7 @@ async fn deny_aborts() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -352,7 +352,7 @@ async fn deny_aborts() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -366,8 +366,8 @@ async fn deny_aborts() {
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
 
-    assert!(!init_result.paired, "initiator must not be paired on deny");
-    assert!(!resp_result.paired, "responder must not be paired on deny");
+    assert!(!init_result.linked, "initiator must not be linked on deny");
+    assert!(!resp_result.linked, "responder must not be linked on deny");
 
     {
         let ts = ts_a.lock().unwrap();
@@ -390,8 +390,8 @@ async fn remove_blocks_known_keys() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    // First, pair the two devices.
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    // First, link the two devices.
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -400,7 +400,7 @@ async fn remove_blocks_known_keys() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -413,7 +413,7 @@ async fn remove_blocks_known_keys() {
     });
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -426,8 +426,8 @@ async fn remove_blocks_known_keys() {
 
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
-    assert!(init_result.paired);
-    assert!(resp_result.paired);
+    assert!(init_result.linked);
+    assert!(resp_result.linked);
 
     // Verify the peer is known.
     {
@@ -472,7 +472,7 @@ async fn inbound_without_ipc_denies() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -481,7 +481,7 @@ async fn inbound_without_ipc_denies() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -497,7 +497,7 @@ async fn inbound_without_ipc_denies() {
     // path where no IPC signal arrives.
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -511,9 +511,9 @@ async fn inbound_without_ipc_denies() {
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
 
-    // Neither end paired.
-    assert!(!init_result.paired, "initiator must not be paired");
-    assert!(!resp_result.paired, "responder must not be paired");
+    // Neither end linked.
+    assert!(!init_result.linked, "initiator must not be linked");
+    assert!(!resp_result.linked, "responder must not be linked");
 
     // No trust records.
     {
@@ -526,10 +526,10 @@ async fn inbound_without_ipc_denies() {
     }
 }
 
-/// A request to an already-paired target returns an error before any
+/// A request to an already-linked target returns an error before any
 /// connection attempt.
 #[tokio::test]
-async fn request_to_paired_target_stops() {
+async fn request_to_linked_target_stops() {
     let device_a = make_device();
     let id_a = device_a.id.clone();
     let device_b = make_device();
@@ -538,8 +538,8 @@ async fn request_to_paired_target_stops() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    // First, pair the two devices.
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    // First, link the two devices.
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -548,7 +548,7 @@ async fn request_to_paired_target_stops() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -561,7 +561,7 @@ async fn request_to_paired_target_stops() {
     });
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -575,8 +575,8 @@ async fn request_to_paired_target_stops() {
     initiator.await.unwrap().unwrap();
     responder.await.unwrap().unwrap();
 
-    // The target is now paired. A second outbound request must fail.
-    let (_pair_a2, _pair_b2, second_outcome, _second_listen_outcome) =
+    // The target is now linked. A second outbound request must fail.
+    let (_stream_a2, _stream_b2, second_outcome, _second_listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     // Try to create a second outbound request to the same peer.
@@ -586,14 +586,14 @@ async fn request_to_paired_target_stops() {
     };
 
     assert!(
-        matches!(result, Err(lptr_trust::TrustError::AlreadyPaired)),
-        "request to a paired target must return AlreadyPaired, got: {result:?}"
+        matches!(result, Err(lptr_trust::TrustError::LinkExists)),
+        "request to a linked target must return LinkExists, got: {result:?}"
     );
 }
 
 /// The link gate closes while a cooldown runs.
 #[tokio::test]
-async fn cooldown_blocks_the_pairing_gate() {
+async fn cooldown_blocks_the_link_gate() {
     let device_a = make_device();
     let id_a = device_a.id.clone();
 
@@ -609,7 +609,7 @@ async fn cooldown_blocks_the_pairing_gate() {
     }
 
     // The link gate must close.
-    let gate = lptr_trust::TrustPairingGate::new(Arc::clone(&mgr_a));
+    let gate = lptr_trust::TrustLinkGate::new(Arc::clone(&mgr_a));
     assert!(
         !gate.may_link_now(),
         "the link gate must close during a cooldown"
@@ -635,7 +635,7 @@ async fn verify_timeout_aborts() {
         mgr.set_verification_window(std::time::Duration::from_secs(0));
     }
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -643,7 +643,7 @@ async fn verify_timeout_aborts() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -659,7 +659,7 @@ async fn verify_timeout_aborts() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -684,7 +684,7 @@ async fn verify_timeout_aborts() {
             .expect("target must have an archived request");
         assert_eq!(
             recent.state,
-            lptr_trust::pairing::RequestState::Expired,
+            lptr_trust::link::RequestState::Expired,
             "archived request must be Expired, not Failed"
         );
     }
@@ -809,7 +809,7 @@ async fn one_pending_per_direction() {
 /// Run the tie-break logic for two fresh devices.
 ///
 /// The device with the smaller ID must keep its outbound and reject
-/// the inbound. The surviving flow must complete to Paired.
+/// the inbound. The surviving flow must complete to Linked.
 async fn run_tiebreak_case() {
     let device_a = make_device();
     let id_a = device_a.id.clone();
@@ -881,7 +881,7 @@ async fn run_tiebreak_case() {
         let (_triple, _cards, true_index) = mgr.allow(&resp_id_hex).unwrap();
         let correct = mgr.validate_pick(&resp_id_hex, true_index).unwrap();
         assert!(correct);
-        mgr.complete_pairing(&resp_id_hex, lptr_trust::pairing::Direction::Inbound)
+        mgr.complete_link(&resp_id_hex, lptr_trust::link::Direction::Inbound)
             .unwrap();
     }
 
@@ -898,7 +898,7 @@ async fn run_tiebreak_case() {
     {
         let mut mgr = init_mgr.lock().unwrap();
         let _triple = mgr.start_verification(&init_id_hex).unwrap();
-        mgr.complete_pairing(&init_id_hex, lptr_trust::pairing::Direction::Outbound)
+        mgr.complete_link(&init_id_hex, lptr_trust::link::Direction::Outbound)
             .unwrap();
     }
 
@@ -915,7 +915,7 @@ async fn run_tiebreak_case() {
 
 /// Both ends request each other. The tie-break keeps the flow whose
 /// requester has the smaller Device ID. Runs both symmetric branches
-/// with different seed pairs.
+/// with different seed values.
 #[tokio::test]
 async fn mutual_requests_tiebreak() {
     // Pass 1: seeds where A has the smaller Device ID.
@@ -993,7 +993,7 @@ async fn spoofed_target_id_aborts() {
     }
 }
 
-/// A happy-path pairing with a malicious display name stores a
+/// A happy-path link flow with a malicious display name stores a
 /// sanitized name within the allowed length.
 #[tokio::test]
 async fn malicious_name_sanitized_in_store() {
@@ -1005,7 +1005,7 @@ async fn malicious_name_sanitized_in_store() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     // Build a malicious name: ANSI escapes, control characters, and
@@ -1018,7 +1018,7 @@ async fn malicious_name_sanitized_in_store() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             &name_a,
@@ -1034,7 +1034,7 @@ async fn malicious_name_sanitized_in_store() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1047,8 +1047,8 @@ async fn malicious_name_sanitized_in_store() {
 
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
-    assert!(init_result.paired);
-    assert!(resp_result.paired);
+    assert!(init_result.linked);
+    assert!(resp_result.linked);
 
     // Check the name stored in the initiator's trust record for peer B.
     // Peer B sent a clean name, so it must pass.
@@ -1085,11 +1085,11 @@ async fn malicious_name_sanitized_in_store() {
 // ---------------------------------------------------------------------------
 
 /// An external decision (Allow) that arrives after a short delay proceeds
-/// to verification and completes the pairing.
+/// to verification and completes the link.
 ///
 /// Falsification: make the decision future resolve to Deny immediately
 /// instead of Allow after the delay -> the allow-path assertion
-/// (`resp_result.paired`) goes RED.
+/// (`resp_result.linked`) goes RED.
 #[tokio::test]
 async fn external_decision_allow_after_delay() {
     let device_a = make_device();
@@ -1100,7 +1100,7 @@ async fn external_decision_allow_after_delay() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1108,7 +1108,7 @@ async fn external_decision_allow_after_delay() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1129,7 +1129,7 @@ async fn external_decision_allow_after_delay() {
             ResponderDecision::Allow
         };
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1144,12 +1144,12 @@ async fn external_decision_allow_after_delay() {
     let resp_result = responder.await.unwrap().unwrap();
 
     assert!(
-        init_result.paired,
-        "initiator must be paired after delayed allow"
+        init_result.linked,
+        "initiator must be linked after delayed allow"
     );
     assert!(
-        resp_result.paired,
-        "responder must be paired after delayed allow"
+        resp_result.linked,
+        "responder must be linked after delayed allow"
     );
 
     {
@@ -1168,9 +1168,9 @@ async fn external_decision_allow_after_delay() {
     }
 }
 
-/// An external Deny decision sends PairDeny and leaves no trust record.
+/// An external Deny decision sends LinkDeny and leaves no trust record.
 ///
-/// Falsification: change the decision future to Allow -> the not-paired
+/// Falsification: change the decision future to Allow -> the not-linked
 /// assertion goes RED (the pick callback returns the correct card).
 #[tokio::test]
 async fn external_decision_deny() {
@@ -1182,7 +1182,7 @@ async fn external_decision_deny() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1190,7 +1190,7 @@ async fn external_decision_deny() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1206,7 +1206,7 @@ async fn external_decision_deny() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1220,8 +1220,8 @@ async fn external_decision_deny() {
     let init_result = initiator.await.unwrap().unwrap();
     let resp_result = responder.await.unwrap().unwrap();
 
-    assert!(!init_result.paired, "initiator must not be paired on deny");
-    assert!(!resp_result.paired, "responder must not be paired on deny");
+    assert!(!init_result.linked, "initiator must not be linked on deny");
+    assert!(!resp_result.linked, "responder must not be linked on deny");
 
     {
         let ts = ts_a.lock().unwrap();
@@ -1234,10 +1234,10 @@ async fn external_decision_deny() {
 }
 
 /// A decision that never arrives causes a pending-window timeout.
-/// The responder sends PairDeny and no trust record appears.
+/// The responder sends LinkDeny and no trust record appears.
 ///
 /// Falsification: make the decision resolve immediately with Allow
-/// instead of hanging -> the not-paired assertion goes RED (the
+/// instead of hanging -> the not-linked assertion goes RED (the
 /// pick callback returns the correct card).
 #[tokio::test(start_paused = true)]
 async fn external_decision_timeout() {
@@ -1249,7 +1249,7 @@ async fn external_decision_timeout() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1257,7 +1257,7 @@ async fn external_decision_timeout() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1278,7 +1278,7 @@ async fn external_decision_timeout() {
     // advance together.
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1293,10 +1293,10 @@ async fn external_decision_timeout() {
     tokio::task::yield_now().await;
 
     // Advance past the pending window. The responder fires first
-    // (its remaining window <= PENDING_WINDOW_SECS), sends PairDeny,
+    // (its remaining window <= PENDING_WINDOW_SECS), sends LinkDeny,
     // and the initiator receives it within its own read timeout.
     tokio::time::advance(std::time::Duration::from_secs(
-        lptr_trust::pairing::PENDING_WINDOW_SECS + 1,
+        lptr_trust::link::PENDING_WINDOW_SECS + 1,
     ))
     .await;
 
@@ -1304,12 +1304,12 @@ async fn external_decision_timeout() {
     let resp_result = responder.await.unwrap().unwrap();
 
     assert!(
-        !init_result.paired,
-        "initiator must not be paired on timeout"
+        !init_result.linked,
+        "initiator must not be linked on timeout"
     );
     assert!(
-        !resp_result.paired,
-        "responder must not be paired on timeout"
+        !resp_result.linked,
+        "responder must not be linked on timeout"
     );
 
     {
@@ -1343,45 +1343,45 @@ async fn responder_detects_requester_abort() {
     let (_mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
-    // The initiator sends pair_info and then drops the stream (abort).
+    // The initiator sends link_info and then drops the stream (abort).
     let initiator = tokio::spawn(async move {
         let peer_id = dial_outcome.peer_device_id().clone();
         let mut session = lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
-        let pairing_stream_id = session.mux_mut().open_stream().unwrap();
+        let link_stream_id = session.mux_mut().open_stream().unwrap();
         let open_frame = session
             .mux()
-            .build_open_stream(pairing_stream_id, "link")
+            .build_open_stream(link_stream_id, "link")
             .unwrap();
         // Send the open frame.
-        lptr_secure::session::write_frame(&mut pair_a, &open_frame)
+        lptr_secure::session::write_frame(&mut stream_a, &open_frame)
             .await
             .unwrap();
 
-        // Send pair_info.
-        let msg = wire::encode_msg(&lptr_trust::wire::PairingMsg::PairInfo {
+        // Send link_info.
+        let msg = wire::encode_msg(&lptr_trust::wire::LinkMsg::LinkInfo {
             display_name: "Device A".to_string(),
         })
         .unwrap();
         let data_frame = session
             .mux()
-            .build_data_frame(pairing_stream_id, &msg)
+            .build_data_frame(link_stream_id, &msg)
             .unwrap();
-        lptr_secure::session::write_frame(&mut pair_a, &data_frame)
+        lptr_secure::session::write_frame(&mut stream_a, &data_frame)
             .await
             .unwrap();
 
         // Wait a moment then drop the stream (simulating abort).
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        drop(pair_a);
+        drop(stream_a);
     });
 
     let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1410,7 +1410,7 @@ async fn responder_detects_requester_abort() {
         .unwrap();
 
     match resp_result {
-        Ok(r) => assert!(!r.paired, "responder must not be paired after abort"),
+        Ok(r) => assert!(!r.linked, "responder must not be linked after abort"),
         Err(_) => { /* An error is also acceptable: the stream broke. */ }
     }
 }
@@ -1420,7 +1420,7 @@ async fn responder_detects_requester_abort() {
 /// timeout caps the total wait.
 ///
 /// Falsification: remove the outer tokio::time::timeout around the
-/// recv_pairing_msg_timed call -> the test times out (RED).
+/// recv_link_msg_timed call -> the test times out (RED).
 #[tokio::test(start_paused = true)]
 async fn initiator_silent_peer_overall_bound() {
     let device_a = make_device();
@@ -1431,7 +1431,7 @@ async fn initiator_silent_peer_overall_bound() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1440,7 +1440,7 @@ async fn initiator_silent_peer_overall_bound() {
     // The initiator runs the normal flow.
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1452,13 +1452,13 @@ async fn initiator_silent_peer_overall_bound() {
         .await
     });
 
-    // The responder sends pair_info, creates the inbound request,
+    // The responder sends link_info, creates the inbound request,
     // then sits in a loop that NEVER sends verify_start. The
     // decision future never resolves.
     let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1473,18 +1473,18 @@ async fn initiator_silent_peer_overall_bound() {
 
     // Advance past the pending window.
     tokio::time::advance(std::time::Duration::from_secs(
-        lptr_trust::pairing::PENDING_WINDOW_SECS + 5,
+        lptr_trust::link::PENDING_WINDOW_SECS + 5,
     ))
     .await;
 
     let init_result = initiator.await.unwrap();
     // The responder also fires (its decision timeout, which triggers
-    // PairDeny and the initiator reads it or times out).
+    // LinkDeny and the initiator reads it or times out).
     let _ = responder.await;
 
-    // The initiator must have exited with an error or with paired=false.
+    // The initiator must have exited with an error or with linked=false.
     match init_result {
-        Ok(r) => assert!(!r.paired, "initiator must not be paired on timeout"),
+        Ok(r) => assert!(!r.linked, "initiator must not be linked on timeout"),
         Err(_) => { /* timeout error is acceptable */ }
     }
 }
@@ -1509,7 +1509,7 @@ async fn verify_start_before_decide_callback() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1523,7 +1523,7 @@ async fn verify_start_before_decide_callback() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1545,7 +1545,7 @@ async fn verify_start_before_decide_callback() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1578,8 +1578,8 @@ async fn verify_start_before_decide_callback() {
          verify_start was sent after the decide callback",
     );
 
-    assert!(init_result.paired, "initiator must be paired");
-    assert!(resp_result.paired, "responder must be paired");
+    assert!(init_result.linked, "initiator must be linked");
+    assert!(resp_result.linked, "responder must be linked");
     assert!(
         init_result.triple.is_some(),
         "initiator must have the triple"
@@ -1601,7 +1601,7 @@ async fn initiator_timeout_cleans_outbound_slot() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1613,7 +1613,7 @@ async fn initiator_timeout_cleans_outbound_slot() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1629,13 +1629,13 @@ async fn initiator_timeout_cleans_outbound_slot() {
         .await
     });
 
-    // The responder exchanges pair_info then never sends verify_start.
+    // The responder exchanges link_info then never sends verify_start.
     // It also never sends decision. The initiator waits for the
     // pending window and then times out.
     let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1650,16 +1650,16 @@ async fn initiator_timeout_cleans_outbound_slot() {
 
     // Advance past the pending window.
     tokio::time::advance(std::time::Duration::from_secs(
-        lptr_trust::pairing::PENDING_WINDOW_SECS + 5,
+        lptr_trust::link::PENDING_WINDOW_SECS + 5,
     ))
     .await;
 
     let init_result = initiator.await.unwrap();
     let _ = responder.await;
 
-    // The initiator must have errored or returned not-paired.
+    // The initiator must have errored or returned not-linked.
     match init_result {
-        Ok(r) => assert!(!r.paired, "must not be paired on timeout"),
+        Ok(r) => assert!(!r.linked, "must not be linked on timeout"),
         Err(_) => { /* timeout error is acceptable */ }
     }
 
@@ -1760,11 +1760,11 @@ fn deny_verifying_request_returns_wrong_state() {
     }
 }
 
-/// The initiator's user cancel during the pending window sends PairCancel
+/// The initiator's user cancel during the pending window sends LinkCancel
 /// on the wire. The responder receives it and ends the request as
 /// cancelled, not as a protocol error.
 ///
-/// Falsification: drop the PairCancel handling in the responder's
+/// Falsification: drop the LinkCancel handling in the responder's
 /// peer-read arm -> the responder treats the DATA frame as a protocol
 /// error -> RED.
 #[tokio::test]
@@ -1777,7 +1777,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1788,7 +1788,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1803,7 +1803,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
     let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1816,7 +1816,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
         .await
     });
 
-    // Let the pair_info exchange complete, then cancel.
+    // Let the link_info exchange complete, then cancel.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let _ = cancel_tx.send(());
 
@@ -1835,27 +1835,27 @@ async fn initiator_cancel_during_pending_reaches_responder() {
         .unwrap();
 
     assert!(
-        !init_result.paired,
-        "initiator must not be paired after cancel"
+        !init_result.linked,
+        "initiator must not be linked after cancel"
     );
 
     // The responder must complete without a protocol error. It may
-    // return Ok(not paired) or an IO error (stream closed), but NOT
+    // return Ok(not linked) or an IO error (stream closed), but NOT
     // a protocol-error TrustError.
     match resp_result {
-        Ok(r) => assert!(!r.paired, "responder must not be paired after cancel"),
+        Ok(r) => assert!(!r.linked, "responder must not be linked after cancel"),
         Err(e) => {
             let msg = e.to_string();
             assert!(
                 !msg.contains("protocol error"),
-                "responder must not report a protocol error on PairCancel; got: {msg}"
+                "responder must not report a protocol error on LinkCancel; got: {msg}"
             );
         }
     }
 }
 
 /// Cancel during the verification window (after verify_start) must
-/// send PairCancel, abort the responder's decide callback, and leave
+/// send LinkCancel, abort the responder's decide callback, and leave
 /// no trust record on either side.
 ///
 /// Falsification: drop the verification-wait cancel arm -> the cancel
@@ -1870,7 +1870,7 @@ async fn cancel_during_verification_no_trust() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -1885,7 +1885,7 @@ async fn cancel_during_verification_no_trust() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -1911,7 +1911,7 @@ async fn cancel_during_verification_no_trust() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -1939,13 +1939,13 @@ async fn cancel_during_verification_no_trust() {
         .expect("responder must not hang")
         .unwrap();
 
-    // The initiator must be cancelled, not paired.
-    assert!(!init_result.paired, "initiator must not be paired");
+    // The initiator must be cancelled, not linked.
+    assert!(!init_result.linked, "initiator must not be linked");
     assert!(init_result.cancelled, "initiator must report cancelled");
 
-    // The responder must not be paired either.
+    // The responder must not be linked either.
     match resp_result {
-        Ok(r) => assert!(!r.paired, "responder must not be paired"),
+        Ok(r) => assert!(!r.linked, "responder must not be linked"),
         Err(_) => { /* IO error from stream close is acceptable */ }
     }
 
@@ -2057,15 +2057,15 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for ChunkedStream<S
 /// is exercised deterministically.
 ///
 /// The two-phase completion protocol guarantees: the target writes
-/// trust ONLY after receiving PairAck. When the cancel wins the race,
-/// the initiator sends PairCancel instead of PairAck, so the target
+/// trust ONLY after receiving LinkAck. When the cancel wins the race,
+/// the initiator sends LinkCancel instead of LinkAck, so the target
 /// never writes trust. If exactly one side has a record, it must be
 /// the REQUESTER (the safe direction), never the TARGET.
 ///
-/// Falsification: move `complete_pairing` on the responder back
-/// before the PairAck wait. The target writes trust before the ack
-/// and a cancel that arrives between verify_result and pair_ack
-/// leaves the target paired and the requester empty. The assertion
+/// Falsification: move `complete_link` on the responder back
+/// before the LinkAck wait. The target writes trust before the ack
+/// and a cancel that arrives between verify_result and link_ack
+/// leaves the target linked and the requester empty. The assertion
 /// fails:
 /// "iteration N: target has trust without requester (a_empty=true,
 /// b_empty=false)".
@@ -2080,7 +2080,7 @@ async fn cancel_race_50_iterations_never_asymmetric() {
         let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
         let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-        let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
+        let (mut stream_a, stream_b, dial_outcome, listen_outcome) =
             link_pair_of_stores(&device_a, &device_b).await;
         let mgr_a2 = Arc::clone(&mgr_a);
         let id_b2 = id_b.clone();
@@ -2094,7 +2094,7 @@ async fn cancel_race_50_iterations_never_asymmetric() {
 
         let initiator = tokio::spawn(async move {
             wire::run_initiator(
-                &mut pair_a,
+                &mut stream_a,
                 dial_outcome,
                 &id_b2,
                 "Device A",
@@ -2123,7 +2123,7 @@ async fn cancel_race_50_iterations_never_asymmetric() {
 
         let pick_delay_ms = 30 + (iteration % 5) * 8;
         let chunk_size = (iteration % 3) as usize + 1;
-        let mut chunked_b = ChunkedStream::new(pair_b, chunk_size);
+        let mut chunked_b = ChunkedStream::new(stream_b, chunk_size);
 
         let responder = tokio::spawn(async move {
             wire::run_responder(
@@ -2167,23 +2167,23 @@ async fn cancel_race_50_iterations_never_asymmetric() {
 
         if a_empty && b_empty {
             match init_result {
-                Ok(r) => assert!(!r.paired, "iteration {iteration}: must not be paired"),
+                Ok(r) => assert!(!r.linked, "iteration {iteration}: must not be linked"),
                 Err(_) => { /* error is acceptable */ }
             }
         }
     }
 }
 
-/// When the initiator's PairAck is lost on the wire (the
+/// When the initiator's LinkAck is lost on the wire (the
 /// DropWritesAfter wrapper silently discards it), the requester is
-/// paired and the target is not. This is the safe direction: the
+/// linked and the target is not. This is the safe direction: the
 /// target never wrote a ControlGrant.
 ///
-/// Falsification: let the responder call `complete_pairing` before
-/// waiting for PairAck. The target writes trust even without an ack.
-/// The assertion "target must not be paired (no ack received)" fails.
+/// Falsification: let the responder call `complete_link` before
+/// waiting for LinkAck. The target writes trust even without an ack.
+/// The assertion "target must not be linked (no ack received)" fails.
 #[tokio::test]
-async fn ack_lost_leaves_requester_paired_target_empty() {
+async fn ack_lost_leaves_requester_linked_target_empty() {
     let device_a = make_device();
     let id_a = device_a.id.clone();
     let device_b = make_device();
@@ -2192,17 +2192,17 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
 
     // Wrap the initiator's stream in DropWritesAfter. The initiator
-    // sends the open_stream frame, then the pair_info frame, then the
-    // PairAck frame. Each frame takes two writes: the length prefix and
+    // sends the open_stream frame, then the link_info frame, then the
+    // LinkAck frame. Each frame takes two writes: the length prefix and
     // the frame body. Four writes therefore carry the first two frames,
-    // and the PairAck frame is silently discarded.
-    let mut drop_stream = DropWritesAfter::new(pair_a, 4);
+    // and the LinkAck frame is silently discarded.
+    let mut drop_stream = DropWritesAfter::new(stream_a, 4);
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
@@ -2224,7 +2224,7 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -2245,37 +2245,37 @@ async fn ack_lost_leaves_requester_paired_target_empty() {
         .expect("responder must not hang")
         .unwrap();
 
-    // The initiator wrote trust (complete_pairing runs before
-    // the PairAck send, which was silently dropped).
+    // The initiator wrote trust (complete_link runs before
+    // the LinkAck send, which was silently dropped).
     let a_has_trust = !ts_a.lock().unwrap().is_empty();
     assert!(a_has_trust, "requester must have trust");
 
     // The target must NOT have trust: the ack was dropped.
     let b_has_trust = !ts_b.lock().unwrap().is_empty();
-    assert!(!b_has_trust, "target must not be paired (no ack received)");
+    assert!(!b_has_trust, "target must not be linked (no ack received)");
 
-    // The initiator reports paired (complete_pairing succeeded and
-    // the PairAck write appeared to succeed from its perspective).
+    // The initiator reports linked (complete_link succeeded and
+    // the LinkAck write appeared to succeed from its perspective).
     match init_result {
-        Ok(r) => assert!(r.paired, "initiator must be paired"),
+        Ok(r) => assert!(r.linked, "initiator must be linked"),
         Err(_) => { /* stream error after trust write is acceptable */ }
     }
 
-    // The responder must report not paired.
+    // The responder must report not linked.
     match resp_result {
-        Ok(r) => assert!(!r.paired, "responder must not be paired"),
+        Ok(r) => assert!(!r.linked, "responder must not be linked"),
         Err(_) => { /* EOF/timeout is acceptable */ }
     }
 }
 
 /// A cancel that arrives between verify_result (ok=true) and the
-/// initiator's PairAck must prevent both sides from writing trust.
-/// The initiator checks cancel_rx before calling complete_pairing
-/// and sends PairCancel instead of PairAck.
+/// initiator's LinkAck must prevent both sides from writing trust.
+/// The initiator checks cancel_rx before calling complete_link
+/// and sends LinkCancel instead of LinkAck.
 ///
 /// Falsification: remove the cancel_rx.try_recv() check before
-/// complete_pairing in the initiator. The initiator writes trust
-/// and sends PairAck despite the cancel. The assertion "requester
+/// complete_link in the initiator. The initiator writes trust
+/// and sends LinkAck despite the cancel. The assertion "requester
 /// trust store must be empty" fails.
 #[tokio::test]
 async fn cancel_between_verify_result_and_ack_both_empty() {
@@ -2287,7 +2287,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -2297,7 +2297,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     // resolves before the verification select starts polling.
     // The select sees cancel_rx ready (verify_result has not
     // arrived yet) and takes the UserCancel path, which sends
-    // PairCancel instead of PairAck. The try_recv check is
+    // LinkCancel instead of LinkAck. The try_recv check is
     // defense-in-depth for the rare case where both arms resolve
     // in the same poll and the select picks read_fut first.
     let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
@@ -2306,7 +2306,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -2330,7 +2330,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -2351,7 +2351,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
         .expect("responder must not hang");
 
     // Both trust stores must be empty: the cancel arrived before
-    // the initiator's complete_pairing, so no PairAck was sent.
+    // the initiator's complete_link, so no LinkAck was sent.
     let a_empty = ts_a.lock().unwrap().is_empty();
     let b_empty = ts_b.lock().unwrap().is_empty();
     assert!(a_empty, "requester trust store must be empty");
@@ -2360,19 +2360,19 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     // The initiator must report cancelled.
     match init_result {
         Ok(r) => {
-            assert!(!r.paired, "initiator must not be paired");
+            assert!(!r.linked, "initiator must not be linked");
             assert!(r.cancelled, "initiator must report cancelled");
         }
         Err(_) => { /* error is acceptable */ }
     }
 }
 
-/// The pre-complete_pairing drain must catch a PairCancel frame that
+/// The pre-complete_link drain must catch a LinkCancel frame that
 /// arrived while the decide callback was running but lost the select
 /// race. When the decide callback returns the correct pick, the drain
-/// fires BEFORE `complete_pairing` and aborts the flow.
+/// fires BEFORE `complete_link` and aborts the flow.
 ///
-/// Setup: the initiator sends PairCancel immediately after receiving
+/// Setup: the initiator sends LinkCancel immediately after receiving
 /// verify_start (0 ms delay). The responder's decide callback sleeps
 /// long enough (100 ms) for the cancel frame to arrive. The cancel
 /// may be caught by the verification select loop OR by the drain.
@@ -2380,7 +2380,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
 /// `cancelled_by_requester`.
 ///
 /// Falsification: delete BOTH the read arm in the verification select
-/// (the MuxEvent::Data/PairCancel match) AND the drain block (the
+/// (the MuxEvent::Data/LinkCancel match) AND the drain block (the
 /// `timeout(0)` check after the state guard). The responder writes
 /// trust, the trust store is non-empty, and the assertion "responder
 /// trust store must be empty (cancel arrived before complete)" goes
@@ -2395,7 +2395,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
@@ -2407,7 +2407,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -2415,7 +2415,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
             cancel_rx,
             |_| {},
             move |_request_id, _triple| {
-                // Fire the cancel immediately: the PairCancel frame
+                // Fire the cancel immediately: the LinkCancel frame
                 // arrives while the responder's decide callback sleeps.
                 let tx = cancel_for_verify.clone();
                 if let Ok(mut guard) = tx.lock()
@@ -2434,7 +2434,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
 
     // Wrap the responder's stream in a chunked adapter so partial
     // reads exercise the FrameReader.
-    let mut chunked_b = ChunkedStream::new(pair_b, 2);
+    let mut chunked_b = ChunkedStream::new(stream_b, 2);
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
@@ -2475,7 +2475,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
     // The responder must report cancelled_by_requester.
     match resp_result {
         Ok(r) => {
-            assert!(!r.paired, "responder must not be paired");
+            assert!(!r.linked, "responder must not be linked");
             assert!(
                 r.cancelled_by_requester,
                 "responder must report cancelled_by_requester"
@@ -2483,7 +2483,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
         }
         Err(_) => {
             // An I/O error is also acceptable: the initiator dropped
-            // the stream after sending PairCancel.
+            // the stream after sending LinkCancel.
         }
     }
 }
@@ -2552,17 +2552,17 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for DropWritesAfter
 }
 
 /// When the requester's trust store write fails (read-only directory),
-/// complete_pairing returns an error. The initiator must NOT send
-/// PairAck, so the target never writes trust. Both ends are unpaired.
+/// complete_link returns an error. The initiator must NOT send
+/// LinkAck, so the target never writes trust. Neither end holds a link.
 ///
 /// This test defends the write-before-ack order: the initiator calls
-/// complete_pairing first and sends PairAck only on success. A failed
+/// complete_link first and sends LinkAck only on success. A failed
 /// write prevents the ack.
 ///
-/// Falsification: swap the order (send PairAck before complete_pairing).
+/// Falsification: swap the order (send LinkAck before complete_link).
 /// The ack reaches the target, which writes trust. The requester then
 /// fails its own write and reports an error, but the target already
-/// paired. The assertion "target must not have trust when the requester
+/// linked. The assertion "target must not have trust when the requester
 /// failed to write" goes RED.
 #[tokio::test]
 async fn requester_write_failure_prevents_ack() {
@@ -2577,9 +2577,9 @@ async fn requester_write_failure_prevents_ack() {
         TrustStore::load(tmp_a.path().to_path_buf()).unwrap(),
     ));
     let fc_a = Arc::new(Mutex::new(FailureCounter::load(tmp_a.path().to_path_buf())));
-    // Make the directory read-only so complete_pairing fails.
+    // Make the directory read-only so complete_link fails.
     std::fs::set_permissions(tmp_a.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
-    let mgr_a = Arc::new(Mutex::new(PairingManager::new(
+    let mgr_a = Arc::new(Mutex::new(LinkManager::new(
         id_a.clone(),
         Arc::clone(&ts_a),
         Arc::clone(&fc_a),
@@ -2587,7 +2587,7 @@ async fn requester_write_failure_prevents_ack() {
 
     let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
 
-    let (mut pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&device_a, &device_b).await;
 
     let mgr_a2 = Arc::clone(&mgr_a);
@@ -2595,7 +2595,7 @@ async fn requester_write_failure_prevents_ack() {
 
     let initiator = tokio::spawn(async move {
         wire::run_initiator(
-            &mut pair_a,
+            &mut stream_a,
             dial_outcome,
             &id_b2,
             "Device A",
@@ -2613,7 +2613,7 @@ async fn requester_write_failure_prevents_ack() {
 
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Device B",
             &mgr_b2,
@@ -2643,7 +2643,7 @@ async fn requester_write_failure_prevents_ack() {
         "initiator must return an error from the failed trust write"
     );
 
-    // The target must NOT have trust: no PairAck was sent.
+    // The target must NOT have trust: no LinkAck was sent.
     let b_has_trust = !ts_b.lock().unwrap().is_empty();
     assert!(
         !b_has_trust,
@@ -2674,11 +2674,11 @@ impl LinkGate for SlowGate {
 
 /// Run the initiator against a target that refuses the dial.
 ///
-/// The target keeps its link gate closed, so it refuses every pairing
+/// The target keeps its link gate closed, so it refuses every link
 /// dial. The gate answers after `delay`, which moves the alert behind any
 /// fixed window of the dialer. The function returns the error of the
 /// initiator.
-async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustError {
+async fn refused_link_dial(delay: std::time::Duration) -> lptr_trust::TrustError {
     let requester = make_device();
     let target = make_device();
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
@@ -2730,8 +2730,8 @@ async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustEr
 /// Falsification: map `SecureError::PeerRejected` into the I/O variant in
 /// `stream_error` (wire.rs). The match then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_pairing_dial_names_the_peer() {
-    let error = refused_pairing_dial(std::time::Duration::ZERO).await;
+async fn a_refused_link_dial_names_the_peer() {
+    let error = refused_link_dial(std::time::Duration::ZERO).await;
     assert!(
         matches!(error, lptr_trust::TrustError::PeerRejected),
         "the refusal must name the peer: {error:?}"
@@ -2743,8 +2743,8 @@ async fn a_refused_pairing_dial_names_the_peer() {
 /// The target answers its trust lookup after 400 ms. The alert therefore
 /// arrives well behind the 200 ms window of the retired refusal probe.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_late_pairing_refusal_names_the_peer() {
-    let error = refused_pairing_dial(std::time::Duration::from_millis(400)).await;
+async fn a_late_link_refusal_names_the_peer() {
+    let error = refused_link_dial(std::time::Duration::from_millis(400)).await;
     assert!(
         matches!(error, lptr_trust::TrustError::PeerRejected),
         "the late refusal must name the peer: {error:?}"
@@ -2755,7 +2755,7 @@ async fn a_late_pairing_refusal_names_the_peer() {
 ///
 /// The target opens its link gate, so the handshake completes. It then
 /// drops the connection before any frame. The initiator meets an end of
-/// file, not the `access_denied` alert. The pair request therefore
+/// file, not the `access_denied` alert. The link request therefore
 /// reports a failed dial, never a refusal of the peer and never an
 /// internal fault.
 ///
@@ -2765,7 +2765,7 @@ async fn a_late_pairing_refusal_names_the_peer() {
 /// `dial_failure_before_first_frame`. One of the two assertions then
 /// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_admitted_close_is_no_pairing_refusal() {
+async fn an_admitted_close_is_no_link_refusal() {
     let requester = make_device();
     let target = make_device();
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
@@ -2909,9 +2909,9 @@ impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for AlertAfterFrame
 
 /// An alert after a frame of the target is no refusal.
 ///
-/// The target sends pair_info. The alert follows that one frame. The
+/// The target sends link_info. The alert follows that one frame. The
 /// refusal window closed with it, so the initiator reports an ordinary
-/// failure of the pairing session.
+/// failure of the link session.
 ///
 /// Falsification: drop the first-frame tracking in `run_initiator`
 /// (wire.rs), or move the tracking behind the second frame. The
@@ -2922,15 +2922,15 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
     let target = make_device();
     let target_id = target.id.clone();
 
-    let (pair_a, mut pair_b, dial_outcome, listen_outcome) =
+    let (stream_a, mut stream_b, dial_outcome, listen_outcome) =
         link_pair_of_stores(&requester, &target).await;
     let (mgr_a, _ts_a, _tmp_a) = make_manager(&requester.id);
     let (mgr_b, _ts_b, _tmp_b) = make_manager(&target.id);
 
-    // The target sends pair_info and verify_start, then it waits.
+    // The target sends link_info and verify_start, then it waits.
     let responder = tokio::spawn(async move {
         wire::run_responder(
-            &mut pair_b,
+            &mut stream_b,
             listen_outcome,
             "Target",
             &mgr_b,
@@ -2941,7 +2941,7 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
         .await
     });
 
-    let mut stream = AlertAfterFrames::new(pair_a, 1);
+    let mut stream = AlertAfterFrames::new(stream_a, 1);
     let result = wire::run_initiator(
         &mut stream,
         dial_outcome,

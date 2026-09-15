@@ -1,4 +1,4 @@
-//! A driver for the two-service pairing flow over the command line.
+//! A driver for the two-service link flow over the command line.
 //!
 //! One side runs `lptr pair request`. The other side runs `lptr access
 //! requests` and then `lptr access allow`. The driver reads the symbols of

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use data_encoding::{BASE32_NOPAD, BASE64};
-use lptr_daemon::{Daemon, TrustPairingGate, TrustPeerLookup, ipc_server};
+use lptr_daemon::{Daemon, TrustLinkGate, TrustPeerLookup, ipc_server};
 use lptr_identity::{DeviceId, SoftwareSigner, SpkiDer};
 use lptr_secure::session::Session;
 use lptr_secure::{LinkGate, ServerConfigs, SessionMode, TrustLookup};
@@ -147,7 +147,7 @@ impl Service {
         // answers for a linked peer. The link gate answers for an unknown
         // key.
         let gate: Arc<dyn LinkGate> =
-            Arc::new(TrustPairingGate::new(Arc::clone(daemon.pairing_manager())));
+            Arc::new(TrustLinkGate::new(Arc::clone(daemon.pairing_manager())));
         let trust: Arc<dyn TrustLookup> =
             Arc::new(TrustPeerLookup::new(Arc::clone(daemon.trust_store())));
         let configs = Arc::new(
@@ -203,7 +203,7 @@ impl Service {
             device_id,
             public_key_spki: spki,
             display_name: name.to_string(),
-            paired_at: 1000,
+            linked_at: 1000,
             last_seen: 1000,
             control_grant: None,
         };
@@ -340,7 +340,7 @@ async fn serve_until_exit(
 /// Accept inbound connections and run a linked session for each one.
 ///
 /// The loop mirrors the listener of `lptr service run` for a linked dial. A
-/// link dial needs the whole pairing flow, which these tests do not use.
+/// link dial needs the whole link flow, which these tests do not use.
 async fn accept_loop(
     listener: TcpListener,
     configs: Arc<ServerConfigs>,

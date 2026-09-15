@@ -1,6 +1,6 @@
-//! On-disk trust store and pairing state persistence.
+//! On-disk trust store and link state persistence.
 //!
-//! `trust.json` holds the linked peer records. `pairing-state.json` holds the
+//! `trust.json` holds the linked peer records. `link-state.json` holds the
 //! failure counter and cooldown deadline. Both files use atomic writes (temp +
 //! rename) and 0600 permissions.
 
@@ -25,8 +25,8 @@ const FILE_MODE: u32 = 0o600;
 /// Trust store file name.
 const TRUST_FILE: &str = "trust.json";
 
-/// Pairing state file name.
-const PAIRING_STATE_FILE: &str = "pairing-state.json";
+/// Link state file name.
+const LINK_STATE_FILE: &str = "link-state.json";
 
 /// Path hint file name. The version 1 refusal names it.
 const PATHS_FILE: &str = "paths.json";
@@ -75,7 +75,7 @@ struct PeerRecordFile {
     /// The peer public key as base64 SubjectPublicKeyInfo DER.
     public_key_spki: String,
     display_name: String,
-    paired_at: u64,
+    linked_at: u64,
     last_seen: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     control_grant: Option<ControlGrantFile>,
@@ -104,8 +104,8 @@ pub struct PeerRecord {
     pub public_key_spki: SpkiDer,
     /// The peer's display name (sanitized).
     pub display_name: String,
-    /// When the pairing completed (Unix timestamp).
-    pub paired_at: u64,
+    /// When the link completed (Unix timestamp).
+    pub linked_at: u64,
     /// When the peer was last seen (Unix timestamp).
     pub last_seen: u64,
     /// The control grant, if this device is the controlled end.
@@ -121,9 +121,9 @@ pub struct ControlGrant {
     pub granted_at: u64,
 }
 
-/// An opaque version of one peer's current paired membership.
+/// An opaque version of one peer's current linked membership.
 ///
-/// A removed and paired-again peer receives a different version, even with the same key.
+/// A removed and linked-again peer receives a different version, even with the same key.
 #[derive(Clone)]
 pub struct TrustVersion(Arc<()>);
 
@@ -143,7 +143,7 @@ impl std::fmt::Debug for TrustVersion {
 
 /// The in-memory trust store.
 pub struct TrustStore {
-    /// Paired peers indexed by Device ID.
+    /// Linked peers indexed by Device ID.
     peers: HashMap<DeviceId, PeerRecord>,
     /// Process-local membership versions. The trust file stores no version token.
     versions: HashMap<DeviceId, TrustVersion>,
@@ -155,7 +155,7 @@ impl TrustStore {
     /// Load or create the trust store from the given data directory.
     ///
     /// A version 1 file refuses the start. The service converts no record.
-    /// The user moves the three named items away and pairs again.
+    /// The user moves the three named items away and links again.
     pub fn load(data_dir: PathBuf) -> Result<Self, TrustError> {
         let path = data_dir.join(TRUST_FILE);
         let peers = if path.exists() {
@@ -224,7 +224,7 @@ impl TrustStore {
                         device_id: id,
                         public_key_spki: SpkiDer::from(spki),
                         display_name: rec.display_name,
-                        paired_at: rec.paired_at,
+                        linked_at: rec.linked_at,
                         last_seen: rec.last_seen,
                         control_grant: grant,
                     },
@@ -254,7 +254,7 @@ impl TrustStore {
                 device_id: r.device_id.full(),
                 public_key_spki: BASE64.encode(r.public_key_spki.as_bytes()),
                 display_name: r.display_name.clone(),
-                paired_at: r.paired_at,
+                linked_at: r.linked_at,
                 last_seen: r.last_seen,
                 control_grant: r.control_grant.as_ref().map(|g| ControlGrantFile {
                     controller_id: g.controller_id.full(),
@@ -279,7 +279,7 @@ impl TrustStore {
         self.peers.get(id)
     }
 
-    /// Return the current paired membership version for an activation check.
+    /// Return the current linked membership version for an activation check.
     ///
     /// Hold the store lock through the check and local activation.
     pub fn version(&self, id: &DeviceId) -> Option<TrustVersion> {
@@ -323,8 +323,8 @@ impl TrustStore {
         Ok(removed)
     }
 
-    /// Return the set of paired Device IDs (as full strings).
-    pub fn paired_ids(&self) -> std::collections::HashSet<String> {
+    /// Return the set of linked Device IDs (as full strings).
+    pub fn linked_ids(&self) -> std::collections::HashSet<String> {
         self.peers.keys().map(|id| id.full()).collect()
     }
 
@@ -338,7 +338,7 @@ impl TrustStore {
         self.peers.len()
     }
 
-    /// Return `true` when no peers are paired.
+    /// Return `true` when no peers are linked.
     pub fn is_empty(&self) -> bool {
         self.peers.is_empty()
     }
@@ -363,9 +363,9 @@ impl std::fmt::Debug for TrustStore {
 // Failure counter and cooldown persistence
 // ---------------------------------------------------------------------------
 
-/// On-disk pairing state (failure counter and cooldown deadline).
+/// On-disk link state (failure counter and cooldown deadline).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct PairingStateFile {
+struct LinkStateFile {
     consecutive_failures: u32,
     /// Cooldown deadline as a Unix timestamp in seconds. Zero means no
     /// cooldown.
@@ -386,7 +386,7 @@ impl FailureCounter {
     /// Load the failure counter from disk. A missing or corrupt file
     /// starts at zero with a log message.
     pub fn load(data_dir: PathBuf) -> Self {
-        let path = data_dir.join(PAIRING_STATE_FILE);
+        let path = data_dir.join(LINK_STATE_FILE);
         if !path.exists() {
             return Self {
                 consecutive: 0,
@@ -398,7 +398,7 @@ impl FailureCounter {
         let content = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!("failed to read pairing state file, starting fresh: {e}");
+                tracing::warn!("failed to read link state file, starting fresh: {e}");
                 return Self {
                     consecutive: 0,
                     cooldown_until: None,
@@ -407,13 +407,13 @@ impl FailureCounter {
             }
         };
 
-        let state: PairingStateFile = match serde_json::from_str(&content) {
+        let state: LinkStateFile = match serde_json::from_str(&content) {
             Ok(s) => s,
             Err(e) => {
                 // A corrupt cooldown file must not clear the cooldown.
                 // Set consecutive to the threshold and cooldown to the
                 // cap, then replace the file.
-                tracing::warn!("corrupt pairing state file, failing closed: {e}");
+                tracing::warn!("corrupt link state file, failing closed: {e}");
                 let recovered = Self {
                     consecutive: COOLDOWN_THRESHOLD,
                     cooldown_until: Some(
@@ -460,7 +460,7 @@ impl FailureCounter {
         self.save()
     }
 
-    /// Reset the failure counter on a successful pairing.
+    /// Reset the failure counter on a successful link.
     pub fn reset(&mut self) -> Result<(), TrustError> {
         self.consecutive = 0;
         self.cooldown_until = None;
@@ -492,15 +492,15 @@ impl FailureCounter {
                 .as_secs(),
             None => 0,
         };
-        let state = PairingStateFile {
+        let state = LinkStateFile {
             consecutive_failures: self.consecutive,
             cooldown_until_unix: cooldown_unix,
         };
         let content = serde_json::to_string_pretty(&state).map_err(|e| TrustError::Io {
-            context: "serialize pairing state".to_string(),
+            context: "serialize link state".to_string(),
             source: std::io::Error::other(e),
         })?;
-        let path = self.data_dir.join(PAIRING_STATE_FILE);
+        let path = self.data_dir.join(LINK_STATE_FILE);
         atomic_write(&content, &path, &self.data_dir)
     }
 }
@@ -650,7 +650,7 @@ mod tests {
             device_id: id.clone(),
             public_key_spki: pk.clone(),
             display_name: "Test Device".to_string(),
-            paired_at: 1000,
+            linked_at: 1000,
             last_seen: 2000,
             control_grant: None,
         };
@@ -715,7 +715,7 @@ mod tests {
         let content = format!(
             "{{\n  \"schema_version\": 1,\n  \"peers\": [\n    {{\n      \
              \"device_id\": \"{device_id}\",\n      \"public_key\": \"{hex}\",\n      \
-             \"display_name\": \"old peer\",\n      \"paired_at\": 1000,\n      \
+             \"display_name\": \"old peer\",\n      \"linked_at\": 1000,\n      \
              \"last_seen\": 2000\n    }}\n  ]\n}}"
         );
         fs::write(&path, content).unwrap();
@@ -748,7 +748,7 @@ mod tests {
                 device_id: id.clone(),
                 public_key_spki: pk.clone(),
                 display_name: "v2".to_string(),
-                paired_at: 1,
+                linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
             })
@@ -774,7 +774,7 @@ mod tests {
         let content = format!(
             "{{\n  \"schema_version\": 2,\n  \"peers\": [{{\n    \
              \"device_id\": \"{}\",\n    \"public_key_spki\": \"{}\",\n    \
-             \"display_name\": \"x\",\n    \"paired_at\": 1,\n    \
+             \"display_name\": \"x\",\n    \"linked_at\": 1,\n    \
              \"last_seen\": 1\n  }}]\n}}",
             id.full(),
             BASE64.encode(other.as_bytes())
@@ -791,7 +791,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_version_changes_on_remove_and_repair() {
+    fn trust_version_changes_on_remove_and_relink() {
         let tmp = TempDir::new().unwrap();
         let mut store = TrustStore::load(tmp.path().to_path_buf()).unwrap();
         let (id, key) = make_test_id(28);
@@ -799,7 +799,7 @@ mod tests {
             device_id: id.clone(),
             public_key_spki: key,
             display_name: "peer".into(),
-            paired_at: 1,
+            linked_at: 1,
             last_seen: 1,
             control_grant: None,
         };
@@ -824,7 +824,7 @@ mod tests {
                 device_id: id.clone(),
                 public_key_spki: pk.clone(),
                 display_name: "Remove Me".to_string(),
-                paired_at: 100,
+                linked_at: 100,
                 last_seen: 200,
                 control_grant: None,
             })
@@ -850,7 +850,7 @@ mod tests {
                 device_id: id.clone(),
                 public_key_spki: pk.clone(),
                 display_name: "Granted".to_string(),
-                paired_at: 500,
+                linked_at: 500,
                 last_seen: 600,
                 control_grant: Some(ControlGrant {
                     controller_id: ctrl_id.clone(),
@@ -876,7 +876,7 @@ mod tests {
                 device_id: id,
                 public_key_spki: pk.clone(),
                 display_name: "Perm Check".to_string(),
-                paired_at: 1,
+                linked_at: 1,
                 last_seen: 1,
                 control_grant: None,
             })
@@ -954,13 +954,13 @@ mod tests {
         assert_eq!(counter2.consecutive, 3);
     }
 
-    /// A corrupt pairing-state file must fail closed: set the consecutive
+    /// A corrupt link-state file must fail closed: set the consecutive
     /// failure count to the threshold and activate the maximum cooldown.
     /// A corrupt file must never clear the cooldown.
     #[test]
     fn failure_counter_corrupt_file_fails_closed() {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(PAIRING_STATE_FILE);
+        let path = tmp.path().join(LINK_STATE_FILE);
         fs::write(&path, "not json").unwrap();
 
         let counter = FailureCounter::load(tmp.path().to_path_buf());
@@ -977,15 +977,15 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn pairing_state_file_permissions() {
+    fn link_state_file_permissions() {
         let tmp = TempDir::new().unwrap();
         let mut counter = FailureCounter::load(tmp.path().to_path_buf());
         counter.record_failure().unwrap();
 
-        let path = tmp.path().join(PAIRING_STATE_FILE);
+        let path = tmp.path().join(LINK_STATE_FILE);
         let meta = fs::metadata(&path).unwrap();
         let mode = meta.permissions().mode() & 0o777;
-        assert_eq!(mode, FILE_MODE, "pairing state file must have mode 0600");
+        assert_eq!(mode, FILE_MODE, "link state file must have mode 0600");
     }
 
     #[test]
@@ -1013,7 +1013,7 @@ mod tests {
 
     /// A persisted cooldown survives a reload. An interrupted write
     /// (stale temp file) does not corrupt the previous valid state.
-    /// A successful pairing reset clears the persisted state.
+    /// A successful link reset clears the persisted state.
     #[test]
     fn failure_counter_restart_halves() {
         let tmp = TempDir::new().unwrap();
@@ -1034,7 +1034,7 @@ mod tests {
 
         // (b) Interrupted write: create a stale temp file next to the
         // valid state file. A reload must keep the previous state.
-        let stale_name = format!(".{PAIRING_STATE_FILE}.99999.deadbeef.tmp");
+        let stale_name = format!(".{LINK_STATE_FILE}.99999.deadbeef.tmp");
         let stale_path = dir.join(stale_name);
         fs::write(&stale_path, "garbage partial write").unwrap();
 
@@ -1048,7 +1048,7 @@ mod tests {
         let _ = fs::remove_file(&stale_path);
         drop(fc3);
 
-        // (c) A successful pairing clears the persisted state.
+        // (c) A successful link clears the persisted state.
         {
             let mut fc = FailureCounter::load(dir.clone());
             fc.reset().unwrap();
@@ -1078,7 +1078,7 @@ mod tests {
                     device_id: id_a.clone(),
                     public_key_spki: pk_a.clone(),
                     display_name: "Alpha".to_string(),
-                    paired_at: 1000,
+                    linked_at: 1000,
                     last_seen: 2000,
                     control_grant: None,
                 })
@@ -1088,7 +1088,7 @@ mod tests {
                     device_id: id_b.clone(),
                     public_key_spki: pk_b.clone(),
                     display_name: "Bravo".to_string(),
-                    paired_at: 3000,
+                    linked_at: 3000,
                     last_seen: 4000,
                     control_grant: Some(ControlGrant {
                         controller_id: id_a.clone(),
@@ -1104,13 +1104,13 @@ mod tests {
         let rec_a = store2.get(&id_a).unwrap();
         assert_eq!(rec_a.display_name, "Alpha");
         assert_eq!(rec_a.public_key_spki, pk_a);
-        assert_eq!(rec_a.paired_at, 1000);
+        assert_eq!(rec_a.linked_at, 1000);
         assert!(rec_a.control_grant.is_none());
 
         let rec_b = store2.get(&id_b).unwrap();
         assert_eq!(rec_b.display_name, "Bravo");
         assert_eq!(rec_b.public_key_spki, pk_b);
-        assert_eq!(rec_b.paired_at, 3000);
+        assert_eq!(rec_b.linked_at, 3000);
         let grant = rec_b.control_grant.as_ref().unwrap();
         assert_eq!(grant.controller_id, id_a);
         drop(store2);
