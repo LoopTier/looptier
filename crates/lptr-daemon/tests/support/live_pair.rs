@@ -117,10 +117,9 @@ pub async fn pair_the_two(requester: &Service, target: &Service) -> PairingMater
 
     let target_id = target.device_id();
     let config = requester.client_config(target_id.clone());
-    let (mut dial_stream, dial_outcome) =
-        lptr_secure::connect(client_io, config, DialKind::Pairing)
-            .await
-            .expect("the pairing dial must complete");
+    let (mut dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
+        .await
+        .expect("the pairing dial must complete");
     let (mut listen_stream, listen_outcome) = listen
         .await
         .expect("the listen task must finish")
@@ -208,7 +207,7 @@ pub async fn pairing_outcomes(
     let listen = tokio::spawn(async move { lptr_secure::accept(server_io, &configs).await });
 
     let config = dialer.client_config(listener.device_id());
-    let (_dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+    let (_dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
         .expect("the pairing dial must complete");
     let (_listen_stream, listen_outcome) = listen
@@ -228,7 +227,7 @@ pub async fn ping_the_target(requester: &Service, target: &Service) -> Duration 
 
     let target_id = target.device_id();
     let config = requester.client_config(target_id.clone());
-    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Paired)
+    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Linked)
         .await
         .expect("the paired dial must complete");
     let (listen_stream, listen_outcome) = listen

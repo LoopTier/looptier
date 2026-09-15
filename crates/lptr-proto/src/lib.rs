@@ -26,11 +26,11 @@ pub const PREAMBLE_LEN: usize = 8;
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialKind {
-    /// The dialer asks for a pairing. The pairing gate decides.
-    Pairing = 1,
-    /// The dialer asks for a session with a paired peer. The trust store
+    /// The dialer asks for a link. The link gate decides.
+    Link = 1,
+    /// The dialer asks for a session with a linked peer. The trust store
     /// decides.
-    Paired = 2,
+    Linked = 2,
 }
 
 impl DialKind {
@@ -45,8 +45,8 @@ impl DialKind {
     /// then closes the connection before any TLS byte.
     pub fn from_u8(b: u8) -> Result<Self, ProtoError> {
         match b {
-            1 => Ok(Self::Pairing),
-            2 => Ok(Self::Paired),
+            1 => Ok(Self::Link),
+            2 => Ok(Self::Linked),
             _ => Err(ProtoError::UnknownDialKind { found: b }),
         }
     }
@@ -311,44 +311,50 @@ mod tests {
     /// `build_preamble`. Both parse calls then fail, and the test goes RED.
     #[test]
     fn v2_roundtrip() {
-        let pairing = build_preamble(DialKind::Pairing);
-        assert_eq!(pairing, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x01, 0x00, 0x00]);
+        let link = build_preamble(DialKind::Link);
+        assert_eq!(link, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x01, 0x00, 0x00]);
         assert_eq!(
-            parse_preamble(&pairing).expect("the pairing preamble must parse"),
-            DialKind::Pairing
+            parse_preamble(&link).expect("the link preamble must parse"),
+            DialKind::Link
         );
 
-        let paired = build_preamble(DialKind::Paired);
-        assert_eq!(paired, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x02, 0x00, 0x00]);
+        let linked = build_preamble(DialKind::Linked);
+        assert_eq!(linked, [0x4C, 0x50, 0x54, 0x52, 0x02, 0x02, 0x00, 0x00]);
         assert_eq!(
-            parse_preamble(&paired).expect("the paired preamble must parse"),
-            DialKind::Paired
+            parse_preamble(&linked).expect("the linked preamble must parse"),
+            DialKind::Linked
         );
     }
 
     /// The kind byte carries the wire numbers of the two intents.
+    ///
+    /// The link dial is byte 1 and the linked dial is byte 2. Both run
+    /// under protocol version 2.
     #[test]
-    fn dial_kind_wire_values() {
-        assert_eq!(DialKind::Pairing.as_u8(), 1);
-        assert_eq!(DialKind::Paired.as_u8(), 2);
+    fn dial_kind_link_values() {
+        assert_eq!(DialKind::Link.as_u8(), 1);
+        assert_eq!(DialKind::Linked.as_u8(), 2);
         assert_eq!(
             DialKind::from_u8(1).expect("kind 1 must parse"),
-            DialKind::Pairing
+            DialKind::Link
         );
         assert_eq!(
             DialKind::from_u8(2).expect("kind 2 must parse"),
-            DialKind::Paired
+            DialKind::Linked
         );
+        assert_eq!(PROTOCOL_VERSION, 2);
+        assert_eq!(build_preamble(DialKind::Link)[4], PROTOCOL_VERSION);
+        assert_eq!(build_preamble(DialKind::Linked)[4], PROTOCOL_VERSION);
     }
 
     /// A kind byte that names no intent is rejected.
     ///
-    /// Falsification: return `Ok(Self::Paired)` for every byte in
+    /// Falsification: return `Ok(Self::Linked)` for every byte in
     /// `DialKind::from_u8`. The two matches then go RED.
     #[test]
     fn preamble_unknown_dial_kind() {
         for found in [0u8, 3, 0xFF] {
-            let mut buf = build_preamble(DialKind::Paired);
+            let mut buf = build_preamble(DialKind::Linked);
             buf[5] = found;
             match parse_preamble(&buf) {
                 Err(ProtoError::UnknownDialKind { found: got }) => assert_eq!(got, found),
@@ -360,7 +366,7 @@ mod tests {
     /// Bad magic is rejected.
     #[test]
     fn preamble_bad_magic() {
-        let mut buf = build_preamble(DialKind::Paired);
+        let mut buf = build_preamble(DialKind::Linked);
         buf[0] = 0xFF;
         assert!(matches!(parse_preamble(&buf), Err(ProtoError::BadMagic)));
     }
@@ -371,7 +377,7 @@ mod tests {
     /// version 2.
     #[test]
     fn preamble_version_one_rejected() {
-        let mut buf = build_preamble(DialKind::Paired);
+        let mut buf = build_preamble(DialKind::Linked);
         buf[4] = 1;
         match parse_preamble(&buf) {
             Err(ProtoError::UnsupportedVersion { found }) => {
@@ -384,7 +390,7 @@ mod tests {
     /// Any other version is rejected with the version number.
     #[test]
     fn preamble_wrong_version() {
-        let mut buf = build_preamble(DialKind::Paired);
+        let mut buf = build_preamble(DialKind::Linked);
         buf[4] = 99;
         match parse_preamble(&buf) {
             Err(ProtoError::UnsupportedVersion { found }) => {
@@ -398,7 +404,7 @@ mod tests {
     #[test]
     fn preamble_nonzero_reserved() {
         for index in 6..8 {
-            let mut buf = build_preamble(DialKind::Paired);
+            let mut buf = build_preamble(DialKind::Linked);
             buf[index] = 1;
             assert!(
                 matches!(parse_preamble(&buf), Err(ProtoError::NonZeroReserved)),

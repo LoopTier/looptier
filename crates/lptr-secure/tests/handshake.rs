@@ -432,7 +432,7 @@ async fn loopback_paired() {
         &dialer,
         configs,
         ClientPolicy::Target(listener.device_id()),
-        DialKind::Paired,
+        DialKind::Linked,
     )
     .await;
 
@@ -482,7 +482,7 @@ async fn loopback_pairing() {
         &dialer,
         configs,
         ClientPolicy::Target(listener.device_id()),
-        DialKind::Pairing,
+        DialKind::Link,
     )
     .await;
 
@@ -541,7 +541,7 @@ async fn tls12_refused() {
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-    let dial_error = dial_raw(client_io, Arc::new(tls12), DialKind::Paired)
+    let dial_error = dial_raw(client_io, Arc::new(tls12), DialKind::Linked)
         .await
         .expect_err("a TLS 1.2 dialer must be refused");
     assert_eq!(
@@ -587,7 +587,7 @@ async fn x509_refused() {
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-    let dial_error = dial_raw(client_io, Arc::new(x509), DialKind::Paired)
+    let dial_error = dial_raw(client_io, Arc::new(x509), DialKind::Linked)
         .await
         .expect_err("an X.509 dialer must be refused");
     assert_eq!(
@@ -620,7 +620,7 @@ async fn unknown_key_gate_closed() {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), false);
 
-    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
     assert_refused(counted, "a pairing dial against a closed gate").await;
 }
 
@@ -643,7 +643,7 @@ async fn unknown_key_paired_dial() {
         &dialer,
         configs,
         ClientPolicy::Target(listener.device_id()),
-        DialKind::Paired,
+        DialKind::Linked,
     )
     .await;
     assert_refused(counted, "a paired dial from an unknown key").await;
@@ -664,7 +664,7 @@ async fn admitted_dial_delivers_bytes() {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
 
-    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let counted = dial_and_count(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
 
     if let Err(error) = counted.listened.result {
         panic!("the listener must admit the pairing dial: {error:?}");
@@ -706,7 +706,7 @@ async fn target_mismatch() {
     ));
 
     let dial_error = dial_error_of(
-        connect(client_io, client_cfg, DialKind::Paired).await,
+        connect(client_io, client_cfg, DialKind::Linked).await,
         "the dial must refuse the listener key",
     );
     assert!(
@@ -735,8 +735,7 @@ async fn learn_policy() {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
 
-    let (dialed, listened) =
-        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let (dialed, listened) = handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
 
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     if let Err(error) = listened {
@@ -829,7 +828,7 @@ async fn assert_pairing_only_close(label: &str, frames: Vec<Vec<u8>>) {
         last
     });
 
-    let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+    let (mut dial_stream, outcome) = connect(client_io, client_cfg, DialKind::Link)
         .await
         .expect("the dial must complete");
     assert_eq!(outcome.mode(), SessionMode::PairingOnly);
@@ -923,8 +922,7 @@ async fn exporter_equal() {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
 
-    let (dialed, listened) =
-        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let (dialed, listened) = handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
         Ok(pair) => pair,
@@ -973,10 +971,10 @@ async fn mitm_materials_differ() {
     let relay_cfg = client_config(relay.signer(), ClientPolicy::Learn)
         .expect("the relay configuration must build");
 
-    let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+    let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Link)
         .await
         .expect("the dial to the relay must complete");
-    let (_relay_stream, relay_out_outcome) = connect(relay_out, relay_cfg, DialKind::Pairing)
+    let (_relay_stream, relay_out_outcome) = connect(relay_out, relay_cfg, DialKind::Link)
         .await
         .expect("the dial of the relay must complete");
 
@@ -1058,7 +1056,7 @@ async fn handshake_deadline() {
     let started = Instant::now();
     let dialed = tokio::time::timeout(
         HANDSHAKE_WATCHDOG,
-        connect(client_io, client_cfg, DialKind::Paired),
+        connect(client_io, client_cfg, DialKind::Linked),
     )
     .await
     .expect("the dial must end before the watchdog");
@@ -1083,7 +1081,7 @@ async fn handshake_deadline() {
     let configs = listener_configs(&listener, Vec::new(), true);
     let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
     client_io
-        .write_all(&build_preamble(DialKind::Pairing))
+        .write_all(&build_preamble(DialKind::Link))
         .await
         .expect("the preamble must go out");
     client_io.flush().await.expect("the flush must pass");
@@ -1125,7 +1123,7 @@ async fn drop_during_handshake() {
     let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move { accept(server_io, &configs).await });
     client_io
-        .write_all(&build_preamble(DialKind::Pairing))
+        .write_all(&build_preamble(DialKind::Link))
         .await
         .expect("the preamble must go out");
     client_io.flush().await.expect("the flush must pass");
@@ -1162,7 +1160,7 @@ async fn drop_during_handshake() {
 
     let started = std::time::Instant::now();
     let dial_error = dial_error_of(
-        connect(client_io, client_cfg, DialKind::Paired).await,
+        connect(client_io, client_cfg, DialKind::Linked).await,
         "a dropped listener must not complete the dial",
     );
     dropper.await.expect("the drop task must finish");
@@ -1195,8 +1193,7 @@ async fn outcome_debug_redacts() {
     let listener = Party::new();
     let configs = listener_configs(&listener, Vec::new(), true);
 
-    let (dialed, listened) =
-        handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Pairing).await;
+    let (dialed, listened) = handshake(&dialer, configs, ClientPolicy::Learn, DialKind::Link).await;
     let (_dial_stream, dial_outcome) = dialed.expect("the dial must complete");
     let (_listen_stream, listen_outcome) = match listened {
         Ok(pair) => pair,

@@ -731,21 +731,16 @@ async fn handle_pair_request_flow(
                 return Ok(());
             }
         };
-        let (mut overlay_stream, outcome) = match lptr_secure::connect(
-            overlay_stream,
-            config,
-            lptr_secure::DialKind::Pairing,
-        )
-        .await
-        {
-            Ok(pair) => pair,
-            Err(e) => {
-                // The shared mapper of every dial path names the failure.
-                let reply = crate::router::dial_secure_error_to_msg(e);
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
-            }
-        };
+        let (mut overlay_stream, outcome) =
+            match lptr_secure::connect(overlay_stream, config, lptr_secure::DialKind::Link).await {
+                Ok(pair) => pair,
+                Err(e) => {
+                    // The shared mapper of every dial path names the failure.
+                    let reply = crate::router::dial_secure_error_to_msg(e);
+                    timed_write_msg(writer, &reply).await?;
+                    return Ok(());
+                }
+            };
 
         // The learned Device ID from the overlay handshake. The card
         // ceremony authenticates this identity.
@@ -1048,7 +1043,7 @@ async fn handle_pair_request_flow(
         }
     };
     let (mut tcp_stream, outcome) =
-        match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Pairing).await {
+        match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Link).await {
             Ok(pair) => pair,
             Err(e) => {
                 // The shared mapper of every dial path names the failure.

@@ -256,7 +256,7 @@ fn handshake_deadline() {
         // The dialer meets the silent host.
         let stream = TcpStream::connect(("silent", PORT)).await?;
         let started = turmoil::elapsed();
-        let result = connect(stream, client_config, DialKind::Paired).await;
+        let result = connect(stream, client_config, DialKind::Linked).await;
         let waited = turmoil::elapsed() - started;
         let Err(error) = result else {
             panic!("the silent host must stop the dial");
@@ -338,7 +338,7 @@ fn drop_during_handshake() {
         });
 
         let stream = TcpStream::connect(("listener", PORT)).await?;
-        let Err(error) = connect(stream, first_config, DialKind::Paired).await else {
+        let Err(error) = connect(stream, first_config, DialKind::Linked).await else {
             panic!("the dropped link must stop the dial");
         };
         assert!(
@@ -359,7 +359,7 @@ fn drop_during_handshake() {
         // The next dial reaches the listener again.
         turmoil::repair("dialer", "listener");
         let stream = TcpStream::connect(("listener", PORT)).await?;
-        let (_stream, _outcome) = connect(stream, second_config, DialKind::Paired)
+        let (_stream, _outcome) = connect(stream, second_config, DialKind::Linked)
             .await
             .expect("the repaired link must carry a dial");
         // The listener writes its line after its own handshake returns.
@@ -442,7 +442,7 @@ fn drop_during_keyupdate() {
     let client_report = Arc::clone(&listener_report);
     sim.client("dialer", async move {
         let stream = TcpStream::connect(("listener", PORT)).await?;
-        let (mut tls, _outcome) = connect(stream, first_config, DialKind::Paired)
+        let (mut tls, _outcome) = connect(stream, first_config, DialKind::Linked)
             .await
             .expect("the dial must complete");
         let mut policy = KeyUpdatePolicy::with_triggers(CASE_BYTES_TRIGGER, TIME_TRIGGER);
@@ -494,7 +494,7 @@ fn drop_during_keyupdate() {
 
         // The next request builds a new session on a new connection.
         let stream = TcpStream::connect(("listener", PORT)).await?;
-        let (mut tls, _outcome) = connect(stream, second_config, DialKind::Paired)
+        let (mut tls, _outcome) = connect(stream, second_config, DialKind::Linked)
             .await
             .expect("the second dial must complete");
         let third = test_frame(0xa3);

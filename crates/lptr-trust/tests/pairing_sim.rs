@@ -94,7 +94,7 @@ async fn pairing_link(requester: &Device, target: &Device) -> PairingLink {
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+    let (dial_stream, dial_outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
         .expect("the dial must complete");
     let (listen_stream, listen_outcome) = listen
@@ -953,7 +953,7 @@ async fn spoofed_target_id_aborts() {
     // The dial policy pins the key of the real target.
     let config = lptr_secure::client_config(device_a.signer(), ClientPolicy::Target(id_b.clone()))
         .expect("the dialer configuration must build");
-    let init_result = lptr_secure::connect(client_io, config, DialKind::Pairing).await;
+    let init_result = lptr_secure::connect(client_io, config, DialKind::Link).await;
     assert!(
         matches!(
             init_result,
@@ -2691,7 +2691,7 @@ async fn refused_pairing_dial(delay: std::time::Duration) -> lptr_trust::TrustEr
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
         .expect("the dial must complete");
 
@@ -2781,7 +2781,7 @@ async fn an_admitted_close_is_no_pairing_refusal() {
 
     let config = lptr_secure::client_config(requester.signer(), ClientPolicy::Learn)
         .expect("the dialer configuration must build");
-    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Pairing)
+    let (mut dial_stream, outcome) = lptr_secure::connect(client_io, config, DialKind::Link)
         .await
         .expect("the dial must complete");
     listen.await.expect("the listen task must finish");

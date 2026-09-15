@@ -375,7 +375,7 @@ fn rejects_bad_tls_probe_stays_up() {
         std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
     use std::io::Write;
     probe
-        .write_all(&lptr_proto::build_preamble(lptr_proto::DialKind::Paired))
+        .write_all(&lptr_proto::build_preamble(lptr_proto::DialKind::Linked))
         .expect("the preamble must go out");
     // A record header that names no TLS handshake, then junk.
     probe

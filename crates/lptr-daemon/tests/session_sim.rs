@@ -607,7 +607,7 @@ async fn a_removed_peer_refuses_the_ping_and_pairs_again() {
     let config =
         lptr_secure::client_config(daemon.identity().signer(), lptr_secure::ClientPolicy::Learn)
             .expect("the dialer configuration must build");
-    let (_stream, outcome) = lptr_secure::connect(tcp, config, lptr_secure::DialKind::Pairing)
+    let (_stream, outcome) = lptr_secure::connect(tcp, config, lptr_secure::DialKind::Link)
         .await
         .expect("the pairing dial must complete");
     assert_eq!(outcome.mode(), SessionMode::PairingOnly);
@@ -4840,7 +4840,7 @@ impl HandoverFixture {
     }
 
     async fn incoming(&self) -> HandoverCandidate<InboundStream, DialPeerStream> {
-        self.incoming_from(&self.peer, lptr_secure::DialKind::Paired)
+        self.incoming_from(&self.peer, lptr_secure::DialKind::Linked)
             .await
     }
 
@@ -4867,7 +4867,7 @@ impl HandoverFixture {
         )
         .unwrap();
         let (local, remote) = tokio::join!(
-            lptr_secure::connect(observed, config, lptr_secure::DialKind::Paired),
+            lptr_secure::connect(observed, config, lptr_secure::DialKind::Linked),
             accept_as(
                 server_io,
                 &self.peer,
@@ -4906,7 +4906,7 @@ impl HandoverFixture {
         )
         .unwrap();
         let (stream, outcome) =
-            lptr_secure::connect(observed, config, lptr_secure::DialKind::Paired)
+            lptr_secure::connect(observed, config, lptr_secure::DialKind::Linked)
                 .await
                 .expect("the dialer must finish before the delayed refusal");
         (make_candidate(stream, (), outcome, state, true), refusal)
@@ -5647,7 +5647,7 @@ async fn handover_preserves_a_winner_after_authentication_failure() {
     close_round_trip(&mut old.peer, &mut old.peer_mux).await;
     let unknown = Party::new();
     let (local, remote, failed) = h
-        .incoming_attempt(&unknown, lptr_secure::DialKind::Paired)
+        .incoming_attempt(&unknown, lptr_secure::DialKind::Linked)
         .await;
     assert!(
         local.is_err(),
@@ -5681,7 +5681,7 @@ async fn handover_preserves_a_winner_after_authentication_failure() {
     )
     .unwrap();
     let (dialed, _) = tokio::join!(
-        lptr_secure::connect(io, wrong_target, lptr_secure::DialKind::Paired),
+        lptr_secure::connect(io, wrong_target, lptr_secure::DialKind::Linked),
         accept_as(
             peer_io,
             &h.peer,
@@ -5784,9 +5784,7 @@ async fn handover_preserves_a_paired_session_during_pairing() {
     let (lines, _guard) = capture();
     let h = HandoverFixture::new();
     let mut old = h.admit(h.incoming().await).await;
-    let candidate = h
-        .incoming_from(&h.peer, lptr_secure::DialKind::Pairing)
-        .await;
+    let candidate = h.incoming_from(&h.peer, lptr_secure::DialKind::Link).await;
     assert_eq!(candidate.outcome.mode(), SessionMode::PairingOnly);
     let state = Arc::clone(&candidate.state);
     let result = h
@@ -6052,7 +6050,7 @@ async fn handover_for_one_peer_does_not_block_another_peer() {
         .unwrap();
     let beta = Party::new();
     seed_trust(h.daemon.trust_store(), beta.record("other peer"));
-    let candidate = h.incoming_from(&beta, lptr_secure::DialKind::Paired).await;
+    let candidate = h.incoming_from(&beta, lptr_secure::DialKind::Linked).await;
     let mut other = tokio::time::timeout(Duration::from_secs(2), h.admit(candidate))
         .await
         .expect("one peer's completion hold must not block another peer's admission");
@@ -6182,7 +6180,7 @@ async fn completed_removed_admission_slots_are_reclaimed_on_lifecycle_access() {
     let second_id = second_peer.device_id();
     seed_trust(h.daemon.trust_store(), second_peer.record("second peer"));
     let second_candidate = h
-        .incoming_from(&second_peer, lptr_secure::DialKind::Paired)
+        .incoming_from(&second_peer, lptr_secure::DialKind::Linked)
         .await;
     let second = h.admit(second_candidate).await;
     assert_eq!(

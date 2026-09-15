@@ -121,8 +121,8 @@ impl From<DialKind> for SessionMode {
     /// The mode of a session is the intent that its dialer declared.
     fn from(kind: DialKind) -> Self {
         match kind {
-            DialKind::Pairing => Self::PairingOnly,
-            DialKind::Paired => Self::Paired,
+            DialKind::Link => Self::PairingOnly,
+            DialKind::Linked => Self::Paired,
         }
     }
 }
@@ -313,13 +313,13 @@ impl ClientCertVerifier for PeerVerifier {
         let device_id = Self::device_id_of(end_entity)?;
         let (admitted, reason) = match intent {
             // A paired dial needs a record. A removed peer has none.
-            DialKind::Paired => (
+            DialKind::Linked => (
                 trust.lookup(end_entity.as_ref()) == TrustState::Known,
                 RefusalReason::PeerUnknown,
             ),
             // A pairing dial needs an open gate. The key may be known: the
             // pairing layer then answers that the peer is already paired.
-            DialKind::Pairing => (gate.may_pair_now(), RefusalReason::GateClosed),
+            DialKind::Link => (gate.may_pair_now(), RefusalReason::GateClosed),
         };
         if admitted {
             return Ok(ClientCertVerified::assertion());
@@ -537,7 +537,7 @@ mod tests {
         let removed = fresh_spki();
 
         for gate_open in [false, true] {
-            let verifier = server_verifier(DialKind::Paired, vec![known.clone()], gate_open);
+            let verifier = server_verifier(DialKind::Linked, vec![known.clone()], gate_open);
             assert!(
                 verifier
                     .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
@@ -566,7 +566,7 @@ mod tests {
         let known = fresh_spki();
         let unknown = fresh_spki();
 
-        let open = server_verifier(DialKind::Pairing, vec![known.clone()], true);
+        let open = server_verifier(DialKind::Link, vec![known.clone()], true);
         assert!(
             open.verify_client_cert(&CertificateDer::from(unknown.clone()), &[], now())
                 .is_ok(),
@@ -578,7 +578,7 @@ mod tests {
             "an open gate must admit a known key too"
         );
 
-        let closed = server_verifier(DialKind::Pairing, vec![known.clone()], false);
+        let closed = server_verifier(DialKind::Link, vec![known.clone()], false);
         for key in [unknown, known] {
             let error = closed
                 .verify_client_cert(&CertificateDer::from(key), &[], now())
@@ -595,7 +595,7 @@ mod tests {
     fn server_policy_refuses_a_foreign_key() {
         // The key is in the trust store, but its form is wrong.
         let foreign = vec![0x30u8; 91];
-        let verifier = server_verifier(DialKind::Paired, vec![foreign.clone()], true);
+        let verifier = server_verifier(DialKind::Linked, vec![foreign.clone()], true);
         let error = verifier
             .verify_client_cert(&CertificateDer::from(foreign), &[], now())
             .expect_err("a foreign key form must fail");
@@ -661,7 +661,7 @@ mod tests {
         let spki = fresh_spki();
         let name = ServerName::try_from("lptr").expect("the test name must parse");
 
-        let server = server_verifier(DialKind::Paired, vec![spki.clone()], true);
+        let server = server_verifier(DialKind::Linked, vec![spki.clone()], true);
         assert!(
             ServerCertVerifier::verify_server_cert(
                 server.as_ref(),
@@ -691,7 +691,7 @@ mod tests {
     /// Both sides refuse a TLS 1.2 signature and offer P-256 only.
     #[test]
     fn tls12_is_refused_and_p256_is_the_only_scheme() {
-        let server = server_verifier(DialKind::Paired, Vec::new(), false);
+        let server = server_verifier(DialKind::Linked, Vec::new(), false);
         let client = PeerVerifier::client(ClientPolicy::Learn);
 
         let cert = CertificateDer::from(fresh_spki());
@@ -752,7 +752,7 @@ mod tests {
     /// accepted its key.
     #[test]
     fn bad_signature_gives_the_uniform_refusal() {
-        let server = server_verifier(DialKind::Paired, Vec::new(), false);
+        let server = server_verifier(DialKind::Linked, Vec::new(), false);
         let client = PeerVerifier::client(ClientPolicy::Learn);
 
         let cert = CertificateDer::from(fresh_spki());
@@ -796,11 +796,8 @@ mod tests {
     /// assertions then go RED.
     #[test]
     fn session_mode_follows_the_dial_intent() {
-        assert_eq!(SessionMode::from(DialKind::Paired), SessionMode::Paired);
-        assert_eq!(
-            SessionMode::from(DialKind::Pairing),
-            SessionMode::PairingOnly
-        );
+        assert_eq!(SessionMode::from(DialKind::Linked), SessionMode::Paired);
+        assert_eq!(SessionMode::from(DialKind::Link), SessionMode::PairingOnly);
     }
 
     /// Each refusal carries its fixed log word.
@@ -826,8 +823,8 @@ mod tests {
     #[test]
     fn a_refusal_logs_its_reason() {
         let cases = [
-            (DialKind::Paired, true, RefusalReason::PeerUnknown),
-            (DialKind::Pairing, false, RefusalReason::GateClosed),
+            (DialKind::Linked, true, RefusalReason::PeerUnknown),
+            (DialKind::Link, false, RefusalReason::GateClosed),
         ];
         for (intent, gate_open, reason) in cases {
             let refused = fresh_spki();
@@ -868,7 +865,7 @@ mod tests {
         let known = fresh_spki();
         let lines = lines();
         tracing::subscriber::with_default(CaptureSubscriber::new(&lines), || {
-            let verifier = server_verifier(DialKind::Paired, vec![known.clone()], false);
+            let verifier = server_verifier(DialKind::Linked, vec![known.clone()], false);
             verifier
                 .verify_client_cert(&CertificateDer::from(known.clone()), &[], now())
                 .expect("a known key must pass");
@@ -884,7 +881,7 @@ mod tests {
     /// The `Debug` output names the side only.
     #[test]
     fn debug_names_the_side() {
-        let server = server_verifier(DialKind::Paired, Vec::new(), false);
+        let server = server_verifier(DialKind::Linked, Vec::new(), false);
         assert!(format!("{server:?}").contains("server"));
         let target = DeviceId::from_spki(&fresh_spki());
         let client = PeerVerifier::client(ClientPolicy::Target(target.clone()));

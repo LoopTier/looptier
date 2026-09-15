@@ -2442,7 +2442,7 @@ pub async fn dial_session_by_id(
     // The listener checks our key after we finished our own handshake.
     // This call therefore returns before the listener decides. The session
     // task classifies the refusal on the first read or write.
-    let (stream, outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Paired)
+    let (stream, outcome) = lptr_secure::connect(stream, config, lptr_secure::DialKind::Linked)
         .await
         .map_err(dial_secure_error)?;
 

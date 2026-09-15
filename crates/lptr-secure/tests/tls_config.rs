@@ -141,7 +141,7 @@ fn silent_alpn_config(server: &Party, known: Vec<Vec<u8>>) -> Arc<ServerConfig> 
         .with_protocol_versions(&[&TLS13])
         .expect("the version list must build")
         .with_client_cert_verifier(PeerVerifier::server(
-            DialKind::Paired,
+            DialKind::Linked,
             Arc::new(TestTrust { known }),
             Arc::new(TestGate(false)),
         ))
@@ -201,7 +201,7 @@ async fn handshake_paired() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
@@ -258,7 +258,7 @@ async fn exporter_equal() {
             &listener,
             vec![dialer.spki.clone()],
             false,
-            DialKind::Paired,
+            DialKind::Linked,
         );
 
         let (dialed, listened) = handshake(client_cfg, server_cfg).await;
@@ -306,7 +306,7 @@ async fn alpn_required() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
     let (dialed, listened) = handshake(Arc::new(without), server_cfg).await;
     assert_alert(
@@ -326,7 +326,7 @@ async fn alpn_required() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
     let (dialed, listened) = handshake(Arc::new(version_one), server_cfg).await;
     assert_alert(
@@ -398,7 +398,7 @@ async fn unknown_key_gate_closed() {
         .expect("the dialer configuration must build");
     // The pairing gate is closed, so the pairing dial finds no policy that
     // admits it.
-    let server_cfg = listener_config(&listener, Vec::new(), false, DialKind::Pairing);
+    let server_cfg = listener_config(&listener, Vec::new(), false, DialKind::Link);
 
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
     let listen = tokio::spawn(async move {
@@ -451,7 +451,7 @@ async fn unknown_key_gate_open() {
 
     let client_cfg = client_config(dialer.signer(), ClientPolicy::Target(listener.device_id()))
         .expect("the dialer configuration must build");
-    let server_cfg = listener_config(&listener, Vec::new(), true, DialKind::Pairing);
+    let server_cfg = listener_config(&listener, Vec::new(), true, DialKind::Link);
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
     dialed.expect("the dial must complete");
@@ -470,7 +470,7 @@ async fn unknown_key_gate_open() {
         "the listener must derive the dialer Device ID"
     );
     assert_eq!(
-        SessionMode::from(DialKind::Pairing),
+        SessionMode::from(DialKind::Link),
         SessionMode::PairingOnly,
         "a pairing dial gives a pairing-only session"
     );
@@ -489,7 +489,7 @@ async fn target_mismatch() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
@@ -518,7 +518,7 @@ async fn learn_policy() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
 
     let (dialed, listened) = handshake(client_cfg, server_cfg).await;
@@ -554,7 +554,7 @@ async fn no_resumption() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
     assert_eq!(server_cfg.max_early_data_size, 0, "early data must be off");
     assert_eq!(server_cfg.send_tls13_tickets, 0, "no ticket may leave");
@@ -603,7 +603,7 @@ async fn bad_client_signature_gets_the_uniform_alert() {
         &listener,
         vec![dialer.spki.clone()],
         false,
-        DialKind::Paired,
+        DialKind::Linked,
     );
 
     let (client_io, server_io) = duplex(DUPLEX_SIZE);
@@ -662,7 +662,7 @@ async fn bad_server_signature_gets_the_uniform_alert() {
             known: vec![dialer.spki.clone()],
         }),
         Arc::new(TestGate(false)),
-        DialKind::Paired,
+        DialKind::Linked,
     )
     .expect("the listener configuration must build");
 

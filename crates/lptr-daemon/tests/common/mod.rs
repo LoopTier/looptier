@@ -156,7 +156,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let config = lptr_secure::client_config(party.signer(), ClientPolicy::Target(target))?;
-    lptr_secure::connect(stream, config, DialKind::Paired).await
+    lptr_secure::connect(stream, config, DialKind::Linked).await
 }
 
 /// Make the socket answer with a TCP reset when it closes.

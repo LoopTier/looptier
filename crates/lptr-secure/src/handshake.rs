@@ -294,8 +294,8 @@ fn sas_material_of<T>(
     connection: &rustls::ConnectionCommon<T>,
 ) -> Result<Option<[u8; SAS_MATERIAL_LEN]>, SecureError> {
     match intent {
-        DialKind::Pairing => Ok(Some(export_sas(connection)?)),
-        DialKind::Paired => Ok(None),
+        DialKind::Link => Ok(Some(export_sas(connection)?)),
+        DialKind::Linked => Ok(None),
     }
 }
 
@@ -516,7 +516,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Paired)
+        let (dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Linked)
             .await
             .expect("the dial must complete");
         let (listen_stream, listen_outcome) = listen
@@ -556,7 +556,7 @@ mod tests {
 
             let (client_io, server_io) = duplex(DUPLEX_SIZE);
             let listen = tokio::spawn(async move { accept(server_io, &configs).await });
-            let (mut dial_stream, _) = connect(client_io, client_cfg, DialKind::Paired)
+            let (mut dial_stream, _) = connect(client_io, client_cfg, DialKind::Linked)
                 .await
                 .expect("the X25519 dial must complete");
             let (mut listen_stream, _) = listen
@@ -654,7 +654,7 @@ mod tests {
 
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
-        let (_dial_stream, _) = connect(client_io, client_cfg, DialKind::Paired)
+        let (_dial_stream, _) = connect(client_io, client_cfg, DialKind::Linked)
             .await
             .expect("the dial must complete");
         let (_listen_stream, _) = listen
@@ -831,7 +831,7 @@ mod tests {
 
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
-        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Link)
             .await
             .expect("the dial must complete");
         let (_listen_stream, listen_outcome) = listen
@@ -899,7 +899,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Paired)
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Linked)
             .await
             .expect("the dial must complete");
         let (_listen_stream, listen_outcome) = listen
@@ -935,7 +935,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Link)
             .await
             .expect("the dial must complete");
         let (_listen_stream, listen_outcome) = listen
@@ -969,7 +969,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Pairing)
+        let (_dial_stream, dial_outcome) = connect(client_io, client_cfg, DialKind::Link)
             .await
             .expect("the dial must complete");
         let (_listen_stream, listen_outcome) = listen
@@ -1012,7 +1012,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let dial = connect(client_io, client_cfg, DialKind::Paired).await;
+        let dial = connect(client_io, client_cfg, DialKind::Linked).await;
         let listen_error = listen_error_of(
             listen.await.expect("the listen task must finish"),
             "the listener must refuse the paired dial",
@@ -1052,7 +1052,7 @@ mod tests {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-        let dial = connect(client_io, client_cfg, DialKind::Pairing).await;
+        let dial = connect(client_io, client_cfg, DialKind::Link).await;
         let listen_error = listen_error_of(
             listen.await.expect("the listen task must finish"),
             "the listener must refuse the pairing dial",
@@ -1217,7 +1217,7 @@ mod tests {
             listener.signer(),
             Arc::clone(&trust),
             Arc::clone(&gate),
-            DialKind::Pairing,
+            DialKind::Link,
         )
         .expect("the listener configuration must build");
         assert_eq!(single.alpn_protocols, vec![crate::ALPN_V2.to_vec()]);

@@ -157,17 +157,17 @@ impl ServerConfigs {
                 Arc::clone(&key),
                 Arc::clone(&trust),
                 Arc::clone(&gate),
-                DialKind::Paired,
+                DialKind::Linked,
             )?,
-            pairing: server_config_with_key(key, trust, gate, DialKind::Pairing)?,
+            pairing: server_config_with_key(key, trust, gate, DialKind::Link)?,
         })
     }
 
     /// Return the configuration that serves the given dial intent.
     pub fn of(&self, intent: DialKind) -> Arc<ServerConfig> {
         match intent {
-            DialKind::Paired => Arc::clone(&self.paired),
-            DialKind::Pairing => Arc::clone(&self.pairing),
+            DialKind::Linked => Arc::clone(&self.paired),
+            DialKind::Link => Arc::clone(&self.pairing),
         }
     }
 }
@@ -269,7 +269,7 @@ mod tests {
             signer,
             Arc::new(EmptyTrust),
             Arc::new(ClosedGate),
-            DialKind::Paired,
+            DialKind::Linked,
         )
         .expect("the configuration must build");
 
@@ -287,8 +287,8 @@ mod tests {
         let configs = ServerConfigs::new(signer, Arc::new(EmptyTrust), Arc::new(ClosedGate))
             .expect("both configurations must build");
 
-        let paired = configs.of(DialKind::Paired);
-        let pairing = configs.of(DialKind::Pairing);
+        let paired = configs.of(DialKind::Linked);
+        let pairing = configs.of(DialKind::Link);
         assert!(
             !Arc::ptr_eq(&paired, &pairing),
             "each intent must have its own configuration"

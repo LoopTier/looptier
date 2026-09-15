@@ -287,7 +287,7 @@ async fn paired_link() -> Link {
     };
 
     let listen = tokio::spawn(async move { accept(server_io, &configs).await });
-    let (dial, outcome) = connect(client_io, client_cfg, DialKind::Paired)
+    let (dial, outcome) = connect(client_io, client_cfg, DialKind::Linked)
         .await
         .expect("the dial must complete");
     let (listen, _) = listen
