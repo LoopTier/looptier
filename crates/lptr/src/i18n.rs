@@ -550,6 +550,18 @@ impl Catalog {
     pub fn header_kind(&self) -> String {
         self.get("header-kind")
     }
+    /// Header for the ID column of `grant requests`.
+    pub fn header_request_id(&self) -> String {
+        self.get("header-request-id")
+    }
+    /// Header for the NAME column of `grant requests`.
+    pub fn header_peer_name(&self) -> String {
+        self.get("header-peer-name")
+    }
+    /// Header for the REMAINING column of `grant requests`.
+    pub fn header_remaining(&self) -> String {
+        self.get("header-remaining")
+    }
     /// Header for the SINCE column of `control list`.
     pub fn header_since(&self) -> String {
         self.get("header-since")

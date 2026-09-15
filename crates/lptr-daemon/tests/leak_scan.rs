@@ -36,6 +36,7 @@ use lptr_ipc::{
     PROTOCOL_VERSION, PointParams, ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_trust::link::LinkKind;
 use support::external_signer::ExternalSigner;
 use support::live_link::{Service, holds_bytes, link_outcomes, link_the_two, ping_the_target};
 use support::recording_signer::{RECORDING_SIGNER_TYPE, RecordingSigner};
@@ -285,10 +286,15 @@ async fn prepare_state(service: &Service, third: &Service, peer_prefix: &str) ->
         .lock()
         .expect("the link manager lock must hold");
     let inbound_id = manager
-        .create_inbound(&third.device_id(), listen_outcome, THIRD_NAME)
+        .create_inbound(
+            &third.device_id(),
+            listen_outcome,
+            THIRD_NAME,
+            LinkKind::Control,
+        )
         .expect("the manager must take the inbound request");
     let outbound_id = manager
-        .create_outbound(&third.device_id(), dial_outcome)
+        .create_outbound(&third.device_id(), dial_outcome, LinkKind::Control)
         .expect("the manager must take the outbound request");
     ReplyState {
         peer_prefix: peer_prefix.to_string(),

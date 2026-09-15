@@ -640,7 +640,7 @@ fn handle_grant_requests(daemon: &Daemon) -> ServerMsg {
             id: r.id_hex(),
             peer_short_id: r.peer.short(),
             peer_name: r.claimed_name.clone(),
-            kind: "control".to_string(),
+            kind: r.kind.to_string(),
             remaining_secs: r.remaining().as_secs(),
         })
         .collect();

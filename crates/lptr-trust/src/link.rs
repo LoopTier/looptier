@@ -30,6 +30,45 @@ pub enum Direction {
     Inbound,
 }
 
+/// The kind of a link flow.
+///
+/// The kind says which side gains control. The dialer sends it in the
+/// `link_info` message, and both ends hold it on the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkKind {
+    /// The dialer asks for control of the responder.
+    Control,
+    /// The dialer offers control of itself to the responder.
+    Grant,
+}
+
+impl LinkKind {
+    /// The name of the kind on the wire.
+    pub fn as_wire(&self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Grant => "grant",
+        }
+    }
+
+    /// Read a kind from its name on the wire.
+    ///
+    /// Another name gives `None`. The caller then ends the stream.
+    pub fn from_wire(name: &str) -> Option<Self> {
+        match name {
+            "control" => Some(Self::Control),
+            "grant" => Some(Self::Grant),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for LinkKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_wire())
+    }
+}
+
 /// The state of a link request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestState {
@@ -72,6 +111,8 @@ pub struct LinkRequest {
     pub peer: DeviceId,
     /// The direction.
     pub direction: Direction,
+    /// The kind of the flow.
+    pub kind: LinkKind,
     /// The current state.
     pub state: RequestState,
     /// When the request was created.
@@ -120,6 +161,7 @@ impl std::fmt::Debug for LinkRequest {
             .field("id", &self.id_hex())
             .field("peer", &self.peer)
             .field("direction", &self.direction)
+            .field("kind", &self.kind)
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
@@ -198,6 +240,7 @@ impl LinkManager {
         &mut self,
         peer: &DeviceId,
         outcome: HandshakeOutcome,
+        kind: LinkKind,
     ) -> Result<String, crate::TrustError> {
         // Check if already linked. Fail closed on a poisoned lock.
         {
@@ -248,6 +291,7 @@ impl LinkManager {
             id,
             peer: peer.clone(),
             direction: Direction::Outbound,
+            kind,
             state: RequestState::Pending,
             created_at: now,
             deadline: now + Duration::from_secs(PENDING_WINDOW_SECS),
@@ -268,6 +312,7 @@ impl LinkManager {
         peer: &DeviceId,
         outcome: HandshakeOutcome,
         claimed_name: &str,
+        kind: LinkKind,
     ) -> Result<String, crate::TrustError> {
         // Check if already linked. Fail closed on a poisoned lock.
         {
@@ -339,6 +384,7 @@ impl LinkManager {
             id,
             peer: peer.clone(),
             direction: Direction::Inbound,
+            kind,
             state: RequestState::Pending,
             created_at: now,
             deadline: now + Duration::from_secs(PENDING_WINDOW_SECS),
@@ -366,6 +412,11 @@ impl LinkManager {
     ///
     /// Returns the verification cards (3 triples) and the true index. The
     /// IPC reply carries the cards with NO true-card marker.
+    ///
+    /// This build answers a request of the grant kind with the wrong-state
+    /// error. The write order of that kind belongs to the story that adds
+    /// the `grant add` command. The request keeps its pending state and
+    /// ends at the expiry of the pending window. No marker is written.
     #[allow(clippy::type_complexity)]
     pub fn allow(
         &mut self,
@@ -385,6 +436,13 @@ impl LinkManager {
                 id: request_id.to_string(),
                 state: req.state.to_string(),
                 expected: "pending".to_string(),
+            });
+        }
+        if req.kind != LinkKind::Control {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Control.to_string(),
             });
         }
 
@@ -499,6 +557,17 @@ impl LinkManager {
             Direction::Inbound => self.find_inbound_mut(request_id)?,
             Direction::Outbound => self.find_outbound_mut(request_id)?,
         };
+
+        // The grant kind writes its markers in the story that adds the
+        // `grant add` command. This build fails closed: a flow of that
+        // kind writes nothing.
+        if req.kind != LinkKind::Control {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Control.to_string(),
+            });
+        }
 
         let peer_id = req.peer.clone();
         let peer_key = req
@@ -896,7 +965,9 @@ mod tests {
 
         let (peer_id, outcome) = make_outcome(2);
 
-        let id = mgr.create_outbound(&peer_id, outcome).unwrap();
+        let id = mgr
+            .create_outbound(&peer_id, outcome, LinkKind::Control)
+            .unwrap();
         assert_eq!(id.len(), 8);
 
         let req = mgr.find(&id).unwrap();
@@ -911,10 +982,13 @@ mod tests {
 
         let (peer_id, outcome) = make_outcome(3);
 
-        mgr.create_outbound(&peer_id, outcome).unwrap();
+        mgr.create_outbound(&peer_id, outcome, LinkKind::Control)
+            .unwrap();
 
         let (_, outcome2) = make_outcome(3);
-        let err = mgr.create_outbound(&peer_id, outcome2).unwrap_err();
+        let err = mgr
+            .create_outbound(&peer_id, outcome2, LinkKind::Control)
+            .unwrap_err();
         assert!(matches!(err, crate::TrustError::AlreadyPending));
     }
 
@@ -925,12 +999,15 @@ mod tests {
 
         let (peer_id, outcome) = make_outcome(4);
 
-        let id = mgr.create_outbound(&peer_id, outcome).unwrap();
+        let id = mgr
+            .create_outbound(&peer_id, outcome, LinkKind::Control)
+            .unwrap();
         mgr.cancel(&id).unwrap();
 
         // The slot is now free for a new request.
         let (_, outcome2) = make_outcome(4);
-        mgr.create_outbound(&peer_id, outcome2).unwrap();
+        mgr.create_outbound(&peer_id, outcome2, LinkKind::Control)
+            .unwrap();
     }
 
     /// A wrong pick must clear all verification material from the
@@ -944,7 +1021,9 @@ mod tests {
 
         let (peer_id, outcome) = make_outcome(10);
 
-        let id = mgr.create_inbound(&peer_id, outcome, "test").unwrap();
+        let id = mgr
+            .create_inbound(&peer_id, outcome, "test", LinkKind::Control)
+            .unwrap();
 
         // Allow moves the request to Verifying and sets the cards.
         let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
@@ -985,7 +1064,7 @@ mod tests {
         let (peer_id, outcome) = make_outcome(12);
 
         let id = mgr
-            .create_inbound(&peer_id, outcome, "linked-peer")
+            .create_inbound(&peer_id, outcome, "linked-peer", LinkKind::Control)
             .unwrap();
 
         // Allow moves the request to Verifying and sets the cards.
@@ -1034,7 +1113,7 @@ mod tests {
         let (peer_id, outcome) = make_outcome(5);
 
         let id = mgr
-            .create_inbound(&peer_id, outcome, "hello\x1B[31mworld")
+            .create_inbound(&peer_id, outcome, "hello\x1B[31mworld", LinkKind::Control)
             .unwrap();
 
         let req = mgr.find(&id).unwrap();
@@ -1068,7 +1147,9 @@ mod tests {
             fc.reset().unwrap();
         }
 
-        let id = mgr.create_inbound(&peer_id, outcome, "peer").unwrap();
+        let id = mgr
+            .create_inbound(&peer_id, outcome, "peer", LinkKind::Control)
+            .unwrap();
         let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
         let result = mgr.validate_pick(&id, true_index).unwrap();
         assert!(result);

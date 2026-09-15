@@ -11,6 +11,7 @@ use lptr_daemon::{Daemon, SessionCmd, SessionRequest};
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_secure::session::Session;
 use lptr_secure::{ClientPolicy, DialKind, HandshakeOutcome, ServerConfigs, SessionMode};
+use lptr_trust::link::LinkKind;
 use lptr_trust::wire;
 use lptr_trust::wire::ResponderDecision;
 use tempfile::TempDir;
@@ -150,6 +151,7 @@ pub async fn link_the_two(requester: &Service, target: &Service) -> LinkMaterial
             dial_outcome,
             &target_id,
             &requester_name,
+            LinkKind::Control,
             &requester_manager,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},

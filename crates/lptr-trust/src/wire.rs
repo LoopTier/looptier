@@ -11,7 +11,7 @@
 //! inner header, and the body.
 
 use crate::TrustError;
-use crate::link::{Direction, LinkManager, VERIFICATION_WINDOW_SECS};
+use crate::link::{Direction, LinkKind, LinkManager, VERIFICATION_WINDOW_SECS};
 use crate::verify;
 use lptr_identity::DeviceId;
 use lptr_secure::HandshakeOutcome;
@@ -142,11 +142,19 @@ impl FrameReader {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum LinkMsg {
-    /// Display name exchange (both directions).
+    /// Display name and flow kind exchange (both directions).
     #[serde(rename = "link_info")]
     LinkInfo {
         /// The sender's display name.
         display_name: String,
+        /// The kind of the flow: `control` or `grant`.
+        ///
+        /// The field is absent in the retired form of the message. A
+        /// message without the field, or with another value, ends the
+        /// stream. Use [`LinkMsg::link_info`] to build the message, so
+        /// the value is always a name of [`LinkKind`].
+        #[serde(default)]
+        kind: Option<String>,
     },
     /// The target starts the verification step.
     #[serde(rename = "verify_start")]
@@ -159,7 +167,15 @@ pub enum LinkMsg {
     },
     /// The target denied the request.
     #[serde(rename = "link_deny")]
-    LinkDeny {},
+    LinkDeny {
+        /// Why the target denied the request.
+        ///
+        /// The field holds [`DENY_REASON_LINK_EXISTS`] when the record of
+        /// the target already holds the marker that the flow writes. A
+        /// deny by the person carries no reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     /// Either end cancelled the request.
     #[serde(rename = "link_cancel")]
     LinkCancel {},
@@ -168,6 +184,34 @@ pub enum LinkMsg {
     /// after receiving this message.
     #[serde(rename = "link_ack")]
     LinkAck {},
+}
+
+/// The deny reason of a record that already holds the marker.
+///
+/// The responder sends it instead of a request when its own record for
+/// the dialer already holds the marker that the flow writes.
+pub const DENY_REASON_LINK_EXISTS: &str = "link_exists";
+
+impl LinkMsg {
+    /// Build the `link_info` message of one flow kind.
+    pub fn link_info(display_name: &str, kind: LinkKind) -> Self {
+        Self::LinkInfo {
+            display_name: display_name.to_string(),
+            kind: Some(kind.as_wire().to_string()),
+        }
+    }
+}
+
+/// Read the flow kind of a `link_info` message.
+///
+/// A message without the field, or with another value, gives an error.
+/// The caller then ends the stream and creates no request.
+fn kind_of_link_info(kind: Option<&str>) -> Result<LinkKind, TrustError> {
+    kind.and_then(LinkKind::from_wire)
+        .ok_or_else(|| TrustError::Io {
+            context: "link_info without a known kind".to_string(),
+            source: std::io::Error::other("protocol error"),
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -493,10 +537,14 @@ where
     let mut link_sid: Option<u32> = None;
 
     // Wait for the initiator to open the link stream and send link_info.
-    let peer_name = {
+    // A link_info without a known kind ends the stream here, before any
+    // request exists.
+    let (peer_name, kind) = {
         let msg = recv_link_msg(stream, &mut session, &mut link_sid).await?;
         match msg {
-            LinkMsg::LinkInfo { display_name } => display_name,
+            LinkMsg::LinkInfo { display_name, kind } => {
+                (display_name, kind_of_link_info(kind.as_deref())?)
+            }
             _ => {
                 return Err(TrustError::Io {
                     context: "expected link_info from initiator".to_string(),
@@ -514,19 +562,39 @@ where
         stream,
         &mut session,
         link_stream_id,
-        &LinkMsg::LinkInfo {
-            display_name: local_display_name.to_string(),
-        },
+        &LinkMsg::link_info(local_display_name, kind),
     )
     .await?;
 
-    // Create the inbound pending request.
-    let request_id = {
+    // Create the inbound pending request. A record that already holds
+    // the marker of this flow denies the request with that reason. The
+    // deny writes nothing and creates no request.
+    let created = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
             context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
-        mgr.create_inbound(&peer_id, outcome.clone(), &peer_name)?
+        mgr.create_inbound(&peer_id, outcome.clone(), &peer_name, kind)
+    };
+    let request_id = match created {
+        Ok(id) => id,
+        Err(TrustError::LinkExists) => {
+            send_link_msg(
+                stream,
+                &mut session,
+                link_stream_id,
+                &LinkMsg::LinkDeny {
+                    reason: Some(DENY_REASON_LINK_EXISTS.to_string()),
+                },
+            )
+            .await?;
+            return Ok(ResponderResult {
+                request_id: String::new(),
+                linked: false,
+                cancelled_by_requester: false,
+            });
+        }
+        Err(other) => return Err(other),
     };
 
     // Notify the caller so it can register the rendezvous channels.
@@ -639,7 +707,15 @@ where
                 });
             }
         }
-        send_link_msg(stream, &mut session, link_stream_id, &LinkMsg::LinkDeny {}).await?;
+        // The person denied the request, so the message carries no
+        // reason.
+        send_link_msg(
+            stream,
+            &mut session,
+            link_stream_id,
+            &LinkMsg::LinkDeny { reason: None },
+        )
+        .await?;
         return Ok(ResponderResult {
             request_id,
             linked: false,
@@ -929,6 +1005,11 @@ pub struct InitiatorResult {
     pub cancelled: bool,
     /// The derived verification triple (set when verification starts).
     pub triple: Option<[u8; verify::TRIPLE_LEN]>,
+    /// The reason of a deny by the target, when the target sent one.
+    ///
+    /// The value is [`DENY_REASON_LINK_EXISTS`] when the record of the
+    /// target already holds the marker that the flow writes.
+    pub deny_reason: Option<String>,
 }
 
 /// Run the initiator (requester) side of the link flow.
@@ -960,6 +1041,7 @@ pub async fn run_initiator<S>(
     outcome: HandshakeOutcome,
     target: &DeviceId,
     local_display_name: &str,
+    kind: LinkKind,
     manager: &Arc<Mutex<LinkManager>>,
     cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
@@ -976,6 +1058,7 @@ where
         outcome,
         target,
         local_display_name,
+        kind,
         manager,
         cancel_rx,
         on_request_created,
@@ -1003,6 +1086,7 @@ async fn run_initiator_flow<S>(
     outcome: HandshakeOutcome,
     target: &DeviceId,
     local_display_name: &str,
+    kind: LinkKind,
     manager: &Arc<Mutex<LinkManager>>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
@@ -1035,13 +1119,11 @@ where
     // refusal of the listener ends the dial here.
     send_first_frame(stream, &open_frame).await?;
 
-    // Send link_info.
+    // Send link_info with the kind of this flow.
     let info_frame = build_link_frame(
         &session,
         link_stream_id,
-        &LinkMsg::LinkInfo {
-            display_name: local_display_name.to_string(),
-        },
+        &LinkMsg::link_info(local_display_name, kind),
     )?;
     send_first_frame(stream, &info_frame).await?;
 
@@ -1057,13 +1139,22 @@ where
         // The target answered. The refusal window closes here.
         *peer_frame_seen = true;
         match msg {
-            LinkMsg::LinkInfo { display_name } => display_name,
-            LinkMsg::LinkDeny {} => {
+            LinkMsg::LinkInfo {
+                display_name,
+                kind: peer_kind,
+            } => {
+                // The answer of the target carries the kind too. A
+                // message without a known kind ends the stream.
+                kind_of_link_info(peer_kind.as_deref())?;
+                display_name
+            }
+            LinkMsg::LinkDeny { reason } => {
                 return Ok(InitiatorResult {
                     request_id: String::new(),
                     linked: false,
                     cancelled: false,
                     triple: None,
+                    deny_reason: reason,
                 });
             }
             _ => {
@@ -1081,7 +1172,7 @@ where
             context: "lock link manager".to_string(),
             source: std::io::Error::other("poisoned"),
         })?;
-        let id = mgr.create_outbound(target, outcome.clone())?;
+        let id = mgr.create_outbound(target, outcome.clone(), kind)?;
         mgr.set_outbound_name(&peer_name);
         id
     };
@@ -1142,6 +1233,7 @@ where
                 linked: false,
                 cancelled: true,
                 triple: None,
+                deny_reason: None,
             });
         }
         PendingOutcome::ReadError(e) => {
@@ -1231,6 +1323,7 @@ where
                         linked: false,
                         cancelled: true,
                         triple: Some(triple),
+                        deny_reason: None,
                     });
                 }
                 VerifyOutcome::Timeout => {
@@ -1263,6 +1356,7 @@ where
                             linked: false,
                             cancelled: true,
                             triple: Some(triple),
+                            deny_reason: None,
                         });
                     }
 
@@ -1287,6 +1381,7 @@ where
                         linked: true,
                         cancelled: false,
                         triple: Some(triple),
+                        deny_reason: None,
                     })
                 }
                 LinkMsg::VerifyResult { ok: false } => {
@@ -1302,6 +1397,7 @@ where
                         linked: false,
                         cancelled: false,
                         triple: Some(triple),
+                        deny_reason: None,
                     })
                 }
                 _ => Err(TrustError::Io {
@@ -1310,7 +1406,7 @@ where
                 }),
             }
         }
-        LinkMsg::LinkDeny {} => {
+        LinkMsg::LinkDeny { .. } => {
             // A deny is not a verification failure. Set the state to
             // Denied without bumping the cooldown counter.
             {
@@ -1325,6 +1421,7 @@ where
                 linked: false,
                 cancelled: false,
                 triple: None,
+                deny_reason: None,
             })
         }
         LinkMsg::LinkCancel {} => {
@@ -1340,6 +1437,7 @@ where
                 linked: false,
                 cancelled: true,
                 triple: None,
+                deny_reason: None,
             })
         }
         _ => Err(TrustError::Io {

@@ -234,6 +234,8 @@ emoji-63 = pin
 # -- Link and grant output --
 header-link = LINK
 header-kind = KIND
+header-request-id = ID
+header-remaining = REMAINING
 header-since = SINCE
 header-granted = GRANTED
 header-processes = PROCESSES

@@ -4,16 +4,57 @@
 use lptr::i18n::Catalog;
 use lptr_ipc::{GrantAllowResult, GrantRequestsList};
 
-/// Print the list of inbound link requests.
+/// Print the list of inbound link requests as a table.
+///
+/// Columns: ID (the request ID), POINT (the peer short ID), NAME, KIND,
+/// and REMAINING (the seconds left in the pending window). The KIND
+/// value is `control` when the peer asks for control of this Point, and
+/// `grant` when the peer offers control of itself. All labels and both
+/// kind values come from the message catalog.
 pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     if list.requests.is_empty() {
         println!("{}", cat.msg_no_grant_requests());
         return;
     }
+
+    let header_id = cat.header_request_id();
+    let header_point = cat.header_point();
+    let header_name = cat.header_peer_name();
+    let header_kind = cat.header_kind();
+    let header_remaining = cat.header_remaining();
+
+    // The kind value of a row. An unknown value prints as it arrived, so
+    // the row never hides a request.
+    let kind_of = |kind: &str| match kind {
+        "control" => cat.kind_control(),
+        "grant" => cat.kind_grant(),
+        other => other.to_string(),
+    };
+
+    let mut w_id = header_id.len();
+    let mut w_point = header_point.len();
+    let mut w_name = header_name.len();
+    let mut w_kind = header_kind.len();
+    for r in &list.requests {
+        w_id = w_id.max(r.id.len());
+        w_point = w_point.max(r.peer_short_id.len());
+        w_name = w_name.max(r.peer_name.chars().count());
+        w_kind = w_kind.max(kind_of(&r.kind).chars().count());
+    }
+
+    println!(
+        "{:<w_id$}  {:<w_point$}  {:<w_name$}  {:<w_kind$}  {}",
+        header_id, header_point, header_name, header_kind, header_remaining,
+    );
+
     for r in &list.requests {
         println!(
-            "{} {} ({}) {}s",
-            r.id, r.peer_short_id, r.peer_name, r.remaining_secs,
+            "{:<w_id$}  {:<w_point$}  {:<w_name$}  {:<w_kind$}  {}s",
+            r.id,
+            r.peer_short_id,
+            r.peer_name,
+            kind_of(&r.kind),
+            r.remaining_secs,
         );
     }
 }

@@ -5,7 +5,7 @@ use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};
 use lptr_secure::{
     ClientPolicy, DialKind, HandshakeOutcome, LinkGate, SessionMode, TrustLookup, TrustState,
 };
-use lptr_trust::link::LinkManager;
+use lptr_trust::link::{LinkKind, LinkManager};
 use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire;
 use lptr_trust::wire::ResponderDecision;
@@ -150,6 +150,7 @@ async fn happy_path_link() {
             dial_outcome,
             &id_b2,
             &name_a,
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -256,6 +257,7 @@ async fn wrong_pick_aborts() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -340,6 +342,7 @@ async fn deny_aborts() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -404,6 +407,7 @@ async fn remove_blocks_known_keys() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -485,6 +489,7 @@ async fn inbound_without_ipc_denies() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -552,6 +557,7 @@ async fn request_to_linked_target_stops() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -582,7 +588,7 @@ async fn request_to_linked_target_stops() {
     // Try to create a second outbound request to the same peer.
     let result = {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, second_outcome)
+        mgr.create_outbound(&id_b, second_outcome, LinkKind::Control)
     };
 
     assert!(
@@ -647,6 +653,7 @@ async fn verify_timeout_aborts() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -746,13 +753,17 @@ async fn cooldown_rejects_globally() {
     // Both inbound requests from B and C must be rejected.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        let err_b = mgr.create_inbound(&id_b, b_outcome, "B").unwrap_err();
+        let err_b = mgr
+            .create_inbound(&id_b, b_outcome, "B", LinkKind::Control)
+            .unwrap_err();
         assert!(
             matches!(err_b, lptr_trust::TrustError::CooldownActive { .. }),
             "request from B must be rejected: {err_b:?}"
         );
 
-        let err_c = mgr.create_inbound(&id_c, c_outcome, "C").unwrap_err();
+        let err_c = mgr
+            .create_inbound(&id_c, c_outcome, "C", LinkKind::Control)
+            .unwrap_err();
         assert!(
             matches!(err_c, lptr_trust::TrustError::CooldownActive { .. }),
             "request from C must be rejected: {err_c:?}"
@@ -792,13 +803,16 @@ async fn one_pending_per_direction() {
     // Create the first inbound from B. It must succeed.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_inbound(&id_b, b_outcome, "B").unwrap();
+        mgr.create_inbound(&id_b, b_outcome, "B", LinkKind::Control)
+            .unwrap();
     }
 
     // A second inbound from C must be rejected.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        let err = mgr.create_inbound(&id_c, c_outcome, "C").unwrap_err();
+        let err = mgr
+            .create_inbound(&id_c, c_outcome, "C", LinkKind::Control)
+            .unwrap_err();
         assert!(
             matches!(err, lptr_trust::TrustError::AlreadyPending),
             "second inbound must be rejected: {err:?}"
@@ -833,21 +847,23 @@ async fn run_tiebreak_case() {
     // Create outbound on both sides first.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, ab_dial_outcome.clone()).unwrap();
+        mgr.create_outbound(&id_b, ab_dial_outcome.clone(), LinkKind::Control)
+            .unwrap();
     }
     {
         let mut mgr = mgr_b.lock().unwrap();
-        mgr.create_outbound(&id_a, ba_dial_outcome.clone()).unwrap();
+        mgr.create_outbound(&id_a, ba_dial_outcome.clone(), LinkKind::Control)
+            .unwrap();
     }
 
     // Create inbound on both sides. The tie-break fires here.
     let a_inbound = {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_inbound(&id_b, ba_listen_outcome.clone(), "B")
+        mgr.create_inbound(&id_b, ba_listen_outcome.clone(), "B", LinkKind::Control)
     };
     let b_inbound = {
         let mut mgr = mgr_b.lock().unwrap();
-        mgr.create_inbound(&id_a, ab_listen_outcome.clone(), "A")
+        mgr.create_inbound(&id_a, ab_listen_outcome.clone(), "A", LinkKind::Control)
     };
 
     if a_smaller {
@@ -983,7 +999,8 @@ async fn spoofed_target_id_aborts() {
     // The outbound request to the real target must succeed.
     {
         let mut mgr = mgr_a.lock().unwrap();
-        mgr.create_outbound(&id_b, real_outcome).unwrap();
+        mgr.create_outbound(&id_b, real_outcome, LinkKind::Control)
+            .unwrap();
     }
 
     // Clean: no trust record was written.
@@ -1022,6 +1039,7 @@ async fn malicious_name_sanitized_in_store() {
             dial_outcome,
             &id_b2,
             &name_a,
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1112,6 +1130,7 @@ async fn external_decision_allow_after_delay() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1194,6 +1213,7 @@ async fn external_decision_deny() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1261,6 +1281,7 @@ async fn external_decision_timeout() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1361,9 +1382,10 @@ async fn responder_detects_requester_abort() {
             .unwrap();
 
         // Send link_info.
-        let msg = wire::encode_msg(&lptr_trust::wire::LinkMsg::LinkInfo {
-            display_name: "Device A".to_string(),
-        })
+        let msg = wire::encode_msg(&lptr_trust::wire::LinkMsg::link_info(
+            "Device A",
+            LinkKind::Control,
+        ))
         .unwrap();
         let data_frame = session
             .mux()
@@ -1444,6 +1466,7 @@ async fn initiator_silent_peer_overall_bound() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1527,6 +1550,7 @@ async fn verify_start_before_decide_callback() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -1617,6 +1641,7 @@ async fn initiator_timeout_cleans_outbound_slot() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             move |request_id: &str| {
@@ -1706,7 +1731,8 @@ fn deny_verifying_request_returns_wrong_state() {
     // Create an inbound pending request.
     let request_id = {
         let mut m = mgr.lock().unwrap();
-        m.create_inbound(&peer_id, outcome, "peer-b").unwrap()
+        m.create_inbound(&peer_id, outcome, "peer-b", LinkKind::Control)
+            .unwrap()
     };
 
     // Move the request to Verifying by calling allow().
@@ -1751,7 +1777,8 @@ fn deny_verifying_request_returns_wrong_state() {
     }
     let id2 = {
         let mut m = mgr.lock().unwrap();
-        m.create_inbound(&peer_id, outcome2, "peer-b").unwrap()
+        m.create_inbound(&peer_id, outcome2, "peer-b", LinkKind::Control)
+            .unwrap()
     };
     {
         let mut m = mgr.lock().unwrap();
@@ -1792,6 +1819,7 @@ async fn initiator_cancel_during_pending_reaches_responder() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -1889,6 +1917,7 @@ async fn cancel_during_verification_no_trust() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2097,6 +2126,7 @@ async fn cancel_race_50_iterations_never_asymmetric() {
                 dial_outcome,
                 &id_b2,
                 "Device A",
+                LinkKind::Control,
                 &mgr_a2,
                 cancel_rx,
                 |_| {},
@@ -2209,6 +2239,7 @@ async fn ack_lost_leaves_requester_linked_target_empty() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -2309,6 +2340,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2410,6 +2442,7 @@ async fn drain_catches_buffered_cancel_before_trust() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             cancel_rx,
             |_| {},
@@ -2598,6 +2631,7 @@ async fn requester_write_failure_prevents_ack() {
             dial_outcome,
             &id_b2,
             "Device A",
+            LinkKind::Control,
             &mgr_a2,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
@@ -2703,6 +2737,7 @@ async fn refused_link_dial(delay: std::time::Duration) -> lptr_trust::TrustError
         outcome,
         &target.id,
         "Requester",
+        LinkKind::Control,
         &mgr,
         tokio::sync::oneshot::channel::<()>().1,
         |_| {},
@@ -2794,6 +2829,7 @@ async fn an_admitted_close_is_no_link_refusal() {
         outcome,
         &target.id,
         "Requester",
+        LinkKind::Control,
         &mgr,
         tokio::sync::oneshot::channel::<()>().1,
         |_| {},
@@ -2946,6 +2982,7 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
         dial_outcome,
         &target_id,
         "Requester",
+        LinkKind::Control,
         &mgr_a,
         tokio::sync::oneshot::channel::<()>().1,
         |_| {},

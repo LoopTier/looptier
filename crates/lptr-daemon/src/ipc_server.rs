@@ -762,6 +762,7 @@ async fn handle_control_request_flow(
             outcome,
             &target_id,
             &local_name,
+            lptr_trust::link::LinkKind::Control,
             &mgr,
             cancel_rx,
             move |request_id: &str| {
@@ -1078,6 +1079,7 @@ async fn handle_control_request_flow(
         outcome,
         &target_id,
         &local_name,
+        lptr_trust::link::LinkKind::Control,
         &mgr,
         cancel_rx,
         move |request_id: &str| {
@@ -1461,8 +1463,13 @@ mod tests {
 
         let inbound_id = {
             let mut mgr = daemon.link_manager().lock().expect("lock");
-            mgr.create_inbound(&peer_id, outcome, "fake-peer")
-                .expect("create inbound")
+            mgr.create_inbound(
+                &peer_id,
+                outcome,
+                "fake-peer",
+                lptr_trust::link::LinkKind::Control,
+            )
+            .expect("create inbound")
         };
 
         // Verify the inbound exists.
