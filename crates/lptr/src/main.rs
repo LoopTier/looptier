@@ -412,7 +412,7 @@ fn main() {
             // The handler printed the report. A second line would repeat it.
             CliError::Reported => {}
         }
-        process::exit(1);
+        process::exit(lptr_ipc::EXIT_CODE_ERROR);
     }
 }
 

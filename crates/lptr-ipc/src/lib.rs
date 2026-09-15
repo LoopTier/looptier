@@ -49,6 +49,13 @@ pub const EXIT_CODE_STOPPED: i32 = 3;
 /// Exit code for a usage error, such as a removed command.
 pub const EXIT_CODE_USAGE: i32 = 2;
 
+/// Exit code for a command that the Service or the client refused.
+///
+/// Every refusal of a command ends with this code. A refused capability
+/// stream carries `no_grant` or `no_provider` to the CLI. The CLI then
+/// prints the catalog line of that code and exits with this code.
+pub const EXIT_CODE_ERROR: i32 = 1;
+
 // ---------------------------------------------------------------------------
 // Envelope types
 // ---------------------------------------------------------------------------

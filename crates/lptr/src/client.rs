@@ -59,6 +59,43 @@ pub const LINK_STREAM_FIRST_READ_TIMEOUT_SECS: u64 = 240;
 /// that waits forever on a service that never answers.
 pub const LINK_STREAM_READ_TIMEOUT_SECS: u64 = 180;
 
+/// The argument that the `no_provider` line takes.
+///
+/// The line names the capability that the Target serves with no
+/// provider. The Service sends the wire name of that capability.
+pub const CAPABILITY_ARG: &str = "capability";
+
+/// The catalog key that renders one refusal code.
+///
+/// The Target answers a capability stream with a stable code. The
+/// Service carries that code to the CLI. Another code gives nothing:
+/// the caller then keeps its own error.
+pub fn refusal_catalog_key(code: &str) -> Option<&'static str> {
+    match code {
+        ERR_NO_GRANT => Some("error-no-grant"),
+        ERR_NO_PROVIDER => Some("error-no-provider"),
+        _ => None,
+    }
+}
+
+/// Build the client error of one refused capability stream.
+///
+/// The CLI prints the catalog line of the code and exits with
+/// [`lptr_ipc::EXIT_CODE_ERROR`], like every other client error. The
+/// `no_provider` line names the capability, so the caller gives the
+/// wire name of it. A code outside the two gives nothing.
+///
+/// The capability commands of a later feature call this function. This
+/// feature holds the map and its test only.
+pub fn refusal_error(code: &str, capability: Option<&str>) -> Option<ClientError> {
+    let key = refusal_catalog_key(code)?;
+    let mut args = std::collections::BTreeMap::new();
+    if let Some(capability) = capability {
+        args.insert(CAPABILITY_ARG.to_string(), capability.to_string());
+    }
+    Some(ClientError::IpcError(IpcError::with_args(code, key, args)))
+}
+
 /// Errors from the IPC client.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
@@ -331,6 +368,64 @@ async fn read_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::Catalog;
+
+    /// The two refusal codes reach their catalog lines.
+    ///
+    /// The Target refuses a capability stream with a stable code. The
+    /// CLI prints the line of that code and exits with code 1. The
+    /// `no_provider` line names the capability.
+    ///
+    /// Falsification: map `no_provider` to the `no_grant` key. The
+    /// capability then leaves the line and the test goes RED.
+    #[test]
+    fn refusal_codes_reach_their_catalog_lines() {
+        let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+        let no_grant = refusal_error(ERR_NO_GRANT, None).expect("the code must map");
+        let ClientError::IpcError(error) = &no_grant else {
+            panic!("the refusal must be an IPC error: {no_grant:?}");
+        };
+        assert_eq!(error.code, ERR_NO_GRANT, "the code stays stable");
+        assert_eq!(error.key, "error-no-grant", "the key names the line");
+        let line = cat.render_client_error(&no_grant);
+        assert!(
+            line.contains("no grant"),
+            "the line must name the missing grant: {line}"
+        );
+
+        let no_provider =
+            refusal_error(ERR_NO_PROVIDER, Some("terminal")).expect("the code must map");
+        let ClientError::IpcError(error) = &no_provider else {
+            panic!("the refusal must be an IPC error: {no_provider:?}");
+        };
+        assert_eq!(error.code, ERR_NO_PROVIDER, "the code stays stable");
+        assert_eq!(error.key, "error-no-provider", "the key names the line");
+        assert_eq!(
+            error.args.get(CAPABILITY_ARG).map(String::as_str),
+            Some("terminal"),
+            "the line takes the capability"
+        );
+        let line = cat.render_client_error(&no_provider);
+        assert!(
+            line.contains("terminal"),
+            "the line must name the capability: {line}"
+        );
+        assert!(
+            !line.contains('{'),
+            "the line must hold no open placeholder: {line}"
+        );
+
+        assert!(
+            refusal_error("dial_failed", None).is_none(),
+            "another code keeps its own error"
+        );
+        assert_eq!(
+            lptr_ipc::EXIT_CODE_ERROR,
+            1,
+            "a refused command exits with code 1"
+        );
+    }
 
     /// The link stream deadline must stay at or above the sum of the
     /// two service-side windows. A shorter deadline would cut a
