@@ -481,38 +481,46 @@ fn en_catalog_path() -> std::path::PathBuf {
         .join("lptr.ftl")
 }
 
-/// No tracked text file of the repository holds a retired word.
+/// The result of one word scan.
+struct ScanResult {
+    /// One line for each finding. Each line starts with the path.
+    hits: Vec<String>,
+    /// The number of files that the scan read.
+    files: usize,
+}
+
+/// Scan the given paths for the retired words.
 ///
-/// The relation is the link. The scan reads every tracked file with a
-/// kind of [`SCANNED_EXTENSIONS`]: Rust, the 16 catalogs, TOML,
-/// Markdown, and Go. [`EXEMPT_PREFIXES`] names the two paths that stay
-/// out. The match is case-insensitive and whole-word, so `keypair` and
-/// `repair` pass. The scan also refuses the retired command form in
-/// every file. That rule covers the catalog with the prose stem.
-///
-/// Falsification: write the retired past form in any source comment.
-/// This test then finds it and goes RED.
-#[test]
-fn no_old_words_in_core() {
+/// `root` is the repository root, and every path is relative to it. The
+/// scan checks the path itself, because the rule covers file names too.
+/// It then reads the file and checks every line. A file that no read
+/// can answer is a hit with its path. The scan passes over no file in
+/// silence. A path with a prefix of [`EXEMPT_PREFIXES`] stays out.
+fn scan_for_retired_words(root: &std::path::Path, paths: &[String]) -> ScanResult {
     let words = retired_words();
     let stem = retired_stem();
     let command_form = format!("lptr {stem}");
-    let root = core_root();
     let mut hits: Vec<String> = Vec::new();
-    let mut scanned = 0usize;
+    let mut files = 0usize;
 
-    for relative in tracked_scan_files() {
+    for relative in paths {
         if EXEMPT_PREFIXES
             .iter()
             .any(|prefix| relative.starts_with(prefix))
         {
             continue;
         }
-        let content = match std::fs::read_to_string(root.join(&relative)) {
+        if words.iter().any(|word| holds_whole_word(relative, word)) {
+            hits.push(format!("{relative}: the path holds a retired word"));
+        }
+        let content = match std::fs::read_to_string(root.join(relative)) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(e) => {
+                hits.push(format!("{relative}: the scan cannot read this file: {e}"));
+                continue;
+            }
         };
-        scanned += 1;
+        files += 1;
         // The French catalog names a peer with the bare stem. That word
         // is prose of the translation. The scan of that file therefore
         // drops the stem and keeps the two other forms.
@@ -532,15 +540,82 @@ fn no_old_words_in_core() {
         }
     }
     hits.sort();
+    ScanResult { hits, files }
+}
+
+/// No tracked text file of the repository holds a retired word.
+///
+/// The relation is the link. The scan reads every tracked file with a
+/// kind of [`SCANNED_EXTENSIONS`]: Rust, the 16 catalogs, TOML,
+/// Markdown, and Go. [`EXEMPT_PREFIXES`] names the two paths that stay
+/// out. The match is case-insensitive and whole-word, so `keypair` and
+/// `repair` pass. The scan also refuses the retired command form in
+/// every file. That rule covers the catalog with the prose stem.
+///
+/// Falsification: write the retired past form in any source comment.
+/// This test then finds it and goes RED.
+#[test]
+fn no_old_words_in_core() {
+    let result = scan_for_retired_words(&core_root(), &tracked_scan_files());
 
     assert!(
-        scanned >= MIN_SCANNED_FILES,
-        "the scan read {scanned} files, fewer than the floor {MIN_SCANNED_FILES}"
+        result.files >= MIN_SCANNED_FILES,
+        "the scan read {} files, fewer than the floor {MIN_SCANNED_FILES}",
+        result.files
     );
     assert!(
-        hits.is_empty(),
+        result.hits.is_empty(),
         "the retired relation words are still in the workspace:\n  {}",
-        hits.join("\n  ")
+        result.hits.join("\n  ")
+    );
+}
+
+/// A path whose file name holds a retired word is a hit.
+///
+/// The rule covers file names, not only the text inside a file.
+///
+/// Falsification: drop the path check of the scan. The scan then
+/// reports nothing and this test goes RED.
+#[test]
+fn scan_catches_a_retired_file_name() {
+    let tmp = TempDir::new().unwrap();
+    let name = format!("{}-notes.md", retired_words()[2]);
+    std::fs::write(tmp.path().join(&name), "this text holds no such word\n")
+        .expect("write the fixture file");
+
+    let result = scan_for_retired_words(tmp.path(), std::slice::from_ref(&name));
+    assert_eq!(result.files, 1, "the scan reads the fixture file");
+    assert!(
+        result.hits.iter().any(|hit| hit.starts_with(&name)),
+        "the scan must name the path: {:?}",
+        result.hits
+    );
+}
+
+/// A file that the scan cannot read is a hit with its path.
+///
+/// A silent skip would leave a file unchecked, and the check would stay
+/// green with no coverage.
+///
+/// Falsification: skip a read error. The scan then reports nothing and
+/// this test goes RED.
+#[test]
+fn scan_reports_a_read_error_with_the_path() {
+    let tmp = TempDir::new().unwrap();
+    let missing = "no-such-file.md".to_string();
+
+    let result = scan_for_retired_words(tmp.path(), std::slice::from_ref(&missing));
+    assert_eq!(result.files, 0, "the scan read no file");
+    assert_eq!(
+        result.hits.len(),
+        1,
+        "the read error is one hit: {:?}",
+        result.hits
+    );
+    assert!(
+        result.hits[0].starts_with(&missing),
+        "the hit must name the path: {}",
+        result.hits[0]
     );
 }
 
