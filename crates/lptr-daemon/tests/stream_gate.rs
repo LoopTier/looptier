@@ -616,6 +616,17 @@ async fn link_only_session_allows_link_only() {
             .is_none(),
         "the violation must write no grant"
     );
+
+    // The peer read no answer on that stream. The Target closes the
+    // connection, so the next read ends the stream.
+    drop(stream);
+    let read = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut peer_stream))
+        .await
+        .expect("the end must arrive inside the deadline");
+    assert!(
+        read.is_err(),
+        "a link-only violation sends no answer and ends the stream"
+    );
 }
 
 /// One refusal writes one debug line, and the line holds no body.
