@@ -651,15 +651,22 @@ pub struct FailureCounter {
 }
 
 impl FailureCounter {
-    /// Load the failure counter from disk. A missing or corrupt file
-    /// starts at zero with a log message.
+    /// Load the failure counter from disk.
     ///
-    /// The load renames the retired state file once. See
-    /// [`rename_retired_state_file`].
+    /// A data directory with no state file starts at zero: the Point
+    /// made no verification attempt yet. A state file that exists but
+    /// gives no readable content activates the maximum cooldown. A
+    /// corrupt file does the same. A lost counter would clear the
+    /// cooldown that protects the verification ceremony.
+    ///
+    /// The load moves the retired state file once. See
+    /// [`move_retired_state_file`]. When that move fails, the load reads
+    /// the retired file.
     pub fn load(data_dir: PathBuf) -> Self {
-        rename_retired_state_file(&data_dir);
+        move_retired_state_file(&data_dir);
         let path = data_dir.join(LINK_STATE_FILE);
-        if !path.exists() {
+        let retired = data_dir.join(RETIRED_STATE_FILE);
+        if !path.exists() && !retired.exists() {
             return Self {
                 consecutive: 0,
                 cooldown_until: None,
@@ -667,15 +674,13 @@ impl FailureCounter {
             };
         }
 
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!("failed to read link state file, starting fresh: {e}");
-                return Self {
-                    consecutive: 0,
-                    cooldown_until: None,
-                    data_dir,
-                };
+        // The current file wins. The retired file answers only when the
+        // move failed and left it behind.
+        let content = match read_state_file(&path).or_else(|| read_state_file(&retired)) {
+            Some(c) => c,
+            None => {
+                tracing::warn!("no readable link state file, failing closed");
+                return Self::in_max_cooldown(data_dir);
             }
         };
 
@@ -686,15 +691,7 @@ impl FailureCounter {
                 // Set consecutive to the threshold and cooldown to the
                 // cap, then replace the file.
                 tracing::warn!("corrupt link state file, failing closed: {e}");
-                let recovered = Self {
-                    consecutive: COOLDOWN_THRESHOLD,
-                    cooldown_until: Some(
-                        SystemTime::now() + Duration::from_secs(MAX_COOLDOWN_SECS),
-                    ),
-                    data_dir,
-                };
-                let _ = recovered.save();
-                return recovered;
+                return Self::in_max_cooldown(data_dir);
             }
         };
 
@@ -717,6 +714,24 @@ impl FailureCounter {
             cooldown_until,
             data_dir,
         }
+    }
+
+    /// Build a counter that holds the maximum cooldown, and save it.
+    ///
+    /// The save replaces the unusable state file. A failed save leaves
+    /// the file unusable, so the next load reads no state and activates
+    /// the maximum cooldown again. The cooldown therefore stays until a
+    /// save succeeds.
+    fn in_max_cooldown(data_dir: PathBuf) -> Self {
+        let recovered = Self {
+            consecutive: COOLDOWN_THRESHOLD,
+            cooldown_until: Some(SystemTime::now() + Duration::from_secs(MAX_COOLDOWN_SECS)),
+            data_dir,
+        };
+        if let Err(e) = recovered.save() {
+            tracing::warn!("failed to write the link state file: {e}");
+        }
+        recovered
     }
 
     /// Record a verification failure and save to disk.
@@ -790,21 +805,45 @@ impl std::fmt::Debug for FailureCounter {
 // Helpers
 // ---------------------------------------------------------------------------
 
-/// Rename the retired state file to the link state file, once.
+/// Move the retired state file to the link state file, once.
 ///
-/// The rename runs when the retired file exists and the new file does
-/// not. The content stays. With both files present the retired file
-/// stays and the new file wins. The new file is the current state.
-/// A failed rename leaves both files and logs a warning. The counter
-/// then starts at zero, which fails closed.
-fn rename_retired_state_file(data_dir: &Path) {
+/// The move runs when the retired file exists and the link state file
+/// does not. The content stays. With both files present the retired
+/// file stays and the link state file wins: it is the current state.
+///
+/// The move is a hard link and a remove, not a rename. A hard link
+/// never replaces a file that exists. A link state file that another
+/// process writes after the check above therefore stays. A failed move
+/// leaves the retired file, and [`FailureCounter::load`] then reads it.
+fn move_retired_state_file(data_dir: &Path) {
     let retired = data_dir.join(RETIRED_STATE_FILE);
     let current = data_dir.join(LINK_STATE_FILE);
     if !retired.exists() || current.exists() {
         return;
     }
-    if let Err(e) = fs::rename(&retired, &current) {
-        tracing::warn!("failed to rename the retired state file: {e}");
+    if let Err(e) = fs::hard_link(&retired, &current) {
+        tracing::warn!("failed to move the retired state file: {e}");
+        return;
+    }
+    if let Err(e) = fs::remove_file(&retired) {
+        tracing::warn!("failed to remove the retired state file: {e}");
+    }
+}
+
+/// Read a state file. `None` means the file is absent or unreadable.
+///
+/// An unreadable file that exists gets a log message. The caller then
+/// fails closed.
+fn read_state_file(path: &Path) -> Option<String> {
+    if !path.exists() {
+        return None;
+    }
+    match fs::read_to_string(path) {
+        Ok(content) => Some(content),
+        Err(e) => {
+            tracing::warn!("failed to read {}: {e}", path.display());
+            None
+        }
     }
 }
 
@@ -1574,6 +1613,97 @@ mod tests {
             fs::read_to_string(&retired).expect("read the retired file"),
             other,
             "the retired file keeps its content"
+        );
+    }
+
+    /// A failed move of the retired state file keeps the cooldown.
+    ///
+    /// A directory without the write bit makes the move fail. The
+    /// retired file stays, and the load reads it. The counter and the
+    /// cooldown come from that file. A lost counter would clear the
+    /// cooldown of the verification ceremony.
+    ///
+    /// Falsification: read the current file only. The load then finds
+    /// no state, the cooldown goes, and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn rename_failure_keeps_cooldown() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let retired = dir.join(RETIRED_STATE_FILE);
+        let deadline = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs()
+            + 600;
+        let content = format!(
+            "{{\n  \"consecutive_failures\": 4,\n  \"cooldown_until_unix\": {deadline}\n}}"
+        );
+        fs::write(&retired, &content).expect("write the retired file");
+        // The move needs the write bit of the directory. Without it the
+        // hard link fails, so the retired file stays.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .expect("make the directory read-only");
+
+        let counter = FailureCounter::load(dir.clone());
+
+        // Give the write bit back before the assertions, so the
+        // temporary directory always goes.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .expect("make the directory writable again");
+
+        assert_eq!(
+            counter.consecutive, 4,
+            "the counter comes from the retired file"
+        );
+        assert!(counter.is_in_cooldown(), "the cooldown stays active");
+        assert!(
+            !dir.join(LINK_STATE_FILE).exists(),
+            "the failed move writes no link state file"
+        );
+        assert_eq!(
+            fs::read_to_string(&retired).expect("read the retired file"),
+            content,
+            "the retired file stays with its content"
+        );
+    }
+
+    /// No readable state file means the maximum cooldown.
+    ///
+    /// A directory with the name of the state file exists, and no read
+    /// gives content. The load then activates the maximum cooldown. The
+    /// save cannot replace that entry, so the next load finds the same
+    /// state and stays in the cooldown.
+    ///
+    /// Falsification: start at zero when the read of an existing state
+    /// file fails. The cooldown then goes and the test goes RED.
+    #[test]
+    fn no_readable_state_file_means_max_cooldown() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        fs::create_dir(dir.join(LINK_STATE_FILE)).expect("create the unreadable entry");
+
+        let counter = FailureCounter::load(dir.clone());
+        assert_eq!(
+            counter.consecutive, COOLDOWN_THRESHOLD,
+            "the counter goes to the threshold"
+        );
+        assert!(counter.is_in_cooldown(), "the cooldown is active");
+        let remaining = counter.remaining_cooldown().expect("a deadline exists");
+        assert!(
+            remaining.as_secs() >= MAX_COOLDOWN_SECS - 2,
+            "the cooldown must be near the cap: {remaining:?}"
+        );
+
+        // The save cannot replace the entry, so the cooldown stays.
+        let again = FailureCounter::load(dir);
+        assert_eq!(
+            again.consecutive, COOLDOWN_THRESHOLD,
+            "the second load keeps the threshold"
+        );
+        assert!(
+            again.is_in_cooldown(),
+            "the cooldown stays until a save succeeds"
         );
     }
 
