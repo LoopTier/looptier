@@ -1098,8 +1098,8 @@ mod tests {
     /// word.
     ///
     /// The test builds each retired word from two parts. No source file
-    /// of the workspace may hold the whole word, and the word check of
-    /// the `lptr` crate scans this file too.
+    /// of the workspace may hold the whole word. The word check of the
+    /// `lptr` crate scans this file too.
     ///
     /// Falsification: give `CMD_CONTROL_REQUEST` the value of the
     /// retired kind. The word check and the kind list then go RED.

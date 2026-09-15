@@ -437,8 +437,8 @@ fn en_catalog_path() -> std::path::PathBuf {
 /// `core/crates/` and the English catalog. The match is case-insensitive
 /// and whole-word, so `keypair` and `repair` pass.
 ///
-/// Falsification: write the word "linked" as the retired past form in
-/// any source comment -> this test finds it -> RED.
+/// Falsification: write the retired past form in any source comment.
+/// This test then finds it and goes RED.
 #[test]
 fn no_old_words_in_core() {
     let words = retired_words();
