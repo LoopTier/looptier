@@ -653,33 +653,33 @@ pub struct FailureCounter {
 impl FailureCounter {
     /// Load the failure counter from disk.
     ///
-    /// A data directory with no state file starts at zero: the Point
-    /// made no verification attempt yet. A state file that exists but
-    /// gives no readable content activates the maximum cooldown. A
-    /// corrupt file does the same. A lost counter would clear the
-    /// cooldown that protects the verification ceremony.
+    /// A data directory with no state entry starts at zero: the Point
+    /// made no verification attempt yet. An entry that exists but gives
+    /// no content activates the maximum cooldown. A corrupt file does
+    /// the same. A lost counter would clear the cooldown that protects
+    /// the verification ceremony.
     ///
     /// The load moves the retired state file once. See
     /// [`move_retired_state_file`]. When that move fails, the load reads
     /// the retired file.
     pub fn load(data_dir: PathBuf) -> Self {
         move_retired_state_file(&data_dir);
-        let path = data_dir.join(LINK_STATE_FILE);
-        let retired = data_dir.join(RETIRED_STATE_FILE);
-        if !path.exists() && !retired.exists() {
-            return Self {
-                consecutive: 0,
-                cooldown_until: None,
-                data_dir,
-            };
-        }
+        let current = classify_state_file(&data_dir.join(LINK_STATE_FILE));
+        let retired = classify_state_file(&data_dir.join(RETIRED_STATE_FILE));
 
-        // The current file wins. The retired file answers only when the
-        // move failed and left it behind.
-        let content = match read_state_file(&path).or_else(|| read_state_file(&retired)) {
-            Some(c) => c,
-            None => {
-                tracing::warn!("no readable link state file, failing closed");
+        // The current entry wins. The retired entry answers only when
+        // the move failed and left it behind.
+        let content = match (current, retired) {
+            (StateEntry::Readable(c), _) | (_, StateEntry::Readable(c)) => c,
+            (StateEntry::Absent, StateEntry::Absent) => {
+                return Self {
+                    consecutive: 0,
+                    cooldown_until: None,
+                    data_dir,
+                };
+            }
+            _ => {
+                tracing::warn!("no readable link state entry, failing closed");
                 return Self::in_max_cooldown(data_dir);
             }
         };
@@ -815,6 +815,8 @@ impl std::fmt::Debug for FailureCounter {
 /// never replaces a file that exists. A link state file that another
 /// process writes after the check above therefore stays. A failed move
 /// leaves the retired file, and [`FailureCounter::load`] then reads it.
+/// A name that no read can answer stays as it is, and the load fails
+/// closed on it.
 fn move_retired_state_file(data_dir: &Path) {
     let retired = data_dir.join(RETIRED_STATE_FILE);
     let current = data_dir.join(LINK_STATE_FILE);
@@ -830,19 +832,38 @@ fn move_retired_state_file(data_dir: &Path) {
     }
 }
 
-/// Read a state file. `None` means the file is absent or unreadable.
+/// The state of one entry of the failure counter on disk.
+enum StateEntry {
+    /// No entry with this name exists.
+    Absent,
+    /// The entry gave its content.
+    Readable(String),
+    /// The entry exists and gave no content.
+    Unreadable,
+}
+
+/// Classify one entry of the failure counter.
 ///
-/// An unreadable file that exists gets a log message. The caller then
-/// fails closed.
-fn read_state_file(path: &Path) -> Option<String> {
-    if !path.exists() {
-        return None;
+/// The check reads the metadata of the entry itself, not of a link
+/// target. A symlink without a target is therefore an entry that
+/// exists. Only "not found" gives [`StateEntry::Absent`]; every other
+/// metadata error gives [`StateEntry::Unreadable`]. A read follows,
+/// because only a read proves the content. The caller fails closed on
+/// an unreadable entry.
+fn classify_state_file(path: &Path) -> StateEntry {
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return StateEntry::Absent,
+        Err(e) => {
+            tracing::warn!("failed to read the metadata of {}: {e}", path.display());
+            return StateEntry::Unreadable;
+        }
     }
     match fs::read_to_string(path) {
-        Ok(content) => Some(content),
+        Ok(content) => StateEntry::Readable(content),
         Err(e) => {
             tracing::warn!("failed to read {}: {e}", path.display());
-            None
+            StateEntry::Unreadable
         }
     }
 }
@@ -1705,6 +1726,84 @@ mod tests {
             again.is_in_cooldown(),
             "the cooldown stays until a save succeeds"
         );
+    }
+
+    /// A state entry that points at no file means the maximum cooldown.
+    ///
+    /// A symlink without a target is an entry that exists. A check that
+    /// follows the link reports no entry, and the counter would then
+    /// start at zero. That answer is fail-open, because it clears the
+    /// cooldown of the verification ceremony.
+    ///
+    /// Falsification: classify the entry with the metadata of the link
+    /// target. The load then reads a fresh state and the test goes RED.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_state_symlink_means_max_cooldown() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let entry = dir.join(LINK_STATE_FILE);
+        std::os::unix::fs::symlink(dir.join("no-such-target.json"), &entry)
+            .expect("create the symlink");
+        assert!(!entry.exists(), "the symlink points at no file");
+
+        let counter = FailureCounter::load(dir);
+        assert_eq!(
+            counter.consecutive, COOLDOWN_THRESHOLD,
+            "an unreadable entry is no fresh state"
+        );
+        assert!(counter.is_in_cooldown(), "the cooldown is active");
+        let remaining = counter.remaining_cooldown().expect("a deadline exists");
+        assert!(
+            remaining.as_secs() >= MAX_COOLDOWN_SECS - 2,
+            "the cooldown must be near the cap: {remaining:?}"
+        );
+
+        // The recovery save replaced the symlink with a state file.
+        let meta = fs::symlink_metadata(&entry).expect("the entry exists");
+        assert!(meta.is_file(), "the recovery save wrote a state file");
+    }
+
+    /// The recovery save persists the counter and the deadline.
+    ///
+    /// A corrupt file activates the maximum cooldown. The recovery save
+    /// must replace that file. Without the save the corrupt file stays,
+    /// and every later load repeats the recovery.
+    ///
+    /// Falsification: drop the save of the recovery. The state file
+    /// then keeps its corrupt content and the test goes RED.
+    #[test]
+    fn recovery_save_persists_the_counter() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join(LINK_STATE_FILE);
+        fs::write(&path, "not json").expect("write a corrupt state file");
+
+        let counter = FailureCounter::load(dir.clone());
+        assert_eq!(counter.consecutive, COOLDOWN_THRESHOLD);
+        assert!(counter.is_in_cooldown());
+
+        // The file now parses and holds the recovered state.
+        let content = fs::read_to_string(&path).expect("read the state file");
+        let state: LinkStateFile =
+            serde_json::from_str(&content).expect("the saved state file must parse");
+        assert_eq!(
+            state.consecutive_failures, COOLDOWN_THRESHOLD,
+            "the save persists the counter"
+        );
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("the clock is after the epoch")
+            .as_secs();
+        assert!(
+            state.cooldown_until_unix > now,
+            "the save persists a deadline in the future"
+        );
+
+        // The next load reads the saved file and keeps the cooldown.
+        let again = FailureCounter::load(dir);
+        assert_eq!(again.consecutive, COOLDOWN_THRESHOLD);
+        assert!(again.is_in_cooldown());
     }
 
     #[test]
