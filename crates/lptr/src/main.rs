@@ -466,7 +466,7 @@ fn resolve_data_dir(cat: &Catalog, override_dir: Option<PathBuf>) -> PathBuf {
 
     let base = dirs::data_dir().unwrap_or_else(|| {
         eprintln!("{}: {}", cat.error_prefix(), cat.error_no_data_dir());
-        process::exit(1);
+        process::exit(lptr_ipc::EXIT_CODE_ERROR);
     });
 
     if cfg!(target_os = "macos") {
@@ -514,7 +514,7 @@ fn cmd_status(cat: &Catalog, data_dir: &Path, json: bool) -> Result<(), CliError
             Ok(r) => r.map_err(CliError::Client)?,
             Err(_) => {
                 eprintln!("{}", cat.service_status_not_responding());
-                process::exit(1);
+                process::exit(lptr_ipc::EXIT_CODE_ERROR);
             }
         };
 
@@ -546,12 +546,12 @@ fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                 }
                 Err(_) => {
                     eprintln!("{}", cat.service_status_not_responding());
-                    1
+                    EXIT_CODE_ERROR
                 }
             },
             Ok(Ok(None)) => {
                 eprintln!("{}", cat.service_status_not_responding());
-                1
+                EXIT_CODE_ERROR
             }
             Ok(Err(ClientError::NoService)) => {
                 println!("{}", cat.service_status_stopped());
@@ -559,11 +559,11 @@ fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
             Ok(Err(_)) => {
                 eprintln!("{}", cat.service_status_not_responding());
-                1
+                EXIT_CODE_ERROR
             }
             Err(_) => {
                 eprintln!("{}", cat.service_status_not_responding());
-                1
+                EXIT_CODE_ERROR
             }
         }
     });
@@ -934,7 +934,7 @@ fn cmd_control_request_ipc(
                     }
                     Ok(pr) if pr.state == "cancelled" => {
                         eprintln!("{}", cat.get("msg-link-cancelled"));
-                        process::exit(1);
+                        process::exit(lptr_ipc::EXIT_CODE_ERROR);
                     }
                     Ok(_pr) => {
                         return Err(CliError::Client(ClientError::Protocol(
@@ -1017,7 +1017,7 @@ fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliEr
                         println!("{}", cat.msg_link_complete(&pick_result.id));
                     } else {
                         eprintln!("{}", cat.msg_wrong_pick());
-                        process::exit(1);
+                        process::exit(lptr_ipc::EXIT_CODE_ERROR);
                     }
                 }
                 Ok(())
