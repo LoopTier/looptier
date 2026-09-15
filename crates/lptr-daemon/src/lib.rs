@@ -637,6 +637,220 @@ impl AuthzError {
 }
 
 // ---------------------------------------------------------------------------
+// The stream gate
+// ---------------------------------------------------------------------------
+
+/// The wire name of the reverse grant stream.
+///
+/// The Controller opens this stream to give the peer a grant on
+/// itself. The responder of the flow arrives with the grant commands.
+/// Until then the gate checks the grant and refuses the stream.
+pub const GRANT_STREAM_PURPOSE: &str = "grant";
+
+/// The longest stream purpose that a log line holds.
+///
+/// The purpose of a refused stream is text of the peer. The log keeps
+/// a bounded part of it, so one line stays one line.
+const PURPOSE_LOG_LIMIT: usize = 32;
+
+/// What one stream purpose asks for on a linked Session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GatedPurpose {
+    /// One of the six capability streams.
+    Capability(Capability),
+    /// The reverse grant stream.
+    Grant,
+}
+
+impl GatedPurpose {
+    /// Parse a stream purpose of a linked Session.
+    ///
+    /// Every other name gives `None`. The gate then closes the stream
+    /// as a protocol violation. The match is exact: a purpose carries
+    /// no argument and no identity.
+    fn from_wire(purpose: &str) -> Option<Self> {
+        if purpose == GRANT_STREAM_PURPOSE {
+            return Some(GatedPurpose::Grant);
+        }
+        Capability::from_wire(purpose).map(GatedPurpose::Capability)
+    }
+}
+
+/// What the stream gate answers for one opened stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GateAnswer {
+    /// The stream passes. The provider serves it.
+    Admit,
+    /// The Target refuses the stream with this code.
+    Refuse(&'static str),
+    /// The purpose is outside the table. The Target sends no answer.
+    UnknownPurpose,
+}
+
+/// The first frame that the Target sends on a gated stream.
+///
+/// The message is one CBOR body in one DATA frame. That is the framing
+/// of the link messages. The body carries the answer of the gate and
+/// no part of the request.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type")]
+pub enum StreamMsg {
+    /// The answer of the stream gate.
+    #[serde(rename = "stream_ack")]
+    StreamAck {
+        /// Whether the stream may carry its purpose.
+        ok: bool,
+        /// The refusal code. Absent when `ok` is true.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+}
+
+impl StreamMsg {
+    /// The answer that admits a stream.
+    pub fn admit() -> Self {
+        StreamMsg::StreamAck {
+            ok: true,
+            code: None,
+        }
+    }
+
+    /// The answer that refuses a stream with a code.
+    pub fn refuse(code: &str) -> Self {
+        StreamMsg::StreamAck {
+            ok: false,
+            code: Some(code.to_string()),
+        }
+    }
+}
+
+/// Encode a stream message as a CBOR body.
+pub fn encode_stream_msg(msg: &StreamMsg) -> Result<Vec<u8>, DaemonError> {
+    let mut body = Vec::new();
+    ciborium::into_writer(msg, &mut body).map_err(|e| DaemonError::Io {
+        context: "encode a stream message".to_string(),
+        source: std::io::Error::other(e.to_string()),
+    })?;
+    Ok(body)
+}
+
+/// Decode a stream message from a CBOR body.
+///
+/// The recursion limit bounds the work of one malformed body.
+pub fn decode_stream_msg(body: &[u8]) -> Result<StreamMsg, DaemonError> {
+    ciborium::de::from_reader_with_recursion_limit(body, STREAM_MSG_RECURSION_LIMIT).map_err(|e| {
+        DaemonError::Io {
+            context: "decode a stream message".to_string(),
+            source: std::io::Error::other(e.to_string()),
+        }
+    })
+}
+
+/// CBOR recursion limit for a stream message.
+const STREAM_MSG_RECURSION_LIMIT: usize = 4;
+
+/// The authorization inputs of one linked Session.
+///
+/// The gate holds the trust store and the provider registry of the
+/// Service. It decides every stream that the peer opens. The peer of
+/// the Session comes from the handshake. It never comes from a
+/// message, so no message field can name another Point.
+#[derive(Clone)]
+pub struct StreamGate {
+    /// The trust store that holds the grants.
+    trust_store: Arc<Mutex<TrustStore>>,
+    /// The providers of the Service.
+    providers: Arc<Mutex<ProviderRegistry>>,
+}
+
+impl StreamGate {
+    /// Build a gate over the state of one Service.
+    pub fn new(
+        trust_store: Arc<Mutex<TrustStore>>,
+        providers: Arc<Mutex<ProviderRegistry>>,
+    ) -> Self {
+        Self {
+            trust_store,
+            providers,
+        }
+    }
+
+    /// Decide one capability request of a peer.
+    ///
+    /// See [`Daemon::authorize`] for the rules.
+    pub fn authorize(&self, peer: &DeviceId, capability: Capability) -> Result<(), AuthzError> {
+        authorize_from_state(&self.trust_store, &self.providers, peer, capability)
+    }
+
+    /// Decide one stream that a peer opened on a linked Session.
+    ///
+    /// The peer comes from the handshake of the Session. The purpose
+    /// is the only message value that the gate reads. It selects the
+    /// check, never the Point.
+    fn answer(&self, peer: &DeviceId, purpose: &str) -> GateAnswer {
+        let Some(gated) = GatedPurpose::from_wire(purpose) else {
+            return GateAnswer::UnknownPurpose;
+        };
+        match gated {
+            GatedPurpose::Capability(capability) => match self.authorize(peer, capability) {
+                Ok(()) => GateAnswer::Admit,
+                Err(error) => GateAnswer::Refuse(error.code()),
+            },
+            // The grant check of the reverse path runs first, like the
+            // check of a capability stream. The responder that writes
+            // the marker arrives with the grant commands. Until then no
+            // component serves the stream.
+            GatedPurpose::Grant => {
+                if has_grant(&self.trust_store, peer) {
+                    GateAnswer::Refuse(lptr_ipc::ERR_NO_PROVIDER)
+                } else {
+                    GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT)
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for StreamGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamGate").finish_non_exhaustive()
+    }
+}
+
+/// Return true when the peer holds a grant on this Point.
+///
+/// A poisoned lock answers false: the check fails closed.
+fn has_grant(trust_store: &Mutex<TrustStore>, peer: &DeviceId) -> bool {
+    match trust_store.lock() {
+        Ok(store) => store.grant_for(peer).is_some(),
+        Err(_) => false,
+    }
+}
+
+/// Decide one capability request from the state of a Service.
+///
+/// The order is fixed: the grant first, the provider second. A peer
+/// without a grant therefore learns nothing about the provider set.
+fn authorize_from_state(
+    trust_store: &Mutex<TrustStore>,
+    providers: &Mutex<ProviderRegistry>,
+    peer: &DeviceId,
+    capability: Capability,
+) -> Result<(), AuthzError> {
+    if !has_grant(trust_store, peer) {
+        return Err(AuthzError::NoGrant);
+    }
+    let has_provider = match providers.lock() {
+        Ok(registry) => registry.has(capability),
+        Err(_) => false,
+    };
+    if !has_provider {
+        return Err(AuthzError::NoProvider(capability));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Session command channel
 // ---------------------------------------------------------------------------
 
@@ -843,21 +1057,15 @@ impl Daemon {
     ///
     /// A poisoned lock refuses the request: the check fails closed.
     pub fn authorize(&self, peer: &DeviceId, capability: Capability) -> Result<(), AuthzError> {
-        let has_grant = match self.trust_store.lock() {
-            Ok(store) => store.grant_for(peer).is_some(),
-            Err(_) => false,
-        };
-        if !has_grant {
-            return Err(AuthzError::NoGrant);
-        }
-        let has_provider = match self.providers.lock() {
-            Ok(registry) => registry.has(capability),
-            Err(_) => false,
-        };
-        if !has_provider {
-            return Err(AuthzError::NoProvider(capability));
-        }
-        Ok(())
+        authorize_from_state(&self.trust_store, &self.providers, peer, capability)
+    }
+
+    /// Build the stream gate of this Service.
+    ///
+    /// Every admitted linked Session carries one gate. The gate reads
+    /// the trust store and the provider registry of this Service.
+    pub fn stream_gate(&self) -> StreamGate {
+        StreamGate::new(Arc::clone(&self.trust_store), Arc::clone(&self.providers))
     }
 
     /// Return the number of processes that run for a peer.
@@ -2013,6 +2221,13 @@ struct SessionTaskContext {
     invalidation:
         Option<tokio::sync::watch::Receiver<Option<lptr_secure::session::SessionInvalidation>>>,
     channel_identity: Option<tokio::sync::mpsc::WeakSender<SessionCmd>>,
+    /// The stream gate of the Service that admitted this Session.
+    ///
+    /// Session admission sets the gate. A Session without a gate
+    /// belongs to no Service, so it serves no stream. The loop then
+    /// closes every stream that the peer opens. Only a test entry
+    /// point of the loop builds such a Session.
+    gate: Option<StreamGate>,
 }
 
 impl SessionTaskContext {
@@ -2053,8 +2268,160 @@ impl SessionTaskContext {
             is_dialer,
             invalidation,
             channel_identity,
+            gate: None,
         }
     }
+}
+
+/// What the stream gate needs about one live session.
+///
+/// The peer is the Device that the handshake authenticated. The gate
+/// reads it from this value, never from a message of the peer.
+#[derive(Clone, Copy)]
+struct GatedSession<'a> {
+    /// The table that holds the session.
+    sessions: &'a Mutex<lptr_secure::session::SessionTable>,
+    /// The Device that the handshake authenticated.
+    peer_id: &'a DeviceId,
+    /// The identifier of this session in the table.
+    session_id: Option<lptr_secure::session::SessionId>,
+    /// The gate of the Service that admitted the session.
+    gate: Option<&'a StreamGate>,
+}
+
+/// Answer one stream that the peer opened on a linked session.
+///
+/// The gate maps the purpose to a capability or to the grant stream.
+/// It decides the answer from the trust store of this Point. The peer
+/// is the Device that the handshake authenticated. No field of any
+/// message reaches the decision.
+///
+/// The Target answers with the first data frame on that stream:
+/// `stream_ack { ok: true }` or `stream_ack { ok: false, code }`. After
+/// a refusal it closes the stream and starts nothing. A purpose outside
+/// the table closes the stream without an answer, and the session
+/// stays open.
+///
+/// The return value is the reason that ends the session, or `Ok(())`
+/// when the session continues.
+async fn answer_stream_open<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    stream_id: u32,
+    purpose: &str,
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let GatedSession {
+        sessions,
+        peer_id,
+        session_id,
+        gate,
+    } = *live;
+    let answer = match gate {
+        Some(gate) => gate.answer(peer_id, purpose),
+        None => {
+            // A session that no Service admitted holds no state to
+            // decide with. It serves no stream.
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                "stream closed: the session holds no stream gate"
+            );
+            GateAnswer::UnknownPurpose
+        }
+    };
+
+    match answer {
+        GateAnswer::Admit => {}
+        GateAnswer::Refuse(code) => log_stream_refusal(peer_id, purpose, code),
+        GateAnswer::UnknownPurpose => {
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                purpose = ?bounded_purpose(purpose),
+                "stream closed: the purpose is outside the table"
+            );
+        }
+    }
+
+    // Build every frame of the answer under one table lock, and close
+    // the refused stream in the same step.
+    let frames = {
+        let mut table = sessions
+            .lock()
+            .map_err(|_| SessionCloseReason::LockPoisoned)?;
+        let session = match table.get_mut(peer_id) {
+            Some(session) if Some(session.id()) == session_id => session,
+            Some(_) => return Err(SessionCloseReason::SessionReplaced),
+            None => return Err(SessionCloseReason::SessionRemoved),
+        };
+        let body = match answer {
+            GateAnswer::Admit => Some(StreamMsg::admit()),
+            GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
+            GateAnswer::UnknownPurpose => None,
+        };
+        let ack = match body {
+            Some(msg) => {
+                let body = encode_stream_msg(&msg).map_err(|_| SessionCloseReason::WriteFailed)?;
+                Some(
+                    session
+                        .mux()
+                        .build_data_frame(stream_id, &body)
+                        .map_err(|_| SessionCloseReason::ProtocolViolation)?,
+                )
+            }
+            None => None,
+        };
+        let close = if answer == GateAnswer::Admit {
+            None
+        } else {
+            let frame = session
+                .mux()
+                .build_close_stream(stream_id)
+                .map_err(|_| SessionCloseReason::ProtocolViolation)?;
+            // The stream is closed for this end too. No later frame of
+            // that stream reaches the application.
+            session.mux_mut().close_stream(stream_id);
+            Some(frame)
+        };
+        [ack, close]
+    };
+
+    for frame in frames.iter().flatten() {
+        if key_update.write_frame(stream, frame).await.is_err() {
+            return Err(SessionCloseReason::WriteFailed);
+        }
+    }
+    if update_traffic_keys(key_update, stream).await.is_err() {
+        return Err(SessionCloseReason::KeyUpdateFailed);
+    }
+    Ok(())
+}
+
+/// Log one refusal of the stream gate.
+///
+/// The line carries the short ID of the peer, the stream purpose, and
+/// the code. It carries no part of the request. A refused purpose that
+/// reaches this call is one of the names of the table.
+pub fn log_stream_refusal(peer: &DeviceId, purpose: &str, code: &str) {
+    tracing::debug!(
+        peer = %peer.short(),
+        purpose = %bounded_purpose(purpose),
+        code = %code,
+        "stream refused"
+    );
+}
+
+/// The log form of a stream purpose.
+///
+/// The purpose of an unknown stream is text of the peer. The log takes
+/// at most [`PURPOSE_LOG_LIMIT`] characters of it, so one line stays
+/// one line.
+fn bounded_purpose(purpose: &str) -> String {
+    purpose.chars().take(PURPOSE_LOG_LIMIT).collect()
 }
 
 /// Run the read/write loop for an established linked session.
@@ -2193,6 +2560,7 @@ async fn run_session_with_policy_inner<S>(
         is_dialer,
         invalidation,
         mut channel_identity,
+        gate,
     } = context;
 
     // Pending PONG waiters keyed by token.
@@ -2313,10 +2681,35 @@ async fn run_session_with_policy_inner<S>(
                                         let _ = tx.send(Ok(ping_result.rtt));
                                     }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::StreamOpened {
+                                    stream_id,
+                                    purpose,
+                                })) => {
+                                    // The gate decides every stream of a
+                                    // linked Session. The peer is the one
+                                    // that the handshake authenticated.
+                                    let live = GatedSession {
+                                        sessions: sessions.as_ref(),
+                                        peer_id: &peer_id,
+                                        session_id,
+                                        gate: gate.as_ref(),
+                                    };
+                                    let gated = answer_stream_open(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        stream_id,
+                                        &purpose,
+                                    )
+                                    .await;
+                                    if let Err(reason) = gated {
+                                        break reason;
+                                    }
+                                }
                                 Ok(Some(_)) => {
-                                    // Other events (Data, StreamOpened, etc.) are
-                                    // not expected on a control-only session.
-                                    // Ignore them.
+                                    // The other events (Data and
+                                    // StreamClosed) carry no work of this
+                                    // feature. Ignore them.
                                 }
                                 Ok(None) => {} // No event from this frame.
                                 Err(_) => break SessionCloseReason::ProtocolViolation,
@@ -3004,6 +3397,106 @@ mod tests {
             AuthzError::NoProvider(Capability::Terminal).code(),
             lptr_ipc::ERR_NO_PROVIDER,
             "the provider refusal carries the stable code"
+        );
+    }
+
+    /// The purpose table holds the six capabilities and the grant
+    /// stream, and nothing else.
+    ///
+    /// The match is exact. A purpose that carries an argument or a
+    /// Point name is outside the table, so the gate closes its stream.
+    ///
+    /// Falsification: accept a purpose by its prefix. The last three
+    /// assertions then go RED.
+    #[test]
+    fn purpose_table_is_exact() {
+        for capability in Capability::ALL {
+            assert_eq!(
+                GatedPurpose::from_wire(capability.as_wire()),
+                Some(GatedPurpose::Capability(capability)),
+                "every capability name is a purpose"
+            );
+        }
+        assert_eq!(
+            GatedPurpose::from_wire(GRANT_STREAM_PURPOSE),
+            Some(GatedPurpose::Grant),
+            "the grant stream is a purpose"
+        );
+        for outside in ["shell", "link", "", "terminal ", "terminal@abcdefgh"] {
+            assert_eq!(
+                GatedPurpose::from_wire(outside),
+                None,
+                "the purpose {outside:?} is outside the table"
+            );
+        }
+    }
+
+    /// The answer of the gate is one CBOR body with the stable code.
+    ///
+    /// The body carries the answer and no part of the request.
+    ///
+    /// Falsification: drop the code from the refusal. The decoded
+    /// message then holds no code and the test goes RED.
+    #[test]
+    fn stream_ack_round_trip() {
+        let admit = encode_stream_msg(&StreamMsg::admit()).expect("encode the answer");
+        assert_eq!(
+            decode_stream_msg(&admit).expect("decode the answer"),
+            StreamMsg::StreamAck {
+                ok: true,
+                code: None
+            }
+        );
+
+        let refusal = encode_stream_msg(&StreamMsg::refuse(lptr_ipc::ERR_NO_GRANT))
+            .expect("encode the refusal");
+        assert_eq!(
+            decode_stream_msg(&refusal).expect("decode the refusal"),
+            StreamMsg::StreamAck {
+                ok: false,
+                code: Some(lptr_ipc::ERR_NO_GRANT.to_string()),
+            }
+        );
+        assert!(
+            decode_stream_msg(b"not cbor").is_err(),
+            "a malformed body must fail"
+        );
+    }
+
+    /// The gate refuses the grant stream of a peer without a grant.
+    ///
+    /// The reverse grant path checks the grant first, like a capability
+    /// stream. The responder of that path arrives with the grant
+    /// commands, so a caller with a grant meets no provider.
+    ///
+    /// Falsification: answer the grant purpose without the grant check.
+    /// The first assertion then reads `no_provider` and goes RED.
+    #[test]
+    fn grant_purpose_checks_the_grant_first() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+        let gate = daemon.stream_gate();
+
+        let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
+        let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
+
+        assert_eq!(
+            gate.answer(&peer_id, GRANT_STREAM_PURPOSE),
+            GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT),
+            "a peer without a grant gets the grant refusal"
+        );
+
+        {
+            let mut store = daemon.trust_store().lock().expect("trust store lock");
+            store
+                .add_grant(&peer_id, &peer_pk, "granted", 100)
+                .expect("the grant must save");
+        }
+
+        assert_eq!(
+            gate.answer(&peer_id, GRANT_STREAM_PURPOSE),
+            GateAnswer::Refuse(lptr_ipc::ERR_NO_PROVIDER),
+            "no component serves the reverse grant stream yet"
         );
     }
 

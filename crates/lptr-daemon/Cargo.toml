@@ -18,6 +18,7 @@ close-test-hooks = ["lptr-transport/close-test-hooks"]
 workspace = true
 
 [dependencies]
+ciborium = "0.2.2"
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
 lptr-secure = { path = "../lptr-secure" }
@@ -36,7 +37,6 @@ tracing = "0.1"
 # The external signer of the tests builds its key with the crypto
 # provider of the workspace. It stands outside the identity crate.
 aws-lc-rs = { workspace = true }
-ciborium = "0.2.2"
 # The leak scan compares a secret with its written forms. The encoder
 # gives the base64 and the base32 form of a byte string.
 data-encoding = "2.11.1"

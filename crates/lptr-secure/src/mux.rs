@@ -298,6 +298,22 @@ impl Mux {
         Ok(frame)
     }
 
+    /// Close one stream of this end and drop its table entry.
+    ///
+    /// The caller sends the frame of [`Mux::build_close_stream`] and
+    /// then calls this. The entry goes, so the slot returns to the
+    /// stream cap. No later frame of that stream reaches the
+    /// application. The peer high-water mark stays, so the peer cannot
+    /// open the same ID again. Returns `true` when the stream was open.
+    ///
+    /// The control stream never closes: the call ignores it.
+    pub fn close_stream(&mut self, stream_id: u32) -> bool {
+        if stream_id == CONTROL_STREAM {
+            return false;
+        }
+        self.streams.remove(&stream_id).is_some()
+    }
+
     /// Build a DATA frame for the given stream ID.
     ///
     /// Returns [`SecureError::PayloadTooLarge`] when the data exceeds the
@@ -930,6 +946,53 @@ mod tests {
         } else {
             panic!("expected ProtocolViolation, got {result:?}");
         }
+    }
+
+    /// A local close drops the entry and blocks every later frame.
+    ///
+    /// The stream gate of the Service refuses a stream and closes it.
+    /// Data that arrives after the close must not reach the
+    /// application. The peer also cannot open the same ID again.
+    #[test]
+    fn close_stream_blocks_later_data() {
+        let mut mux = Mux::new(false, false);
+        let helper = Mux::new(true, false);
+
+        let open = helper.build_open_stream(1, "terminal").unwrap();
+        mux.process_frame(&open).unwrap();
+        assert_eq!(mux.data_stream_count(), 1);
+
+        assert!(mux.close_stream(1), "the open stream must close");
+        assert_eq!(mux.data_stream_count(), 0, "the entry must go");
+        assert!(!mux.close_stream(1), "a second close changes nothing");
+
+        let data = helper.build_data_frame(1, b"payload").unwrap();
+        let result = mux.process_frame(&data);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "data on a closed stream must be a violation: {result:?}"
+        );
+
+        let reopen = helper.build_open_stream(1, "terminal").unwrap();
+        let result = mux.process_frame(&reopen);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "the peer must not open the closed ID again: {result:?}"
+        );
+    }
+
+    /// The control stream never closes.
+    #[test]
+    fn close_stream_keeps_the_control_stream() {
+        let mut mux = Mux::new(true, false);
+        assert!(
+            !mux.close_stream(CONTROL_STREAM),
+            "the control stream must stay"
+        );
+        assert!(
+            mux.streams.contains_key(&CONTROL_STREAM),
+            "the control entry must stay"
+        );
     }
 
     /// build_data_frame rejects oversize payloads.

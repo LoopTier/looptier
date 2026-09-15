@@ -514,6 +514,9 @@ impl Daemon {
             is_dialer: Some(is_dialer),
             invalidation: Some(invalidation),
             channel_identity: Some(sender.downgrade()),
+            // The session task gates every stream of this peer with
+            // the trust store and the providers of this Service.
+            gate: Some(self.stream_gate()),
         };
         let (activate, ready) = tokio::sync::oneshot::channel();
         let task_peer = peer.clone();
