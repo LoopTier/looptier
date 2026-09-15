@@ -21,7 +21,13 @@ use std::time::Duration;
 ///
 /// Returns the server message to send as the final reply. The discover
 /// handler runs the blocking browse on a separate thread.
+///
+/// A command name outside [`REQUEST_KINDS`] gets the unknown-command
+/// error before the match. That list is the IPC surface of the Service.
 pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg {
+    if !REQUEST_KINDS.contains(&cmd) {
+        return unknown_command(cmd);
+    }
     match cmd {
         CMD_STATUS => handle_status(daemon),
         CMD_SERVICE_INFO => handle_service_info(daemon),
@@ -40,16 +46,21 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
-        _ => {
-            let mut args = BTreeMap::new();
-            args.insert("cmd".to_string(), cmd.to_string());
-            ServerMsg::err(IpcError::with_args(
-                ERR_UNKNOWN_COMMAND,
-                "error-unknown-command",
-                args,
-            ))
-        }
+        _ => unknown_command(cmd),
     }
+}
+
+/// Build the reply for a command name that the router does not serve.
+///
+/// The reply names the command, so the user sees which name failed.
+fn unknown_command(cmd: &str) -> ServerMsg {
+    let mut args = BTreeMap::new();
+    args.insert("cmd".to_string(), cmd.to_string());
+    ServerMsg::err(IpcError::with_args(
+        ERR_UNKNOWN_COMMAND,
+        "error-unknown-command",
+        args,
+    ))
 }
 
 /// Check the request version. Returns an error message when the version

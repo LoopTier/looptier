@@ -406,6 +406,38 @@ pub const CMD_NETWORK_PEERS: &str = "network_peers";
 /// Command name: add a network profile.
 pub const CMD_NETWORK_ADD: &str = "network_add";
 
+/// Every request kind of the IPC surface.
+///
+/// The router of the Service reads this list before it dispatches a
+/// request. A name outside the list gets the unknown-command error, so
+/// a kind that leaves the list leaves the IPC surface. The surface test
+/// reads the same list, and a new kind therefore needs one entry only.
+pub const REQUEST_KINDS: &[&str] = &[
+    CMD_STATUS,
+    CMD_SERVICE_INFO,
+    CMD_SELF,
+    CMD_DISCOVER,
+    CMD_PING,
+    CMD_PATHS,
+    CMD_CONTROL_REQUEST,
+    CMD_CONTROL_STATUS,
+    CMD_CONTROL_CANCEL,
+    CMD_CONTROL_LIST,
+    CMD_GRANT_REQUESTS,
+    CMD_GRANT_ALLOW,
+    CMD_GRANT_DENY,
+    CMD_GRANT_LIST,
+    CMD_GRANT_SHOW,
+    CMD_GRANT_ADD,
+    CMD_GRANT_REVOKE,
+    CMD_POINT_REMOVE,
+    CMD_NETWORK_LIST,
+    CMD_NETWORK_LOCAL,
+    CMD_NETWORK_SHOW,
+    CMD_NETWORK_PEERS,
+    CMD_NETWORK_ADD,
+];
+
 // ---------------------------------------------------------------------------
 // ServerMsg constructors
 // ---------------------------------------------------------------------------
@@ -1091,10 +1123,14 @@ mod tests {
 
     /// The request kinds and the error codes carry the link words.
     ///
-    /// The eleven request kinds of the two command groups exist. The
-    /// removed point list kind is gone. The codes `no_link` and
-    /// `link_exists` replace the two retired codes, and `no_grant` and
-    /// `no_provider` join them. No kind and no code holds a retired
+    /// The test reads [`REQUEST_KINDS`], the list that the router of
+    /// the Service dispatches from. A kind that leaves that list leaves
+    /// the IPC surface, and a kind that joins it reaches this test.
+    ///
+    /// The eleven request kinds of the two command groups are in the
+    /// list. The removed point list kind is not. The codes `no_link`
+    /// and `link_exists` replace the two retired codes, and `no_grant`
+    /// and `no_provider` join them. No kind and no code holds a retired
     /// word.
     ///
     /// The test builds each retired word from two parts. No source file
@@ -1118,7 +1154,6 @@ mod tests {
             CMD_GRANT_ADD,
             CMD_GRANT_REVOKE,
         ];
-        assert_eq!(kinds.len(), 11, "the two groups hold eleven kinds");
         assert_eq!(
             kinds,
             [
@@ -1135,25 +1170,25 @@ mod tests {
                 "grant_revoke",
             ]
         );
+        for kind in kinds {
+            assert!(
+                REQUEST_KINDS.contains(&kind),
+                "the IPC surface must serve {kind}"
+            );
+        }
+        // The two command groups own every kind with these two stems.
+        // The count comes from the surface list, so a twelfth kind of a
+        // group reaches this assertion.
+        let group_kinds = REQUEST_KINDS
+            .iter()
+            .filter(|kind| kind.starts_with("control_") || kind.starts_with("grant_"))
+            .count();
+        assert_eq!(group_kinds, 11, "the two groups hold eleven kinds");
 
-        let all_kinds = [
-            CMD_STATUS,
-            CMD_SERVICE_INFO,
-            CMD_SELF,
-            CMD_DISCOVER,
-            CMD_PING,
-            CMD_PATHS,
-            CMD_POINT_REMOVE,
-            CMD_NETWORK_LIST,
-            CMD_NETWORK_LOCAL,
-            CMD_NETWORK_SHOW,
-            CMD_NETWORK_PEERS,
-            CMD_NETWORK_ADD,
-        ];
         // The two retired words, built from parts. See the note above.
         let retired = [concat!("pa", "ir"), concat!("acc", "ess")];
         let retired_kind = concat!("po", "int_list");
-        for kind in all_kinds.iter().chain(kinds.iter()) {
+        for kind in REQUEST_KINDS {
             assert_ne!(*kind, retired_kind, "the point list kind is gone");
             for word in retired {
                 assert!(!kind.contains(word), "kind holds {word}: {kind}");
