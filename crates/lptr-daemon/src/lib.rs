@@ -1141,6 +1141,115 @@ impl Daemon {
         &self.overlay_semaphore
     }
 
+    /// Serve one inbound link-only connection to its end.
+    ///
+    /// Every inbound link dial of the Service reaches this call. The
+    /// call owns the stream. It runs the link responder and answers the
+    /// waiting command through the decision registry. It closes the
+    /// stream when the flow ends. The peer therefore reads the end of
+    /// the stream from this call and from nothing else.
+    ///
+    /// A link-only connection carries the link stream only. The
+    /// responder ends the flow on every other purpose, and the close
+    /// below ends the connection.
+    pub async fn serve_link_only<S>(
+        &self,
+        mut stream: S,
+        outcome: lptr_secure::HandshakeOutcome,
+    ) -> LinkOnlyEnd
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let registry = Arc::clone(self.decision_registry());
+        let manager = Arc::clone(self.link_manager());
+        let display_name = self.identity.display_name().to_string();
+
+        let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
+        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
+        let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+
+        let request_id_holder: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let holder_for_callback = Arc::clone(&request_id_holder);
+        let registry_for_callback = Arc::clone(&registry);
+
+        let on_created = move |request_id: &str| {
+            if let Ok(mut holder) = holder_for_callback.lock() {
+                *holder = Some(request_id.to_string());
+            }
+            registry_for_callback.register(request_id, decision_tx, cards_rx, pick_tx, result_rx);
+        };
+
+        let decision_fut = async move {
+            decision_rx
+                .await
+                .unwrap_or(lptr_trust::wire::ResponderDecision::Deny)
+        };
+
+        let decide_fn = move |id: String, cards: [[u8; 3]; 3], _true_index: usize| async move {
+            let payload = CardsPayload {
+                request_id: id,
+                cards: cards.iter().map(|card| card.to_vec()).collect(),
+                remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
+            };
+            if cards_tx.send(payload).is_err() {
+                return None;
+            }
+            pick_rx.await.ok()
+        };
+
+        // The safety bound covers the pending window, the verification
+        // window, and a margin. The bounds inside the responder are the
+        // primary guards.
+        let safety_bound = Duration::from_secs(
+            lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
+        );
+
+        let responded = tokio::time::timeout(
+            safety_bound,
+            lptr_trust::wire::run_responder(
+                &mut stream,
+                outcome,
+                &display_name,
+                &manager,
+                decision_fut,
+                decide_fn,
+                on_created,
+            ),
+        )
+        .await;
+
+        if let Ok(Err(ref error)) = responded {
+            log_link_refusal(error);
+        }
+
+        let registered_id = request_id_holder.lock().ok().and_then(|held| held.clone());
+        if let Some(ref id) = registered_id {
+            let outcome = match &responded {
+                Ok(Ok(result)) => ResponderOutcome {
+                    linked: result.linked,
+                    cancelled_by_requester: result.cancelled_by_requester,
+                },
+                _ => ResponderOutcome {
+                    linked: false,
+                    cancelled_by_requester: false,
+                },
+            };
+            let _ = result_tx.send(outcome);
+            registry.remove(id);
+        }
+
+        // The flow ended. The close of the stream ends the connection,
+        // and the peer reads the end of the stream.
+        drop(stream);
+
+        match responded {
+            Ok(Ok(result)) => LinkOnlyEnd::Done(result),
+            Ok(Err(error)) => LinkOnlyEnd::Failed(error),
+            Err(_) => LinkOnlyEnd::TimedOut,
+        }
+    }
+
     /// Set the handshake materials for the accept loops.
     ///
     /// Call once from `cmd_service_run` after the two listener
@@ -1186,7 +1295,6 @@ impl Daemon {
         // listener even when both run on the same machine.
         let port = lptr_transport::DEFAULT_PORT;
         let configs = self.server_configs.lock().ok().and_then(|c| c.clone())?;
-        let display_name = self.identity.display_name().to_string();
 
         let sem = Arc::clone(&self.overlay_semaphore);
         let overlay_profile_id = profile_id;
@@ -1213,9 +1321,6 @@ impl Daemon {
                 // Feed the connection into the inbound handler.
                 let configs = Arc::clone(&configs);
                 let admission_daemon = Arc::clone(&daemon);
-                let registry = Arc::clone(daemon.decision_registry());
-                let mgr = Arc::clone(daemon.link_manager());
-                let svc_name = display_name.clone();
                 let inbound_profile = overlay_profile_id.clone();
 
                 tokio::spawn(async move {
@@ -1228,7 +1333,7 @@ impl Daemon {
                     // handshakes.
                     drop(permit);
 
-                    let (mut stream, outcome) = match result {
+                    let (stream, outcome) = match result {
                         Ok(streams) => streams,
                         Err(e) => {
                             log_handshake_refusal(&e);
@@ -1255,87 +1360,9 @@ impl Daemon {
                             }
                         }
                         lptr_secure::SessionMode::LinkOnly => {
-                            let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-                            let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
-                            let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
-                            let (result_tx, result_rx) = tokio::sync::oneshot::channel();
-
-                            let req_id_holder: Arc<std::sync::Mutex<Option<String>>> =
-                                Arc::new(std::sync::Mutex::new(None));
-                            let holder_for_cb = Arc::clone(&req_id_holder);
-                            let reg_for_cb = Arc::clone(&registry);
-
-                            let on_created = move |request_id: &str| {
-                                if let Ok(mut h) = holder_for_cb.lock() {
-                                    *h = Some(request_id.to_string());
-                                }
-                                reg_for_cb.register(
-                                    request_id,
-                                    decision_tx,
-                                    cards_rx,
-                                    pick_tx,
-                                    result_rx,
-                                );
-                            };
-
-                            let decision_fut = async move {
-                                decision_rx
-                                    .await
-                                    .unwrap_or(lptr_trust::wire::ResponderDecision::Deny)
-                            };
-
-                            let decide_fn =
-                                move |id: String, cards: [[u8; 3]; 3], _true_idx: usize| async move {
-                                    let payload = CardsPayload {
-                                        request_id: id,
-                                        cards: cards.iter().map(|c| c.to_vec()).collect(),
-                                        remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
-                                    };
-                                    if cards_tx.send(payload).is_err() {
-                                        return None;
-                                    }
-                                    pick_rx.await.ok()
-                                };
-
-                            let safety_dur = tokio::time::Duration::from_secs(
-                                lptr_trust::link::PENDING_WINDOW_SECS
-                                    + lptr_trust::link::VERIFICATION_WINDOW_SECS
-                                    + 30,
-                            );
-
-                            let resp = tokio::time::timeout(
-                                safety_dur,
-                                lptr_trust::wire::run_responder(
-                                    &mut stream,
-                                    outcome,
-                                    &svc_name,
-                                    &mgr,
-                                    decision_fut,
-                                    decide_fn,
-                                    on_created,
-                                ),
-                            )
-                            .await;
-
-                            if let Ok(Err(ref e)) = resp {
-                                log_link_refusal(e);
-                            }
-
-                            let registered_id = req_id_holder.lock().ok().and_then(|h| h.clone());
-                            if let Some(ref id) = registered_id {
-                                let outcome = match &resp {
-                                    Ok(Ok(r)) => ResponderOutcome {
-                                        linked: r.linked,
-                                        cancelled_by_requester: r.cancelled_by_requester,
-                                    },
-                                    _ => ResponderOutcome {
-                                        linked: false,
-                                        cancelled_by_requester: false,
-                                    },
-                                };
-                                let _ = result_tx.send(outcome);
-                                registry.remove(id);
-                            }
+                            // The call owns the stream and closes it at
+                            // the end of the flow.
+                            admission_daemon.serve_link_only(stream, outcome).await;
                         }
                     }
                 });
@@ -1992,6 +2019,35 @@ pub fn log_link_refusal(error: &lptr_trust::TrustError) {
             );
         }
         other => tracing::debug!("inbound link failed: {other}"),
+    }
+}
+
+/// How one inbound link-only connection ended.
+///
+/// The Service reports the end to its listener, which writes the line
+/// that the user reads.
+pub enum LinkOnlyEnd {
+    /// The link flow ran to its end.
+    Done(lptr_trust::wire::ResponderResult),
+    /// The link flow failed.
+    Failed(lptr_trust::TrustError),
+    /// The link flow passed its safety bound.
+    TimedOut,
+}
+
+impl std::fmt::Debug for LinkOnlyEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LinkOnlyEnd::Done(result) => f
+                .debug_struct("Done")
+                .field("linked", &result.linked)
+                .field("cancelled_by_requester", &result.cancelled_by_requester)
+                .finish(),
+            LinkOnlyEnd::Failed(error) => {
+                f.debug_tuple("Failed").field(&error.to_string()).finish()
+            }
+            LinkOnlyEnd::TimedOut => f.write_str("TimedOut"),
+        }
     }
 }
 

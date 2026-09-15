@@ -713,10 +713,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                         Ok((stream, _addr, guard)) => {
                             let configs = Arc::clone(&server_configs);
                             let counter = Arc::clone(&reject_count);
-                            let mgr = Arc::clone(daemon.link_manager());
                             let admission_daemon = Arc::clone(&daemon);
-                            let registry = Arc::clone(daemon.decision_registry());
-                            let svc_name = display_name.clone();
                             tokio::spawn(async move {
                                 let mut guard = Some(guard);
                                 // The preamble of the dialer selects the
@@ -724,7 +721,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                 let result =
                                     lptr_secure::accept(stream, configs.as_ref()).await;
 
-                                let (mut stream, outcome) = match result {
+                                let (stream, outcome) = match result {
                                     Ok(streams) => streams,
                                     Err(e) => {
                                         lptr_daemon::log_handshake_refusal(&e);
@@ -737,115 +734,18 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
                                 match outcome.mode() {
                                     lptr_secure::SessionMode::LinkOnly => {
-                                        // Safety timeout covers the pending
-                                        // window plus the verification window
-                                        // plus a margin. The internal timeouts
-                                        // inside run_responder are the primary
-                                        // guards.
-                                        let safety_dur = tokio::time::Duration::from_secs(
-                                            lptr_trust::link::PENDING_WINDOW_SECS
-                                            + lptr_trust::link::VERIFICATION_WINDOW_SECS
-                                            + 30,
-                                        );
-
-                                        // Pre-create the rendezvous channels.
-                                        let (decision_tx, decision_rx) =
-                                            tokio::sync::oneshot::channel();
-                                        let (cards_tx, cards_rx) =
-                                            tokio::sync::oneshot::channel();
-                                        let (pick_tx, pick_rx) =
-                                            tokio::sync::oneshot::channel();
-                                        let (result_tx, result_rx) =
-                                            tokio::sync::oneshot::channel();
-
-                                        // Shared holder for the request ID
-                                        // so we can clean up the registry
-                                        // after the flow completes.
-                                        let req_id_holder: Arc<std::sync::Mutex<Option<String>>> =
-                                            Arc::new(std::sync::Mutex::new(None));
-                                        let holder_for_cb = Arc::clone(&req_id_holder);
-                                        let reg_for_cb = Arc::clone(&registry);
-
-                                        let on_created = move |request_id: &str| {
-                                            if let Ok(mut h) = holder_for_cb.lock() {
-                                                *h = Some(request_id.to_string());
-                                            }
-                                            reg_for_cb.register(
-                                                request_id,
-                                                decision_tx,
-                                                cards_rx,
-                                                pick_tx,
-                                                result_rx,
-                                            );
-                                        };
-
-                                        let decision_fut = async move {
-                                            decision_rx.await.unwrap_or(
-                                                lptr_trust::wire::ResponderDecision::Deny,
-                                            )
-                                        };
-
-                                        let decide_fn = move |id: String,
-                                            cards: [[u8; 3]; 3],
-                                            _true_idx: usize|
+                                        // The call owns the stream and
+                                        // closes it at the end of the
+                                        // flow.
+                                        match admission_daemon
+                                            .serve_link_only(stream, outcome)
+                                            .await
                                         {
-                                            async move {
-                                                let payload = lptr_daemon::CardsPayload {
-                                                    request_id: id,
-                                                    cards: cards
-                                                        .iter()
-                                                        .map(|c| c.to_vec())
-                                                        .collect(),
-                                                    remaining_secs:
-                                                        lptr_trust::link::VERIFICATION_WINDOW_SECS,
-                                                };
-                                                if cards_tx.send(payload).is_err() {
-                                                    return None;
-                                                }
-                                                pick_rx.await.ok()
-                                            }
-                                        };
-
-                                        let resp = tokio::time::timeout(
-                                            safety_dur,
-                                            lptr_trust::wire::run_responder(
-                                                &mut stream,
-                                                outcome,
-                                                &svc_name,
-                                                &mgr,
-                                                decision_fut,
-                                                decide_fn,
-                                                on_created,
-                                            ),
-                                        ).await;
-
-                                        // Send the result and clean up.
-                                        let registered_id = req_id_holder
-                                            .lock()
-                                            .ok()
-                                            .and_then(|h| h.clone());
-                                        if let Some(ref id) = registered_id {
-                                            let outcome = match &resp {
-                                                Ok(Ok(r)) => lptr_daemon::ResponderOutcome {
-                                                    linked: r.linked,
-                                                    cancelled_by_requester: r.cancelled_by_requester,
-                                                },
-                                                _ => lptr_daemon::ResponderOutcome {
-                                                    linked: false,
-                                                    cancelled_by_requester: false,
-                                                },
-                                            };
-                                            let _ = result_tx.send(outcome);
-                                            registry.remove(id);
-                                        }
-
-                                        match resp {
-                                            Ok(Ok(_res)) => {}
-                                            Ok(Err(e)) => {
-                                                lptr_daemon::log_link_refusal(&e);
+                                            lptr_daemon::LinkOnlyEnd::Done(_) => {}
+                                            lptr_daemon::LinkOnlyEnd::Failed(e) => {
                                                 eprintln!("link responder: {e}");
                                             }
-                                            Err(_) => {
+                                            lptr_daemon::LinkOnlyEnd::TimedOut => {
                                                 eprintln!("link responder: timed out");
                                             }
                                         }
@@ -869,8 +769,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                     }
                                 }
 
-                                drop(guard);  // Option<Guard>: no-op when taken
-                                drop(stream);
+                                drop(guard); // Option<Guard>: no-op when taken
                             });
                         }
                         Err(e) => {
@@ -911,11 +810,7 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
         //     stops inserting stacks, then wait for it with a bounded
         //     timeout. JoinHandle::abort has no effect on a running
         //     spawn_blocking task, so cooperative cancellation is used.
-        let _ = tokio::time::timeout(
-            tokio::time::Duration::from_secs(10),
-            _rejoin_handle,
-        )
-        .await;
+        let _ = tokio::time::timeout(tokio::time::Duration::from_secs(10), _rejoin_handle).await;
 
         // 2. Stop the background browse and drop the discovery
         //    registration (unregister the DNS-SD advertisement). Each

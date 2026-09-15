@@ -9,7 +9,9 @@
 mod common;
 
 use common::{Party, seed_trust};
-use lptr_daemon::{Capability, Daemon, Provider, StreamMsg, decode_stream_msg, run_session};
+use lptr_daemon::{
+    Capability, Daemon, LinkOnlyEnd, Provider, StreamMsg, decode_stream_msg, run_session,
+};
 use lptr_secure::SessionMode;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
@@ -564,8 +566,7 @@ async fn link_only_session_allows_link_only() {
 
     // The link flow of a link-only session admits the link purpose
     // only. A capability purpose ends the flow with no request.
-    let (mut stream, outcome, mut peer_stream) =
-        fixture.handshake(lptr_secure::DialKind::Link).await;
+    let (stream, outcome, mut peer_stream) = fixture.handshake(lptr_secure::DialKind::Link).await;
     let mut peer_session = Session::new(
         fixture.daemon.identity().device_id().clone(),
         SessionMode::LinkOnly,
@@ -583,28 +584,31 @@ async fn link_only_session_allows_link_only() {
         .await
         .expect("the open frame must reach the Target");
 
-    let manager = Arc::clone(fixture.daemon.link_manager());
-    let responded = tokio::time::timeout(
+    // The Service owns the stream through this call. It closes the
+    // stream when the flow ends, so the test drops nothing.
+    let end = tokio::time::timeout(
         ANSWER_DEADLINE,
-        lptr_trust::wire::run_responder(
-            &mut stream,
-            outcome,
-            "target",
-            &manager,
-            async { lptr_trust::wire::ResponderDecision::Allow },
-            |_id, _cards, true_index| async move { Some(true_index) },
-            |_id| panic!("no request may exist for a capability purpose"),
-        ),
+        fixture.daemon.serve_link_only(stream, outcome),
     )
     .await
-    .expect("the responder must answer inside the deadline");
-    let Err(error) = responded else {
-        panic!("a capability purpose on a link-only session is a violation");
+    .expect("the flow must end inside the deadline");
+    let LinkOnlyEnd::Failed(error) = end else {
+        panic!("a capability purpose on a link-only session is a violation: {end:?}");
     };
     let detail = error.to_string();
     assert!(
         detail.contains("terminal") && detail.contains("link"),
         "the responder must name the purpose that it expects: {detail}"
+    );
+    assert!(
+        fixture
+            .daemon
+            .link_manager()
+            .lock()
+            .expect("the link manager lock must hold")
+            .inbound_requests()
+            .is_empty(),
+        "a capability purpose creates no link request"
     );
     assert!(
         fixture
@@ -617,9 +621,8 @@ async fn link_only_session_allows_link_only() {
         "the violation must write no grant"
     );
 
-    // The peer read no answer on that stream. The Target closes the
-    // connection, so the next read ends the stream.
-    drop(stream);
+    // The peer read no answer on that stream. The Service closed the
+    // connection, so the read of the peer ends the stream.
     let read = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut peer_stream))
         .await
         .expect("the end must arrive inside the deadline");
