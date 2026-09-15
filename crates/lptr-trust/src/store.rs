@@ -746,9 +746,9 @@ impl std::fmt::Debug for FailureCounter {
 ///
 /// The rename runs when the retired file exists and the new file does
 /// not. The content stays. With both files present the retired file
-/// stays and the new file wins, because the new file is the current
-/// state. A failed rename leaves both files and logs a warning; the
-/// counter then starts at zero, which fails closed.
+/// stays and the new file wins. The new file is the current state.
+/// A failed rename leaves both files and logs a warning. The counter
+/// then starts at zero, which fails closed.
 fn rename_retired_state_file(data_dir: &Path) {
     let retired = data_dir.join(RETIRED_STATE_FILE);
     let current = data_dir.join(LINK_STATE_FILE);
@@ -897,8 +897,8 @@ mod tests {
     /// Build a schema 2 trust file with two records.
     ///
     /// The first record carries a grant. The second carries none. The
-    /// text follows the writer of the earlier build: the link time is
-    /// `paired_at`, and a grant carries no capability list.
+    /// text follows the writer of the earlier build. That writer named
+    /// the link time `paired_at`. A grant carried no capability list.
     fn schema_two_file(
         granted: &DeviceId,
         granted_key: &SpkiDer,
