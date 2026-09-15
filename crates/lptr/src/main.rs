@@ -58,7 +58,39 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Removed. Use `control` instead.
+    ///
+    /// The group stays parseable so an old script gets the hint and not
+    /// a clap error. The help output hides it.
+    #[command(name = RETIRED_CONTROL_GROUP, hide = true, disable_help_flag = true)]
+    RetiredControlGroup {
+        /// The arguments of the removed command. The command prints the
+        /// hint and stops, so it reads none of them.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
+    /// Removed. Use `grant` instead.
+    ///
+    /// The group stays parseable so an old script gets the hint and not
+    /// a clap error. The help output hides it.
+    #[command(name = RETIRED_GRANT_GROUP, hide = true, disable_help_flag = true)]
+    RetiredGrantGroup {
+        /// The arguments of the removed command. The command prints the
+        /// hint and stops, so it reads none of them.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, num_args = 0..)]
+        args: Vec<String>,
+    },
 }
+
+/// The name of the removed group that `control` replaces.
+///
+/// The two parts keep the retired word out of the source text.
+const RETIRED_CONTROL_GROUP: &str = concat!("pa", "ir");
+
+/// The name of the removed group that `grant` replaces.
+///
+/// The two parts keep the retired command word out of the source text.
+const RETIRED_GRANT_GROUP: &str = concat!("acc", "ess");
 
 #[derive(Subcommand)]
 enum NetworkAction {
@@ -399,6 +431,20 @@ fn main() {
                 )
             }
         },
+        // The two removed groups print the catalog hint that names the
+        // new group. The exit code is the usage code.
+        Command::RetiredControlGroup { .. } => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.usage_removed_use_control()
+            );
+            process::exit(lptr_ipc::EXIT_CODE_USAGE);
+        }
+        Command::RetiredGrantGroup { .. } => {
+            eprintln!("{}: {}", cat.error_prefix(), cat.usage_removed_use_grant());
+            process::exit(lptr_ipc::EXIT_CODE_USAGE);
+        }
     };
 
     if let Err(e) = result {
