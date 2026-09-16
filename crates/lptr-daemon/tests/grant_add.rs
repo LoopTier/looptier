@@ -955,12 +955,13 @@ async fn reverse_link_after_revoke_gets_no_grant() {
 // Two commands, one flow
 // ---------------------------------------------------------------------------
 
-/// Serve the link dials of a Service on a local port.
+/// Serve the dials of a Service on a local port.
 ///
-/// The listener runs the production accept and the production link
-/// responder. The first-contact path of a dialer therefore meets a real
-/// Service. The counter of the return value rises with every accepted
-/// connection, so a case reads how many dials arrived.
+/// The listener runs the production accept, the production link
+/// responder, and the production session lifecycle. A first-contact
+/// dial and a linked dial therefore both meet a real Service. The
+/// counter of the return value rises with every accepted connection,
+/// so a case reads how many dials arrived.
 async fn serve_link_dials(service: &Service) -> (u16, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -973,6 +974,10 @@ async fn serve_link_dials(service: &Service) -> (u16, Arc<AtomicUsize>) {
     let daemon = Arc::clone(&service.daemon);
     let dials = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dials);
+    // The admitted sessions stay alive with the accept loop. A dropped
+    // handle would end the session of the listener at once.
+    let admitted: Arc<std::sync::Mutex<Vec<SessionRequest>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
@@ -981,13 +986,22 @@ async fn serve_link_dials(service: &Service) -> (u16, Arc<AtomicUsize>) {
             counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let configs = Arc::clone(&configs);
             let daemon = Arc::clone(&daemon);
+            let admitted = Arc::clone(&admitted);
             tokio::spawn(async move {
                 let Ok((stream, outcome)) = lptr_secure::accept(stream, configs.as_ref()).await
                 else {
                     return;
                 };
-                if outcome.mode() == SessionMode::LinkOnly {
-                    daemon.serve_link_only(stream, outcome).await;
+                match outcome.mode() {
+                    SessionMode::LinkOnly => {
+                        daemon.serve_link_only(stream, outcome).await;
+                    }
+                    SessionMode::Linked => {
+                        let handle = spawn_session(&daemon, stream, outcome, false).await;
+                        if let Ok(mut held) = admitted.lock() {
+                            held.push(handle);
+                        }
+                    }
                 }
             });
         }
@@ -1355,8 +1369,58 @@ impl NetworkStack for AcceptStack {
     }
 }
 
-/// Register the overlay profile of a case on a Service.
-fn register_overlay(service: &Service, stack: Arc<dyn NetworkStack>) {
+/// A fake overlay stack whose dial never answers.
+///
+/// The dial parks until the caller drops its future. A walk that holds
+/// such a candidate therefore ends at its own budget, and at nothing
+/// else. The counter holds the number of dials.
+struct SlowStack {
+    /// The number of dials that this stack started.
+    dials: Arc<AtomicUsize>,
+}
+
+impl NetworkStack for SlowStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            std::future::pending::<()>().await;
+            unreachable!("the slow dial never answers")
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the slow stack listens nowhere".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Register one overlay profile on a Service under a name.
+fn register_overlay_named(
+    service: &Service,
+    profile_id: &str,
+    name: &str,
+    stack: Arc<dyn NetworkStack>,
+) {
     {
         let mut registry = service
             .daemon
@@ -1365,9 +1429,9 @@ fn register_overlay(service: &Service, stack: Arc<dyn NetworkStack>) {
             .expect("the registry lock must hold");
         registry
             .add(
-                OVERLAY_PROFILE.to_string(),
+                profile_id.to_string(),
                 NetworkType::Easytier,
-                OVERLAY_NET.to_string(),
+                name.to_string(),
                 None,
             )
             .expect("the registry must accept the profile");
@@ -1375,9 +1439,31 @@ fn register_overlay(service: &Service, stack: Arc<dyn NetworkStack>) {
     assert!(
         service
             .daemon
-            .insert_test_stack(OVERLAY_PROFILE.to_string(), stack),
+            .insert_test_stack(profile_id.to_string(), stack),
         "the stack must reach the overlay state"
     );
+}
+
+/// Register the overlay profile of a case on a Service.
+fn register_overlay(service: &Service, stack: Arc<dyn NetworkStack>) {
+    register_overlay_named(service, OVERLAY_PROFILE, OVERLAY_NET, stack);
+}
+
+/// Write one overlay route into the hint store of a Service.
+///
+/// `rank` orders the candidate of the dial walk. A higher value comes
+/// first.
+fn seed_route(service: &Service, peer: &DeviceId, profile_id: &str, address: &str, rank: u64) {
+    let mut hints = lptr_daemon::network::hints::HintStore::load(service.data_dir.path());
+    hints.put(
+        &peer.full(),
+        profile_id,
+        address,
+        lptr_transport::DEFAULT_PORT,
+        1_789_000_000,
+        rank,
+    );
+    hints.save().expect("the route must reach the store");
 }
 
 /// Give a Service an overlay profile that dials the peer of a case.
@@ -1455,15 +1541,13 @@ async fn wait_for_route(
     None
 }
 
-/// Run one overlay offer and let the person at the peer pick a card.
+/// Send one overlay offer through the IPC server of a Service.
 ///
 /// The command runs through the production IPC server of the dialer.
 /// The stack of the dialer reaches the accept loop of the peer, so
-/// both ends run the production overlay path.
-///
-/// `allow` says what the person at the peer does. `true` picks the
-/// card of the dialer. `false` denies the request.
-async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> ServerMsg {
+/// both ends run the production overlay path. The caller reads the
+/// answer from the returned client.
+async fn send_overlay_offer(dialer: &Service) -> IpcClient {
     let socket = dialer.data_dir.path().join("overlay.sock");
     let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
     let uid = unsafe { libc::getuid() };
@@ -1478,7 +1562,15 @@ async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> Se
     client
         .send_grant_add_network(OVERLAY_NET, PEER_ADDRESS)
         .await;
+    client
+}
 
+/// Run one overlay offer and let the person at the peer pick a card.
+///
+/// `allow` says what the person at the peer does. `true` picks the
+/// card of the dialer. `false` denies the request.
+async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> ServerMsg {
+    let mut client = send_overlay_offer(dialer).await;
     let request_id = wait_for_inbound(peer).await;
     if !allow {
         peer.daemon.decision_registry().resolve_deny(&request_id);
@@ -1701,6 +1793,115 @@ async fn two_overlay_commands_of_one_candidate_share_one_flow() {
         "one request at a time must stand at the peer"
     );
     accepts.abort();
+}
+
+/// The reverse path stops at the budget of the dial walk.
+///
+/// The controller already controls the peer, so the command takes the
+/// reverse path. No Session is open, so that path walks the dial
+/// candidates. The first candidate never answers, and the walk budget
+/// ends while that dial stands. The command therefore reports the
+/// walk-timeout error, it never reaches the live second candidate, and
+/// neither store changes.
+///
+/// Falsification: drop the budget of the candidate walk in
+/// `dial_session_by_id` of `lptr-daemon/src/lib.rs`. The walk then
+/// waits out the first candidate, the command answers after the step
+/// bound, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reverse_path_stops_at_the_walk_budget() {
+    let controller = Service::software();
+    let peer = Service::software();
+    seed_control_link(&controller, &peer);
+
+    // A one-second budget keeps the case short. Production keeps the
+    // budget of the dial walk.
+    let budget = Duration::from_secs(1);
+    controller.daemon.set_dial_walk_deadline(budget);
+
+    // The first candidate never answers. It ranks first through the
+    // higher order value of its route.
+    let slow = Arc::new(SlowStack {
+        dials: Arc::new(AtomicUsize::new(0)),
+    });
+    let slow_dials = Arc::clone(&slow.dials);
+    register_overlay_named(&controller, "slow-profile", "slow-net", slow);
+    seed_route(
+        &controller,
+        &peer.device_id(),
+        "slow-profile",
+        PEER_ADDRESS,
+        u64::MAX,
+    );
+
+    // The second candidate is live. The walk must never reach it.
+    let (port, live_dials) = serve_link_dials(&peer).await;
+    register_overlay(
+        &controller,
+        Arc::new(DialStack {
+            port,
+            dials: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    seed_route(
+        &controller,
+        &peer.device_id(),
+        OVERLAY_PROFILE,
+        PEER_ADDRESS,
+        1,
+    );
+
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(
+        STEP,
+        lptr_daemon::grant_add_over_session(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the command must answer inside the step bound");
+    let elapsed = started.elapsed();
+
+    match answer {
+        Err(lptr_daemon::ReverseGrantError::Dial(lptr_daemon::DialError::WalkTimeout(secs))) => {
+            assert_eq!(secs, budget.as_secs(), "the error must carry the budget");
+        }
+        other => panic!("the walk must stop at the budget, got: {other:?}"),
+    }
+    assert!(
+        elapsed < STEP,
+        "the command must end at the budget, not at the first candidate; it took {elapsed:?}"
+    );
+    assert_eq!(
+        slow_dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the walk must have started the first candidate"
+    );
+    assert_eq!(
+        live_dials.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the walk must not reach the second candidate after the budget"
+    );
+
+    // Neither store changes. The controller keeps its marker and takes
+    // no grant. The peer keeps the grant and takes no marker.
+    let at_controller =
+        record_of(&controller, &peer.device_id()).expect("the controller must keep its record");
+    assert!(
+        at_controller.control_link.is_some(),
+        "the controller must keep its marker: {at_controller:?}"
+    );
+    assert!(
+        at_controller.control_grant.is_none(),
+        "the failed walk must write no grant: {at_controller:?}"
+    );
+    let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must keep its record");
+    assert!(
+        at_peer.control_grant.is_some(),
+        "the peer must keep the grant of the controller: {at_peer:?}"
+    );
+    assert!(
+        at_peer.control_link.is_none(),
+        "the failed walk must write no marker at the peer: {at_peer:?}"
+    );
 }
 
 /// Read the result of a final reply.

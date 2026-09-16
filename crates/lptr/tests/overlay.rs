@@ -887,12 +887,18 @@ fn grant_add_network_unknown_profile_exits_one() {
 /// peer record. The record holds the control-link marker alone, so the
 /// command takes the reverse path. That path walks the dial candidates,
 /// and the bare node answers no connection on the service port. The
-/// walk therefore ends with the dial error inside its own budget, and
-/// neither directory gains a marker.
+/// walk therefore ends with the dial error, and neither directory gains
+/// a marker.
 ///
-/// Falsification: drop the walk budget in `dial_session_by_id` of
-/// `lptr-daemon/src/lib.rs`. The dial then runs past the deadline and
-/// the elapsed assertion goes RED.
+/// The walk holds one candidate, and that candidate ends at the
+/// transport bound of its own stack. The bound stands well inside the
+/// budget of the walk, so this case observes the transport bound. A
+/// simulation of the daemon observes the budget of the walk itself.
+///
+/// Falsification: return `None` from `resolve_overlay_device` in
+/// `lptr-daemon/src/ipc_server.rs`. The command then takes the
+/// first-contact path, it shows the symbols, and the assertions of the
+/// reverse path go RED.
 #[test]
 fn grant_add_network_offline_peer_fails_within_dial_walk() {
     let hs = HeadscaleFixture::start();
@@ -953,10 +959,12 @@ fn grant_add_network_offline_peer_fails_within_dial_walk() {
         !stdout.lines().any(is_symbol_line),
         "the reverse path must show no symbols: {stdout}"
     );
-    let walk_bound = Duration::from_secs(lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + 10);
+    // The one candidate ends at the transport bound of its stack. The
+    // margin covers the command and the reply.
+    let dial_bound = Duration::from_secs(lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS + 10);
     assert!(
-        elapsed < walk_bound,
-        "the dial must fail inside the walk budget; it took {elapsed:?}"
+        elapsed < dial_bound,
+        "the dial must fail inside the transport bound; it took {elapsed:?}"
     );
 
     assert_eq!(
