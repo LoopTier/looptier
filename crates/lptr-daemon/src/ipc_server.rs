@@ -291,6 +291,34 @@ async fn handle_grant_allow_flow(
         }
     };
 
+    // The answer of a request of the grant kind belongs to the story
+    // that adds the `grant add` command. This build answers the
+    // wrong-state error. The request keeps its pending state, and it
+    // ends at the expiry of the pending window.
+    let kind = daemon
+        .link_manager()
+        .lock()
+        .ok()
+        .and_then(|mgr| mgr.find(&ip.id).map(|req| req.kind));
+    if let Some(kind) = kind
+        && kind != lptr_trust::link::LinkKind::Control
+    {
+        let mut args = BTreeMap::new();
+        args.insert("id".to_string(), ip.id.clone());
+        args.insert("state".to_string(), kind.to_string());
+        args.insert(
+            "expected".to_string(),
+            lptr_trust::link::LinkKind::Control.to_string(),
+        );
+        let reply = ServerMsg::err(IpcError::with_args(
+            lptr_ipc::ERR_WRONG_STATE,
+            "error-wrong-state",
+            args,
+        ));
+        timed_write_msg(writer, &reply).await?;
+        return Ok(());
+    }
+
     // Resolve Allow via the decision registry. This sends the Allow
     // signal to the wire responder and returns the card/pick/result
     // channel handles. When the entry does not exist (unknown or

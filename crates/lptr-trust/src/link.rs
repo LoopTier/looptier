@@ -1122,6 +1122,46 @@ mod tests {
         );
     }
 
+    /// A request of the grant kind gets no verification in this build.
+    ///
+    /// The manager answers the wrong-state error. The request keeps its
+    /// pending state, and the store stays empty. The completion of that
+    /// kind fails closed in the same way.
+    ///
+    /// Falsification: drop the kind check in `allow`. The call then
+    /// starts the verification and the case goes RED.
+    #[test]
+    fn grant_kind_writes_no_marker() {
+        let (local_id, ts, fc, _tmp) = make_test_env();
+        let mut mgr = LinkManager::new(local_id, ts, fc);
+
+        let (peer_id, outcome) = make_outcome(14);
+        let id = mgr
+            .create_inbound(&peer_id, outcome, "peer", LinkKind::Grant)
+            .unwrap();
+
+        let error = mgr.allow(&id).unwrap_err();
+        assert!(
+            matches!(error, crate::TrustError::WrongState { .. }),
+            "the grant kind must answer the wrong-state error: {error:?}"
+        );
+        assert_eq!(
+            mgr.find(&id).unwrap().state,
+            RequestState::Pending,
+            "the request must stay pending"
+        );
+
+        let error = mgr.complete_link(&id, Direction::Inbound).unwrap_err();
+        assert!(
+            matches!(error, crate::TrustError::WrongState { .. }),
+            "the completion of the grant kind must fail: {error:?}"
+        );
+        assert!(
+            mgr.trust_store().lock().unwrap().is_empty(),
+            "the grant kind must write no record"
+        );
+    }
+
     #[test]
     fn display_name_sanitized() {
         let (local_id, ts, fc, _tmp) = make_test_env();
