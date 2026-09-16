@@ -28,6 +28,7 @@ use lptr_transport::stack::{
 use lptr_trust::link::LinkKind;
 use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
 use lptr_trust::wire::{self, InitiatorResult, ResponderDecision, ResponderResult};
+use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -1901,6 +1902,111 @@ async fn concurrent_route_records_keep_every_route() {
             "the store must hold the route {address} of Point {index}"
         );
     }
+}
+
+/// The number of stored Points of the cancelled record case.
+///
+/// One write of a store of this size needs tens of milliseconds. The
+/// steps of the case need microseconds. The second record therefore
+/// starts far inside the write of the first one.
+const SLOW_STORE_POINTS: usize = 20_000;
+
+/// The address of the record that the case cancels.
+const CANCELLED_ADDRESS: &str = "198.51.100.200";
+
+/// The address of the record that follows the cancelled one.
+const FOLLOWING_ADDRESS: &str = "198.51.100.201";
+
+/// Fill the store of a Service with many Points.
+///
+/// A load and a save of such a store take a long time. The case below
+/// needs that time, because it must start a second record inside one
+/// write.
+fn fill_store(data_dir: &std::path::Path, points: usize) {
+    let mut store = lptr_daemon::network::hints::HintStore::load(data_dir);
+    for index in 0..points {
+        store.put(
+            &format!("filler-{index:040}"),
+            OVERLAY_PROFILE,
+            "198.51.100.1",
+            lptr_transport::DEFAULT_PORT,
+            1000,
+            500,
+        );
+    }
+    store.save().expect("the store of the case must save");
+}
+
+/// A cancelled record holds the store to the end of its write.
+///
+/// The Service writes each route on a blocking thread. The caller of
+/// that record can go away in the middle. The safety bound of a
+/// ceremony cancels it. The blocking thread runs on. The lock must
+/// therefore stand until that thread ends. A second record would
+/// otherwise load the store from before the write. The save of that
+/// record would then drop the first route.
+///
+/// The case polls the first record one time. That poll starts the
+/// blocking write, because every step in front of it answers at once.
+/// The case then drops the future, which is the cancel of the safety
+/// bound. The store still holds no route at that moment, so the write
+/// stands. The second record then runs to its end, and both routes
+/// must stand in the store.
+///
+/// Falsification: take the guard of `record_overlay_peer` in
+/// `lptr-daemon/src/lib.rs` out of the blocking closure. Hold it in
+/// the caller again (`let _guard = self.route_write.lock().await;`).
+/// The second record then loads the store under the first write, and
+/// the case goes RED with one lost route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_record_holds_the_store_to_the_end_of_its_write() {
+    let service = Service::software();
+    fill_store(service.data_dir.path(), SLOW_STORE_POINTS);
+    let first = DeviceId::from_spki(&[41u8; 91]);
+    let second = DeviceId::from_spki(&[42u8; 91]);
+
+    // The first record starts its write, and the caller then goes
+    // away.
+    let daemon = Arc::clone(&service.daemon);
+    let mut record = Box::pin(daemon.record_overlay_peer(
+        OVERLAY_PROFILE,
+        &first,
+        CANCELLED_ADDRESS,
+        lptr_transport::DEFAULT_PORT,
+    ));
+    let state = std::future::poll_fn(|cx| std::task::Poll::Ready(record.as_mut().poll(cx))).await;
+    assert!(
+        state.is_pending(),
+        "the first record must stand in its blocking write"
+    );
+    assert_eq!(
+        route_of(&service, &first),
+        None,
+        "the write of the first record must still run at the cancel"
+    );
+    drop(record);
+
+    // The second record runs beside that write.
+    service
+        .daemon
+        .record_overlay_peer(
+            OVERLAY_PROFILE,
+            &second,
+            FOLLOWING_ADDRESS,
+            lptr_transport::DEFAULT_PORT,
+        )
+        .await;
+
+    assert_eq!(
+        route_of(&service, &first),
+        Some((CANCELLED_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT)),
+        "the store must hold the route of the cancelled record"
+    );
+    assert_eq!(
+        route_of(&service, &second),
+        Some((FOLLOWING_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT)),
+        "the store must hold the route of the second record"
+    );
 }
 
 /// Two overlay commands for one candidate share one flow.

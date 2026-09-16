@@ -1423,6 +1423,11 @@ impl Daemon {
     /// The call loads the whole file, changes one entry, and saves the
     /// file again. The lock of the Service holds that transaction, so
     /// two records of one Service never drop each other.
+    ///
+    /// The blocking thread owns the lock guard. The transaction
+    /// therefore holds the lock to the end of the save. A caller can
+    /// go away in the middle of the write. The lock still stands, so
+    /// no second record opens the file under that write.
     pub async fn record_overlay_peer(
         &self,
         profile_id: &str,
@@ -1444,8 +1449,14 @@ impl Daemon {
         let profile_id = profile_id.to_string();
         let address = address.to_string();
         // The guard stands over the load, the change, and the save.
-        let _guard = self.route_write.lock().await;
+        // The wait for the lock runs here, so the records take the
+        // lock in the order of the calls.
+        let guard = Arc::clone(&self.route_write).lock_owned().await;
         let _ = tokio::task::spawn_blocking(move || {
+            // The blocking thread owns the guard. The lock therefore
+            // stands until this write ends, even when the caller
+            // above went away.
+            let _guard = guard;
             let mut hints = network::hints::HintStore::load(&data_dir);
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
