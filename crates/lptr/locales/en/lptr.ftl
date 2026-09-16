@@ -102,6 +102,7 @@ msg-no-grant-requests = no pending requests
 status-online = online
 status-offline = offline
 msg-link-complete = linked with { $peer }
+msg-peer-reports-link = the peer reports an existing link
 msg-link-failed = the link failed: { $detail }
 msg-point-removed = point removed
 msg-pick-prompt = Pick 1, 2, or 3:

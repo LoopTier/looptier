@@ -721,12 +721,16 @@ fn is_request_row(line: &str) -> bool {
 ///
 /// The record of the target already holds the grant of the requester,
 /// and the requester holds no record. The target therefore denies the
-/// request with the link reason. The requester reports the existing
-/// link and exits with zero. Neither trust file changes.
+/// request with the link reason. The requester names the peer as the
+/// source of that report and exits with zero. The line of the local
+/// stop stays out of the output, because this Point holds no record.
+/// Neither trust file changes.
 ///
 /// Falsification: drop the reason mapping in
 /// `send_control_request_final`. The command then reports a failed
-/// request and exits with one, so the case goes RED.
+/// request and exits with one, so the case goes RED. A second
+/// falsification: give the reply the key of the local stop. The line
+/// assertion then goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_remote_deny_link_exists_exits_zero() {
@@ -767,8 +771,12 @@ fn lan_remote_deny_link_exists_exits_zero() {
         "the deny of the existing link must exit with zero: {stdout} {stderr}"
     );
     assert!(
-        stdout.contains("a link with the target exists"),
-        "the command must report the existing link: {stdout} {stderr}"
+        stdout.contains("the peer reports an existing link"),
+        "the command must name the peer as the source: {stdout} {stderr}"
+    );
+    assert!(
+        !stdout.contains("a link with the target exists"),
+        "the report of the peer must not read as the local stop: {stdout}"
     );
     assert_eq!(
         linked_count(tmp_a.path()),

@@ -1198,17 +1198,20 @@ async fn handle_control_request_flow(
 /// Send the final reply of an outbound link flow.
 ///
 /// A deny that names the existing link is no failure of the flow. The
-/// reply then carries the link error, and the command reports the link
-/// and stops with the zero exit code. The local stop of the same rule
-/// answers with that error too. Every other end of the flow keeps its
-/// own state.
+/// reply then carries the link error, and the command stops with the
+/// zero exit code. Every other end of the flow keeps its own state.
+///
+/// The reason of that deny is a claim of the peer. This Point cannot
+/// check it: its own record holds no marker of the flow, or the local
+/// stop would have answered first. The message key therefore names the
+/// peer as the source, and it is not the line of the local stop.
 async fn send_control_request_final(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     result: &lptr_trust::wire::InitiatorResult,
     peer_short_id: String,
 ) -> Result<(), CodecError> {
     if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
-        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "error-link-exists"));
+        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
         return timed_write_msg(writer, &reply).await;
     }
     let pr = ControlRequestResult {
