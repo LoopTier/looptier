@@ -23,6 +23,7 @@ use common::headscale::{HeadscaleFixture, join_tailnet};
 use common::link::{Pick, drive_link, emoji_body, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
+use lptr_trust::link::LinkKind;
 use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -659,7 +660,15 @@ fn grant_requests_show_the_control_kind() {
         "the requester must complete the link: {}",
         run.request.stderr_text()
     );
-    let view = &run.requests_view;
+    assert_kind_column(&run.requests_view, "control");
+}
+
+/// Assert that the one request row holds the expected kind.
+///
+/// The header names the KIND column, and the row carries the value at
+/// the column. A row starts with the eight characters of the request
+/// ID.
+fn assert_kind_column(view: &str, expected: &str) {
     let header = view
         .lines()
         .next()
@@ -671,17 +680,20 @@ fn grant_requests_show_the_control_kind() {
     let kind_column = header.find("KIND").expect("the header holds the column");
     let row = view
         .lines()
-        .find(|line| {
-            line.split_whitespace()
-                .next()
-                .map(|word| word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit()))
-                .unwrap_or(false)
-        })
+        .find(|line| is_request_row(line))
         .unwrap_or_else(|| panic!("the request list must hold a row: {view}"));
     assert!(
-        row[kind_column..].starts_with("control"),
-        "the KIND column of the row must read control: {view}"
+        row[kind_column..].starts_with(expected),
+        "the KIND column of the row must read {expected}: {view}"
     );
+}
+
+/// Return true when the line starts with a request ID.
+fn is_request_row(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .map(|word| word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or(false)
 }
 
 /// A deny of the target that names the existing link exits with zero.
@@ -756,4 +768,96 @@ fn lan_remote_deny_link_exists_exits_zero() {
         "the deny must write no control-link marker: {}",
         peers[0]
     );
+}
+
+/// The request list shows the grant kind of an inbound offer.
+///
+/// A peer dials the service with the link dial and sends `link_info`
+/// with the grant kind. The service creates the pending request, and
+/// the row of the request holds the KIND column with the grant value.
+/// The dialer keeps the stream open, so the request stays pending.
+///
+/// Falsification: write the control kind in `handle_grant_requests`.
+/// The row then reads the other kind and the case goes RED.
+#[test]
+fn lan_grant_requests_show_the_grant_kind() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    let service = ServiceProcess::start(tmp.path());
+
+    // The stream stays open while the list runs, so the request of the
+    // service stays pending.
+    let runtime = tokio::runtime::Runtime::new().expect("the runtime must start");
+    let _stream = runtime.block_on(async { open_link_stream(service.port, LinkKind::Grant).await });
+
+    let view = wait_for_request_row(tmp.path());
+    assert_kind_column(&view, "grant");
+}
+
+/// Dial the service and send `link_info` of one kind.
+///
+/// The call returns the open stream. The caller holds it, so the
+/// request of the service stays pending. The type of the stream comes
+/// from the secure crate, and this crate never names it.
+async fn open_link_stream(port: u16, kind: LinkKind) -> impl Sized {
+    let signer: std::sync::Arc<dyn lptr_identity::DeviceSigner> = std::sync::Arc::new(
+        lptr_identity::SoftwareSigner::generate().expect("the key of the peer must generate"),
+    );
+    let config = lptr_secure::client_config(signer, lptr_secure::ClientPolicy::Learn)
+        .expect("the dialer configuration must build");
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("the service must accept the connection");
+    let (mut stream, outcome) = lptr_secure::connect(tcp, config, lptr_secure::DialKind::Link)
+        .await
+        .expect("the link dial must complete");
+
+    let mut session = lptr_secure::session::Session::new(
+        outcome.peer_device_id().clone(),
+        lptr_secure::SessionMode::LinkOnly,
+        true,
+    );
+    let stream_id = session
+        .mux_mut()
+        .open_stream()
+        .expect("the link stream must open");
+    let open_frame = session
+        .mux()
+        .build_open_stream(stream_id, "link")
+        .expect("the open frame must build");
+    lptr_secure::session::write_frame(&mut stream, &open_frame)
+        .await
+        .expect("the open frame must go out");
+    let body = lptr_trust::wire::encode_msg(&lptr_trust::wire::LinkMsg::link_info(
+        "the offering peer",
+        kind,
+    ))
+    .expect("the message must encode");
+    let data_frame = session
+        .mux()
+        .build_data_frame(stream_id, &body)
+        .expect("the data frame must build");
+    lptr_secure::session::write_frame(&mut stream, &data_frame)
+        .await
+        .expect("the message must go out");
+    stream
+}
+
+/// Poll `grant requests` until one request row appears.
+fn wait_for_request_row(data_dir: &Path) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last = String::new();
+    while std::time::Instant::now() < deadline {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["grant", "requests"])
+            .timeout(COMMAND_BOUND)
+            .output()
+            .expect("the request list must run");
+        last = String::from_utf8_lossy(&output.stdout).into_owned();
+        if last.lines().any(is_request_row) {
+            return last;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    panic!("no request appeared in the list: {last}");
 }
