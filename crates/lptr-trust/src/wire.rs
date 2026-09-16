@@ -224,6 +224,18 @@ fn is_timeout(reason: Option<&str>) -> bool {
     reason == Some(REASON_TIMEOUT)
 }
 
+/// Report whether an error is a read bound of the link stream.
+///
+/// The read bound of one phase and the window of that phase run out at
+/// the same second. Either one can end the wait, so both count as the
+/// end of the window.
+fn is_read_timeout(error: &TrustError) -> bool {
+    match error {
+        TrustError::Io { source, .. } => source.kind() == std::io::ErrorKind::TimedOut,
+        _ => false,
+    }
+}
+
 /// Return the error of a window expiry for a grant flow.
 ///
 /// `grant add` has no status command and no cancel command. Its client
@@ -449,7 +461,9 @@ where
             .await
             .map_err(|_| TrustError::Io {
                 context: "per-read timeout waiting for link message".to_string(),
-                source: std::io::Error::other("timeout"),
+                // The kind names the timeout, so the caller reads it
+                // without the text of the error.
+                source: std::io::Error::new(std::io::ErrorKind::TimedOut, "timeout"),
             })??;
         match event {
             Some(MuxEvent::Data { stream_id, data }) => {
@@ -1339,6 +1353,13 @@ where
             if matches!(e, TrustError::PeerRejected) || e.to_string().contains("read frame len") {
                 return Err(e);
             }
+            // The read bound of the pending phase ran out. The grant
+            // flow reports that expiry to its client.
+            if is_read_timeout(&e)
+                && let Some(expiry) = grant_expiry(kind)
+            {
+                return Err(expiry);
+            }
             return Err(TrustError::Io {
                 context: format!("waiting for target decision: {e}"),
                 source: std::io::Error::other("timeout"),
@@ -1348,10 +1369,10 @@ where
             let _ = manager.lock().map(|mut mgr| {
                 let _ = mgr.cancel(&request_id);
             });
-            return Err(TrustError::Io {
+            return Err(grant_expiry(kind).unwrap_or(TrustError::Io {
                 context: "pending window expired waiting for target decision".to_string(),
                 source: std::io::Error::other("timeout"),
-            });
+            }));
         }
     };
 
@@ -1436,6 +1457,13 @@ where
                     let _ = manager.lock().map(|mut mgr| {
                         let _ = mgr.cancel(&request_id);
                     });
+                    // The read bound of the verification phase ran out.
+                    // The grant flow reports that expiry to its client.
+                    if is_read_timeout(&e)
+                        && let Some(expiry) = grant_expiry(kind)
+                    {
+                        return Err(expiry);
+                    }
                     return Err(e);
                 }
             };
