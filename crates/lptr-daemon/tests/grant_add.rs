@@ -1613,8 +1613,8 @@ async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> Se
 /// The dialer offers control of itself over the overlay. The person at
 /// the peer picks the card of the dialer, so the ceremony verifies the
 /// identity behind the address. Both ends then hold the route of the
-/// other one: the dialer holds the address that answered it, and the
-/// peer holds the address that reached it. The new Controller needs no
+/// other one. The dialer holds the address that answered it. The peer
+/// holds the address that reached it. The new Controller needs no
 /// second ceremony to reach the Point that it now controls.
 ///
 /// Falsification: drop the route record of the link-only branch in
@@ -1908,7 +1908,7 @@ async fn the_reverse_path_stops_at_the_walk_budget() {
 ///
 /// The controller holds a Session to the peer through the profile, and
 /// the store of the routes names nothing. The overlay command must
-/// still name the Point behind the address: the Session carries the
+/// still name the Point behind the address. The Session carries the
 /// profile and the address that it connected through. The command
 /// therefore takes the reverse path. It completes with no ceremony, and
 /// no request appears at the peer.

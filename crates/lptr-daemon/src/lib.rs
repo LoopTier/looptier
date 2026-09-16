@@ -1296,8 +1296,8 @@ impl Daemon {
     /// The Service keeps one flow per key. The first command owns that
     /// flow and publishes its outcome. A command that arrives while the
     /// flow runs waits for the same outcome, so two commands leave one
-    /// record. A candidate of an overlay carries no Device ID, so its
-    /// key holds the profile and the address of the candidate.
+    /// record. A candidate of an overlay carries no Device ID. Its key
+    /// holds the profile and the address of the candidate.
     ///
     /// A poisoned map gives an owner without an entry. The command then
     /// runs its own flow, which is the answer of a Service without the

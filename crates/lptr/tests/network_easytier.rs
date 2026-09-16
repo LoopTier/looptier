@@ -468,8 +468,8 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 ///
 /// 1. B offers control of itself to A. No record exists, so the
 ///    ceremony runs and the person at A picks the card. The ceremony
-///    then gives A the route back to B, so no step of the case writes
-///    a route by hand.
+///    then gives A the route back to B. No step of the case writes a
+///    route by hand.
 /// 2. A offers control of itself to B without that route. No source
 ///    names the Point behind the candidate, so the ceremony runs again
 ///    and a new request appears at B.
@@ -481,8 +481,8 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
 /// request count at B grows, and the assertion goes RED. Drop the
 /// route record of the link-only branch in `spawn_overlay_accept` of
-/// `lptr-daemon/src/lib.rs`: step 1 then records no route and the ping
-/// of step 3 fails.
+/// `lptr-daemon/src/lib.rs`. Step 1 then records no route, and the
+/// ping of step 3 fails.
 #[test]
 fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");

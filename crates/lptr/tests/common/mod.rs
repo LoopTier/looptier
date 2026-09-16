@@ -158,9 +158,9 @@ pub fn address_hint(data_dir: &Path, device_id: &str, profile_id: &str) -> Optio
 
 /// Wait until the hint store of a data directory names one route.
 ///
-/// The responder of a ceremony writes the route after the flow ends,
-/// so the answer of the command can arrive first. The wait ends at the
-/// first route, or after `secs` seconds.
+/// The responder of a ceremony writes the route after the flow ends.
+/// The answer of the command can therefore arrive first. The wait ends
+/// at the first route, or after `secs` seconds.
 #[allow(dead_code)]
 pub fn wait_for_address_hint(
     data_dir: &Path,

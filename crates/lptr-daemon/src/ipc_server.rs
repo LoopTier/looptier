@@ -1377,8 +1377,8 @@ impl GrantRoute {
     /// Return the key of the flow of this route.
     ///
     /// A route with a Device ID names that Point. An overlay candidate
-    /// without one names the profile and the address instead, so two
-    /// commands for that candidate share one flow.
+    /// without one names the profile and the address instead. Two
+    /// commands for that candidate then share one flow.
     fn flow_key(&self) -> crate::GrantAddKey {
         match self.peer() {
             Some(peer) => crate::GrantAddKey::Point(peer.clone()),
