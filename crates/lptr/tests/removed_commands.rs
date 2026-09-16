@@ -144,45 +144,81 @@ fn point_list_exits_two_names_three_commands() {
     );
 }
 
+/// Return the command names of a help page.
+///
+/// The rows follow the `Commands:` line and end at the first empty
+/// line. A row starts with two spaces and the name of the command. A
+/// wrapped description line carries a deeper indent, so the reader
+/// passes over it.
+fn command_rows(help: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut inside = false;
+    for line in help.lines() {
+        if line.trim_end() == "Commands:" {
+            inside = true;
+            continue;
+        }
+        if !inside {
+            continue;
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        let Some(rest) = line.strip_prefix("  ") else {
+            break;
+        };
+        if rest.starts_with(' ') {
+            continue;
+        }
+        if let Some(name) = rest.split_whitespace().next() {
+            rows.push(name.to_string());
+        }
+    }
+    rows
+}
+
 /// The help lists the six current groups and no retired command.
 ///
-/// The top-level help names service, point, control, grant, network,
-/// and status. The two retired groups stay hidden. The help of the
+/// The reader takes the command rows of the help page. The rows hold
+/// the six groups of the command surface and the built-in help row.
+/// A hidden group of the clap surface writes no row. The help of the
 /// point group holds no `list` row.
 ///
-/// Falsification: drop the hide flag from one retired group. The
-/// absence assertion then goes RED.
+/// Falsification: drop the hide flag from one retired group. The row
+/// list then holds a seventh name and the case goes RED.
 #[test]
 fn help_shows_control_and_grant_groups() {
     let (code, top, _) = run(&["--help"]);
     assert_eq!(code, 0, "the help must exit with zero");
 
-    for group in ["service", "point", "control", "grant", "network", "status"] {
-        assert!(
-            holds_whole_word(&top, group),
-            "the help must name the group {group}: {top}"
-        );
-    }
-
-    for retired in [retired_control_group(), retired_grant_group()] {
-        assert!(
-            !holds_whole_word(&top, &retired),
-            "the help must hide the retired group {retired}: {top}"
-        );
-    }
+    let rows = command_rows(&top);
+    assert!(
+        rows.contains(&"help".to_string()),
+        "the help page must hold the built-in help row: {top}"
+    );
+    let groups: Vec<String> = rows.into_iter().filter(|name| name != "help").collect();
+    assert_eq!(
+        groups,
+        vec![
+            "service".to_string(),
+            "point".to_string(),
+            "control".to_string(),
+            "grant".to_string(),
+            "network".to_string(),
+            "status".to_string(),
+        ],
+        "the help must list the six current groups only: {top}"
+    );
 
     let (point_code, point_help, _) = run(&["point", "--help"]);
     assert_eq!(point_code, 0, "the point help must exit with zero");
-    let rows: Vec<&str> = point_help
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .collect();
+    let point_rows = command_rows(&point_help);
     assert!(
-        rows.contains(&"discover"),
+        point_rows.contains(&"discover".to_string()),
         "the point help must hold the discover row: {point_help}"
     );
     assert!(
-        !rows.contains(&"list"),
+        !point_rows.contains(&"list".to_string()),
         "the point help must hold no list row: {point_help}"
     );
 }
