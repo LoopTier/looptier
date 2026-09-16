@@ -936,8 +936,10 @@ impl StreamGate {
         let Ok(mut store) = self.trust_store.lock() else {
             return GateAnswer::StoreFailed;
         };
+        // One method of the store answers every authorization question
+        // of this Point. The capability streams read the same method.
         let holder = match store.get(peer) {
-            Some(record) if record.control_grant.is_some() => record,
+            Some(record) if store.grant_for(peer).is_some() => record,
             _ => return GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT),
         };
         // The record pins the key and the name of the caller. The
