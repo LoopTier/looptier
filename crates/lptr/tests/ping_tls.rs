@@ -557,9 +557,9 @@ async fn peer_key_mismatch() {
 
 /// A dial to a listener of the retired protocol version fails.
 ///
-/// The stub reads the preamble and closes the connection, the way a version 1
-/// listener answers a version 2 preamble. The dialer reports a failed dial,
-/// never a peer refusal.
+/// The stub reads the preamble and closes the connection. A listener of a
+/// retired version answers a version 3 preamble the same way. The dialer
+/// reports a failed dial, never a peer refusal.
 ///
 /// Falsification: map every I/O failure to `PeerRejected` in
 /// `dial_secure_error`. The command then prints the refusal text and the

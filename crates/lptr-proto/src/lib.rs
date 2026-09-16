@@ -61,8 +61,8 @@ impl DialKind {
 /// Build the 8-byte preamble of the version 3 channel.
 ///
 /// Layout: `"LPTR" (4 bytes) | version (1) | dial intent (1) | reserved (2,
-/// zeroed)`. The TLS handshake that follows the preamble carries the version
-/// in the application protocol name.
+/// zeroed)`. The TLS handshake that follows uses the fixed application
+/// protocol name `lptr/2`. That name does not carry the preamble version.
 pub fn build_preamble(kind: DialKind) -> [u8; PREAMBLE_LEN] {
     [
         MAGIC[0],

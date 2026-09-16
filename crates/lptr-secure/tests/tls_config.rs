@@ -212,7 +212,7 @@ async fn handshake_paired() {
     assert_eq!(
         client_conn.alpn_protocol(),
         Some(ALPN_V2),
-        "the dialer must see the version 2 protocol"
+        "the dialer must see the fixed application protocol name"
     );
     require_alpn_v2(client_conn).expect("the protocol check must pass on a normal dial");
     assert_eq!(
@@ -289,7 +289,7 @@ async fn exporter_equal() {
     );
 }
 
-/// The listener answers only a dialer that offers the version 2 protocol.
+/// The listener answers only a dialer that offers the fixed protocol name.
 #[tokio::test]
 async fn alpn_required() {
     let dialer = Party::new();

@@ -1301,7 +1301,7 @@ async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
 
 /// Dial with a configuration that the channel does not build itself.
 ///
-/// The call writes the version 2 preamble and then runs the TLS handshake
+/// The call writes the preamble of version 3 and then runs the TLS handshake
 /// with `config`. The refusal cases use it for two dialers that the channel
 /// never builds. One offers TLS 1.2, and one offers an X.509 certificate.
 async fn dial_raw(
