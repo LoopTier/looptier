@@ -14,7 +14,7 @@ mod common;
 mod support;
 
 use common::seed_trust;
-use lptr_daemon::{GrantStreamAnswer, SessionRequest};
+use lptr_daemon::{AuthzError, Capability, GrantStreamAnswer, SessionRequest};
 use lptr_identity::DeviceId;
 use lptr_ipc::{
     CMD_GRANT_ADD, ClientMsg, ControlRequestUpdate, GrantAddParams, GrantAddResult,
@@ -26,6 +26,7 @@ use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
 use lptr_trust::wire::{self, InitiatorResult, ResponderDecision, ResponderResult};
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 use support::live_link::{Service, spawn_session};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
@@ -64,8 +65,16 @@ enum Pick {
 /// frame at a time. `keep` names how many frames pass. The relay ends
 /// after the first frame above that count, and both ends then read the
 /// end of their stream. A relay without a count passes every frame.
-async fn relay_frames<R, W>(mut from: R, mut to: W, keep: Option<usize>)
-where
+///
+/// `watch` runs for every frame before the frame passes. It reads the
+/// number of the frame, counted from zero. A case uses it to read the
+/// two stores while one frame is still on the wire.
+async fn relay_frames<R, W>(
+    mut from: R,
+    mut to: W,
+    keep: Option<usize>,
+    mut watch: impl FnMut(usize),
+) where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
@@ -83,6 +92,7 @@ where
         if keep.is_some_and(|keep| passed >= keep) {
             break;
         }
+        watch(passed);
         if to.write_all(&len).await.is_err() || to.write_all(&body).await.is_err() {
             break;
         }
@@ -93,12 +103,30 @@ where
     let _ = to.shutdown().await;
 }
 
+/// What the two stores held while the confirmation was on the wire.
+///
+/// The peer writes its marker before it sends the confirmation. The
+/// dialer writes its grant after it reads that message. A snapshot
+/// while the message travels therefore shows the order of the two
+/// writes.
+#[derive(Clone, Copy, Debug)]
+struct WriteOrder {
+    /// Whether the peer held its control-link marker.
+    peer_holds_link: bool,
+    /// Whether the dialer held the grant of the peer.
+    dialer_holds_grant: bool,
+}
+
 /// The two ends of one first-contact offer.
 struct OfferEnd {
     /// What the dialer reported.
     dialer: Result<InitiatorResult, lptr_trust::TrustError>,
     /// What the peer reported.
     peer: Result<ResponderResult, lptr_trust::TrustError>,
+    /// The two stores while the confirmation was on the wire.
+    ///
+    /// The value is `None` when no confirmation left the peer.
+    order: Option<WriteOrder>,
 }
 
 /// Run one first-contact `grant add` offer between two Services.
@@ -117,10 +145,35 @@ async fn offer_control(
     let (peer_mid, mut peer_io) = duplex(DUPLEX_SIZE);
     let (dialer_read, dialer_write) = tokio::io::split(dialer_mid);
     let (peer_read, peer_write) = tokio::io::split(peer_mid);
+    // The relay reads the two stores while the confirmation of the peer
+    // travels. The confirmation is the frame after the two frames of
+    // the answer.
+    let order: Arc<std::sync::Mutex<Option<WriteOrder>>> = Arc::new(std::sync::Mutex::new(None));
+    let order_slot = Arc::clone(&order);
+    let peer_daemon = Arc::clone(&peer.daemon);
+    let dialer_daemon = Arc::clone(&dialer.daemon);
+    let dialer_id = dialer.device_id();
+    let peer_target_id = peer.device_id();
     // The dialer reaches the peer in full. The answers of the peer pass
     // the count of the case.
-    tokio::spawn(relay_frames(dialer_read, peer_write, None));
-    tokio::spawn(relay_frames(peer_read, dialer_write, keep));
+    tokio::spawn(relay_frames(dialer_read, peer_write, None, |_| {}));
+    tokio::spawn(relay_frames(
+        peer_read,
+        dialer_write,
+        keep,
+        move |frame_number| {
+            if frame_number != FRAMES_BEFORE_THE_ANSWER {
+                return;
+            }
+            let seen = WriteOrder {
+                peer_holds_link: holds_link(&peer_daemon, &dialer_id),
+                dialer_holds_grant: holds_grant(&dialer_daemon, &peer_target_id),
+            };
+            if let Ok(mut slot) = order_slot.lock() {
+                *slot = Some(seen);
+            }
+        },
+    ));
 
     let dialer_key = dialer.daemon.identity().signer().public_key();
     let peer_key = peer.daemon.identity().signer().public_key();
@@ -175,9 +228,11 @@ async fn offer_control(
         .await
         .expect("the peer must finish")
         .expect("the peer task must finish");
+    let order = order.lock().expect("the order lock must hold").take();
     OfferEnd {
         dialer: dialer_end,
         peer: peer_end,
+        order,
     }
 }
 
@@ -190,6 +245,30 @@ fn record_of(service: &Service, peer: &DeviceId) -> Option<PeerRecord> {
         .expect("the store lock must hold")
         .get(peer)
         .cloned()
+}
+
+/// Report whether the store of a Service holds the marker for a peer.
+///
+/// The marker says that the Service controls that peer.
+fn holds_link(daemon: &lptr_daemon::Daemon, peer: &DeviceId) -> bool {
+    daemon
+        .trust_store()
+        .lock()
+        .ok()
+        .and_then(|store| store.get(peer).map(|record| record.control_link.is_some()))
+        .unwrap_or(false)
+}
+
+/// Report whether the store of a Service holds the grant of a peer.
+///
+/// The grant says that the peer controls the Service.
+fn holds_grant(daemon: &lptr_daemon::Daemon, peer: &DeviceId) -> bool {
+    daemon
+        .trust_store()
+        .lock()
+        .ok()
+        .map(|store| store.grant_for(peer).is_some())
+        .unwrap_or(false)
 }
 
 /// Return the number of records in the store of a Service.
@@ -215,22 +294,39 @@ fn failures_on_disk(service: &Service) -> u32 {
 ///
 /// The dialer offers control of itself. The peer writes its
 /// control-link marker and confirms, and the dialer writes the grant on
-/// that message. Each end holds one record with one marker, and the
-/// file of the dialer keeps the mode of the store.
+/// that message. The relay reads the two stores while the confirmation
+/// travels, so the case observes the order of the two writes. Each end
+/// holds one record with one marker, and the file of the dialer keeps
+/// the mode of the store. The new Controller then passes the grant
+/// check of the dialer.
 ///
 /// Falsification: write the grant of the dialer before the confirmation
-/// of the peer, in the verification branch of `run_initiator`. The order
-/// case `lost_verify_result_leaves_peer_record_only` then goes RED.
+/// of the peer, in the verification branch of `run_initiator`. The
+/// order assertion of this case then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_contact_writes_peer_then_target() {
     let dialer = Service::software();
     let peer = Service::software();
 
     let end = offer_control(&dialer, &peer, Pick::True, None).await;
+    let order = end
+        .order
+        .expect("the confirmation of the peer must reach the relay");
     let dialer_end = end.dialer.expect("the dialer must finish the offer");
     let peer_end = end.peer.expect("the peer must finish the offer");
     assert!(dialer_end.linked, "the dialer must report the grant");
     assert!(peer_end.linked, "the peer must report the link");
+
+    // The order of the two writes: the record of the peer stands while
+    // the confirmation is still on the wire, and the grant does not.
+    assert!(
+        order.peer_holds_link,
+        "the peer must write its marker before it confirms"
+    );
+    assert!(
+        !order.dialer_holds_grant,
+        "the dialer must write its grant after the confirmation"
+    );
 
     let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold the record");
     assert!(
@@ -270,6 +366,24 @@ async fn first_contact_writes_peer_then_target() {
         mode, 0o600,
         "the trust file must keep the mode of the store"
     );
+
+    // A stream of the new Controller passes the grant check of the
+    // dialer. The gate runs this check for every capability purpose.
+    // The dialer serves no terminal, so the answer names the missing
+    // provider and never the missing grant.
+    match dialer
+        .daemon
+        .authorize(&peer.device_id(), Capability::Terminal)
+    {
+        Err(AuthzError::NoProvider(capability)) => assert_eq!(
+            capability,
+            Capability::Terminal,
+            "the answer must name the asked capability"
+        ),
+        other => {
+            panic!("the terminal stream of the Controller must pass the grant check: {other:?}")
+        }
+    }
 }
 
 /// A lost confirmation leaves the record of the peer alone.
@@ -404,6 +518,51 @@ fn seed_control_link(controller: &Service, target: &Service) {
     );
 }
 
+/// What the two stores held while the answer of the peer was in flight.
+///
+/// The peer writes its marker before it answers. The caller writes its
+/// grant after it reads the answer. A snapshot while the answer travels
+/// therefore shows the order of the two writes.
+#[derive(Clone, Copy, Debug)]
+struct AnswerOrder {
+    /// Whether the peer held its control-link marker for the caller.
+    peer_holds_link: bool,
+    /// Whether the caller held the grant of the peer.
+    caller_holds_grant: bool,
+}
+
+/// A reader of the first answer of the peer after the arm.
+///
+/// The relay of the listener holds one of these. A case arms it before
+/// the command and reads the snapshot after it.
+#[derive(Clone)]
+struct AnswerWatch {
+    /// The arm flag. The relay clears it with the snapshot.
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    /// The snapshot of the first answer after the arm.
+    seen: Arc<std::sync::Mutex<Option<AnswerOrder>>>,
+}
+
+impl AnswerWatch {
+    /// Build a watch that reads no answer yet.
+    fn new() -> Self {
+        Self {
+            armed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            seen: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    /// Read the two stores at the next answer of the peer.
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Return the snapshot of the first answer after the arm.
+    fn seen(&self) -> Option<AnswerOrder> {
+        *self.seen.lock().expect("the watch lock must hold")
+    }
+}
+
 /// The two ends of one live Session.
 struct LiveSession {
     /// The handle of the dialer.
@@ -412,6 +571,8 @@ struct LiveSession {
     _listener: SessionRequest,
     /// The cut flag of the relay of the listener.
     cut: Arc<std::sync::atomic::AtomicBool>,
+    /// The reader of the first answer of the listener after the arm.
+    watch: AnswerWatch,
 }
 
 /// Open one linked Session between two Services.
@@ -419,18 +580,30 @@ struct LiveSession {
 /// Both ends admit the Session through the production lifecycle. The
 /// gate of the listener therefore decides every stream of the dialer.
 /// The answers of the listener pass a relay. A case that sets the cut flag
-/// loses the next answer, and the connection then ends.
+/// loses the next answer, and the connection then ends. A case that arms
+/// the watch reads the two stores while the next answer travels.
+///
+/// The configuration of the listener sends no ticket and keeps no
+/// session, so the listener sends nothing of its own after the
+/// handshake. The first answer after the arm is therefore the answer of
+/// the gate.
 async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSession {
     let (dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
     let (listener_mid, listener_io) = duplex(DUPLEX_SIZE);
     let (dialer_read, dialer_write) = tokio::io::split(dialer_mid);
     let (listener_read, listener_write) = tokio::io::split(listener_mid);
     let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let watch = AnswerWatch::new();
 
     tokio::spawn(async move {
         let _ = tokio::io::copy(&mut { dialer_read }, &mut { listener_write }).await;
     });
     let relay_cut = Arc::clone(&cut);
+    let relay_watch = watch.clone();
+    let listener_daemon = Arc::clone(&listener.daemon);
+    let dialer_daemon = Arc::clone(&dialer.daemon);
+    let dialer_id = dialer.device_id();
+    let listener_id = listener.device_id();
     tokio::spawn(async move {
         let mut from = listener_read;
         let mut to = dialer_write;
@@ -443,6 +616,19 @@ async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSessio
             // The case lost this answer. The connection ends with it.
             if relay_cut.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
+            }
+            // The case reads the two stores while this answer travels.
+            if relay_watch
+                .armed
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let seen = AnswerOrder {
+                    peer_holds_link: holds_link(&listener_daemon, &dialer_id),
+                    caller_holds_grant: holds_grant(&dialer_daemon, &listener_id),
+                };
+                if let Ok(mut slot) = relay_watch.seen.lock() {
+                    *slot = Some(seen);
+                }
             }
             if to.write_all(&buf[..read]).await.is_err() {
                 break;
@@ -469,6 +655,7 @@ async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSessio
         _dialer: dialer_handle,
         _listener: listener_handle,
         cut,
+        watch,
     }
 }
 
@@ -480,11 +667,15 @@ async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSessio
 ///
 /// The controller already controls the peer, so the command opens the
 /// grant stream on the live Session. The peer writes its control-link
-/// marker and answers. The controller writes the grant of the peer. No
-/// request appears at the peer, and both earlier markers stay.
+/// marker and answers. The controller writes the grant of the peer. The
+/// relay reads the two stores while the answer travels, so the case
+/// observes the order of the two writes. No request appears at the
+/// peer, and both earlier markers keep their values.
 ///
 /// Falsification: answer the grant purpose of the gate with a refusal.
-/// The command then writes no grant and the case goes RED.
+/// The command then writes no grant and the case goes RED. Answer the
+/// stream before the write of the marker in `write_reverse_link`: the
+/// order assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverse_link_needs_no_action_at_peer() {
     let controller = Service::software();
@@ -492,6 +683,15 @@ async fn reverse_link_needs_no_action_at_peer() {
     seed_control_link(&controller, &peer);
     let session = open_linked_session(&controller, &peer).await;
 
+    // The two markers of the seeded link, before the command.
+    let grant_before = record_of(&peer, &controller.device_id())
+        .and_then(|record| record.control_grant)
+        .expect("the peer must hold the grant of the controller");
+    let link_before = record_of(&controller, &peer.device_id())
+        .and_then(|record| record.control_link)
+        .expect("the controller must hold its marker");
+
+    session.watch.arm();
     let started = std::time::Instant::now();
     let answer = tokio::time::timeout(
         STEP,
@@ -510,14 +710,41 @@ async fn reverse_link_needs_no_action_at_peer() {
         "the command must answer inside the reply deadline of the client"
     );
 
+    // The order of the two writes: the marker of the peer stands while
+    // the answer is still on the wire, and the grant does not.
+    let order = session
+        .watch
+        .seen()
+        .expect("the answer of the peer must reach the relay");
+    assert!(
+        order.peer_holds_link,
+        "the peer must write its marker before it answers"
+    );
+    assert!(
+        !order.caller_holds_grant,
+        "the controller must write its grant after the answer"
+    );
+
     let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must hold the record");
     assert!(
         at_peer.control_link.is_some(),
         "the peer must write its control-link marker"
     );
-    assert!(
-        at_peer.control_grant.is_some(),
-        "the grant of the controller must stay"
+    let grant_after = at_peer
+        .control_grant
+        .as_ref()
+        .expect("the grant of the controller must stay");
+    assert_eq!(
+        grant_after.controller_id, grant_before.controller_id,
+        "the grant must keep the Point that it names"
+    );
+    assert_eq!(
+        grant_after.granted_at, grant_before.granted_at,
+        "the grant must keep its time"
+    );
+    assert_eq!(
+        grant_after.capabilities, grant_before.capabilities,
+        "the grant must keep its capability list"
     );
     let at_controller =
         record_of(&controller, &peer.device_id()).expect("the controller must hold the record");
@@ -525,9 +752,14 @@ async fn reverse_link_needs_no_action_at_peer() {
         at_controller.control_grant.is_some(),
         "the controller must write the grant of the peer"
     );
-    assert!(
-        at_controller.control_link.is_some(),
-        "the marker of the controller must stay"
+    assert_eq!(
+        at_controller
+            .control_link
+            .as_ref()
+            .expect("the marker of the controller must stay")
+            .since,
+        link_before.since,
+        "the marker of the controller must keep its time"
     );
 
     // No request appears at the peer.
@@ -715,8 +947,9 @@ async fn reverse_link_after_revoke_gets_no_grant() {
 ///
 /// The listener runs the production accept and the production link
 /// responder. The first-contact path of a dialer therefore meets a real
-/// Service.
-async fn serve_link_dials(service: &Service) -> u16 {
+/// Service. The counter of the return value rises with every accepted
+/// connection, so a case reads how many dials arrived.
+async fn serve_link_dials(service: &Service) -> (u16, Arc<AtomicUsize>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("the listener must bind");
@@ -726,11 +959,14 @@ async fn serve_link_dials(service: &Service) -> u16 {
         .port();
     let configs = service.server_configs();
     let daemon = Arc::clone(&service.daemon);
+    let dials = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&dials);
     tokio::spawn(async move {
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 return;
             };
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let configs = Arc::clone(&configs);
             let daemon = Arc::clone(&daemon);
             tokio::spawn(async move {
@@ -744,7 +980,45 @@ async fn serve_link_dials(service: &Service) -> u16 {
             });
         }
     });
-    port
+    (port, dials)
+}
+
+/// Follow the inbound request list of a Service and keep its peak.
+///
+/// The sampler runs until the case drops the handle. The peak is the
+/// highest number of requests that one sample read.
+struct RequestPeak {
+    /// The highest sample.
+    peak: Arc<AtomicUsize>,
+    /// The sampler task.
+    sampler: tokio::task::JoinHandle<()>,
+}
+
+impl RequestPeak {
+    /// Start the sampler on one Service.
+    fn follow(service: &Service) -> Self {
+        let peak = Arc::new(AtomicUsize::new(0));
+        let slot = Arc::clone(&peak);
+        let daemon = Arc::clone(&service.daemon);
+        let sampler = tokio::spawn(async move {
+            loop {
+                let count = daemon
+                    .link_manager()
+                    .lock()
+                    .map(|manager| manager.inbound_requests().len())
+                    .unwrap_or(0);
+                slot.fetch_max(count, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        });
+        Self { peak, sampler }
+    }
+
+    /// Stop the sampler and return the peak.
+    fn stop(self) -> usize {
+        self.sampler.abort();
+        self.peak.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Put one Point in the discovery cache of a Service.
@@ -803,18 +1077,19 @@ impl IpcClient {
 ///
 /// The second command arrives while the first runs. The Service keeps
 /// one flow per Point. One dial therefore reaches the peer, one request
-/// appears there, and one record comes out. Both commands report the
-/// same answer.
+/// stands there at any time, and one record comes out. Both commands
+/// report the same answer.
 ///
 /// Falsification: give every command an owner in `grant_add_entry`. The
-/// second command then starts a flow of its own. That flow reads the
-/// record of the first one and answers with the existing-link error,
-/// so the case goes RED.
+/// second command then starts a flow of its own. That flow dials a
+/// second time, so the dial count and the request peak both rise, and
+/// the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_grant_add_share_one_flow() {
     let dialer = Service::software();
     let peer = Service::software();
-    let port = serve_link_dials(&peer).await;
+    let (port, dials) = serve_link_dials(&peer).await;
+    let requests = RequestPeak::follow(&peer);
     cache_point(&dialer, &peer.device_id(), port);
 
     // The IPC server of the dialer.
@@ -899,6 +1174,16 @@ async fn two_grant_add_share_one_flow() {
             .len(),
         0,
         "the one request of the peer is finished"
+    );
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the two commands must make one dial"
+    );
+    assert_eq!(
+        requests.stop(),
+        1,
+        "one request at a time must stand at the peer"
     );
 }
 

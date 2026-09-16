@@ -12,7 +12,9 @@ mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
 use common::{SeededMarker, ServiceProcess, lptr_cmd, write_seeded_record};
+use data_encoding::BASE64;
 use lptr_identity::DeviceSigner;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -63,12 +65,41 @@ fn run_lptr(data_dir: &Path, args: &[&str]) -> std::process::Output {
         .expect("the command must run")
 }
 
+/// Report whether one line carries the symbols of the ceremony.
+///
+/// The symbol line ends with the seconds that the window still holds,
+/// as `- 30s`. The dialer of a ceremony prints it, and the person at
+/// the peer compares it with the cards. A path without a ceremony
+/// prints no such line.
+fn is_symbol_line(line: &str) -> bool {
+    match line.trim().rsplit_once(" - ") {
+        Some((_, tail)) => tail.ends_with('s') && tail[..tail.len() - 1].parse::<u64>().is_ok(),
+        None => false,
+    }
+}
+
+/// Report whether one line of a request list is a request row.
+///
+/// A row starts with the eight characters of the request identifier.
+/// Without a row no person can run `grant allow`, so no card appears.
+fn is_request_row(line: &str) -> bool {
+    line.split_whitespace()
+        .next()
+        .is_some_and(|word| word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit()))
+}
+
 /// Write the identity file of a service without a trust file.
 ///
 /// The service creates no identity while a trust file exists, so a
 /// seeded record goes in after this run.
+///
+/// The stop waits for the exit of the service, so the service withdraws
+/// its advert on the local network. A killed service leaves that advert
+/// behind. A later dial then reads a stale address of that Point and
+/// meets another key.
 fn write_identity(data_dir: &Path) {
-    let _service = ServiceProcess::start(data_dir);
+    let mut service = ServiceProcess::start(data_dir);
+    let _capture = service.stop_and_collect();
 }
 
 // ---------------------------------------------------------------------------
@@ -224,15 +255,25 @@ fn lan_grant_add_existing_grant_exits_zero() {
 ///
 /// The argument of the first command reaches no candidate, so the
 /// service answers the target-not-found error. The argument of the
-/// second command is too short for a prefix, so the service answers the
-/// prefix error. Both exit with code 1, and no trust file appears.
+/// second command reaches two records, so the prefix names no single
+/// Point and the service answers the same error. The argument of the
+/// third command is too short for a prefix, so the service answers the
+/// prefix error. Every command exits with code 1 and writes no record.
+/// `control request` gives the same text for the two prefixes that it
+/// resolves.
 ///
 /// Falsification: resolve every argument to the first candidate in
 /// `resolve_grant_target`. The first command then dials and the exit
 /// assertion goes RED.
 #[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_unknown_point_exits_one() {
     let tmp = TempDir::new().expect("the data directory must exist");
+    write_identity(tmp.path());
+    // Two records of two Points that share the first four characters of
+    // their Device ID. The prefix of that length names both.
+    let shared = write_two_records_with_one_prefix(tmp.path());
+    let before = std::fs::read(tmp.path().join("trust.json")).expect("the trust file must exist");
     let _service = ServiceProcess::start(tmp.path());
 
     let unknown = run_lptr(tmp.path(), &["grant", "add", "zzzz"]);
@@ -247,22 +288,114 @@ fn lan_grant_add_unknown_point_exits_one() {
         "the command must name the missing target: {stderr}"
     );
 
+    let ambiguous = run_lptr(tmp.path(), &["grant", "add", &shared]);
+    let ambiguous_stderr = String::from_utf8_lossy(&ambiguous.stderr).into_owned();
+    assert_eq!(
+        ambiguous.status.code(),
+        Some(1),
+        "a prefix of two Points must exit with one: {ambiguous_stderr}"
+    );
+    assert!(
+        ambiguous_stderr.contains("no target found"),
+        "the command must name the prefix that found no single Point: {ambiguous_stderr}"
+    );
+
     let short = run_lptr(tmp.path(), &["grant", "add", "zz"]);
-    let stderr = String::from_utf8_lossy(&short.stderr).into_owned();
+    let short_stderr = String::from_utf8_lossy(&short.stderr).into_owned();
     assert_eq!(
         short.status.code(),
         Some(1),
-        "a short prefix must exit with one: {stderr}"
+        "a short prefix must exit with one: {short_stderr}"
     );
     assert!(
-        stderr.contains("too short"),
-        "the command must name the prefix rule: {stderr}"
+        short_stderr.contains("too short"),
+        "the command must name the prefix rule: {short_stderr}"
     );
+
+    // The request command reads the same prefix rules, so its text for
+    // the same argument is the same text.
+    for argument in [&"zzzz".to_string(), &shared] {
+        let offer = run_lptr(tmp.path(), &["grant", "add", argument]);
+        let request = run_lptr(tmp.path(), &["control", "request", argument]);
+        assert_eq!(
+            request.status.code(),
+            offer.status.code(),
+            "both commands must end the same way for \"{argument}\""
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&request.stderr),
+            String::from_utf8_lossy(&offer.stderr),
+            "both commands must name \"{argument}\" with the same text"
+        );
+    }
+
+    let after = std::fs::read(tmp.path().join("trust.json")).expect("the trust file must stay");
+    assert_eq!(before, after, "no failed command may change the trust file");
     assert_eq!(
         record_count(tmp.path()),
-        0,
-        "no failed command may write a record"
+        2,
+        "no failed command may add a record"
     );
+}
+
+/// Write two records whose Device IDs share the first four characters.
+///
+/// The two keys come from the generator of the identity crate, so each
+/// record holds the key that derives its Device ID. The call returns
+/// the shared prefix. The service reads that prefix as the name of two
+/// Points.
+fn write_two_records_with_one_prefix(data_dir: &Path) -> String {
+    /// How many characters the two Device IDs share.
+    const PREFIX_LEN: usize = 4;
+    /// The bound of the search. The two identifiers are random, so the
+    /// search needs about 1300 keys.
+    const KEY_BOUND: usize = 400_000;
+
+    let mut seen: std::collections::HashMap<String, (String, String)> =
+        std::collections::HashMap::new();
+    let mut found: Option<((String, String), (String, String))> = None;
+    for _ in 0..KEY_BOUND {
+        let signer = lptr_identity::SoftwareSigner::generate().expect("the key must generate");
+        let key = signer.public_key();
+        let id = lptr_identity::DeviceId::from_spki(key.as_bytes()).full();
+        let encoded = BASE64.encode(key.as_bytes());
+        let prefix = id[..PREFIX_LEN].to_string();
+        if let Some(first) = seen.remove(&prefix) {
+            found = Some((first, (id, encoded)));
+            break;
+        }
+        seen.insert(prefix, (id, encoded));
+    }
+    let (first, second) = found.expect("two Device IDs must share a prefix inside the bound");
+
+    // Every record of the store holds one marker. The marker of these
+    // two records says that this Point controls both.
+    let record = |id: &str, key: &str| {
+        serde_json::json!({
+            "device_id": id,
+            "public_key_spki": key,
+            "display_name": "peer",
+            "linked_at": 1_789_000_000u64,
+            "last_seen": 1_789_000_000u64,
+            "control_link": { "since": 1_789_000_000u64 },
+        })
+    };
+    let file = serde_json::json!({
+        "schema_version": 3,
+        "peers": [record(&first.0, &first.1), record(&second.0, &second.1)],
+    });
+    let path = data_dir.join("trust.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&file).expect("the records must serialize"),
+    )
+    .expect("the trust file must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the trust file must exist")
+        .permissions();
+    mode.set_mode(0o600);
+    std::fs::set_permissions(&path, mode).expect("the trust file must hold the store mode");
+    first.0[..PREFIX_LEN].to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -273,7 +406,8 @@ fn lan_grant_add_unknown_point_exits_one() {
 ///
 /// The ceremony of `control request` runs first, so the controller
 /// controls the peer. The command then uses the linked dial, opens the
-/// grant stream, and completes. The peer shows no request and no card.
+/// grant stream, and completes. The peer shows no request, and the
+/// command shows no symbol line of the ceremony. No person sees a card.
 /// Both earlier markers stay.
 ///
 /// Falsification: take the first-contact path for a record with the
@@ -324,12 +458,25 @@ fn lan_grant_add_reverse_link_completes() {
         "the reverse path must answer inside {REVERSE_BOUND:?}, it took {elapsed:?}"
     );
 
+    // The command shows no symbol line. The capture holds every line
+    // that the command wrote, so a line during the run reaches it too.
+    // Without symbols no person at the peer can pick a card.
+    let symbol_line = stdout.lines().find(|line| is_symbol_line(line));
+    assert!(
+        symbol_line.is_none(),
+        "the reverse path must show no symbols: {symbol_line:?}"
+    );
+
     // The peer shows no request.
     let requests = run_lptr(tmp_peer.path(), &["grant", "requests"]);
     let view = String::from_utf8_lossy(&requests.stdout).into_owned();
     assert!(
         view.contains("no pending requests"),
         "the reverse path must create no request: {view}"
+    );
+    assert!(
+        !view.lines().any(is_request_row),
+        "the peer must hold no request that a person could allow: {view}"
     );
 
     // Both markers stand on both sides.
@@ -352,6 +499,79 @@ fn lan_grant_add_reverse_link_completes() {
     assert!(
         !at_controller["control_grant"].is_null(),
         "the controller must write the grant of the peer: {at_controller}"
+    );
+}
+
+/// The reverse path reports a grant that the peer took back.
+///
+/// The controller holds its control-link marker for the peer. The peer
+/// took the grant of the controller back and keeps its own marker, so
+/// its record holds the key of the controller and no grant. The linked
+/// dial passes, and the gate of the peer refuses the grant stream. The
+/// command names the missing grant, exits with code 1, and writes
+/// nothing. The marker of the controller stays.
+///
+/// Falsification: drop the grant check of the reverse branch in
+/// `StreamGate::write_reverse_link`. The peer then admits the stream,
+/// the command exits with zero, and the case goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_grant_add_after_revoke_exits_one() {
+    let tmp_controller = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+    write_identity(tmp_controller.path());
+    write_identity(tmp_peer.path());
+    let peer_id = write_seeded_record(
+        tmp_controller.path(),
+        tmp_peer.path(),
+        SeededMarker::ControlLink,
+    );
+    let controller_id = write_seeded_record(
+        tmp_peer.path(),
+        tmp_controller.path(),
+        SeededMarker::ControlLink,
+    );
+    let before =
+        std::fs::read(tmp_controller.path().join("trust.json")).expect("the file must exist");
+
+    let _controller = ServiceProcess::start(tmp_controller.path());
+    let _peer = ServiceProcess::start(tmp_peer.path());
+    std::thread::sleep(DISCOVERY_WAIT);
+
+    let output = run_lptr(tmp_controller.path(), &["grant", "add", &peer_id[..8]]);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the missing grant must exit with one: {stdout} {stderr}"
+    );
+    assert!(
+        stderr.contains("no grant exists for that point"),
+        "the command must name the missing grant: {stdout} {stderr}"
+    );
+
+    let after =
+        std::fs::read(tmp_controller.path().join("trust.json")).expect("the file must stay");
+    assert_eq!(
+        before, after,
+        "the refusal must leave the file of the controller as it was"
+    );
+    let at_controller =
+        record_of(tmp_controller.path(), &peer_id).expect("the controller must keep its record");
+    assert!(
+        !at_controller["control_link"].is_null(),
+        "the marker of the controller must stay: {at_controller}"
+    );
+    assert!(
+        at_controller["control_grant"].is_null(),
+        "the refusal must write no grant: {at_controller}"
+    );
+    let at_peer =
+        record_of(tmp_peer.path(), &controller_id).expect("the peer must keep its record");
+    assert!(
+        at_peer["control_grant"].is_null(),
+        "the peer must hold no grant of the controller: {at_peer}"
     );
 }
 
@@ -413,41 +633,113 @@ fn lan_grant_add_key_mismatch_refused_before_app_byte() {
     );
 }
 
-/// An expired ceremony leaves both ends unchanged.
+/// An expired ceremony and a wrong card leave both ends unchanged.
 ///
-/// The person at the peer allows the offer and then picks no card. The
-/// verification window of the dialer runs out. No end writes a record,
-/// and the dialer reports the failure.
+/// The first round allows the offer and picks no card. The window runs
+/// out, and the dialer names the expired window. The next rounds pick a
+/// card that carries other symbols. The peer validates every pick, so
+/// its failure counter counts every wrong card. No round writes a
+/// record. The cooldown of the peer then refuses its own next offer.
 ///
 /// Falsification: give the verification wait of the dialer an hour in
-/// `lptr-trust/src/wire.rs`. The command then runs past the bound of
-/// the driver and the case goes RED.
+/// `lptr-trust/src/wire.rs`. The first round then runs past the bound
+/// of the driver and the case goes RED. Map the expired window of a
+/// grant flow back to the earlier error: the message assertion of the
+/// first round then goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_expiry_leaves_links_unchanged() {
+    /// How many wrong cards the cooldown of the peer needs.
+    const WRONG_ROUNDS: usize = 3;
+
     let tmp_dialer = TempDir::new().expect("the data directory must exist");
     let tmp_peer = TempDir::new().expect("the data directory must exist");
     let _dialer = ServiceProcess::start(tmp_dialer.path());
     let _peer = ServiceProcess::start(tmp_peer.path());
     std::thread::sleep(DISCOVERY_WAIT);
 
+    let id_dialer = self_device_id(tmp_dialer.path());
     let id_peer = self_device_id(tmp_peer.path());
-    let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
 
+    // The window of the ceremony runs out.
+    let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
     assert!(
         run.request.exited_with_failure(),
         "the dialer must abort without a pick: {}; stdout={}",
         run.request.end_text(),
         run.request.stdout_text()
     );
+    assert!(
+        run.request
+            .stderr_text()
+            .contains("the verification window expired"),
+        "the dialer must name the expired window: {}",
+        run.request.stderr_text()
+    );
     assert_eq!(
         record_count(tmp_dialer.path()),
         0,
-        "the dialer must hold no record"
+        "the expired window must leave the dialer without a record"
     );
     assert_eq!(
         record_count(tmp_peer.path()),
         0,
-        "the peer must hold no record"
+        "the expired window must leave the peer without a record"
     );
+
+    // Every wrong card raises the counter of the end that validates it.
+    for round in 1..=WRONG_ROUNDS {
+        let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::Wrong);
+        assert!(
+            run.request.exited_with_failure(),
+            "round {round}: the wrong card must abort the offer: {}",
+            run.request.end_text()
+        );
+        assert_eq!(
+            record_count(tmp_dialer.path()),
+            0,
+            "round {round}: the dialer must hold no record"
+        );
+        assert_eq!(
+            record_count(tmp_peer.path()),
+            0,
+            "round {round}: the peer must hold no record"
+        );
+        let state = link_state(tmp_peer.path()).expect("the peer must keep its link state");
+        assert_eq!(
+            state["consecutive_failures"], round,
+            "round {round}: the end that validates the pick must count it: {state}"
+        );
+    }
+
+    // The dialer validates no pick, so it counts no failure.
+    assert_eq!(
+        link_state(tmp_dialer.path())
+            .map(|state| state["consecutive_failures"].clone())
+            .unwrap_or(serde_json::json!(0)),
+        serde_json::json!(0),
+        "the dialer must count no failure"
+    );
+
+    // The cooldown of the peer refuses its own next offer.
+    let blocked = run_lptr(tmp_peer.path(), &["grant", "add", &id_dialer[..8]]);
+    let stderr = String::from_utf8_lossy(&blocked.stderr).into_owned();
+    assert_eq!(
+        blocked.status.code(),
+        Some(1),
+        "the cooldown must refuse the next attempt: {stderr}"
+    );
+    assert!(
+        stderr.contains("cooldown active"),
+        "the refusal must name the cooldown: {stderr}"
+    );
+}
+
+/// Read the link state file of one service.
+fn link_state(data_dir: &Path) -> Option<serde_json::Value> {
+    let content = std::fs::read_to_string(data_dir.join("link-state.json")).ok()?;
+    Some(
+        serde_json::from_str(&content)
+            .unwrap_or_else(|e| panic!("the link state must be valid JSON: {e}")),
+    )
 }
