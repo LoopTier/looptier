@@ -31,6 +31,12 @@ pub struct AddressHint {
     pub profile_added_utc: u64,
 }
 
+/// The mark of the next temporary file of a save.
+///
+/// Each save takes one value, so two saves of one process write two
+/// files.
+static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The runtime hint store.
 pub struct HintStore {
     path: PathBuf,
@@ -98,15 +104,57 @@ impl HintStore {
     }
 
     /// Save the hint store to disk with mode 0600.
+    ///
+    /// The save writes a temporary file in the directory of the store
+    /// first. It gives that file the mode of the store, it flushes the
+    /// bytes to the disk, and it then renames the file over the store.
+    /// A reader of the store therefore sees the old file or the new
+    /// file, and never a part of one.
+    ///
+    /// The rename needs the same directory, because a rename works
+    /// inside one file system alone.
     pub fn save(&self) -> Result<(), std::io::Error> {
         let content = serde_json::to_string_pretty(&self.data)?;
-        std::fs::write(&self.path, &content)?;
-        // Set permissions to 0600.
+        let directory = self.path.parent().unwrap_or_else(|| Path::new("."));
+        // The counter keeps the name of one save to that save. Two
+        // saves of one process therefore never share a file.
+        let mark = TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let temp = directory.join(format!("paths.json.{}.{mark}.tmp", std::process::id()));
+        let result = Self::write_temp(&temp, content.as_bytes()).and_then(|()| {
+            // The rename replaces the store in one step.
+            std::fs::rename(&temp, &self.path)
+        });
+        if result.is_err() {
+            // The store keeps its old content, so the temporary file
+            // has no reader.
+            let _ = std::fs::remove_file(&temp);
+        }
+        result
+    }
+
+    /// Write the bytes of the store into one temporary file.
+    ///
+    /// The file takes the mode of the store at its creation, so no
+    /// other user reads it between the two steps. The flush puts the
+    /// bytes on the disk before the rename.
+    fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(temp)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        // A file that the process made before keeps its own mode. The
+        // call sets the mode of the store on every path.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            std::fs::set_permissions(&self.path, perms)?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
         Ok(())
     }
@@ -207,6 +255,66 @@ mod tests {
         // Later-added profile first (easytier added at 200 > tailscale 100).
         assert_eq!(hints[0].0, "easytier");
         assert_eq!(hints[1].0, "tailscale");
+    }
+
+    /// The number of Points of the concurrent save case.
+    const PARTIAL_ENTRIES: usize = 400;
+
+    /// The number of saves of the concurrent save case.
+    const PARTIAL_SAVES: usize = 200;
+
+    /// A save never shows a reader a part of the store.
+    ///
+    /// One thread saves the store again and again. The main thread
+    /// loads the store at the same time. Every load finds the whole
+    /// store, because the rename replaces the file in one step.
+    ///
+    /// A load of a broken file gives an empty store, so a truncated
+    /// file shows up in the count of the entries.
+    ///
+    /// Falsification: write the content over the store file instead of
+    /// the temporary file and the rename. A load then finds a part of
+    /// the file, and the case goes RED.
+    #[test]
+    fn a_save_shows_no_part_of_the_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = HintStore::load(tmp.path());
+        for index in 0..PARTIAL_ENTRIES {
+            store.put(
+                &format!("device-{index:040}"),
+                "tailscale",
+                "100.64.0.1",
+                47100,
+                1000,
+                500,
+            );
+        }
+        store.save().unwrap();
+
+        let directory = tmp.path().to_path_buf();
+        let writer = std::thread::spawn(move || {
+            for round in 0..PARTIAL_SAVES {
+                let first = format!("device-{:040}", 0);
+                store.put(&first, "tailscale", "100.64.0.2", 47100, round as u64, 500);
+                store.save().unwrap();
+            }
+        });
+
+        let mut loads = 0usize;
+        while !writer.is_finished() {
+            let seen = HintStore::load(&directory);
+            assert_eq!(
+                seen.data.hints.len(),
+                PARTIAL_ENTRIES,
+                "a load beside a save must find the whole store"
+            );
+            loads += 1;
+        }
+        writer.join().unwrap();
+        assert!(
+            loads > 0,
+            "the reader must load the store at least one time"
+        );
     }
 
     /// When profile-add order and first-success order diverge, the

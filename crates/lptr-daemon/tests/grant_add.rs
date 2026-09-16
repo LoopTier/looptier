@@ -1848,6 +1848,61 @@ async fn the_peer_records_the_route_before_its_answer() {
     );
 }
 
+/// The number of Points of the concurrent record case.
+const CONCURRENT_POINTS: usize = 16;
+
+/// Every concurrent route record reaches the store.
+///
+/// The Service records the route of many Points at one time. Each
+/// record loads the whole file, changes one entry, and saves the file
+/// again. The lock of the Service holds that transaction, so no save
+/// drops the record of another one.
+///
+/// Falsification: drop the guard of `record_overlay_peer` in
+/// `lptr-daemon/src/lib.rs`. The saves then overwrite each other, and
+/// the case goes RED with a lost route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_route_records_keep_every_route() {
+    let service = Service::software();
+    let points: Vec<DeviceId> = (0..CONCURRENT_POINTS)
+        .map(|index| DeviceId::from_spki(&[index as u8; 91]))
+        .collect();
+
+    // The records run at one time, one task for each Point.
+    let mut tasks = Vec::new();
+    for (index, point) in points.iter().enumerate() {
+        let daemon = Arc::clone(&service.daemon);
+        let point = point.clone();
+        let address = format!("198.51.100.{}", index + 10);
+        tasks.push(tokio::spawn(async move {
+            daemon
+                .record_overlay_peer(
+                    OVERLAY_PROFILE,
+                    &point,
+                    &address,
+                    lptr_transport::DEFAULT_PORT,
+                )
+                .await;
+        }));
+    }
+    for task in tasks {
+        tokio::time::timeout(STEP, task)
+            .await
+            .expect("each record must finish inside the step bound")
+            .expect("each record task must finish");
+    }
+
+    // The store names every Point of the case.
+    for (index, point) in points.iter().enumerate() {
+        let address = format!("198.51.100.{}", index + 10);
+        assert_eq!(
+            route_of(&service, point),
+            Some((address.clone(), lptr_transport::DEFAULT_PORT)),
+            "the store must hold the route {address} of Point {index}"
+        );
+    }
+}
+
 /// Two overlay commands for one candidate share one flow.
 ///
 /// Neither command knows the Point behind the address, because no hint

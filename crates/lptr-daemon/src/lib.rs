@@ -486,6 +486,12 @@ pub struct Daemon {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
+    /// The lock of one route record.
+    ///
+    /// A record loads the hint file, changes one entry, and saves the
+    /// file. The lock holds that transaction, so two records of one
+    /// Service never drop each other.
+    route_write: Arc<tokio::sync::Mutex<()>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1240,6 +1246,7 @@ impl Daemon {
             ),
             providers: Arc::new(Mutex::new(ProviderRegistry::new())),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
+            route_write: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -1412,6 +1419,10 @@ impl Daemon {
     ///
     /// The store holds routing data alone, so the write never touches
     /// the trust file. The I/O runs on a blocking thread.
+    ///
+    /// The call loads the whole file, changes one entry, and saves the
+    /// file again. The lock of the Service holds that transaction, so
+    /// two records of one Service never drop each other.
     pub async fn record_overlay_peer(
         &self,
         profile_id: &str,
@@ -1432,6 +1443,8 @@ impl Daemon {
         let device = peer.full();
         let profile_id = profile_id.to_string();
         let address = address.to_string();
+        // The guard stands over the load, the change, and the save.
+        let _guard = self.route_write.lock().await;
         let _ = tokio::task::spawn_blocking(move || {
             let mut hints = network::hints::HintStore::load(&data_dir);
             let now = std::time::SystemTime::now()
