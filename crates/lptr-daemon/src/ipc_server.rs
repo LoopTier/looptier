@@ -1242,7 +1242,7 @@ async fn send_control_request_final(
 /// The command carries no status and no cancel. The request ends at the
 /// window expiry or on the answer of the peer.
 async fn handle_grant_add_flow(
-    daemon: &Daemon,
+    daemon: &Arc<Daemon>,
     params: &[u8],
     reader: &mut tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
@@ -1279,7 +1279,96 @@ async fn handle_grant_add_flow(
         }
     };
 
+    // The record of the peer selects the path. A Point that this Point
+    // controls needs no ceremony: its identity is pinned, and the
+    // reverse path rides that Session.
+    let reverse = daemon
+        .trust_store()
+        .lock()
+        .ok()
+        .and_then(|store| {
+            store
+                .get(&target.device_id)
+                .map(|record| record.control_grant.is_none() && record.control_link.is_some())
+        })
+        .unwrap_or(false);
+    if reverse {
+        return run_reverse_grant(daemon, &target.device_id, writer).await;
+    }
+
     run_first_contact_grant(daemon, &target, reader, writer).await
+}
+
+/// Run the reverse path of `grant add`.
+///
+/// The peer holds the grant of this Point, so the linked dial pins its
+/// identity. The peer writes its control-link marker and answers, and
+/// this Point writes the grant on that answer. No request appears at the
+/// peer, and no person acts there.
+async fn run_reverse_grant(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let reply = match crate::grant_add_over_session(daemon, peer).await {
+        Ok(crate::GrantStreamAnswer::Written) => {
+            let body = GrantAddResult {
+                peer_short_id: peer.short(),
+                state: "granted".to_string(),
+            };
+            match encode_body(&body) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => {
+                    let mut args = BTreeMap::new();
+                    args.insert("detail".to_string(), e.to_string());
+                    ServerMsg::err(IpcError::with_args(
+                        "internal_error",
+                        "error-internal",
+                        args,
+                    ))
+                }
+            }
+        }
+        // The peer refused the stream. This Point wrote nothing, and it
+        // keeps its own marker.
+        Ok(crate::GrantStreamAnswer::Refused(code)) => ServerMsg::err(refusal_to_ipc_error(&code)),
+        Ok(crate::GrantStreamAnswer::NoAnswer) => ServerMsg::err(crate::router::dial_error_to_ipc(
+            crate::DialError::ConnectFailed(
+                "the peer sent no answer on the grant stream".to_string(),
+            ),
+        )),
+        Err(crate::ReverseGrantError::Dial(error)) => {
+            ServerMsg::err(crate::router::dial_error_to_ipc(error))
+        }
+        Err(crate::ReverseGrantError::NoRecord) => {
+            ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link"))
+        }
+        Err(crate::ReverseGrantError::Store(error)) => {
+            ServerMsg::err(crate::trust_error_to_ipc(error))
+        }
+    };
+    timed_write_msg(writer, &reply).await
+}
+
+/// Map the refusal code of a gate to the error of the client.
+///
+/// The two codes of the gate carry their own message. Any other value
+/// is a code that this build does not know, and it reads as a failure
+/// of the command.
+fn refusal_to_ipc_error(code: &str) -> IpcError {
+    match code {
+        ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
+        ERR_NO_PROVIDER => {
+            let mut args = BTreeMap::new();
+            args.insert("capability".to_string(), "grant".to_string());
+            IpcError::with_args(ERR_NO_PROVIDER, "error-no-provider", args)
+        }
+        other => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), other.to_string());
+            IpcError::with_args("internal_error", "error-internal", args)
+        }
+    }
 }
 
 /// Run the first-contact path of `grant add`.
@@ -1396,11 +1485,12 @@ async fn run_first_contact_grant(
 
 /// Drive an outbound link flow and stream its updates to the client.
 ///
-/// The loop has three arms: the symbols of the verification, the end of
-/// the flow, and the end of the client connection. The symbols reach the
-/// client while the flow runs, so the person compares them with the
-/// cards of the peer. A client that vanishes cancels the request of this
-/// flow, and no other request.
+/// The loop has three arms. One arm takes the symbols of the
+/// verification. One arm takes the end of the flow. One arm takes the
+/// end of the client connection. The symbols reach the client while the
+/// flow runs, so the person compares them with the cards of the peer. A
+/// client that vanishes cancels the request of this flow, and no other
+/// request.
 ///
 /// The flow of `grant add` carries no cancel channel, because the
 /// command has no cancel. The link request keeps its own loop, because
@@ -1500,14 +1590,14 @@ where
 /// Send the final reply of a `grant add` flow.
 ///
 /// A deny that names an existing link is no failure. The peer reports
-/// that it already holds the marker of the flow, and the command stops
+/// that it already holds the marker of the flow. The command then stops
 /// with the zero exit code. This Point cannot check that claim, so the
 /// message names the peer as its source.
 ///
-/// The state of every other end comes from the result: `granted` after
-/// the confirmation, `cancelled` after a cancel, `denied` when the peer
-/// denied before the verification, and `failed` when the verification
-/// itself failed. A deny arrives before the symbols, so a result without
+/// The state of every other end comes from the result. `granted`
+/// follows the confirmation. `cancelled` follows a cancel. `denied`
+/// names a deny before the verification. `failed` names a failed
+/// verification. A deny arrives before the symbols, so a result without
 /// a triple is a deny.
 async fn send_grant_add_final(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),

@@ -420,7 +420,7 @@ impl LinkManager {
     /// IPC reply carries the cards with NO true-card marker.
     ///
     /// The step is the same for both kinds of flow. The person at this
-    /// end picks the card of the dialer, and the kind then selects the
+    /// end picks the card of the dialer. The kind then selects the
     /// marker that [`LinkManager::complete_link`] writes.
     #[allow(clippy::type_complexity)]
     pub fn allow(
@@ -547,9 +547,9 @@ impl LinkManager {
     /// the other direction gains the marker and keeps its Device ID,
     /// key, name, and link time. The controlled side writes the grant of
     /// the peer, and the controlling side writes the control-link
-    /// marker. The direction and the kind of the flow select the side:
-    /// the dialer of a control flow controls the peer, and the dialer of
-    /// a grant flow offers control of itself.
+    /// marker. The direction and the kind of the flow select the side.
+    /// The dialer of a control flow controls the peer. The dialer of a
+    /// grant flow offers control of itself.
     pub fn complete_link(
         &mut self,
         request_id: &str,

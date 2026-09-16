@@ -701,12 +701,18 @@ impl GatedPurpose {
 enum GateAnswer {
     /// The stream passes. The provider serves it.
     Admit,
+    /// The caller holds a grant, and this Point wrote its control-link
+    /// marker for it. The stream carries the answer and nothing else.
+    GrantWritten,
     /// The Target refuses the stream with this code.
     Refuse(&'static str),
     /// The purpose is outside the table. The Target sends no answer.
     UnknownPurpose,
     /// The session holds no gate, so no stream can pass it.
     NoGate,
+    /// The trust store of this Point did not take the write. The Target
+    /// sends no answer, so the caller writes nothing.
+    StoreFailed,
 }
 
 /// The first frame that the Target sends on a gated stream.
@@ -828,16 +834,40 @@ impl StreamGate {
                 Ok(()) => GateAnswer::Admit,
                 Err(error) => GateAnswer::Refuse(error.code()),
             },
-            // The grant check of the reverse path runs first, like the
-            // check of a capability stream. The responder that writes
-            // the marker arrives with the grant commands. Until then no
-            // component serves the stream.
-            GatedPurpose::Grant => {
-                if has_grant(&self.trust_store, peer) {
-                    GateAnswer::Refuse(lptr_ipc::ERR_NO_PROVIDER)
-                } else {
-                    GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT)
-                }
+            GatedPurpose::Grant => self.write_reverse_link(peer),
+        }
+    }
+
+    /// Answer the reverse grant stream of one caller.
+    ///
+    /// The caller must already hold a grant on this Point. The check
+    /// reads the trust store of this Point with the Device ID of the
+    /// handshake. No field of any message reaches it, so no message can
+    /// name another Point.
+    ///
+    /// The write comes before the answer. A lost answer therefore leaves
+    /// the marker in place, and the next run of the caller finds it. The
+    /// write is idempotent: a marker that exists keeps its time.
+    ///
+    /// A store that does not take the write gives no answer at all, so
+    /// the caller writes nothing.
+    fn write_reverse_link(&self, peer: &DeviceId) -> GateAnswer {
+        let Ok(mut store) = self.trust_store.lock() else {
+            return GateAnswer::StoreFailed;
+        };
+        let holder = match store.get(peer) {
+            Some(record) if record.control_grant.is_some() => record,
+            _ => return GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT),
+        };
+        // The record pins the key and the name of the caller. The
+        // marker write keeps both.
+        let key = holder.public_key_spki.clone();
+        let name = holder.display_name.clone();
+        match store.add_link(peer, &key, &name, lptr_trust::store::now_unix()) {
+            Ok(()) => GateAnswer::GrantWritten,
+            Err(error) => {
+                tracing::warn!(peer = %peer.short(), "the reverse link write failed: {error}");
+                GateAnswer::StoreFailed
             }
         }
     }
@@ -898,6 +928,41 @@ pub enum SessionCmd {
         /// The reply channel for the measured RTT, or the failure.
         reply: tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>,
     },
+    /// Open the reverse grant stream and return the answer of the peer.
+    ///
+    /// The session task closes the stream after the answer. A session
+    /// that ends first drops the reply channel, and the caller then
+    /// writes nothing.
+    OpenGrantStream {
+        /// The reply channel for the answer of the gate of the peer.
+        reply: tokio::sync::oneshot::Sender<GrantStreamAnswer>,
+    },
+}
+
+/// What the peer answered on the reverse grant stream.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantStreamAnswer {
+    /// The peer wrote its control-link marker and admitted the stream.
+    Written,
+    /// The peer refused the stream with this code.
+    Refused(String),
+    /// The stream carried no answer of the gate.
+    NoAnswer,
+}
+
+/// Read the answer of the gate from the first frame of the stream.
+///
+/// A body that does not decode, and a body that admits nothing, both
+/// give [`GrantStreamAnswer::NoAnswer`]. The caller then writes nothing.
+fn grant_stream_answer(body: &[u8]) -> GrantStreamAnswer {
+    match decode_stream_msg(body) {
+        Ok(StreamMsg::StreamAck { ok: true, .. }) => GrantStreamAnswer::Written,
+        Ok(StreamMsg::StreamAck {
+            ok: false,
+            code: Some(code),
+        }) => GrantStreamAnswer::Refused(code),
+        _ => GrantStreamAnswer::NoAnswer,
+    }
 }
 
 /// Why a ping probe carries no round-trip time.
@@ -2425,7 +2490,21 @@ where
                 gate.record_admitted_stream();
             }
         }
+        GateAnswer::GrantWritten => {
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                "the reverse grant stream wrote the control-link marker"
+            );
+        }
         GateAnswer::Refuse(code) => log_stream_refusal(peer_id, purpose, code),
+        GateAnswer::StoreFailed => {
+            tracing::debug!(
+                peer = %peer_id.short(),
+                stream = stream_id,
+                "stream closed: the trust store did not take the write"
+            );
+        }
         GateAnswer::UnknownPurpose => {
             tracing::debug!(
                 peer = %peer_id.short(),
@@ -2455,9 +2534,9 @@ where
             None => return Err(SessionCloseReason::SessionRemoved),
         };
         let body = match answer {
-            GateAnswer::Admit => Some(StreamMsg::admit()),
+            GateAnswer::Admit | GateAnswer::GrantWritten => Some(StreamMsg::admit()),
             GateAnswer::Refuse(code) => Some(StreamMsg::refuse(code)),
-            GateAnswer::UnknownPurpose | GateAnswer::NoGate => None,
+            GateAnswer::UnknownPurpose | GateAnswer::NoGate | GateAnswer::StoreFailed => None,
         };
         let ack = match body {
             Some(msg) => {
@@ -2471,7 +2550,10 @@ where
             }
             None => None,
         };
-        let close = if answer == GateAnswer::Admit {
+        // An admitted stream stays open for its provider. The reverse
+        // grant stream carries the answer only, and the caller closes
+        // it after the write of the grant.
+        let close = if matches!(answer, GateAnswer::Admit | GateAnswer::GrantWritten) {
             None
         } else {
             let frame = session
@@ -2662,6 +2744,9 @@ async fn run_session_with_policy_inner<S>(
 
     // Pending PONG waiters keyed by token.
     let mut pong_waiters: PongWaiters = HashMap::new();
+    // The open reverse grant stream of this session, with the request
+    // that waits for its answer. One session carries at most one.
+    let mut grant_waiter: Option<(u32, tokio::sync::oneshot::Sender<GrantStreamAnswer>)> = None;
     // The next wire token of this session. Each probe takes its own
     // token, so a second request never replaces the waiter of the first.
     let mut next_token: u64 = 1;
@@ -2803,6 +2888,53 @@ async fn run_session_with_policy_inner<S>(
                                         break reason;
                                     }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::Data { stream_id, data }))
+                                    if grant_waiter
+                                        .as_ref()
+                                        .is_some_and(|(open, _)| *open == stream_id) =>
+                                {
+                                    // The answer of the gate of the peer
+                                    // on the reverse grant stream. The
+                                    // request writes the grant on it.
+                                    if let Some((_, reply)) = grant_waiter.take() {
+                                        let _ = reply.send(grant_stream_answer(&data));
+                                    }
+                                    // The flow of that stream ends here.
+                                    let close = {
+                                        let mut st = match sessions.lock() {
+                                            Ok(g) => g,
+                                            Err(_) => break SessionCloseReason::LockPoisoned,
+                                        };
+                                        let session = match st.get_mut(&peer_id) {
+                                            Some(s) if Some(s.id()) == session_id => s,
+                                            Some(_) => break SessionCloseReason::SessionReplaced,
+                                            None => break SessionCloseReason::SessionRemoved,
+                                        };
+                                        let frame = session.mux().build_close_stream(stream_id);
+                                        session.mux_mut().close_stream(stream_id);
+                                        frame
+                                    };
+                                    match close {
+                                        Ok(frame) => {
+                                            if key_update.write_frame(&mut stream, &frame).await.is_err() {
+                                                break SessionCloseReason::WriteFailed;
+                                            }
+                                        }
+                                        Err(_) => break SessionCloseReason::ProtocolViolation,
+                                    }
+                                }
+                                Ok(Some(lptr_secure::mux::MuxEvent::StreamClosed { stream_id }))
+                                    if grant_waiter
+                                        .as_ref()
+                                        .is_some_and(|(open, _)| *open == stream_id) =>
+                                {
+                                    // The peer closed the stream without
+                                    // an answer. The request writes
+                                    // nothing.
+                                    if let Some((_, reply)) = grant_waiter.take() {
+                                        let _ = reply.send(GrantStreamAnswer::NoAnswer);
+                                    }
+                                }
                                 Ok(Some(_)) => {
                                     // The other events (Data and
                                     // StreamClosed) carry no work of this
@@ -2878,6 +3010,46 @@ async fn run_session_with_policy_inner<S>(
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     }
                                 }
+                                Some(SessionCmd::OpenGrantStream { reply }) => {
+                                    // One session carries one reverse
+                                    // grant stream. A second request
+                                    // gets no answer and writes nothing.
+                                    if grant_waiter.is_some() {
+                                        let _ = reply.send(GrantStreamAnswer::NoAnswer);
+                                        continue;
+                                    }
+                                    let opened = {
+                                        let mut st = match sessions.lock() {
+                                            Ok(g) => g,
+                                            Err(_) => break SessionCloseReason::LockPoisoned,
+                                        };
+                                        let session = match st.get_mut(&peer_id) {
+                                            Some(s) if Some(s.id()) == session_id => s,
+                                            Some(_) => break SessionCloseReason::SessionReplaced,
+                                            None => break SessionCloseReason::SessionRemoved,
+                                        };
+                                        session.mux_mut().open_stream().and_then(|stream_id| {
+                                            session
+                                                .mux()
+                                                .build_open_stream(stream_id, GRANT_STREAM_PURPOSE)
+                                                .map(|frame| (stream_id, frame))
+                                        })
+                                    };
+                                    let (stream_id, frame) = match opened {
+                                        Ok(pair) => pair,
+                                        Err(_) => break SessionCloseReason::ProtocolViolation,
+                                    };
+                                    if key_update.write_frame(&mut stream, &frame).await.is_err() {
+                                        break SessionCloseReason::WriteFailed;
+                                    }
+                                    grant_waiter = Some((stream_id, reply));
+                                    if update_traffic_keys(&mut key_update, &mut stream)
+                                        .await
+                                        .is_err()
+                                    {
+                                        break SessionCloseReason::KeyUpdateFailed;
+                                    }
+                                }
                                 None => break SessionCloseReason::CommandChannelClosed,
                             }
                         }
@@ -2935,9 +3107,18 @@ async fn run_session_with_policy_inner<S>(
             let _ = waiter.send(Err(failure.clone()));
         }
     }
-    while let Ok(SessionCmd::PingProbe { reply }) = cmd_rx.try_recv() {
-        if let Some(failure) = &dial_failure {
-            let _ = reply.send(Err(failure.clone()));
+    // Drain the commands that arrived after the last poll of the loop.
+    // Each one gets the answer of a session that is gone.
+    while let Ok(command) = cmd_rx.try_recv() {
+        match command {
+            SessionCmd::PingProbe { reply } => {
+                if let Some(failure) = &dial_failure {
+                    let _ = reply.send(Err(failure.clone()));
+                }
+            }
+            SessionCmd::OpenGrantStream { reply } => {
+                let _ = reply.send(GrantStreamAnswer::NoAnswer);
+            }
         }
     }
     drop(cmd_rx);
@@ -3000,6 +3181,91 @@ impl std::fmt::Display for DialError {
             Self::LockPoisoned => write!(f, "lock poisoned"),
         }
     }
+}
+
+/// The bound for the answer of the peer on the reverse grant stream.
+///
+/// The value stays well inside the reply deadline of the client, so the
+/// command answers the person and never holds the connection open.
+pub const GRANT_STREAM_ANSWER_SECS: u64 = 20;
+
+/// Why the reverse path of `grant add` did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum ReverseGrantError {
+    /// The Session to the peer failed.
+    #[error("{0}")]
+    Dial(DialError),
+    /// The record of the peer left the trust store during the flow.
+    #[error("the peer holds no record")]
+    NoRecord,
+    /// The trust store did not take the grant.
+    #[error("{0}")]
+    Store(lptr_trust::TrustError),
+}
+
+/// Give a Point that this Point controls a grant on this Point.
+///
+/// This is the reverse path of `grant add`. The peer went through the
+/// verification ceremony once, so its identity is pinned: the linked
+/// dial admits only a key that derives the recorded Device ID. No
+/// person acts at the peer, and no request appears there.
+///
+/// The call uses the open Session, or dials the peer in the order of
+/// the dial walk. It then opens the `grant` stream. The peer checks its
+/// own grant of this Point, writes its control-link marker, and answers.
+/// This Point writes the grant of the peer on that answer, and on
+/// nothing else.
+///
+/// The answer of the peer reaches the caller as
+/// [`GrantStreamAnswer`]. Only [`GrantStreamAnswer::Written`] writes.
+pub async fn grant_add_over_session(
+    daemon: &Arc<Daemon>,
+    peer: &DeviceId,
+) -> Result<GrantStreamAnswer, ReverseGrantError> {
+    let request = match daemon.session_request(peer) {
+        Ok(Some(request)) => request,
+        Ok(None) => dial_session_by_id(daemon, peer)
+            .await
+            .map_err(ReverseGrantError::Dial)?,
+        Err(error) => return Err(ReverseGrantError::Dial(admission_error_to_dial(error))),
+    };
+
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if request
+        .try_send(SessionCmd::OpenGrantStream { reply: reply_tx })
+        .is_err()
+    {
+        return Err(ReverseGrantError::Dial(DialError::ConnectFailed(
+            "the session to the peer ended".to_string(),
+        )));
+    }
+
+    let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
+    let answer = match tokio::time::timeout(bound, reply_rx).await {
+        // The session task ended before the answer. Nothing is written.
+        Ok(Err(_)) | Err(_) => GrantStreamAnswer::NoAnswer,
+        Ok(Ok(answer)) => answer,
+    };
+
+    if answer != GrantStreamAnswer::Written {
+        return Ok(answer);
+    }
+
+    // The peer holds its marker now. The grant of this Point follows.
+    // The record pins the key and the name of the peer, so no message
+    // of the flow reaches the store.
+    let mut store = daemon
+        .trust_store()
+        .lock()
+        .map_err(|_| ReverseGrantError::NoRecord)?;
+    let (key, name) = match store.get(peer) {
+        Some(record) => (record.public_key_spki.clone(), record.display_name.clone()),
+        None => return Err(ReverseGrantError::NoRecord),
+    };
+    store
+        .add_grant(peer, &key, &name, lptr_trust::store::now_unix())
+        .map_err(ReverseGrantError::Store)?;
+    Ok(answer)
 }
 
 /// Dial a peer and return the original low-level command sender.
@@ -3560,16 +3826,18 @@ mod tests {
         );
     }
 
-    /// The gate refuses the grant stream of a peer without a grant.
+    /// The grant stream needs a grant, and it writes before it answers.
     ///
-    /// The reverse grant path checks the grant first, like a capability
-    /// stream. The responder of that path arrives with the grant
-    /// commands, so a caller with a grant meets no provider.
+    /// A caller without a grant on this Point gets the refusal, and the
+    /// store stays as it is. A caller with a grant gets the marker
+    /// written first and the admit answer after it. A second call keeps
+    /// the time of the first marker, so a repeat of the flow changes
+    /// nothing.
     ///
     /// Falsification: answer the grant purpose without the grant check.
-    /// The first assertion then reads `no_provider` and goes RED.
+    /// The first assertion then reads the admit answer and goes RED.
     #[test]
-    fn grant_purpose_checks_the_grant_first() {
+    fn the_grant_stream_writes_only_for_a_holder_of_a_grant() {
         let tmp = tempfile::TempDir::new().unwrap();
         let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
         let gate = daemon.stream_gate();
@@ -3582,6 +3850,14 @@ mod tests {
             GateAnswer::Refuse(lptr_ipc::ERR_NO_GRANT),
             "a peer without a grant gets the grant refusal"
         );
+        assert!(
+            daemon
+                .trust_store()
+                .lock()
+                .expect("trust store lock")
+                .is_empty(),
+            "the refusal must write nothing"
+        );
 
         {
             let mut store = daemon.trust_store().lock().expect("trust store lock");
@@ -3592,8 +3868,38 @@ mod tests {
 
         assert_eq!(
             gate.answer(&peer_id, GRANT_STREAM_PURPOSE),
-            GateAnswer::Refuse(lptr_ipc::ERR_NO_PROVIDER),
-            "no component serves the reverse grant stream yet"
+            GateAnswer::GrantWritten,
+            "a caller with a grant gets the written answer"
+        );
+        let since = {
+            let store = daemon.trust_store().lock().expect("trust store lock");
+            let record = store.get(&peer_id).expect("the record must stay");
+            record
+                .control_link
+                .as_ref()
+                .expect("the gate must write the control-link marker")
+                .since
+        };
+
+        assert_eq!(
+            gate.answer(&peer_id, GRANT_STREAM_PURPOSE),
+            GateAnswer::GrantWritten,
+            "a repeat of the stream answers the same"
+        );
+        let store = daemon.trust_store().lock().expect("trust store lock");
+        let record = store.get(&peer_id).expect("the record must stay");
+        assert_eq!(
+            record
+                .control_link
+                .as_ref()
+                .expect("the marker must stay")
+                .since,
+            since,
+            "the marker of the first write keeps its time"
+        );
+        assert!(
+            record.control_grant.is_some(),
+            "the grant of the caller must stay"
         );
     }
 

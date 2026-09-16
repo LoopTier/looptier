@@ -184,9 +184,16 @@ impl SessionRequest {
         };
         match &*state {
             RequestState::Retiring(Some(failure)) | RequestState::Closed(Some(failure)) => {
-                let SessionCmd::PingProbe { reply } = command;
-                let _ = reply.send(Err(failure.clone()));
-                Ok(())
+                match command {
+                    SessionCmd::PingProbe { reply } => {
+                        let _ = reply.send(Err(failure.clone()));
+                        Ok(())
+                    }
+                    // The reverse grant stream needs a live session. A
+                    // session that ended carries no answer for it, so
+                    // the request reads a closed channel.
+                    other => Err(mpsc::error::TrySendError::Closed(other)),
+                }
             }
             RequestState::Retiring(None) | RequestState::Closed(None) => {
                 Err(mpsc::error::TrySendError::Closed(command))
