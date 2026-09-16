@@ -217,6 +217,9 @@ unsafe extern "C" {
     /// Send one descriptor through a listener record.
     #[link_name = "TsnetSendTestConn"]
     fn tailscale_send_test_conn(listener: TailscaleListener, fd: c_int) -> c_int;
+    /// Send one descriptor with a part of a record.
+    #[link_name = "TsnetSendShortTestConn"]
+    fn tailscale_send_short_test_conn(listener: TailscaleListener, fd: c_int) -> c_int;
     /// The count of listener records of the overlay.
     #[link_name = "TsnetTrackedListenerCount"]
     fn tailscale_tracked_listener_count() -> c_int;
@@ -594,6 +597,21 @@ pub fn send_test_conn(ld: c_int, fd: c_int) -> bool {
     // SAFETY: `ld` names a listener record of the overlay, and `fd`
     // is a descriptor of this process.
     unsafe { tailscale_send_test_conn(ld, fd) == 0 }
+}
+
+/// Send one descriptor with a part of a record through `ld`.
+///
+/// The frame of the call is one byte shorter than a record. The
+/// accept of that message therefore meets a short record, the state
+/// that a split stream transfer leaves. The overlay takes the
+/// descriptor, so the caller must not close it.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn send_short_test_conn(ld: c_int, fd: c_int) -> bool {
+    // SAFETY: `ld` names a listener record of the overlay, and `fd`
+    // is a descriptor of this process.
+    unsafe { tailscale_send_short_test_conn(ld, fd) == 0 }
 }
 
 /// Take one connection from the listener `ld`.

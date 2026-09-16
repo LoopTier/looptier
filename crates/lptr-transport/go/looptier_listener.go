@@ -74,6 +74,7 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -179,6 +180,122 @@ func newTrackedListener(s *server, ln net.Listener, listenerOut *C.int) (*tracke
 // that frame.
 const connIDBytes = 8
 
+// frameTailBound bounds the wait for the rest of one record.
+//
+// The socket pair of a listener is a stream socket. One send call can
+// therefore put a part of the frame on the socket, and the rest
+// follows at once. The bound holds a wide margin over that time.
+//
+// A sequenced packet socket would carry each record whole. The
+// AF_LOCAL domain of darwin supports the stream type and the datagram
+// type alone, so the pair stays a stream socket on both platforms.
+const frameTailBound = 2 * time.Second
+
+// errShortFrame names a record that never arrived in full.
+var errShortFrame = errors.New("the record of the connection arrived in part")
+
+// sendFrame sends one whole record with its descriptor.
+//
+// The first call carries the rights of the descriptor. A stream
+// socket can take a part of the frame in that call, so the rest of
+// the frame follows in plain writes. The rights ride on the first
+// byte, and the later writes therefore carry no control message.
+//
+// It returns nil when the whole frame reached the socket.
+func sendFrame(fd int, frame []byte, rights []byte) error {
+	var sent int
+	for {
+		n, err := syscall.SendmsgN(fd, frame, rights, nil, 0)
+		if errors.Is(err, syscall.EINTR) {
+			// The call sent nothing, so the rights still wait.
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		sent = n
+		break
+	}
+	for sent < len(frame) {
+		n, err := syscall.Write(fd, frame[sent:])
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n <= 0 {
+			return errShortFrame
+		}
+		sent += n
+	}
+	return nil
+}
+
+// readFrameTail reads the rest of one record from fd.
+//
+// The call polls the socket first, because a blocking read would
+// stand there for the life of the listener. A frame that stops inside
+// the bound gives errShortFrame, and the caller then retires the
+// connection of that frame.
+func readFrameTail(fd int, rest []byte) error {
+	deadline := time.Now().Add(frameTailBound)
+	for len(rest) > 0 {
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			return errShortFrame
+		}
+		fds := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		ready, err := unix.Poll(fds, int(wait.Milliseconds()))
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if ready == 0 {
+			return errShortFrame
+		}
+		n, err := syscall.Read(fd, rest)
+		if errors.Is(err, syscall.EINTR) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			// The sender closed its end, so no byte can follow.
+			return errShortFrame
+		}
+		rest = rest[n:]
+	}
+	return nil
+}
+
+// rightsOf gathers the descriptors of every control message.
+//
+// A message of the accept path carries one descriptor. The function
+// still reads every message, so a message of another shape leaves no
+// open descriptor behind.
+func rightsOf(scms []syscall.SocketControlMessage) []int {
+	var out []int
+	for i := range scms {
+		fds, err := syscall.ParseUnixRights(&scms[i])
+		if err != nil {
+			continue
+		}
+		out = append(out, fds...)
+	}
+	return out
+}
+
+// closeReceived closes every descriptor of a refused message.
+func closeReceived(fds []int) {
+	for _, fd := range fds {
+		syscall.Close(fd)
+	}
+}
+
 // sendConnFd sends one connection descriptor to the host program.
 //
 // The message carries the id of the connection record beside the
@@ -209,9 +326,11 @@ func sendConnFd(l *trackedListener, connFd C.int, id uint64) bool {
 	var wire [connIDBytes]byte
 	binary.LittleEndian.PutUint64(wire[:], id)
 	rights := syscall.UnixRights(int(connFd))
-	if err := syscall.Sendmsg(dup, wire[:], rights, nil, 0); err != nil {
+	if err := sendFrame(dup, wire[:], rights); err != nil {
 		// The host program closed its end of the pair, or the
-		// retirement of the record shut the socket down.
+		// retirement of the record shut the socket down. A frame
+		// that went in part ends here as well: the receiver of such
+		// a frame retires the connection.
 		l.logf("looptier.accept: sendmsg failed: %v", err)
 		return false
 	}
@@ -580,11 +699,16 @@ func TsnetListenTracked(sd C.int, network, addr *C.char, listenerOut *C.int) C.i
 // The message of the accept path carries the id of the connection
 // record. The function names the record of the received descriptor
 // with that id. TsnetRemoteAddrTracked then answers for the
-// connection. A message of another size names no record.
+// connection.
+//
+// The socket of the pair is a stream socket, so one receive can hold
+// a part of the record. The function reads the rest of the record
+// before it answers. A record that stays short retires the
+// connection of that record, and the call reports the error.
 //
 // It returns 0 on success, EBADF for an unknown or retired listener,
-// and -1 for a failed receive. A caller reads the detail with
-// tsnet_errmsg.
+// and -1 for a failed receive or a short record. A caller reads the
+// detail with tsnet_errmsg.
 //
 //export TsnetAcceptTracked
 func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
@@ -621,20 +745,28 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	if err != nil {
 		return l.recErr(err)
 	}
-	if len(scms) != 1 {
-		return l.recErr(fmt.Errorf("looptier: got %d control messages, want 1", len(scms)))
+	received := rightsOf(scms)
+	if len(received) != 1 {
+		// The message holds no connection of this file. Every
+		// descriptor of it therefore leaves here.
+		closeReceived(received)
+		return l.recErr(fmt.Errorf("looptier: got %d descriptors, want 1", len(received)))
 	}
-	fds, err := syscall.ParseUnixRights(&scms[0])
-	if err != nil {
+	conn := received[0]
+
+	// The socket carries a stream, so the receive above can hold a
+	// part of the record. The rest of the record follows it.
+	if err := readFrameTail(fd, wire[n:]); err != nil {
+		// The record has no name without its id, so the connection
+		// takes no host mapping. The close of the descriptor retires
+		// that connection: the Go end of its pair then reads the end
+		// of its stream, and the cleanup of the record runs.
+		closeReceived(received)
+		l.logf("looptier.accept: short record: %v", err)
 		return l.recErr(err)
 	}
-	if len(fds) != 1 {
-		return l.recErr(fmt.Errorf("looptier: got %d descriptors, want 1", len(fds)))
-	}
-	if n == connIDBytes {
-		bindHostConn(binary.LittleEndian.Uint64(wire[:]), C.int(fds[0]))
-	}
-	*connOut = (C.int)(fds[0])
+	bindHostConn(binary.LittleEndian.Uint64(wire[:]), C.int(conn))
+	*connOut = (C.int)(conn)
 	return 0
 }
 

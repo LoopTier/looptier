@@ -29,8 +29,8 @@ use lptr_transport::tailscale::{
     TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold, arm_forward_hold,
     close_test_listener, conn_cleanup_total, conn_copy_exit_total, open_test_conn,
     open_test_dial_conn, open_test_listener, release_held_accept, release_held_conn_cleanup,
-    release_held_forward, reuse_test_conn_number, reuse_test_dial_number, send_test_conn,
-    test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
+    release_held_forward, reuse_test_conn_number, reuse_test_dial_number, send_short_test_conn,
+    send_test_conn, test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
     use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
     wait_for_held_forward,
 };
@@ -225,6 +225,50 @@ fn a_tracked_listener_delivers_one_descriptor() {
 
     close_fd(conn);
     close_fd(write_end);
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    close_fd(ld);
+}
+
+/// A short record ends the accept with an error.
+///
+/// The socket pair of a listener carries a stream, so one transfer
+/// can hold a part of a record. The overlay sends such a part with
+/// one descriptor. The accept call waits for the rest of the record,
+/// finds nothing, and reports the error. It closes the descriptor
+/// that it received, so the far end of that socket reads the end of
+/// its stream and the connection retires.
+///
+/// Falsification: drop the `readFrameTail` call of
+/// `TsnetAcceptTracked` in `go/looptier_listener.go` and give the
+/// descriptor to the caller. The accept then answers a short record,
+/// and the case goes RED.
+#[test]
+fn a_short_record_ends_the_accept_with_an_error() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let (conn_end, far_end) = socket_pair();
+
+    // The overlay takes the one end, and it sends one byte less than
+    // a record with it.
+    assert!(
+        send_short_test_conn(ld, conn_end),
+        "the short frame must reach the socket of the listener"
+    );
+
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse a short record");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    // Every copy of the sent end is closed, so the far end reads the
+    // end of its stream.
+    assert!(
+        wait_for_eof(far_end, EOF_WAIT),
+        "the accept must close the descriptor of a short record"
+    );
+
+    close_fd(far_end);
     assert_eq!(
         close_test_listener(ld),
         0,

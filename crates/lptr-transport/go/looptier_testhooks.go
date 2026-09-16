@@ -631,6 +631,43 @@ func TsnetSendTestConn(ld C.int, fd C.int) C.int {
 	return 0
 }
 
+// TsnetSendShortTestConn sends one descriptor with a part of a
+// record.
+//
+// The function stands beside TsnetSendTestConn. The difference is the
+// size of the frame: this form sends one byte less than a record. The
+// accept of that message therefore meets a short record, the state
+// that a split stream transfer leaves.
+//
+// The caller gives the descriptor away with the call.
+//
+// It returns 0 when the short frame reached the socket. It returns
+// EBADF for an unknown or retired listener, and -1 for a failed send.
+//
+//export TsnetSendShortTestConn
+func TsnetSendShortTestConn(ld C.int, fd C.int) C.int {
+	defer syscall.Close(int(fd))
+	trackedListeners.mu.Lock()
+	l := trackedListeners.m[ld]
+	if l == nil || l.closed {
+		trackedListeners.mu.Unlock()
+		return C.EBADF
+	}
+	dup, err := dupCloseOnExec(l.sendFd)
+	trackedListeners.mu.Unlock()
+	if err != nil {
+		return -1
+	}
+	defer syscall.Close(dup)
+
+	short := make([]byte, connIDBytes-1)
+	rights := syscall.UnixRights(int(fd))
+	if _, err := syscall.SendmsgN(dup, short, rights, nil, 0); err != nil {
+		return -1
+	}
+	return 0
+}
+
 // TsnetTrackedListenerCount reports the count of listener records of
 // the overlay.
 //
