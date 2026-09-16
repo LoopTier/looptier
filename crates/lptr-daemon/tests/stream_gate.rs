@@ -665,7 +665,7 @@ async fn link_only_session_allows_link_only() {
     // stream when the flow ends, so the test drops nothing.
     let end = tokio::time::timeout(
         ANSWER_DEADLINE,
-        fixture.daemon.serve_link_only(stream, outcome),
+        fixture.daemon.serve_link_only(stream, outcome, None),
     )
     .await
     .expect("the flow must end inside the deadline");

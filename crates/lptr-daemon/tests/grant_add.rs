@@ -994,7 +994,7 @@ async fn serve_link_dials(service: &Service) -> (u16, Arc<AtomicUsize>) {
                 };
                 match outcome.mode() {
                     SessionMode::LinkOnly => {
-                        daemon.serve_link_only(stream, outcome).await;
+                        daemon.serve_link_only(stream, outcome, None).await;
                     }
                     SessionMode::Linked => {
                         let handle = spawn_session(&daemon, stream, outcome, false).await;
@@ -1514,18 +1514,22 @@ async fn serve_overlay_accepts(
     (port, task)
 }
 
-/// Return the overlay route that a Service holds for a Point.
-fn route_of(service: &Service, peer: &DeviceId) -> Option<(String, u16)> {
-    lptr_daemon::network::hints::HintStore::load(service.data_dir.path())
+/// Return the overlay route that one data directory holds for a Point.
+fn route_in(data_dir: &std::path::Path, peer: &DeviceId) -> Option<(String, u16)> {
+    lptr_daemon::network::hints::HintStore::load(data_dir)
         .get(&peer.full(), OVERLAY_PROFILE)
         .map(|hint| (hint.address.clone(), hint.port))
 }
 
-/// Wait until a Service holds an overlay route for a Point.
+/// Return the overlay route that a Service holds for a Point.
+fn route_of(service: &Service, peer: &DeviceId) -> Option<(String, u16)> {
+    route_in(service.data_dir.path(), peer)
+}
+
+/// Wait for an overlay route of a Point, or for the bound.
 ///
-/// The responder writes the route after the ceremony ends, so the
-/// answer of the command can arrive first. The wait ends at the first
-/// route, or at `bound`.
+/// A case that must find no route waits the bound out. The wait ends
+/// at the first route, or at `bound`.
 async fn wait_for_route(
     service: &Service,
     peer: &DeviceId,
@@ -1617,7 +1621,11 @@ async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> Se
 /// holds the address that reached it. The new Controller needs no
 /// second ceremony to reach the Point that it now controls.
 ///
-/// Falsification: drop the route record of the link-only branch in
+/// The peer records the route inside the ceremony, so the route
+/// stands when the answer of the command arrives. The case therefore
+/// reads the store one time, with no wait.
+///
+/// Falsification: drop the route of the link-only branch in
 /// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. The peer then
 /// holds no route and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1637,9 +1645,8 @@ async fn overlay_ceremony_gives_both_ends_a_route() {
     );
 
     // The peer of the ceremony holds the route back to the dialer.
-    let at_peer = wait_for_route(&peer, &dialer.device_id(), STEP)
-        .await
-        .expect("the peer must record the route of the dialer");
+    let at_peer = route_of(&peer, &dialer.device_id())
+        .expect("the peer must hold the route of the dialer when the answer arrives");
     assert_eq!(
         at_peer,
         (DIALER_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT),
@@ -1663,9 +1670,9 @@ async fn overlay_ceremony_gives_both_ends_a_route() {
 /// the identity behind the address. Neither end writes a marker, and
 /// the peer records no route of the dialer.
 ///
-/// Falsification: record the route of the link-only branch in
-/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs` without the link
-/// check. The peer then holds a route and the case goes RED.
+/// Falsification: call the route hook of `serve_link_only` in
+/// `lptr-daemon/src/lib.rs` before the pending window, in front of the
+/// decision. The peer then holds a route and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn denied_overlay_ceremony_records_no_route() {
     let dialer = Service::software();
@@ -1685,6 +1692,160 @@ async fn denied_overlay_ceremony_records_no_route() {
     assert_eq!(record_count(&peer), 0, "the peer must write no record");
     assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
     accepts.abort();
+}
+
+/// Run one overlay ceremony of the Service over a relay of frames.
+///
+/// The peer runs `serve_link_only` with the route of the dialer, the
+/// call of an overlay accept. The dialer runs the link runner. The
+/// relay holds each answer of the peer for one moment, and it reads
+/// the route store of the peer while the confirmation travels.
+///
+/// The answer is what the store of the peer held at that moment. It
+/// is `None` when no confirmation left the peer.
+async fn route_before_the_answer(dialer: &Service, peer: &Service) -> Option<bool> {
+    let (mut dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
+    let (peer_mid, peer_io) = duplex(DUPLEX_SIZE);
+    let (dialer_read, dialer_write) = tokio::io::split(dialer_mid);
+    let (peer_read, peer_write) = tokio::io::split(peer_mid);
+
+    let seen: Arc<std::sync::Mutex<Option<bool>>> = Arc::new(std::sync::Mutex::new(None));
+    let slot = Arc::clone(&seen);
+    let peer_dir = peer.data_dir.path().to_path_buf();
+    let dialer_id = dialer.device_id();
+    tokio::spawn(relay_frames(dialer_read, peer_write, None, |_| {}));
+    tokio::spawn(relay_frames(
+        peer_read,
+        dialer_write,
+        None,
+        move |frame_number| {
+            if frame_number != FRAMES_BEFORE_THE_ANSWER {
+                return;
+            }
+            let holds = route_in(&peer_dir, &dialer_id).is_some();
+            if let Ok(mut slot) = slot.lock() {
+                *slot = Some(holds);
+            }
+        },
+    ));
+
+    let dialer_key = dialer.daemon.identity().signer().public_key();
+    let peer_key = peer.daemon.identity().signer().public_key();
+    let dialer_outcome =
+        HandshakeOutcome::from_parts(peer_key, SessionMode::LinkOnly, Some(MATERIAL));
+    let peer_outcome =
+        HandshakeOutcome::from_parts(dialer_key, SessionMode::LinkOnly, Some(MATERIAL));
+
+    // The peer takes the route of an overlay accept.
+    let peer_daemon = Arc::clone(&peer.daemon);
+    let route = lptr_daemon::OverlayRoute {
+        profile_id: OVERLAY_PROFILE.to_string(),
+        address: DIALER_ADDRESS.to_string(),
+        port: lptr_transport::DEFAULT_PORT,
+    };
+    let answer = tokio::spawn(async move {
+        peer_daemon
+            .serve_link_only(peer_io, peer_outcome, Some(route))
+            .await
+    });
+
+    // The dialer reports its symbols through the verify callback, so
+    // the person at the peer can pick the card of the dialer.
+    let (triple_tx, triple_rx) = tokio::sync::oneshot::channel();
+    let peer_id = peer.device_id();
+    let dialer_manager = Arc::clone(dialer.daemon.link_manager());
+    let dialer_name = dialer.display_name();
+    let offer = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut dialer_io,
+            dialer_outcome,
+            &peer_id,
+            &dialer_name,
+            LinkKind::Grant,
+            &dialer_manager,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            move |_id, triple| {
+                let _ = triple_tx.send(*triple);
+            },
+        )
+        .await
+    });
+
+    // The person at the peer allows the request and picks the card.
+    let request_id = wait_for_inbound(peer).await;
+    let handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let cards = tokio::time::timeout(STEP, handles.cards_rx)
+        .await
+        .expect("the cards must arrive")
+        .expect("the wire responder must send the cards");
+    let triple = tokio::time::timeout(STEP, triple_rx)
+        .await
+        .expect("the symbols must arrive")
+        .expect("the dialer must report its symbols");
+    let pick = cards
+        .cards
+        .iter()
+        .position(|card| card[..] == triple[..])
+        .expect("one card must carry the symbols of the dialer");
+    handles
+        .pick_tx
+        .send(pick)
+        .expect("the pick must reach the wire");
+
+    let dialer_end = tokio::time::timeout(STEP, offer)
+        .await
+        .expect("the dialer must finish")
+        .expect("the dialer task must finish")
+        .expect("the offer must run");
+    assert!(dialer_end.linked, "the dialer must report the grant");
+    let peer_end = tokio::time::timeout(STEP, answer)
+        .await
+        .expect("the peer must finish")
+        .expect("the peer task must finish");
+    assert!(
+        matches!(peer_end, lptr_daemon::LinkOnlyEnd::Done(ref result) if result.linked),
+        "the peer must report the link: {peer_end:?}"
+    );
+
+    seen.lock().expect("the order lock must hold").take()
+}
+
+/// The peer records the route before its answer leaves.
+///
+/// The relay holds the confirmation of the peer for one moment. The
+/// dialer therefore still waits for that message, and its command
+/// cannot have ended. The store of the peer already names the route
+/// of the dialer at that moment. A command that ends on the answer
+/// therefore always finds the route.
+///
+/// Falsification: move the route record of `serve_link_only` in
+/// `lptr-daemon/src/lib.rs` behind the end of the flow. The store of
+/// the peer then holds no route while the confirmation travels, and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_peer_records_the_route_before_its_answer() {
+    let dialer = Service::software();
+    let peer = Service::software();
+
+    let seen = route_before_the_answer(&dialer, &peer)
+        .await
+        .expect("the confirmation of the peer must reach the relay");
+    assert!(
+        seen,
+        "the peer must hold the route of the dialer before its confirmation leaves"
+    );
+
+    // The record names the address that reached the peer.
+    assert_eq!(
+        route_of(&peer, &dialer.device_id()),
+        Some((DIALER_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT)),
+        "the peer must record the address that reached it"
+    );
 }
 
 /// Two overlay commands for one candidate share one flow.

@@ -7,8 +7,8 @@ mod common;
 use common::headscale::join_one;
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
-    ServiceProcess, detail_field, lptr_cmd, profile_id_of, record_of, request_ids,
-    wait_for_address_hint, wait_for_overlay_peer,
+    ServiceProcess, address_hint, detail_field, lptr_cmd, profile_id_of, record_of, request_ids,
+    wait_for_overlay_peer,
 };
 use std::process::{Command, Stdio};
 
@@ -785,21 +785,28 @@ fn tailnet_address(show_out: &str) -> String {
 ///
 /// 1. B offers control of itself to A. No record exists, so the
 ///    ceremony runs and the person at A picks the card. The ceremony
-///    then gives A the route back to B. No step of the case writes a
-///    route by hand.
-/// 2. A offers control of itself to B without that route. No source
-///    names the Point behind the candidate, so the ceremony runs again
-///    and a new request appears at B.
-/// 3. A pings B over the recorded route, and it then offers control of
-///    itself to B. The route names the Point, so the reverse path
-///    runs. No request appears at B, and no person acts there.
+///    gives A the route back to B before the command ends. The case
+///    reads that route at once, and it writes no route by hand.
+/// 2. A pings B over the recorded route. No step of the case touches
+///    the file of the routes.
+/// 3. The Service of A restarts and the route file moves aside. No
+///    Session and no route then name the Point behind the candidate,
+///    so the offer of A runs the ceremony and a new request appears
+///    at B.
+/// 4. The route comes back. A offers control of itself to B, and the
+///    route names the Point. The reverse path therefore runs, no
+///    request appears at B, and no person acts there.
+///
+/// The offer of step 4 gives A the grant of B. A flow of that kind
+/// stops on its own grant, so the ceremony of step 3 must run before
+/// it.
 ///
 /// Falsification: return `None` from `resolve_overlay_device` in
-/// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
+/// `lptr-daemon/src/ipc_server.rs`. Step 4 then runs the ceremony, the
 /// request count at B grows, and the assertion goes RED. Drop the
 /// `accepted_peer_address` call of `listen` in
 /// `lptr-transport/src/tailscale.rs`. Step 1 then records no route,
-/// and the ping of step 3 fails.
+/// and the ping of step 2 fails.
 #[test]
 fn lan_grant_add_over_headscale_then_ping() {
     let hs_bin = common::headscale_bin();
@@ -809,7 +816,7 @@ fn lan_grant_add_over_headscale_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
 
-    let _svc_a = overlay_only_service(tmp_a.path());
+    let svc_a = overlay_only_service(tmp_a.path());
     let _svc_b = overlay_only_service(tmp_b.path());
     join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &key_a);
     join_one(tmp_b.path(), "ts-b", "node-b", &hs.url, &key_b);
@@ -858,61 +865,20 @@ fn lan_grant_add_over_headscale_then_ping() {
     );
 
     // The ceremony gave the responder the route back to the dialer.
+    // The peer records that route before its answer leaves, so the
+    // case reads the file one time and waits for nothing.
     let profile_a = profile_id_of(tmp_a.path(), "tailscale");
-    let recorded =
-        wait_for_address_hint(tmp_a.path(), &id_b, &profile_a, 10).unwrap_or_else(|| {
-            panic!("the ceremony must give A the route of B on profile {profile_a}")
-        });
+    let recorded = address_hint(tmp_a.path(), &id_b, &profile_a).unwrap_or_else(|| {
+        panic!("the ceremony must give A the route of B on profile {profile_a}")
+    });
     assert_eq!(
         recorded,
         (addr_b.clone(), lptr_transport::DEFAULT_PORT),
         "A must record the address that reached it"
     );
 
-    // Step 2: A offers control of itself without that route. The
-    // Service then names no Point behind the candidate, so the
-    // ceremony runs. The file of the routes moves aside for the step.
-    let paths = tmp_a.path().join("paths.json");
-    let saved = tmp_a.path().join("paths.saved");
-    std::fs::rename(&paths, &saved).expect("the route file must move aside");
-    let before_ids = request_ids(tmp_b.path());
-    let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
-        .env("LPTR_DATA_DIR", tmp_a.path())
-        .env("LC_ALL", "C")
-        .args(["grant", "add", "--network", "ts-a", &addr_b])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("the offer without a hint must start");
-    let mut new_request = None;
-    for _ in 0..40 {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let ids = request_ids(tmp_b.path());
-        if let Some(id) = ids.iter().find(|id| !before_ids.contains(id)) {
-            new_request = Some(id.clone());
-            break;
-        }
-    }
-    let _ = ceremony.kill();
-    let _ = ceremony.wait();
-    assert!(
-        new_request.is_some(),
-        "the offer without a hint must run the ceremony at the peer"
-    );
-    let unchanged_on_a = record_of(tmp_a.path(), &id_b).expect("A must keep its record of B");
-    assert!(
-        unchanged_on_a["control_grant"].is_null(),
-        "an unanswered ceremony must write no grant: {unchanged_on_a}"
-    );
-    let unchanged_on_b = record_of(tmp_b.path(), &id_a).expect("B must keep its record of A");
-    assert!(
-        unchanged_on_b["control_link"].is_null(),
-        "an unanswered ceremony must write no marker at the peer: {unchanged_on_b}"
-    );
-
-    // Step 3: the recorded route comes back. The Controller reaches
-    // the peer over that route, and it writes no route by hand.
-    std::fs::rename(&saved, &paths).expect("the route file must come back");
+    // Step 2: the new Controller pings the Point over that route. No
+    // step of the case touches the file of the routes.
     let short_b = lptr_identity::DeviceId::parse(&id_b)
         .expect("the Device ID of B must parse")
         .short();
@@ -929,8 +895,65 @@ fn lan_grant_add_over_headscale_then_ping() {
         String::from_utf8_lossy(&ping.stderr)
     );
 
-    // The route names the Point, so the reverse path runs. No request
-    // appears at B, and no person acts there.
+    // Step 3: the Service of A restarts, so the Session of the ping
+    // closes. The route file then moves aside. No source names the
+    // Point behind the candidate, so the offer runs the ceremony.
+    drop(svc_a);
+    let _svc_a = overlay_only_service(tmp_a.path());
+    let rejoined = wait_for_joined(tmp_a.path(), "ts-a", 60);
+    assert_eq!(
+        detail_field(&rejoined, "State").as_deref(),
+        Some("joined"),
+        "the profile of A must join again after the restart: {rejoined}"
+    );
+    assert!(
+        wait_for_overlay_peer(tmp_a.path(), "ts-a", &addr_b),
+        "B must reach the peer list of A again"
+    );
+    let paths = tmp_a.path().join("paths.json");
+    let saved = tmp_a.path().join("paths.saved");
+    std::fs::rename(&paths, &saved).expect("the route file must move aside");
+
+    let before_ids = request_ids(tmp_b.path());
+    let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["grant", "add", "--network", "ts-a", &addr_b])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the offer without a route must start");
+    let mut new_request = None;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let ids = request_ids(tmp_b.path());
+        if let Some(id) = ids.iter().find(|id| !before_ids.contains(id)) {
+            new_request = Some(id.clone());
+            break;
+        }
+    }
+    let _ = ceremony.kill();
+    let _ = ceremony.wait();
+    assert!(
+        new_request.is_some(),
+        "the offer without a route must run the ceremony at the peer"
+    );
+    let unchanged_on_a = record_of(tmp_a.path(), &id_b).expect("A must keep its record of B");
+    assert!(
+        unchanged_on_a["control_grant"].is_null(),
+        "an unanswered ceremony must write no grant: {unchanged_on_a}"
+    );
+    let unchanged_on_b = record_of(tmp_b.path(), &id_a).expect("B must keep its record of A");
+    assert!(
+        unchanged_on_b["control_link"].is_null(),
+        "an unanswered ceremony must write no marker at the peer: {unchanged_on_b}"
+    );
+
+    // Step 4: the recorded route comes back. A offers control of
+    // itself, and the route names the Point. The reverse path
+    // therefore runs. No request appears at B, and no person acts
+    // there.
+    std::fs::rename(&saved, &paths).expect("the route file must come back");
     let before_ids = request_ids(tmp_b.path());
     let reverse = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")

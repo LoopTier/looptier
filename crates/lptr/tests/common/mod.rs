@@ -156,27 +156,6 @@ pub fn address_hint(data_dir: &Path, device_id: &str, profile_id: &str) -> Optio
     Some((address, port))
 }
 
-/// Wait until the hint store of a data directory names one route.
-///
-/// The responder of a ceremony writes the route after the flow ends.
-/// The answer of the command can therefore arrive first. The wait ends
-/// at the first route, or after `secs` seconds.
-#[allow(dead_code)]
-pub fn wait_for_address_hint(
-    data_dir: &Path,
-    device_id: &str,
-    profile_id: &str,
-    secs: u64,
-) -> Option<(String, u16)> {
-    for _ in 0..secs * 10 {
-        if let Some(hint) = address_hint(data_dir, device_id, profile_id) {
-            return Some(hint);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    None
-}
-
 /// How long a node needs to reach the peer list of a Service.
 #[allow(dead_code)]
 pub const PEER_LIST_BUDGET_SECS: u64 = 45;

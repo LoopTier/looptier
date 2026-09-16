@@ -798,8 +798,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                         // The call owns the stream and
                                         // closes it at the end of the
                                         // flow.
+                                        // A Local accept records no
+                                        // route: discovery names that
+                                        // path.
                                         match admission_daemon
-                                            .serve_link_only(stream, outcome)
+                                            .serve_link_only(stream, outcome, None)
                                             .await
                                         {
                                             lptr_daemon::LinkOnlyEnd::Done(_) => {}

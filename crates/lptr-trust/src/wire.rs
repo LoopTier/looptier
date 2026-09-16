@@ -583,6 +583,9 @@ pub struct ResponderResult {
 /// `create_inbound`, with the request ID as the argument. The daemon uses
 /// it to register the decision and card/pick channels in the per-request
 /// rendezvous registry.
+///
+/// This form runs no action at the verified pick. A caller that needs
+/// such an action uses [`run_responder_with_verify_hook`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder<S, Dec, Fut>(
     stream: &mut S,
@@ -597,6 +600,50 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     Dec: std::future::Future<Output = ResponderDecision>,
     Fut: std::future::Future<Output = Option<usize>>,
+{
+    run_responder_with_verify_hook(
+        stream,
+        outcome,
+        local_display_name,
+        manager,
+        decision,
+        decide,
+        on_request_created,
+        || async {},
+    )
+    .await
+}
+
+/// Run the responder side of the link flow with a hook at the pick.
+///
+/// The flow is the one of [`run_responder`]. The difference is
+/// `on_verified`. The hook runs one time, after the pick of the person
+/// proves the identity of the peer, and before the answer of this end
+/// leaves. The command of the peer therefore finds the work of the hook
+/// when it returns.
+///
+/// A denied, an expired, and a failed ceremony all end before that
+/// point. The hook of such a flow never runs.
+///
+/// The hook is async, so the caller can write a file or take a lock
+/// without a block of a tokio worker.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut>(
+    stream: &mut S,
+    outcome: HandshakeOutcome,
+    local_display_name: &str,
+    manager: &Arc<Mutex<LinkManager>>,
+    decision: Dec,
+    decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
+    on_request_created: impl FnOnce(&str),
+    on_verified: Hook,
+) -> Result<ResponderResult, TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Dec: std::future::Future<Output = ResponderDecision>,
+    Fut: std::future::Future<Output = Option<usize>>,
+    Hook: FnOnce() -> HookFut,
+    HookFut: std::future::Future<Output = ()>,
 {
     let peer_id = outcome.peer_device_id().clone();
 
@@ -928,6 +975,12 @@ where
                         });
                     }
                 }
+
+                // The pick of the person proved the identity of the
+                // peer. The hook of the caller runs here, before the
+                // answer of this end leaves. The command at the peer
+                // therefore finds the work of the hook when it ends.
+                on_verified().await;
 
                 // The side that gains the grant writes last. A lost
                 // message therefore never leaves a grant without the

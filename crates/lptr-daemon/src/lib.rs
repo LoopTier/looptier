@@ -1458,10 +1458,19 @@ impl Daemon {
     /// A link-only connection carries the link stream only. The
     /// responder ends the flow on every other purpose, and the close
     /// below ends the connection.
+    ///
+    /// `route` names the overlay address of the peer. A flow with such
+    /// a route records it as soon as the ceremony proves the identity
+    /// of the peer, and before the answer of this end leaves. The
+    /// command at the peer therefore finds the route when it ends. A
+    /// denied, an expired, and a failed ceremony record nothing. An
+    /// accept of the local network carries no route, because discovery
+    /// names that path.
     pub async fn serve_link_only<S>(
         &self,
         mut stream: S,
         outcome: lptr_secure::HandshakeOutcome,
+        route: Option<OverlayRoute>,
     ) -> LinkOnlyEnd
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -1469,6 +1478,7 @@ impl Daemon {
         let registry = Arc::clone(self.decision_registry());
         let manager = Arc::clone(self.link_manager());
         let display_name = self.identity.display_name().to_string();
+        let peer_id = outcome.peer_device_id().clone();
 
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
         let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
@@ -1511,9 +1521,19 @@ impl Daemon {
             lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
         );
 
+        // The hook of the ceremony. It writes the route of the peer
+        // inside the flow, so the answer of this end follows the
+        // record.
+        let record_route = move || async move {
+            if let Some(route) = route {
+                self.record_overlay_peer(&route.profile_id, &peer_id, &route.address, route.port)
+                    .await;
+            }
+        };
+
         let responded = tokio::time::timeout(
             safety_bound,
-            lptr_trust::wire::run_responder(
+            lptr_trust::wire::run_responder_with_verify_hook(
                 &mut stream,
                 outcome,
                 &display_name,
@@ -1521,6 +1541,7 @@ impl Daemon {
                 decision_fut,
                 decide_fn,
                 on_created,
+                record_route,
             ),
         )
         .await;
@@ -1667,23 +1688,20 @@ impl Daemon {
                             }
                         }
                         lptr_secure::SessionMode::LinkOnly => {
+                            // The address of the peer is the route
+                            // back to it. The call records that route
+                            // inside the ceremony, so the command at
+                            // the peer finds it when the command ends.
+                            let route = peer_address.map(|address| OverlayRoute {
+                                profile_id: inbound_profile.clone(),
+                                address,
+                                port,
+                            });
                             // The call owns the stream and closes it at
                             // the end of the flow.
-                            let end = admission_daemon.serve_link_only(stream, outcome).await;
-                            // The ceremony verified the peer. The
-                            // address of that peer is now the route
-                            // back to it, so this Point records it.
-                            // A failed, denied, or expired ceremony
-                            // reaches this line with no link, and it
-                            // records nothing.
-                            if let LinkOnlyEnd::Done(ref result) = end
-                                && result.linked
-                                && let Some(ref address) = peer_address
-                            {
-                                admission_daemon
-                                    .record_overlay_peer(&inbound_profile, &peer_id, address, port)
-                                    .await;
-                            }
+                            let _end = admission_daemon
+                                .serve_link_only(stream, outcome, route)
+                                .await;
                         }
                     }
                 });
@@ -2341,6 +2359,22 @@ pub fn log_link_refusal(error: &lptr_trust::TrustError) {
         }
         other => tracing::debug!("inbound link failed: {other}"),
     }
+}
+
+/// The overlay route that one inbound flow can record.
+///
+/// The accept loop of an overlay profile builds the value from the
+/// profile of the loop and the address of the peer. A ceremony that
+/// proves the identity of that peer records the route, so the new
+/// Controller reaches the Point without a second ceremony.
+#[derive(Debug, Clone)]
+pub struct OverlayRoute {
+    /// The identifier of the overlay profile.
+    pub profile_id: String,
+    /// The address of the peer on that profile.
+    pub address: String,
+    /// The port of the overlay listener.
+    pub port: u16,
 }
 
 /// How one inbound link-only connection ended.
