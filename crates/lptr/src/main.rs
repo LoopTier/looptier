@@ -1027,10 +1027,9 @@ fn cmd_control_request_ipc(
 /// `lptr grant add <point>`: give a Point control of this Point.
 ///
 /// The command has two paths, and the service selects one. On first
-/// contact the service streams the three symbols of the ceremony, and
-/// the person at the peer picks the card that shows them. When this
-/// Point already controls the peer, the service needs no ceremony and
-/// answers with one message.
+/// contact the service streams the three symbols of the ceremony. The
+/// person at the peer then picks the card that shows them. When this
+/// Point already controls the peer, the service needs no ceremony.
 ///
 /// An existing grant is no failure: the command reports it and exits
 /// with zero. A report of the peer that it already holds the link does
@@ -1054,9 +1053,9 @@ fn cmd_grant_add(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliE
             .await
             .map_err(CliError::Client)?;
 
-        // The first message arrives only after the service resolves the
-        // Point, dials it, and waits for the answer of the peer. It
-        // carries a longer deadline than the later messages.
+        // The first message arrives late. The service resolves the
+        // Point, dials it, and waits for the answer of the peer. That
+        // read carries a longer deadline than the later ones.
         let mut first_read = true;
         loop {
             let msg = if first_read {

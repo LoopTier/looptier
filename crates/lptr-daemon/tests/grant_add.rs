@@ -1,0 +1,954 @@
+//! Simulation tests for `grant add`.
+//!
+//! The cases run two Services over in-memory connections. No real
+//! network takes part. Every end runs the production code: the link
+//! runners of the trust crate, the stream gate of the Service, and the
+//! IPC server.
+//!
+//! The first-contact cases run the link runners over a relay of frames.
+//! The relay can drop one frame, so a case observes a lost message. The
+//! reverse cases run a real Session between two Services, and the relay
+//! there cuts the answer of the peer.
+
+mod common;
+mod support;
+
+use common::seed_trust;
+use lptr_daemon::{GrantStreamAnswer, SessionRequest};
+use lptr_identity::DeviceId;
+use lptr_ipc::{
+    CMD_GRANT_ADD, ClientMsg, ControlRequestUpdate, GrantAddParams, GrantAddResult,
+    PROTOCOL_VERSION, ServerMsg, encode_body, read_msg, write_msg,
+};
+use lptr_secure::{DialKind, HandshakeOutcome, SessionMode};
+use lptr_trust::link::LinkKind;
+use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
+use lptr_trust::wire::{self, InitiatorResult, ResponderDecision, ResponderResult};
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::Duration;
+use support::live_link::{Service, spawn_session};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+/// The buffer size of an in-memory connection.
+const DUPLEX_SIZE: usize = 64 * 1024;
+
+/// The bound for one step of a case.
+const STEP: Duration = Duration::from_secs(10);
+
+/// The exporter material that stands for one handshake.
+const MATERIAL: [u8; 32] = [7u8; 32];
+
+/// The number of frames that the responder sends before its answer.
+///
+/// The responder answers `link_info`, then `verify_start`, then
+/// `verify_result`. A relay that keeps two frames drops the answer.
+const FRAMES_BEFORE_THE_ANSWER: usize = 2;
+
+// ---------------------------------------------------------------------------
+// The first-contact harness
+// ---------------------------------------------------------------------------
+
+/// What the person at the peer picks.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// The card that carries the symbols of the dialer.
+    True,
+    /// A card that carries other symbols.
+    Wrong,
+}
+
+/// Copy frames from one end to the other and stop after a count.
+///
+/// A frame carries its length in the first bytes, so the relay reads one
+/// frame at a time. `keep` names how many frames pass. The relay ends
+/// after the first frame above that count, and both ends then read the
+/// end of their stream. A relay without a count passes every frame.
+async fn relay_frames<R, W>(mut from: R, mut to: W, keep: Option<usize>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut passed = 0usize;
+    loop {
+        let mut len = [0u8; lptr_proto::FRAME_LEN_SIZE];
+        if from.read_exact(&mut len).await.is_err() {
+            break;
+        }
+        let size = lptr_proto::decode_frame_len(&len) as usize;
+        let mut body = vec![0u8; size];
+        if from.read_exact(&mut body).await.is_err() {
+            break;
+        }
+        if keep.is_some_and(|keep| passed >= keep) {
+            break;
+        }
+        if to.write_all(&len).await.is_err() || to.write_all(&body).await.is_err() {
+            break;
+        }
+        passed += 1;
+    }
+    // The end of the relay is the end of the connection. The reader on
+    // the other side reads the end of its stream.
+    let _ = to.shutdown().await;
+}
+
+/// The two ends of one first-contact offer.
+struct OfferEnd {
+    /// What the dialer reported.
+    dialer: Result<InitiatorResult, lptr_trust::TrustError>,
+    /// What the peer reported.
+    peer: Result<ResponderResult, lptr_trust::TrustError>,
+}
+
+/// Run one first-contact `grant add` offer between two Services.
+///
+/// The dialer offers control of itself with the grant kind. Both ends
+/// run the production link runners over a relay of frames. `keep` drops
+/// the frames of the peer above that count, so a case observes a lost
+/// message.
+async fn offer_control(
+    dialer: &Service,
+    peer: &Service,
+    pick: Pick,
+    keep: Option<usize>,
+) -> OfferEnd {
+    let (mut dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
+    let (peer_mid, mut peer_io) = duplex(DUPLEX_SIZE);
+    let (dialer_read, dialer_write) = tokio::io::split(dialer_mid);
+    let (peer_read, peer_write) = tokio::io::split(peer_mid);
+    // The dialer reaches the peer in full. The answers of the peer pass
+    // the count of the case.
+    tokio::spawn(relay_frames(dialer_read, peer_write, None));
+    tokio::spawn(relay_frames(peer_read, dialer_write, keep));
+
+    let dialer_key = dialer.daemon.identity().signer().public_key();
+    let peer_key = peer.daemon.identity().signer().public_key();
+    let dialer_outcome =
+        HandshakeOutcome::from_parts(peer_key, SessionMode::LinkOnly, Some(MATERIAL));
+    let peer_outcome =
+        HandshakeOutcome::from_parts(dialer_key, SessionMode::LinkOnly, Some(MATERIAL));
+
+    let peer_id = peer.device_id();
+    let dialer_manager = Arc::clone(dialer.daemon.link_manager());
+    let dialer_name = dialer.display_name();
+    let offer = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut dialer_io,
+            dialer_outcome,
+            &peer_id,
+            &dialer_name,
+            LinkKind::Grant,
+            &dialer_manager,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    let peer_manager = Arc::clone(peer.daemon.link_manager());
+    let peer_name = peer.display_name();
+    let answer = tokio::spawn(async move {
+        wire::run_responder(
+            &mut peer_io,
+            peer_outcome,
+            &peer_name,
+            &peer_manager,
+            async { ResponderDecision::Allow },
+            move |_id, _cards, true_index| async move {
+                Some(match pick {
+                    Pick::True => true_index,
+                    Pick::Wrong => (true_index + 1) % 3,
+                })
+            },
+            |_| {},
+        )
+        .await
+    });
+
+    let dialer_end = tokio::time::timeout(STEP, offer)
+        .await
+        .expect("the dialer must finish")
+        .expect("the dialer task must finish");
+    let peer_end = tokio::time::timeout(STEP, answer)
+        .await
+        .expect("the peer must finish")
+        .expect("the peer task must finish");
+    OfferEnd {
+        dialer: dialer_end,
+        peer: peer_end,
+    }
+}
+
+/// Return the record of a peer in the store of a Service.
+fn record_of(service: &Service, peer: &DeviceId) -> Option<PeerRecord> {
+    service
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the store lock must hold")
+        .get(peer)
+        .cloned()
+}
+
+/// Return the number of records in the store of a Service.
+fn record_count(service: &Service) -> usize {
+    service
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the store lock must hold")
+        .len()
+}
+
+/// Return the consecutive failure count on disk.
+fn failures_on_disk(service: &Service) -> u32 {
+    lptr_trust::store::FailureCounter::load(service.data_dir.path().to_path_buf()).consecutive
+}
+
+// ---------------------------------------------------------------------------
+// The first-contact cases
+// ---------------------------------------------------------------------------
+
+/// The ceremony writes the record of the peer before the grant.
+///
+/// The dialer offers control of itself. The peer writes its
+/// control-link marker and confirms, and the dialer writes the grant on
+/// that message. Each end holds one record with one marker, and the
+/// file of the dialer keeps the mode of the store.
+///
+/// Falsification: write the grant of the dialer before the confirmation
+/// of the peer, in the verification branch of `run_initiator`. The order
+/// case `lost_verify_result_leaves_peer_record_only` then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_contact_writes_peer_then_target() {
+    let dialer = Service::software();
+    let peer = Service::software();
+
+    let end = offer_control(&dialer, &peer, Pick::True, None).await;
+    let dialer_end = end.dialer.expect("the dialer must finish the offer");
+    let peer_end = end.peer.expect("the peer must finish the offer");
+    assert!(dialer_end.linked, "the dialer must report the grant");
+    assert!(peer_end.linked, "the peer must report the link");
+
+    let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold the record");
+    assert!(
+        at_peer.control_link.is_some(),
+        "the peer must hold the control-link marker"
+    );
+    assert!(
+        at_peer.control_grant.is_none(),
+        "the peer must write no grant"
+    );
+
+    let at_dialer = record_of(&dialer, &peer.device_id()).expect("the dialer must hold the record");
+    let grant = at_dialer
+        .control_grant
+        .as_ref()
+        .expect("the dialer must hold the grant of the peer");
+    assert_eq!(
+        grant.controller_id,
+        peer.device_id(),
+        "the grant must name the peer"
+    );
+    assert!(
+        grant.capabilities.is_empty(),
+        "the grant must carry an empty capability list"
+    );
+    assert!(
+        at_dialer.control_link.is_none(),
+        "the dialer must write no control-link marker"
+    );
+
+    let mode = std::fs::metadata(dialer.data_dir.path().join("trust.json"))
+        .expect("the trust file must exist")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        mode, 0o600,
+        "the trust file must keep the mode of the store"
+    );
+}
+
+/// A lost confirmation leaves the record of the peer alone.
+///
+/// The relay drops the `verify_result` frame. The peer wrote its marker
+/// before that frame, so its record stays. The dialer never reads the
+/// message, so it holds no grant. The next run of the command completes,
+/// and the peer keeps its one record.
+///
+/// Falsification: write the grant of the dialer before the confirmation
+/// arrives. The dialer then holds a grant after the drop, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_verify_result_leaves_peer_record_only() {
+    let dialer = Service::software();
+    let peer = Service::software();
+
+    let end = offer_control(&dialer, &peer, Pick::True, Some(FRAMES_BEFORE_THE_ANSWER)).await;
+    assert!(
+        end.dialer.is_err() || !end.dialer.as_ref().is_ok_and(|result| result.linked),
+        "the dialer must not report a grant without the confirmation"
+    );
+
+    let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold the record");
+    assert!(
+        at_peer.control_link.is_some(),
+        "the peer must hold its control-link marker after the drop"
+    );
+    let since = at_peer
+        .control_link
+        .as_ref()
+        .expect("the marker must exist")
+        .since;
+    assert_eq!(
+        record_count(&dialer),
+        0,
+        "the dialer must hold no record after the drop"
+    );
+
+    // The repeat runs the ceremony again.
+    let end = offer_control(&dialer, &peer, Pick::True, None).await;
+    assert!(
+        end.dialer.expect("the dialer must finish").linked,
+        "the repeat must complete"
+    );
+    assert_eq!(record_count(&peer), 1, "the peer must keep one record");
+    let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must keep the record");
+    assert_eq!(
+        at_peer
+            .control_link
+            .as_ref()
+            .expect("the marker must stay")
+            .since,
+        since,
+        "the marker of the first run keeps its time"
+    );
+    assert!(
+        record_of(&dialer, &peer.device_id())
+            .and_then(|record| record.control_grant)
+            .is_some(),
+        "the repeat must write the grant of the dialer"
+    );
+}
+
+/// A wrong pick writes nothing and counts a failure.
+///
+/// The person at the peer picks a card that carries other symbols. No
+/// end writes a record. The failure counter of the peer rises, because
+/// the peer validates the pick.
+///
+/// Falsification: return true from `validate_pick` for every pick. The
+/// stores then hold records and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wrong_pick_writes_nothing_and_counts_failure() {
+    let dialer = Service::software();
+    let peer = Service::software();
+
+    let end = offer_control(&dialer, &peer, Pick::Wrong, None).await;
+    let dialer_end = end.dialer.expect("the dialer must finish the offer");
+    let peer_end = end.peer.expect("the peer must finish the offer");
+    assert!(!dialer_end.linked, "a wrong pick must give no grant");
+    assert!(!peer_end.linked, "a wrong pick must give no link");
+
+    assert_eq!(record_count(&dialer), 0, "the dialer must hold no record");
+    assert_eq!(record_count(&peer), 0, "the peer must hold no record");
+    assert_eq!(
+        failures_on_disk(&peer),
+        1,
+        "the end that validates the pick must count the failure"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The reverse harness
+// ---------------------------------------------------------------------------
+
+/// Write the records of a finished control link.
+///
+/// The controller holds the control-link marker for the target, and the
+/// target holds the grant of the controller. The two records stand for
+/// a ceremony that ran before the case.
+fn seed_control_link(controller: &Service, target: &Service) {
+    let controller_key = controller.daemon.identity().signer().public_key();
+    let target_key = target.daemon.identity().signer().public_key();
+    seed_trust(
+        controller.daemon.trust_store(),
+        PeerRecord {
+            device_id: target.device_id(),
+            public_key_spki: target_key,
+            display_name: "target".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        },
+    );
+    seed_trust(
+        target.daemon.trust_store(),
+        PeerRecord {
+            device_id: controller.device_id(),
+            public_key_spki: controller_key,
+            display_name: "controller".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: Some(ControlGrant {
+                controller_id: controller.device_id(),
+                granted_at: 1000,
+                capabilities: Vec::new(),
+            }),
+            control_link: None,
+        },
+    );
+}
+
+/// The two ends of one live Session.
+struct LiveSession {
+    /// The handle of the dialer.
+    _dialer: SessionRequest,
+    /// The handle of the listener.
+    _listener: SessionRequest,
+    /// The cut flag of the relay of the listener.
+    cut: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Open one linked Session between two Services.
+///
+/// Both ends admit the Session through the production lifecycle, so the
+/// gate of the listener decides every stream that the dialer opens. The
+/// answers of the listener pass a relay. A case that sets the cut flag
+/// loses the next answer, and the connection then ends.
+async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSession {
+    let (dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
+    let (listener_mid, listener_io) = duplex(DUPLEX_SIZE);
+    let (dialer_read, dialer_write) = tokio::io::split(dialer_mid);
+    let (listener_read, listener_write) = tokio::io::split(listener_mid);
+    let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut { dialer_read }, &mut { listener_write }).await;
+    });
+    let relay_cut = Arc::clone(&cut);
+    tokio::spawn(async move {
+        let mut from = listener_read;
+        let mut to = dialer_write;
+        let mut buf = vec![0u8; 4096];
+        loop {
+            let read = match from.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            // The case lost this answer. The connection ends with it.
+            if relay_cut.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            if to.write_all(&buf[..read]).await.is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown().await;
+    });
+
+    let configs = listener.server_configs();
+    let accept = tokio::spawn(async move { lptr_secure::accept(listener_io, &configs).await });
+    let config = dialer.client_config(listener.device_id());
+    let (dial_stream, dial_outcome) = lptr_secure::connect(dialer_io, config, DialKind::Linked)
+        .await
+        .expect("the linked dial must complete");
+    let (listen_stream, listen_outcome) = accept
+        .await
+        .expect("the listen task must finish")
+        .expect("the listener must admit the dialer");
+
+    let dialer_handle = spawn_session(&dialer.daemon, dial_stream, dial_outcome, true).await;
+    let listener_handle =
+        spawn_session(&listener.daemon, listen_stream, listen_outcome, false).await;
+    LiveSession {
+        _dialer: dialer_handle,
+        _listener: listener_handle,
+        cut,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The reverse cases
+// ---------------------------------------------------------------------------
+
+/// The reverse path completes with no action at the peer.
+///
+/// The controller already controls the peer, so the command opens the
+/// grant stream on the live Session. The peer writes its control-link
+/// marker and answers. The controller writes the grant of the peer. No
+/// request appears at the peer, and both earlier markers stay.
+///
+/// Falsification: answer the grant purpose of the gate with a refusal.
+/// The command then writes no grant and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_link_needs_no_action_at_peer() {
+    let controller = Service::software();
+    let peer = Service::software();
+    seed_control_link(&controller, &peer);
+    let session = open_linked_session(&controller, &peer).await;
+
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(
+        STEP,
+        lptr_daemon::grant_add_over_session(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the command must answer inside the step bound")
+    .expect("the reverse path must run");
+    assert_eq!(
+        answer,
+        GrantStreamAnswer::Written,
+        "the peer must write and admit"
+    );
+    assert!(
+        started.elapsed() < STEP,
+        "the command must answer inside the reply deadline of the client"
+    );
+
+    let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must hold the record");
+    assert!(
+        at_peer.control_link.is_some(),
+        "the peer must write its control-link marker"
+    );
+    assert!(
+        at_peer.control_grant.is_some(),
+        "the grant of the controller must stay"
+    );
+    let at_controller =
+        record_of(&controller, &peer.device_id()).expect("the controller must hold the record");
+    assert!(
+        at_controller.control_grant.is_some(),
+        "the controller must write the grant of the peer"
+    );
+    assert!(
+        at_controller.control_link.is_some(),
+        "the marker of the controller must stay"
+    );
+
+    // No request appears at the peer.
+    let requests = peer
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the manager lock must hold")
+        .inbound_requests()
+        .len();
+    assert_eq!(requests, 0, "the reverse path creates no request");
+    let _ = session;
+}
+
+/// A lost answer heals on the next run.
+///
+/// The relay loses the answer of the peer. The peer wrote its marker
+/// before it answered, so that marker stays. The controller writes
+/// nothing. The next run of the command reads the answer and writes the
+/// grant. The marker of the peer keeps the time of the first write.
+///
+/// Falsification: answer the grant stream before the write of the
+/// marker. The first assertion then finds no marker and the case goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_link_lost_ack_heals_on_retry() {
+    let controller = Service::software();
+    let peer = Service::software();
+    seed_control_link(&controller, &peer);
+
+    let session = open_linked_session(&controller, &peer).await;
+    session.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer = tokio::time::timeout(
+        STEP,
+        lptr_daemon::grant_add_over_session(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the command must answer inside the step bound")
+    .expect("the reverse path must run");
+    assert_eq!(
+        answer,
+        GrantStreamAnswer::NoAnswer,
+        "the lost answer must reach the caller as no answer"
+    );
+    drop(session);
+
+    let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must hold the record");
+    let since = at_peer
+        .control_link
+        .as_ref()
+        .expect("the peer must write its marker before the answer")
+        .since;
+    assert!(
+        record_of(&controller, &peer.device_id())
+            .and_then(|record| record.control_grant)
+            .is_none(),
+        "the controller must write no grant without the answer"
+    );
+
+    // The next run reads the answer.
+    let session = open_linked_session(&controller, &peer).await;
+    let answer = tokio::time::timeout(
+        STEP,
+        lptr_daemon::grant_add_over_session(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the command must answer inside the step bound")
+    .expect("the reverse path must run");
+    assert_eq!(
+        answer,
+        GrantStreamAnswer::Written,
+        "the repeat must read the answer"
+    );
+    assert!(
+        record_of(&controller, &peer.device_id())
+            .and_then(|record| record.control_grant)
+            .is_some(),
+        "the repeat must write the grant"
+    );
+    assert_eq!(record_count(&peer), 1, "the peer must hold one record");
+    assert_eq!(
+        record_count(&controller),
+        1,
+        "the controller must hold one record"
+    );
+    assert_eq!(
+        record_of(&peer, &controller.device_id())
+            .and_then(|record| record.control_link)
+            .expect("the marker must stay")
+            .since,
+        since,
+        "the write of the peer is the same on every run"
+    );
+    let _ = session;
+}
+
+/// A revoked grant refuses the reverse path.
+///
+/// The peer removed the grant of the controller while the controller was
+/// offline. Its record of the controller stays, because it holds the
+/// other marker. The grant stream then meets the refusal, the controller
+/// writes nothing, and it keeps its own marker.
+///
+/// Falsification: drop the grant check of the reverse branch in
+/// `StreamGate::write_reverse_link`. The peer then writes a marker and
+/// admits the stream, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reverse_link_after_revoke_gets_no_grant() {
+    let controller = Service::software();
+    let peer = Service::software();
+    let controller_key = controller.daemon.identity().signer().public_key();
+    let peer_key = peer.daemon.identity().signer().public_key();
+
+    // The controller still holds its marker. The peer revoked the grant
+    // of the controller and keeps its own marker.
+    seed_trust(
+        controller.daemon.trust_store(),
+        PeerRecord {
+            device_id: peer.device_id(),
+            public_key_spki: peer_key,
+            display_name: "peer".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        },
+    );
+    seed_trust(
+        peer.daemon.trust_store(),
+        PeerRecord {
+            device_id: controller.device_id(),
+            public_key_spki: controller_key,
+            display_name: "controller".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        },
+    );
+
+    let session = open_linked_session(&controller, &peer).await;
+    let answer = tokio::time::timeout(
+        STEP,
+        lptr_daemon::grant_add_over_session(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the command must answer inside the step bound")
+    .expect("the reverse path must run");
+    assert_eq!(
+        answer,
+        GrantStreamAnswer::Refused(lptr_ipc::ERR_NO_GRANT.to_string()),
+        "a caller without a grant must meet the refusal"
+    );
+
+    assert!(
+        record_of(&controller, &peer.device_id())
+            .and_then(|record| record.control_grant)
+            .is_none(),
+        "the controller must write nothing"
+    );
+    assert!(
+        record_of(&controller, &peer.device_id())
+            .and_then(|record| record.control_link)
+            .is_some(),
+        "the marker of the controller must stay"
+    );
+    let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must keep its record");
+    assert_eq!(
+        at_peer
+            .control_link
+            .as_ref()
+            .expect("the marker of the peer must stay")
+            .since,
+        1000,
+        "the refusal must write nothing at the peer"
+    );
+    let _ = session;
+}
+
+// ---------------------------------------------------------------------------
+// Two commands, one flow
+// ---------------------------------------------------------------------------
+
+/// Serve the link dials of a Service on a local port.
+///
+/// The listener runs the production accept and the production link
+/// responder. The first-contact path of a dialer therefore meets a real
+/// Service.
+async fn serve_link_dials(service: &Service) -> u16 {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the listener must bind");
+    let port = listener
+        .local_addr()
+        .expect("the listener must hold an address")
+        .port();
+    let configs = service.server_configs();
+    let daemon = Arc::clone(&service.daemon);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let configs = Arc::clone(&configs);
+            let daemon = Arc::clone(&daemon);
+            tokio::spawn(async move {
+                let Ok((stream, outcome)) = lptr_secure::accept(stream, configs.as_ref()).await
+                else {
+                    return;
+                };
+                if outcome.mode() == SessionMode::LinkOnly {
+                    daemon.serve_link_only(stream, outcome).await;
+                }
+            });
+        }
+    });
+    port
+}
+
+/// Put one Point in the discovery cache of a Service.
+fn cache_point(service: &Service, peer: &DeviceId, port: u16) {
+    let mut cache = service
+        .daemon
+        .discovery_cache()
+        .lock()
+        .expect("the cache lock must hold");
+    cache.insert(lptr_transport::DiscoveredPoint {
+        device_id: peer.clone(),
+        addrs: vec!["127.0.0.1".parse().expect("the address must parse")],
+        port,
+        target_capable: true,
+        seen_at: std::time::Instant::now(),
+    });
+}
+
+/// One IPC client of a Service.
+struct IpcClient {
+    /// The socket of the client.
+    stream: tokio::net::UnixStream,
+}
+
+impl IpcClient {
+    /// Send the `grant_add` command for one Point.
+    async fn send_grant_add(&mut self, point: &str) {
+        let params = encode_body(&GrantAddParams {
+            point: point.to_string(),
+            network: None,
+            peer: None,
+        })
+        .expect("the params must encode");
+        write_msg(
+            &mut self.stream,
+            &ClientMsg::Request {
+                v: PROTOCOL_VERSION,
+                cmd: CMD_GRANT_ADD.to_string(),
+                params,
+            },
+        )
+        .await
+        .expect("the request must go out");
+    }
+
+    /// Read one message of the service.
+    async fn read(&mut self, bound: Duration) -> ServerMsg {
+        tokio::time::timeout(bound, read_msg(&mut self.stream))
+            .await
+            .expect("the message must arrive in time")
+            .expect("the message must decode")
+    }
+}
+
+/// Two `grant add` commands for one Point share one flow.
+///
+/// The second command arrives while the first runs. The Service keeps
+/// one flow per Point, so one dial reaches the peer, one request appears
+/// there, and one record comes out. Both commands report the same
+/// answer.
+///
+/// Falsification: give every command an owner in `grant_add_entry`. The
+/// second command then starts its own flow. The manager of the dialer
+/// holds one outbound slot, so that flow answers with the pending error
+/// and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_grant_add_share_one_flow() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let port = serve_link_dials(&peer).await;
+    cache_point(&dialer, &peer.device_id(), port);
+
+    // The IPC server of the dialer.
+    let socket = dialer.data_dir.path().join("two.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&dialer.daemon), uid);
+
+    let mut first = IpcClient {
+        stream: tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the first client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    let point = peer.device_id().full();
+    first.send_grant_add(&point).await;
+
+    // The second command starts while the flow of the first runs.
+    wait_for_outbound(&dialer).await;
+    let mut second = IpcClient {
+        stream: tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the second client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    second.send_grant_add(&point).await;
+
+    // The person at the peer answers the one offer.
+    let request_id = wait_for_inbound(&peer).await;
+    let handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let cards = tokio::time::timeout(STEP, handles.cards_rx)
+        .await
+        .expect("the cards must arrive")
+        .expect("the wire responder must send the cards");
+    let update = first.read(STEP).await;
+    let triple = match update {
+        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
+            .expect("the update must decode")
+            .triple
+            .expect("the update must carry the symbols"),
+        other => panic!("the first command must stream the symbols: {other:?}"),
+    };
+    let pick = cards
+        .cards
+        .iter()
+        .position(|card| *card == triple)
+        .expect("one card must carry the symbols of the dialer");
+    handles
+        .pick_tx
+        .send(pick)
+        .expect("the pick must reach the wire");
+
+    let first_result = final_result(first.read(STEP).await);
+    let second_result = final_result(second.read(STEP).await);
+    assert_eq!(
+        first_result.state, "granted",
+        "the first command must grant"
+    );
+    assert_eq!(
+        second_result.state, first_result.state,
+        "the second command must report the answer of the first"
+    );
+    assert_eq!(
+        second_result.peer_short_id, first_result.peer_short_id,
+        "both commands must name the same Point"
+    );
+
+    assert_eq!(record_count(&dialer), 1, "one record comes out");
+    assert_eq!(record_count(&peer), 1, "the peer holds one record");
+    assert_eq!(
+        peer.daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold")
+            .inbound_requests()
+            .len(),
+        0,
+        "the one request of the peer is finished"
+    );
+}
+
+/// Read the result of a final reply.
+fn final_result(msg: ServerMsg) -> GrantAddResult {
+    match msg {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body(&body).expect("the result must decode"),
+        other => panic!("the command must answer with a result: {other:?}"),
+    }
+}
+
+/// Wait until the Service holds an outbound link request.
+async fn wait_for_outbound(service: &Service) {
+    let deadline = std::time::Instant::now() + STEP;
+    while std::time::Instant::now() < deadline {
+        let running = service
+            .daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold")
+            .current_or_recent()
+            .is_some();
+        if running {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the flow of the first command must start");
+}
+
+/// Wait until the Service holds an inbound link request and return its ID.
+async fn wait_for_inbound(service: &Service) -> String {
+    let deadline = std::time::Instant::now() + STEP;
+    while std::time::Instant::now() < deadline {
+        let found = service
+            .daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold")
+            .inbound_requests()
+            .first()
+            .map(|request| request.id_hex());
+        if let Some(id) = found {
+            return id;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the offer must reach the peer");
+}

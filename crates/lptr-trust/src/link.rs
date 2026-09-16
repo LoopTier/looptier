@@ -895,7 +895,16 @@ fn grants_control(direction: Direction, kind: LinkKind) -> bool {
 ///
 /// The stop of a flow applies per direction. A record with the marker of
 /// the other direction only runs the full flow.
+///
+/// The responder of a grant flow never stops. Its marker alone does not
+/// say that the dialer holds the grant, because a lost message leaves
+/// exactly that state. The ceremony therefore runs again, and the person
+/// at this end confirms the offer again. The dialer stops that flow on
+/// its own record when both ends agree.
 fn holds_flow_marker(record: Option<&PeerRecord>, direction: Direction, kind: LinkKind) -> bool {
+    if direction == Direction::Inbound && kind == LinkKind::Grant {
+        return false;
+    }
     let Some(record) = record else {
         return false;
     };

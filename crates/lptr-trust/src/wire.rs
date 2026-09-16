@@ -1351,13 +1351,24 @@ where
                         deny_reason: None,
                     });
                 }
+                // A flow that ends without an answer frees its slot,
+                // like a flow that ends in the pending window. The next
+                // run of the command then starts a request of its own.
                 VerifyOutcome::Timeout => {
+                    let _ = manager.lock().map(|mut mgr| {
+                        let _ = mgr.cancel(&request_id);
+                    });
                     return Err(TrustError::Io {
                         context: "verification window expired".to_string(),
                         source: std::io::Error::other("timeout"),
                     });
                 }
-                VerifyOutcome::ReadError(e) => return Err(e),
+                VerifyOutcome::ReadError(e) => {
+                    let _ = manager.lock().map(|mut mgr| {
+                        let _ = mgr.cancel(&request_id);
+                    });
+                    return Err(e);
+                }
             };
 
             match result_msg {
