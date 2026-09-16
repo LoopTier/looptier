@@ -111,6 +111,26 @@ impl HintStore {
         Ok(())
     }
 
+    /// Return the Device ID that a hint of one profile names.
+    ///
+    /// The lookup runs the other way than [`HintStore::get`]. The
+    /// caller holds an overlay address and a profile, and it needs the
+    /// identity behind that address. A command over an overlay gets the
+    /// address from the peer list, which carries no identity.
+    ///
+    /// The answer is `None` when no hint of that profile holds the
+    /// address. The caller then treats the peer as a new Point.
+    ///
+    /// Two devices never share one address on one profile, because the
+    /// overlay gives each node its own address. The scan therefore
+    /// returns the first match.
+    pub fn device_for_address(&self, profile_id: &str, address: &str) -> Option<&str> {
+        self.data.hints.iter().find_map(|(device, profiles)| {
+            let hint = profiles.get(profile_id)?;
+            (hint.address == address).then_some(device.as_str())
+        })
+    }
+
     /// Return all hints for a device, ordered per the spec:
     /// later-added profile first, then the most recent working hint.
     pub fn hints_for_device(&self, device_id: &str) -> Vec<(&str, &AddressHint)> {

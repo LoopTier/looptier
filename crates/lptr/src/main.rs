@@ -220,9 +220,16 @@ enum ControlAction {
 #[derive(Subcommand)]
 enum GrantAction {
     /// Give a Point control of this Point.
+    ///
+    /// On the overlay path (`--network`), the positional argument is the
+    /// overlay peer address or hostname to dial.
     Add {
-        /// Target Point (Device ID prefix).
+        /// Target Point (Device ID prefix) or overlay peer (address /
+        /// hostname when `--network` is given).
         point: String,
+        /// The overlay network to dial through.
+        #[arg(long)]
+        network: Option<String>,
     },
     /// List inbound link requests.
     Requests,
@@ -415,7 +422,9 @@ fn main() {
             }
         },
         Command::Grant { action } => match action {
-            GrantAction::Add { point } => cmd_grant_add(&cat, &data_dir, &point),
+            GrantAction::Add { point, network } => {
+                cmd_grant_add(&cat, &data_dir, &point, network.as_deref())
+            }
             GrantAction::Requests => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
                 let list: GrantRequestsList = decode_body(body)?;
                 commands::grant::print_grant_requests(&cat, &list);
@@ -1035,14 +1044,29 @@ fn cmd_control_request_ipc(
 /// with zero. A report of the peer that it already holds the link is a
 /// claim that this Point cannot check. This Point holds no link, so
 /// that report is a failure and the command exits with one.
-fn cmd_grant_add(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliError> {
+///
+/// With `--network` the positional argument names an overlay peer, and
+/// not a Device ID prefix. The service resolves that candidate through
+/// the stack of the profile.
+fn cmd_grant_add(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: &str,
+    network: Option<&str>,
+) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
     rt.block_on(async {
+        // On the overlay path the positional argument is the peer
+        // candidate, not a Device ID prefix.
         let params = lptr_ipc::encode_body(&GrantAddParams {
             point: point.to_string(),
-            network: None,
-            peer: None,
+            network: network.map(|s| s.to_string()),
+            peer: if network.is_some() {
+                Some(point.to_string())
+            } else {
+                None
+            },
         })
         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
 

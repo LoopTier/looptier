@@ -538,6 +538,173 @@ fn cancel_on_disconnect(
     }
 }
 
+// ---------------------------------------------------------------------------
+// The overlay candidate of a network command
+// ---------------------------------------------------------------------------
+
+/// One resolved overlay candidate of a network command.
+///
+/// The candidate carries reachability, and never identity. The overlay
+/// peer list holds an address and a host name alone. A dialer learns
+/// the key of the peer at the handshake.
+struct OverlayCandidate {
+    /// The identifier of the network profile that holds the candidate.
+    profile_id: String,
+    /// The stack of that profile.
+    stack: Arc<dyn lptr_transport::stack::NetworkStack>,
+    /// The overlay address of the candidate.
+    address: String,
+}
+
+/// Resolve the overlay candidate of `--network <name> <peer>`.
+///
+/// The link request and the grant offer share this function, so one
+/// argument gives one answer on both commands. The lookup runs in three
+/// steps. The name must match a network profile. That profile must run
+/// a stack. The peer must match a row of the peer list of that stack,
+/// by address or by host name.
+///
+/// A failed step gives the error of the step. The unknown-network error
+/// names the profile that the command asked for, and every profile that
+/// the Service knows. The target error names the peer argument.
+///
+/// `point` holds the positional argument. The command line sends the
+/// same text in `peer` on the overlay path. An empty `peer` is the
+/// answer of an older client, and it gives the target error.
+async fn resolve_overlay_candidate(
+    daemon: &Daemon,
+    network: &str,
+    peer: Option<&str>,
+    point: &str,
+) -> Result<OverlayCandidate, IpcError> {
+    let (profile, known) = {
+        let reg = daemon
+            .network_registry()
+            .lock()
+            .map_err(|_| router::internal_ipc_error("lock poisoned"))?;
+        (reg.find_by_name(network), reg.known_names().join(", "))
+    };
+    let unknown_network = || {
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), network.to_string());
+        args.insert("known".to_string(), known.clone());
+        IpcError::with_args(ERR_UNKNOWN_NETWORK, "error-unknown-network-name", args)
+    };
+    let profile = profile.ok_or_else(unknown_network)?;
+
+    let target_not_found = |wanted: &str| {
+        let mut args = BTreeMap::new();
+        args.insert("prefix".to_string(), wanted.to_string());
+        IpcError::with_args(ERR_TARGET_NOT_FOUND, "error-target-not-found", args)
+    };
+    let wanted = peer.unwrap_or_default();
+    if wanted.is_empty() {
+        return Err(target_not_found(point));
+    }
+
+    let stack = daemon
+        .overlay_state()
+        .lock()
+        .ok()
+        .and_then(|os| os.stacks.get(&profile.id).cloned())
+        .ok_or_else(unknown_network)?;
+
+    // The peer list call blocks, so it runs on a blocking thread.
+    let query = Arc::clone(&stack);
+    let peers = tokio::task::spawn_blocking(move || query.peers_sync())
+        .await
+        .unwrap_or_default();
+    let address = peers
+        .iter()
+        .find(|row| row.address == wanted || row.name == wanted)
+        .map(|row| row.address.clone())
+        .ok_or_else(|| target_not_found(wanted))?;
+
+    Ok(OverlayCandidate {
+        profile_id: profile.id,
+        stack,
+        address,
+    })
+}
+
+/// Resolve the Device ID behind an overlay candidate.
+///
+/// The overlay gives an address, and the address alone names no Point.
+/// Two local sources bind an address to an identity. An open Session
+/// through the profile holds the address that it connected through. The
+/// hint store holds the last working address of every Point that this
+/// Point reached through the profile.
+///
+/// The answer is `None` when neither source knows the address. The
+/// caller then treats the candidate as a new Point.
+fn resolve_overlay_device(
+    daemon: &Daemon,
+    profile_id: &str,
+    address: &str,
+) -> Option<lptr_identity::DeviceId> {
+    let from_session = daemon.sessions().lock().ok().and_then(|table| {
+        table
+            .iter()
+            .find(|session| {
+                session.connected_profile() == Some(profile_id)
+                    && session.connected_addr().map(|(a, _)| a) == Some(address)
+            })
+            .map(|session| session.peer().clone())
+    });
+    if from_session.is_some() {
+        return from_session;
+    }
+
+    let data_dir = daemon
+        .network_registry()
+        .lock()
+        .ok()
+        .map(|reg| reg.data_dir().to_path_buf())?;
+    let hints = crate::network::hints::HintStore::load(&data_dir);
+    let device = hints.device_for_address(profile_id, address)?;
+    lptr_identity::DeviceId::parse(device).ok()
+}
+
+/// Record the working overlay address of a Point.
+///
+/// The next dial of that Point reads the hint and reaches it without a
+/// peer list. The store holds routing data alone, so the write never
+/// touches the trust file. The I/O runs on a blocking thread.
+async fn record_overlay_hint(
+    daemon: &Daemon,
+    profile_id: &str,
+    peer: &lptr_identity::DeviceId,
+    address: &str,
+    port: u16,
+) {
+    let Some((data_dir, added)) = daemon.network_registry().lock().ok().map(|reg| {
+        let data_dir = reg.data_dir().to_path_buf();
+        let added = reg
+            .file_profile(profile_id)
+            .map(|fp| fp.added_utc)
+            .unwrap_or(0);
+        (data_dir, added)
+    }) else {
+        return;
+    };
+    let device = peer.full();
+    let profile_id = profile_id.to_string();
+    let address = address.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut hints = crate::network::hints::HintStore::load(&data_dir);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let added = if added == 0 { now } else { added };
+        hints.put(&device, &profile_id, &address, port, now, added);
+        if let Err(e) = hints.save() {
+            tracing::warn!("overlay hint save: {e}");
+        }
+    })
+    .await;
+}
+
 /// Handle the `control_request` command.
 ///
 /// The service drives the full outbound link flow:
@@ -593,90 +760,18 @@ async fn handle_control_request_flow(
     // When a network is specified, dial through the overlay stack
     // instead of DNS-SD browse + direct TCP.
     if let Some(ref net_name) = pp.network {
-        let profile = {
-            let reg = daemon.network_registry().lock().ok();
-            reg.and_then(|r| r.find_by_name(net_name))
-        };
-        let profile = match profile {
-            Some(p) => p,
-            None => {
-                let reply = ServerMsg::err(IpcError::simple(
-                    ERR_UNKNOWN_NETWORK,
-                    "error-unknown-network-name",
-                ));
-                timed_write_msg(writer, &reply).await?;
+        let wanted = pp.peer.as_deref();
+        let resolved = resolve_overlay_candidate(daemon, net_name, wanted, &pp.point).await;
+        let candidate = match resolved {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                timed_write_msg(writer, &ServerMsg::err(error)).await?;
                 return Ok(());
             }
         };
-        // Resolve the overlay peer address. The CLI always sends the
-        // positional peer candidate in pp.peer on the overlay path.
-        let wanted = match pp.peer {
-            Some(ref w) => w.clone(),
-            None => {
-                let mut args = BTreeMap::new();
-                args.insert("prefix".to_string(), pp.point.clone());
-                let reply = ServerMsg::err(IpcError::with_args(
-                    ERR_TARGET_NOT_FOUND,
-                    "error-target-not-found",
-                    args,
-                ));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
-            }
-        };
-        let peer_addr = {
-            let stack = daemon
-                .overlay_state()
-                .lock()
-                .ok()
-                .and_then(|os| os.stacks.get(&profile.id).cloned());
-            let stack = match stack {
-                Some(s) => s,
-                None => {
-                    let reply = ServerMsg::err(IpcError::simple(
-                        ERR_UNKNOWN_NETWORK,
-                        "error-unknown-network-name",
-                    ));
-                    timed_write_msg(writer, &reply).await?;
-                    return Ok(());
-                }
-            };
-            let peers = tokio::task::spawn_blocking(move || stack.peers_sync())
-                .await
-                .unwrap_or_default();
-            // Match the candidate by address or hostname.
-            match peers
-                .iter()
-                .find(|p| p.address == wanted || p.name == wanted)
-            {
-                Some(p) => p.address.clone(),
-                None => {
-                    let mut args = BTreeMap::new();
-                    args.insert("prefix".to_string(), wanted);
-                    let reply = ServerMsg::err(IpcError::with_args(
-                        ERR_TARGET_NOT_FOUND,
-                        "error-target-not-found",
-                        args,
-                    ));
-                    timed_write_msg(writer, &reply).await?;
-                    return Ok(());
-                }
-            }
-        };
-        // Dial through the overlay stack.
-        let stack = daemon
-            .overlay_state()
-            .lock()
-            .ok()
-            .and_then(|os| os.stacks.get(&profile.id).cloned());
-        let stack = match stack {
-            Some(s) => s,
-            None => {
-                let reply = ServerMsg::err(IpcError::simple("internal_error", "error-internal"));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
-            }
-        };
+        let profile_id = candidate.profile_id.clone();
+        let peer_addr = candidate.address.clone();
+        let stack = candidate.stack;
         let port = lptr_transport::DEFAULT_PORT;
         // Bound the dial. The link request walks no candidate list, so
         // this one dial carries the whole wait of the client. The
@@ -846,37 +941,10 @@ async fn handle_control_request_flow(
         };
 
         // Record the address hint after a successful overlay link.
-        // Clone the needed data out of the lock, then run the I/O on
-        // a blocking thread.
         if let Ok(ref r) = initiator_result
             && r.linked
         {
-            let hint_data = daemon.network_registry().lock().ok().map(|reg| {
-                let data_dir = reg.data_dir().to_path_buf();
-                let added = reg
-                    .file_profile(&profile.id)
-                    .map(|fp| fp.added_utc)
-                    .unwrap_or(0);
-                (data_dir, added)
-            });
-            if let Some((data_dir, added)) = hint_data {
-                let dev = target_id.full();
-                let pid = profile.id.clone();
-                let addr = peer_addr.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let mut hints = crate::network::hints::HintStore::load(&data_dir);
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs();
-                    let a = if added == 0 { now } else { added };
-                    hints.put(&dev, &pid, &addr, port, now, a);
-                    if let Err(e) = hints.save() {
-                        tracing::warn!("overlay hint save: {e}");
-                    }
-                })
-                .await;
-            }
+            record_overlay_hint(daemon, &profile_id, &target_id, &peer_addr, port).await;
         }
 
         // Send the final result. The peer_short_id uses the Device ID
@@ -1264,23 +1332,16 @@ async fn handle_grant_add_flow(
         }
     };
 
-    // The overlay form of the command arrives with the overlay story.
-    // Until then the Service serves the local network only.
-    if let Some(name) = gp.network {
-        let mut args = BTreeMap::new();
-        args.insert("name".to_string(), name);
-        args.insert("known".to_string(), "local".to_string());
-        let reply = ServerMsg::err(IpcError::with_args(
-            ERR_UNKNOWN_NETWORK,
-            "error-unknown-network-name",
-            args,
-        ));
-        timed_write_msg(writer, &reply).await?;
-        return Ok(());
-    }
-
-    let target = match router::resolve_grant_target(daemon, &gp.point) {
-        Ok(target) => target,
+    // The overlay form of the command resolves a candidate of one
+    // profile. The local form resolves a Point of the local network.
+    let resolved = match gp.network.as_deref() {
+        Some(name) => {
+            resolve_grant_overlay_route(daemon, name, gp.peer.as_deref(), &gp.point).await
+        }
+        None => router::resolve_grant_target(daemon, &gp.point).map(GrantRoute::Local),
+    };
+    let route = match resolved {
+        Ok(route) => route,
         Err(error) => {
             timed_write_msg(writer, &ServerMsg::err(error)).await?;
             return Ok(());
@@ -1289,24 +1350,69 @@ async fn handle_grant_add_flow(
 
     // One flow per Point. A second command for the same Point waits for
     // the outcome of the first and reports the same answer. One record
-    // therefore comes out of two commands.
-    let owner = match daemon.grant_add_entry(&target.device_id) {
-        crate::GrantAddEntry::Owner(owner) => owner,
-        crate::GrantAddEntry::Waiter(waiter) => {
-            let outcome = crate::wait_for_grant_add(waiter)
-                .await
-                .unwrap_or_else(|| Err(IpcError::simple("internal_error", "error-internal")));
-            return timed_write_msg(writer, &grant_add_reply(&outcome)).await;
-        }
+    // therefore comes out of two commands. A candidate without a Device
+    // ID joins no such flow, because no identity names it yet.
+    let owner = match route.peer() {
+        Some(peer) => match daemon.grant_add_entry(peer) {
+            crate::GrantAddEntry::Owner(owner) => Some(owner),
+            crate::GrantAddEntry::Waiter(waiter) => {
+                let outcome = crate::wait_for_grant_add(waiter)
+                    .await
+                    .unwrap_or_else(|| Err(IpcError::simple("internal_error", "error-internal")));
+                return timed_write_msg(writer, &grant_add_reply(&outcome)).await;
+            }
+        },
+        None => None,
     };
 
-    let outcome = run_grant_add(daemon, &target, reader, writer).await;
+    let outcome = run_grant_add(daemon, &route, reader, writer).await;
     match outcome {
         // The client vanished. The flow cancelled its own request.
         None => Ok(()),
         Some(outcome) => {
-            owner.publish(outcome.clone());
+            if let Some(owner) = owner {
+                owner.publish(outcome.clone());
+            }
             timed_write_msg(writer, &grant_add_reply(&outcome)).await
+        }
+    }
+}
+
+/// Resolve the overlay route of `grant add`.
+///
+/// The candidate resolution is the one of the link request. The Device
+/// ID lookup then names the Point behind the address, when a hint or an
+/// open Session binds one. Without that binding the candidate is a new
+/// Point, and the ceremony authenticates it.
+async fn resolve_grant_overlay_route(
+    daemon: &Daemon,
+    network: &str,
+    peer: Option<&str>,
+    point: &str,
+) -> Result<GrantRoute, IpcError> {
+    let candidate = resolve_overlay_candidate(daemon, network, peer, point).await?;
+    let peer = resolve_overlay_device(daemon, &candidate.profile_id, &candidate.address);
+    Ok(GrantRoute::Overlay(candidate, peer))
+}
+
+/// How `grant add` reaches the peer.
+///
+/// The local route holds the discovery entry of the Point. The overlay
+/// route holds the candidate of one profile, and the Device ID behind
+/// it when a hint or an open Session names one.
+enum GrantRoute {
+    /// A Point of the local network.
+    Local(router::GrantTarget),
+    /// A candidate of one overlay profile.
+    Overlay(OverlayCandidate, Option<lptr_identity::DeviceId>),
+}
+
+impl GrantRoute {
+    /// Return the Device ID of the peer, when this Point knows one.
+    fn peer(&self) -> Option<&lptr_identity::DeviceId> {
+        match self {
+            GrantRoute::Local(target) => Some(&target.device_id),
+            GrantRoute::Overlay(_, peer) => peer.as_ref(),
         }
     }
 }
@@ -1337,30 +1443,41 @@ fn grant_add_reply(outcome: &crate::GrantAddOutcome) -> ServerMsg {
 /// path. The identity of that Point is pinned, so it needs no
 /// ceremony. Every other state is first contact.
 ///
+/// The three rules hold on the local network and over an overlay. A
+/// candidate without a Device ID has no record, so it runs the
+/// first-contact path with the ceremony.
+///
 /// The return value is `None` when the client vanished.
 async fn run_grant_add(
     daemon: &Arc<Daemon>,
-    target: &router::GrantTarget,
+    route: &GrantRoute,
     reader: &mut tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
 ) -> Option<crate::GrantAddOutcome> {
-    let markers = daemon.trust_store().lock().ok().and_then(|store| {
-        store.get(&target.device_id).map(|record| {
-            (
-                record.control_grant.is_some(),
-                record.control_link.is_some(),
-            )
+    let markers = route.peer().and_then(|peer| {
+        daemon.trust_store().lock().ok().and_then(|store| {
+            store.get(peer).map(|record| {
+                (
+                    record.control_grant.is_some(),
+                    record.control_link.is_some(),
+                )
+            })
         })
     });
-    match markers {
+    match (markers, route) {
         // The peer already controls this Point. The command reports the
         // grant and opens no connection.
-        Some((true, _)) => Some(Ok(GrantAddResult {
-            peer_short_id: target.device_id.short(),
+        (Some((true, _)), _) => Some(Ok(GrantAddResult {
+            peer_short_id: route.peer()?.short(),
             state: "exists".to_string(),
         })),
-        Some((false, true)) => Some(run_reverse_grant(daemon, &target.device_id).await),
-        _ => run_first_contact_grant(daemon, target, reader, writer).await,
+        (Some((false, true)), _) => Some(run_reverse_grant(daemon, route.peer()?).await),
+        (_, GrantRoute::Local(target)) => {
+            run_first_contact_grant(daemon, target, reader, writer).await
+        }
+        (_, GrantRoute::Overlay(candidate, _)) => {
+            run_first_contact_grant_overlay(daemon, candidate, reader, writer).await
+        }
     }
 }
 
@@ -1502,6 +1619,102 @@ async fn run_first_contact_grant(
         // The client vanished. The flow cancelled its own request.
         None => None,
         Some(Ok(result)) => Some(grant_add_outcome(&result, peer_short_id)),
+        Some(Err(e)) => Some(Err(crate::trust_error_to_ipc(e))),
+    }
+}
+
+/// Run the first-contact path of `grant add` over an overlay.
+///
+/// The dial goes through the stack of the profile. The overlay carries
+/// reachability alone, so the dialer learns the key of the listener at
+/// the handshake. The ceremony then authenticates that key: an impostor
+/// cannot show the symbols of this Point.
+///
+/// A completed offer records the address hint of the peer. The next
+/// command for that Point reads the hint, so it resolves the Device ID
+/// and takes the reverse path.
+///
+/// The return value is `None` when the client vanished.
+async fn run_first_contact_grant_overlay(
+    daemon: &Daemon,
+    candidate: &OverlayCandidate,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Option<crate::GrantAddOutcome> {
+    let port = lptr_transport::DEFAULT_PORT;
+    let address = candidate.address.as_str();
+    // Bound the dial. The offer walks no candidate list, so this one
+    // dial carries the whole wait of the client.
+    let dial_deadline =
+        tokio::time::Duration::from_secs(lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS);
+    let dial = tokio::time::timeout(dial_deadline, candidate.stack.dial(address, port)).await;
+    let overlay_stream = match dial {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            return Some(Err(transport_ipc_error(&format!(
+                "dial {address}:{port}: {e}"
+            ))));
+        }
+        Err(_) => {
+            return Some(Err(transport_ipc_error(&format!(
+                "dial {address}:{port}: timed out after {}s",
+                lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS
+            ))));
+        }
+    };
+
+    // The learn policy takes the key of the listener. The card
+    // comparison of the peer authenticates it.
+    let config = match lptr_secure::client_config(
+        daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Learn,
+    ) {
+        Ok(config) => config,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            return Some(Err(IpcError::with_args(
+                "handshake_error",
+                "error-handshake",
+                args,
+            )));
+        }
+    };
+    let (mut overlay_stream, outcome) =
+        match lptr_secure::connect(overlay_stream, config, lptr_secure::DialKind::Link).await {
+            Ok(streams) => streams,
+            Err(e) => {
+                return Some(Err(crate::router::dial_error_to_ipc(
+                    crate::dial_secure_error(e),
+                )));
+            }
+        };
+
+    let peer = outcome.peer_device_id().clone();
+    let local_name = daemon.identity().display_name().to_string();
+    let mgr = Arc::clone(daemon.link_manager());
+    let flow = stream_outbound_flow(
+        &mut overlay_stream,
+        outcome,
+        &peer,
+        &local_name,
+        lptr_trust::link::LinkKind::Grant,
+        &mgr,
+        reader,
+        writer,
+    )
+    .await;
+
+    if let Some(Ok(ref result)) = flow
+        && result.linked
+    {
+        record_overlay_hint(daemon, &candidate.profile_id, &peer, address, port).await;
+    }
+
+    match flow {
+        // The client vanished. The flow cancelled its own request.
+        None => None,
+        Some(Ok(result)) => Some(grant_add_outcome(&result, peer.short())),
         Some(Err(e)) => Some(Err(crate::trust_error_to_ipc(e))),
     }
 }

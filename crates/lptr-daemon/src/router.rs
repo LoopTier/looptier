@@ -748,7 +748,7 @@ fn internal_error(detail: &str) -> ServerMsg {
 }
 
 /// Build the internal-error reply as an IPC error.
-fn internal_ipc_error(detail: &str) -> IpcError {
+pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
     let mut args = BTreeMap::new();
     args.insert("detail".to_string(), detail.to_string());
     IpcError::with_args("internal_error", "error-internal", args)

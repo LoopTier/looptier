@@ -529,6 +529,15 @@ impl SessionTable {
         self.sessions.get_mut(peer)
     }
 
+    /// Return every session of the table in no fixed order.
+    ///
+    /// A caller that holds an address, and not a peer, reads the table
+    /// this way. The path of a session names the profile and the
+    /// address that it connected through.
+    pub fn iter(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.values()
+    }
+
     /// The number of active sessions.
     pub fn len(&self) -> usize {
         self.sessions.len()
