@@ -807,9 +807,9 @@ impl IpcClient {
 /// same answer.
 ///
 /// Falsification: give every command an owner in `grant_add_entry`. The
-/// second command then starts its own flow. The manager of the dialer
-/// holds one outbound slot. That flow answers with the pending error,
-/// and the case goes RED.
+/// second command then starts a flow of its own. That flow reads the
+/// record of the first one and answers with the existing-link error,
+/// so the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_grant_add_share_one_flow() {
     let dialer = Service::software();
