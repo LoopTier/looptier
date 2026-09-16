@@ -11,10 +11,9 @@
 mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
-use common::{SeededMarker, ServiceProcess, lptr_cmd, write_seeded_record};
+use common::{SeededMarker, ServiceProcess, lptr_cmd, write_identity, write_seeded_record};
 use data_encoding::BASE64;
 use lptr_identity::DeviceSigner;
-use lptr_identity::keystore::{FileKeyStore, SystemHostname};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -87,26 +86,6 @@ fn is_request_row(line: &str) -> bool {
     line.split_whitespace()
         .next()
         .is_some_and(|word| word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit()))
-}
-
-/// Write the identity file of one Point without a trust file.
-///
-/// The service creates no identity while a trust file exists, so a
-/// seeded record goes in after this run.
-///
-/// The call writes the file through the key store of the service. It
-/// starts no service. It therefore binds no port and it advertises
-/// nothing on the local network.
-///
-/// An earlier version started a throwaway service for this file. That
-/// service took the default port and advertised its Point there. The
-/// next service of the case took the same port under another identity.
-/// The stale advert then sent the dial of the case to the wrong key.
-fn write_identity(data_dir: &Path) {
-    let store = FileKeyStore::new(data_dir.to_path_buf());
-    store
-        .load_or_create(&SystemHostname)
-        .expect("the identity file must exist");
 }
 
 // ---------------------------------------------------------------------------

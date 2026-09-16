@@ -81,6 +81,22 @@ pub fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: Seeded
     peer_id
 }
 
+/// Write the identity file of one Point without a trust file.
+///
+/// The service creates no identity while a trust file exists, so a
+/// seeded record goes in after this call.
+///
+/// The call writes the file through the key store of the service. It
+/// starts no service. It therefore binds no port and it advertises
+/// nothing on the local network.
+#[allow(dead_code)]
+pub fn write_identity(data_dir: &Path) {
+    let store = lptr_identity::keystore::FileKeyStore::new(data_dir.to_path_buf());
+    store
+        .load_or_create(&lptr_identity::keystore::SystemHostname)
+        .expect("the identity file must exist");
+}
+
 /// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
 #[allow(dead_code)]
 pub fn lptr_cmd(data_dir: &std::path::Path) -> Command {

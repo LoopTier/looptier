@@ -12,9 +12,10 @@
 
 mod common;
 
-use common::headscale::{HeadscaleFixture, join_tailnet};
-use common::{ServiceProcess, lptr_cmd};
+use common::headscale::{HeadscaleFixture, join_one, join_tailnet};
+use common::{SeededMarker, ServiceProcess, lptr_cmd, write_identity, write_seeded_record};
 use std::io::{BufRead, BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -661,6 +662,471 @@ fn unrouted_tailnet_dial_returns_within_the_deadline() {
     assert!(
         elapsed < budget,
         "the dial must return within {budget:?}; it took {elapsed:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// `grant add --network`
+// ---------------------------------------------------------------------------
+
+/// The bound of one short `grant add` command of these cases.
+const GRANT_COMMAND_BOUND: Duration = Duration::from_secs(90);
+
+/// How long a bare node needs to reach the peer list of the service.
+const PEER_LIST_BUDGET_SECS: u64 = 45;
+
+/// Start a service that reaches no local network.
+///
+/// An invalid D-Bus address stops the Avahi contact on Linux. The
+/// service then finds no Point of the local network, so every candidate
+/// of the case comes from the overlay.
+fn overlay_only_service(data_dir: &std::path::Path) -> ServiceProcess {
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+    ServiceProcess::builder(data_dir)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start()
+}
+
+/// Return the identifier of one network profile.
+///
+/// The first column of the `network list` row holds the identifier. The
+/// hint store keys its entries with that value.
+fn profile_id_of(data_dir: &std::path::Path, network_type: &str) -> String {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(Duration::from_secs(10))
+        .output()
+        .expect("network list must run");
+    assert!(output.status.success(), "network list must succeed");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.lines()
+        .find(|line| line.contains(network_type))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_else(|| panic!("network list must hold a {network_type} row: {text}"))
+        .to_string()
+}
+
+/// Poll `network peers` until one address enters the list.
+///
+/// The overlay peer list is the candidate source of the command. A
+/// candidate that is absent gives the target error, so every case waits
+/// for the row first.
+fn wait_for_overlay_peer(data_dir: &std::path::Path, network: &str, address: &str) -> bool {
+    for _ in 0..PEER_LIST_BUDGET_SECS {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["network", "peers", network])
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("network peers must run");
+        if String::from_utf8_lossy(&output.stdout).contains(address) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
+}
+
+/// Write one address hint into the hint store of a data directory.
+///
+/// The hint binds an overlay address of one profile to a Device ID. The
+/// Service reads it to name the Point behind a candidate. The file
+/// keeps the mode of the store.
+fn write_hint(
+    data_dir: &std::path::Path,
+    device_id: &str,
+    profile_id: &str,
+    address: &str,
+    port: u16,
+) {
+    let file = serde_json::json!({
+        "v": 1,
+        "hints": {
+            device_id: {
+                profile_id: {
+                    "address": address,
+                    "port": port,
+                    "last_success_utc": 1_789_000_000u64,
+                    "profile_added_utc": 1_789_000_000u64,
+                }
+            }
+        }
+    });
+    let path = data_dir.join("paths.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&file).expect("the hint must serialize"),
+    )
+    .expect("the hint file must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the hint file must exist")
+        .permissions();
+    mode.set_mode(0o600);
+    std::fs::set_permissions(&path, mode).expect("the hint file must hold the store mode");
+}
+
+/// Report whether one line carries the symbols of the ceremony.
+///
+/// The symbol line ends with the seconds that the window still holds,
+/// as `- 30s`. Only a path with a ceremony prints such a line.
+fn is_symbol_line(line: &str) -> bool {
+    match line.trim().rsplit_once(" - ") {
+        Some((_, tail)) => tail.ends_with('s') && tail[..tail.len() - 1].parse::<u64>().is_ok(),
+        None => false,
+    }
+}
+
+/// Return the bytes of the trust file, or `None` when it is absent.
+fn trust_bytes(data_dir: &std::path::Path) -> Option<Vec<u8>> {
+    std::fs::read(data_dir.join("trust.json")).ok()
+}
+
+/// Run one `grant add --network` command and return its end.
+fn run_grant_add_network(
+    data_dir: &std::path::Path,
+    network: &str,
+    peer: &str,
+) -> std::process::Output {
+    lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["grant", "add", "--network", network, peer])
+        .timeout(GRANT_COMMAND_BOUND)
+        .output()
+        .expect("the command must run")
+}
+
+/// Join one bare node to the fixture tailnet and return it.
+///
+/// The node runs no Service, so nothing answers on the service port.
+/// It gives the case an overlay candidate that carries no Point.
+fn join_bare_node(
+    state_dir: &std::path::Path,
+    url: &str,
+    key: &str,
+    host: &str,
+) -> lptr_transport::tailscale::TailscaleNode {
+    lptr_transport::tailscale::TailscaleNode::join(state_dir.join("ts"), url, key, host)
+        .expect("the bare node must join the fixture tailnet")
+}
+
+/// `grant add --network` with a peer that no list holds exits with one.
+///
+/// The peer list of the profile holds the bare node. The argument of
+/// the command names another peer, so the resolution finds no
+/// candidate. The error names that argument, and it is the error that
+/// the link request gives for the same argument. Nothing is written:
+/// the seeded trust file of the dialer keeps its bytes, and the peer
+/// directory gains no trust file.
+///
+/// Falsification: return the first peer row in `resolve_overlay_candidate`
+/// of `lptr-daemon/src/ipc_server.rs`. The command then dials the bare
+/// node and the exit assertion goes RED.
+#[test]
+fn grant_add_network_wrong_peer_exits_one() {
+    let hs = HeadscaleFixture::start();
+    let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
+    let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
+    let bare_dir = tempfile::TempDir::new().expect("the node directory must exist");
+
+    write_identity(tmp_peer.path());
+    write_identity(tmp_a.path());
+    write_seeded_record(tmp_a.path(), tmp_peer.path(), SeededMarker::ControlLink);
+    let before_a = trust_bytes(tmp_a.path()).expect("the seeded trust file must exist");
+
+    let _svc_a = overlay_only_service(tmp_a.path());
+    join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &hs.key1);
+    let node = join_bare_node(bare_dir.path(), &hs.url, &hs.key2, "node-b");
+    let bare_address = node
+        .get_ips()
+        .into_iter()
+        .find(|ip| ip.starts_with("100.64."))
+        .expect("the bare node must hold a tailnet address");
+    assert!(
+        wait_for_overlay_peer(tmp_a.path(), "ts-a", &bare_address),
+        "the bare node must reach the peer list of the dialer"
+    );
+
+    let output = run_grant_add_network(tmp_a.path(), "ts-a", "node-zzz");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a peer outside the list must exit with one: {stderr}"
+    );
+    assert!(
+        stderr.contains("no target found"),
+        "the error must name the missing target: {stderr}"
+    );
+    assert!(
+        stderr.contains("node-zzz"),
+        "the error must name the peer argument: {stderr}"
+    );
+
+    // The link request answers the same argument with the same text.
+    let request = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["control", "request", "--network", "ts-a", "node-zzz"])
+        .timeout(GRANT_COMMAND_BOUND)
+        .output()
+        .expect("the link request must run");
+    assert_eq!(
+        request.status.code(),
+        output.status.code(),
+        "both commands must end the same way"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&request.stderr),
+        stderr,
+        "both commands must name the peer with the same text"
+    );
+
+    assert_eq!(
+        trust_bytes(tmp_a.path()).as_deref(),
+        Some(before_a.as_slice()),
+        "the failed command must leave the trust file of the dialer as it was"
+    );
+    assert_eq!(
+        trust_bytes(tmp_peer.path()),
+        None,
+        "the failed command must write no trust file at the peer"
+    );
+}
+
+/// `grant add --network` with an unknown profile exits with one.
+///
+/// The name of the command matches no profile of the registry. The
+/// error names that name and every profile that the Service knows. It
+/// is the error that the link request gives for the same name. The
+/// trust file of both directories stays as it was.
+///
+/// Falsification: drop the name argument of the unknown-network error
+/// in `resolve_overlay_candidate` of `lptr-daemon/src/ipc_server.rs`.
+/// The error then names no profile and the name assertion goes RED.
+#[test]
+fn grant_add_network_unknown_profile_exits_one() {
+    let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
+    let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
+
+    write_identity(tmp_peer.path());
+    write_identity(tmp_a.path());
+    write_seeded_record(tmp_a.path(), tmp_peer.path(), SeededMarker::ControlLink);
+    let before_a = trust_bytes(tmp_a.path()).expect("the seeded trust file must exist");
+
+    let _svc_a = overlay_only_service(tmp_a.path());
+
+    let output = run_grant_add_network(tmp_a.path(), "no-such-net", "node-b");
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an unknown profile must exit with one: {stderr}"
+    );
+    assert!(
+        stderr.contains("unknown network \"no-such-net\""),
+        "the error must name the missing profile: {stderr}"
+    );
+    assert!(
+        stderr.contains("Local"),
+        "the error must list the known profiles: {stderr}"
+    );
+
+    // The link request answers the same name with the same text.
+    let request = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["control", "request", "--network", "no-such-net", "node-b"])
+        .timeout(GRANT_COMMAND_BOUND)
+        .output()
+        .expect("the link request must run");
+    assert_eq!(
+        request.status.code(),
+        output.status.code(),
+        "both commands must end the same way"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&request.stderr),
+        stderr,
+        "both commands must name the profile with the same text"
+    );
+
+    assert_eq!(
+        trust_bytes(tmp_a.path()).as_deref(),
+        Some(before_a.as_slice()),
+        "the failed command must leave the trust file of the dialer as it was"
+    );
+    assert_eq!(
+        trust_bytes(tmp_peer.path()),
+        None,
+        "the failed command must write no trust file at the peer"
+    );
+}
+
+/// `grant add --network` to an offline peer fails inside the dial walk.
+///
+/// The hint binds the address of the bare node to the Device ID of the
+/// peer record. The record holds the control-link marker alone, so the
+/// command takes the reverse path. That path walks the dial candidates,
+/// and the bare node answers no connection on the service port. The
+/// walk therefore ends with the dial error inside its own budget, and
+/// neither directory gains a marker.
+///
+/// Falsification: drop the walk budget in `dial_session_by_id` of
+/// `lptr-daemon/src/lib.rs`. The dial then runs past the deadline and
+/// the elapsed assertion goes RED.
+#[test]
+fn grant_add_network_offline_peer_fails_within_dial_walk() {
+    let hs = HeadscaleFixture::start();
+    let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
+    let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
+    let bare_dir = tempfile::TempDir::new().expect("the node directory must exist");
+
+    write_identity(tmp_peer.path());
+    write_identity(tmp_a.path());
+    let peer_id = write_seeded_record(tmp_a.path(), tmp_peer.path(), SeededMarker::ControlLink);
+    let before_a = trust_bytes(tmp_a.path()).expect("the seeded trust file must exist");
+
+    let _svc_a = overlay_only_service(tmp_a.path());
+    join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &hs.key1);
+    let node = join_bare_node(bare_dir.path(), &hs.url, &hs.key2, "node-b");
+    let bare_address = node
+        .get_ips()
+        .into_iter()
+        .find(|ip| ip.starts_with("100.64."))
+        .expect("the bare node must hold a tailnet address");
+    assert!(
+        wait_for_overlay_peer(tmp_a.path(), "ts-a", &bare_address),
+        "the bare node must reach the peer list of the dialer"
+    );
+
+    // The hint names the Point behind the address, so the command takes
+    // the reverse path and no ceremony runs.
+    let profile_id = profile_id_of(tmp_a.path(), "tailscale");
+    write_hint(
+        tmp_a.path(),
+        &peer_id,
+        &profile_id,
+        &bare_address,
+        lptr_transport::DEFAULT_PORT,
+    );
+
+    let start = std::time::Instant::now();
+    let output = run_grant_add_network(tmp_a.path(), "ts-a", &bare_address);
+    let elapsed = start.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an offline peer must exit with one: {stderr}"
+    );
+    assert!(
+        stderr.contains("dial failed") || stderr.contains("no candidate answered"),
+        "the command must report the dial error of the walk: {stderr}"
+    );
+    // The first-contact path reports a transport error and shows the
+    // symbols. Neither appears, so the reverse path ran.
+    assert!(
+        !stderr.contains("transport error"),
+        "the hint must select the reverse path: {stderr}"
+    );
+    assert!(
+        !stdout.lines().any(is_symbol_line),
+        "the reverse path must show no symbols: {stdout}"
+    );
+    let walk_bound = Duration::from_secs(lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + 20);
+    assert!(
+        elapsed < walk_bound,
+        "the dial must fail inside the walk budget; it took {elapsed:?}"
+    );
+
+    assert_eq!(
+        trust_bytes(tmp_a.path()).as_deref(),
+        Some(before_a.as_slice()),
+        "the failed dial must leave the trust file of the dialer as it was"
+    );
+    assert_eq!(
+        trust_bytes(tmp_peer.path()),
+        None,
+        "the failed dial must write no trust file at the peer"
+    );
+}
+
+/// `grant add --network` to a Point with a grant exits with zero.
+///
+/// The hint names the Point behind the address of the bare node. The
+/// record of that Point holds the grant, so the command reports it and
+/// opens no connection. The bare node runs no Service, so a dial would
+/// fail: the zero exit proves that no dial ran. The trust file of both
+/// directories stays as it was.
+///
+/// Falsification: drop the existing-grant branch of `run_grant_add` in
+/// `lptr-daemon/src/ipc_server.rs`. The command then dials the bare
+/// node and the exit assertion goes RED.
+#[test]
+fn grant_add_network_existing_grant_exits_zero() {
+    let hs = HeadscaleFixture::start();
+    let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
+    let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
+    let bare_dir = tempfile::TempDir::new().expect("the node directory must exist");
+
+    write_identity(tmp_peer.path());
+    write_identity(tmp_a.path());
+    let peer_id = write_seeded_record(tmp_a.path(), tmp_peer.path(), SeededMarker::ControlGrant);
+    let before_a = trust_bytes(tmp_a.path()).expect("the seeded trust file must exist");
+
+    let _svc_a = overlay_only_service(tmp_a.path());
+    join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &hs.key1);
+    let node = join_bare_node(bare_dir.path(), &hs.url, &hs.key2, "node-b");
+    let bare_address = node
+        .get_ips()
+        .into_iter()
+        .find(|ip| ip.starts_with("100.64."))
+        .expect("the bare node must hold a tailnet address");
+    assert!(
+        wait_for_overlay_peer(tmp_a.path(), "ts-a", &bare_address),
+        "the bare node must reach the peer list of the dialer"
+    );
+
+    let profile_id = profile_id_of(tmp_a.path(), "tailscale");
+    write_hint(
+        tmp_a.path(),
+        &peer_id,
+        &profile_id,
+        &bare_address,
+        lptr_transport::DEFAULT_PORT,
+    );
+
+    let start = std::time::Instant::now();
+    let output = run_grant_add_network(tmp_a.path(), "ts-a", &bare_address);
+    let elapsed = start.elapsed();
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the existing grant must exit with zero: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains("already controls this point"),
+        "the command must report the existing grant: {stdout} {stderr}"
+    );
+    // A dial of the bare node would run into the dial deadline. The
+    // short answer therefore proves that the command opened none.
+    let no_dial_bound = Duration::from_secs(lptr_transport::TAILSCALE_DIAL_TIMEOUT_SECS);
+    assert!(
+        elapsed < no_dial_bound,
+        "the stop must answer without a dial; it took {elapsed:?}"
+    );
+
+    assert_eq!(
+        trust_bytes(tmp_a.path()).as_deref(),
+        Some(before_a.as_slice()),
+        "the stop must leave the trust file of the dialer as it was"
+    );
+    assert_eq!(
+        trust_bytes(tmp_peer.path()),
+        None,
+        "the stop must write no trust file at the peer"
     );
 }
 
