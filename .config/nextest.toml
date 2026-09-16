@@ -43,7 +43,7 @@ threads-required = "num-test-threads"
 # EasyTier seed profiles bind the fixed overlay port 21010. Two seeds
 # on one host contend for that port, and the bind failure surfaces only
 # later, so the tests that start a seed must run one at a time. The
-# whole binary joins the group: every one of its tests starts a stack,
+# whole binary joins the group. Every one of its tests starts a stack,
 # and one binary entry replaces the name list.
 [test-groups.easytier-seed]
 max-threads = 1
