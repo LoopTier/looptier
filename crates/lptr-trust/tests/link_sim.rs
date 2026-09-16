@@ -1435,6 +1435,117 @@ async fn grant_offer_timeout_reports_the_expiry() {
     }
 }
 
+/// The pick window of a grant offer ends as a timeout on the wire.
+///
+/// The dialer offers control of itself. The person at the peer allows
+/// the request and then picks no card. The window of the peer ends
+/// first, so its `verify_result` carries the timeout reason. The dialer
+/// reports the expiry from that reason alone. The elapsed time proves
+/// that its own read bound stayed open.
+///
+/// Falsification: drop the timeout reason from the `verify_result` of
+/// the empty pick in `run_responder`. The dialer then reads a failed
+/// verification and returns Ok, so the error assertion goes RED.
+#[tokio::test(start_paused = true)]
+async fn grant_pick_timeout_reports_the_expiry() {
+    // The peer ends its pick window before the read bound of the
+    // dialer. The wire reason is then the only source of the expiry.
+    let peer_pick_bound =
+        std::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS / 2);
+
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let start = tokio::time::Instant::now();
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let id_b2 = id_b.clone();
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b2,
+            "Device A",
+            LinkKind::Grant,
+            &mgr_a2,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    // The pick callback ends with no pick after the bound of the peer.
+    // The daemon ends its pick wait the same way.
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b2,
+            async { ResponderDecision::Allow },
+            move |_request_id, _cards, _true_index| async move {
+                tokio::time::sleep(peer_pick_bound).await;
+                None::<usize>
+            },
+            |_| {},
+        )
+        .await
+    });
+
+    // The clock is paused. It moves to the next timer alone, so the
+    // pick bound of the peer runs out first.
+    let init_result = match initiator.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the empty pick must end the offer with an error"),
+    };
+    let resp_result = responder.await.unwrap().unwrap();
+
+    assert!(
+        matches!(init_result, lptr_trust::TrustError::VerificationTimeout),
+        "the expiry must reach the dialer as the timeout error: {init_result:?}"
+    );
+    assert!(
+        start.elapsed()
+            < std::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS),
+        "the read bound of the dialer must not end the flow"
+    );
+    assert!(!resp_result.linked, "the peer must not link on the timeout");
+    {
+        let ts = ts_a.lock().unwrap();
+        assert!(ts.is_empty(), "the dialer must write nothing on the expiry");
+    }
+    {
+        let ts = ts_b.lock().unwrap();
+        assert!(ts.is_empty(), "the peer must write nothing on the expiry");
+    }
+    {
+        let mgr = mgr_b.lock().unwrap();
+        let fc = mgr.failure_counter().lock().unwrap();
+        assert_eq!(
+            fc.consecutive, 1,
+            "the peer validates the pick, so its counter rises"
+        );
+    }
+    {
+        let mgr = mgr_a.lock().unwrap();
+        let fc = mgr.failure_counter().lock().unwrap();
+        assert_eq!(
+            fc.consecutive, 0,
+            "the dialer validates no pick, so its counter stays"
+        );
+    }
+}
+
 /// The responder detects the requester's stream drop during the
 /// pending window and aborts within a bounded time.
 ///
