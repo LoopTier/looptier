@@ -356,7 +356,7 @@ async fn max_frame_payload_end_to_end() {
     // Build a payload that fills one frame exactly.
     let payload: Vec<u8> = (0..MAX_FRAME_PAYLOAD).map(|i| (i % 251) as u8).collect();
     assert_eq!(payload.len(), MAX_FRAME_PAYLOAD);
-    assert_eq!(payload.len(), 65530, "the version 2 body limit");
+    assert_eq!(payload.len(), 65530, "the body limit of the protocol");
 
     let frame = sess_a.mux().build_data_frame(s1, &payload).unwrap();
     let event = deliver(&mut io_a, &mut io_b, &mut sess_b, &frame)

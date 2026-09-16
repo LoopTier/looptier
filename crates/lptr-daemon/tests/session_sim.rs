@@ -303,8 +303,9 @@ async fn closed_connection_maps_to_the_dial_failure() {
     }
     let preamble = stub.await.expect("the stub listener must finish");
     assert_eq!(
-        preamble[4], 2,
-        "the dialer must send the version 2 preamble first"
+        preamble[4],
+        lptr_proto::PROTOCOL_VERSION,
+        "the dialer must send the preamble of the current version first"
     );
     assert!(
         daemon.sessions().lock().unwrap().is_empty(),

@@ -181,7 +181,7 @@ impl std::fmt::Debug for Session {
 /// The frame is the inner header and the body. The prefix is the length of
 /// that frame as a big-endian `u16`.
 ///
-/// Every stream of protocol version 2 uses this codec: the control stream,
+/// Every stream of protocol version 3 uses this codec: the control stream,
 /// a data stream, and the link stream. One frame format serves them all.
 ///
 /// The call returns the bytes that it put on the stream. The number holds

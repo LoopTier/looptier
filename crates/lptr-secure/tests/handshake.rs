@@ -777,7 +777,7 @@ async fn preamble_v1_refused() {
 #[tokio::test]
 async fn bad_kind_refused() {
     for kind in [0x00u8, 0x03, 0xFF] {
-        let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x02, kind, 0x00, 0x00];
+        let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x03, kind, 0x00, 0x00];
         match refuse_preamble(&preamble).await {
             SecureError::PeerRefused { reason } => {
                 assert_eq!(reason.as_str(), "bad_dial_kind", "kind {kind}");

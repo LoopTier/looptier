@@ -25,10 +25,14 @@ use crate::crypto_provider;
 use crate::signer_key::certified_key;
 use crate::verifier::{ClientPolicy, LinkGate, PeerVerifier, TrustLookup};
 
-/// The application protocol name of the version 2 channel.
+/// The application protocol name of the TLS channel.
 ///
 /// Both ends require it. A listener that reads another name, or no name at
 /// all, refuses the connection.
+///
+/// The name holds the number 2 of the release that introduced it. It is a
+/// fixed string of the TLS handshake, and it does not follow the protocol
+/// version of the preamble.
 pub const ALPN_V2: &[u8] = b"lptr/2";
 
 /// Check the application protocol that the peer selected.

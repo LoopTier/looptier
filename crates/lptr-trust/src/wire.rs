@@ -6,7 +6,7 @@
 //! stream is opened by the initiator (requester) with purpose `"link"`.
 //! The TLS stream under the frames carries the encryption.
 //!
-//! The frames use the one codec of protocol version 2
+//! The frames use the one codec of protocol version 3
 //! ([`lptr_secure::session::write_frame`]): a big-endian `u16` length, the
 //! inner header, and the body.
 

@@ -133,7 +133,9 @@ impl From<DialKind> for SessionMode {
 /// refusal reaches the peer as one alert. The words are diagnostics, not
 /// protocol. Each word names one moment of the connection:
 ///
-/// 1. `protocol_v2_required`: the preamble named protocol version 1.
+/// 1. `protocol_v2_required`: the preamble named another protocol
+///    version. The word is a log word of the earlier release, and it
+///    keeps its form.
 /// 2. `bad_dial_kind`: the kind byte named no dial intent.
 /// 3. `peer_unknown`: a linked dial came from a key with no trust record.
 /// 4. `gate_closed`: a link dial met a closed link gate, or the

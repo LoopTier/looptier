@@ -142,7 +142,7 @@ where
         .map_err(dial_failure)?;
 
     let (_, connection) = tls.get_ref();
-    // The listener must select the application protocol of version 2.
+    // The listener must select the one application protocol name.
     require_alpn_v2(connection)?;
     let peer_spki = peer_key(connection.peer_certificates())?;
     let sas_material = sas_material_of(intent, connection)?;
@@ -1116,7 +1116,7 @@ mod tests {
             let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
             let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-            let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x02, kind, 0x00, 0x00];
+            let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x03, kind, 0x00, 0x00];
             client_io
                 .write_all(&preamble)
                 .await

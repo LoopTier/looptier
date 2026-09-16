@@ -1,7 +1,8 @@
 //! Shared test helpers for the daemon simulation tests.
 //!
 //! The helpers build software signers, seed trust records, and run the
-//! version 2 handshake over a byte stream. No real network takes part.
+//! handshake of the current version over a byte stream. No real network
+//! takes part.
 
 use std::sync::{Arc, Mutex};
 

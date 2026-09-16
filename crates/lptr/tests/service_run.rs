@@ -356,11 +356,71 @@ fn rejects_version_one_preamble_and_stays_up() {
     drop(svc);
 }
 
-/// The service refuses a broken version 2 handshake and stays up.
+/// The service rejects a version 2 preamble and stays up.
 ///
-/// The probe sends a valid version 2 preamble and then bytes that are no
-/// ClientHello. The listener passes the preamble check, fails the TLS
-/// handshake, counts the refusal, and keeps serving.
+/// A device of the earlier release names version 2 in its preamble. The
+/// listener reads the preamble before any TLS byte. It closes the
+/// connection at once and counts the refusal. The person then reads a
+/// failed dial on that device, and no stream starts with the message
+/// set of the earlier release.
+///
+/// Falsification: accept every version byte in `parse_preamble`
+/// (lptr-proto). The listener then runs the TLS handshake, it sends
+/// bytes, and the assertion on the silent close goes RED.
+#[test]
+fn rejects_version_two_preamble_and_stays_up() {
+    let tmp = TempDir::new().unwrap();
+    let svc = ServiceProcess::start(tmp.path());
+
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    // Valid magic, the version 2 byte, the linked dial of that release,
+    // and the reserved zeros.
+    let v2_preamble: [u8; 8] = [0x4C, 0x50, 0x54, 0x52, 0x02, 0x02, 0x00, 0x00];
+    use std::io::Write;
+    probe.write_all(&v2_preamble).unwrap();
+
+    // The listener must close the connection at the preamble. The bound
+    // stays under the handshake deadline of 10 seconds. A listener that
+    // reads the preamble and then waits for a ClientHello holds the
+    // connection open past this bound.
+    use std::io::Read;
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut answer = [0u8; 1];
+    let read = probe.read(&mut answer);
+    assert!(
+        matches!(read, Ok(0)),
+        "the listener must close before any TLS byte, got: {read:?}"
+    );
+    drop(probe);
+
+    // Wait for the 1-second rejection summary interval to fire.
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+
+    let mut svc = svc;
+    assert!(
+        svc.is_alive(),
+        "the service must stay up after rejecting a version 2 preamble"
+    );
+
+    let stderr = svc.captured_stderr();
+    let joined = stderr.join("\n");
+    assert!(
+        joined.contains("rejected in the last second"),
+        "stderr must log the rejection summary, got: {joined}"
+    );
+
+    drop(svc);
+}
+
+/// The service refuses a broken handshake and stays up.
+///
+/// The probe sends a valid preamble of the current version and then
+/// bytes that are no ClientHello. The listener passes the preamble
+/// check, fails the TLS handshake, counts the refusal, and keeps
+/// serving.
 ///
 /// A dial from an unknown key is no refusal by itself. The link gate
 /// admits an unknown key while no cooldown runs. The link flow then asks
