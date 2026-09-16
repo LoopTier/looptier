@@ -1012,7 +1012,11 @@ pub struct GrantPickResult {
 /// * `granted`: the peer holds a grant on this Point from now on.
 /// * `denied`: the person at the peer denied the offer.
 /// * `failed`: the verification failed, or the peer refused the stream.
-/// * `cancelled`: an end cancelled the flow.
+/// * `cancelled`: the peer sent a cancel message on the link stream.
+///
+/// `grant add` has no cancel command, so this Point never cancels the
+/// flow. The Service of this release never sends the cancel message
+/// either. The state therefore reports a peer of another build.
 ///
 /// A window of the ceremony that runs out is no state of the result.
 /// It reaches the client as the [`ERR_VERIFICATION_TIMEOUT`] error.
