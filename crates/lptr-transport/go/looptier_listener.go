@@ -51,8 +51,9 @@
 //
 // The listener record of this file stays out of the upstream listener
 // table. The upstream TsnetGetRemoteAddr reads that table, so it
-// reports EBADF for a tracked listener. The Rust crate binds no such
-// call: it reads the peer address from the connection itself.
+// reports EBADF for a tracked listener. TsnetRemoteAddrTracked of this
+// file answers for such a listener. It reads the connection record,
+// and that record holds the connection of the tailnet itself.
 //
 // The connection record of this file stays out of the upstream
 // connection table in the same way. No exported function of the
@@ -65,6 +66,7 @@ package main
 import "C"
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -168,7 +170,20 @@ func newTrackedListener(s *server, ln net.Listener, listenerOut *C.int) (*tracke
 	return l, 0
 }
 
+// connIDBytes is the byte count of the record id on the socket pair
+// of a listener.
+//
+// Each message of that pair carries one descriptor and this count of
+// bytes. The receive call asks for the same count, so no message
+// takes the bytes of the next one. A send of another size would break
+// that frame.
+const connIDBytes = 8
+
 // sendConnFd sends one connection descriptor to the host program.
+//
+// The message carries the id of the connection record beside the
+// descriptor. The accept call reads that id, and it then names the
+// record of the connection that it received.
 //
 // The function takes the duplicate of the send end under the table
 // mutex, and it sends outside the mutex. A retirement of the record
@@ -177,7 +192,7 @@ func newTrackedListener(s *server, ln net.Listener, listenerOut *C.int) (*tracke
 //
 // It reports whether the descriptor reached the socket. The caller
 // closes the connection on a false answer.
-func sendConnFd(l *trackedListener, connFd C.int) bool {
+func sendConnFd(l *trackedListener, connFd C.int, id uint64) bool {
 	trackedListeners.mu.Lock()
 	if l.closed {
 		trackedListeners.mu.Unlock()
@@ -191,8 +206,10 @@ func sendConnFd(l *trackedListener, connFd C.int) bool {
 	}
 	defer syscall.Close(dup)
 
+	var wire [connIDBytes]byte
+	binary.LittleEndian.PutUint64(wire[:], id)
 	rights := syscall.UnixRights(int(connFd))
-	if err := syscall.Sendmsg(dup, nil, rights, nil, 0); err != nil {
+	if err := syscall.Sendmsg(dup, wire[:], rights, nil, 0); err != nil {
 		// The host program closed its end of the pair, or the
 		// retirement of the record shut the socket down.
 		l.logf("looptier.accept: sendmsg failed: %v", err)
@@ -239,6 +256,9 @@ type trackedConn struct {
 	goEnd *net.UnixConn
 	// netConn is the connection of the tailnet.
 	netConn net.Conn
+	// hostFd is the descriptor of the host program, or -1. The
+	// accept call writes it for an accepted connection.
+	hostFd C.int
 	// once keeps the cleanup of this record to one run.
 	once sync.Once
 }
@@ -248,12 +268,16 @@ type trackedConn struct {
 // The table covers both paths. It holds the accepted connections and
 // the dialed connections of every node of the process.
 //
-// The mutex covers the counter and the map. A copy goroutine takes
-// the mutex at the end of its record only.
+// The mutex covers the counter and the two maps. A copy goroutine
+// takes the mutex at the end of its record only.
 var trackedConns struct {
 	mu   sync.Mutex
 	next uint64
 	m    map[uint64]*trackedConn
+	// byHostFd names each accepted record by the descriptor of the
+	// host program. TsnetRemoteAddrTracked reads the table with that
+	// number. A dialed connection enters no such record.
+	byHostFd map[C.int]*trackedConn
 }
 
 // newTrackedConn makes the socket pair of one connection of the node.
@@ -307,7 +331,12 @@ func newTrackedConn(netConn net.Conn, connOut *C.int) (*trackedConn, error) {
 		trackedConns.m = map[uint64]*trackedConn{}
 	}
 	trackedConns.next++
-	c := &trackedConn{id: trackedConns.next, goEnd: goEnd, netConn: netConn}
+	c := &trackedConn{
+		id:      trackedConns.next,
+		goEnd:   goEnd,
+		netConn: netConn,
+		hostFd:  -1,
+	}
 	trackedConns.m[c.id] = c
 	trackedConns.mu.Unlock()
 
@@ -356,11 +385,41 @@ func (c *trackedConn) cleanup() {
 		holdConnCleanup(c.id)
 		trackedConns.mu.Lock()
 		delete(trackedConns.m, c.id)
+		// The number of the host program can belong to a later
+		// record: that side closes it without a call. The check
+		// keeps the entry of the later record in place.
+		if c.hostFd >= 0 && trackedConns.byHostFd[c.hostFd] == c {
+			delete(trackedConns.byHostFd, c.hostFd)
+		}
 		trackedConns.mu.Unlock()
 		c.goEnd.Close()
 		c.netConn.Close()
 		noteConnCleanup(c.id)
 	})
+}
+
+// bindHostConn names the record of one accepted connection by the
+// descriptor of the host program.
+//
+// The accept call receives its own copy of the descriptor. The number
+// of that copy belongs to the host program. The record takes the
+// number as a second key. TsnetRemoteAddrTracked then finds the
+// record from the number of the accept.
+//
+// The function works under the table mutex. A record that left the
+// table takes no key: the cleanup of that record already ran.
+func bindHostConn(id uint64, hostFd C.int) {
+	trackedConns.mu.Lock()
+	defer trackedConns.mu.Unlock()
+	c := trackedConns.m[id]
+	if c == nil {
+		return
+	}
+	if trackedConns.byHostFd == nil {
+		trackedConns.byHostFd = map[C.int]*trackedConn{}
+	}
+	c.hostFd = hostFd
+	trackedConns.byHostFd[hostFd] = c
 }
 
 // errSendRefused names a connection that never reached the host
@@ -401,7 +460,7 @@ func forwardOne(l *trackedListener, netConn net.Conn) error {
 	// The receiver owns its own copy of the descriptor after the
 	// send. This side closes its copy on both paths.
 	defer syscall.Close(int(connFd))
-	if !sendConnFd(l, connFd) {
+	if !sendConnFd(l, connFd, c.id) {
 		// The descriptor never left this side, so the host program
 		// cannot serve the connection.
 		c.cleanup()
@@ -518,6 +577,11 @@ func TsnetListenTracked(sd C.int, network, addr *C.char, listenerOut *C.int) C.i
 // close of the number of the host program cannot reach it. A socket
 // that takes that number cannot reach it either.
 //
+// The message of the accept path carries the id of the connection
+// record. The function names the record of the received descriptor
+// with that id. TsnetRemoteAddrTracked then answers for the
+// connection. A message of another size names no record.
+//
 // It returns 0 on success, EBADF for an unknown or retired listener,
 // and -1 for a failed receive. A caller reads the detail with
 // tsnet_errmsg.
@@ -542,8 +606,9 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	// leaves open.
 	holdAccept()
 
+	var wire [connIDBytes]byte
 	buf := make([]byte, unix.CmsgLen(int(unsafe.Sizeof((C.int)(0)))))
-	_, oobn, _, _, err := syscall.Recvmsg(fd, nil, buf, 0)
+	n, oobn, _, _, err := syscall.Recvmsg(fd, wire[:], buf, 0)
 	if err != nil {
 		return l.recErr(err)
 	}
@@ -566,8 +631,74 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	if len(fds) != 1 {
 		return l.recErr(fmt.Errorf("looptier: got %d descriptors, want 1", len(fds)))
 	}
+	if n == connIDBytes {
+		bindHostConn(binary.LittleEndian.Uint64(wire[:]), C.int(fds[0]))
+	}
 	*connOut = (C.int)(fds[0])
 	return 0
+}
+
+// TsnetRemoteAddrTracked names the peer of the accepted connection
+// conn.
+//
+// The caller gives the descriptor of its own accept. The function
+// reads the record of that connection, and it writes the address of
+// the peer into buf. The address carries no port. The text always
+// ends with a NUL byte.
+//
+// The address comes from the connection of the tailnet, so it names
+// the peer that opened the connection. A responder of a ceremony
+// records that address as the route back to the peer.
+//
+// The upstream TsnetGetRemoteAddr answers for an upstream listener
+// alone. A tracked listener stands outside the upstream table, so
+// that call reports EBADF for every connection of this file.
+//
+// It returns 0 on success. It returns EINVAL for an empty buffer. It
+// returns EBADF for a connection without a record. It returns ERANGE
+// for a buffer that is too short.
+//
+//export TsnetRemoteAddrTracked
+func TsnetRemoteAddrTracked(conn C.int, buf *C.char, buflen C.size_t) C.int {
+	if buf == nil || buflen == 0 {
+		return C.EINVAL
+	}
+	out := unsafe.Slice((*byte)(unsafe.Pointer(buf)), buflen)
+	out[0] = '\x00'
+
+	trackedConns.mu.Lock()
+	var addr net.Addr
+	// The cleanup of a record takes this mutex before it closes the
+	// connection. A record of the table therefore holds a connection
+	// that is open for the whole read.
+	if c := trackedConns.byHostFd[conn]; c != nil {
+		addr = c.netConn.RemoteAddr()
+	}
+	trackedConns.mu.Unlock()
+	if addr == nil {
+		return C.EBADF
+	}
+
+	n := copy(out, addrWithoutPort(addr))
+	if n >= len(out) {
+		out[len(out)-1] = '\x00'
+		return C.ERANGE
+	}
+	out[n] = '\x00'
+	return 0
+}
+
+// addrWithoutPort renders one address without its port.
+//
+// A connection of the tailnet carries a TCP address, and the host
+// part of that address names the peer. An address of another kind
+// keeps its own text.
+func addrWithoutPort(addr net.Addr) string {
+	text := addr.String()
+	if host, _, err := net.SplitHostPort(text); err == nil {
+		return host
+	}
+	return text
 }
 
 // TsnetListenerCloseTracked retires the listener ld.

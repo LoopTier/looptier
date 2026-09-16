@@ -425,6 +425,10 @@ fn close_fd(fd: i32) {
 /// Each one must keep its own record. The live connection must still
 /// carry bytes after the step.
 ///
+/// The accept must also name the peer. The record of the overlay
+/// holds the connection of the tailnet. The address of that
+/// connection names the node that dialed.
+///
 /// The close of the two nodes must drain what is left. The stack close
 /// of a node aborts every endpoint of that node. Both copy goroutines
 /// of each connection then end, and each record leaves the table.
@@ -448,6 +452,10 @@ fn close_fd(fd: i32) {
 /// from `forwardAccepts` in `go/looptier_listener.go`, in the place of
 /// the `forwardOne` call. The accepted connection then takes no record
 /// of the overlay, and the table count rises by one alone.
+///
+/// Falsification (the peer of the accept): drop the
+/// `accepted_peer_address` call of `listen` in `src/tailscale.rs`. The
+/// accept then names no address, and the address assertion fails.
 #[test]
 fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     let control = ControlFixture::start();
@@ -515,8 +523,13 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
         .block_on(async { tokio::time::timeout(CONNECT_WAIT, accept).await })
         .expect("the accept must return inside the bound")
         .expect("the accept task must not panic")
-        .expect("the accept must give one connection")
-        .conn;
+        .expect("the accept must give one connection");
+    assert_eq!(
+        accepted.peer_address.as_deref(),
+        Some(node_address(&dial_node).as_str()),
+        "the accept must name the tailnet address of the dialing node"
+    );
+    let accepted = accepted.conn;
 
     assert_eq!(
         tracked_conns(),

@@ -610,6 +610,9 @@ func TsnetListenTestRecord(listenerOut *C.int) C.int {
 // descriptor to the host program, and it then closes its own copy.
 // The caller therefore gives the descriptor away with the call.
 //
+// The message carries the record id 0. No record holds that id, so
+// the accept of the descriptor names no peer address.
+//
 // It returns 0 on success, EBADF for an unknown listener, and -1 for
 // a failed send.
 //
@@ -622,7 +625,7 @@ func TsnetSendTestConn(ld C.int, fd C.int) C.int {
 	if l == nil {
 		return C.EBADF
 	}
-	if !sendConnFd(l, fd) {
+	if !sendConnFd(l, fd, 0) {
 		return -1
 	}
 	return 0

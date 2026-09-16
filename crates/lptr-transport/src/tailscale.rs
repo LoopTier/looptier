@@ -152,6 +152,20 @@ unsafe extern "C" {
     #[link_name = "TsnetAcceptTracked"]
     fn tailscale_accept_tracked(listener: TailscaleListener, conn_out: *mut TailscaleConn)
     -> c_int;
+    /// The peer of a tracked accept from the overlay file
+    /// `go/looptier_listener.go`.
+    ///
+    /// The call takes the descriptor of one accept of this side. It
+    /// writes the tailnet address of the peer, without a port, as a
+    /// NUL-terminated text.
+    ///
+    /// The upstream `tailscale_get_remote_addr` reads the upstream
+    /// listener table. A tracked listener stands outside that table,
+    /// so the upstream call reports `EBADF` for every connection of
+    /// the overlay file.
+    #[link_name = "TsnetRemoteAddrTracked"]
+    fn tailscale_remote_addr_tracked(conn: TailscaleConn, buf: *mut c_char, buflen: usize)
+    -> c_int;
     /// The tracked listener close from the overlay file
     /// `go/looptier_listener.go`.
     ///
@@ -1196,6 +1210,39 @@ pub enum NodePhase {
     /// The record left the table. The node closed, or it never was
     /// there.
     Gone,
+}
+
+/// The buffer size of one peer address read (bytes).
+///
+/// The text holds an IPv4 or an IPv6 address without a port. The
+/// longest such text of a tailnet stays far below this size. The
+/// overlay cuts a longer text at the buffer end.
+const PEER_ADDRESS_BYTES: usize = 128;
+
+/// The tailnet address of one accepted connection.
+///
+/// The overlay names the peer of the accept `conn`. The answer holds
+/// the address without a port. It is `None` when the overlay names no
+/// address for that connection.
+///
+/// The caller reads the address beside its accept. The record of the
+/// connection leaves the overlay table at the end of that connection.
+/// The overlay then names no address.
+fn accepted_peer_address(conn: TailscaleConn) -> Option<String> {
+    let mut buf = vec![0u8; PEER_ADDRESS_BYTES];
+    // SAFETY: the buffer holds `PEER_ADDRESS_BYTES` bytes, and the
+    // call takes that count. The overlay writes inside the buffer,
+    // and it always writes a NUL byte.
+    let rc =
+        unsafe { tailscale_remote_addr_tracked(conn, buf.as_mut_ptr() as *mut c_char, buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: the call returned zero, so the overlay wrote a NUL
+    // byte inside the buffer.
+    let text = unsafe { CStr::from_ptr(buf.as_ptr() as *const c_char) };
+    let text = text.to_string_lossy().into_owned();
+    if text.is_empty() { None } else { Some(text) }
 }
 
 fn errmsg(sd: TailscaleHandle) -> String {
@@ -2964,10 +3011,11 @@ impl NetworkStack for TailscaleNode {
 
     /// Accept one inbound connection of the node.
     ///
-    /// The accept result names no peer address. The node gives the
-    /// host program a local socket, and that socket carries no address
-    /// of the tailnet. The address needs a call of the node that reads
-    /// the connection of the overlay file.
+    /// The node gives the host program a local socket, and that
+    /// socket carries no address of the tailnet. The overlay file
+    /// holds the connection of the tailnet itself. The accept
+    /// therefore reads the address of the peer from the overlay, and
+    /// the result names that peer.
     fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::AcceptResult> {
         // Assert the single-port invariant: every call must use the
         // same port, because the persistent listener is not keyed.
@@ -2986,7 +3034,7 @@ impl NetworkStack for TailscaleNode {
             // Run the blocking listen+accept on a dedicated thread.
             // The fd is wrapped in OwnedRawFd so a cancelled future
             // closes it.
-            let owned_fd = tokio::task::spawn_blocking(move || {
+            let accepted = tokio::task::spawn_blocking(move || {
                 // Ensure the persistent listener exists.
                 let mut guard = listener_cache.lock().map_err(|_| TransportError::Io {
                     context: "listener lock".into(),
@@ -3034,7 +3082,11 @@ impl NetworkStack for TailscaleNode {
                         source: std::io::Error::other(errmsg(sd)),
                     });
                 }
-                Ok(OwnedRawFd(conn))
+                // The read stands beside the accept. The overlay
+                // holds the record of the connection from the accept
+                // to the end of that connection.
+                let peer_address = accepted_peer_address(conn);
+                Ok((OwnedRawFd(conn), peer_address))
             })
             .await
             .map_err(|e| TransportError::Io {
@@ -3042,12 +3094,14 @@ impl NetworkStack for TailscaleNode {
                 source: std::io::Error::other(e.to_string()),
             })??;
 
+            let (owned_fd, peer_address) = accepted;
             let raw = owned_fd.0;
             std::mem::forget(owned_fd);
             let stream = wrap_fd(raw)?;
-            Ok(crate::stack::OverlayAccept::without_address(
-                Box::new(stream) as Box<dyn Connection>,
-            ))
+            Ok(crate::stack::OverlayAccept {
+                conn: Box::new(stream) as Box<dyn Connection>,
+                peer_address,
+            })
         })
     }
 
