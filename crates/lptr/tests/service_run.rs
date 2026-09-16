@@ -358,6 +358,9 @@ fn rejects_version_one_preamble_and_stays_up() {
 
 /// The service rejects a version 2 preamble and stays up.
 ///
+/// The service advertises through DNS-SD, so the test carries the LAN
+/// prefix and joins the serialized group.
+///
 /// A device of the earlier release names version 2 in its preamble. The
 /// listener reads the preamble before any TLS byte. It closes the
 /// connection at once and counts the refusal. The person then reads a
@@ -368,7 +371,8 @@ fn rejects_version_one_preamble_and_stays_up() {
 /// (lptr-proto). The listener then runs the TLS handshake, it sends
 /// bytes, and the assertion on the silent close goes RED.
 #[test]
-fn rejects_version_two_preamble_and_stays_up() {
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_rejects_version_two_preamble_and_stays_up() {
     let tmp = TempDir::new().unwrap();
     let svc = ServiceProcess::start(tmp.path());
 
