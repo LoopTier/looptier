@@ -537,7 +537,9 @@ async fn unknown_purpose_closes_stream() {
 /// The Target holds a grant for one Point and no grant for the peer.
 /// The peer opens a stream whose purpose carries the Device ID of the
 /// granted Point. The gate matches the purpose exactly and judges the
-/// peer by the identity of the handshake, so the stream closes.
+/// peer by the identity of the handshake, so the stream closes. The
+/// reverse grant stream follows the same rule, and the record of the
+/// named Point keeps its markers.
 ///
 /// Falsification: read a Device ID out of the purpose and authorize
 /// that Point. The stream then gets an answer and the test goes RED.
@@ -582,6 +584,34 @@ async fn purpose_cannot_claim_another_point() {
         fixture.admitted_streams(),
         0,
         "a purpose that claims a Point starts no work"
+    );
+
+    // The reverse grant stream reads no Device ID either.
+    let claim = format!("grant@{}", granted.device_id().full());
+    let stream_id = controller.open(&claim).await;
+    let answer = controller.answer(stream_id).await;
+    assert!(
+        answer.ack.is_none(),
+        "a grant stream that claims a Point gets no answer: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the stream");
+    let store = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold");
+    let record = store
+        .get(&granted.device_id())
+        .expect("the record of the named Point must stay");
+    assert!(
+        record.control_link.is_none(),
+        "the claim must write no marker on the named Point"
+    );
+    assert!(
+        store
+            .get(&fixture.peer.device_id())
+            .is_some_and(|record| record.control_link.is_some() && record.control_grant.is_none()),
+        "the record of the peer must stay as it was"
     );
 }
 
