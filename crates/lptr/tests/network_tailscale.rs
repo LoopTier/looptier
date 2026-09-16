@@ -8,7 +8,7 @@ use common::headscale::join_one;
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
     ServiceProcess, detail_field, lptr_cmd, profile_id_of, record_of, request_ids,
-    wait_for_overlay_peer, write_address_hint,
+    wait_for_address_hint, wait_for_overlay_peer,
 };
 use std::process::{Command, Stdio};
 
@@ -784,26 +784,22 @@ fn tailnet_address(show_out: &str) -> String {
 /// The case runs the three paths of the command over one tailnet.
 ///
 /// 1. B offers control of itself to A. No record exists, so the
-///    ceremony runs and the person at A picks the card.
-/// 2. A offers control of itself to B without an address hint. No
-///    source names the Point behind the candidate, so the ceremony runs
-///    again and a new request appears at B.
-/// 3. A offers control of itself to B with the hint in place. The hint
-///    names the Point, so the reverse path runs. No request appears at
-///    B, and no person acts there.
-///
-/// The ping of the new Controller then reaches the peer over the
-/// overlay path.
-///
-/// The responder of a ceremony records the route back to the dialer
-/// from the address of the accept. The Tailscale node names no such
-/// address: it gives the host program a local socket. Step 3 of this
-/// case therefore writes the hint. The EasyTier case runs the same
-/// sequence on the recorded route.
+///    ceremony runs and the person at A picks the card. The ceremony
+///    then gives A the route back to B. No step of the case writes a
+///    route by hand.
+/// 2. A offers control of itself to B without that route. No source
+///    names the Point behind the candidate, so the ceremony runs again
+///    and a new request appears at B.
+/// 3. A pings B over the recorded route, and it then offers control of
+///    itself to B. The route names the Point, so the reverse path
+///    runs. No request appears at B, and no person acts there.
 ///
 /// Falsification: return `None` from `resolve_overlay_device` in
 /// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
-/// request count at B grows, and the assertion goes RED.
+/// request count at B grows, and the assertion goes RED. Drop the
+/// `accepted_peer_address` call of `listen` in
+/// `lptr-transport/src/tailscale.rs`. Step 1 then records no route,
+/// and the ping of step 3 fails.
 #[test]
 fn lan_grant_add_over_headscale_then_ping() {
     let hs_bin = common::headscale_bin();
@@ -861,12 +857,24 @@ fn lan_grant_add_over_headscale_then_ping() {
         "A must hold no grant of B yet: {link_on_a}"
     );
 
-    // Step 2: A offers control of itself without a hint. The Service
-    // names no Point behind the candidate, so the ceremony runs.
-    assert!(
-        !tmp_a.path().join("paths.json").exists(),
-        "a Tailscale accept names no address, so the responder holds no route"
+    // The ceremony gave the responder the route back to the dialer.
+    let profile_a = profile_id_of(tmp_a.path(), "tailscale");
+    let recorded =
+        wait_for_address_hint(tmp_a.path(), &id_b, &profile_a, 10).unwrap_or_else(|| {
+            panic!("the ceremony must give A the route of B on profile {profile_a}")
+        });
+    assert_eq!(
+        recorded,
+        (addr_b.clone(), lptr_transport::DEFAULT_PORT),
+        "A must record the address that reached it"
     );
+
+    // Step 2: A offers control of itself without that route. The
+    // Service then names no Point behind the candidate, so the
+    // ceremony runs. The file of the routes moves aside for the step.
+    let paths = tmp_a.path().join("paths.json");
+    let saved = tmp_a.path().join("paths.saved");
+    std::fs::rename(&paths, &saved).expect("the route file must move aside");
     let before_ids = request_ids(tmp_b.path());
     let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
         .env("LPTR_DATA_DIR", tmp_a.path())
@@ -902,16 +910,27 @@ fn lan_grant_add_over_headscale_then_ping() {
         "an unanswered ceremony must write no marker at the peer: {unchanged_on_b}"
     );
 
-    // Step 3: the hint names the Point, so the reverse path runs. No
-    // request appears at B, and no person acts there.
-    let profile_a = profile_id_of(tmp_a.path(), "tailscale");
-    write_address_hint(
-        tmp_a.path(),
-        &id_b,
-        &profile_a,
-        &addr_b,
-        lptr_transport::DEFAULT_PORT,
+    // Step 3: the recorded route comes back. The Controller reaches
+    // the peer over that route, and it writes no route by hand.
+    std::fs::rename(&saved, &paths).expect("the route file must come back");
+    let short_b = lptr_identity::DeviceId::parse(&id_b)
+        .expect("the Device ID of B must parse")
+        .short();
+    let ping = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["point", "ping", &short_b])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the ping must run");
+    assert!(
+        ping.status.success(),
+        "the ping of the Controller must succeed: {} {}",
+        String::from_utf8_lossy(&ping.stdout),
+        String::from_utf8_lossy(&ping.stderr)
     );
+
+    // The route names the Point, so the reverse path runs. No request
+    // appears at B, and no person acts there.
     let before_ids = request_ids(tmp_b.path());
     let reverse = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")
@@ -946,30 +965,14 @@ fn lan_grant_add_over_headscale_then_ping() {
         "B must hold the control marker of A: {linked_on_b}"
     );
 
-    // The Controller reaches the peer over the overlay path.
-    let short_b = lptr_identity::DeviceId::parse(&id_b)
-        .expect("the Device ID of B must parse")
-        .short();
-    let ping = lptr_cmd(tmp_a.path())
-        .env("LC_ALL", "C")
-        .args(["point", "ping", &short_b])
-        .timeout(OVERLAY_COMMAND_BOUND)
-        .output()
-        .expect("the ping must run");
-    assert!(
-        ping.status.success(),
-        "the ping of the Controller must succeed: {} {}",
-        String::from_utf8_lossy(&ping.stdout),
-        String::from_utf8_lossy(&ping.stderr)
-    );
-
-    let paths = lptr_cmd(tmp_a.path())
+    // The path list holds the overlay row of the recorded route.
+    let listed = lptr_cmd(tmp_a.path())
         .env("LC_ALL", "C")
         .args(["point", "paths", &short_b])
         .timeout(OVERLAY_COMMAND_BOUND)
         .output()
         .expect("the path list must run");
-    let paths_out = String::from_utf8_lossy(&paths.stdout).into_owned();
+    let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
     // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
     // the overlay is the only path. On macOS the Local candidate can
     // win, so the case asserts the overlay row alone.
