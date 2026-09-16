@@ -4,10 +4,82 @@ pub mod headscale;
 pub mod link;
 
 use assert_cmd::Command;
+use data_encoding::{BASE32_NOPAD, BASE64};
+use sha2::{Digest, Sha256};
 use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
 use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+
+/// The one marker that a seeded record carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SeededMarker {
+    /// This Point controls the peer.
+    ControlLink,
+    /// The peer controls this Point.
+    ControlGrant,
+}
+
+/// Build a trust file with one record of the peer and one marker.
+///
+/// The record carries the key of the peer, the Device ID that the key
+/// derives, and the named marker alone. The file keeps the mode of the
+/// store, so the service reads it. The call returns the Device ID of
+/// the peer.
+#[allow(dead_code)]
+pub fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMarker) -> String {
+    let identity = std::fs::read_to_string(peer_data_dir.join("identity").join("identity.toml"))
+        .expect("the identity file of the peer must exist");
+    let table: toml::Table = identity
+        .parse()
+        .expect("the identity file of the peer must be valid TOML");
+    let peer_key = table["public_key_spki"]
+        .as_str()
+        .expect("the identity file must hold the public key")
+        .to_string();
+    let spki = BASE64
+        .decode(peer_key.as_bytes())
+        .expect("the public key must be base64");
+    let peer_id = BASE32_NOPAD
+        .encode(&Sha256::digest(&spki))
+        .to_ascii_lowercase();
+
+    let mut record = serde_json::json!({
+        "device_id": peer_id,
+        "public_key_spki": peer_key,
+        "display_name": "peer",
+        "linked_at": 1_789_000_000u64,
+        "last_seen": 1_789_000_000u64,
+    });
+    match marker {
+        SeededMarker::ControlLink => {
+            record["control_link"] = serde_json::json!({ "since": 1_789_000_000u64 });
+        }
+        SeededMarker::ControlGrant => {
+            record["control_grant"] = serde_json::json!({
+                "controller_id": peer_id,
+                "granted_at": 1_789_000_000u64,
+                "capabilities": [],
+            });
+        }
+    }
+    let file = serde_json::json!({ "schema_version": 3, "peers": [record] });
+    let path = data_dir.join("trust.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&file).expect("the record must serialize"),
+    )
+    .expect("the trust file must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the trust file must exist")
+        .permissions();
+    mode.set_mode(0o600);
+    std::fs::set_permissions(&path, mode).expect("the trust file must hold the store mode");
+    peer_id
+}
 
 /// Build an `lptr` command with LPTR_DATA_DIR set to the given temp directory.
 #[allow(dead_code)]

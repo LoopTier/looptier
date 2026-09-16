@@ -1,9 +1,11 @@
 //! A driver for the two-service link flow over the command line.
 //!
-//! One side runs `lptr control request`. The other side runs `lptr access
-//! requests` and then `lptr grant allow`. The driver reads the symbols of
-//! the requester and the three cards of the target. It picks one card and
-//! returns the output of every command.
+//! One side runs the dialer command: `lptr control request` asks for
+//! control of the peer, and `lptr grant add` offers control of the
+//! dialer. The other side runs `lptr grant requests` and then `lptr
+//! grant allow`. The driver reads the symbols of the dialer and the
+//! three cards of the peer. It picks one card and returns the output of
+//! every command.
 //!
 //! The driver starts no service. The caller starts both services and gives
 //! the driver their data directories.
@@ -116,13 +118,13 @@ impl CommandEnd {
 /// The result of one driven link.
 #[allow(dead_code)]
 pub struct LinkRun {
-    /// The end of `lptr control request` on the requester.
+    /// The end of the dialer command.
     pub request: CommandEnd,
     /// The end of `lptr grant allow` on the target.
     pub allow: CommandEnd,
-    /// The symbol line that the requester showed.
+    /// The symbol line that the dialer showed.
     pub triple: String,
-    /// The peer line that the requester showed before its symbols.
+    /// The peer line that the dialer showed before its symbols.
     ///
     /// An overlay link learns the peer identity from the key of the
     /// handshake, and the command names it here. A local link already
@@ -148,6 +150,16 @@ pub struct LinkRun {
     pub request_polls: Vec<(String, Vec<u8>)>,
 }
 
+/// Which command the dialer runs.
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub enum DialerCommand {
+    /// `control request`: the dialer asks for control of the peer.
+    ControlRequest,
+    /// `grant add`: the dialer offers control of itself.
+    GrantAdd,
+}
+
 /// Drive one link from the requester to the target.
 ///
 /// `peer` names the target for `control request`. `network` holds the profile
@@ -161,13 +173,42 @@ pub fn drive_link(
     network: Option<&str>,
     pick: Pick,
 ) -> LinkRun {
-    let mut request = spawn_control_request(requester, peer, network);
+    drive_flow(
+        requester,
+        target,
+        peer,
+        network,
+        pick,
+        DialerCommand::ControlRequest,
+    )
+}
+
+/// Drive one `grant add` from the dialer to the peer.
+///
+/// The dialer offers control of itself. The person at the peer reads the
+/// offer in the request list and picks a card.
+#[allow(dead_code)]
+pub fn drive_grant_add(dialer: &Path, peer_dir: &Path, peer: &str, pick: Pick) -> LinkRun {
+    drive_flow(dialer, peer_dir, peer, None, pick, DialerCommand::GrantAdd)
+}
+
+/// Drive one flow of either dialer command.
+#[allow(dead_code)]
+fn drive_flow(
+    requester: &Path,
+    target: &Path,
+    peer: &str,
+    network: Option<&str>,
+    pick: Pick,
+    command: DialerCommand,
+) -> LinkRun {
+    let mut request = spawn_dialer(requester, peer, network, command);
     let poll = wait_for_request(target, REQUEST_BUDGET);
     let (request_id, requests_view) = match poll.found {
         Some(found) => found,
         None => panic!(
             "the target must show the inbound request inside {REQUEST_BUDGET:?}; \
-             control request stdout={:?} stderr={:?}",
+             the dialer wrote stdout={:?} stderr={:?}",
             request.stdout_snapshot(),
             request.stderr_snapshot()
         ),
@@ -184,7 +225,7 @@ pub fn drive_link(
     let (peer_line, triple) = read_triple(&request, TRIPLE_BUDGET);
     assert!(
         !triple.is_empty(),
-        "the requester must show its symbols; stdout={:?} stderr={:?}",
+        "the dialer must show its symbols; stdout={:?} stderr={:?}",
         request.stdout_snapshot(),
         request.stderr_snapshot()
     );
@@ -197,7 +238,7 @@ pub fn drive_link(
         .map(|index| index + 1)
         .unwrap_or_else(|| {
             panic!(
-                "one card must carry the requester symbols; symbols=[{body}] cards={:?}",
+                "one card must carry the dialer symbols; symbols=[{body}] cards={:?}",
                 cards.iter().map(|c| emoji_body(c)).collect::<Vec<_>>()
             )
         });
@@ -209,7 +250,7 @@ pub fn drive_link(
     }
 
     // Each outcome carries its own bound. A pick ends both commands at
-    // once. Without a pick the requester waits out the window of the
+    // once. Without a pick the dialer waits out the window of the
     // target. The target command then stays in its read of the standard
     // input, so the driver ends it.
     let (request_bound, allow_bound) = match pick {
@@ -461,20 +502,28 @@ impl Drop for RunningCommand {
 // The steps of the flow
 // ---------------------------------------------------------------------------
 
-/// Start `lptr control request` on the requester.
-fn spawn_control_request(data_dir: &Path, peer: &str, network: Option<&str>) -> RunningCommand {
-    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
-    command.env("LPTR_DATA_DIR", data_dir).env("LC_ALL", "C");
-    match network {
-        Some(name) => command.args(["control", "request", "--network", name, peer]),
-        None => command.args(["control", "request", peer]),
+/// Start the dialer command of the flow.
+fn spawn_dialer(
+    data_dir: &Path,
+    peer: &str,
+    network: Option<&str>,
+    command: DialerCommand,
+) -> RunningCommand {
+    let mut process = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    process.env("LPTR_DATA_DIR", data_dir).env("LC_ALL", "C");
+    match (command, network) {
+        (DialerCommand::ControlRequest, Some(name)) => {
+            process.args(["control", "request", "--network", name, peer])
+        }
+        (DialerCommand::ControlRequest, None) => process.args(["control", "request", peer]),
+        (DialerCommand::GrantAdd, _) => process.args(["grant", "add", peer]),
     };
-    let child = command
+    let child = process
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("control request must start");
+        .expect("the dialer command must start");
     RunningCommand::new(child)
 }
 

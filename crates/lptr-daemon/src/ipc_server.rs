@@ -1173,23 +1173,31 @@ async fn handle_control_request_flow(
     Ok(())
 }
 
+/// Build the error of a deny that names a link of the peer.
+///
+/// The claim comes from the peer, and this Point holds no marker of the
+/// flow. The line names the peer and the repair, and the command exits
+/// with the error code.
+fn peer_link_exists_error(peer_short_id: &str) -> IpcError {
+    let mut args = BTreeMap::new();
+    args.insert("peer".to_string(), peer_short_id.to_string());
+    IpcError::with_args(ERR_PEER_LINK_EXISTS, "error-peer-link-exists", args)
+}
+
 /// Send the final reply of an outbound link flow.
 ///
-/// A deny that names the existing link is no failure of the flow. The
-/// reply then carries the link error, and the command stops with the
-/// zero exit code. Every other end of the flow keeps its own state.
-///
-/// The reason of that deny is a claim of the peer. This Point cannot
-/// check it. Its own record holds no marker of the flow, because the
-/// local stop answers first. The message key therefore names the peer
-/// as the source. It is not the line of the local stop.
+/// The reason of a deny is a claim of the peer. This Point cannot check
+/// it. Its own record holds no marker of the flow, because the local
+/// stop answers first. The reply therefore carries a code of its own,
+/// the line names the peer, and the command reports a failure. The
+/// repair runs at the peer.
 async fn send_control_request_final(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     result: &lptr_trust::wire::InitiatorResult,
     peer_short_id: String,
 ) -> Result<(), CodecError> {
     if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
-        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
+        let reply = ServerMsg::err(peer_link_exists_error(&peer_short_id));
         return timed_write_msg(writer, &reply).await;
     }
     let pr = ControlRequestResult {
@@ -1626,7 +1634,7 @@ fn grant_add_outcome(
     peer_short_id: String,
 ) -> crate::GrantAddOutcome {
     if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
-        return Err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
+        return Err(peer_link_exists_error(&peer_short_id));
     }
     let state = if result.linked {
         "granted"

@@ -328,7 +328,16 @@ pub const ERR_PREFIX_NOT_BASE32: &str = "prefix_not_base32";
 /// Error code: a link request is already pending.
 pub const ERR_ALREADY_PENDING: &str = "already_pending";
 /// Error code: the target Point is already linked.
+///
+/// The local record of this Point holds the marker that the flow would
+/// write. The command reports the link and stops with the zero exit
+/// code.
 pub const ERR_LINK_EXISTS: &str = "link_exists";
+/// Error code: the peer reports a link that this Point does not hold.
+///
+/// The claim comes from the peer, and this Point cannot check it. The
+/// command therefore reports a failure. The repair runs at the peer.
+pub const ERR_PEER_LINK_EXISTS: &str = "peer_link_exists";
 /// Error code: a cooldown is active after failed verifications.
 pub const ERR_COOLDOWN_ACTIVE: &str = "cooldown_active";
 /// Error code: the link request ID was not found.
@@ -1245,6 +1254,7 @@ mod tests {
         let codes = [
             ERR_NO_LINK,
             ERR_LINK_EXISTS,
+            ERR_PEER_LINK_EXISTS,
             ERR_NO_GRANT,
             ERR_NO_PROVIDER,
             ERR_PREFIX_EMPTY,

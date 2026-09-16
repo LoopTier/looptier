@@ -416,9 +416,9 @@ struct LiveSession {
 
 /// Open one linked Session between two Services.
 ///
-/// Both ends admit the Session through the production lifecycle, so the
-/// gate of the listener decides every stream that the dialer opens. The
-/// answers of the listener pass a relay. A case that sets the cut flag
+/// Both ends admit the Session through the production lifecycle. The
+/// gate of the listener therefore decides every stream of the dialer.
+/// The answers of the listener pass a relay. A case that sets the cut flag
 /// loses the next answer, and the connection then ends.
 async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSession {
     let (dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
@@ -802,13 +802,13 @@ impl IpcClient {
 /// Two `grant add` commands for one Point share one flow.
 ///
 /// The second command arrives while the first runs. The Service keeps
-/// one flow per Point, so one dial reaches the peer, one request appears
-/// there, and one record comes out. Both commands report the same
-/// answer.
+/// one flow per Point. One dial therefore reaches the peer, one request
+/// appears there, and one record comes out. Both commands report the
+/// same answer.
 ///
 /// Falsification: give every command an owner in `grant_add_entry`. The
 /// second command then starts its own flow. The manager of the dialer
-/// holds one outbound slot, so that flow answers with the pending error
+/// holds one outbound slot. That flow answers with the pending error,
 /// and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_grant_add_share_one_flow() {

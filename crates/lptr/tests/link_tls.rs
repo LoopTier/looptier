@@ -21,11 +21,10 @@ mod common;
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_tailnet};
 use common::link::{Pick, drive_link, emoji_body, self_device_id};
-use common::{ServiceProcess, lptr_cmd};
+use common::{SeededMarker, ServiceProcess, lptr_cmd, write_seeded_record};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_trust::link::LinkKind;
 use sha2::{Digest, Sha256};
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -521,72 +520,6 @@ fn overlay_link_learn() {
 // The stop per direction and the kind column
 // ---------------------------------------------------------------------------
 
-/// The one marker that a seeded record carries.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SeededMarker {
-    /// This Point controls the peer.
-    ControlLink,
-    /// The peer controls this Point.
-    ControlGrant,
-}
-
-/// Build a trust file with one record of the peer and one marker.
-///
-/// The record carries the key of the peer, the Device ID that the key
-/// derives, and the named marker alone. The file keeps the mode of the
-/// store, so the service reads it. The call returns the Device ID of
-/// the peer.
-fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMarker) -> String {
-    let identity = std::fs::read_to_string(peer_data_dir.join("identity").join("identity.toml"))
-        .expect("the identity file of the peer must exist");
-    let table: toml::Table = identity
-        .parse()
-        .expect("the identity file of the peer must be valid TOML");
-    let peer_key = table["public_key_spki"]
-        .as_str()
-        .expect("the identity file must hold the public key")
-        .to_string();
-    let spki = BASE64
-        .decode(peer_key.as_bytes())
-        .expect("the public key must be base64");
-    let peer_id = BASE32_NOPAD
-        .encode(&Sha256::digest(&spki))
-        .to_ascii_lowercase();
-
-    let mut record = serde_json::json!({
-        "device_id": peer_id,
-        "public_key_spki": peer_key,
-        "display_name": "peer",
-        "linked_at": 1_789_000_000u64,
-        "last_seen": 1_789_000_000u64,
-    });
-    match marker {
-        SeededMarker::ControlLink => {
-            record["control_link"] = serde_json::json!({ "since": 1_789_000_000u64 });
-        }
-        SeededMarker::ControlGrant => {
-            record["control_grant"] = serde_json::json!({
-                "controller_id": peer_id,
-                "granted_at": 1_789_000_000u64,
-                "capabilities": [],
-            });
-        }
-    }
-    let file = serde_json::json!({ "schema_version": 3, "peers": [record] });
-    let path = data_dir.join("trust.json");
-    std::fs::write(
-        &path,
-        serde_json::to_string(&file).expect("the record must serialize"),
-    )
-    .expect("the trust file must be written");
-    let mut mode = std::fs::metadata(&path)
-        .expect("the trust file must exist")
-        .permissions();
-    mode.set_mode(0o600);
-    std::fs::set_permissions(&path, mode).expect("the trust file must hold the store mode");
-    peer_id
-}
-
 /// A control request to a Point that this Point controls stops locally.
 ///
 /// The record of the target holds the control-link marker only. The
@@ -717,23 +650,20 @@ fn is_request_row(line: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// A deny of the target that names the existing link exits with zero.
+/// A deny of the target that names the existing link exits with one.
 ///
 /// The record of the target already holds the grant of the requester,
 /// and the requester holds no record. The target therefore denies the
-/// request with the link reason. The requester names the peer as the
-/// source of that report and exits with zero. The line of the local
-/// stop stays out of the output, because this Point holds no record.
-/// Neither trust file changes.
+/// request with the link reason. The requester cannot check that claim,
+/// so it names the peer, names the repair, and exits with one. The line
+/// of the local stop stays out of the output. Neither trust file
+/// changes.
 ///
-/// Falsification: drop the reason mapping in
-/// `send_control_request_final`. The command then reports a failed
-/// request and exits with one, so the case goes RED. A second
-/// falsification: give the reply the key of the local stop. The line
-/// assertion then goes RED.
+/// Falsification: give the reply the code and the key of the local
+/// stop. The command then exits with zero and the case goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn lan_remote_deny_link_exists_exits_zero() {
+fn lan_remote_deny_link_exists_exits_one() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
 
@@ -767,12 +697,16 @@ fn lan_remote_deny_link_exists_exits_zero() {
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(
         output.status.code(),
-        Some(0),
-        "the deny of the existing link must exit with zero: {stdout} {stderr}"
+        Some(1),
+        "the deny of the existing link must exit with one: {stdout} {stderr}"
     );
     assert!(
-        stdout.contains("the peer reports an existing link"),
-        "the command must name the peer as the source: {stdout} {stderr}"
+        stderr.contains("reports an existing link"),
+        "the command must name the report of the peer: {stdout} {stderr}"
+    );
+    assert!(
+        stderr.contains("grant revoke"),
+        "the command must name the repair at the peer: {stderr}"
     );
     assert!(
         !stdout.contains("a link with the target exists"),
