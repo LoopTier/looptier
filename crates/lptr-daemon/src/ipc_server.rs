@@ -905,34 +905,7 @@ async fn handle_control_request_flow(
         // learned from the overlay handshake.
         match initiator_result {
             Ok(result) => {
-                let pr = ControlRequestResult {
-                    id: result.request_id.clone(),
-                    peer_short_id: target_id.short(),
-                    linked: result.linked,
-                    state: if result.linked {
-                        "linked".to_string()
-                    } else if result.cancelled {
-                        "cancelled".to_string()
-                    } else {
-                        "failed".to_string()
-                    },
-                };
-                match encode_body(&pr) {
-                    Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await?,
-                    Err(e) => {
-                        let mut args = BTreeMap::new();
-                        args.insert("detail".to_string(), e.to_string());
-                        timed_write_msg(
-                            writer,
-                            &ServerMsg::err(IpcError::with_args(
-                                "internal_error",
-                                "error-internal",
-                                args,
-                            )),
-                        )
-                        .await?;
-                    }
-                }
+                send_control_request_final(writer, &result, target_id.short()).await?;
             }
             Err(e) => {
                 let reply = ServerMsg::err(crate::trust_error_to_ipc(e));
@@ -1211,34 +1184,7 @@ async fn handle_control_request_flow(
     // Send the final result.
     match initiator_result {
         Ok(result) => {
-            let pr = ControlRequestResult {
-                id: result.request_id.clone(),
-                peer_short_id: target_id.short(),
-                linked: result.linked,
-                state: if result.linked {
-                    "linked".to_string()
-                } else if result.cancelled {
-                    "cancelled".to_string()
-                } else {
-                    "failed".to_string()
-                },
-            };
-            match encode_body(&pr) {
-                Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await?,
-                Err(e) => {
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    timed_write_msg(
-                        writer,
-                        &ServerMsg::err(IpcError::with_args(
-                            "internal_error",
-                            "error-internal",
-                            args,
-                        )),
-                    )
-                    .await?;
-                }
-            }
+            send_control_request_final(writer, &result, target_id.short()).await?;
         }
         Err(e) => {
             let reply = ServerMsg::err(crate::trust_error_to_ipc(e));
@@ -1247,6 +1193,52 @@ async fn handle_control_request_flow(
     }
 
     Ok(())
+}
+
+/// Send the final reply of an outbound link flow.
+///
+/// A deny that names the existing link is no failure of the flow. The
+/// reply then carries the link error, and the command reports the link
+/// and stops with the zero exit code. The local stop of the same rule
+/// answers with that error too. Every other end of the flow keeps its
+/// own state.
+async fn send_control_request_final(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    result: &lptr_trust::wire::InitiatorResult,
+    peer_short_id: String,
+) -> Result<(), CodecError> {
+    if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
+        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "error-link-exists"));
+        return timed_write_msg(writer, &reply).await;
+    }
+    let pr = ControlRequestResult {
+        id: result.request_id.clone(),
+        peer_short_id,
+        linked: result.linked,
+        state: if result.linked {
+            "linked".to_string()
+        } else if result.cancelled {
+            "cancelled".to_string()
+        } else {
+            "failed".to_string()
+        },
+    };
+    match encode_body(&pr) {
+        Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            timed_write_msg(
+                writer,
+                &ServerMsg::err(IpcError::with_args(
+                    "internal_error",
+                    "error-internal",
+                    args,
+                )),
+            )
+            .await
+        }
+    }
 }
 
 #[cfg(test)]

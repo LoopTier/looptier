@@ -520,12 +520,22 @@ fn overlay_link_learn() {
 // The stop per direction and the kind column
 // ---------------------------------------------------------------------------
 
-/// Build a trust file that says this Point controls the peer.
+/// The one marker that a seeded record carries.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SeededMarker {
+    /// This Point controls the peer.
+    ControlLink,
+    /// The peer controls this Point.
+    ControlGrant,
+}
+
+/// Build a trust file with one record of the peer and one marker.
 ///
 /// The record carries the key of the peer, the Device ID that the key
-/// derives, and the control-link marker alone. The file keeps the mode
-/// of the store, so the service reads it.
-fn write_controlled_record(data_dir: &Path, peer_data_dir: &Path) -> String {
+/// derives, and the named marker alone. The file keeps the mode of the
+/// store, so the service reads it. The call returns the Device ID of
+/// the peer.
+fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMarker) -> String {
     let identity = std::fs::read_to_string(peer_data_dir.join("identity").join("identity.toml"))
         .expect("the identity file of the peer must exist");
     let table: toml::Table = identity
@@ -542,17 +552,26 @@ fn write_controlled_record(data_dir: &Path, peer_data_dir: &Path) -> String {
         .encode(&Sha256::digest(&spki))
         .to_ascii_lowercase();
 
-    let file = serde_json::json!({
-        "schema_version": 3,
-        "peers": [{
-            "device_id": peer_id,
-            "public_key_spki": peer_key,
-            "display_name": "peer",
-            "linked_at": 1_789_000_000u64,
-            "last_seen": 1_789_000_000u64,
-            "control_link": { "since": 1_789_000_000u64 },
-        }],
+    let mut record = serde_json::json!({
+        "device_id": peer_id,
+        "public_key_spki": peer_key,
+        "display_name": "peer",
+        "linked_at": 1_789_000_000u64,
+        "last_seen": 1_789_000_000u64,
     });
+    match marker {
+        SeededMarker::ControlLink => {
+            record["control_link"] = serde_json::json!({ "since": 1_789_000_000u64 });
+        }
+        SeededMarker::ControlGrant => {
+            record["control_grant"] = serde_json::json!({
+                "controller_id": peer_id,
+                "granted_at": 1_789_000_000u64,
+                "capabilities": [],
+            });
+        }
+    }
+    let file = serde_json::json!({ "schema_version": 3, "peers": [record] });
     let path = data_dir.join("trust.json");
     std::fs::write(
         &path,
@@ -591,7 +610,7 @@ fn control_request_to_controlled_point_exits_zero() {
     {
         let _first_run = ServiceProcess::start(tmp_a.path());
     }
-    let peer_id = write_controlled_record(tmp_a.path(), tmp_peer.path());
+    let peer_id = write_seeded_record(tmp_a.path(), tmp_peer.path(), SeededMarker::ControlLink);
     let _service_a = ServiceProcess::start(tmp_a.path());
 
     let output = lptr_cmd(tmp_a.path())
@@ -662,5 +681,79 @@ fn grant_requests_show_the_control_kind() {
     assert!(
         row[kind_column..].starts_with("control"),
         "the KIND column of the row must read control: {view}"
+    );
+}
+
+/// A deny of the target that names the existing link exits with zero.
+///
+/// The record of the target already holds the grant of the requester,
+/// and the requester holds no record. The target therefore denies the
+/// request with the link reason. The requester reports the existing
+/// link and exits with zero. Neither trust file changes.
+///
+/// Falsification: drop the reason mapping in
+/// `send_control_request_final`. The command then reports a failed
+/// request and exits with one, so the case goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_remote_deny_link_exists_exits_zero() {
+    let tmp_a = TempDir::new().expect("the data directory must exist");
+    let tmp_b = TempDir::new().expect("the data directory must exist");
+
+    // One short run of each service writes its identity file. The
+    // service creates no identity while a trust file exists, so the
+    // record goes in after these two runs.
+    {
+        let _first_a = ServiceProcess::start(tmp_a.path());
+    }
+    {
+        let _first_b = ServiceProcess::start(tmp_b.path());
+    }
+    let id_a = write_seeded_record(tmp_b.path(), tmp_a.path(), SeededMarker::ControlGrant);
+    assert_eq!(
+        linked_count(tmp_b.path()),
+        1,
+        "the target must hold one record"
+    );
+
+    let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
+    let id_b = self_device_id(tmp_b.path());
+
+    let output = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["control", "request", &id_b[..8]])
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the request must run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the deny of the existing link must exit with zero: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains("a link with the target exists"),
+        "the command must report the existing link: {stdout} {stderr}"
+    );
+    assert_eq!(
+        linked_count(tmp_a.path()),
+        0,
+        "the requester must write no record"
+    );
+    let target = trust_file(tmp_b.path()).expect("the target must keep its trust file");
+    let peers = target["peers"]
+        .as_array()
+        .expect("the trust file must hold a peer list");
+    assert_eq!(peers.len(), 1, "the target must keep one record");
+    assert_eq!(
+        peers[0]["device_id"], id_a,
+        "the record of the target must stay with the requester"
+    );
+    assert!(
+        peers[0]["control_link"].is_null(),
+        "the deny must write no control-link marker: {}",
+        peers[0]
     );
 }
