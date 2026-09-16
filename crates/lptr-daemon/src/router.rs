@@ -1581,6 +1581,93 @@ async fn handle_network_peers(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
+/// Where the local network reports one Point.
+pub struct LocalAddress {
+    /// The addresses of the entry, in the dial order.
+    pub addrs: Vec<std::net::IpAddr>,
+    /// The service port of the entry.
+    pub port: u16,
+}
+
+/// One target of `grant add` on the local network.
+///
+/// The Device ID comes from the local state of this Point. The address
+/// comes from the discovery entry, and it is absent when only a trust
+/// record knows the Point.
+pub struct GrantTarget {
+    /// The Device ID of the Point that gains control.
+    pub device_id: DeviceId,
+    /// The address of the discovery entry, when the network reports one.
+    pub discovered: Option<LocalAddress>,
+}
+
+/// Resolve the point argument of `grant add` on the local network.
+///
+/// The candidate set is the discovery cache and the trust records
+/// together. A Point that this Service already knows therefore needs no
+/// advertisement, and a new Point needs no record. The prefix rules and
+/// the errors are those of the other point commands: the argument
+/// checks first, then one match of the prefix.
+///
+/// An argument that matches no candidate, or more than one, gives the
+/// target-not-found error. That is the answer of the link request for
+/// the same argument.
+pub fn resolve_grant_target(daemon: &Daemon, point: &str) -> Result<GrantTarget, IpcError> {
+    if let Some(error) = validate_point_prefix(point) {
+        return Err(error);
+    }
+
+    // The discovery entries come first, so the address of a visible
+    // Point reaches the dial.
+    let mut candidates: Vec<GrantTarget> = Vec::new();
+    if let Ok(cache) = daemon.discovery_cache().lock() {
+        for entry in cache.all() {
+            if !entry.target_capable {
+                continue;
+            }
+            candidates.push(GrantTarget {
+                device_id: entry.device_id.clone(),
+                discovered: Some(LocalAddress {
+                    addrs: lptr_transport::local::order_addresses(&entry.addrs),
+                    port: entry.port,
+                }),
+            });
+        }
+    }
+    if let Ok(store) = daemon.trust_store().lock() {
+        for record in store.peers() {
+            if candidates
+                .iter()
+                .any(|target| target.device_id == record.device_id)
+            {
+                continue;
+            }
+            candidates.push(GrantTarget {
+                device_id: record.device_id.clone(),
+                discovered: None,
+            });
+        }
+    }
+
+    let ids: Vec<DeviceId> = candidates
+        .iter()
+        .map(|target| target.device_id.clone())
+        .collect();
+    let index = match DeviceId::resolve_prefix(point, &ids) {
+        Ok(index) => index,
+        Err(_) => {
+            let mut args = BTreeMap::new();
+            args.insert("prefix".to_string(), point.to_string());
+            return Err(IpcError::with_args(
+                ERR_TARGET_NOT_FOUND,
+                "error-target-not-found",
+                args,
+            ));
+        }
+    };
+    Ok(candidates.swap_remove(index))
+}
+
 /// Validate a point prefix argument and return an IPC error on failure.
 fn validate_point_prefix(prefix: &str) -> Option<IpcError> {
     if prefix.is_empty() {
@@ -1698,6 +1785,135 @@ mod tests {
         assert_eq!(
             join_failure_detail(String::new(), Some(secret)),
             "the stack failed to start"
+        );
+    }
+
+    /// Start a Service in a fresh data directory.
+    fn test_daemon() -> (crate::Daemon, tempfile::TempDir) {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            crate::Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
+        (daemon, tmp)
+    }
+
+    /// Put one Point in the discovery cache of a Service.
+    fn cache_point(daemon: &crate::Daemon, id: &DeviceId, port: u16) {
+        let mut cache = daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache lock must hold");
+        cache.insert(lptr_transport::DiscoveredPoint {
+            device_id: id.clone(),
+            addrs: vec!["192.0.2.7".parse().expect("the address must parse")],
+            port,
+            target_capable: true,
+            seen_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Put one record with the control-link marker in the trust store.
+    fn record_point(daemon: &crate::Daemon, key: &lptr_identity::SpkiDer) {
+        let mut store = daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold");
+        store
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: DeviceId::from_spki(key.as_bytes()),
+                public_key_spki: key.clone(),
+                display_name: "recorded".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+    }
+
+    /// Return the error code of a resolution failure.
+    fn resolution_code(daemon: &crate::Daemon, point: &str) -> String {
+        match resolve_grant_target(daemon, point) {
+            Ok(target) => panic!("the resolution must fail: {}", target.device_id.short()),
+            Err(error) => error.code,
+        }
+    }
+
+    /// The target of `grant add` comes from the cache and the records.
+    ///
+    /// A Point that only the local network reports resolves, and it
+    /// carries its address pair. A Point that only a record holds
+    /// resolves without one.
+    ///
+    /// Falsification: drop the trust records from the candidate list in
+    /// `resolve_grant_target`. The second resolution then fails and the
+    /// case goes RED.
+    #[test]
+    fn the_grant_target_reads_the_cache_and_the_records() {
+        let (daemon, _tmp) = test_daemon();
+        let seen_key = lptr_identity::SpkiDer::from(vec![11u8; 91]);
+        let seen = DeviceId::from_spki(seen_key.as_bytes());
+        cache_point(&daemon, &seen, 47_100);
+        let recorded_key = lptr_identity::SpkiDer::from(vec![12u8; 91]);
+        record_point(&daemon, &recorded_key);
+        let recorded = DeviceId::from_spki(recorded_key.as_bytes());
+
+        let target = resolve_grant_target(&daemon, &seen.full()[..8])
+            .expect("the visible Point must resolve");
+        assert_eq!(target.device_id, seen, "the cache entry must resolve");
+        let local = target
+            .discovered
+            .expect("a visible Point must carry its address");
+        assert_eq!(local.port, 47_100, "the port must come from the entry");
+        assert_eq!(
+            local.addrs.len(),
+            1,
+            "the address of the entry must be there"
+        );
+
+        let target = resolve_grant_target(&daemon, &recorded.full()[..8])
+            .expect("the recorded Point must resolve");
+        assert_eq!(target.device_id, recorded, "the record must resolve");
+        assert!(
+            target.discovered.is_none(),
+            "a Point outside the cache carries no address"
+        );
+    }
+
+    /// An argument that no source knows answers target not found.
+    ///
+    /// An argument that two candidates match answers the same error. An
+    /// argument that is too short answers the prefix error before any
+    /// candidate is read.
+    ///
+    /// Falsification: map every resolution failure to the prefix error.
+    /// The first assertion then goes RED.
+    #[test]
+    fn a_grant_target_outside_the_two_sources_is_not_found() {
+        let (daemon, _tmp) = test_daemon();
+        assert_eq!(
+            resolution_code(&daemon, "zzzz"),
+            ERR_TARGET_NOT_FOUND,
+            "an unknown argument must answer target not found"
+        );
+        assert_eq!(
+            resolution_code(&daemon, "zz"),
+            ERR_PREFIX_TOO_SHORT,
+            "a short argument must answer the prefix error"
+        );
+
+        // Two Device IDs that share every character but the last one.
+        // The last character of a 52-character identifier carries one
+        // significant bit, so both forms decode.
+        let base = DeviceId::from_spki(&[13u8; 91]).full();
+        let head = &base[..base.len() - 1];
+        let first = DeviceId::parse(&format!("{head}a")).expect("the first ID must parse");
+        let second = DeviceId::parse(&format!("{head}q")).expect("the second ID must parse");
+        cache_point(&daemon, &first, 47_100);
+        cache_point(&daemon, &second, 47_101);
+        assert_eq!(
+            resolution_code(&daemon, &base[..8]),
+            ERR_TARGET_NOT_FOUND,
+            "an argument that two candidates match must answer target not found"
         );
     }
 

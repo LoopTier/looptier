@@ -509,6 +509,23 @@ pub struct ControlRequestParams {
     pub peer: Option<String>,
 }
 
+/// Parameters for the `grant_add` command.
+///
+/// `point` is a prefix or a full Device ID on the local network. On the
+/// overlay path it is the peer candidate, and `peer` holds the same
+/// text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantAddParams {
+    /// A prefix or full Device ID of the Point that gains control.
+    pub point: String,
+    /// The overlay network name (for an overlay peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<String>,
+    /// The overlay peer address or hostname (for an overlay peer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<String>,
+}
+
 /// Parameters for the `control_status` command.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ControlStatusParams {
@@ -976,6 +993,24 @@ pub struct GrantPickResult {
     /// cancelled the request). Absent in the normal path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+}
+
+/// The result of the `grant_add` command.
+///
+/// `state` holds one of:
+///
+/// * `exists`: the peer already holds a grant on this Point.
+/// * `granted`: the peer holds a grant on this Point from now on.
+/// * `denied`: the person at the peer denied the offer.
+/// * `expired`: a window of the ceremony ran out.
+/// * `failed`: the verification failed, or the peer refused the stream.
+/// * `cancelled`: an end cancelled the flow.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantAddResult {
+    /// The peer's short (12-character) Device ID.
+    pub peer_short_id: String,
+    /// The final state label.
+    pub state: String,
 }
 
 // ---------------------------------------------------------------------------
