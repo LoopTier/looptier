@@ -188,8 +188,14 @@ pub enum LinkMsg {
     #[serde(rename = "link_cancel")]
     LinkCancel {},
     /// The requester acknowledges a successful verification and has
-    /// written its own trust record. The target writes trust only
-    /// after receiving this message.
+    /// written its own trust record.
+    ///
+    /// The end that writes the grant writes last, so a lost message
+    /// never leaves a grant without the record of the other end. In a
+    /// control flow the target writes the grant, and it writes after
+    /// this message. In a grant flow the requester writes the grant:
+    /// the target writes its control-link marker before `verify_result`,
+    /// and this message reports the write of the requester.
     #[serde(rename = "link_ack")]
     LinkAck {},
 }

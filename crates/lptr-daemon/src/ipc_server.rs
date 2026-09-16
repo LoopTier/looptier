@@ -1619,10 +1619,11 @@ where
 
 /// Build the outcome of a first-contact `grant add` flow.
 ///
-/// A deny that names an existing link is no failure. The peer reports
-/// that it already holds the marker of the flow. The command then stops
-/// with the zero exit code. This Point cannot check that claim, so the
-/// message names the peer as its source.
+/// A deny that names an existing link is a claim of the peer. This
+/// Point cannot check it, and its own record holds no marker of the
+/// flow: the local stop answers first. The reply therefore carries a
+/// code of its own, the line names the peer, and the command reports a
+/// failure. The repair runs at the peer.
 ///
 /// The state of every other end comes from the result. `granted`
 /// follows the confirmation. `cancelled` follows a cancel. `denied`

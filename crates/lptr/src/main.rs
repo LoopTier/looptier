@@ -1032,8 +1032,9 @@ fn cmd_control_request_ipc(
 /// Point already controls the peer, the service needs no ceremony.
 ///
 /// An existing grant is no failure: the command reports it and exits
-/// with zero. A report of the peer that it already holds the link does
-/// the same.
+/// with zero. A report of the peer that it already holds the link is a
+/// claim that this Point cannot check. This Point holds no link, so
+/// that report is a failure and the command exits with one.
 fn cmd_grant_add(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
@@ -1098,8 +1099,10 @@ fn cmd_grant_add(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliE
                     error: Some(e),
                     ..
                 } => {
-                    // The peer reports that it already holds the link.
-                    // The stop is no failure, so the exit code is zero.
+                    // The record of this Point already holds the marker
+                    // of this flow. The stop is no failure, so the exit
+                    // code is zero. A claim of the peer carries its own
+                    // code, and the command reports it as a failure.
                     if e.code == lptr_ipc::ERR_LINK_EXISTS {
                         println!("{}", cat.render_ipc_error(&e));
                         return Ok(());
