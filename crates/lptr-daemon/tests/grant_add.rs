@@ -317,8 +317,9 @@ async fn first_contact_writes_peer_then_target() {
     assert!(dialer_end.linked, "the dialer must report the grant");
     assert!(peer_end.linked, "the peer must report the link");
 
-    // The order of the two writes: the record of the peer stands while
-    // the confirmation is still on the wire, and the grant does not.
+    // The order of the two writes. The record of the peer stands
+    // while the confirmation is still on the wire. The grant of the
+    // dialer does not.
     assert!(
         order.peer_holds_link,
         "the peer must write its marker before it confirms"
@@ -583,10 +584,10 @@ struct LiveSession {
 /// loses the next answer, and the connection then ends. A case that arms
 /// the watch reads the two stores while the next answer travels.
 ///
-/// The configuration of the listener sends no ticket and keeps no
-/// session, so the listener sends nothing of its own after the
-/// handshake. The first answer after the arm is therefore the answer of
-/// the gate.
+/// The configuration of the listener sends no ticket. It keeps no
+/// session. The listener therefore sends nothing of its own after the
+/// handshake. The first answer after the arm is the answer of the
+/// gate.
 async fn open_linked_session(dialer: &Service, listener: &Service) -> LiveSession {
     let (dialer_io, dialer_mid) = duplex(DUPLEX_SIZE);
     let (listener_mid, listener_io) = duplex(DUPLEX_SIZE);
@@ -710,8 +711,9 @@ async fn reverse_link_needs_no_action_at_peer() {
         "the command must answer inside the reply deadline of the client"
     );
 
-    // The order of the two writes: the marker of the peer stands while
-    // the answer is still on the wire, and the grant does not.
+    // The order of the two writes. The marker of the peer stands
+    // while the answer is still on the wire. The grant of the
+    // controller does not.
     let order = session
         .watch
         .seen()
@@ -1082,8 +1084,8 @@ impl IpcClient {
 ///
 /// Falsification: give every command an owner in `grant_add_entry`. The
 /// second command then starts a flow of its own. That flow dials a
-/// second time, so the dial count and the request peak both rise, and
-/// the case goes RED.
+/// second time. The dial count and the request peak both rise, and the
+/// case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_grant_add_share_one_flow() {
     let dialer = Service::software();

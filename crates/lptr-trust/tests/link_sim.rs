@@ -1354,8 +1354,8 @@ async fn external_decision_timeout() {
 /// The dialer offers control of itself. No person answers at the peer,
 /// so the pending window of the peer runs out. The deny of the peer
 /// carries the timeout reason, and the dialer reports the expiry. The
-/// command of the dialer has no status command, so the expiry must
-/// reach its client as the timeout error and not as a deny.
+/// command of the dialer has no status command. The expiry must
+/// therefore reach its client as the timeout error and not as a deny.
 ///
 /// Falsification: send `LinkDeny { reason: None }` at the end of the
 /// pending window in `run_responder` (map the expiry back to a deny).

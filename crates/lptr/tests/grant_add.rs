@@ -340,10 +340,10 @@ fn lan_grant_add_unknown_point_exits_one() {
 
 /// Write two records whose Device IDs share the first four characters.
 ///
-/// The two keys come from the generator of the identity crate, so each
-/// record holds the key that derives its Device ID. The call returns
-/// the shared prefix. The service reads that prefix as the name of two
-/// Points.
+/// The two keys come from the generator of the identity crate. Each
+/// record therefore holds the key that derives its Device ID. The call
+/// returns the shared prefix. The service reads that prefix as the name
+/// of two Points.
 fn write_two_records_with_one_prefix(data_dir: &Path) -> String {
     /// How many characters the two Device IDs share.
     const PREFIX_LEN: usize = 4;
@@ -505,11 +505,11 @@ fn lan_grant_add_reverse_link_completes() {
 /// The reverse path reports a grant that the peer took back.
 ///
 /// The controller holds its control-link marker for the peer. The peer
-/// took the grant of the controller back and keeps its own marker, so
-/// its record holds the key of the controller and no grant. The linked
-/// dial passes, and the gate of the peer refuses the grant stream. The
-/// command names the missing grant, exits with code 1, and writes
-/// nothing. The marker of the controller stays.
+/// took the grant of the controller back and keeps its own marker. Its
+/// record therefore holds the key of the controller and no grant. The
+/// linked dial passes, and the gate of the peer refuses the grant
+/// stream. The command names the missing grant, exits with code 1, and
+/// writes nothing. The marker of the controller stays.
 ///
 /// Falsification: drop the grant check of the reverse branch in
 /// `StreamGate::write_reverse_link`. The peer then admits the stream,
@@ -644,7 +644,7 @@ fn lan_grant_add_key_mismatch_refused_before_app_byte() {
 /// Falsification: give the verification wait of the dialer an hour in
 /// `lptr-trust/src/wire.rs`. The first round then runs past the bound
 /// of the driver and the case goes RED. Map the expired window of a
-/// grant flow back to the earlier error: the message assertion of the
+/// grant flow back to the earlier error. The message assertion of the
 /// first round then goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]

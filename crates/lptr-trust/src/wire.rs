@@ -190,12 +190,13 @@ pub enum LinkMsg {
     /// The requester acknowledges a successful verification and has
     /// written its own trust record.
     ///
-    /// The end that writes the grant writes last, so a lost message
+    /// The end that writes the grant writes last. A lost message then
     /// never leaves a grant without the record of the other end. In a
-    /// control flow the target writes the grant, and it writes after
-    /// this message. In a grant flow the requester writes the grant:
-    /// the target writes its control-link marker before `verify_result`,
-    /// and this message reports the write of the requester.
+    /// control flow the target writes the grant. It writes after this
+    /// message. In a grant flow the requester writes the grant. The
+    /// target then writes its control-link marker before
+    /// `verify_result`. This message reports the write of the
+    /// requester.
     #[serde(rename = "link_ack")]
     LinkAck {},
 }
@@ -209,10 +210,10 @@ pub const DENY_REASON_LINK_EXISTS: &str = "link_exists";
 /// The reason of a flow that ended at a window expiry.
 ///
 /// The responder sends it on `link_deny` when the pending window ran
-/// out, and on `verify_result` when the verification window ran out
-/// before a pick. The dialer of a grant flow maps it to
-/// [`TrustError::VerificationTimeout`], so the person reads the expiry
-/// and not a deny.
+/// out. It sends it on `verify_result` when the verification window
+/// ran out before a pick. The dialer of a grant flow maps it to
+/// [`TrustError::VerificationTimeout`]. The person then reads the
+/// expiry and not a deny.
 pub const REASON_TIMEOUT: &str = "timeout";
 
 impl LinkMsg {
@@ -245,10 +246,10 @@ fn is_read_timeout(error: &TrustError) -> bool {
 /// Return the error of a window expiry for a grant flow.
 ///
 /// `grant add` has no status command and no cancel command. Its client
-/// reads the end of the flow from the one reply, so an expiry must
-/// reach it as the verification-timeout error. A control flow keeps the
-/// result of the earlier feature: the request ends without a link, and
-/// the status command names the end.
+/// reads the end of the flow from the one reply. An expiry must
+/// therefore reach it as the verification-timeout error. A control flow
+/// keeps the result of the earlier feature. Its request ends without a
+/// link, and the status command names the end.
 fn grant_expiry(kind: LinkKind) -> Option<TrustError> {
     match kind {
         LinkKind::Grant => Some(TrustError::VerificationTimeout),
@@ -534,9 +535,8 @@ pub enum ResponderDecision {
 
 /// How the pending window of the responder ended.
 ///
-/// The responder keeps the two ends apart, because the deny of a
-/// person and the end of the window carry different reasons on the
-/// wire.
+/// The responder keeps the two ends apart. The deny of a person and
+/// the end of the window carry different reasons on the wire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingEnd {
     /// The person answered inside the window.
