@@ -188,7 +188,8 @@ const connIDBytes = 8
 //
 // A sequenced packet socket would carry each record whole. The
 // AF_LOCAL domain of darwin supports the stream type and the datagram
-// type alone, so the pair stays a stream socket on both platforms.
+// type alone. The pair therefore stays a stream socket on both
+// platforms.
 const frameTailBound = 2 * time.Second
 
 // errShortFrame names a record that never arrived in full.
@@ -197,9 +198,9 @@ var errShortFrame = errors.New("the record of the connection arrived in part")
 // sendFrame sends one whole record with its descriptor.
 //
 // The first call carries the rights of the descriptor. A stream
-// socket can take a part of the frame in that call, so the rest of
-// the frame follows in plain writes. The rights ride on the first
-// byte, and the later writes therefore carry no control message.
+// socket can take a part of the frame in that call. The rest of the
+// frame then follows in plain writes. The rights ride on the first
+// byte, so the later writes carry no control message.
 //
 // It returns nil when the whole frame reached the socket.
 func sendFrame(fd int, frame []byte, rights []byte) error {
@@ -759,7 +760,7 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	if err := readFrameTail(fd, wire[n:]); err != nil {
 		// The record has no name without its id, so the connection
 		// takes no host mapping. The close of the descriptor retires
-		// that connection: the Go end of its pair then reads the end
+		// that connection. The Go end of its pair then reads the end
 		// of its stream, and the cleanup of the record runs.
 		closeReceived(received)
 		l.logf("looptier.accept: short record: %v", err)

@@ -235,12 +235,12 @@ fn a_tracked_listener_delivers_one_descriptor() {
 
 /// A short record ends the accept with an error.
 ///
-/// The socket pair of a listener carries a stream, so one transfer
-/// can hold a part of a record. The overlay sends such a part with
-/// one descriptor. The accept call waits for the rest of the record,
+/// The two sockets of a listener carry a stream, so one transfer can
+/// hold a part of a record. The overlay sends such a part with one
+/// descriptor. The accept call waits for the rest of the record,
 /// finds nothing, and reports the error. It closes the descriptor
-/// that it received, so the far end of that socket reads the end of
-/// its stream and the connection retires.
+/// that it received. The far end of that socket then reads the end of
+/// its stream, and the connection retires.
 ///
 /// Falsification: drop the `readFrameTail` call of
 /// `TsnetAcceptTracked` in `go/looptier_listener.go` and give the
