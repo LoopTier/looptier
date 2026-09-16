@@ -1398,8 +1398,8 @@ async fn resolve_grant_overlay_route(
 /// How `grant add` reaches the peer.
 ///
 /// The local route holds the discovery entry of the Point. The overlay
-/// route holds the candidate of one profile, and the Device ID behind
-/// it when a hint or an open Session names one.
+/// route holds the candidate of one profile. It also holds the Device
+/// ID behind that candidate, when a local source names one.
 enum GrantRoute {
     /// A Point of the local network.
     Local(router::GrantTarget),
