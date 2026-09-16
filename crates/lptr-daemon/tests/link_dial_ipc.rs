@@ -10,10 +10,11 @@ use common::{Party, accept_as, accept_as_refusing_late, set_reset_on_close};
 use lptr_daemon::Daemon;
 use lptr_daemon::network::NetworkType;
 use lptr_ipc::{
-    CMD_CONTROL_REQUEST, ClientMsg, ControlRequestParams, PROTOCOL_VERSION, ServerMsg, encode_body,
-    read_msg, write_msg,
+    CMD_CONTROL_REQUEST, CMD_GRANT_ALLOW, ClientMsg, ControlRequestParams, ERR_WRONG_STATE,
+    IdParams, PROTOCOL_VERSION, ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_trust::link::{LinkKind, RequestState};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -280,5 +281,97 @@ fn a_target_mismatch_keeps_its_message_key() {
         reply,
         lptr_ipc::ERR_PEER_BINDING_MISMATCH,
         "error-peer-binding-mismatch",
+    );
+}
+
+/// An allow of a request of the grant kind answers the wrong state.
+///
+/// The answer of that kind belongs to a later story. The service keeps
+/// the request pending and writes nothing. The reply carries the
+/// wrong-state code and its message key.
+///
+/// Falsification: drop the kind check in `handle_grant_allow_flow`.
+/// The flow then waits for the cards of the wire responder, the reply
+/// carries another code, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grant_allow_of_the_grant_kind_answers_wrong_state() {
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start"));
+
+    // A pending inbound request of the grant kind. The peer key never
+    // dials: the state machine alone holds the request.
+    let peer_key = lptr_identity::SpkiDer::from(vec![99u8; 91]);
+    let peer_id = lptr_identity::DeviceId::from_spki(peer_key.as_bytes());
+    let outcome = lptr_secure::HandshakeOutcome::from_parts(
+        peer_key,
+        lptr_secure::SessionMode::LinkOnly,
+        Some([0u8; 32]),
+    );
+    let request_id = {
+        let mut mgr = daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold");
+        mgr.create_inbound(&peer_id, outcome, "the offering peer", LinkKind::Grant)
+            .expect("the manager must take the request")
+    };
+
+    let my_uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&daemon), my_uid);
+    let sock_path = tmp.path().join("allow.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).expect("the socket must bind");
+    let mut client = tokio::net::UnixStream::connect(&sock_path)
+        .await
+        .expect("the client must connect");
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+
+    let params = encode_body(&IdParams {
+        id: request_id.clone(),
+    })
+    .expect("the params must encode");
+    write_msg(
+        &mut client,
+        &ClientMsg::Request {
+            v: PROTOCOL_VERSION,
+            cmd: CMD_GRANT_ALLOW.to_string(),
+            params,
+        },
+    )
+    .await
+    .expect("the request must go out");
+
+    let reply: ServerMsg = tokio::time::timeout(Duration::from_secs(10), read_msg(&mut client))
+        .await
+        .expect("the reply must arrive in time")
+        .expect("the reply must decode");
+    assert_error(reply, ERR_WRONG_STATE, "error-wrong-state");
+
+    // The request stays pending, and the store holds no record.
+    {
+        let mgr = daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold");
+        let pending = mgr.inbound_requests();
+        assert_eq!(pending.len(), 1, "the request must stay in the list");
+        assert_eq!(
+            pending[0].id_hex(),
+            request_id,
+            "the request must keep its identifier"
+        );
+        assert_eq!(
+            pending[0].state,
+            RequestState::Pending,
+            "the request must stay pending"
+        );
+    }
+    assert!(
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .is_empty(),
+        "the answer must write no record"
     );
 }
