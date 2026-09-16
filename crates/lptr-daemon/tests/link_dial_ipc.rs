@@ -291,7 +291,7 @@ fn a_target_mismatch_keeps_its_message_key() {
 /// wrong-state code and its message key.
 ///
 /// Falsification: drop the kind check in `handle_grant_allow_flow`.
-/// The flow then waits for the cards of the wire responder, the reply
+/// The flow then waits for the cards of the wire responder. The reply
 /// carries another code, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grant_allow_of_the_grant_kind_answers_wrong_state() {

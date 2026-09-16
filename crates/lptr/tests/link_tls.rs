@@ -598,7 +598,7 @@ fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMark
 /// request_flow` and keep the error reply. The exit assertion then goes
 /// RED.
 #[test]
-fn control_request_to_controlled_point_exits_zero() {
+fn lan_control_request_to_controlled_point_exits_zero() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_peer = TempDir::new().expect("the data directory must exist");
 
@@ -647,7 +647,7 @@ fn control_request_to_controlled_point_exits_zero() {
 /// The row then reads the other kind and the case goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn grant_requests_show_the_control_kind() {
+fn lan_grant_requests_show_the_control_kind() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
     let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
