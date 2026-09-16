@@ -498,9 +498,59 @@ pub struct Daemon {
 /// the result of the command, or the error of the flow.
 pub type GrantAddOutcome = Result<lptr_ipc::GrantAddResult, IpcError>;
 
-/// The running `grant add` flows, keyed by the Device ID of the peer.
+/// What one `grant add` flow works on.
+///
+/// A flow that knows the Device ID of the peer takes that identity. A
+/// candidate of an overlay carries an address alone until the ceremony
+/// names the Point behind it. Such a flow takes the profile and the
+/// address instead, so two commands for one candidate still meet.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GrantAddKey {
+    /// A Point that this Point knows by its Device ID.
+    Point(DeviceId),
+    /// An overlay candidate without a Device ID.
+    Candidate {
+        /// The profile that holds the candidate.
+        profile_id: String,
+        /// The normalized address of the candidate.
+        address: String,
+    },
+}
+
+impl GrantAddKey {
+    /// Build the key of an overlay candidate without a Device ID.
+    ///
+    /// The address takes a normal form first. An address that parses
+    /// as an IP takes the text of that IP. Every other value takes its
+    /// trimmed lower-case text. Two spellings of one candidate then
+    /// give one key.
+    pub fn candidate(profile_id: &str, address: &str) -> Self {
+        let trimmed = address.trim();
+        let address = match trimmed.parse::<std::net::IpAddr>() {
+            Ok(ip) => ip.to_string(),
+            Err(_) => trimmed.to_ascii_lowercase(),
+        };
+        Self::Candidate {
+            profile_id: profile_id.to_string(),
+            address,
+        }
+    }
+
+    /// Return the short form of the peer, for a log line or a report.
+    fn short(&self) -> String {
+        match self {
+            Self::Point(peer) => peer.short(),
+            Self::Candidate {
+                profile_id,
+                address,
+            } => format!("{profile_id}/{address}"),
+        }
+    }
+}
+
+/// The running `grant add` flows, keyed by the work of each flow.
 type InFlightGrants =
-    Arc<Mutex<HashMap<DeviceId, tokio::sync::watch::Receiver<Option<GrantAddOutcome>>>>>;
+    Arc<Mutex<HashMap<GrantAddKey, tokio::sync::watch::Receiver<Option<GrantAddOutcome>>>>>;
 
 /// The place of one `grant add` command in the flow of its peer.
 pub enum GrantAddEntry {
@@ -516,8 +566,8 @@ pub enum GrantAddEntry {
 /// same peer. The drop takes the entry out of the map, so the next
 /// command starts a flow of its own.
 pub struct GrantAddOwner {
-    /// The peer of the flow.
-    peer: DeviceId,
+    /// What this flow works on.
+    key: GrantAddKey,
     /// The channel that carries the outcome to the waiting commands.
     sender: tokio::sync::watch::Sender<Option<GrantAddOutcome>>,
     /// The map that holds the entry of this flow.
@@ -536,7 +586,7 @@ impl GrantAddOwner {
 impl std::fmt::Debug for GrantAddOwner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GrantAddOwner")
-            .field("peer", &self.peer.short())
+            .field("peer", &self.key.short())
             .finish_non_exhaustive()
     }
 }
@@ -544,7 +594,7 @@ impl std::fmt::Debug for GrantAddOwner {
 impl Drop for GrantAddOwner {
     fn drop(&mut self) {
         if let Ok(mut entries) = self.entries.lock() {
-            entries.remove(&self.peer);
+            entries.remove(&self.key);
         }
     }
 }
@@ -1241,31 +1291,32 @@ impl Daemon {
         authorize_from_state(&self.trust_store, &self.providers, peer, capability)
     }
 
-    /// Take the place of one `grant add` command in the flow of a peer.
+    /// Take the place of one `grant add` command in the flow of a key.
     ///
-    /// The Service keeps one flow per Device ID. The first command owns
-    /// that flow and publishes its outcome. A command that arrives while
-    /// the flow runs waits for the same outcome, so two commands leave
-    /// one record.
+    /// The Service keeps one flow per key. The first command owns that
+    /// flow and publishes its outcome. A command that arrives while the
+    /// flow runs waits for the same outcome, so two commands leave one
+    /// record. A candidate of an overlay carries no Device ID, so its
+    /// key holds the profile and the address of the candidate.
     ///
     /// A poisoned map gives an owner without an entry. The command then
     /// runs its own flow, which is the answer of a Service without the
     /// map.
-    pub fn grant_add_entry(&self, peer: &DeviceId) -> GrantAddEntry {
+    pub fn grant_add_entry(&self, key: GrantAddKey) -> GrantAddEntry {
         let (sender, receiver) = tokio::sync::watch::channel(None);
         let Ok(mut entries) = self.in_flight_grants.lock() else {
             return GrantAddEntry::Owner(GrantAddOwner {
-                peer: peer.clone(),
+                key,
                 sender,
                 entries: Arc::clone(&self.in_flight_grants),
             });
         };
-        if let Some(running) = entries.get(peer) {
+        if let Some(running) = entries.get(&key) {
             return GrantAddEntry::Waiter(running.clone());
         }
-        entries.insert(peer.clone(), receiver);
+        entries.insert(key.clone(), receiver);
         GrantAddEntry::Owner(GrantAddOwner {
-            peer: peer.clone(),
+            key,
             sender,
             entries: Arc::clone(&self.in_flight_grants),
         })
@@ -4069,18 +4120,19 @@ mod tests {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
         let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
         let peer = DeviceId::from_spki(&[21u8; 91]);
-        let other = DeviceId::from_spki(&[22u8; 91]);
+        let key = GrantAddKey::Point(peer.clone());
+        let other = GrantAddKey::Point(DeviceId::from_spki(&[22u8; 91]));
 
-        let owner = match daemon.grant_add_entry(&peer) {
+        let owner = match daemon.grant_add_entry(key.clone()) {
             GrantAddEntry::Owner(owner) => owner,
             GrantAddEntry::Waiter(_) => panic!("the first command must own the flow"),
         };
-        let waiter = match daemon.grant_add_entry(&peer) {
+        let waiter = match daemon.grant_add_entry(key.clone()) {
             GrantAddEntry::Waiter(waiter) => waiter,
             GrantAddEntry::Owner(_) => panic!("the second command must wait"),
         };
         assert!(
-            matches!(daemon.grant_add_entry(&other), GrantAddEntry::Owner(_)),
+            matches!(daemon.grant_add_entry(other), GrantAddEntry::Owner(_)),
             "another Point must own its own flow"
         );
 
@@ -4106,8 +4158,59 @@ mod tests {
 
         drop(owner);
         assert!(
-            matches!(daemon.grant_add_entry(&peer), GrantAddEntry::Owner(_)),
+            matches!(daemon.grant_add_entry(key), GrantAddEntry::Owner(_)),
             "the end of a flow frees the Point"
+        );
+    }
+
+    /// The Service keeps one flow per unresolved overlay candidate.
+    ///
+    /// A candidate of an overlay carries no Device ID. The key of that
+    /// flow therefore holds the profile and the address. Two commands
+    /// for one candidate meet in one flow. A second spelling of the
+    /// same address meets the same flow. A candidate of another
+    /// profile, and a candidate of another address, own flows of their
+    /// own.
+    ///
+    /// Falsification: give every candidate an owner in
+    /// `grant_add_entry`. The second command then owns a flow of its
+    /// own, and the case goes RED.
+    #[tokio::test]
+    async fn one_grant_add_flow_serves_every_command_of_one_candidate() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
+        let key = GrantAddKey::candidate("profile-a", "198.51.100.7");
+
+        let owner = match daemon.grant_add_entry(key.clone()) {
+            GrantAddEntry::Owner(owner) => owner,
+            GrantAddEntry::Waiter(_) => panic!("the first command must own the flow"),
+        };
+        assert!(
+            matches!(
+                daemon.grant_add_entry(GrantAddKey::candidate("profile-a", " 198.51.100.7 ")),
+                GrantAddEntry::Waiter(_)
+            ),
+            "a second spelling of one address must meet the same flow"
+        );
+        assert!(
+            matches!(
+                daemon.grant_add_entry(GrantAddKey::candidate("profile-b", "198.51.100.7")),
+                GrantAddEntry::Owner(_)
+            ),
+            "a candidate of another profile must own its own flow"
+        );
+        assert!(
+            matches!(
+                daemon.grant_add_entry(GrantAddKey::candidate("profile-a", "198.51.100.8")),
+                GrantAddEntry::Owner(_)
+            ),
+            "a candidate of another address must own its own flow"
+        );
+
+        drop(owner);
+        assert!(
+            matches!(daemon.grant_add_entry(key), GrantAddEntry::Owner(_)),
+            "the end of a flow frees the candidate"
         );
     }
 

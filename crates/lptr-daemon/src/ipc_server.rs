@@ -1310,21 +1310,19 @@ async fn handle_grant_add_flow(
         }
     };
 
-    // One flow per Point. A second command for the same Point waits for
+    // One flow per key. A second command for the same key waits for
     // the outcome of the first and reports the same answer. One record
     // therefore comes out of two commands. A candidate without a Device
-    // ID joins no such flow, because no identity names it yet.
-    let owner = match route.peer() {
-        Some(peer) => match daemon.grant_add_entry(peer) {
-            crate::GrantAddEntry::Owner(owner) => Some(owner),
-            crate::GrantAddEntry::Waiter(waiter) => {
-                let outcome = crate::wait_for_grant_add(waiter)
-                    .await
-                    .unwrap_or_else(|| Err(IpcError::simple("internal_error", "error-internal")));
-                return timed_write_msg(writer, &grant_add_reply(&outcome)).await;
-            }
-        },
-        None => None,
+    // ID keys its flow by the profile and the address, so two commands
+    // for that candidate run one ceremony.
+    let owner = match daemon.grant_add_entry(route.flow_key()) {
+        crate::GrantAddEntry::Owner(owner) => owner,
+        crate::GrantAddEntry::Waiter(waiter) => {
+            let outcome = crate::wait_for_grant_add(waiter)
+                .await
+                .unwrap_or_else(|| Err(IpcError::simple("internal_error", "error-internal")));
+            return timed_write_msg(writer, &grant_add_reply(&outcome)).await;
+        }
     };
 
     let outcome = run_grant_add(daemon, &route, reader, writer).await;
@@ -1332,9 +1330,7 @@ async fn handle_grant_add_flow(
         // The client vanished. The flow cancelled its own request.
         None => Ok(()),
         Some(outcome) => {
-            if let Some(owner) = owner {
-                owner.publish(outcome.clone());
-            }
+            owner.publish(outcome.clone());
             timed_write_msg(writer, &grant_add_reply(&outcome)).await
         }
     }
@@ -1375,6 +1371,23 @@ impl GrantRoute {
         match self {
             GrantRoute::Local(target) => Some(&target.device_id),
             GrantRoute::Overlay(_, peer) => peer.as_ref(),
+        }
+    }
+
+    /// Return the key of the flow of this route.
+    ///
+    /// A route with a Device ID names that Point. An overlay candidate
+    /// without one names the profile and the address instead, so two
+    /// commands for that candidate share one flow.
+    fn flow_key(&self) -> crate::GrantAddKey {
+        match self.peer() {
+            Some(peer) => crate::GrantAddKey::Point(peer.clone()),
+            None => match self {
+                GrantRoute::Overlay(candidate, _) => {
+                    crate::GrantAddKey::candidate(&candidate.profile_id, &candidate.address)
+                }
+                GrantRoute::Local(target) => crate::GrantAddKey::Point(target.device_id.clone()),
+            },
         }
     }
 }

@@ -1595,6 +1595,114 @@ async fn denied_overlay_ceremony_records_no_route() {
     accepts.abort();
 }
 
+/// Two overlay commands for one candidate share one flow.
+///
+/// Neither command knows the Point behind the address, because no hint
+/// and no Session name it. The Service keys the flow by the profile
+/// and the address instead. One dial therefore reaches the peer, one
+/// request stands there at any time, and one record comes out. Both
+/// commands report the same answer.
+///
+/// Falsification: give every command an owner in `grant_add_entry` of
+/// `lptr-daemon/src/lib.rs`. The second command then runs a flow of
+/// its own. The dial count and the request peak both rise, and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_overlay_commands_of_one_candidate_share_one_flow() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let dials = serve_overlay_dials(&dialer, port);
+    let requests = RequestPeak::follow(&peer);
+
+    // The IPC server of the dialer.
+    let socket = dialer.data_dir.path().join("two-overlay.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&dialer.daemon), uid);
+
+    let mut first = IpcClient {
+        stream: tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the first client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    first
+        .send_grant_add_network(OVERLAY_NET, PEER_ADDRESS)
+        .await;
+
+    // The second command starts while the flow of the first runs.
+    wait_for_outbound(&dialer).await;
+    let mut second = IpcClient {
+        stream: tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the second client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    second
+        .send_grant_add_network(OVERLAY_NET, PEER_ADDRESS)
+        .await;
+
+    // The person at the peer answers the one offer.
+    let request_id = wait_for_inbound(&peer).await;
+    let handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let cards = tokio::time::timeout(STEP, handles.cards_rx)
+        .await
+        .expect("the cards must arrive")
+        .expect("the wire responder must send the cards");
+    let triple = match first.read(STEP).await {
+        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
+            .expect("the update must decode")
+            .triple
+            .expect("the update must carry the symbols"),
+        other => panic!("the first command must stream the symbols: {other:?}"),
+    };
+    let pick = cards
+        .cards
+        .iter()
+        .position(|card| *card == triple)
+        .expect("one card must carry the symbols of the dialer");
+    handles
+        .pick_tx
+        .send(pick)
+        .expect("the pick must reach the wire");
+
+    let first_result = final_result(first.read(STEP).await);
+    let second_result = final_result(second.read(STEP).await);
+    assert_eq!(
+        first_result.state, "granted",
+        "the first command must grant"
+    );
+    assert_eq!(
+        second_result.state, first_result.state,
+        "the second command must report the answer of the first"
+    );
+    assert_eq!(
+        second_result.peer_short_id, first_result.peer_short_id,
+        "both commands must name the same Point"
+    );
+
+    assert_eq!(record_count(&dialer), 1, "one record comes out");
+    assert_eq!(record_count(&peer), 1, "the peer holds one record");
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the two commands must make one dial"
+    );
+    assert_eq!(
+        requests.stop(),
+        1,
+        "one request at a time must stand at the peer"
+    );
+    accepts.abort();
+}
+
 /// Read the result of a final reply.
 fn final_result(msg: ServerMsg) -> GrantAddResult {
     match msg {
