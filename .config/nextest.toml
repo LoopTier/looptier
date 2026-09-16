@@ -29,7 +29,7 @@ threads-required = "num-test-threads"
 # older names stay on the list until the round that renames them.
 #
 # The overlay binary joins the group as a whole. Every one of its tests
-# starts a headscale fixture and at least one embedded node, and the
+# starts a headscale fixture and at least one embedded node. The
 # test-case register fixes the names of the `grant add --network`
 # cases. One binary entry therefore replaces the name list.
 [test-groups.dnssd]

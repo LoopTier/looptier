@@ -815,8 +815,8 @@ fn join_bare_node(
 /// The peer list of the profile holds the bare node. The argument of
 /// the command names another peer, so the resolution finds no
 /// candidate. The error names that argument, and it is the error that
-/// the link request gives for the same argument. Nothing is written:
-/// the seeded trust file of the dialer keeps its bytes, and the peer
+/// the link request gives for the same argument. Nothing is written.
+/// The seeded trust file of the dialer keeps its bytes, and the peer
 /// directory gains no trust file.
 ///
 /// Falsification: return the first peer row in `resolve_overlay_candidate`
