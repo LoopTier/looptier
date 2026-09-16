@@ -593,11 +593,11 @@ fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMark
 /// service reports the existing link, opens no connection, and the
 /// command exits with zero.
 ///
-/// The service of the peer does not run. A flow that dials would
-/// therefore end in the target-not-found error with exit code one, so
-/// the exit code and the report line show that the stop came first.
-/// The status of the service then holds no link request: a flow that
-/// reached the handshake would leave one.
+/// The service of the peer does not run. A flow that dials would end
+/// in the target-not-found error with exit code one. The exit code and
+/// the report line therefore show that the stop came first. The status
+/// of the service then holds no link request. A flow that reached the
+/// handshake would leave one.
 ///
 /// Falsification: read every record in the stop of `handle_control_
 /// request_flow` and keep the error reply. The exit assertion then goes
