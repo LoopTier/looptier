@@ -1904,6 +1904,94 @@ async fn the_reverse_path_stops_at_the_walk_budget() {
     );
 }
 
+/// An open Session names the Point behind an overlay candidate.
+///
+/// The controller holds a Session to the peer through the profile, and
+/// the store of the routes names nothing. The overlay command must
+/// still name the Point behind the address: the Session carries the
+/// profile and the address that it connected through. The command
+/// therefore takes the reverse path. It completes with no ceremony, and
+/// no request appears at the peer.
+///
+/// Falsification: drop the Session branch of `resolve_overlay_device`
+/// in `lptr-daemon/src/ipc_server.rs`. The command then finds no Point,
+/// it runs the first-contact path, and the case goes RED at the step
+/// bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_session_names_the_point_of_a_candidate() {
+    let controller = Service::software();
+    let peer = Service::software();
+    seed_control_link(&controller, &peer);
+    let (port, _dials) = serve_link_dials(&peer).await;
+    let dials = serve_overlay_dials(&controller, port);
+    seed_route(
+        &controller,
+        &peer.device_id(),
+        OVERLAY_PROFILE,
+        PEER_ADDRESS,
+        1,
+    );
+
+    // The linked dial opens the Session through the profile.
+    let session = tokio::time::timeout(
+        STEP,
+        lptr_daemon::dial_session_by_id(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the dial must answer inside the step bound")
+    .expect("the linked dial must open the Session");
+
+    // The store of the routes goes. The Session is now the only source
+    // that names the Point behind the address.
+    std::fs::remove_file(controller.data_dir.path().join("paths.json"))
+        .expect("the route file must go");
+    assert_eq!(
+        route_of(&controller, &peer.device_id()),
+        None,
+        "no route must stay in the store"
+    );
+    let before = dials.load(std::sync::atomic::Ordering::SeqCst);
+
+    let mut client = send_overlay_offer(&controller).await;
+    let result = final_result(client.read(STEP).await);
+    assert_eq!(
+        result.state, "granted",
+        "the reverse path must report the grant"
+    );
+    assert_eq!(
+        result.peer_short_id,
+        peer.device_id().short(),
+        "the reply must name the Point of the Session"
+    );
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        before,
+        "the reverse path must use the open Session and dial no second time"
+    );
+    assert_eq!(
+        peer.daemon
+            .link_manager()
+            .lock()
+            .expect("the manager lock must hold")
+            .inbound_requests()
+            .len(),
+        0,
+        "the reverse path must create no request at the peer"
+    );
+    let at_peer = record_of(&peer, &controller.device_id()).expect("the peer must hold the record");
+    assert!(
+        at_peer.control_link.is_some(),
+        "the peer must write its control-link marker: {at_peer:?}"
+    );
+    let at_controller =
+        record_of(&controller, &peer.device_id()).expect("the controller must hold the record");
+    assert!(
+        at_controller.control_grant.is_some(),
+        "the controller must write the grant of the peer: {at_controller:?}"
+    );
+    let _ = session;
+}
+
 /// Read the result of a final reply.
 fn final_result(msg: ServerMsg) -> GrantAddResult {
     match msg {
