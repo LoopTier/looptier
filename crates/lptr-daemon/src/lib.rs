@@ -484,6 +484,87 @@ pub struct Daemon {
     dial_walk_deadline_ms: std::sync::atomic::AtomicU64,
     /// The providers of the Service, keyed by capability.
     providers: Arc<Mutex<ProviderRegistry>>,
+    /// The running `grant add` flows, keyed by the Device ID of the peer.
+    in_flight_grants: InFlightGrants,
+}
+
+// ---------------------------------------------------------------------------
+// The in-flight grant add flows
+// ---------------------------------------------------------------------------
+
+/// The final answer of one `grant add` flow.
+///
+/// The value is the reply that the client of the flow reads: the result
+/// of the command, or the error of the flow.
+pub type GrantAddOutcome = Result<lptr_ipc::GrantAddResult, IpcError>;
+
+/// The running `grant add` flows, keyed by the Device ID of the peer.
+type InFlightGrants =
+    Arc<Mutex<HashMap<DeviceId, tokio::sync::watch::Receiver<Option<GrantAddOutcome>>>>>;
+
+/// The place of one `grant add` command in the flow of its peer.
+pub enum GrantAddEntry {
+    /// This command owns the flow. It publishes the outcome.
+    Owner(GrantAddOwner),
+    /// Another command owns the flow. This one waits for its outcome.
+    Waiter(tokio::sync::watch::Receiver<Option<GrantAddOutcome>>),
+}
+
+/// The owner of one in-flight `grant add` flow.
+///
+/// The owner publishes the outcome to every command that waits for the
+/// same peer. The drop takes the entry out of the map, so the next
+/// command starts a flow of its own.
+pub struct GrantAddOwner {
+    /// The peer of the flow.
+    peer: DeviceId,
+    /// The channel that carries the outcome to the waiting commands.
+    sender: tokio::sync::watch::Sender<Option<GrantAddOutcome>>,
+    /// The map that holds the entry of this flow.
+    entries: InFlightGrants,
+}
+
+impl GrantAddOwner {
+    /// Publish the outcome of the flow.
+    ///
+    /// Every command that waits for this peer reads the same answer.
+    pub fn publish(&self, outcome: GrantAddOutcome) {
+        let _ = self.sender.send(Some(outcome));
+    }
+}
+
+impl std::fmt::Debug for GrantAddOwner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GrantAddOwner")
+            .field("peer", &self.peer.short())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for GrantAddOwner {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.entries.lock() {
+            entries.remove(&self.peer);
+        }
+    }
+}
+
+/// Wait for the outcome of a flow that another command owns.
+///
+/// The answer is `None` when that flow ended without an outcome. The
+/// waiting command then reports a failure of its own.
+pub async fn wait_for_grant_add(
+    mut waiter: tokio::sync::watch::Receiver<Option<GrantAddOutcome>>,
+) -> Option<GrantAddOutcome> {
+    loop {
+        let current = waiter.borrow().clone();
+        if let Some(outcome) = current {
+            return Some(outcome);
+        }
+        if waiter.changed().await.is_err() {
+            return None;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1106,6 +1187,7 @@ impl Daemon {
                 DIAL_WALK_DEADLINE.as_millis() as u64,
             ),
             providers: Arc::new(Mutex::new(ProviderRegistry::new())),
+            in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -1155,6 +1237,36 @@ impl Daemon {
     /// A poisoned lock refuses the request: the check fails closed.
     pub fn authorize(&self, peer: &DeviceId, capability: Capability) -> Result<(), AuthzError> {
         authorize_from_state(&self.trust_store, &self.providers, peer, capability)
+    }
+
+    /// Take the place of one `grant add` command in the flow of a peer.
+    ///
+    /// The Service keeps one flow per Device ID. The first command owns
+    /// that flow and publishes its outcome. A command that arrives while
+    /// the flow runs waits for the same outcome, so two commands leave
+    /// one record.
+    ///
+    /// A poisoned map gives an owner without an entry. The command then
+    /// runs its own flow, which is the answer of a Service without the
+    /// map.
+    pub fn grant_add_entry(&self, peer: &DeviceId) -> GrantAddEntry {
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        let Ok(mut entries) = self.in_flight_grants.lock() else {
+            return GrantAddEntry::Owner(GrantAddOwner {
+                peer: peer.clone(),
+                sender,
+                entries: Arc::clone(&self.in_flight_grants),
+            });
+        };
+        if let Some(running) = entries.get(peer) {
+            return GrantAddEntry::Waiter(running.clone());
+        }
+        entries.insert(peer.clone(), receiver);
+        GrantAddEntry::Owner(GrantAddOwner {
+            peer: peer.clone(),
+            sender,
+            entries: Arc::clone(&self.in_flight_grants),
+        })
     }
 
     /// Build the stream gate of this Service.
@@ -3185,8 +3297,9 @@ impl std::fmt::Display for DialError {
 
 /// The bound for the answer of the peer on the reverse grant stream.
 ///
-/// The value stays well inside the reply deadline of the client, so the
-/// command answers the person and never holds the connection open.
+/// The value stays well inside the reply deadline of the client. The
+/// command therefore answers the person, and it never holds the
+/// connection open.
 pub const GRANT_STREAM_ANSWER_SECS: u64 = 20;
 
 /// Why the reverse path of `grant add` did not finish.
@@ -3206,7 +3319,7 @@ pub enum ReverseGrantError {
 /// Give a Point that this Point controls a grant on this Point.
 ///
 /// This is the reverse path of `grant add`. The peer went through the
-/// verification ceremony once, so its identity is pinned: the linked
+/// verification ceremony once, so its identity is pinned. The linked
 /// dial admits only a key that derives the recorded Device ID. No
 /// person acts at the peer, and no request appears there.
 ///
@@ -3900,6 +4013,63 @@ mod tests {
         assert!(
             record.control_grant.is_some(),
             "the grant of the caller must stay"
+        );
+    }
+
+    /// The Service keeps one `grant add` flow per Point.
+    ///
+    /// The first command owns the flow. A second command for the same
+    /// Point waits, and it reads the outcome that the owner publishes.
+    /// A command for another Point owns a flow of its own. The end of
+    /// the owner frees the Point for the next command.
+    ///
+    /// Falsification: give every command an owner in
+    /// `grant_add_entry`. The second command then owns a flow, and the
+    /// case goes RED.
+    #[tokio::test]
+    async fn one_grant_add_flow_serves_every_command_of_one_point() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the service must start");
+        let peer = DeviceId::from_spki(&[21u8; 91]);
+        let other = DeviceId::from_spki(&[22u8; 91]);
+
+        let owner = match daemon.grant_add_entry(&peer) {
+            GrantAddEntry::Owner(owner) => owner,
+            GrantAddEntry::Waiter(_) => panic!("the first command must own the flow"),
+        };
+        let waiter = match daemon.grant_add_entry(&peer) {
+            GrantAddEntry::Waiter(waiter) => waiter,
+            GrantAddEntry::Owner(_) => panic!("the second command must wait"),
+        };
+        assert!(
+            matches!(daemon.grant_add_entry(&other), GrantAddEntry::Owner(_)),
+            "another Point must own its own flow"
+        );
+
+        let expected = lptr_ipc::GrantAddResult {
+            peer_short_id: peer.short(),
+            state: "granted".to_string(),
+        };
+        owner.publish(Ok(expected.clone()));
+        let outcome = tokio::time::timeout(Duration::from_secs(5), wait_for_grant_add(waiter))
+            .await
+            .expect("the outcome must arrive")
+            .expect("the flow must publish an outcome");
+        match outcome {
+            Ok(result) => {
+                assert_eq!(result.state, expected.state, "the state must be the same");
+                assert_eq!(
+                    result.peer_short_id, expected.peer_short_id,
+                    "the peer must be the same"
+                );
+            }
+            Err(error) => panic!("the outcome must be the result: {error:?}"),
+        }
+
+        drop(owner);
+        assert!(
+            matches!(daemon.grant_add_entry(&peer), GrantAddEntry::Owner(_)),
+            "the end of a flow frees the Point"
         );
     }
 

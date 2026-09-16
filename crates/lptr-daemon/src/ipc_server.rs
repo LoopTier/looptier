@@ -1231,9 +1231,9 @@ async fn send_control_request_final(
 /// The command gives a Point control of this Point. On first contact
 /// this Point dials the peer with the link dial and sends `link_info`
 /// of the grant kind. The person at the peer then reads the offer in
-/// the request list and picks the card of the three symbols. That
-/// ceremony is the only check against an impostor that advertises the
-/// name of the peer.
+/// the request list. That person picks the card of the three symbols.
+/// The ceremony is the only check against an impostor that advertises
+/// the name of the peer.
 ///
 /// The peer writes its control-link marker before it confirms, and this
 /// Point writes the grant on the confirmation. A lost message therefore
@@ -1279,24 +1279,81 @@ async fn handle_grant_add_flow(
         }
     };
 
-    // The record of the peer selects the path. A Point that this Point
-    // controls needs no ceremony: its identity is pinned, and the
-    // reverse path rides that Session.
-    let reverse = daemon
-        .trust_store()
-        .lock()
-        .ok()
-        .and_then(|store| {
-            store
-                .get(&target.device_id)
-                .map(|record| record.control_grant.is_none() && record.control_link.is_some())
-        })
-        .unwrap_or(false);
-    if reverse {
-        return run_reverse_grant(daemon, &target.device_id, writer).await;
-    }
+    // One flow per Point. A second command for the same Point waits for
+    // the outcome of the first and reports the same answer. One record
+    // therefore comes out of two commands.
+    let owner = match daemon.grant_add_entry(&target.device_id) {
+        crate::GrantAddEntry::Owner(owner) => owner,
+        crate::GrantAddEntry::Waiter(waiter) => {
+            let outcome = crate::wait_for_grant_add(waiter)
+                .await
+                .unwrap_or_else(|| Err(IpcError::simple("internal_error", "error-internal")));
+            return timed_write_msg(writer, &grant_add_reply(&outcome)).await;
+        }
+    };
 
-    run_first_contact_grant(daemon, &target, reader, writer).await
+    let outcome = run_grant_add(daemon, &target, reader, writer).await;
+    match outcome {
+        // The client vanished. The flow cancelled its own request.
+        None => Ok(()),
+        Some(outcome) => {
+            owner.publish(outcome.clone());
+            timed_write_msg(writer, &grant_add_reply(&outcome)).await
+        }
+    }
+}
+
+/// Build the final reply of `grant add` from the outcome of the flow.
+fn grant_add_reply(outcome: &crate::GrantAddOutcome) -> ServerMsg {
+    match outcome {
+        Ok(result) => match encode_body(result) {
+            Ok(body) => ServerMsg::ok_result(body),
+            Err(e) => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), e.to_string());
+                ServerMsg::err(IpcError::with_args(
+                    "internal_error",
+                    "error-internal",
+                    args,
+                ))
+            }
+        },
+        Err(error) => ServerMsg::err(error.clone()),
+    }
+}
+
+/// Select the path of `grant add` and run it.
+///
+/// A record with a grant stops the command without a connection. A
+/// record that holds the control-link marker alone takes the reverse
+/// path: the identity of that Point is pinned, so it needs no ceremony.
+/// Every other state is first contact.
+///
+/// The return value is `None` when the client vanished.
+async fn run_grant_add(
+    daemon: &Arc<Daemon>,
+    target: &router::GrantTarget,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Option<crate::GrantAddOutcome> {
+    let markers = daemon.trust_store().lock().ok().and_then(|store| {
+        store.get(&target.device_id).map(|record| {
+            (
+                record.control_grant.is_some(),
+                record.control_link.is_some(),
+            )
+        })
+    });
+    match markers {
+        // The peer already controls this Point. The command reports the
+        // grant and opens no connection.
+        Some((true, _)) => Some(Ok(GrantAddResult {
+            peer_short_id: target.device_id.short(),
+            state: "exists".to_string(),
+        })),
+        Some((false, true)) => Some(run_reverse_grant(daemon, &target.device_id).await),
+        _ => run_first_contact_grant(daemon, target, reader, writer).await,
+    }
 }
 
 /// Run the reverse path of `grant add`.
@@ -1308,53 +1365,33 @@ async fn handle_grant_add_flow(
 async fn run_reverse_grant(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,
-    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
-) -> Result<(), CodecError> {
-    let reply = match crate::grant_add_over_session(daemon, peer).await {
-        Ok(crate::GrantStreamAnswer::Written) => {
-            let body = GrantAddResult {
-                peer_short_id: peer.short(),
-                state: "granted".to_string(),
-            };
-            match encode_body(&body) {
-                Ok(body) => ServerMsg::ok_result(body),
-                Err(e) => {
-                    let mut args = BTreeMap::new();
-                    args.insert("detail".to_string(), e.to_string());
-                    ServerMsg::err(IpcError::with_args(
-                        "internal_error",
-                        "error-internal",
-                        args,
-                    ))
-                }
-            }
-        }
+) -> crate::GrantAddOutcome {
+    match crate::grant_add_over_session(daemon, peer).await {
+        Ok(crate::GrantStreamAnswer::Written) => Ok(GrantAddResult {
+            peer_short_id: peer.short(),
+            state: "granted".to_string(),
+        }),
         // The peer refused the stream. This Point wrote nothing, and it
         // keeps its own marker.
-        Ok(crate::GrantStreamAnswer::Refused(code)) => ServerMsg::err(refusal_to_ipc_error(&code)),
-        Ok(crate::GrantStreamAnswer::NoAnswer) => ServerMsg::err(crate::router::dial_error_to_ipc(
+        Ok(crate::GrantStreamAnswer::Refused(code)) => Err(refusal_to_ipc_error(&code)),
+        Ok(crate::GrantStreamAnswer::NoAnswer) => Err(crate::router::dial_error_to_ipc(
             crate::DialError::ConnectFailed(
                 "the peer sent no answer on the grant stream".to_string(),
             ),
         )),
-        Err(crate::ReverseGrantError::Dial(error)) => {
-            ServerMsg::err(crate::router::dial_error_to_ipc(error))
-        }
+        Err(crate::ReverseGrantError::Dial(error)) => Err(crate::router::dial_error_to_ipc(error)),
         Err(crate::ReverseGrantError::NoRecord) => {
-            ServerMsg::err(IpcError::simple(ERR_NO_LINK, "error-no-link"))
+            Err(IpcError::simple(ERR_NO_LINK, "error-no-link"))
         }
-        Err(crate::ReverseGrantError::Store(error)) => {
-            ServerMsg::err(crate::trust_error_to_ipc(error))
-        }
-    };
-    timed_write_msg(writer, &reply).await
+        Err(crate::ReverseGrantError::Store(error)) => Err(crate::trust_error_to_ipc(error)),
+    }
 }
 
 /// Map the refusal code of a gate to the error of the client.
 ///
 /// The two codes of the gate carry their own message. Any other value
-/// is a code that this build does not know, and it reads as a failure
-/// of the command.
+/// is a code that this build does not know. Such a value reads as a
+/// failure of the command.
 fn refusal_to_ipc_error(code: &str) -> IpcError {
     match code {
         ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
@@ -1376,24 +1413,24 @@ fn refusal_to_ipc_error(code: &str) -> IpcError {
 /// The path needs an address, so only a Point that the local network
 /// reports can take it. The dial pins the Device ID of that entry, and
 /// the ceremony authenticates the key behind it.
+///
+/// The return value is `None` when the client vanished.
 async fn run_first_contact_grant(
     daemon: &Daemon,
     target: &router::GrantTarget,
     reader: &mut tokio::net::unix::OwnedReadHalf,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
-) -> Result<(), CodecError> {
+) -> Option<crate::GrantAddOutcome> {
     let peer_short_id = target.device_id.short();
     let address = target
         .discovered
         .as_ref()
         .and_then(|local| local.addrs.first().map(|addr| (*addr, local.port)));
     let Some((ip, port)) = address else {
-        let reply = ServerMsg::err(IpcError::simple(
+        return Some(Err(IpcError::simple(
             ERR_TARGET_NOT_FOUND,
             "error-target-not-found",
-        ));
-        timed_write_msg(writer, &reply).await?;
-        return Ok(());
+        )));
     };
 
     let addr = std::net::SocketAddr::new(ip, port);
@@ -1402,29 +1439,12 @@ async fn run_first_contact_grant(
         match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => stream,
             Ok(Err(e)) => {
-                let mut args = BTreeMap::new();
-                args.insert("detail".to_string(), format!("connect to {addr}: {e}"));
-                let reply = ServerMsg::err(IpcError::with_args(
-                    "transport_error",
-                    "error-transport",
-                    args,
-                ));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
+                return Some(Err(transport_ipc_error(&format!("connect to {addr}: {e}"))));
             }
             Err(_) => {
-                let mut args = BTreeMap::new();
-                args.insert(
-                    "detail".to_string(),
-                    format!("connect to {addr}: timed out"),
-                );
-                let reply = ServerMsg::err(IpcError::with_args(
-                    "transport_error",
-                    "error-transport",
-                    args,
-                ));
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
+                return Some(Err(transport_ipc_error(&format!(
+                    "connect to {addr}: timed out"
+                ))));
             }
         };
 
@@ -1439,22 +1459,20 @@ async fn run_first_contact_grant(
         Err(e) => {
             let mut args = BTreeMap::new();
             args.insert("detail".to_string(), e.to_string());
-            let reply = ServerMsg::err(IpcError::with_args(
+            return Some(Err(IpcError::with_args(
                 "handshake_error",
                 "error-handshake",
                 args,
-            ));
-            timed_write_msg(writer, &reply).await?;
-            return Ok(());
+            )));
         }
     };
     let (mut tcp_stream, outcome) =
         match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Link).await {
             Ok(streams) => streams,
             Err(e) => {
-                let reply = crate::router::dial_secure_error_to_msg(e);
-                timed_write_msg(writer, &reply).await?;
-                return Ok(());
+                return Some(Err(crate::router::dial_error_to_ipc(
+                    crate::dial_secure_error(e),
+                )));
             }
         };
 
@@ -1474,13 +1492,17 @@ async fn run_first_contact_grant(
 
     match flow {
         // The client vanished. The flow cancelled its own request.
-        None => Ok(()),
-        Some(Ok(result)) => send_grant_add_final(writer, &result, peer_short_id).await,
-        Some(Err(e)) => {
-            let reply = ServerMsg::err(crate::trust_error_to_ipc(e));
-            timed_write_msg(writer, &reply).await
-        }
+        None => None,
+        Some(Ok(result)) => Some(grant_add_outcome(&result, peer_short_id)),
+        Some(Err(e)) => Some(Err(crate::trust_error_to_ipc(e))),
     }
+}
+
+/// Build the transport error of a failed connection.
+fn transport_ipc_error(detail: &str) -> IpcError {
+    let mut args = BTreeMap::new();
+    args.insert("detail".to_string(), detail.to_string());
+    IpcError::with_args("transport_error", "error-transport", args)
 }
 
 /// Drive an outbound link flow and stream its updates to the client.
@@ -1587,7 +1609,7 @@ where
     result
 }
 
-/// Send the final reply of a `grant add` flow.
+/// Build the outcome of a first-contact `grant add` flow.
 ///
 /// A deny that names an existing link is no failure. The peer reports
 /// that it already holds the marker of the flow. The command then stops
@@ -1599,14 +1621,12 @@ where
 /// names a deny before the verification. `failed` names a failed
 /// verification. A deny arrives before the symbols, so a result without
 /// a triple is a deny.
-async fn send_grant_add_final(
-    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+fn grant_add_outcome(
     result: &lptr_trust::wire::InitiatorResult,
     peer_short_id: String,
-) -> Result<(), CodecError> {
+) -> crate::GrantAddOutcome {
     if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
-        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
-        return timed_write_msg(writer, &reply).await;
+        return Err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
     }
     let state = if result.linked {
         "granted"
@@ -1617,26 +1637,10 @@ async fn send_grant_add_final(
     } else {
         "denied"
     };
-    let body = GrantAddResult {
+    Ok(GrantAddResult {
         peer_short_id,
         state: state.to_string(),
-    };
-    match encode_body(&body) {
-        Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await,
-        Err(e) => {
-            let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), e.to_string());
-            timed_write_msg(
-                writer,
-                &ServerMsg::err(IpcError::with_args(
-                    "internal_error",
-                    "error-internal",
-                    args,
-                )),
-            )
-            .await
-        }
-    }
+    })
 }
 
 #[cfg(test)]
