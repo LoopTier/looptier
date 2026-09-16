@@ -11,7 +11,10 @@
 mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
-use common::{SeededMarker, ServiceProcess, lptr_cmd, write_identity, write_seeded_record};
+use common::{
+    SeededMarker, ServiceProcess, lptr_cmd, record_of, trust_file, write_identity,
+    write_seeded_record,
+};
 use data_encoding::BASE64;
 use lptr_identity::DeviceSigner;
 use std::os::unix::fs::PermissionsExt;
@@ -30,22 +33,6 @@ const COMMAND_BOUND: Duration = Duration::from_secs(60);
 /// The path opens one stream on a Session and reads one answer. The
 /// bound stays under the reply deadline of the client.
 const REVERSE_BOUND: Duration = Duration::from_secs(30);
-
-/// Read the trust file of one service.
-fn trust_file(data_dir: &Path) -> Option<serde_json::Value> {
-    let content = std::fs::read_to_string(data_dir.join("trust.json")).ok()?;
-    Some(
-        serde_json::from_str(&content)
-            .unwrap_or_else(|e| panic!("the trust file must be valid JSON: {e}")),
-    )
-}
-
-/// Return the record of one peer in the trust file of a service.
-fn record_of(data_dir: &Path, peer_id: &str) -> Option<serde_json::Value> {
-    let value = trust_file(data_dir)?;
-    let peers = value["peers"].as_array()?.clone();
-    peers.into_iter().find(|row| row["device_id"] == peer_id)
-}
 
 /// Return how many records the trust file of one service holds.
 fn record_count(data_dir: &Path) -> usize {

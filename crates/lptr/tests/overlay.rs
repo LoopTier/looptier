@@ -13,9 +13,11 @@
 mod common;
 
 use common::headscale::{HeadscaleFixture, join_one, join_tailnet};
-use common::{SeededMarker, ServiceProcess, lptr_cmd, write_identity, write_seeded_record};
+use common::{
+    SeededMarker, ServiceProcess, lptr_cmd, profile_id_of, wait_for_overlay_peer,
+    write_address_hint, write_identity, write_seeded_record,
+};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
 use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -672,9 +674,6 @@ fn unrouted_tailnet_dial_returns_within_the_deadline() {
 /// The bound of one short `grant add` command of these cases.
 const GRANT_COMMAND_BOUND: Duration = Duration::from_secs(90);
 
-/// How long a bare node needs to reach the peer list of the service.
-const PEER_LIST_BUDGET_SECS: u64 = 45;
-
 /// Start a service that reaches no local network.
 ///
 /// An invalid D-Bus address stops the Avahi contact on Linux. The
@@ -685,85 +684,6 @@ fn overlay_only_service(data_dir: &std::path::Path) -> ServiceProcess {
     ServiceProcess::builder(data_dir)
         .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
         .start()
-}
-
-/// Return the identifier of one network profile.
-///
-/// The first column of the `network list` row holds the identifier. The
-/// hint store keys its entries with that value.
-fn profile_id_of(data_dir: &std::path::Path, network_type: &str) -> String {
-    let output = lptr_cmd(data_dir)
-        .env("LC_ALL", "C")
-        .args(["network", "list"])
-        .timeout(Duration::from_secs(10))
-        .output()
-        .expect("network list must run");
-    assert!(output.status.success(), "network list must succeed");
-    let text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.lines()
-        .find(|line| line.contains(network_type))
-        .and_then(|line| line.split_whitespace().next())
-        .unwrap_or_else(|| panic!("network list must hold a {network_type} row: {text}"))
-        .to_string()
-}
-
-/// Poll `network peers` until one address enters the list.
-///
-/// The overlay peer list is the candidate source of the command. A
-/// candidate that is absent gives the target error, so every case waits
-/// for the row first.
-fn wait_for_overlay_peer(data_dir: &std::path::Path, network: &str, address: &str) -> bool {
-    for _ in 0..PEER_LIST_BUDGET_SECS {
-        let output = lptr_cmd(data_dir)
-            .env("LC_ALL", "C")
-            .args(["network", "peers", network])
-            .timeout(Duration::from_secs(10))
-            .output()
-            .expect("network peers must run");
-        if String::from_utf8_lossy(&output.stdout).contains(address) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    false
-}
-
-/// Write one address hint into the hint store of a data directory.
-///
-/// The hint binds an overlay address of one profile to a Device ID. The
-/// Service reads it to name the Point behind a candidate. The file
-/// keeps the mode of the store.
-fn write_hint(
-    data_dir: &std::path::Path,
-    device_id: &str,
-    profile_id: &str,
-    address: &str,
-    port: u16,
-) {
-    let file = serde_json::json!({
-        "v": 1,
-        "hints": {
-            device_id: {
-                profile_id: {
-                    "address": address,
-                    "port": port,
-                    "last_success_utc": 1_789_000_000u64,
-                    "profile_added_utc": 1_789_000_000u64,
-                }
-            }
-        }
-    });
-    let path = data_dir.join("paths.json");
-    std::fs::write(
-        &path,
-        serde_json::to_string(&file).expect("the hint must serialize"),
-    )
-    .expect("the hint file must be written");
-    let mut mode = std::fs::metadata(&path)
-        .expect("the hint file must exist")
-        .permissions();
-    mode.set_mode(0o600);
-    std::fs::set_permissions(&path, mode).expect("the hint file must hold the store mode");
 }
 
 /// Report whether one line carries the symbols of the ceremony.
@@ -1001,7 +921,7 @@ fn grant_add_network_offline_peer_fails_within_dial_walk() {
     // The hint names the Point behind the address, so the command takes
     // the reverse path and no ceremony runs.
     let profile_id = profile_id_of(tmp_a.path(), "tailscale");
-    write_hint(
+    write_address_hint(
         tmp_a.path(),
         &peer_id,
         &profile_id,
@@ -1088,7 +1008,7 @@ fn grant_add_network_existing_grant_exits_zero() {
     );
 
     let profile_id = profile_id_of(tmp_a.path(), "tailscale");
-    write_hint(
+    write_address_hint(
         tmp_a.path(),
         &peer_id,
         &profile_id,

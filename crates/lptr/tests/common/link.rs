@@ -192,6 +192,28 @@ pub fn drive_grant_add(dialer: &Path, peer_dir: &Path, peer: &str, pick: Pick) -
     drive_flow(dialer, peer_dir, peer, None, pick, DialerCommand::GrantAdd)
 }
 
+/// Drive one `grant add --network` from the dialer to the peer.
+///
+/// `peer` names the overlay candidate: an address or a host name of the
+/// peer list. `network` names the profile that carries it.
+#[allow(dead_code)]
+pub fn drive_grant_add_network(
+    dialer: &Path,
+    peer_dir: &Path,
+    peer: &str,
+    network: &str,
+    pick: Pick,
+) -> LinkRun {
+    drive_flow(
+        dialer,
+        peer_dir,
+        peer,
+        Some(network),
+        pick,
+        DialerCommand::GrantAdd,
+    )
+}
+
 /// Drive one flow of either dialer command.
 #[allow(dead_code)]
 fn drive_flow(
@@ -516,7 +538,10 @@ fn spawn_dialer(
             process.args(["control", "request", "--network", name, peer])
         }
         (DialerCommand::ControlRequest, None) => process.args(["control", "request", peer]),
-        (DialerCommand::GrantAdd, _) => process.args(["grant", "add", peer]),
+        (DialerCommand::GrantAdd, Some(name)) => {
+            process.args(["grant", "add", "--network", name, peer])
+        }
+        (DialerCommand::GrantAdd, None) => process.args(["grant", "add", peer]),
     };
     let child = process
         .stdin(Stdio::piped())

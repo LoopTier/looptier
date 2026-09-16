@@ -81,6 +81,137 @@ pub fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: Seeded
     peer_id
 }
 
+/// Read the trust file of one data directory.
+///
+/// The answer is `None` when the file is absent. A failed command must
+/// leave the file as it was, so a case reads it before and after.
+#[allow(dead_code)]
+pub fn trust_file(data_dir: &Path) -> Option<serde_json::Value> {
+    let content = std::fs::read_to_string(data_dir.join("trust.json")).ok()?;
+    Some(
+        serde_json::from_str(&content)
+            .unwrap_or_else(|e| panic!("the trust file must be valid JSON: {e}")),
+    )
+}
+
+/// Return the record of one peer in the trust file of a data directory.
+#[allow(dead_code)]
+pub fn record_of(data_dir: &Path, peer_id: &str) -> Option<serde_json::Value> {
+    let value = trust_file(data_dir)?;
+    let peers = value["peers"].as_array()?.clone();
+    peers.into_iter().find(|row| row["device_id"] == peer_id)
+}
+
+/// Write one address hint into the hint store of a data directory.
+///
+/// The hint binds an overlay address of one profile to a Device ID. The
+/// Service reads it to name the Point behind a candidate. The file
+/// keeps the mode of the store.
+#[allow(dead_code)]
+pub fn write_address_hint(
+    data_dir: &Path,
+    device_id: &str,
+    profile_id: &str,
+    address: &str,
+    port: u16,
+) {
+    let file = serde_json::json!({
+        "v": 1,
+        "hints": {
+            device_id: {
+                profile_id: {
+                    "address": address,
+                    "port": port,
+                    "last_success_utc": 1_789_000_000u64,
+                    "profile_added_utc": 1_789_000_000u64,
+                }
+            }
+        }
+    });
+    let path = data_dir.join("paths.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&file).expect("the hint must serialize"),
+    )
+    .expect("the hint file must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the hint file must exist")
+        .permissions();
+    mode.set_mode(0o600);
+    std::fs::set_permissions(&path, mode).expect("the hint file must hold the store mode");
+}
+
+/// How long a node needs to reach the peer list of a Service.
+#[allow(dead_code)]
+pub const PEER_LIST_BUDGET_SECS: u64 = 45;
+
+/// Return the identifier of one network profile.
+///
+/// The first column of the `network list` row holds the identifier. The
+/// hint store keys its entries with that value. `network_type` names
+/// the stack kind of the row, such as `tailscale` or `easytier`.
+#[allow(dead_code)]
+pub fn profile_id_of(data_dir: &Path, network_type: &str) -> String {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["network", "list"])
+        .timeout(std::time::Duration::from_secs(10))
+        .output()
+        .expect("network list must run");
+    assert!(output.status.success(), "network list must succeed");
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.lines()
+        .find(|line| line.contains(network_type))
+        .and_then(|line| line.split_whitespace().next())
+        .unwrap_or_else(|| panic!("network list must hold a {network_type} row: {text}"))
+        .to_string()
+}
+
+/// Poll `network peers` until one address enters the list.
+///
+/// The overlay peer list is the candidate source of a network command.
+/// A candidate that is absent gives the target error, so a case waits
+/// for the row first.
+#[allow(dead_code)]
+pub fn wait_for_overlay_peer(data_dir: &Path, network: &str, address: &str) -> bool {
+    for _ in 0..PEER_LIST_BUDGET_SECS {
+        let output = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["network", "peers", network])
+            .timeout(std::time::Duration::from_secs(10))
+            .output()
+            .expect("network peers must run");
+        if String::from_utf8_lossy(&output.stdout).contains(address) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    false
+}
+
+/// Return the identifier of every inbound link request of a Point.
+///
+/// The first column of a request row holds the identifier. A case reads
+/// the set before and after a command, so a new request shows up as a
+/// new identifier.
+#[allow(dead_code)]
+pub fn request_ids(data_dir: &Path) -> Vec<String> {
+    let output = lptr_cmd(data_dir)
+        .env("LC_ALL", "C")
+        .args(["grant", "requests"])
+        .timeout(std::time::Duration::from_secs(20))
+        .output()
+        .expect("grant requests must run");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let first = line.split_whitespace().next()?;
+            let is_id = first.len() == 8 && first.chars().all(|c| c.is_ascii_hexdigit());
+            is_id.then(|| first.to_string())
+        })
+        .collect()
+}
+
 /// Write the identity file of one Point without a trust file.
 ///
 /// The service creates no identity while a trust file exists, so a

@@ -4,7 +4,12 @@
 
 mod common;
 
-use common::{ServiceProcess, detail_field, lptr_cmd};
+use common::headscale::join_one;
+use common::link::{Pick, drive_grant_add_network, self_device_id};
+use common::{
+    ServiceProcess, detail_field, lptr_cmd, profile_id_of, record_of, request_ids,
+    wait_for_overlay_peer, write_address_hint,
+};
 use std::process::{Command, Stdio};
 
 /// Poll `network show` until the profile reports the joined state.
@@ -745,6 +750,235 @@ fn stop_bound_with_a_slow_close() {
         warning.is_some(),
         "the service must warn about the abandoned close: {}",
         svc.captured_stdout().join("\n")
+    );
+}
+
+/// The bound of one short overlay command of the live case.
+const OVERLAY_COMMAND_BOUND: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Start a service that reaches no local network.
+///
+/// An invalid D-Bus address stops the Avahi contact on Linux. Every
+/// candidate of the case then comes from the overlay.
+fn overlay_only_service(data_dir: &std::path::Path) -> ServiceProcess {
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+    ServiceProcess::builder(data_dir)
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start()
+}
+
+/// Return the tailnet address of one joined profile.
+fn tailnet_address(show_out: &str) -> String {
+    let ips = detail_field(show_out, "IPs")
+        .unwrap_or_else(|| panic!("show must carry the address line: {show_out}"));
+    ips.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .find(|value| value.starts_with("100.64."))
+        .unwrap_or_else(|| panic!("the profile must hold a tailnet address: {show_out}"))
+        .to_string()
+}
+
+/// `grant add --network` over headscale, then one exec from the
+/// Controller.
+///
+/// The case runs the three paths of the command over one tailnet.
+///
+/// 1. B offers control of itself to A. No record exists, so the
+///    ceremony runs and the person at A picks the card.
+/// 2. A offers control of itself to B without an address hint. No
+///    source names the Point behind the candidate, so the ceremony runs
+///    again and a new request appears at B.
+/// 3. A offers control of itself to B with the hint in place. The hint
+///    names the Point, so the reverse path runs. No request appears at
+///    B, and no person acts there.
+///
+/// The ping of the new Controller then reaches the peer over the
+/// overlay path.
+///
+/// Falsification: return `None` from `resolve_overlay_device` in
+/// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
+/// request count at B grows, and the assertion goes RED.
+#[test]
+fn grant_add_over_headscale_then_ping() {
+    let hs_bin = common::headscale_bin();
+    let hs = HeadscaleFixture::start(&hs_bin);
+    let key_a = hs.create_user_and_key(&hs_bin, "user-a");
+    let key_b = hs.create_user_and_key(&hs_bin, "user-b");
+    let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
+    let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
+
+    let _svc_a = overlay_only_service(tmp_a.path());
+    let _svc_b = overlay_only_service(tmp_b.path());
+    join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &key_a);
+    join_one(tmp_b.path(), "ts-b", "node-b", &hs.url, &key_b);
+
+    let addr_a = tailnet_address(&wait_for_joined(tmp_a.path(), "ts-a", 60));
+    let addr_b = tailnet_address(&wait_for_joined(tmp_b.path(), "ts-b", 60));
+    assert!(
+        wait_for_overlay_peer(tmp_b.path(), "ts-b", &addr_a),
+        "A must reach the peer list of B"
+    );
+    assert!(
+        wait_for_overlay_peer(tmp_a.path(), "ts-a", &addr_b),
+        "B must reach the peer list of A"
+    );
+
+    let id_a = self_device_id(tmp_a.path());
+    let id_b = self_device_id(tmp_b.path());
+
+    // Step 1: the ceremony over the overlay. B offers control of itself
+    // and A picks the card that carries the symbols of B.
+    let run = drive_grant_add_network(tmp_b.path(), tmp_a.path(), &addr_a, "ts-b", Pick::True);
+    assert!(
+        run.request.success(),
+        "the offer must complete: {} {}",
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+    assert!(
+        run.request.stdout_text().contains("can now control"),
+        "the offer must report the grant: {}",
+        run.request.stdout_text()
+    );
+    let grant_on_b = record_of(tmp_b.path(), &id_a).expect("B must hold a record of A");
+    assert!(
+        !grant_on_b["control_grant"].is_null(),
+        "B must hold the grant of A: {grant_on_b}"
+    );
+    let link_on_a = record_of(tmp_a.path(), &id_b).expect("A must hold a record of B");
+    assert!(
+        !link_on_a["control_link"].is_null(),
+        "A must hold the control marker of B: {link_on_a}"
+    );
+    assert!(
+        link_on_a["control_grant"].is_null(),
+        "A must hold no grant of B yet: {link_on_a}"
+    );
+
+    // Step 2: A offers control of itself without a hint. The Service
+    // names no Point behind the candidate, so the ceremony runs.
+    assert!(
+        !tmp_a.path().join("paths.json").exists(),
+        "the responder of the ceremony must hold no hint"
+    );
+    let before_ids = request_ids(tmp_b.path());
+    let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["grant", "add", "--network", "ts-a", &addr_b])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the offer without a hint must start");
+    let mut new_request = None;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let ids = request_ids(tmp_b.path());
+        if let Some(id) = ids.iter().find(|id| !before_ids.contains(id)) {
+            new_request = Some(id.clone());
+            break;
+        }
+    }
+    let _ = ceremony.kill();
+    let _ = ceremony.wait();
+    assert!(
+        new_request.is_some(),
+        "the offer without a hint must run the ceremony at the peer"
+    );
+    let unchanged_on_a = record_of(tmp_a.path(), &id_b).expect("A must keep its record of B");
+    assert!(
+        unchanged_on_a["control_grant"].is_null(),
+        "an unanswered ceremony must write no grant: {unchanged_on_a}"
+    );
+    let unchanged_on_b = record_of(tmp_b.path(), &id_a).expect("B must keep its record of A");
+    assert!(
+        unchanged_on_b["control_link"].is_null(),
+        "an unanswered ceremony must write no marker at the peer: {unchanged_on_b}"
+    );
+
+    // Step 3: the hint names the Point, so the reverse path runs. No
+    // request appears at B, and no person acts there.
+    let profile_a = profile_id_of(tmp_a.path(), "tailscale");
+    write_address_hint(
+        tmp_a.path(),
+        &id_b,
+        &profile_a,
+        &addr_b,
+        lptr_transport::DEFAULT_PORT,
+    );
+    let before_ids = request_ids(tmp_b.path());
+    let reverse = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["grant", "add", "--network", "ts-a", &addr_b])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the reverse offer must run");
+    let reverse_out = String::from_utf8_lossy(&reverse.stdout).into_owned();
+    let reverse_err = String::from_utf8_lossy(&reverse.stderr).into_owned();
+    assert_eq!(
+        reverse.status.code(),
+        Some(0),
+        "the reverse path must exit with zero: {reverse_out} {reverse_err}"
+    );
+    assert!(
+        reverse_out.contains("can now control"),
+        "the reverse path must report the grant: {reverse_out} {reverse_err}"
+    );
+    let after_ids = request_ids(tmp_b.path());
+    assert!(
+        after_ids.iter().all(|id| before_ids.contains(id)),
+        "the reverse path must create no request at the peer: {after_ids:?}"
+    );
+    let granted_on_a = record_of(tmp_a.path(), &id_b).expect("A must hold a record of B");
+    assert!(
+        !granted_on_a["control_grant"].is_null(),
+        "A must hold the grant of B: {granted_on_a}"
+    );
+    let linked_on_b = record_of(tmp_b.path(), &id_a).expect("B must hold a record of A");
+    assert!(
+        !linked_on_b["control_link"].is_null(),
+        "B must hold the control marker of A: {linked_on_b}"
+    );
+
+    // The Controller reaches the peer over the overlay path.
+    let short_b = lptr_identity::DeviceId::parse(&id_b)
+        .expect("the Device ID of B must parse")
+        .short();
+    let ping = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["point", "ping", &short_b])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the ping must run");
+    assert!(
+        ping.status.success(),
+        "the ping of the Controller must succeed: {} {}",
+        String::from_utf8_lossy(&ping.stdout),
+        String::from_utf8_lossy(&ping.stderr)
+    );
+
+    let paths = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["point", "paths", &short_b])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the path list must run");
+    let paths_out = String::from_utf8_lossy(&paths.stdout).into_owned();
+    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
+    // the overlay is the only path. On macOS the Local candidate can
+    // win, so the case asserts the overlay row alone.
+    let overlay_row = paths_out
+        .lines()
+        .find(|line| line.contains(&profile_a))
+        .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
+    #[cfg(target_os = "linux")]
+    assert!(
+        overlay_row.starts_with('*'),
+        "the overlay row must be the active path: [{overlay_row}]"
+    );
+    assert!(
+        overlay_row.contains(&addr_b),
+        "the overlay row must name the address of the peer: [{overlay_row}]"
     );
 }
 

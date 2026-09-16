@@ -42,12 +42,14 @@ threads-required = "num-test-threads"
 
 # EasyTier seed profiles bind the fixed overlay port 21010. Two seeds
 # on one host contend for that port, and the bind failure surfaces only
-# later, so the tests that start a seed must run one at a time.
+# later, so the tests that start a seed must run one at a time. The
+# whole binary joins the group: every one of its tests starts a stack,
+# and one binary entry replaces the name list.
 [test-groups.easytier-seed]
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
+filter = "binary_id(=lptr::network_easytier)"
 test-group = "easytier-seed"
 
 # Each abandon test starts a real embedded Tailscale node. The node
@@ -97,7 +99,7 @@ test-group = "dnssd"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=two_profiles) | test(=easytier_peers) | test(=different_networks_stay_isolated) | test(=auto_address_assigns_a_virtual_address) | test(=same_network_id_with_different_secrets_stays_isolated) | test(=different_network_ids_with_one_secret_stays_isolated) | (binary_id(=lptr::network_easytier) & test(~stop_bound_))"
+filter = "binary_id(=lptr::network_easytier)"
 test-group = "easytier-seed"
 
 [profile.evidence.junit]
