@@ -361,8 +361,8 @@ fn rejects_version_one_preamble_and_stays_up() {
 /// A device of the earlier release names version 2 in its preamble. The
 /// listener reads the preamble before any TLS byte. It closes the
 /// connection at once and counts the refusal. The person then reads a
-/// failed dial on that device, and no stream starts with the message
-/// set of the earlier release.
+/// failed dial on that device. No stream starts with the message set
+/// of the earlier release.
 ///
 /// Falsification: accept every version byte in `parse_preamble`
 /// (lptr-proto). The listener then runs the TLS handshake, it sends

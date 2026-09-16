@@ -1627,8 +1627,8 @@ where
 ///
 /// The state of every other end comes from the result. `granted`
 /// follows the confirmation. `cancelled` follows a cancel message of
-/// the peer on the link stream: the command has no cancel of its own,
-/// and the Service of this release sends no such message. `denied`
+/// the peer on the link stream. The command has no cancel of its own.
+/// The Service of this release sends no such message. `denied`
 /// names a deny before the verification. `failed` names a failed
 /// verification. A deny arrives before the symbols, so a result without
 /// a triple is a deny.
