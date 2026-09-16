@@ -164,6 +164,13 @@ pub enum LinkMsg {
     VerifyResult {
         /// Whether the verification passed.
         ok: bool,
+        /// Why the verification failed.
+        ///
+        /// The field holds [`REASON_TIMEOUT`] when the verification
+        /// window of the target ran out before a pick. A wrong pick
+        /// carries no reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// The target denied the request.
     #[serde(rename = "link_deny")]
@@ -171,7 +178,8 @@ pub enum LinkMsg {
         /// Why the target denied the request.
         ///
         /// The field holds [`DENY_REASON_LINK_EXISTS`] when the record of
-        /// the target already holds the marker that the flow writes. A
+        /// the target already holds the marker that the flow writes. It
+        /// holds [`REASON_TIMEOUT`] when the pending window ran out. A
         /// deny by the person carries no reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
@@ -192,6 +200,15 @@ pub enum LinkMsg {
 /// own record for the dialer holds the marker that the flow writes.
 pub const DENY_REASON_LINK_EXISTS: &str = "link_exists";
 
+/// The reason of a flow that ended at a window expiry.
+///
+/// The responder sends it on `link_deny` when the pending window ran
+/// out, and on `verify_result` when the verification window ran out
+/// before a pick. The dialer of a grant flow maps it to
+/// [`TrustError::VerificationTimeout`], so the person reads the expiry
+/// and not a deny.
+pub const REASON_TIMEOUT: &str = "timeout";
+
 impl LinkMsg {
     /// Build the `link_info` message of one flow kind.
     pub fn link_info(display_name: &str, kind: LinkKind) -> Self {
@@ -199,6 +216,25 @@ impl LinkMsg {
             display_name: display_name.to_string(),
             kind: Some(kind.as_wire().to_string()),
         }
+    }
+}
+
+/// Report whether a message reason names a window expiry.
+fn is_timeout(reason: Option<&str>) -> bool {
+    reason == Some(REASON_TIMEOUT)
+}
+
+/// Return the error of a window expiry for a grant flow.
+///
+/// `grant add` has no status command and no cancel command. Its client
+/// reads the end of the flow from the one reply, so an expiry must
+/// reach it as the verification-timeout error. A control flow keeps the
+/// result of the earlier feature: the request ends without a link, and
+/// the status command names the end.
+fn grant_expiry(kind: LinkKind) -> Option<TrustError> {
+    match kind {
+        LinkKind::Grant => Some(TrustError::VerificationTimeout),
+        LinkKind::Control => None,
     }
 }
 
@@ -464,15 +500,29 @@ fn io_err(ctx: &str) -> impl FnOnce(std::io::Error) -> TrustError + '_ {
 /// The external decision for an inbound link request.
 ///
 /// The wire responder awaits a future that resolves to this value. The
-/// daemon delivers `Allow` when the human runs `access allow` and `Deny`
-/// when the human runs `access deny`. A pending-window timeout in the
-/// responder maps to `Deny`.
+/// daemon delivers `Allow` when the human runs `grant allow` and `Deny`
+/// when the human runs `grant deny`. A pending-window timeout in the
+/// responder ends the request too, and its `link_deny` carries the
+/// timeout reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResponderDecision {
     /// Proceed to the verification step.
     Allow,
     /// Deny the request and send `LinkDeny`.
     Deny,
+}
+
+/// How the pending window of the responder ended.
+///
+/// The responder keeps the two ends apart, because the deny of a
+/// person and the end of the window carry different reasons on the
+/// wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingEnd {
+    /// The person answered inside the window.
+    Answered(ResponderDecision),
+    /// The window ran out without an answer.
+    Expired,
 }
 
 /// Result of the responder link flow.
@@ -626,8 +676,8 @@ where
     let resolved = {
         let decision_or_timeout = async {
             match tokio::time::timeout(remaining, decision).await {
-                Ok(d) => d,
-                Err(_) => ResponderDecision::Deny,
+                Ok(d) => PendingEnd::Answered(d),
+                Err(_) => PendingEnd::Expired,
             }
         };
         tokio::pin!(decision_or_timeout);
@@ -692,7 +742,7 @@ where
         }
     };
 
-    if resolved == ResponderDecision::Deny {
+    if resolved != PendingEnd::Answered(ResponderDecision::Allow) {
         // The IPC handler may have already transitioned the state.
         // Ignore errors from deny(). The lock guard is scoped to
         // this block and dropped before the next await point.
@@ -707,13 +757,18 @@ where
                 });
             }
         }
-        // The person denied the request, so the message carries no
-        // reason.
+        // A deny by the person carries no reason. The end of the
+        // pending window carries the timeout reason, so the dialer
+        // reports an expiry and not a deny.
+        let reason = match resolved {
+            PendingEnd::Expired => Some(REASON_TIMEOUT.to_string()),
+            PendingEnd::Answered(_) => None,
+        };
         send_link_msg(
             stream,
             &mut session,
             link_stream_id,
-            &LinkMsg::LinkDeny { reason: None },
+            &LinkMsg::LinkDeny { reason },
         )
         .await?;
         return Ok(ResponderResult {
@@ -876,7 +931,10 @@ where
                     stream,
                     &mut session,
                     link_stream_id,
-                    &LinkMsg::VerifyResult { ok: true },
+                    &LinkMsg::VerifyResult {
+                        ok: true,
+                        reason: None,
+                    },
                 )
                 .await?;
 
@@ -973,12 +1031,16 @@ where
                     let _ = mgr.record_failure(&request_id, Direction::Inbound);
                 }
 
-                // Send verify_result ok=false.
+                // Send verify_result ok=false. The pick was wrong, so
+                // the message carries no reason.
                 send_link_msg(
                     stream,
                     &mut session,
                     link_stream_id,
-                    &LinkMsg::VerifyResult { ok: false },
+                    &LinkMsg::VerifyResult {
+                        ok: false,
+                        reason: None,
+                    },
                 )
                 .await?;
 
@@ -990,7 +1052,8 @@ where
             }
         }
         None => {
-            // The callback declined to pick. Record a failure.
+            // No pick arrived inside the verification window. Record a
+            // failure.
             {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                     context: "lock link manager".to_string(),
@@ -999,11 +1062,17 @@ where
                 let _ = mgr.record_failure(&request_id, Direction::Inbound);
             }
 
+            // The window ran out, so the message carries the timeout
+            // reason. The dialer then reports an expiry and not a
+            // failed verification.
             send_link_msg(
                 stream,
                 &mut session,
                 link_stream_id,
-                &LinkMsg::VerifyResult { ok: false },
+                &LinkMsg::VerifyResult {
+                    ok: false,
+                    reason: Some(REASON_TIMEOUT.to_string()),
+                },
             )
             .await?;
 
@@ -1358,10 +1427,10 @@ where
                     let _ = manager.lock().map(|mut mgr| {
                         let _ = mgr.cancel(&request_id);
                     });
-                    return Err(TrustError::Io {
+                    return Err(grant_expiry(kind).unwrap_or(TrustError::Io {
                         context: "verification window expired".to_string(),
                         source: std::io::Error::other("timeout"),
-                    });
+                    }));
                 }
                 VerifyOutcome::ReadError(e) => {
                     let _ = manager.lock().map(|mut mgr| {
@@ -1372,7 +1441,7 @@ where
             };
 
             match result_msg {
-                LinkMsg::VerifyResult { ok: true } => {
+                LinkMsg::VerifyResult { ok: true, .. } => {
                     // Check if a cancel arrived between the read and
                     // now. A non-blocking poll on cancel_rx: if it
                     // fires, send LinkCancel instead of LinkAck.
@@ -1420,13 +1489,20 @@ where
                         deny_reason: None,
                     })
                 }
-                LinkMsg::VerifyResult { ok: false } => {
+                LinkMsg::VerifyResult { ok: false, reason } => {
                     {
                         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                             context: "lock link manager".to_string(),
                             source: std::io::Error::other("poisoned"),
                         })?;
                         let _ = mgr.record_failure(&request_id, Direction::Outbound);
+                    }
+                    // The window of the peer ran out before a pick. The
+                    // grant flow reports that expiry to its client.
+                    if is_timeout(reason.as_deref())
+                        && let Some(expiry) = grant_expiry(kind)
+                    {
+                        return Err(expiry);
                     }
                     Ok(InitiatorResult {
                         request_id,
@@ -1452,6 +1528,13 @@ where
                     source: std::io::Error::other("poisoned"),
                 })?;
                 let _ = mgr.deny_outbound(&request_id);
+            }
+            // The pending window of the peer ran out. No person denied
+            // the offer, so the grant flow reports the expiry.
+            if is_timeout(reason.as_deref())
+                && let Some(expiry) = grant_expiry(kind)
+            {
+                return Err(expiry);
             }
             Ok(InitiatorResult {
                 request_id,

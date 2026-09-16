@@ -1011,9 +1011,11 @@ pub struct GrantPickResult {
 /// * `exists`: the peer already holds a grant on this Point.
 /// * `granted`: the peer holds a grant on this Point from now on.
 /// * `denied`: the person at the peer denied the offer.
-/// * `expired`: a window of the ceremony ran out.
 /// * `failed`: the verification failed, or the peer refused the stream.
 /// * `cancelled`: an end cancelled the flow.
+///
+/// A window of the ceremony that runs out is no state of the result.
+/// It reaches the client as the [`ERR_VERIFICATION_TIMEOUT`] error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrantAddResult {
     /// The peer's short (12-character) Device ID.

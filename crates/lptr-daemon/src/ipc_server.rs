@@ -1629,6 +1629,9 @@ where
 /// names a deny before the verification. `failed` names a failed
 /// verification. A deny arrives before the symbols, so a result without
 /// a triple is a deny.
+///
+/// A window that runs out is no state of the result. The flow answers
+/// with the verification-timeout error, and the caller maps it.
 fn grant_add_outcome(
     result: &lptr_trust::wire::InitiatorResult,
     peer_short_id: String,

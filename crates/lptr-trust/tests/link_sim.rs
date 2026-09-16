@@ -1349,6 +1349,92 @@ async fn external_decision_timeout() {
     }
 }
 
+/// The pending window of a grant offer ends as a timeout.
+///
+/// The dialer offers control of itself. No person answers at the peer,
+/// so the pending window of the peer runs out. The deny of the peer
+/// carries the timeout reason, and the dialer reports the expiry. The
+/// command of the dialer has no status command, so the expiry must
+/// reach its client as the timeout error and not as a deny.
+///
+/// Falsification: send `LinkDeny { reason: None }` at the end of the
+/// pending window in `run_responder` (map the expiry back to a deny).
+/// The dialer then answers with a deny and the error assertion goes
+/// RED.
+#[tokio::test(start_paused = true)]
+async fn grant_offer_timeout_reports_the_expiry() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let id_b2 = id_b.clone();
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b2,
+            "Device A",
+            LinkKind::Grant,
+            &mgr_a2,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    // No person answers at the peer. The decision future never
+    // resolves, so the pending window of the responder ends the
+    // request.
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b2,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+        )
+        .await
+    });
+
+    tokio::task::yield_now().await;
+    tokio::time::advance(std::time::Duration::from_secs(
+        lptr_trust::link::PENDING_WINDOW_SECS + 1,
+    ))
+    .await;
+
+    let init_result = match initiator.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the expiry must end the offer with an error"),
+    };
+    let resp_result = responder.await.unwrap().unwrap();
+
+    assert!(
+        matches!(init_result, lptr_trust::TrustError::VerificationTimeout),
+        "the expiry must reach the dialer as the timeout error: {init_result:?}"
+    );
+    assert!(!resp_result.linked, "the peer must not link on the timeout");
+    {
+        let ts = ts_a.lock().unwrap();
+        assert!(ts.is_empty(), "the dialer must write nothing on the expiry");
+    }
+    {
+        let ts = ts_b.lock().unwrap();
+        assert!(ts.is_empty(), "the peer must write nothing on the expiry");
+    }
+}
+
 /// The responder detects the requester's stream drop during the
 /// pending window and aborts within a bounded time.
 ///
