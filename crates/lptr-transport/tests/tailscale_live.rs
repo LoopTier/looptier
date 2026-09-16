@@ -515,7 +515,8 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
         .block_on(async { tokio::time::timeout(CONNECT_WAIT, accept).await })
         .expect("the accept must return inside the bound")
         .expect("the accept task must not panic")
-        .expect("the accept must give one connection");
+        .expect("the accept must give one connection")
+        .conn;
 
     assert_eq!(
         tracked_conns(),

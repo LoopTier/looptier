@@ -35,7 +35,9 @@ use lptr_ipc::{
     ERR_UNKNOWN_COMMAND, IdParams, NetworkAddParams, NetworkPeersParams, NetworkShowParams,
     PROTOCOL_VERSION, PointParams, ServerMsg, encode_body, read_msg, write_msg,
 };
-use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+};
 use lptr_trust::link::LinkKind;
 use support::external_signer::ExternalSigner;
 use support::live_link::{Service, holds_bytes, link_outcomes, link_the_two, ping_the_target};
@@ -203,7 +205,7 @@ impl NetworkStack for ScanStack {
         })
     }
 
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "the scan stack listens nowhere".to_string(),

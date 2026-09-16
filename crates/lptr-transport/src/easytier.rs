@@ -707,7 +707,11 @@ impl NetworkStack for EasytierNode {
         })
     }
 
-    fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
+    /// Accept one inbound connection of the node.
+    ///
+    /// The data plane names the peer of the accepted connection. The
+    /// result therefore carries the virtual address of that peer.
+    fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::AcceptResult> {
         let session = Arc::clone(&self.session);
         Box::pin(async move {
             let mut bind_op: u64 = 0;
@@ -830,7 +834,10 @@ impl NetworkStack for EasytierNode {
             }
             accept_oc.guard.defuse();
 
-            Ok(Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>)
+            Ok(crate::stack::OverlayAccept {
+                conn: Box::new(DataPlaneStream::new(session, stream)) as Box<dyn crate::Connection>,
+                peer_address: socket_addr_ip(&pa),
+            })
         })
     }
 
@@ -1276,6 +1283,24 @@ impl tokio::io::AsyncWrite for DataPlaneStream {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Render the IP of a data-plane address, without its port.
+///
+/// The data plane writes the family in every address that it hands
+/// back. Family 4 holds an IPv4 address in the first four bytes.
+/// Family 6 holds an IPv6 address in all sixteen. Every other value is
+/// an address that this build does not know, and it gives `None`.
+fn socket_addr_ip(addr: &DataPlaneSocketAddr) -> Option<String> {
+    match addr.family {
+        4 => {
+            let mut octets = [0u8; 4];
+            octets.copy_from_slice(&addr.address[..4]);
+            Some(std::net::Ipv4Addr::from(octets).to_string())
+        }
+        6 => Some(std::net::Ipv6Addr::from(addr.address).to_string()),
+        _ => None,
+    }
+}
 
 fn parse_ipv4_addr(addr: &str, port: u16) -> Result<DataPlaneSocketAddr, TransportError> {
     let ip: std::net::Ipv4Addr = addr.parse().map_err(|_| TransportError::Io {

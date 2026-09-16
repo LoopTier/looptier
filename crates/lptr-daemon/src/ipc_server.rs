@@ -665,46 +665,6 @@ fn resolve_overlay_device(
     lptr_identity::DeviceId::parse(device).ok()
 }
 
-/// Record the working overlay address of a Point.
-///
-/// The next dial of that Point reads the hint and reaches it without a
-/// peer list. The store holds routing data alone, so the write never
-/// touches the trust file. The I/O runs on a blocking thread.
-async fn record_overlay_hint(
-    daemon: &Daemon,
-    profile_id: &str,
-    peer: &lptr_identity::DeviceId,
-    address: &str,
-    port: u16,
-) {
-    let Some((data_dir, added)) = daemon.network_registry().lock().ok().map(|reg| {
-        let data_dir = reg.data_dir().to_path_buf();
-        let added = reg
-            .file_profile(profile_id)
-            .map(|fp| fp.added_utc)
-            .unwrap_or(0);
-        (data_dir, added)
-    }) else {
-        return;
-    };
-    let device = peer.full();
-    let profile_id = profile_id.to_string();
-    let address = address.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut hints = crate::network::hints::HintStore::load(&data_dir);
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let added = if added == 0 { now } else { added };
-        hints.put(&device, &profile_id, &address, port, now, added);
-        if let Err(e) = hints.save() {
-            tracing::warn!("overlay hint save: {e}");
-        }
-    })
-    .await;
-}
-
 /// Handle the `control_request` command.
 ///
 /// The service drives the full outbound link flow:
@@ -944,7 +904,9 @@ async fn handle_control_request_flow(
         if let Ok(ref r) = initiator_result
             && r.linked
         {
-            record_overlay_hint(daemon, &profile_id, &target_id, &peer_addr, port).await;
+            daemon
+                .record_overlay_peer(&profile_id, &target_id, &peer_addr, port)
+                .await;
         }
 
         // Send the final result. The peer_short_id uses the Device ID
@@ -1708,7 +1670,9 @@ async fn run_first_contact_grant_overlay(
     if let Some(Ok(ref result)) = flow
         && result.linked
     {
-        record_overlay_hint(daemon, &candidate.profile_id, &peer, address, port).await;
+        daemon
+            .record_overlay_peer(&candidate.profile_id, &peer, address, port)
+            .await;
     }
 
     match flow {

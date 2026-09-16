@@ -2962,7 +2962,13 @@ impl NetworkStack for TailscaleNode {
         })
     }
 
-    fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
+    /// Accept one inbound connection of the node.
+    ///
+    /// The accept result names no peer address. The node gives the
+    /// host program a local socket, and that socket carries no address
+    /// of the tailnet. The address needs a call of the node that reads
+    /// the connection of the overlay file.
+    fn listen(&self, port: u16) -> crate::stack::BoxFut<'_, crate::stack::AcceptResult> {
         // Assert the single-port invariant: every call must use the
         // same port, because the persistent listener is not keyed.
         if let Ok(mut lp) = self.listen_port.lock() {
@@ -3039,7 +3045,9 @@ impl NetworkStack for TailscaleNode {
             let raw = owned_fd.0;
             std::mem::forget(owned_fd);
             let stream = wrap_fd(raw)?;
-            Ok(Box::new(stream) as Box<dyn Connection>)
+            Ok(crate::stack::OverlayAccept::without_address(
+                Box::new(stream) as Box<dyn Connection>,
+            ))
         })
     }
 

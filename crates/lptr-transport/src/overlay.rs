@@ -36,7 +36,9 @@ impl OverlayTransport {
     }
 
     /// Accept one inbound connection through the overlay.
-    pub async fn accept(&self, port: u16) -> Result<Box<dyn Connection>, TransportError> {
+    ///
+    /// The result carries the stream and the address of the peer.
+    pub async fn accept(&self, port: u16) -> crate::stack::AcceptResult {
         self.stack.listen(port).await
     }
 

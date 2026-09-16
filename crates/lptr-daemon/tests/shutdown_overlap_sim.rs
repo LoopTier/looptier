@@ -10,7 +10,9 @@
 
 use lptr_daemon::Daemon;
 use lptr_transport::TransportError;
-use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+};
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -62,7 +64,7 @@ impl NetworkStack for SlowStack {
         })
     }
 
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(TransportError::Io {
                 context: "listen".into(),

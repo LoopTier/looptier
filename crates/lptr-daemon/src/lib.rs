@@ -1352,6 +1352,50 @@ impl Daemon {
         &self.overlay_semaphore
     }
 
+    /// Record the working overlay address of a Point.
+    ///
+    /// The next dial of that Point reads the hint and reaches it
+    /// without a peer list. Both ends of a flow write the same record.
+    /// A dialer writes the address that answered it. A responder
+    /// writes the address of the peer that the ceremony verified.
+    ///
+    /// The store holds routing data alone, so the write never touches
+    /// the trust file. The I/O runs on a blocking thread.
+    pub async fn record_overlay_peer(
+        &self,
+        profile_id: &str,
+        peer: &DeviceId,
+        address: &str,
+        port: u16,
+    ) {
+        let Some((data_dir, added)) = self.network_registry().lock().ok().map(|reg| {
+            let data_dir = reg.data_dir().to_path_buf();
+            let added = reg
+                .file_profile(profile_id)
+                .map(|fp| fp.added_utc)
+                .unwrap_or(0);
+            (data_dir, added)
+        }) else {
+            return;
+        };
+        let device = peer.full();
+        let profile_id = profile_id.to_string();
+        let address = address.to_string();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut hints = network::hints::HintStore::load(&data_dir);
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let added = if added == 0 { now } else { added };
+            hints.put(&device, &profile_id, &address, port, now, added);
+            if let Err(e) = hints.save() {
+                tracing::warn!("overlay hint save: {e}");
+            }
+        })
+        .await;
+    }
+
     /// Serve one inbound link-only connection to its end.
     ///
     /// Every inbound link dial of the Service reaches this call. The
@@ -1511,7 +1555,7 @@ impl Daemon {
         let overlay_profile_id = profile_id;
         let handle = tokio::spawn(async move {
             loop {
-                let conn = match stack.listen(port).await {
+                let accepted = match stack.listen(port).await {
                     Ok(c) => c,
                     Err(e) => {
                         // A failed listen ends the loop. The close of
@@ -1533,6 +1577,7 @@ impl Daemon {
                 let configs = Arc::clone(&configs);
                 let admission_daemon = Arc::clone(&daemon);
                 let inbound_profile = overlay_profile_id.clone();
+                let lptr_transport::stack::OverlayAccept { conn, peer_address } = accepted;
 
                 tokio::spawn(async move {
                     // The preamble of the dialer selects the policy.
@@ -1573,7 +1618,21 @@ impl Daemon {
                         lptr_secure::SessionMode::LinkOnly => {
                             // The call owns the stream and closes it at
                             // the end of the flow.
-                            admission_daemon.serve_link_only(stream, outcome).await;
+                            let end = admission_daemon.serve_link_only(stream, outcome).await;
+                            // The ceremony verified the peer. The
+                            // address of that peer is now the route
+                            // back to it, so this Point records it.
+                            // A failed, denied, or expired ceremony
+                            // reaches this line with no link, and it
+                            // records nothing.
+                            if let LinkOnlyEnd::Done(ref result) = end
+                                && result.linked
+                                && let Some(ref address) = peer_address
+                            {
+                                admission_daemon
+                                    .record_overlay_peer(&inbound_profile, &peer_id, address, port)
+                                    .await;
+                            }
                         }
                     }
                 });
@@ -3526,37 +3585,14 @@ pub async fn dial_session_by_id(
     {
         session.set_connected_via(profile.clone(), addr.clone(), port);
     }
-    // Record the address hint for overlay paths (M2). Clone data
-    // out of the lock and run the I/O on a blocking thread.
+    // Record the address hint for overlay paths. The next dial of the
+    // peer reads it and needs no peer list.
     if let Some(ref profile) = connected_profile
         && let Some((ref addr, dial_port)) = connected_addr
     {
-        let hint_data = daemon.network_registry().lock().ok().map(|reg| {
-            let data_dir = reg.data_dir().to_path_buf();
-            let added = reg
-                .file_profile(profile)
-                .map(|fp| fp.added_utc)
-                .unwrap_or(0);
-            (data_dir, added)
-        });
-        if let Some((data_dir, added)) = hint_data {
-            let dev = peer_id.full();
-            let pid = profile.clone();
-            let a = addr.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                let mut hints = network::hints::HintStore::load(&data_dir);
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                let add_t = if added == 0 { now } else { added };
-                hints.put(&dev, &pid, &a, dial_port, now, add_t);
-                if let Err(e) = hints.save() {
-                    tracing::warn!("hint save: {e}");
-                }
-            })
+        daemon
+            .record_overlay_peer(profile, peer_id, addr, dial_port)
             .await;
-        }
     }
 
     daemon

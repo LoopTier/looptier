@@ -13,7 +13,9 @@ use lptr_ipc::{
     CMD_CONTROL_REQUEST, CMD_GRANT_ALLOW, ClientMsg, ControlRequestParams, ERR_REQUEST_NOT_FOUND,
     IdParams, PROTOCOL_VERSION, ServerMsg, encode_body, read_msg, write_msg,
 };
-use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+};
 use lptr_trust::link::{LinkKind, RequestState};
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -61,7 +63,7 @@ impl NetworkStack for LoopbackStack {
         })
     }
 
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "fake overlay listen".to_string(),

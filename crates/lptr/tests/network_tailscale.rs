@@ -795,6 +795,12 @@ fn tailnet_address(show_out: &str) -> String {
 /// The ping of the new Controller then reaches the peer over the
 /// overlay path.
 ///
+/// The responder of a ceremony records the route back to the dialer
+/// from the address of the accept. The Tailscale node names no such
+/// address: it gives the host program a local socket. Step 3 of this
+/// case therefore writes the hint. The EasyTier case runs the same
+/// sequence on the recorded route.
+///
 /// Falsification: return `None` from `resolve_overlay_device` in
 /// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
 /// request count at B grows, and the assertion goes RED.
@@ -859,7 +865,7 @@ fn grant_add_over_headscale_then_ping() {
     // names no Point behind the candidate, so the ceremony runs.
     assert!(
         !tmp_a.path().join("paths.json").exists(),
-        "the responder of the ceremony must hold no hint"
+        "a Tailscale accept names no address, so the responder holds no route"
     );
     let before_ids = request_ids(tmp_b.path());
     let mut ceremony = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))

@@ -7,7 +7,9 @@ use lptr_daemon::Daemon;
 use lptr_daemon::network::NetworkType;
 use lptr_ipc::{CMD_DISCOVER, DiscoverParams, DiscoverResult, ServerMsg, decode_body, encode_body};
 use lptr_transport::TransportError;
-use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -51,7 +53,7 @@ impl NetworkStack for MixedPeerStack {
         })
     }
 
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(TransportError::Io {
                 context: "fake listen".into(),

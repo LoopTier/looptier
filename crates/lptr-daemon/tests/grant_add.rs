@@ -14,6 +14,7 @@ mod common;
 mod support;
 
 use common::seed_trust;
+use lptr_daemon::network::NetworkType;
 use lptr_daemon::{AuthzError, Capability, GrantStreamAnswer, SessionRequest};
 use lptr_identity::DeviceId;
 use lptr_ipc::{
@@ -21,6 +22,9 @@ use lptr_ipc::{
     PROTOCOL_VERSION, ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_secure::{DialKind, HandshakeOutcome, SessionMode};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayAccept, OverlayPeer, StackState,
+};
 use lptr_trust::link::LinkKind;
 use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
 use lptr_trust::wire::{self, InitiatorResult, ResponderDecision, ResponderResult};
@@ -36,6 +40,12 @@ const DUPLEX_SIZE: usize = 64 * 1024;
 
 /// The bound for one step of a case.
 const STEP: Duration = Duration::from_secs(10);
+
+/// The bound of a wait that must find no overlay route.
+///
+/// A ceremony that links records its route in a few milliseconds. This
+/// bound holds a wide margin over that time.
+const NO_ROUTE_BOUND: Duration = Duration::from_secs(2);
 
 /// The exporter material that stands for one handshake.
 const MATERIAL: [u8; 32] = [7u8; 32];
@@ -1066,6 +1076,29 @@ impl IpcClient {
         .expect("the request must go out");
     }
 
+    /// Send the `grant_add` command for one overlay candidate.
+    ///
+    /// The positional argument and the peer argument carry the same
+    /// text, the way the command line sends them.
+    async fn send_grant_add_network(&mut self, network: &str, peer: &str) {
+        let params = encode_body(&GrantAddParams {
+            point: peer.to_string(),
+            network: Some(network.to_string()),
+            peer: Some(peer.to_string()),
+        })
+        .expect("the params must encode");
+        write_msg(
+            &mut self.stream,
+            &ClientMsg::Request {
+                v: PROTOCOL_VERSION,
+                cmd: CMD_GRANT_ADD.to_string(),
+                params,
+            },
+        )
+        .await
+        .expect("the request must go out");
+    }
+
     /// Read one message of the service.
     async fn read(&mut self, bound: Duration) -> ServerMsg {
         tokio::time::timeout(bound, read_msg(&mut self.stream))
@@ -1187,6 +1220,379 @@ async fn two_grant_add_share_one_flow() {
         1,
         "one request at a time must stand at the peer"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The overlay harness
+// ---------------------------------------------------------------------------
+
+/// The overlay address that stands for the dialer of a case.
+const DIALER_ADDRESS: &str = "198.51.100.2";
+
+/// The overlay address that stands for the peer of a case.
+const PEER_ADDRESS: &str = "198.51.100.3";
+
+/// The network name of the overlay profile of a case.
+const OVERLAY_NET: &str = "sim-net";
+
+/// The profile identifier of the overlay profile of a case.
+const OVERLAY_PROFILE: &str = "sim-profile";
+
+/// A fake overlay stack that dials one local TCP port.
+///
+/// The peer list holds one row, and that row names the peer of the
+/// case. A command over the overlay therefore resolves the candidate
+/// from the production lookup. The dial reaches the listener of the
+/// case on the loopback interface. The counter holds the number of
+/// dials.
+struct DialStack {
+    /// The port of the listener of the peer.
+    port: u16,
+    /// The number of dials that this stack started.
+    dials: Arc<AtomicUsize>,
+}
+
+impl NetworkStack for DialStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        vec![OverlayPeer {
+            name: "peer-node".to_string(),
+            address: PEER_ADDRESS.to_string(),
+            presence: "online".to_string(),
+        }]
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        self.dials.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let port = self.port;
+        Box::pin(async move {
+            match tokio::net::TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(stream) => Ok(Box::new(stream) as Box<dyn lptr_transport::Connection>),
+                Err(source) => Err(lptr_transport::TransportError::Io {
+                    context: "the fake overlay dial".to_string(),
+                    source,
+                }),
+            }
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the dial stack listens nowhere".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A fake overlay stack that accepts on one local TCP listener.
+///
+/// Each accept names the overlay address of the dialer, the way a real
+/// overlay accept does. A stack built without an address stands for a
+/// backend that cannot name the peer.
+struct AcceptStack {
+    /// The listener of the accepts.
+    listener: tokio::net::TcpListener,
+    /// The overlay address that every accept reports.
+    peer_address: Option<String>,
+}
+
+impl NetworkStack for AcceptStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        vec![OverlayPeer {
+            name: "dialer-node".to_string(),
+            address: DIALER_ADDRESS.to_string(),
+            presence: "online".to_string(),
+        }]
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the accept stack dials nowhere".to_string(),
+                source: std::io::Error::other("not supported"),
+            })
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        Box::pin(async move {
+            let (stream, _) = self.listener.accept().await.map_err(|source| {
+                lptr_transport::TransportError::Io {
+                    context: "the fake overlay accept".to_string(),
+                    source,
+                }
+            })?;
+            Ok(OverlayAccept {
+                conn: Box::new(stream) as Box<dyn lptr_transport::Connection>,
+                peer_address: self.peer_address.clone(),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Register the overlay profile of a case on a Service.
+fn register_overlay(service: &Service, stack: Arc<dyn NetworkStack>) {
+    {
+        let mut registry = service
+            .daemon
+            .network_registry()
+            .lock()
+            .expect("the registry lock must hold");
+        registry
+            .add(
+                OVERLAY_PROFILE.to_string(),
+                NetworkType::Easytier,
+                OVERLAY_NET.to_string(),
+                None,
+            )
+            .expect("the registry must accept the profile");
+    }
+    assert!(
+        service
+            .daemon
+            .insert_test_stack(OVERLAY_PROFILE.to_string(), stack),
+        "the stack must reach the overlay state"
+    );
+}
+
+/// Give a Service an overlay profile that dials the peer of a case.
+///
+/// The return value counts the dials of that profile.
+fn serve_overlay_dials(service: &Service, port: u16) -> Arc<AtomicUsize> {
+    let dials = Arc::new(AtomicUsize::new(0));
+    let stack = Arc::new(DialStack {
+        port,
+        dials: Arc::clone(&dials),
+    });
+    register_overlay(service, stack);
+    dials
+}
+
+/// Start the overlay accept loop of a Service on a local listener.
+///
+/// The Service runs the production accept loop of the daemon. Every
+/// connection of that listener therefore takes the overlay path: the
+/// handshake, the link responder, and the route record. The address
+/// argument is the overlay address that each accept reports.
+///
+/// The return value holds the port of the listener and the task of the
+/// accept loop. The case aborts that task at its end.
+async fn serve_overlay_accepts(
+    service: &Service,
+    peer_address: Option<&str>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("the listener must bind");
+    let port = listener
+        .local_addr()
+        .expect("the listener must hold an address")
+        .port();
+    service
+        .daemon
+        .set_handshake_materials(port, service.server_configs());
+    let stack = Arc::new(AcceptStack {
+        listener,
+        peer_address: peer_address.map(str::to_string),
+    });
+    register_overlay(service, Arc::clone(&stack) as Arc<dyn NetworkStack>);
+    let task = service
+        .daemon
+        .spawn_overlay_accept(stack as Arc<dyn NetworkStack>, OVERLAY_PROFILE.to_string())
+        .expect("the accept loop must start");
+    (port, task)
+}
+
+/// Return the overlay route that a Service holds for a Point.
+fn route_of(service: &Service, peer: &DeviceId) -> Option<(String, u16)> {
+    lptr_daemon::network::hints::HintStore::load(service.data_dir.path())
+        .get(&peer.full(), OVERLAY_PROFILE)
+        .map(|hint| (hint.address.clone(), hint.port))
+}
+
+/// Wait until a Service holds an overlay route for a Point.
+///
+/// The responder writes the route after the ceremony ends, so the
+/// answer of the command can arrive first. The wait ends at the first
+/// route, or at `bound`.
+async fn wait_for_route(
+    service: &Service,
+    peer: &DeviceId,
+    bound: Duration,
+) -> Option<(String, u16)> {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if let Some(route) = route_of(service, peer) {
+            return Some(route);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+/// Run one overlay offer and let the person at the peer pick a card.
+///
+/// The command runs through the production IPC server of the dialer.
+/// The stack of the dialer reaches the accept loop of the peer, so
+/// both ends run the production overlay path.
+///
+/// `allow` says what the person at the peer does. `true` picks the
+/// card of the dialer. `false` denies the request.
+async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> ServerMsg {
+    let socket = dialer.data_dir.path().join("overlay.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&dialer.daemon), uid);
+    let mut client = IpcClient {
+        stream: tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    client
+        .send_grant_add_network(OVERLAY_NET, PEER_ADDRESS)
+        .await;
+
+    let request_id = wait_for_inbound(peer).await;
+    if !allow {
+        peer.daemon.decision_registry().resolve_deny(&request_id);
+        return client.read(STEP).await;
+    }
+    let handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let cards = tokio::time::timeout(STEP, handles.cards_rx)
+        .await
+        .expect("the cards must arrive")
+        .expect("the wire responder must send the cards");
+    let triple = match client.read(STEP).await {
+        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
+            .expect("the update must decode")
+            .triple
+            .expect("the update must carry the symbols"),
+        other => panic!("the command must stream the symbols: {other:?}"),
+    };
+    let pick = cards
+        .cards
+        .iter()
+        .position(|card| *card == triple)
+        .expect("one card must carry the symbols of the dialer");
+    handles
+        .pick_tx
+        .send(pick)
+        .expect("the pick must reach the wire");
+    client.read(STEP).await
+}
+
+// ---------------------------------------------------------------------------
+// The overlay cases
+// ---------------------------------------------------------------------------
+
+/// A finished overlay ceremony gives both ends a route.
+///
+/// The dialer offers control of itself over the overlay. The person at
+/// the peer picks the card of the dialer, so the ceremony verifies the
+/// identity behind the address. Both ends then hold the route of the
+/// other one: the dialer holds the address that answered it, and the
+/// peer holds the address that reached it. The new Controller needs no
+/// second ceremony to reach the Point that it now controls.
+///
+/// Falsification: drop the route record of the link-only branch in
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. The peer then
+/// holds no route and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overlay_ceremony_gives_both_ends_a_route() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let dials = serve_overlay_dials(&dialer, port);
+
+    let reply = offer_over_overlay(&dialer, &peer, true).await;
+    let result = final_result(reply);
+    assert_eq!(result.state, "granted", "the offer must grant");
+    assert_eq!(
+        dials.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the offer must make one dial"
+    );
+
+    // The peer of the ceremony holds the route back to the dialer.
+    let at_peer = wait_for_route(&peer, &dialer.device_id(), STEP)
+        .await
+        .expect("the peer must record the route of the dialer");
+    assert_eq!(
+        at_peer,
+        (DIALER_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT),
+        "the peer must record the address that reached it"
+    );
+
+    // The dialer holds the same record for its own side.
+    let at_dialer =
+        route_of(&dialer, &peer.device_id()).expect("the dialer must record the route of the peer");
+    assert_eq!(
+        at_dialer,
+        (PEER_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT),
+        "the dialer must record the address that answered it"
+    );
+    accepts.abort();
+}
+
+/// A denied overlay ceremony records no route.
+///
+/// The person at the peer denies the request, so no ceremony verifies
+/// the identity behind the address. Neither end writes a marker, and
+/// the peer records no route of the dialer.
+///
+/// Falsification: record the route of the link-only branch in
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs` without the link
+/// check. The peer then holds a route and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn denied_overlay_ceremony_records_no_route() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let _dials = serve_overlay_dials(&dialer, port);
+
+    let result = final_result(offer_over_overlay(&dialer, &peer, false).await);
+    assert_eq!(result.state, "denied", "the offer must report the denial");
+
+    // The record of the route follows the ceremony, not the dial.
+    assert_eq!(
+        wait_for_route(&peer, &dialer.device_id(), NO_ROUTE_BOUND).await,
+        None,
+        "the denied ceremony must record no route of the dialer"
+    );
+    assert_eq!(record_count(&peer), 0, "the peer must write no record");
+    assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
+    accepts.abort();
 }
 
 /// Read the result of a final reply.

@@ -50,6 +50,34 @@ pub type BoxFut<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> +
 /// The result type for connection operations.
 pub type ConnResult = Result<Box<dyn super::Connection>, super::TransportError>;
 
+/// One inbound connection of an overlay stack.
+///
+/// The stream carries the bytes of the connection. The address names
+/// the peer that opened it. A responder that authenticates the peer
+/// records that address as the route back to it.
+pub struct OverlayAccept {
+    /// The byte stream of the connection.
+    pub conn: Box<dyn super::Connection>,
+    /// The overlay address of the peer, without a port.
+    ///
+    /// The value is `None` when the stack cannot name the address.
+    /// The responder then records no route.
+    pub peer_address: Option<String>,
+}
+
+impl OverlayAccept {
+    /// Build an accept result that names no peer address.
+    pub fn without_address(conn: Box<dyn super::Connection>) -> Self {
+        Self {
+            conn,
+            peer_address: None,
+        }
+    }
+}
+
+/// The result type of one overlay accept.
+pub type AcceptResult = Result<OverlayAccept, super::TransportError>;
+
 /// Hold the close of an embedded node (test hook).
 ///
 /// The positive control of the shutdown bound needs a close that runs
@@ -121,9 +149,12 @@ pub trait NetworkStack: Send + Sync {
     /// Dial a peer address through the overlay and return a byte stream.
     fn dial(&self, addr: &str, port: u16) -> BoxFut<'_, ConnResult>;
 
-    /// Listen for inbound connections on the overlay and return an
-    /// accept stream.
-    fn listen(&self, port: u16) -> BoxFut<'_, ConnResult>;
+    /// Accept one inbound connection on the overlay.
+    ///
+    /// The result carries the byte stream and the address of the peer.
+    /// A stack that cannot name that address answers with
+    /// [`OverlayAccept::without_address`].
+    fn listen(&self, port: u16) -> BoxFut<'_, AcceptResult>;
 
     /// Return the raw status as a JSON value for detailed queries.
     ///

@@ -14,7 +14,9 @@ mod common;
 use common::{Party, accept_as, seed_trust};
 use lptr_daemon::Daemon;
 use lptr_identity::{DeviceId, SpkiDer};
-use lptr_transport::stack::{BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState};
+use lptr_transport::stack::{
+    AcceptResult, BoxFut, ConnResult, NetworkStack, OverlayPeer, StackState,
+};
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -64,7 +66,7 @@ impl NetworkStack for LoopbackStack {
             Ok(Box::new(tcp) as Box<dyn lptr_transport::Connection>)
         })
     }
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "not implemented".into(),
@@ -114,7 +116,7 @@ impl NetworkStack for DeadStack {
             })
         })
     }
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "dead".into(),
@@ -170,7 +172,7 @@ impl NetworkStack for SlowStack {
             })
         })
     }
-    fn listen(&self, _port: u16) -> BoxFut<'_, ConnResult> {
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async {
             Err(lptr_transport::TransportError::Io {
                 context: "slow".into(),
