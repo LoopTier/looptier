@@ -106,9 +106,9 @@ impl HintStore {
     /// Save the hint store to disk with mode 0600.
     ///
     /// The save writes a temporary file in the directory of the store
-    /// first. It gives that file the mode of the store, it flushes the
-    /// bytes to the disk, and it then renames the file over the store.
-    /// A reader of the store therefore sees the old file or the new
+    /// first. It gives that file the mode of the store. It flushes the
+    /// bytes to the disk. It then renames the file over the store. A
+    /// reader of the store therefore sees the old file or the new
     /// file, and never a part of one.
     ///
     /// The rename needs the same directory, because a rename works
@@ -134,9 +134,9 @@ impl HintStore {
 
     /// Write the bytes of the store into one temporary file.
     ///
-    /// The file takes the mode of the store at its creation, so no
-    /// other user reads it between the two steps. The flush puts the
-    /// bytes on the disk before the rename.
+    /// The file takes the mode of the store at its creation. No other
+    /// user therefore reads it between the two steps. The flush puts
+    /// the bytes on the disk before the rename.
     fn write_temp(temp: &Path, content: &[u8]) -> Result<(), std::io::Error> {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
@@ -269,8 +269,8 @@ mod tests {
     /// loads the store at the same time. Every load finds the whole
     /// store, because the rename replaces the file in one step.
     ///
-    /// A load of a broken file gives an empty store, so a truncated
-    /// file shows up in the count of the entries.
+    /// A load of a broken file gives an empty store. A truncated file
+    /// therefore shows up in the count of the entries.
     ///
     /// Falsification: write the content over the store file instead of
     /// the temporary file and the rename. A load then finds a part of

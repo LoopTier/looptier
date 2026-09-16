@@ -1473,9 +1473,9 @@ impl Daemon {
     /// below ends the connection.
     ///
     /// `route` names the overlay address of the peer. A flow with such
-    /// a route records it as soon as the ceremony proves the identity
-    /// of the peer, and before the answer of this end leaves. The
-    /// command at the peer therefore finds the route when it ends. A
+    /// a route records it at the proof of the identity. The record
+    /// stands before the answer of this end leaves. The command at the
+    /// peer therefore finds the route when it ends. A
     /// denied, an expired, and a failed ceremony record nothing. An
     /// accept of the local network carries no route, because discovery
     /// names that path.
@@ -2376,10 +2376,10 @@ pub fn log_link_refusal(error: &lptr_trust::TrustError) {
 
 /// The overlay route that one inbound flow can record.
 ///
-/// The accept loop of an overlay profile builds the value from the
-/// profile of the loop and the address of the peer. A ceremony that
-/// proves the identity of that peer records the route, so the new
-/// Controller reaches the Point without a second ceremony.
+/// The accept loop of an overlay profile builds the value. It takes
+/// the profile of the loop and the address of the peer. A ceremony
+/// that proves the identity of that peer records the route. The new
+/// Controller then reaches the Point with no second ceremony.
 #[derive(Debug, Clone)]
 pub struct OverlayRoute {
     /// The identifier of the overlay profile.

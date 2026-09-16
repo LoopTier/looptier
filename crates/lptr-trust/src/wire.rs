@@ -617,16 +617,16 @@ where
 /// Run the responder side of the link flow with a hook at the pick.
 ///
 /// The flow is the one of [`run_responder`]. The difference is
-/// `on_verified`. The hook runs one time, after the pick of the person
-/// proves the identity of the peer, and before the answer of this end
-/// leaves. The command of the peer therefore finds the work of the hook
-/// when it returns.
+/// `on_verified`. The hook runs one time. It runs after the pick of
+/// the person proves the identity of the peer. It runs before the
+/// answer of this end leaves. The command of the peer therefore finds
+/// the work of the hook when it returns.
 ///
 /// A denied, an expired, and a failed ceremony all end before that
 /// point. The hook of such a flow never runs.
 ///
-/// The hook is async, so the caller can write a file or take a lock
-/// without a block of a tokio worker.
+/// The hook is async. The caller can therefore write a file or take a
+/// lock with no block of a tokio worker.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut>(
     stream: &mut S,

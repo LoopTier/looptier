@@ -1698,8 +1698,8 @@ async fn denied_overlay_ceremony_records_no_route() {
 ///
 /// The peer runs `serve_link_only` with the route of the dialer, the
 /// call of an overlay accept. The dialer runs the link runner. The
-/// relay holds each answer of the peer for one moment, and it reads
-/// the route store of the peer while the confirmation travels.
+/// relay holds each answer of the peer for one moment. It reads the
+/// route store of the peer while the confirmation travels.
 ///
 /// The answer is what the store of the peer held at that moment. It
 /// is `None` when no confirmation left the peer.
@@ -1749,8 +1749,8 @@ async fn route_before_the_answer(dialer: &Service, peer: &Service) -> Option<boo
             .await
     });
 
-    // The dialer reports its symbols through the verify callback, so
-    // the person at the peer can pick the card of the dialer.
+    // The dialer reports its symbols through the verify callback. The
+    // person at the peer then picks the card of the dialer.
     let (triple_tx, triple_rx) = tokio::sync::oneshot::channel();
     let peer_id = peer.device_id();
     let dialer_manager = Arc::clone(dialer.daemon.link_manager());

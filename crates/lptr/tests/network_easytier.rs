@@ -471,9 +471,9 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// 2. A pings B over the recorded route. No step of the case touches
 ///    the file of the routes.
 /// 3. The Service of A restarts and the route file moves aside. No
-///    Session and no route then name the Point behind the candidate,
-///    so the offer of A runs the ceremony and a new request appears
-///    at B.
+///    Session and no route then name the Point of the candidate. The
+///    offer of A therefore runs the ceremony, and a new request
+///    appears at B.
 /// 4. The route comes back. A offers control of itself to B, and the
 ///    route names the Point. The reverse path therefore runs, no
 ///    request appears at B, and no person acts there.
@@ -554,8 +554,8 @@ fn lan_grant_add_over_easytier_then_ping() {
     );
 
     // The ceremony gave the responder the route back to the dialer.
-    // The peer records that route before its answer leaves, so the
-    // case reads the file one time and waits for nothing.
+    // The peer records that route before its answer leaves. The case
+    // therefore reads the file one time and waits for nothing.
     let profile_a = profile_id_of(tmp_a.path(), "easytier");
     let recorded = address_hint(tmp_a.path(), &id_b, &profile_a).unwrap_or_else(|| {
         panic!("the ceremony must give A the route of B on profile {profile_a}")
