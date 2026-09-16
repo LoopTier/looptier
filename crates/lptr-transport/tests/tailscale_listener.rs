@@ -242,6 +242,10 @@ fn a_tracked_listener_delivers_one_descriptor() {
 /// that it received. The far end of that socket then reads the end of
 /// its stream, and the connection retires.
 ///
+/// The accept also retires the listener. The stream of the two
+/// sockets holds a part of a record at that point. A later close of
+/// the listener therefore finds no record.
+///
 /// Falsification: drop the `readFrameTail` call of
 /// `TsnetAcceptTracked` in `go/looptier_listener.go` and give the
 /// descriptor to the caller. The accept then answers a short record,
@@ -271,10 +275,81 @@ fn a_short_record_ends_the_accept_with_an_error() {
     close_fd(far_end);
     assert_eq!(
         close_test_listener(ld),
-        0,
-        "the retirement must find the record"
+        libc::EBADF,
+        "the accept must have retired the listener"
     );
     close_fd(ld);
+}
+
+/// A short record never takes the record that follows it.
+///
+/// The overlay sends a part of one record, and it then sends a whole
+/// record. The accept reads the part and waits for the rest of it.
+/// The bytes that wait are the next record, so that rest never
+/// arrives. The accept must refuse the short record. It must leave
+/// the next record alone.
+///
+/// The stream of the two sockets then holds bytes without an owner.
+/// No later accept can align with them. The accept therefore retires the
+/// listener. The record leaves the table, and a later accept reports
+/// EBADF. Every descriptor of the two records closes, so both far
+/// ends read the end of their stream.
+///
+/// Falsification: read the tail with a plain read in `readFrameTail`
+/// of `go/looptier_listener.go` (`syscall.Read(fd, rest)`). The read
+/// then takes the first byte of the next record as the tail. The
+/// accept answers the short record, and the case goes RED.
+#[test]
+fn a_short_record_never_takes_the_next_record() {
+    let ld = open_test_listener().expect("the listener record must open");
+    let (short_end, short_far) = socket_pair();
+    let (whole_end, whole_far) = socket_pair();
+
+    // The overlay sends a part of one record, and a whole record
+    // behind it.
+    assert!(
+        send_short_test_conn(ld, short_end),
+        "the short record must reach the socket of the listener"
+    );
+    assert!(
+        send_test_conn(ld, whole_end),
+        "the whole record must reach the socket of the listener"
+    );
+
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse a short record");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    // The two sockets of the listener end, so no misaligned byte
+    // stays.
+    assert_eq!(
+        tracked_listeners(),
+        0,
+        "the short record must retire the listener"
+    );
+    assert_eq!(
+        accept_test_conn(ld).expect_err("a later accept must find no listener"),
+        libc::EBADF,
+        "a later accept must report EBADF"
+    );
+    assert_eq!(
+        close_test_listener(ld),
+        libc::EBADF,
+        "the record must leave the table at the short record"
+    );
+
+    // The host program closes its own copy last. Every descriptor of
+    // the two records then closes.
+    close_fd(ld);
+    assert!(
+        wait_for_eof(short_far, EOF_WAIT),
+        "the accept must close the descriptor of the short record"
+    );
+    assert!(
+        wait_for_eof(whole_far, EOF_WAIT),
+        "the whole record must reach no caller of the accept"
+    );
+    close_fd(short_far);
+    close_fd(whole_far);
 }
 
 /// A close of the listener leaves a reused descriptor number alone.

@@ -195,6 +195,24 @@ const frameTailBound = 2 * time.Second
 // errShortFrame names a record that never arrived in full.
 var errShortFrame = errors.New("the record of the connection arrived in part")
 
+// errPartialFrame names a record that left this side in part.
+//
+// The socket of the pair then holds the head of a record. No later
+// record can align with those bytes.
+var errPartialFrame = errors.New("the record of the connection left in part")
+
+// errNextRecord names a tail read that met the next record.
+//
+// The rights of that read name the descriptor of the next record. The
+// rest of the record in hand therefore never arrived.
+var errNextRecord = errors.New("the next record follows a record that arrived in part")
+
+// rightsBytes is the size of the control buffer of one record.
+//
+// Each record of this file carries one descriptor. The buffer takes
+// the control message of one such record.
+var rightsBytes = unix.CmsgLen(int(unsafe.Sizeof((C.int)(0))))
+
 // sendFrame sends one whole record with its descriptor.
 //
 // The first call carries the rights of the descriptor. A stream
@@ -202,7 +220,9 @@ var errShortFrame = errors.New("the record of the connection arrived in part")
 // frame then follows in plain writes. The rights ride on the first
 // byte, so the later writes carry no control message.
 //
-// It returns nil when the whole frame reached the socket.
+// It returns nil when the whole frame reached the socket. It returns
+// errPartialFrame when a part of the frame reached it. It returns the
+// error of the failed call when no byte left this side.
 func sendFrame(fd int, frame []byte, rights []byte) error {
 	var sent int
 	for {
@@ -223,10 +243,11 @@ func sendFrame(fd int, frame []byte, rights []byte) error {
 			continue
 		}
 		if err != nil {
-			return err
+			// The head of the record stands on the socket.
+			return fmt.Errorf("%w: %v", errPartialFrame, err)
 		}
 		if n <= 0 {
-			return errShortFrame
+			return errPartialFrame
 		}
 		sent += n
 	}
@@ -237,10 +258,20 @@ func sendFrame(fd int, frame []byte, rights []byte) error {
 //
 // The call polls the socket first, because a blocking read would
 // stand there for the life of the listener. A frame that stops inside
-// the bound gives errShortFrame, and the caller then retires the
-// connection of that frame.
+// the bound gives errShortFrame.
+//
+// The read takes a control buffer of its own. Each record of this
+// file carries its descriptor on the first byte of the record. Rights
+// in this read therefore name the next record, and the rest of the
+// record in hand never arrived. The call closes those descriptors and
+// gives errNextRecord.
+//
+// The caller retires the socket pair on every error of this call. The
+// stream of that pair then holds a part of a record. No later accept
+// can align with it.
 func readFrameTail(fd int, rest []byte) error {
 	deadline := time.Now().Add(frameTailBound)
+	oob := make([]byte, rightsBytes)
 	for len(rest) > 0 {
 		wait := time.Until(deadline)
 		if wait <= 0 {
@@ -257,12 +288,20 @@ func readFrameTail(fd int, rest []byte) error {
 		if ready == 0 {
 			return errShortFrame
 		}
-		n, err := syscall.Read(fd, rest)
+		n, oobn, _, _, err := syscall.Recvmsg(fd, rest, oob, 0)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil {
 			return err
+		}
+		if oobn > 0 {
+			// The bytes belong to the next record. Every
+			// descriptor of that record leaves here.
+			if scms, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil {
+				closeReceived(rightsOf(scms))
+			}
+			return errNextRecord
 		}
 		if n == 0 {
 			// The sender closed its end, so no byte can follow.
@@ -308,19 +347,21 @@ func closeReceived(fds []int) {
 // therefore never closes the number under the send call. The send
 // either reaches the socket of the listener, or it does not run.
 //
-// It reports whether the descriptor reached the socket. The caller
-// closes the connection on a false answer.
-func sendConnFd(l *trackedListener, connFd C.int, id uint64) bool {
+// It returns nil when the whole record reached the socket. It returns
+// errSendRefused for a retired record. It returns errPartialFrame
+// when the head of the record reached the socket and the rest did
+// not. The caller closes the connection on every error.
+func sendConnFd(l *trackedListener, connFd C.int, id uint64) error {
 	trackedListeners.mu.Lock()
 	if l.closed {
 		trackedListeners.mu.Unlock()
-		return false
+		return errSendRefused
 	}
 	dup, err := dupCloseOnExec(l.sendFd)
 	trackedListeners.mu.Unlock()
 	if err != nil {
 		l.logf("looptier.accept: dup: %v", err)
-		return false
+		return err
 	}
 	defer syscall.Close(dup)
 
@@ -329,13 +370,13 @@ func sendConnFd(l *trackedListener, connFd C.int, id uint64) bool {
 	rights := syscall.UnixRights(int(connFd))
 	if err := sendFrame(dup, wire[:], rights); err != nil {
 		// The host program closed its end of the pair, or the
-		// retirement of the record shut the socket down. A frame
-		// that went in part ends here as well: the receiver of such
-		// a frame retires the connection.
+		// retirement of the record shut the socket down. A record
+		// that went in part ends here as well. The caller of a
+		// record in part stops the forwarding of the listener.
 		l.logf("looptier.accept: sendmsg failed: %v", err)
-		return false
+		return err
 	}
-	return true
+	return nil
 }
 
 // logf writes one line to the log route of the node.
@@ -564,7 +605,10 @@ var errSendRefused = errors.New("the host program took no connection of the list
 // same step through a test export. A live test of the accept path
 // drives it through the accept loop itself.
 //
-// It returns nil when the connection reached the host program.
+// It returns nil when the connection reached the host program. It
+// returns errPartialFrame when the record of the connection left in
+// part. The caller stops the forwarding of that listener on that
+// error.
 func forwardOne(l *trackedListener, netConn net.Conn) error {
 	var connFd C.int
 	c, err := newTrackedConn(netConn, &connFd)
@@ -580,11 +624,12 @@ func forwardOne(l *trackedListener, netConn net.Conn) error {
 	// The receiver owns its own copy of the descriptor after the
 	// send. This side closes its copy on both paths.
 	defer syscall.Close(int(connFd))
-	if !sendConnFd(l, connFd, c.id) {
-		// The descriptor never left this side, so the host program
-		// cannot serve the connection.
+	if err := sendConnFd(l, connFd, c.id); err != nil {
+		// The descriptor never left this side, or the record left
+		// in part. The host program cannot serve the connection on
+		// either path.
 		c.cleanup()
-		return errSendRefused
+		return err
 	}
 	return nil
 }
@@ -596,6 +641,10 @@ func forwardOne(l *trackedListener, netConn net.Conn) error {
 // makes that accept fail, so the retirement of the record ends the
 // loop. The loop then retires its own record. A node close ends the
 // listener without a call from the host program.
+//
+// A record that left in part also ends the loop. The socket of the
+// pair holds the head of that record, and no later record can align
+// with it. The retirement then closes the pair.
 func forwardAccepts(ld C.int, l *trackedListener) {
 	defer retireListener(ld, l)
 	for {
@@ -605,6 +654,9 @@ func forwardAccepts(ld C.int, l *trackedListener) {
 		}
 		if err := forwardOne(l, netConn); err != nil {
 			l.logf("looptier.accept: forward: %v", err)
+			if errors.Is(err, errPartialFrame) {
+				return
+			}
 		}
 	}
 }
@@ -707,6 +759,12 @@ func TsnetListenTracked(sd C.int, network, addr *C.char, listenerOut *C.int) C.i
 // before it answers. A record that stays short retires the
 // connection of that record, and the call reports the error.
 //
+// A short record and a message of another shape both leave bytes
+// without an owner on the socket. The function therefore retires the
+// listener on those two paths. The pair closes, every waiting accept
+// gets an error, and no later accept starts inside a record. The
+// accept loop of the listener ends at the close of the pair.
+//
 // It returns 0 on success, EBADF for an unknown or retired listener,
 // and -1 for a failed receive or a short record. A caller reads the
 // detail with tsnet_errmsg.
@@ -732,7 +790,7 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	holdAccept()
 
 	var wire [connIDBytes]byte
-	buf := make([]byte, unix.CmsgLen(int(unsafe.Sizeof((C.int)(0)))))
+	buf := make([]byte, rightsBytes)
 	n, oobn, _, _, err := syscall.Recvmsg(fd, wire[:], buf, 0)
 	if err != nil {
 		return l.recErr(err)
@@ -744,13 +802,19 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 	}
 	scms, err := syscall.ParseSocketControlMessage(buf[:oobn])
 	if err != nil {
+		// The bytes of this message carry no readable control part.
+		// The stream of the pair therefore holds bytes of an unknown
+		// record.
+		retireListener(ld, l)
 		return l.recErr(err)
 	}
 	received := rightsOf(scms)
 	if len(received) != 1 {
 		// The message holds no connection of this file. Every
-		// descriptor of it therefore leaves here.
+		// descriptor of it therefore leaves here. The rest of that
+		// message can stand on the socket, so the pair retires.
 		closeReceived(received)
+		retireListener(ld, l)
 		return l.recErr(fmt.Errorf("looptier: got %d descriptors, want 1", len(received)))
 	}
 	conn := received[0]
@@ -764,6 +828,10 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 		// of its stream, and the cleanup of the record runs.
 		closeReceived(received)
 		l.logf("looptier.accept: short record: %v", err)
+		// The stream of the pair holds a part of a record. The pair
+		// therefore ends here, and no later accept starts inside a
+		// record.
+		retireListener(ld, l)
 		return l.recErr(err)
 	}
 	bindHostConn(binary.LittleEndian.Uint64(wire[:]), C.int(conn))

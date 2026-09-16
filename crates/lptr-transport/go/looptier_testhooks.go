@@ -625,7 +625,7 @@ func TsnetSendTestConn(ld C.int, fd C.int) C.int {
 	if l == nil {
 		return C.EBADF
 	}
-	if !sendConnFd(l, fd, 0) {
+	if err := sendConnFd(l, fd, 0); err != nil {
 		return -1
 	}
 	return 0
