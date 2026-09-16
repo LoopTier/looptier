@@ -743,7 +743,7 @@ fn join_bare_node(
 /// of `lptr-daemon/src/ipc_server.rs`. The command then dials the bare
 /// node and the exit assertion goes RED.
 #[test]
-fn grant_add_network_wrong_peer_exits_one() {
+fn lan_grant_add_network_wrong_peer_exits_one() {
     let hs = HeadscaleFixture::start();
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
@@ -824,7 +824,7 @@ fn grant_add_network_wrong_peer_exits_one() {
 /// in `resolve_overlay_candidate` of `lptr-daemon/src/ipc_server.rs`.
 /// The error then names no profile and the name assertion goes RED.
 #[test]
-fn grant_add_network_unknown_profile_exits_one() {
+fn lan_grant_add_network_unknown_profile_exits_one() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
 
@@ -900,7 +900,7 @@ fn grant_add_network_unknown_profile_exits_one() {
 /// first-contact path, it shows the symbols, and the assertions of the
 /// reverse path go RED.
 #[test]
-fn grant_add_network_offline_peer_fails_within_dial_walk() {
+fn lan_grant_add_network_offline_peer_fails_within_dial_walk() {
     let hs = HeadscaleFixture::start();
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");
@@ -991,7 +991,7 @@ fn grant_add_network_offline_peer_fails_within_dial_walk() {
 /// `lptr-daemon/src/ipc_server.rs`. The command then dials the bare
 /// node and the exit assertion goes RED.
 #[test]
-fn grant_add_network_existing_grant_exits_zero() {
+fn lan_grant_add_network_existing_grant_exits_zero() {
     let hs = HeadscaleFixture::start();
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_peer = tempfile::TempDir::new().expect("the peer directory must exist");

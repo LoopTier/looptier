@@ -484,7 +484,7 @@ fn add_grant_profile(data_dir: &std::path::Path, name: &str, address: &str, peer
 /// `lptr-daemon/src/lib.rs`: step 1 then records no route and the ping
 /// of step 3 fails.
 #[test]
-fn grant_add_over_easytier_then_ping() {
+fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
 

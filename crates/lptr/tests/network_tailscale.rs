@@ -805,7 +805,7 @@ fn tailnet_address(show_out: &str) -> String {
 /// `lptr-daemon/src/ipc_server.rs`. Step 3 then runs the ceremony, the
 /// request count at B grows, and the assertion goes RED.
 #[test]
-fn grant_add_over_headscale_then_ping() {
+fn lan_grant_add_over_headscale_then_ping() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key_a = hs.create_user_and_key(&hs_bin, "user-a");
