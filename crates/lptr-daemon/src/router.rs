@@ -1606,8 +1606,8 @@ pub struct GrantTarget {
 /// The candidate set is the discovery cache and the trust records
 /// together. A Point that this Service already knows therefore needs no
 /// advertisement, and a new Point needs no record. The prefix rules and
-/// the errors are those of the other point commands: the argument
-/// checks first, then one match of the prefix.
+/// the errors are those of the other point commands. The argument
+/// checks run first. One match of the prefix then gives the target.
 ///
 /// An argument that matches no candidate, or more than one, gives the
 /// target-not-found error. That is the answer of the link request for

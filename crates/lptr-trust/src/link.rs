@@ -419,10 +419,9 @@ impl LinkManager {
     /// Returns the verification cards (3 triples) and the true index. The
     /// IPC reply carries the cards with NO true-card marker.
     ///
-    /// This build answers a request of the grant kind with the wrong-state
-    /// error. The write order of that kind belongs to the story that adds
-    /// the `grant add` command. The request keeps its pending state and
-    /// ends at the expiry of the pending window. No marker is written.
+    /// The step is the same for both kinds of flow. The person at this
+    /// end picks the card of the dialer, and the kind then selects the
+    /// marker that [`LinkManager::complete_link`] writes.
     #[allow(clippy::type_complexity)]
     pub fn allow(
         &mut self,
@@ -444,14 +443,6 @@ impl LinkManager {
                 expected: "pending".to_string(),
             });
         }
-        if req.kind != LinkKind::Control {
-            return Err(crate::TrustError::WrongState {
-                id: request_id.to_string(),
-                state: req.kind.to_string(),
-                expected: LinkKind::Control.to_string(),
-            });
-        }
-
         let material = req
             .handshake
             .as_ref()
@@ -556,7 +547,9 @@ impl LinkManager {
     /// the other direction gains the marker and keeps its Device ID,
     /// key, name, and link time. The controlled side writes the grant of
     /// the peer, and the controlling side writes the control-link
-    /// marker.
+    /// marker. The direction and the kind of the flow select the side:
+    /// the dialer of a control flow controls the peer, and the dialer of
+    /// a grant flow offers control of itself.
     pub fn complete_link(
         &mut self,
         request_id: &str,
@@ -566,17 +559,6 @@ impl LinkManager {
             Direction::Inbound => self.find_inbound_mut(request_id)?,
             Direction::Outbound => self.find_outbound_mut(request_id)?,
         };
-
-        // The grant kind writes its markers in the story that adds the
-        // `grant add` command. This build fails closed: a flow of that
-        // kind writes nothing.
-        if req.kind != LinkKind::Control {
-            return Err(crate::TrustError::WrongState {
-                id: request_id.to_string(),
-                state: req.kind.to_string(),
-                expected: LinkKind::Control.to_string(),
-            });
-        }
 
         let peer_id = req.peer.clone();
         let peer_key = req
@@ -1122,16 +1104,16 @@ mod tests {
         );
     }
 
-    /// A request of the grant kind gets no verification in this build.
+    /// The inbound side of a grant flow writes the control-link marker.
     ///
-    /// The manager answers the wrong-state error. The request keeps its
-    /// pending state, and the store stays empty. The completion of that
-    /// kind fails closed in the same way.
+    /// The dialer offers control of itself, so this end gains control.
+    /// The record of the peer therefore carries the control-link marker
+    /// and no grant.
     ///
-    /// Falsification: drop the kind check in `allow`. The call then
-    /// starts the verification and the case goes RED.
+    /// Falsification: give `grants_control` the same answer for both
+    /// kinds. The completion then writes a grant, and the case goes RED.
     #[test]
-    fn grant_kind_writes_no_marker() {
+    fn grant_kind_writes_the_control_link_marker() {
         let (local_id, ts, fc, _tmp) = make_test_env();
         let mut mgr = LinkManager::new(local_id, ts, fc);
 
@@ -1140,25 +1122,64 @@ mod tests {
             .create_inbound(&peer_id, outcome, "peer", LinkKind::Grant)
             .unwrap();
 
-        let error = mgr.allow(&id).unwrap_err();
+        let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
         assert!(
-            matches!(error, crate::TrustError::WrongState { .. }),
-            "the grant kind must answer the wrong-state error: {error:?}"
+            mgr.validate_pick(&id, true_index).unwrap(),
+            "the correct pick must pass"
         );
-        assert_eq!(
-            mgr.find(&id).unwrap().state,
-            RequestState::Pending,
-            "the request must stay pending"
-        );
+        mgr.complete_link(&id, Direction::Inbound).unwrap();
 
-        let error = mgr.complete_link(&id, Direction::Inbound).unwrap_err();
+        let store = mgr.trust_store().lock().unwrap();
+        let record = store
+            .get(&peer_id)
+            .expect("the inbound side must write its record");
         assert!(
-            matches!(error, crate::TrustError::WrongState { .. }),
-            "the completion of the grant kind must fail: {error:?}"
+            record.control_link.is_some(),
+            "the inbound side of a grant flow must hold the control-link marker"
         );
         assert!(
-            mgr.trust_store().lock().unwrap().is_empty(),
-            "the grant kind must write no record"
+            record.control_grant.is_none(),
+            "the inbound side of a grant flow must write no grant"
+        );
+    }
+
+    /// The outbound side of a grant flow writes the grant of the peer.
+    ///
+    /// The dialer offers control of itself, so the peer gains control.
+    /// The record of the peer carries the grant with an empty capability
+    /// list.
+    ///
+    /// Falsification: give `grants_control` the same answer for both
+    /// kinds. The completion then writes the control-link marker, and
+    /// the case goes RED.
+    #[test]
+    fn grant_kind_writes_the_grant_on_the_dialer() {
+        let (local_id, ts, fc, _tmp) = make_test_env();
+        let mut mgr = LinkManager::new(local_id, ts, fc);
+
+        let (peer_id, outcome) = make_outcome(15);
+        let id = mgr
+            .create_outbound(&peer_id, outcome, LinkKind::Grant)
+            .unwrap();
+        mgr.start_verification(&id).unwrap();
+        mgr.complete_link(&id, Direction::Outbound).unwrap();
+
+        let store = mgr.trust_store().lock().unwrap();
+        let record = store
+            .get(&peer_id)
+            .expect("the outbound side must write its record");
+        let grant = record
+            .control_grant
+            .as_ref()
+            .expect("the outbound side of a grant flow must hold the grant");
+        assert_eq!(grant.controller_id, peer_id, "the grant names the peer");
+        assert!(
+            grant.capabilities.is_empty(),
+            "the grant must carry an empty capability list"
+        );
+        assert!(
+            record.control_link.is_none(),
+            "the outbound side of a grant flow must write no control-link marker"
         );
     }
 

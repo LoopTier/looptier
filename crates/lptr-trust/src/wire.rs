@@ -854,12 +854,24 @@ where
                     }
                 }
 
-                // Send verify_result ok=true. Do NOT write trust yet.
-                // The requester writes trust first and then sends
-                // LinkAck. The target writes trust only after LinkAck.
-                // This guarantees the dangerous direction (target has
-                // trust + ControlGrant, requester has nothing) is
-                // impossible by construction.
+                // The side that gains the grant writes last. A lost
+                // message therefore never leaves a grant without the
+                // record of the peer.
+                //
+                // In a control flow this end gains the grant. It waits
+                // for the LinkAck of the requester and writes after it.
+                //
+                // In a grant flow the requester gains the grant. This
+                // end writes its control-link marker first, and the
+                // message below tells the requester to write.
+                if kind == LinkKind::Grant {
+                    let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+                        context: "lock link manager".to_string(),
+                        source: std::io::Error::other("poisoned"),
+                    })?;
+                    mgr.complete_link(&request_id, Direction::Inbound)?;
+                }
+
                 send_link_msg(
                     stream,
                     &mut session,
@@ -886,6 +898,19 @@ where
                     frame_reader.read_event(stream, &mut session),
                 )
                 .await;
+
+                // A grant flow is committed at this end. The read above
+                // holds the stream open for the ack of the requester,
+                // and no answer can undo the record. A lost message
+                // leaves this record alone, and the next run of the
+                // command keeps it.
+                if kind == LinkKind::Grant {
+                    return Ok(ResponderResult {
+                        request_id,
+                        linked: true,
+                        cancelled_by_requester: false,
+                    });
+                }
 
                 match ack_read {
                     Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {

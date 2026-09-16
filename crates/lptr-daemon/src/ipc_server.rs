@@ -249,6 +249,8 @@ async fn handle_one_request(
                 handle_grant_allow_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else if cmd == CMD_CONTROL_REQUEST {
                 handle_control_request_flow(daemon, &params, &mut reader, &mut writer).await?;
+            } else if cmd == CMD_GRANT_ADD {
+                handle_grant_add_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -291,34 +293,10 @@ async fn handle_grant_allow_flow(
         }
     };
 
-    // The answer of a request of the grant kind belongs to the story
-    // that adds the `grant add` command. This build answers the
-    // wrong-state error. The request keeps its pending state, and it
-    // ends at the expiry of the pending window.
-    let kind = daemon
-        .link_manager()
-        .lock()
-        .ok()
-        .and_then(|mgr| mgr.find(&ip.id).map(|req| req.kind));
-    if let Some(kind) = kind
-        && kind != lptr_trust::link::LinkKind::Control
-    {
-        let mut args = BTreeMap::new();
-        args.insert("id".to_string(), ip.id.clone());
-        args.insert("state".to_string(), kind.to_string());
-        args.insert(
-            "expected".to_string(),
-            lptr_trust::link::LinkKind::Control.to_string(),
-        );
-        let reply = ServerMsg::err(IpcError::with_args(
-            lptr_ipc::ERR_WRONG_STATE,
-            "error-wrong-state",
-            args,
-        ));
-        timed_write_msg(writer, &reply).await?;
-        return Ok(());
-    }
-
+    // The flow answers a request of either kind. The kind selects the
+    // marker that the wire responder writes, and the exchange below is
+    // the same for both.
+    //
     // Resolve Allow via the decision registry. This sends the Allow
     // signal to the wire responder and returns the card/pick/result
     // channel handles. When the entry does not exist (unknown or
@@ -1202,9 +1180,9 @@ async fn handle_control_request_flow(
 /// zero exit code. Every other end of the flow keeps its own state.
 ///
 /// The reason of that deny is a claim of the peer. This Point cannot
-/// check it: its own record holds no marker of the flow, or the local
-/// stop would have answered first. The message key therefore names the
-/// peer as the source, and it is not the line of the local stop.
+/// check it. Its own record holds no marker of the flow, because the
+/// local stop answers first. The message key therefore names the peer
+/// as the source. It is not the line of the local stop.
 async fn send_control_request_final(
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     result: &lptr_trust::wire::InitiatorResult,
@@ -1227,6 +1205,333 @@ async fn send_control_request_final(
         },
     };
     match encode_body(&pr) {
+        Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            timed_write_msg(
+                writer,
+                &ServerMsg::err(IpcError::with_args(
+                    "internal_error",
+                    "error-internal",
+                    args,
+                )),
+            )
+            .await
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The grant add flow
+// ---------------------------------------------------------------------------
+
+/// Handle the `grant_add` command.
+///
+/// The command gives a Point control of this Point. On first contact
+/// this Point dials the peer with the link dial and sends `link_info`
+/// of the grant kind. The person at the peer then reads the offer in
+/// the request list and picks the card of the three symbols. That
+/// ceremony is the only check against an impostor that advertises the
+/// name of the peer.
+///
+/// The peer writes its control-link marker before it confirms, and this
+/// Point writes the grant on the confirmation. A lost message therefore
+/// leaves a record at the peer only, and never a grant without it.
+///
+/// The command carries no status and no cancel. The request ends at the
+/// window expiry or on the answer of the peer.
+async fn handle_grant_add_flow(
+    daemon: &Daemon,
+    params: &[u8],
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let gp: GrantAddParams = match decode_body(params) {
+        Ok(v) => v,
+        Err(_) => {
+            let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
+    };
+
+    // The overlay form of the command arrives with the overlay story.
+    // Until then the Service serves the local network only.
+    if let Some(name) = gp.network {
+        let mut args = BTreeMap::new();
+        args.insert("name".to_string(), name);
+        args.insert("known".to_string(), "local".to_string());
+        let reply = ServerMsg::err(IpcError::with_args(
+            ERR_UNKNOWN_NETWORK,
+            "error-unknown-network-name",
+            args,
+        ));
+        timed_write_msg(writer, &reply).await?;
+        return Ok(());
+    }
+
+    let target = match router::resolve_grant_target(daemon, &gp.point) {
+        Ok(target) => target,
+        Err(error) => {
+            timed_write_msg(writer, &ServerMsg::err(error)).await?;
+            return Ok(());
+        }
+    };
+
+    run_first_contact_grant(daemon, &target, reader, writer).await
+}
+
+/// Run the first-contact path of `grant add`.
+///
+/// The path needs an address, so only a Point that the local network
+/// reports can take it. The dial pins the Device ID of that entry, and
+/// the ceremony authenticates the key behind it.
+async fn run_first_contact_grant(
+    daemon: &Daemon,
+    target: &router::GrantTarget,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let peer_short_id = target.device_id.short();
+    let address = target
+        .discovered
+        .as_ref()
+        .and_then(|local| local.addrs.first().map(|addr| (*addr, local.port)));
+    let Some((ip, port)) = address else {
+        let reply = ServerMsg::err(IpcError::simple(
+            ERR_TARGET_NOT_FOUND,
+            "error-target-not-found",
+        ));
+        timed_write_msg(writer, &reply).await?;
+        return Ok(());
+    };
+
+    let addr = std::net::SocketAddr::new(ip, port);
+    let connect_timeout = tokio::time::Duration::from_secs(lptr_transport::CONNECT_TIMEOUT_SECS);
+    let tcp_stream =
+        match tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => {
+                let mut args = BTreeMap::new();
+                args.insert("detail".to_string(), format!("connect to {addr}: {e}"));
+                let reply = ServerMsg::err(IpcError::with_args(
+                    "transport_error",
+                    "error-transport",
+                    args,
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+            Err(_) => {
+                let mut args = BTreeMap::new();
+                args.insert(
+                    "detail".to_string(),
+                    format!("connect to {addr}: timed out"),
+                );
+                let reply = ServerMsg::err(IpcError::with_args(
+                    "transport_error",
+                    "error-transport",
+                    args,
+                ));
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+
+    // The policy pins the key of the Point that the entry names. A
+    // listener with another key ends the handshake before any
+    // application byte.
+    let config = match lptr_secure::client_config(
+        daemon.identity().signer(),
+        lptr_secure::ClientPolicy::Target(target.device_id.clone()),
+    ) {
+        Ok(config) => config,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            let reply = ServerMsg::err(IpcError::with_args(
+                "handshake_error",
+                "error-handshake",
+                args,
+            ));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
+    };
+    let (mut tcp_stream, outcome) =
+        match lptr_secure::connect(tcp_stream, config, lptr_secure::DialKind::Link).await {
+            Ok(streams) => streams,
+            Err(e) => {
+                let reply = crate::router::dial_secure_error_to_msg(e);
+                timed_write_msg(writer, &reply).await?;
+                return Ok(());
+            }
+        };
+
+    let local_name = daemon.identity().display_name().to_string();
+    let mgr = Arc::clone(daemon.link_manager());
+    let flow = stream_outbound_flow(
+        &mut tcp_stream,
+        outcome,
+        &target.device_id,
+        &local_name,
+        lptr_trust::link::LinkKind::Grant,
+        &mgr,
+        reader,
+        writer,
+    )
+    .await;
+
+    match flow {
+        // The client vanished. The flow cancelled its own request.
+        None => Ok(()),
+        Some(Ok(result)) => send_grant_add_final(writer, &result, peer_short_id).await,
+        Some(Err(e)) => {
+            let reply = ServerMsg::err(crate::trust_error_to_ipc(e));
+            timed_write_msg(writer, &reply).await
+        }
+    }
+}
+
+/// Drive an outbound link flow and stream its updates to the client.
+///
+/// The loop has three arms: the symbols of the verification, the end of
+/// the flow, and the end of the client connection. The symbols reach the
+/// client while the flow runs, so the person compares them with the
+/// cards of the peer. A client that vanishes cancels the request of this
+/// flow, and no other request.
+///
+/// The flow of `grant add` carries no cancel channel, because the
+/// command has no cancel. The link request keeps its own loop, because
+/// it registers that channel.
+///
+/// The return value is `None` when the client vanished.
+#[allow(clippy::too_many_arguments)]
+async fn stream_outbound_flow<S>(
+    stream: &mut S,
+    outcome: lptr_secure::HandshakeOutcome,
+    target: &lptr_identity::DeviceId,
+    local_name: &str,
+    kind: lptr_trust::link::LinkKind,
+    mgr: &Arc<std::sync::Mutex<lptr_trust::link::LinkManager>>,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Option<Result<lptr_trust::wire::InitiatorResult, lptr_trust::TrustError>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
+
+    // The request ID of this flow. The callback fires at the creation of
+    // the request, so a client that vanishes cancels that slot alone.
+    let request_id: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let id_holder = Arc::clone(&request_id);
+
+    // The command has no cancel. The sender stays in this frame for the
+    // whole flow, so the receiver never fires.
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let flow_fut = lptr_trust::wire::run_initiator(
+        stream,
+        outcome,
+        target,
+        local_name,
+        kind,
+        mgr,
+        cancel_rx,
+        move |id: &str| {
+            if let Ok(mut holder) = id_holder.lock() {
+                *holder = Some(id.to_string());
+            }
+        },
+        |id, triple| {
+            let _ = triple_tx.try_send((id.to_string(), *triple));
+        },
+    );
+    tokio::pin!(flow_fut);
+
+    let mut eof_buf = [0u8; 1];
+    let mut triple_closed = false;
+
+    let result = loop {
+        tokio::select! {
+            biased;
+            msg = triple_rx.recv(), if !triple_closed => {
+                match msg {
+                    Some((id, triple)) => {
+                        let update = ControlRequestUpdate {
+                            id,
+                            phase: "verifying".to_string(),
+                            triple: Some(triple.to_vec()),
+                            remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
+                            peer_short_id: Some(target.short()),
+                        };
+                        if let Ok(body) = encode_body(&update) {
+                            let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
+                        }
+                    }
+                    None => triple_closed = true,
+                }
+            }
+            result = &mut flow_fut => break Some(result),
+            read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
+                match read_result {
+                    Ok(0) | Err(_) => {
+                        tracing::warn!("IPC client disconnected during the outbound link flow");
+                        break None;
+                    }
+                    Ok(_) => {
+                        tracing::warn!("unexpected data from the IPC client during the outbound link flow");
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+
+    if result.is_none() {
+        let id = request_id.lock().ok().and_then(|holder| holder.clone());
+        cancel_on_disconnect(mgr, id.as_deref());
+    }
+    result
+}
+
+/// Send the final reply of a `grant add` flow.
+///
+/// A deny that names an existing link is no failure. The peer reports
+/// that it already holds the marker of the flow, and the command stops
+/// with the zero exit code. This Point cannot check that claim, so the
+/// message names the peer as its source.
+///
+/// The state of every other end comes from the result: `granted` after
+/// the confirmation, `cancelled` after a cancel, `denied` when the peer
+/// denied before the verification, and `failed` when the verification
+/// itself failed. A deny arrives before the symbols, so a result without
+/// a triple is a deny.
+async fn send_grant_add_final(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    result: &lptr_trust::wire::InitiatorResult,
+    peer_short_id: String,
+) -> Result<(), CodecError> {
+    if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
+        let reply = ServerMsg::err(IpcError::simple(ERR_LINK_EXISTS, "msg-peer-reports-link"));
+        return timed_write_msg(writer, &reply).await;
+    }
+    let state = if result.linked {
+        "granted"
+    } else if result.cancelled {
+        "cancelled"
+    } else if result.triple.is_some() {
+        "failed"
+    } else {
+        "denied"
+    };
+    let body = GrantAddResult {
+        peer_short_id,
+        state: state.to_string(),
+    };
+    match encode_body(&body) {
         Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await,
         Err(e) => {
             let mut args = BTreeMap::new();
