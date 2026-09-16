@@ -3004,3 +3004,423 @@ async fn an_alert_after_a_target_frame_is_no_refusal() {
         "the late alert must close the session as an I/O failure: {error:?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The stop per direction
+// ---------------------------------------------------------------------------
+
+/// A fixed link time for a seeded record.
+const SEEDED_LINK_TIME: u64 = 1_700_000_000;
+
+/// Write the record of a Point that this Point controls.
+fn seed_control_link(store: &Arc<Mutex<TrustStore>>, peer: &Device, name: &str) {
+    store
+        .lock()
+        .expect("the store lock must hold")
+        .add_link(&peer.id, &peer.spki, name, SEEDED_LINK_TIME)
+        .expect("the control-link marker must be written");
+}
+
+/// Write the record of a Point that controls this Point.
+fn seed_control_grant(store: &Arc<Mutex<TrustStore>>, peer: &Device, name: &str) {
+    store
+        .lock()
+        .expect("the store lock must hold")
+        .add_grant(&peer.id, &peer.spki, name, SEEDED_LINK_TIME)
+        .expect("the grant must be written");
+}
+
+/// A request to a Point that this Point controls stops before the dial.
+///
+/// The record of the peer holds the control-link marker, so the manager
+/// refuses the outbound request. No request slot exists after the stop,
+/// so the flow opens no connection. The record stays as it was.
+///
+/// Falsification: read the grant marker in the outbound stop. The stop
+/// then misses the control-link marker and the case goes RED.
+#[tokio::test]
+async fn control_request_to_controlled_point_stops_locally() {
+    let device_a = make_device();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&device_a.id);
+    seed_control_link(&ts_a, &device_b, "Device B");
+
+    let (_stream_a, _stream_b, dial_outcome, _listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let result = {
+        let mut mgr = mgr_a.lock().unwrap();
+        mgr.create_outbound(&id_b, dial_outcome, LinkKind::Control)
+    };
+
+    assert!(
+        matches!(result, Err(lptr_trust::TrustError::LinkExists)),
+        "a request to a controlled Point must stop with the link error: {result:?}"
+    );
+    {
+        let mgr = mgr_a.lock().unwrap();
+        assert!(
+            mgr.current_or_recent().is_none(),
+            "the stop must create no request"
+        );
+    }
+    {
+        let ts = ts_a.lock().unwrap();
+        let record = ts.get(&id_b).expect("the record must stay");
+        assert!(
+            record.control_grant.is_none(),
+            "the stop must write no grant"
+        );
+        assert_eq!(
+            record.linked_at, SEEDED_LINK_TIME,
+            "the stop must keep the link time"
+        );
+    }
+}
+
+/// An inbound control flow from a Point with a grant is denied.
+///
+/// The record of the dialer already holds the grant that this flow
+/// writes. The responder answers the deny with the link reason, creates
+/// no request, and writes nothing.
+///
+/// Falsification: read the control-link marker in the inbound stop. The
+/// responder then creates the request and the case goes RED.
+#[tokio::test]
+async fn inbound_control_from_granted_point_denied_link_exists() {
+    let device_a = make_device();
+    let device_b = make_device();
+    let id_a = device_a.id.clone();
+    let id_b = device_b.id.clone();
+
+    // The dialer holds no record. The responder already gave the dialer
+    // a grant on itself.
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    seed_control_grant(&ts_b, &device_a, "Device A");
+
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let id_b2 = id_b.clone();
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b2,
+            "Device A",
+            LinkKind::Control,
+            &mgr_a2,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b2,
+            async { ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+        )
+        .await
+    });
+
+    let init_result = initiator.await.unwrap().unwrap();
+    let resp_result = responder.await.unwrap().unwrap();
+
+    assert_eq!(
+        init_result.deny_reason.as_deref(),
+        Some("link_exists"),
+        "the deny must name the existing link"
+    );
+    assert!(!init_result.linked, "the dialer must not link");
+    assert!(!resp_result.linked, "the responder must not link");
+    assert!(
+        resp_result.request_id.is_empty(),
+        "the deny must create no request"
+    );
+    {
+        let mgr = mgr_b.lock().unwrap();
+        assert!(
+            mgr.inbound_requests().is_empty(),
+            "the request list of the responder must stay empty"
+        );
+    }
+    {
+        let ts = ts_b.lock().unwrap();
+        let record = ts.get(&id_a).expect("the record of the dialer must stay");
+        assert!(
+            record.control_link.is_none(),
+            "the deny must write no control-link marker"
+        );
+        assert_eq!(ts.len(), 1, "the deny must add no record");
+    }
+    {
+        let ts = ts_a.lock().unwrap();
+        assert!(ts.is_empty(), "the dialer must write nothing");
+    }
+}
+
+/// A request in the other direction runs the full ceremony.
+///
+/// Device A controls Device B. Device B then asks for control of Device
+/// A. The record of each end holds the marker of the other direction
+/// only, so neither end stops. The ceremony runs, and each end adds its
+/// marker to the record it already holds.
+///
+/// Falsification: stop the outbound request on any record of the store.
+/// The request of Device B then stops and the case goes RED.
+#[tokio::test]
+async fn reverse_control_request_runs_full_flow() {
+    let device_a = make_device();
+    let device_b = make_device();
+    let id_a = device_a.id.clone();
+    let id_b = device_b.id.clone();
+
+    // Device A controls Device B.
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    seed_control_link(&ts_a, &device_b, "Device B");
+    seed_control_grant(&ts_b, &device_a, "Device A");
+
+    // Device B dials Device A and asks for control.
+    let (mut stream_b, mut stream_a, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_b, &device_a).await;
+
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let id_a2 = id_a.clone();
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_b,
+            dial_outcome,
+            &id_a2,
+            "Device B",
+            LinkKind::Control,
+            &mgr_b2,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut stream_a,
+            listen_outcome,
+            "Device A",
+            &mgr_a2,
+            async { ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+        )
+        .await
+    });
+
+    let init_result = initiator.await.unwrap().unwrap();
+    let resp_result = responder.await.unwrap().unwrap();
+
+    assert!(init_result.linked, "the requester must report the link");
+    assert!(resp_result.linked, "the target must report the link");
+
+    // The record of Device A for Device B now holds both markers.
+    {
+        let ts = ts_a.lock().unwrap();
+        let record = ts.get(&id_b).expect("the record of the peer must stay");
+        assert!(
+            record.control_grant.is_some(),
+            "the target must record the grant of the requester"
+        );
+        assert!(
+            record.control_link.is_some(),
+            "the target must keep its control-link marker"
+        );
+        assert_eq!(
+            record.control_grant.as_ref().unwrap().controller_id,
+            id_b,
+            "the grant must name the requester"
+        );
+        assert_eq!(
+            record.linked_at, SEEDED_LINK_TIME,
+            "the record must keep its link time"
+        );
+        assert_eq!(ts.len(), 1, "the flow must add no second record");
+    }
+
+    // The record of Device B for Device A now holds both markers too.
+    {
+        let ts = ts_b.lock().unwrap();
+        let record = ts.get(&id_a).expect("the record of the peer must stay");
+        assert!(
+            record.control_link.is_some(),
+            "the requester must record its control of the target"
+        );
+        assert!(
+            record.control_grant.is_some(),
+            "the requester must keep the grant of the target"
+        );
+        assert_eq!(
+            record.linked_at, SEEDED_LINK_TIME,
+            "the record must keep its link time"
+        );
+    }
+}
+
+/// A link_info without a known kind ends the stream.
+///
+/// The responder reads the message, finds no kind or an unknown one,
+/// and ends the stream. It creates no request and writes nothing.
+///
+/// Falsification: accept a message without a kind in the responder. The
+/// responder then creates the request and the case goes RED.
+#[tokio::test]
+async fn link_info_without_kind_ends_stream() {
+    for kind in [None, Some("owner".to_string())] {
+        let device_a = make_device();
+        let device_b = make_device();
+        let id_b = device_b.id.clone();
+
+        let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+
+        let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+            link_pair_of_stores(&device_a, &device_b).await;
+
+        // The dialer opens the link stream and sends the message itself.
+        let sent_kind = kind.clone();
+        let initiator = tokio::spawn(async move {
+            let peer_id = dial_outcome.peer_device_id().clone();
+            let mut session =
+                lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
+            let stream_id = session.mux_mut().open_stream().unwrap();
+            let open_frame = session.mux().build_open_stream(stream_id, "link").unwrap();
+            lptr_secure::session::write_frame(&mut stream_a, &open_frame)
+                .await
+                .unwrap();
+            let body = wire::encode_msg(&lptr_trust::wire::LinkMsg::LinkInfo {
+                display_name: "Device A".to_string(),
+                kind: sent_kind,
+            })
+            .unwrap();
+            let data_frame = session.mux().build_data_frame(stream_id, &body).unwrap();
+            lptr_secure::session::write_frame(&mut stream_a, &data_frame)
+                .await
+                .unwrap();
+            // Hold the stream open so the end comes from the responder.
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        });
+
+        let mgr_b2 = Arc::clone(&mgr_b);
+        let responder = tokio::spawn(async move {
+            wire::run_responder(
+                &mut stream_b,
+                listen_outcome,
+                "Device B",
+                &mgr_b2,
+                async { ResponderDecision::Allow },
+                |_id, _cards, true_index| async move { Some(true_index) },
+                |_| {},
+            )
+            .await
+        });
+
+        let result = responder.await.unwrap();
+        initiator.await.unwrap();
+
+        assert!(
+            result.is_err(),
+            "a message without a known kind must end the stream: {:?}",
+            result.map(|r| r.request_id)
+        );
+        {
+            let mgr = mgr_b.lock().unwrap();
+            assert!(
+                mgr.inbound_requests().is_empty(),
+                "the request list must stay empty for kind {kind:?}"
+            );
+            assert!(
+                mgr.current_or_recent().is_none(),
+                "no request slot must exist for kind {kind:?}"
+            );
+        }
+        {
+            let ts = ts_b.lock().unwrap();
+            assert!(ts.is_empty(), "the responder must write nothing");
+        }
+    }
+}
+
+/// The completion adds the marker and keeps the record.
+///
+/// The record of the peer already holds the control-link marker with
+/// its own link time, key, and name. The inbound control flow adds the
+/// grant. Every other field of the record stays.
+///
+/// Falsification: write a new record in `complete_link` instead of the
+/// marker. The link time then moves and the case goes RED.
+#[tokio::test]
+async fn completion_adds_marker_keeps_record() {
+    let device_a = make_device();
+    let device_b = make_device();
+    let id_a = device_a.id.clone();
+    let id_b = device_b.id.clone();
+
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    seed_control_link(&ts_b, &device_a, "the first name");
+
+    let (_stream_a, _stream_b, _dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let request_id = {
+        let mut mgr = mgr_b.lock().unwrap();
+        mgr.create_inbound(&id_a, listen_outcome, "the second name", LinkKind::Control)
+            .expect("the record of the other direction must take the request")
+    };
+    {
+        let mut mgr = mgr_b.lock().unwrap();
+        let (_triple, _cards, true_index) = mgr.allow(&request_id).unwrap();
+        assert!(mgr.validate_pick(&request_id, true_index).unwrap());
+        mgr.complete_link(&request_id, lptr_trust::link::Direction::Inbound)
+            .expect("the completion must write the marker");
+    }
+
+    let ts = ts_b.lock().unwrap();
+    let record = ts.get(&id_a).expect("the record must stay");
+    assert_eq!(ts.len(), 1, "the completion must add no second record");
+    assert_eq!(
+        record.device_id, id_a,
+        "the record must keep the Device ID of the peer"
+    );
+    assert_eq!(
+        record.public_key_spki.as_bytes(),
+        device_a.spki.as_bytes(),
+        "the record must keep the key of the peer"
+    );
+    assert_eq!(
+        record.display_name, "the first name",
+        "the record must keep the name of the peer"
+    );
+    assert_eq!(
+        record.linked_at, SEEDED_LINK_TIME,
+        "the record must keep its link time"
+    );
+    assert_eq!(
+        record.control_link.as_ref().unwrap().since,
+        SEEDED_LINK_TIME,
+        "the record must keep the time of the control-link marker"
+    );
+    assert!(
+        record.control_grant.is_some(),
+        "the completion must add the grant"
+    );
+}

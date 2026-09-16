@@ -77,8 +77,8 @@ fn is_word_byte(b: u8) -> bool {
 /// and not a clap error.
 ///
 /// Falsification: drop the hidden group from the clap surface. The
-/// command then fails with the clap error and exit code 2 with no
-/// hint, so the hint assertion goes RED.
+/// command then fails with the clap error and no hint. The hint
+/// assertion goes RED.
 #[test]
 fn pair_request_exits_two_names_control() {
     let group = retired_control_group();

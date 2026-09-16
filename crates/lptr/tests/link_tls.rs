@@ -24,6 +24,7 @@ use common::link::{Pick, drive_link, emoji_body, self_device_id};
 use common::{ServiceProcess, lptr_cmd};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use sha2::{Digest, Sha256};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -513,4 +514,153 @@ fn overlay_link_learn() {
     );
     assert_trust_pins(tmp_a.path(), tmp_b.path());
     assert_trust_pins(tmp_b.path(), tmp_a.path());
+}
+
+// ---------------------------------------------------------------------------
+// The stop per direction and the kind column
+// ---------------------------------------------------------------------------
+
+/// Build a trust file that says this Point controls the peer.
+///
+/// The record carries the key of the peer, the Device ID that the key
+/// derives, and the control-link marker alone. The file keeps the mode
+/// of the store, so the service reads it.
+fn write_controlled_record(data_dir: &Path, peer_data_dir: &Path) -> String {
+    let identity = std::fs::read_to_string(peer_data_dir.join("identity").join("identity.toml"))
+        .expect("the identity file of the peer must exist");
+    let table: toml::Table = identity
+        .parse()
+        .expect("the identity file of the peer must be valid TOML");
+    let peer_key = table["public_key_spki"]
+        .as_str()
+        .expect("the identity file must hold the public key")
+        .to_string();
+    let spki = BASE64
+        .decode(peer_key.as_bytes())
+        .expect("the public key must be base64");
+    let peer_id = BASE32_NOPAD
+        .encode(&Sha256::digest(&spki))
+        .to_ascii_lowercase();
+
+    let file = serde_json::json!({
+        "schema_version": 3,
+        "peers": [{
+            "device_id": peer_id,
+            "public_key_spki": peer_key,
+            "display_name": "peer",
+            "linked_at": 1_789_000_000u64,
+            "last_seen": 1_789_000_000u64,
+            "control_link": { "since": 1_789_000_000u64 },
+        }],
+    });
+    let path = data_dir.join("trust.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string(&file).expect("the record must serialize"),
+    )
+    .expect("the trust file must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the trust file must exist")
+        .permissions();
+    mode.set_mode(0o600);
+    std::fs::set_permissions(&path, mode).expect("the trust file must hold the store mode");
+    peer_id
+}
+
+/// A control request to a Point that this Point controls stops locally.
+///
+/// The record of the target holds the control-link marker only. The
+/// service reports the existing link, opens no connection, and the
+/// command exits with zero. A dial would name a target that discovery
+/// cannot find, so the report itself shows that no connection ran.
+///
+/// Falsification: read every record in the stop of `handle_control_
+/// request_flow` and keep the error reply. The exit assertion then goes
+/// RED.
+#[test]
+fn control_request_to_controlled_point_exits_zero() {
+    let tmp_a = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+
+    // One short run of each service writes its identity file. The
+    // service creates no identity while a trust file exists, so the
+    // record goes in after these two runs.
+    {
+        let _peer = ServiceProcess::start(tmp_peer.path());
+    }
+    {
+        let _first_run = ServiceProcess::start(tmp_a.path());
+    }
+    let peer_id = write_controlled_record(tmp_a.path(), tmp_peer.path());
+    let _service_a = ServiceProcess::start(tmp_a.path());
+
+    let output = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["control", "request", &peer_id[..8]])
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the request must run");
+
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the stop must exit with zero: {stdout} {stderr}"
+    );
+    assert!(
+        stdout.contains("a link with the target exists"),
+        "the command must report the existing link: {stdout}"
+    );
+    assert!(
+        !stdout.contains("no Point") && !stderr.contains("no Point"),
+        "the command must open no connection: {stdout} {stderr}"
+    );
+}
+
+/// The request list of the target shows the kind of a control request.
+///
+/// The target runs `grant requests` while the requester waits. The row
+/// of the request holds the KIND column with the control value.
+///
+/// Falsification: send the grant kind in `handle_control_request_flow`.
+/// The row then reads the other kind and the case goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn grant_requests_show_the_control_kind() {
+    let tmp_a = TempDir::new().expect("the data directory must exist");
+    let tmp_b = TempDir::new().expect("the data directory must exist");
+    let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
+
+    let id_b = self_device_id(tmp_b.path());
+    let run = drive_link(tmp_a.path(), tmp_b.path(), &id_b, None, Pick::True);
+
+    assert!(
+        run.request.success(),
+        "the requester must complete the link: {}",
+        run.request.stderr_text()
+    );
+    let view = &run.requests_view;
+    let header = view
+        .lines()
+        .next()
+        .unwrap_or_else(|| panic!("the request list must hold a header: {view}"));
+    assert!(
+        header.contains("KIND"),
+        "the request list must hold the KIND column: {view}"
+    );
+    let kind_column = header.find("KIND").expect("the header holds the column");
+    let row = view
+        .lines()
+        .find(|line| {
+            line.split_whitespace()
+                .next()
+                .map(|word| word.len() == 8 && word.chars().all(|c| c.is_ascii_hexdigit()))
+                .unwrap_or(false)
+        })
+        .unwrap_or_else(|| panic!("the request list must hold a row: {view}"));
+    assert!(
+        row[kind_column..].starts_with("control"),
+        "the KIND column of the row must read control: {view}"
+    );
 }
