@@ -1,8 +1,41 @@
-//! Handlers for `lptr grant requests`, `lptr grant allow`, and
-//! `lptr grant deny`.
+//! Handlers for `lptr grant add`, `lptr grant requests`, `lptr grant
+//! allow`, and `lptr grant deny`.
 
 use lptr::i18n::Catalog;
-use lptr_ipc::{GrantAllowResult, GrantRequestsList};
+use lptr_ipc::{GrantAddResult, GrantAllowResult, GrantRequestsList};
+
+/// Print the report of `grant add` and say whether it succeeded.
+///
+/// The peer gains control in the `granted` state, and it already holds
+/// control in the `exists` state. Both states are a success, and the
+/// command exits with zero.
+///
+/// Every other state ends the command without a grant. The line names
+/// the failure, and the caller exits with the error code.
+pub fn print_grant_add(cat: &Catalog, result: &GrantAddResult) -> bool {
+    match result.state.as_str() {
+        "granted" => {
+            println!("{}", cat.msg_grant_complete(&result.peer_short_id));
+            true
+        }
+        "exists" => {
+            println!("{}", cat.msg_grant_exists(&result.peer_short_id));
+            true
+        }
+        "cancelled" => {
+            eprintln!("{}", cat.get("msg-link-cancelled"));
+            false
+        }
+        _ => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.msg_link_failed(&cat.msg_link_denied_or_failed())
+            );
+            false
+        }
+    }
+}
 
 /// Print the list of inbound link requests as a table.
 ///

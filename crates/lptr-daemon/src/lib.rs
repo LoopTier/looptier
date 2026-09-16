@@ -494,8 +494,8 @@ pub struct Daemon {
 
 /// The final answer of one `grant add` flow.
 ///
-/// The value is the reply that the client of the flow reads: the result
-/// of the command, or the error of the flow.
+/// The value is the reply that the client of the flow reads. It holds
+/// the result of the command, or the error of the flow.
 pub type GrantAddOutcome = Result<lptr_ipc::GrantAddResult, IpcError>;
 
 /// The running `grant add` flows, keyed by the Device ID of the peer.
@@ -3148,7 +3148,7 @@ async fn run_session_with_policy_inner<S>(
                                         })
                                     };
                                     let (stream_id, frame) = match opened {
-                                        Ok(pair) => pair,
+                                        Ok(opened) => opened,
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     };
                                     if key_update.write_frame(&mut stream, &frame).await.is_err() {

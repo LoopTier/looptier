@@ -1841,8 +1841,8 @@ mod tests {
     /// The target of `grant add` comes from the cache and the records.
     ///
     /// A Point that only the local network reports resolves, and it
-    /// carries its address pair. A Point that only a record holds
-    /// resolves without one.
+    /// carries its address. A Point that only a record holds resolves
+    /// without one.
     ///
     /// Falsification: drop the trust records from the candidate list in
     /// `resolve_grant_target`. The second resolution then fails and the

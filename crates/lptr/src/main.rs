@@ -219,6 +219,11 @@ enum ControlAction {
 
 #[derive(Subcommand)]
 enum GrantAction {
+    /// Give a Point control of this Point.
+    Add {
+        /// Target Point (Device ID prefix).
+        point: String,
+    },
     /// List inbound link requests.
     Requests,
     /// Allow a link request and start verification.
@@ -410,6 +415,7 @@ fn main() {
             }
         },
         Command::Grant { action } => match action {
+            GrantAction::Add { point } => cmd_grant_add(&cat, &data_dir, &point),
             GrantAction::Requests => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
                 let list: GrantRequestsList = decode_body(body)?;
                 commands::grant::print_grant_requests(&cat, &list);
@@ -1002,6 +1008,99 @@ fn cmd_control_request_ipc(
                     // command reports the link and opens no connection.
                     // The stop is not a failure, so the exit code is
                     // zero.
+                    if e.code == lptr_ipc::ERR_LINK_EXISTS {
+                        println!("{}", cat.render_ipc_error(&e));
+                        return Ok(());
+                    }
+                    return Err(CliError::Client(ClientError::IpcError(e)));
+                }
+                ServerMsg::Final { .. } => {
+                    return Err(CliError::Client(ClientError::Protocol(
+                        cat.error_unexpected_reply(),
+                    )));
+                }
+            }
+        }
+    })
+}
+
+/// `lptr grant add <point>`: give a Point control of this Point.
+///
+/// The command has two paths, and the service selects one. On first
+/// contact the service streams the three symbols of the ceremony, and
+/// the person at the peer picks the card that shows them. When this
+/// Point already controls the peer, the service needs no ceremony and
+/// answers with one message.
+///
+/// An existing grant is no failure: the command reports it and exits
+/// with zero. A report of the peer that it already holds the link does
+/// the same.
+fn cmd_grant_add(cat: &Catalog, data_dir: &Path, point: &str) -> Result<(), CliError> {
+    let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
+
+    rt.block_on(async {
+        let params = lptr_ipc::encode_body(&GrantAddParams {
+            point: point.to_string(),
+            network: None,
+            peer: None,
+        })
+        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+
+        let (mut reader, mut writer) = client::open_connection(data_dir)
+            .await
+            .map_err(CliError::Client)?;
+
+        client::send_request(&mut writer, CMD_GRANT_ADD, &params)
+            .await
+            .map_err(CliError::Client)?;
+
+        // The first message arrives only after the service resolves the
+        // Point, dials it, and waits for the answer of the peer. It
+        // carries a longer deadline than the later messages.
+        let mut first_read = true;
+        loop {
+            let msg = if first_read {
+                first_read = false;
+                client::read_first_server_msg(&mut reader).await
+            } else {
+                client::read_server_msg(&mut reader).await
+            }
+            .map_err(CliError::Client)?;
+
+            match msg {
+                ServerMsg::Update { body } => {
+                    if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
+                        && let Some(triple) = &update.triple
+                    {
+                        if let Some(ref peer_id) = update.peer_short_id {
+                            println!("{}", cat.msg_overlay_peer_id(peer_id));
+                        }
+                        let emoji_line = cat.format_requester_emoji(triple);
+                        println!(
+                            "{}",
+                            cat.msg_verification_emoji(&emoji_line, update.remaining_secs)
+                        );
+                    }
+                }
+                ServerMsg::Final {
+                    ok: true,
+                    result: Some(body),
+                    ..
+                } => {
+                    let result: GrantAddResult = lptr_ipc::decode_body(&body)
+                        .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+                    if commands::grant::print_grant_add(cat, &result) {
+                        return Ok(());
+                    }
+                    return Err(CliError::Reported);
+                }
+                ServerMsg::Final {
+                    ok: false,
+                    error: Some(e),
+                    ..
+                } => {
+                    // The peer reports that it already holds the link.
+                    // The stop is no failure, so the exit code is zero.
                     if e.code == lptr_ipc::ERR_LINK_EXISTS {
                         println!("{}", cat.render_ipc_error(&e));
                         return Ok(());

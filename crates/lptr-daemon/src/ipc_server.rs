@@ -1326,8 +1326,8 @@ fn grant_add_reply(outcome: &crate::GrantAddOutcome) -> ServerMsg {
 ///
 /// A record with a grant stops the command without a connection. A
 /// record that holds the control-link marker alone takes the reverse
-/// path: the identity of that Point is pinned, so it needs no ceremony.
-/// Every other state is first contact.
+/// path. The identity of that Point is pinned, so it needs no
+/// ceremony. Every other state is first contact.
 ///
 /// The return value is `None` when the client vanished.
 async fn run_grant_add(
