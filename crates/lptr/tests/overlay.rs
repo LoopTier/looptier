@@ -953,7 +953,7 @@ fn grant_add_network_offline_peer_fails_within_dial_walk() {
         !stdout.lines().any(is_symbol_line),
         "the reverse path must show no symbols: {stdout}"
     );
-    let walk_bound = Duration::from_secs(lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + 20);
+    let walk_bound = Duration::from_secs(lptr_daemon::DIAL_WALK_DEADLINE.as_secs() + 10);
     assert!(
         elapsed < walk_bound,
         "the dial must fail inside the walk budget; it took {elapsed:?}"
