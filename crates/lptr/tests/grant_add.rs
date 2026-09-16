@@ -368,8 +368,8 @@ fn lan_grant_add_reverse_link_completes() {
 ///
 /// Falsification: dial with the learn policy in
 /// `run_first_contact_grant`. The dialer then accepts the key of the
-/// impostor, the flow reaches the request list of the impostor, and the
-/// error assertion goes RED.
+/// impostor. The flow reaches the request list of that service, and
+/// the error assertion goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_key_mismatch_refused_before_app_byte() {
