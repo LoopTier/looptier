@@ -591,8 +591,13 @@ fn write_seeded_record(data_dir: &Path, peer_data_dir: &Path, marker: SeededMark
 ///
 /// The record of the target holds the control-link marker only. The
 /// service reports the existing link, opens no connection, and the
-/// command exits with zero. A dial would name a target that discovery
-/// cannot find, so the report itself shows that no connection ran.
+/// command exits with zero.
+///
+/// The service of the peer does not run. A flow that dials would
+/// therefore end in the target-not-found error with exit code one, so
+/// the exit code and the report line show that the stop came first.
+/// The status of the service then holds no link request: a flow that
+/// reached the handshake would leave one.
 ///
 /// Falsification: read every record in the stop of `handle_control_
 /// request_flow` and keep the error reply. The exit assertion then goes
@@ -632,9 +637,25 @@ fn lan_control_request_to_controlled_point_exits_zero() {
         stdout.contains("a link with the target exists"),
         "the command must report the existing link: {stdout}"
     );
+
+    // No link request exists after the stop. The service creates one
+    // right after the handshake, so an empty status shows that no
+    // connection ran.
+    let status = lptr_cmd(tmp_a.path())
+        .env("LC_ALL", "C")
+        .args(["control", "status"])
+        .timeout(COMMAND_BOUND)
+        .output()
+        .expect("the status must run");
+    let status_err = String::from_utf8_lossy(&status.stderr).into_owned();
+    assert_eq!(
+        status.status.code(),
+        Some(1),
+        "the status of a service without a request must exit with one: {status_err}"
+    );
     assert!(
-        !stdout.contains("no Point") && !stderr.contains("no Point"),
-        "the command must open no connection: {stdout} {stderr}"
+        status_err.contains("request not found"),
+        "the service must hold no link request: {status_err}"
     );
 }
 
