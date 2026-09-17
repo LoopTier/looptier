@@ -510,6 +510,9 @@ pub struct Daemon {
     /// file. The lock holds that transaction, so two records of one
     /// Service never drop each other.
     route_write: Arc<tokio::sync::Mutex<()>>,
+    /// The armed step pauses of the Service. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    step_pauses: session_lifecycle::StepPauses,
 }
 
 // ---------------------------------------------------------------------------
@@ -1266,6 +1269,8 @@ impl Daemon {
             providers: Arc::new(Mutex::new(ProviderRegistry::new())),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-util"))]
+            step_pauses: session_lifecycle::StepPauses::default(),
         })
     }
 
@@ -1607,6 +1612,10 @@ impl Daemon {
                 self.record_overlay_peer(&route.profile_id, &peer_id, &route.address, route.port)
                     .await;
             }
+            // A test can stop the flow here, after the right pick. In a
+            // grant flow the commit follows with no wait.
+            #[cfg(any(test, feature = "test-util"))]
+            self.pause_verified_link_for_test();
         };
 
         // `None` marks a flow that the cancel signal ended.

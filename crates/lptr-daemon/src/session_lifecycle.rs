@@ -482,6 +482,113 @@ impl CompletionHold {
     }
 }
 
+/// The bound of one step pause.
+///
+/// A hold that a test never releases stops its step for this time only.
+#[cfg(any(test, feature = "test-util"))]
+const STEP_PAUSE_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The shared state of one step pause. Test use only.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct StepPause {
+    /// Whether the step reached the pause.
+    reached: AtomicBool,
+    /// Whether the test released the pause.
+    released: Mutex<bool>,
+    /// The wake of the paused step.
+    released_cv: std::sync::Condvar,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl StepPause {
+    /// Mark the pause as reached, then wait for the release or the bound.
+    ///
+    /// The wait blocks the thread of the step. The task of the step
+    /// therefore reads no signal during the wait.
+    fn reach_and_wait(&self) {
+        self.reached.store(true, Ordering::SeqCst);
+        let Ok(released) = self.released.lock() else {
+            return;
+        };
+        let _ = self
+            .released_cv
+            .wait_timeout_while(released, STEP_PAUSE_BOUND, |released| !*released);
+    }
+
+    /// Let the paused step go on.
+    fn release(&self) {
+        if let Ok(mut released) = self.released.lock() {
+            *released = true;
+            self.released_cv.notify_all();
+        }
+    }
+}
+
+/// The armed step pauses of one Service. Test use only.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+pub(crate) struct StepPauses {
+    /// The pause of the next trust removal, at the end of its lock scope.
+    removal: Mutex<Option<Arc<StepPause>>>,
+    /// The pause of the next verified link-only flow, before its commit.
+    verified_link: Mutex<Option<Arc<StepPause>>>,
+}
+
+/// A hold on one step of a Service. Test use only.
+///
+/// The step stops at its pause until the release. A drop of the hold
+/// releases the step.
+#[cfg(any(test, feature = "test-util"))]
+pub struct StepHold {
+    /// The pause that the step waits at.
+    pause: Arc<StepPause>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl StepHold {
+    /// Arm one pause slot and return the hold on it.
+    fn arm(slot: &Mutex<Option<Arc<StepPause>>>) -> Result<Self, AdmissionError> {
+        let pause = Arc::new(StepPause::default());
+        *slot.lock().map_err(|_| AdmissionError::LockPoisoned)? = Some(Arc::clone(&pause));
+        Ok(Self { pause })
+    }
+
+    /// Return true when the step waits at the hold.
+    pub fn is_reached(&self) -> bool {
+        self.pause.reached.load(Ordering::SeqCst)
+    }
+
+    /// Let the step go on.
+    pub fn release(self) {
+        self.pause.release();
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for StepHold {
+    fn drop(&mut self) {
+        self.pause.release();
+    }
+}
+
+/// The pause at the end of the lock scope of one trust removal.
+///
+/// The removal declares this guard before its lock guards. The guard
+/// therefore drops after both of them, and it waits there for the test.
+/// Every later step of the removal comes after the wait.
+#[cfg(any(test, feature = "test-util"))]
+struct ScopeEndPause(Option<Arc<StepPause>>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for ScopeEndPause {
+    fn drop(&mut self) {
+        if let Some(pause) = self.0.take() {
+            pause.reach_and_wait();
+        }
+    }
+}
+
 /// Check one linked candidate against a locked trust store.
 ///
 /// It returns the membership version of the peer for the activation
@@ -529,6 +636,56 @@ impl Daemon {
         };
         let owner = slot.lock_owned().await;
         Ok(AdmissionHold { _owner: owner })
+    }
+
+    /// Stop the next trust removal after it releases its locks. Test use
+    /// only.
+    ///
+    /// A grant revocation and a peer removal hold the link manager and
+    /// the trust store for one scope. The next such removal stops after
+    /// both locks go. It takes no later step before the release.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_removal_for_test(&self) -> Result<StepHold, AdmissionError> {
+        StepHold::arm(&self.step_pauses.removal)
+    }
+
+    /// Stop the next verified link-only flow before its commit. Test use
+    /// only.
+    ///
+    /// The flow stops after the right pick. The stop blocks the thread of
+    /// the flow. In a grant flow the commit follows the stop with no wait.
+    /// The commit then takes the link manager before the flow reads its
+    /// cancel signal again.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn hold_next_verified_link_for_test(&self) -> Result<StepHold, AdmissionError> {
+        StepHold::arm(&self.step_pauses.verified_link)
+    }
+
+    /// Take the armed pause of the next trust removal. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    fn removal_scope_end_pause(&self) -> ScopeEndPause {
+        ScopeEndPause(
+            self.step_pauses
+                .removal
+                .lock()
+                .ok()
+                .and_then(|mut armed| armed.take()),
+        )
+    }
+
+    /// Wait at the armed pause of a verified link-only flow. Test use
+    /// only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn pause_verified_link_for_test(&self) {
+        let pause = self
+            .step_pauses
+            .verified_link
+            .lock()
+            .ok()
+            .and_then(|mut armed| armed.take());
+        if let Some(pause) = pause {
+            pause.reach_and_wait();
+        }
     }
 
     /// Return the number of per-peer admission slots. Test use only.
@@ -911,6 +1068,10 @@ impl Daemon {
         prefix: &str,
     ) -> Result<bool, PeerRemovalError> {
         let captured = {
+            // A test can stop the removal at the end of this scope. The
+            // guard drops after both lock guards below.
+            #[cfg(any(test, feature = "test-util"))]
+            let _scope_end = self.removal_scope_end_pause();
             let mut manager = self
                 .link_manager
                 .lock()
@@ -963,6 +1124,10 @@ impl Daemon {
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
         let (peer, name, connections, row) = {
+            // A test can stop the revoke at the end of this scope. The
+            // guard drops after both lock guards below.
+            #[cfg(any(test, feature = "test-util"))]
+            let _scope_end = self.removal_scope_end_pause();
             let mut manager = self
                 .link_manager
                 .lock()

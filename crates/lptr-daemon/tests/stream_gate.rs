@@ -1768,6 +1768,185 @@ async fn revoke_cancels_the_link_request_of_the_point() {
     );
 }
 
+/// The observations of one race between a verified commit and a trust
+/// removal.
+struct CommitRace {
+    /// Whether the flow ended while the removal held the link manager.
+    ended_under_locks: bool,
+    /// Whether the removal stopped after both of its locks went.
+    removal_stopped: bool,
+    /// Whether the flow ended while the removal stood at that stop.
+    ended_at_stop: bool,
+    /// The record of the peer while the removal stood at that stop.
+    record_at_stop: Option<PeerRecord>,
+    /// The reply of the removal command.
+    reply: lptr_ipc::ServerMsg,
+    /// The end of the flow at the Target.
+    end: LinkOnlyEnd,
+    /// The link result of the flow at the peer.
+    linked: Result<bool, lptr_trust::TrustError>,
+    /// The record of the peer after every end.
+    record: Option<PeerRecord>,
+    /// The number of link requests at the Target after every end.
+    pending: usize,
+}
+
+impl Fixture {
+    /// Race a verified link commit of the peer against one trust removal.
+    ///
+    /// The peer offers control of itself, and the person picks the right
+    /// card. The flow of the Target stops after the pick, before its
+    /// commit. The test holds the trust store, and `start` starts the
+    /// removal. The removal takes the link manager and waits for the store.
+    /// The flow then goes on, and its commit waits for the link manager.
+    ///
+    /// The test releases the store. The removal stops after both of its
+    /// locks go, so the commit takes the link manager during that stop.
+    /// The removal goes on after the end of the flow.
+    async fn race_a_verified_commit(
+        &self,
+        start: fn(&Fixture) -> JoinHandle<lptr_ipc::ServerMsg>,
+    ) -> CommitRace {
+        let peer = self.peer.device_id();
+        let record = || {
+            self.daemon
+                .trust_store()
+                .lock()
+                .expect("the trust store lock must hold")
+                .get(&peer)
+                .cloned()
+        };
+        let (flow, mut offer) = self.start_flow(LinkKind::Grant).await;
+        let (pick_tx, pick) = offer.allow(&self.daemon).await;
+        let verified = self
+            .daemon
+            .hold_next_verified_link_for_test()
+            .expect("the hold of the flow must arm");
+        let removal = self
+            .daemon
+            .hold_next_removal_for_test()
+            .expect("the hold of the removal must arm");
+        pick_tx.send(pick).expect("the pick must reach the flow");
+        // The held steps block worker threads of the runtime, and the timer
+        // of the runtime can stall. The waits therefore sleep on the test
+        // thread.
+        assert!(
+            wait_blocking(STATE_WAIT, || verified.is_reached()),
+            "the flow must stop after the right pick"
+        );
+
+        let trust = self
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        let command = start(self);
+        let manager_taken = wait_blocking(STATE_WAIT, || {
+            self.daemon.link_manager().try_lock().is_err()
+        });
+        if !manager_taken {
+            // A panic that holds the store lock poisons it. The release
+            // first lets the flow and the removal end.
+            drop(trust);
+            panic!("the removal must take the link manager before the trust store");
+        }
+        verified.release();
+        let ended_under_locks = wait_blocking(SETTLE_WAIT, || flow.is_finished());
+        drop(trust);
+
+        let removal_stopped = wait_blocking(STATE_WAIT, || removal.is_reached());
+        let ended_at_stop = wait_blocking(STATE_WAIT, || flow.is_finished());
+        let record_at_stop = record();
+        removal.release();
+
+        let reply = tokio::time::timeout(REVOKE_BOUND + ANSWER_DEADLINE, command)
+            .await
+            .expect("the removal must end after the release")
+            .expect("the removal task must not panic");
+        let end = tokio::time::timeout(ANSWER_DEADLINE, flow)
+            .await
+            .expect("the flow must end inside the deadline")
+            .expect("the flow task must not panic");
+        let linked = tokio::time::timeout(ANSWER_DEADLINE, offer.task)
+            .await
+            .expect("the flow of the peer must end inside the deadline")
+            .expect("the flow task of the peer must not panic");
+        CommitRace {
+            ended_under_locks,
+            removal_stopped,
+            ended_at_stop,
+            record_at_stop,
+            reply,
+            end,
+            linked,
+            record: record(),
+            pending: pending_requests(&self.daemon),
+        }
+    }
+}
+
+/// A revoke cancels a verified commit that waits for the link manager.
+///
+/// The peer holds a grant and nothing else. It offers control of itself
+/// on a link-only connection, and the person at the Target picks the
+/// right card. The commit of the Target then waits for the link manager
+/// while `grant revoke` holds it. The revoke removes the grant and the
+/// record. It stops after both of its locks go.
+///
+/// The commit takes the link manager during that stop. It must meet no
+/// request, so the flow ends with a failed commit. No record and no
+/// marker of the peer stay, and no request stays. The peer links
+/// nothing.
+///
+/// Falsification: in `revoke_grant_by_prefix` of
+/// `lptr-daemon/src/session_lifecycle.rs`, move `cancel_captured` after
+/// the lock scope, under a new lock of the link manager only. The commit
+/// then writes the control-link marker, and the record assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_cancels_a_verified_commit_that_waits_for_the_link_manager() {
+    let fixture = Fixture::start(Relation::Grant);
+    let race = fixture.race_a_verified_commit(start_revoke).await;
+
+    assert!(
+        !race.ended_under_locks,
+        "the commit must wait while the revoke holds the link manager"
+    );
+    assert!(
+        race.removal_stopped,
+        "the revoke must stop after both of its locks go"
+    );
+    assert!(
+        race.ended_at_stop,
+        "the flow must end while the revoke stands at its stop"
+    );
+    assert!(
+        race.record_at_stop.is_none(),
+        "the commit must write no record after the lock scope: {:?}",
+        race.record_at_stop
+    );
+    let revoked = revoke_result(race.reply);
+    assert_eq!(revoked.name, "controller", "the revoke must name the Point");
+    assert!(
+        matches!(
+            race.end,
+            LinkOnlyEnd::Failed(lptr_trust::TrustError::RequestNotFound { .. })
+        ),
+        "the commit must meet no request: {:?}",
+        race.end
+    );
+    assert!(
+        !matches!(race.linked, Ok(true)),
+        "the peer must link nothing: {:?}",
+        race.linked
+    );
+    assert!(
+        race.record.is_none(),
+        "no record or marker of the peer may stay: {:?}",
+        race.record
+    );
+    assert_eq!(race.pending, 0, "no request of the peer may stay");
+}
+
 /// A revoke that removes no grant closes no connection.
 ///
 /// The first Target controls the peer, and the peer holds no grant. The
@@ -2046,6 +2225,72 @@ async fn point_remove_ends_an_active_link_only_session() {
         record.is_none(),
         "no record or marker of the peer may stay: {record:?}"
     );
+}
+
+/// `point remove` cancels a verified commit that waits for the link
+/// manager.
+///
+/// The peer holds a grant and nothing else. It offers control of itself
+/// on a link-only connection, and the person at the Target picks the
+/// right card. The commit of the Target then waits for the link manager
+/// while `point remove` holds it. The remove drops the record. It stops
+/// after both of its locks go.
+///
+/// The commit takes the link manager during that stop. It must meet no
+/// request, so the flow ends with a failed commit. No record and no
+/// marker of the peer stay, and no request stays. The peer links
+/// nothing.
+///
+/// Falsification: in `remove_peer_by_prefix` of
+/// `lptr-daemon/src/session_lifecycle.rs`, move `cancel_captured` after
+/// the lock scope, under a new lock of the link manager only. The commit
+/// then writes the control-link marker, and the record assertions go RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn point_remove_cancels_a_verified_commit_that_waits_for_the_link_manager() {
+    let fixture = Fixture::start(Relation::Grant);
+    let race = fixture.race_a_verified_commit(start_point_remove).await;
+
+    assert!(
+        !race.ended_under_locks,
+        "the commit must wait while the remove holds the link manager"
+    );
+    assert!(
+        race.removal_stopped,
+        "the remove must stop after both of its locks go"
+    );
+    assert!(
+        race.ended_at_stop,
+        "the flow must end while the remove stands at its stop"
+    );
+    assert!(
+        race.record_at_stop.is_none(),
+        "the commit must write no record after the lock scope: {:?}",
+        race.record_at_stop
+    );
+    assert!(
+        matches!(race.reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the remove must succeed: {:?}",
+        race.reply
+    );
+    assert!(
+        matches!(
+            race.end,
+            LinkOnlyEnd::Failed(lptr_trust::TrustError::RequestNotFound { .. })
+        ),
+        "the commit must meet no request: {:?}",
+        race.end
+    );
+    assert!(
+        !matches!(race.linked, Ok(true)),
+        "the peer must link nothing: {:?}",
+        race.linked
+    );
+    assert!(
+        race.record.is_none(),
+        "no record or marker of the peer may stay: {:?}",
+        race.record
+    );
+    assert_eq!(race.pending, 0, "no request of the peer may stay");
 }
 
 /// The time that the slow end of a Session takes in the case with two
