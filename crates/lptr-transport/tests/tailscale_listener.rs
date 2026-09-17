@@ -30,8 +30,8 @@ use lptr_transport::tailscale::{
     arm_forward_hold, close_test_listener, conn_cleanup_total, conn_copy_exit_total,
     open_probe_listener, open_test_conn, open_test_dial_conn, open_test_listener,
     probe_listener_parts, release_held_accept, release_held_conn_cleanup, release_held_forward,
-    reuse_test_conn_number, reuse_test_dial_number, send_short_test_conn, send_test_conn,
-    test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
+    reuse_test_conn_number, reuse_test_dial_number, send_rights_test_conn, send_short_test_conn,
+    send_test_conn, test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
     use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
     wait_for_held_forward,
 };
@@ -395,6 +395,145 @@ fn a_short_record_never_takes_the_next_record() {
     );
     close_fd(short_far);
     close_fd(whole_far);
+}
+
+/// Assert that an accept retired the probe listener `ld`.
+///
+/// The record leaves the table, so a later accept and a later close
+/// both report EBADF. Every part of the Go side closes as well.
+fn assert_retired(ld: i32) {
+    assert_eq!(
+        tracked_listeners(),
+        0,
+        "the refused record must retire the listener"
+    );
+    assert_eq!(
+        accept_test_conn(ld).expect_err("a later accept must find no listener"),
+        libc::EBADF,
+        "a later accept must report EBADF"
+    );
+    assert_eq!(
+        close_test_listener(ld),
+        libc::EBADF,
+        "the record must leave the table at the refused record"
+    );
+    assert_eq!(
+        probe_listener_parts(),
+        Some(ListenerParts {
+            receive_copy: false,
+            send_end: false,
+            network_listener: false,
+        }),
+        "the retirement must close every part of the listener"
+    );
+}
+
+/// A record without rights retires the listener.
+///
+/// The overlay sends a whole frame without a descriptor. The message
+/// holds no connection, and its bytes stand on the stream without an
+/// owner. The accept must report an error and retire the listener.
+///
+/// Falsification: restore the flag-free receive of `TsnetAcceptTracked`
+/// in `go/looptier_listener.go`. A receive without a control part then
+/// reports the close of the listener and returns. The listener stays,
+/// and the case goes RED.
+#[test]
+fn a_record_without_rights_retires_the_listener() {
+    let ld = open_probe_listener().expect("the probe listener must open");
+
+    assert!(
+        send_rights_test_conn(ld, &[]),
+        "the frame without rights must reach the socket of the listener"
+    );
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse a record without rights");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    assert_retired(ld);
+    close_fd(ld);
+}
+
+/// A record with two descriptors retires the listener.
+///
+/// The control buffer of the accept holds one descriptor more than a
+/// record carries. Both descriptors of the message therefore arrive.
+/// The accept must close both, report an error, and retire the
+/// listener. The far end of each sent socket then reads the end of its
+/// stream.
+///
+/// Falsification: restore the flag-free receive of `TsnetAcceptTracked`
+/// in `go/looptier_listener.go`, with its control buffer of one
+/// descriptor. The kernel then cuts the second descriptor, and the
+/// accept takes the first one as a whole record. The case goes RED.
+#[test]
+fn a_record_with_two_descriptors_retires_the_listener() {
+    let ld = open_probe_listener().expect("the probe listener must open");
+    let (first_end, first_far) = socket_pair();
+    let (second_end, second_far) = socket_pair();
+
+    assert!(
+        send_rights_test_conn(ld, &[first_end, second_end]),
+        "the record with two descriptors must reach the socket of the listener"
+    );
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse two descriptors");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    assert_retired(ld);
+    close_fd(ld);
+    assert!(
+        wait_for_eof(first_far, EOF_WAIT),
+        "the accept must close the first descriptor"
+    );
+    assert!(
+        wait_for_eof(second_far, EOF_WAIT),
+        "the accept must close the second descriptor"
+    );
+    close_fd(first_far);
+    close_fd(second_far);
+}
+
+/// A cut control part retires the listener.
+///
+/// The overlay sends a whole frame with three descriptors. The control
+/// buffer of the accept holds two of them. The kernel therefore cuts
+/// the control part, and it marks the receive with `MSG_CTRUNC`. The
+/// accept must close the two descriptors that it holds, report an
+/// error, and retire the listener.
+///
+/// The third descriptor has no number on the Go side, so the case
+/// reads no state of it.
+///
+/// Falsification: restore the flag-free receive of `TsnetAcceptTracked`
+/// in `go/looptier_listener.go`, with its control buffer of one
+/// descriptor. The accept then takes the first descriptor of the cut
+/// part as a whole record. The case goes RED.
+#[test]
+fn a_cut_control_part_retires_the_listener() {
+    let ld = open_probe_listener().expect("the probe listener must open");
+    let (first_end, first_far) = socket_pair();
+    let (second_end, second_far) = socket_pair();
+    let (third_end, third_far) = socket_pair();
+
+    assert!(
+        send_rights_test_conn(ld, &[first_end, second_end, third_end]),
+        "the record with three descriptors must reach the socket of the listener"
+    );
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse a cut control part");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    assert_retired(ld);
+    close_fd(ld);
+    assert!(
+        wait_for_eof(first_far, EOF_WAIT),
+        "the accept must close the first descriptor of the cut part"
+    );
+    assert!(
+        wait_for_eof(second_far, EOF_WAIT),
+        "the accept must close the second descriptor of the cut part"
+    );
+    close_fd(first_far);
+    close_fd(second_far);
+    close_fd(third_far);
 }
 
 /// A close of the listener leaves a reused descriptor number alone.

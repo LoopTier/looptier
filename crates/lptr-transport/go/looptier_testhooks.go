@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"tailscale.com/tsnet"
@@ -664,6 +665,56 @@ func TsnetSendShortTestConn(ld C.int, fd C.int) C.int {
 	short := make([]byte, connIDBytes-1)
 	rights := syscall.UnixRights(int(fd))
 	if _, err := syscall.SendmsgN(dup, short, rights, nil, 0); err != nil {
+		return -1
+	}
+	return 0
+}
+
+// TsnetSendRightsTestConn sends one whole record with count
+// descriptors.
+//
+// The function stands beside TsnetSendTestConn. The frame holds the
+// full size of a record. The control part carries the count
+// descriptors of fds. A count of zero sends the frame without a
+// control part. A record of the accept path carries one descriptor,
+// so any other count makes a message of another shape.
+//
+// The caller gives every descriptor away with the call.
+//
+// It returns 0 when the whole frame reached the socket. It returns
+// EBADF for an unknown or retired listener, EINVAL for a bad count,
+// and -1 for a failed send.
+//
+//export TsnetSendRightsTestConn
+func TsnetSendRightsTestConn(ld C.int, fds *C.int, count C.int) C.int {
+	if count < 0 || (count > 0 && fds == nil) {
+		return C.EINVAL
+	}
+	var given []int
+	for _, fd := range unsafe.Slice(fds, int(count)) {
+		given = append(given, int(fd))
+	}
+	defer closeAll(given)
+
+	trackedListeners.mu.Lock()
+	l := trackedListeners.m[ld]
+	if l == nil || l.closed {
+		trackedListeners.mu.Unlock()
+		return C.EBADF
+	}
+	dup, err := dupCloseOnExec(l.sendFd)
+	trackedListeners.mu.Unlock()
+	if err != nil {
+		return -1
+	}
+	defer syscall.Close(dup)
+
+	var wire [connIDBytes]byte
+	var rights []byte
+	if len(given) > 0 {
+		rights = syscall.UnixRights(given...)
+	}
+	if err := sendFrame(dup, wire[:], rights); err != nil {
 		return -1
 	}
 	return 0

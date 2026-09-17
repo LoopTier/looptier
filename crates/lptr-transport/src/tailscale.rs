@@ -220,6 +220,13 @@ unsafe extern "C" {
     /// Send one descriptor with a part of a record.
     #[link_name = "TsnetSendShortTestConn"]
     fn tailscale_send_short_test_conn(listener: TailscaleListener, fd: c_int) -> c_int;
+    /// Send one whole record with a count of descriptors.
+    #[link_name = "TsnetSendRightsTestConn"]
+    fn tailscale_send_rights_test_conn(
+        listener: TailscaleListener,
+        fds: *const c_int,
+        count: c_int,
+    ) -> c_int;
     /// The count of listener records of the overlay.
     #[link_name = "TsnetTrackedListenerCount"]
     fn tailscale_tracked_listener_count() -> c_int;
@@ -618,6 +625,31 @@ pub fn send_short_test_conn(ld: c_int, fd: c_int) -> bool {
     // SAFETY: `ld` names a listener record of the overlay, and `fd`
     // is a descriptor of this process.
     unsafe { tailscale_send_short_test_conn(ld, fd) == 0 }
+}
+
+/// Send one whole record with the descriptors `fds` through `ld`.
+///
+/// A record of the accept path carries one descriptor. An empty slice
+/// sends the frame without rights. A longer slice sends a message of
+/// another shape. The overlay takes every descriptor, so the caller
+/// must not close them.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn send_rights_test_conn(ld: c_int, fds: &[c_int]) -> bool {
+    let Ok(count) = c_int::try_from(fds.len()) else {
+        return false;
+    };
+    // An empty slice gives no pointer to the Go side.
+    let ptr = if fds.is_empty() {
+        std::ptr::null()
+    } else {
+        fds.as_ptr()
+    };
+    // SAFETY: `ld` names a listener record of the overlay. The pointer
+    // names `count` descriptors of this process, or it is null for a
+    // count of zero. The overlay reads that many values.
+    unsafe { tailscale_send_rights_test_conn(ld, ptr, count) == 0 }
 }
 
 /// Take one connection from the listener `ld`.

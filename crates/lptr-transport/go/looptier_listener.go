@@ -207,11 +207,33 @@ var errPartialFrame = errors.New("the record of the connection left in part")
 // rest of the record in hand therefore never arrived.
 var errNextRecord = errors.New("the next record follows a record that arrived in part")
 
-// rightsBytes is the size of the control buffer of one record.
+// errCutRights names a receive whose control part did not fit the
+// buffer.
 //
-// Each record of this file carries one descriptor. The buffer takes
-// the control message of one such record.
-var rightsBytes = unix.CmsgLen(int(unsafe.Sizeof((C.int)(0))))
+// The kernel sets MSG_CTRUNC for such a receive. The message then
+// carries more descriptors than the buffer holds.
+var errCutRights = errors.New("the control part of the record arrived cut")
+
+// descriptorBytes is the size of one descriptor in a rights message.
+var descriptorBytes = int(unsafe.Sizeof((C.int)(0)))
+
+// rightsSlots is the count of descriptors that the control buffer of
+// one receive holds.
+//
+// Each record of this file carries one descriptor. The buffer holds
+// one more. A message with a second descriptor therefore arrives
+// whole, and the accept closes both descriptors. A message with a
+// third descriptor sets MSG_CTRUNC.
+//
+// A descriptor behind the end of the buffer has no number on this
+// side. The accept therefore cannot close such a descriptor.
+const rightsSlots = 2
+
+// rightsBytes is the size of the control buffer of one receive.
+//
+// CmsgSpace adds the header and the alignment of the platform. The
+// buffer therefore takes whole control messages.
+var rightsBytes = unix.CmsgSpace(rightsSlots * descriptorBytes)
 
 // sendFrame sends one whole record with its descriptor.
 //
@@ -288,19 +310,18 @@ func readFrameTail(fd int, rest []byte) error {
 		if ready == 0 {
 			return errShortFrame
 		}
-		n, oobn, _, _, err := syscall.Recvmsg(fd, rest, oob, 0)
+		n, oobn, flags, _, err := syscall.Recvmsg(fd, rest, oob, 0)
 		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil {
 			return err
 		}
-		if oobn > 0 {
+		if oobn > 0 || flags&unix.MSG_CTRUNC != 0 {
 			// The bytes belong to the next record. Every
 			// descriptor of that record leaves here.
-			if scms, perr := syscall.ParseSocketControlMessage(oob[:oobn]); perr == nil {
-				closeReceived(rightsOf(scms))
-			}
+			received, _ := recordRights(oob[:oobn])
+			closeReceived(received)
 			return errNextRecord
 		}
 		if n == 0 {
@@ -312,21 +333,60 @@ func readFrameTail(fd int, rest []byte) error {
 	return nil
 }
 
-// rightsOf gathers the descriptors of every control message.
+// recordRights reads the descriptors of the control part of one
+// receive.
 //
-// A message of the accept path carries one descriptor. The function
-// still reads every message, so a message of another shape leaves no
-// open descriptor behind.
-func rightsOf(scms []syscall.SocketControlMessage) []int {
-	var out []int
-	for i := range scms {
-		fds, err := syscall.ParseUnixRights(&scms[i])
-		if err != nil {
-			continue
+// The function walks every control message of oob. It takes each
+// whole descriptor of a rights message. A message of the accept path
+// carries one descriptor. The walk still reads every message, so a
+// message of another shape leaves no descriptor with a number open.
+//
+// The kernel of darwin can cut a message at the end of the buffer.
+// The header of that message keeps its full length. The walk
+// therefore reads each message up to the end of oob alone, and it
+// stops after a cut message.
+//
+// It returns every descriptor that the walk found. The flag is true
+// when oob holds one whole rights message with one descriptor, and no
+// other message.
+func recordRights(oob []byte) ([]int, bool) {
+	header := unix.CmsgLen(0)
+	var fds []int
+	rights, others := 0, 0
+	whole := true
+	for off := 0; off+header <= len(oob); {
+		h := (*unix.Cmsghdr)(unsafe.Pointer(&oob[off]))
+		size := int(h.Len)
+		if size < header {
+			// The header names no length, so no next message can
+			// be found.
+			others++
+			break
 		}
-		out = append(out, fds...)
+		cut := size > len(oob)-off
+		end := off + size
+		if cut {
+			end = len(oob)
+		}
+		if h.Level == unix.SOL_SOCKET && h.Type == unix.SCM_RIGHTS {
+			rights++
+			data := oob[off+header : end]
+			if len(data)%descriptorBytes != 0 {
+				whole = false
+			}
+			for i := 0; i+descriptorBytes <= len(data); i += descriptorBytes {
+				fds = append(fds, int(int32(binary.NativeEndian.Uint32(data[i:]))))
+			}
+		} else {
+			others++
+		}
+		if cut {
+			whole = false
+			break
+		}
+		off += unix.CmsgSpace(size - header)
 	}
-	return out
+	return fds, whole && rights == 1 && others == 0 && len(fds) == 1
 }
 
 // closeReceived closes every descriptor of a refused message.
@@ -765,9 +825,14 @@ func TsnetListenTracked(sd C.int, network, addr *C.char, listenerOut *C.int) C.i
 // gets an error, and no later accept starts inside a record. The
 // accept loop of the listener ends at the close of the pair.
 //
+// A message of another shape carries no rights, cut rights, or rights
+// with a descriptor count other than one. The function closes every
+// descriptor of that message that has a number on this side. It then
+// retires the listener.
+//
 // It returns 0 on success, EBADF for an unknown or retired listener,
-// and -1 for a failed receive or a short record. A caller reads the
-// detail with tsnet_errmsg.
+// and -1 for a failed receive, a refused message, or a short record. A
+// caller reads the detail with tsnet_errmsg.
 //
 //export TsnetAcceptTracked
 func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
@@ -791,31 +856,32 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 
 	var wire [connIDBytes]byte
 	buf := make([]byte, rightsBytes)
-	n, oobn, _, _, err := syscall.Recvmsg(fd, wire[:], buf, 0)
+	n, oobn, flags, _, err := syscall.Recvmsg(fd, wire[:], buf, 0)
 	if err != nil {
 		return l.recErr(err)
 	}
-	if oobn == 0 {
+	cut := flags&unix.MSG_CTRUNC != 0
+	if n == 0 && oobn == 0 && !cut {
 		// The retirement of the record shut the socket down, so the
-		// receive ended without a message.
+		// receive ended without a message. The call below then finds
+		// no record, and it does nothing.
+		retireListener(ld, l)
 		return l.recErr(errListenerClosed)
 	}
-	scms, err := syscall.ParseSocketControlMessage(buf[:oobn])
-	if err != nil {
-		// The bytes of this message carry no readable control part.
-		// The stream of the pair therefore holds bytes of an unknown
-		// record.
-		retireListener(ld, l)
-		return l.recErr(err)
-	}
-	received := rightsOf(scms)
-	if len(received) != 1 {
-		// The message holds no connection of this file. Every
-		// descriptor of it therefore leaves here. The rest of that
+	received, valid := recordRights(buf[:oobn])
+	if cut || !valid {
+		// The message holds no connection of this file. It carries no
+		// rights, cut rights, or rights of another shape. Every
+		// descriptor with a number leaves here first. The rest of the
 		// message can stand on the socket, so the pair retires.
 		closeReceived(received)
+		refusal := errCutRights
+		if !cut {
+			refusal = fmt.Errorf("looptier: got %d descriptors, want 1", len(received))
+		}
+		l.logf("looptier.accept: refused record: %v", refusal)
 		retireListener(ld, l)
-		return l.recErr(fmt.Errorf("looptier: got %d descriptors, want 1", len(received)))
+		return l.recErr(refusal)
 	}
 	conn := received[0]
 
