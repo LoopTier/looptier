@@ -233,3 +233,16 @@ error-dial-walk-timeout =
     }
 msg-discovery-no-point = kein Punkt in der Nähe
 msg-discovery-points-nearby = { $count } Punkte in der Nähe
+
+# -- Grant list, show, and revoke (English text until the translation pass) --
+msg-no-grants = no grants
+header-granted = GRANTED
+error-no-grant = no grant exists for that point
+msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
+msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
+label-granted = Granted
+label-status = Status
+label-address = Address
+label-network = Network
+label-processes = Processes
+msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`

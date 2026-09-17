@@ -219,6 +219,20 @@ enum ControlAction {
 
 #[derive(Subcommand)]
 enum GrantAction {
+    /// List the Points that control this Point.
+    List {
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one Point that controls this Point.
+    Show {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Give a Point control of this Point.
     ///
     /// On the overlay path (`--network`), the positional argument is the
@@ -230,6 +244,11 @@ enum GrantAction {
         /// The overlay network to dial through.
         #[arg(long)]
         network: Option<String>,
+    },
+    /// Take control of this Point back from a Point.
+    Revoke {
+        /// The Point (prefix or full Device ID).
+        point: String,
     },
     /// List inbound link requests.
     Requests,
@@ -382,7 +401,7 @@ fn main() {
                     CMD_POINT_REMOVE,
                     params.as_deref().unwrap_or(&[]),
                     |_body| {
-                        println!("{}", cat.msg_point_removed());
+                        commands::point_remove::print_point_removed(&cat);
                         Ok(())
                     },
                 )
@@ -422,8 +441,49 @@ fn main() {
             }
         },
         Command::Grant { action } => match action {
+            GrantAction::List { json } => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_LIST, |body| {
+                let result: GrantListResult = decode_body(body)?;
+                if json {
+                    commands::grant::print_grant_list_json(&result);
+                } else {
+                    commands::grant::print_grant_list(&cat, &result);
+                }
+                Ok(())
+            }),
+            GrantAction::Show { point, json } => {
+                let params = encode_body(&PointParams { point }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_GRANT_SHOW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: GrantShowResult = decode_body(body)?;
+                        if json {
+                            commands::grant::print_grant_show_json(&result);
+                        } else {
+                            commands::grant::print_grant_show(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
+            }
             GrantAction::Add { point, network } => {
                 cmd_grant_add(&cat, &data_dir, &point, network.as_deref())
+            }
+            GrantAction::Revoke { point } => {
+                let params = encode_body(&PointParams { point }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_GRANT_REVOKE,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: GrantRevokeResult = decode_body(body)?;
+                        commands::grant::print_grant_revoke(&cat, &result);
+                        Ok(())
+                    },
+                )
             }
             GrantAction::Requests => cmd_ipc_simple(&cat, &data_dir, CMD_GRANT_REQUESTS, |body| {
                 let list: GrantRequestsList = decode_body(body)?;

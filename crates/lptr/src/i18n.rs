@@ -615,8 +615,39 @@ impl Catalog {
         self.get1("msg-grant-complete", "peer", peer_short)
     }
     /// Message when the grant of the peer was removed.
-    pub fn msg_grant_revoked(&self, peer_short: &str) -> String {
-        self.get1("msg-grant-revoked", "peer", peer_short)
+    pub fn msg_grant_revoked(&self, peer_short: &str, name: &str) -> String {
+        self.get2("msg-grant-revoked", "peer", peer_short, "name", name)
+    }
+    /// The counts of a grant revocation: closed Sessions and ended
+    /// processes.
+    pub fn msg_grant_revoke_counts(&self, sessions: u64, processes: u64) -> String {
+        self.getn2(
+            "msg-grant-revoke-counts",
+            "sessions",
+            i64::try_from(sessions).unwrap_or(i64::MAX),
+            "processes",
+            i64::try_from(processes).unwrap_or(i64::MAX),
+        )
+    }
+    /// Label for the grant time of `grant show`.
+    pub fn label_granted(&self) -> String {
+        self.get("label-granted")
+    }
+    /// Label for the status of `grant show`.
+    pub fn label_status(&self) -> String {
+        self.get("label-status")
+    }
+    /// Label for the last known address of `grant show`.
+    pub fn label_address(&self) -> String {
+        self.get("label-address")
+    }
+    /// Label for the network of that address in `grant show`.
+    pub fn label_network(&self) -> String {
+        self.get("label-network")
+    }
+    /// Label for the process count of `grant show`.
+    pub fn label_processes(&self) -> String {
+        self.get("label-processes")
     }
     /// Hint for a removed command that `control` replaces.
     pub fn usage_removed_use_control(&self) -> String {
@@ -692,6 +723,10 @@ impl Catalog {
     /// Message when a linked Point was removed.
     pub fn msg_point_removed(&self) -> String {
         self.get("msg-point-removed")
+    }
+    /// Hint after `point remove`: the two commands that link again.
+    pub fn msg_point_removed_hint(&self) -> String {
+        self.get("msg-point-removed-hint")
     }
     /// Prompt for the verification card pick.
     pub fn msg_pick_prompt(&self) -> String {

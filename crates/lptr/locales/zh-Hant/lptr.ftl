@@ -225,3 +225,16 @@ error-dial-failed = 連線失敗: { $detail }
 error-dial-walk-timeout = 沒有候選位址在 { $secs } 秒內回應
 msg-discovery-no-point = 附近沒有節點
 msg-discovery-points-nearby = 附近有 { $count } 個節點
+
+# -- Grant list, show, and revoke (English text until the translation pass) --
+msg-no-grants = no grants
+header-granted = GRANTED
+error-no-grant = no grant exists for that point
+msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
+msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
+label-granted = Granted
+label-status = Status
+label-address = Address
+label-network = Network
+label-processes = Processes
+msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
