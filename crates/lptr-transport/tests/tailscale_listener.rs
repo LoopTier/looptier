@@ -455,8 +455,8 @@ fn a_record_without_rights_retires_the_listener() {
 
 /// A record with two descriptors retires the listener.
 ///
-/// The control buffer of the accept holds one descriptor more than a
-/// record carries. Both descriptors of the message therefore arrive.
+/// The control buffer of the accept holds the largest rights message
+/// of the kernel. Both descriptors of the message therefore arrive.
 /// The accept must close both, report an error, and retire the
 /// listener. The far end of each sent socket then reads the end of its
 /// stream.
@@ -492,48 +492,102 @@ fn a_record_with_two_descriptors_retires_the_listener() {
     close_fd(second_far);
 }
 
-/// A cut control part retires the listener.
+/// The count of descriptors in the record of the cut case.
 ///
-/// The overlay sends a whole frame with three descriptors. The control
-/// buffer of the accept holds two of them. The kernel therefore cuts
-/// the control part, and it marks the receive with `MSG_CTRUNC`. The
-/// accept must close the two descriptors that it holds, report an
-/// error, and retire the listener.
+/// A control buffer of two descriptors cuts a message of this count.
+const CUT_RIGHTS: usize = 3;
+
+/// A control part that a small buffer cuts leaves no descriptor open.
 ///
-/// The third descriptor has no number on the Go side, so the case
-/// reads no state of it.
+/// The overlay sends a whole frame with three descriptors. A control
+/// buffer of two descriptors cuts that control part. The kernel of
+/// darwin still installs the third descriptor in the process. That
+/// descriptor then has no number on the Go side, so no call can close
+/// it.
 ///
-/// Falsification: restore the flag-free receive of `TsnetAcceptTracked`
-/// in `go/looptier_listener.go`, with its control buffer of one
-/// descriptor. The accept then takes the first descriptor of the cut
-/// part as a whole record. The case goes RED.
+/// The accept must hold every descriptor of the message, close all of
+/// them, report an error, and retire the listener. The far end of each
+/// sent socket then reads the end of its stream.
+///
+/// Falsification: make `rightsSlots` of `go/looptier_listener.go` 2.
+/// On darwin the third far end then reads no end of file, and the case
+/// goes RED.
 #[test]
 fn a_cut_control_part_retires_the_listener() {
     let ld = open_probe_listener().expect("the probe listener must open");
-    let (first_end, first_far) = socket_pair();
-    let (second_end, second_far) = socket_pair();
-    let (third_end, third_far) = socket_pair();
+    let pairs: Vec<(i32, i32)> = (0..CUT_RIGHTS).map(|_| socket_pair()).collect();
+    let sent: Vec<i32> = pairs.iter().map(|&(end, _)| end).collect();
 
     assert!(
-        send_rights_test_conn(ld, &[first_end, second_end, third_end]),
+        send_rights_test_conn(ld, &sent),
         "the record with three descriptors must reach the socket of the listener"
     );
-    let rc = accept_test_conn(ld).expect_err("the accept must refuse a cut control part");
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse three descriptors");
+    assert_ne!(rc, 0, "the accept must report an error code");
+
+    assert_retired(ld);
+    close_fd(ld);
+    for (index, &(_, far)) in pairs.iter().enumerate() {
+        assert!(
+            wait_for_eof(far, EOF_WAIT),
+            "the accept must close descriptor {} of {CUT_RIGHTS}",
+            index + 1
+        );
+    }
+    for &(_, far) in &pairs {
+        close_fd(far);
+    }
+}
+
+/// The count of descriptors in the largest record of a test.
+///
+/// Linux refuses a send with more descriptors in one message. Darwin
+/// takes this count as well.
+const MOST_RIGHTS: usize = 253;
+
+/// A record with the most descriptors of one message closes every one.
+///
+/// The overlay sends a whole frame with the largest rights message
+/// that both kernels take. Every descriptor is a copy of one socket
+/// end. The accept must close every copy. The far end of that socket
+/// then reads the end of its stream. One copy that stays open keeps
+/// the stream open.
+///
+/// The kernel of darwin installs every descriptor of a message before
+/// it cuts the control part. A buffer below this count therefore
+/// leaves copies open on darwin. Linux drops the copies behind the end
+/// of the buffer, so this case guards the darwin build alone.
+///
+/// Falsification: make `rightsSlots` of `go/looptier_listener.go` 8.
+/// On darwin the far end then reads no end of file, and the case goes
+/// RED.
+#[test]
+fn a_record_with_the_most_descriptors_closes_every_one() {
+    let ld = open_probe_listener().expect("the probe listener must open");
+    let (sent_end, far_end) = socket_pair();
+    let mut copies = vec![sent_end];
+    for _ in 1..MOST_RIGHTS {
+        // SAFETY: the descriptor is open. The copy names the same
+        // socket, and this test owns it.
+        let copy = unsafe { libc::dup(sent_end) };
+        assert!(copy >= 0, "the copy of the sent end must open");
+        copies.push(copy);
+    }
+
+    assert!(
+        send_rights_test_conn(ld, &copies),
+        "the record with the most descriptors must reach the socket of the listener"
+    );
+    let rc = accept_test_conn(ld).expect_err("the accept must refuse the record");
     assert_ne!(rc, 0, "the accept must report an error code");
 
     assert_retired(ld);
     close_fd(ld);
     assert!(
-        wait_for_eof(first_far, EOF_WAIT),
-        "the accept must close the first descriptor of the cut part"
+        wait_for_eof(far_end, EOF_WAIT),
+        "the accept must close every copy of the sent end"
     );
-    assert!(
-        wait_for_eof(second_far, EOF_WAIT),
-        "the accept must close the second descriptor of the cut part"
-    );
-    close_fd(first_far);
-    close_fd(second_far);
-    close_fd(third_far);
+    close_fd(far_end);
 }
 
 /// A close of the listener leaves a reused descriptor number alone.

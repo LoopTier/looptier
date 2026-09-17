@@ -220,19 +220,29 @@ var descriptorBytes = int(unsafe.Sizeof((C.int)(0)))
 // rightsSlots is the count of descriptors that the control buffer of
 // one receive holds.
 //
-// Each record of this file carries one descriptor. The buffer holds
-// one more. A message with a second descriptor therefore arrives
-// whole, and the accept closes both descriptors. A message with a
-// third descriptor sets MSG_CTRUNC.
+// Each record of this file carries one descriptor. A sender can still
+// put more descriptors into one rights message. The kernel of darwin
+// installs every descriptor of the message in this process first. It
+// then copies the control part into the buffer, and it cuts that part
+// at the end of the buffer. A descriptor behind that end stays open,
+// and this side has no number to close it.
 //
-// A descriptor behind the end of the buffer has no number on this
-// side. The accept therefore cannot close such a descriptor.
-const rightsSlots = 2
+// The buffer therefore holds the largest rights message of both
+// kernels. Darwin sizes its per-message table for 512 descriptors
+// (UIPC_MAX_CMSG_FD). Linux refuses a send with more than 253
+// descriptors (SCM_MAX_FD). Linux also drops a descriptor behind the
+// end of the buffer, so it leaves no descriptor open.
+//
+// A receive then gets every descriptor of a rights message with a
+// number. The accept closes all of them when the count is not one.
+// The flag check for MSG_CTRUNC stays as a second guard.
+const rightsSlots = 512
 
 // rightsBytes is the size of the control buffer of one receive.
 //
 // CmsgSpace adds the header and the alignment of the platform. The
-// buffer therefore takes whole control messages.
+// buffer therefore takes whole control messages. The size is about
+// 2 KiB. The accept and the tail read each make one such buffer.
 var rightsBytes = unix.CmsgSpace(rightsSlots * descriptorBytes)
 
 // sendFrame sends one whole record with its descriptor.
