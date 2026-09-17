@@ -314,11 +314,11 @@ fn lan_grant_only_peer_not_in_control_list() {
 
 /// A Point with a link in both directions is in both lists once.
 ///
-/// My Point holds three records: one Point with both links, one Point
-/// that my Point controls, and one Point that controls my Point. The
-/// Point with both links has one row in `control list` and one row in
-/// `grant list`, in the table and in the JSON form. Its SINCE value is
-/// the link time, and its GRANTED value is the grant time.
+/// My Point holds three records. The first Point has both links. My
+/// Point controls the second Point. The third Point controls my Point.
+/// The first Point has one row in `control list` and one row in `grant
+/// list`. The JSON forms hold one entry in each list too. Its SINCE
+/// value is the link time, and its GRANTED value is the grant time.
 ///
 /// Falsification: read the grant time for SINCE in `controlled_points`
 /// of `lptr-daemon/src/router.rs`. The SINCE value then shows the grant
@@ -383,8 +383,8 @@ fn lan_both_directions_in_both_lists() {
 /// A revoke that my Point has not seen leaves the Point in the list.
 ///
 /// Each Point controlled the other. My Point already took the grant of
-/// the Target back, so my record of the Target holds the control-link
-/// marker alone. My service is stopped. The Target then revokes the
+/// the Target back. My record of the Target therefore holds the
+/// control-link marker alone. My service is stopped. The Target then revokes the
 /// grant of my Point, and my trust file keeps its bytes.
 ///
 /// My service starts and sees the Target on the local network.
