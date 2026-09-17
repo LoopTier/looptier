@@ -249,3 +249,6 @@ label-address = Address
 label-network = Network
 label-processes = Processes
 msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
+
+# -- Control list (English text until the translation pass) --
+header-since = SINCE

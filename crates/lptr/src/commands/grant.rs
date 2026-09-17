@@ -4,20 +4,12 @@
 //! grants of this Point. `grant add`, `grant requests`, `grant allow`,
 //! and `grant deny` run the link flow.
 
+use super::link_table::{LinkRow, print_link_table, status_word};
 use lptr::i18n::Catalog;
 use lptr_ipc::{
     GrantAddResult, GrantAllowResult, GrantListResult, GrantRequestsList, GrantRevokeResult,
     GrantShowResult,
 };
-
-/// Return the status word of a Point from the message catalog.
-fn status_word(cat: &Catalog, online: bool) -> String {
-    if online {
-        cat.status_online()
-    } else {
-        cat.status_offline()
-    }
-}
 
 /// Print the Points that control this Point as a table.
 ///
@@ -27,45 +19,17 @@ fn status_word(cat: &Catalog, online: bool) -> String {
 /// the command prints the catalog message. Every label comes from the
 /// message catalog.
 pub fn print_grant_list(cat: &Catalog, result: &GrantListResult) {
-    if result.points.is_empty() {
-        println!("{}", cat.msg_no_grants());
-        return;
-    }
-
-    let header_point = cat.header_point();
-    let header_name = cat.header_peer_name();
-    let header_granted = cat.header_granted();
-    let header_status = cat.header_status();
-
-    let rows: Vec<(String, String, String, String)> = result
+    let rows: Vec<LinkRow<'_>> = result
         .points
         .iter()
-        .map(|p| {
-            (
-                p.short_id.clone(),
-                p.name.clone(),
-                lptr_daemon::format_unix_time(p.granted),
-                status_word(cat, p.online),
-            )
+        .map(|p| LinkRow {
+            short_id: &p.short_id,
+            name: &p.name,
+            time: p.granted,
+            online: p.online,
         })
         .collect();
-
-    let mut w_point = header_point.chars().count();
-    let mut w_name = header_name.chars().count();
-    let mut w_granted = header_granted.chars().count();
-    for (point, name, granted, _) in &rows {
-        w_point = w_point.max(point.chars().count());
-        w_name = w_name.max(name.chars().count());
-        w_granted = w_granted.max(granted.chars().count());
-    }
-
-    println!(
-        "{:<w_point$}  {:<w_name$}  {:<w_granted$}  {}",
-        header_point, header_name, header_granted, header_status,
-    );
-    for (point, name, granted, status) in &rows {
-        println!("{point:<w_point$}  {name:<w_name$}  {granted:<w_granted$}  {status}");
-    }
+    print_link_table(cat, &cat.header_granted(), &cat.msg_no_grants(), &rows);
 }
 
 /// Print the Points that control this Point as JSON.

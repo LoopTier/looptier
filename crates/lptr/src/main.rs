@@ -193,6 +193,12 @@ enum PointAction {
 
 #[derive(Subcommand)]
 enum ControlAction {
+    /// List the Points that this Point controls.
+    List {
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Send a link request to a target Point.
     ///
     /// On the overlay path (`--network`), the positional argument is the
@@ -408,6 +414,17 @@ fn main() {
             }
         },
         Command::Control { action } => match action {
+            ControlAction::List { json } => {
+                cmd_ipc_simple(&cat, &data_dir, CMD_CONTROL_LIST, |body| {
+                    let result: ControlListResult = decode_body(body)?;
+                    if json {
+                        commands::control::print_control_list_json(&result);
+                    } else {
+                        commands::control::print_control_list(&cat, &result);
+                    }
+                    Ok(())
+                })
+            }
             ControlAction::Request { point, network } => {
                 cmd_control_request_ipc(&cat, &data_dir, &point, network.as_deref())
             }

@@ -530,7 +530,8 @@ impl Catalog {
     pub fn header_last_seen(&self) -> String {
         self.get("header-last-seen")
     }
-    /// Message when `point list` finds no linked Points.
+    /// Message when `control list` finds no Point that this Point
+    /// controls.
     pub fn msg_no_control_links(&self) -> String {
         self.get("msg-no-control-links")
     }

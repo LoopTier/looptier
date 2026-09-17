@@ -2,6 +2,7 @@
 
 pub mod control;
 pub mod grant;
+pub mod link_table;
 pub mod network;
 pub mod point_discover;
 pub mod point_paths;
