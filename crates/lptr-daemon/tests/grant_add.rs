@@ -1606,17 +1606,18 @@ async fn send_overlay_offer(dialer: &Service) -> IpcClient {
     client
 }
 
-/// Run one overlay offer and let the person at the peer pick a card.
+/// Run one overlay offer and let the person at the peer answer.
 ///
-/// `allow` says what the person at the peer does. `true` picks the
-/// card of the dialer. `false` denies the request.
-async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> ServerMsg {
+/// `answer` says what the person at the peer does. `None` denies the
+/// request. `Some(Pick::True)` picks the card of the dialer.
+/// `Some(Pick::Wrong)` picks a card that carries other symbols.
+async fn offer_over_overlay(dialer: &Service, peer: &Service, answer: Option<Pick>) -> ServerMsg {
     let mut client = send_overlay_offer(dialer).await;
     let request_id = wait_for_inbound(peer).await;
-    if !allow {
+    let Some(answer) = answer else {
         peer.daemon.decision_registry().resolve_deny(&request_id);
         return client.read(STEP).await;
-    }
+    };
     let handles = peer
         .daemon
         .decision_registry()
@@ -1633,11 +1634,15 @@ async fn offer_over_overlay(dialer: &Service, peer: &Service, allow: bool) -> Se
             .expect("the update must carry the symbols"),
         other => panic!("the command must stream the symbols: {other:?}"),
     };
-    let pick = cards
+    let true_index = cards
         .cards
         .iter()
         .position(|card| *card == triple)
         .expect("one card must carry the symbols of the dialer");
+    let pick = match answer {
+        Pick::True => true_index,
+        Pick::Wrong => (true_index + 1) % cards.cards.len(),
+    };
     handles
         .pick_tx
         .send(pick)
@@ -1672,7 +1677,7 @@ async fn overlay_ceremony_gives_both_ends_a_route() {
     let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
     let dials = serve_overlay_dials(&dialer, port);
 
-    let reply = offer_over_overlay(&dialer, &peer, true).await;
+    let reply = offer_over_overlay(&dialer, &peer, Some(Pick::True)).await;
     let result = final_result(reply);
     assert_eq!(result.state, "granted", "the offer must grant");
     assert_eq!(
@@ -1717,7 +1722,7 @@ async fn denied_overlay_ceremony_records_no_route() {
     let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
     let _dials = serve_overlay_dials(&dialer, port);
 
-    let result = final_result(offer_over_overlay(&dialer, &peer, false).await);
+    let result = final_result(offer_over_overlay(&dialer, &peer, None).await);
     assert_eq!(result.state, "denied", "the offer must report the denial");
 
     // The record of the route follows the ceremony, not the dial.
@@ -1728,6 +1733,53 @@ async fn denied_overlay_ceremony_records_no_route() {
     );
     assert_eq!(record_count(&peer), 0, "the peer must write no record");
     assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
+    accepts.abort();
+}
+
+/// A wrong pick over the overlay records no route.
+///
+/// The person at the peer allows the request, and then picks a card
+/// that carries other symbols. The ceremony therefore verifies no
+/// identity behind the address. Neither end records a route of the
+/// other one, and neither end writes a record. The failure counter of
+/// the peer rises, because the peer validates the pick.
+///
+/// Falsification: move the verify hook of
+/// `run_responder_with_verify_hook` in `lptr-trust/src/wire.rs` out of
+/// the branch of a correct pick. Call it in front of that branch. The
+/// peer then records a route and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wrong_pick_over_the_overlay_records_no_route() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let _dials = serve_overlay_dials(&dialer, port);
+
+    let result = final_result(offer_over_overlay(&dialer, &peer, Some(Pick::Wrong)).await);
+    assert_eq!(
+        result.state, "failed",
+        "the offer must report the failed verification"
+    );
+
+    // The record of the route follows a verified identity, not the
+    // dial or the allow.
+    assert_eq!(
+        wait_for_route(&peer, &dialer.device_id(), NO_ROUTE_BOUND).await,
+        None,
+        "the wrong pick must record no route of the dialer at the peer"
+    );
+    assert_eq!(
+        route_of(&dialer, &peer.device_id()),
+        None,
+        "the wrong pick must record no route of the peer at the dialer"
+    );
+    assert_eq!(record_count(&peer), 0, "the peer must write no record");
+    assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
+    assert_eq!(
+        failures_on_disk(&peer),
+        1,
+        "the end that validates the pick must count the failure"
+    );
     accepts.abort();
 }
 
@@ -1756,7 +1808,7 @@ async fn the_accept_loop_serves_again_after_a_failed_listen() {
     .await;
     let _dials = serve_overlay_dials(&dialer, port);
 
-    let reply = offer_over_overlay(&dialer, &peer, true).await;
+    let reply = offer_over_overlay(&dialer, &peer, Some(Pick::True)).await;
     assert_eq!(
         failures_left.load(std::sync::atomic::Ordering::SeqCst),
         0,
