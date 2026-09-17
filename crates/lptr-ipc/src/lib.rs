@@ -1013,6 +1013,30 @@ pub struct GrantPickResult {
 /// entry, and no route hint names the Point.
 pub const ADDRESS_UNKNOWN: &str = "-";
 
+/// The result of the `control_list` command.
+///
+/// The list holds every Point that this Point controls. The Service
+/// reads its local records only and opens no connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlListResult {
+    /// The Points that this Point controls.
+    pub points: Vec<ControlledPointInfo>,
+}
+
+/// One Point that this Point controls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlledPointInfo {
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The display name that the record holds.
+    pub name: String,
+    /// When this Point gained control of the Point (Unix timestamp in
+    /// seconds).
+    pub since: u64,
+    /// Whether the Point has an open Session or a discovery entry.
+    pub online: bool,
+}
+
 /// The result of the `grant_list` command.
 ///
 /// The list holds every Point that holds a grant on this Point. The

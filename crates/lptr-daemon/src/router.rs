@@ -38,6 +38,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
         CMD_CONTROL_STATUS => handle_control_status(daemon, params),
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
+        CMD_CONTROL_LIST => handle_control_list(daemon),
         CMD_GRANT_REQUESTS => handle_grant_requests(daemon),
         CMD_GRANT_DENY => handle_grant_deny(daemon, params),
         CMD_GRANT_LIST => handle_grant_list(daemon),
@@ -629,6 +630,32 @@ fn handle_control_cancel(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
+/// Handle the `control_list` command.
+///
+/// The list holds every record with the control-link marker. The rows
+/// come in the order of the link time, then of the Device ID. The
+/// handler reads local state only and opens no connection.
+fn handle_control_list(daemon: &Daemon) -> ServerMsg {
+    let mut controlled = match controlled_points(daemon) {
+        Ok(controlled) => controlled,
+        Err(msg) => return msg,
+    };
+    sort_marked_points(&mut controlled);
+    let points = controlled
+        .into_iter()
+        .map(|point| ControlledPointInfo {
+            short_id: point.id.short(),
+            online: daemon.is_peer_online(&point.id),
+            name: point.name,
+            since: point.at,
+        })
+        .collect();
+    match encode_result(&ControlListResult { points }) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
 /// Handle the `grant_requests` command.
 fn handle_grant_requests(daemon: &Daemon) -> ServerMsg {
     let mgr = match daemon.link_manager().lock() {
@@ -705,18 +732,14 @@ fn handle_grant_list(daemon: &Daemon) -> ServerMsg {
         Ok(granted) => granted,
         Err(msg) => return msg,
     };
-    granted.sort_by(|a, b| {
-        a.granted
-            .cmp(&b.granted)
-            .then_with(|| a.id.full().cmp(&b.id.full()))
-    });
+    sort_marked_points(&mut granted);
     let points = granted
         .into_iter()
         .map(|point| GrantedPointInfo {
             short_id: point.id.short(),
             online: daemon.is_peer_online(&point.id),
             name: point.name,
-            granted: point.granted,
+            granted: point.at,
         })
         .collect();
     match encode_result(&GrantListResult { points }) {
@@ -757,7 +780,7 @@ async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         online: daemon.is_peer_online(&point.id),
         processes: count_value(daemon.process_count(&point.id)),
         name: point.name,
-        granted: point.granted,
+        granted: point.at,
         address,
         network,
     };
@@ -807,21 +830,30 @@ async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 }
 
-/// One record that holds a grant on this Point.
-struct GrantedPoint {
+/// One record that holds a direction marker, with the time of that
+/// marker.
+struct MarkedPoint {
     /// The Device ID of the record.
     id: DeviceId,
     /// The display name of the record.
     name: String,
-    /// The grant time of the record (Unix timestamp in seconds).
-    granted: u64,
+    /// The time of the marker (Unix timestamp in seconds).
+    at: u64,
+}
+
+/// Put the rows of a list in order.
+///
+/// The rows come in the order of the marker time, then of the Device
+/// ID.
+fn sort_marked_points(points: &mut [MarkedPoint]) {
+    points.sort_by(|a, b| a.at.cmp(&b.at).then_with(|| a.id.full().cmp(&b.id.full())));
 }
 
 /// Read every record that holds a grant on this Point.
 ///
-/// The trust lock stands for the read alone. A poisoned lock gives the
-/// internal error.
-fn granted_points(daemon: &Daemon) -> Result<Vec<GrantedPoint>, ServerMsg> {
+/// The time of each row is the grant time. The trust lock stands for
+/// the read alone. A poisoned lock gives the internal error.
+fn granted_points(daemon: &Daemon) -> Result<Vec<MarkedPoint>, ServerMsg> {
     let store = daemon
         .trust_store()
         .lock()
@@ -829,10 +861,32 @@ fn granted_points(daemon: &Daemon) -> Result<Vec<GrantedPoint>, ServerMsg> {
     Ok(store
         .grants()
         .filter_map(|record| {
-            record.control_grant.as_ref().map(|grant| GrantedPoint {
+            record.control_grant.as_ref().map(|grant| MarkedPoint {
                 id: record.device_id.clone(),
                 name: record.display_name.clone(),
-                granted: grant.granted_at,
+                at: grant.granted_at,
+            })
+        })
+        .collect())
+}
+
+/// Read every record that this Point controls.
+///
+/// The time of each row is the link time of the control-link marker.
+/// The trust lock stands for the read alone. A poisoned lock gives the
+/// internal error.
+fn controlled_points(daemon: &Daemon) -> Result<Vec<MarkedPoint>, ServerMsg> {
+    let store = daemon
+        .trust_store()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?;
+    Ok(store
+        .control_links()
+        .filter_map(|record| {
+            record.control_link.as_ref().map(|link| MarkedPoint {
+                id: record.device_id.clone(),
+                name: record.display_name.clone(),
+                at: link.since,
             })
         })
         .collect())
@@ -2363,6 +2417,61 @@ mod tests {
             reply_code(route_point(&daemon, CMD_GRANT_SHOW, &linked.full()[..8]).await),
             ERR_NO_GRANT,
             "a Point without a grant must answer no_grant"
+        );
+    }
+
+    /// `control list` answers for the records with the control-link marker.
+    ///
+    /// Three records go in. The first one holds a grant alone. The second
+    /// one holds both markers with the link time 1000. The third one
+    /// holds the marker alone with the link time 500, and the discovery
+    /// cache names it. The list holds the two links in the order of the
+    /// link time. Each row holds the name, the link time, and the online
+    /// state.
+    ///
+    /// Falsification: read the grants in `controlled_points`. The list
+    /// then holds another set of rows and the case goes RED.
+    #[tokio::test]
+    async fn control_list_reads_the_links_only() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        grant_point(
+            &daemon,
+            &lptr_identity::SpkiDer::from(vec![25u8; 91]),
+            false,
+        );
+        let both = grant_point(&daemon, &lptr_identity::SpkiDer::from(vec![26u8; 91]), true);
+        let early_key = lptr_identity::SpkiDer::from(vec![27u8; 91]);
+        let early = DeviceId::from_spki(early_key.as_bytes());
+        daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold")
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: early.clone(),
+                public_key_spki: early_key,
+                display_name: "early".to_string(),
+                linked_at: 500,
+                last_seen: 500,
+                control_grant: None,
+                control_link: Some(lptr_trust::store::ControlLink { since: 500 }),
+            })
+            .expect("the record must go in");
+        cache_point(&daemon, &early, 47_100);
+
+        let list: ControlListResult = reply_body(route(&daemon, CMD_CONTROL_LIST, &[]).await);
+        let rows: Vec<(String, String, u64, bool)> = list
+            .points
+            .into_iter()
+            .map(|point| (point.short_id, point.name, point.since, point.online))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                (early.short(), "early".to_string(), 500, true),
+                (both.short(), "controller".to_string(), 1000, false),
+            ],
+            "the list must hold the two links in the order of the link time"
         );
     }
 
