@@ -94,9 +94,9 @@ pub fn print_grant_list_json(result: &GrantListResult) {
 
 /// Print one Point that controls this Point.
 ///
-/// The lines hold the Point ID, the name, the grant time, the status,
-/// the last known address and network, and the process count. Every
-/// label comes from the message catalog.
+/// The lines hold the Point ID, the name, the grant time, and the
+/// status. The last known address, its network, and the process count
+/// follow. Every label comes from the message catalog.
 pub fn print_grant_show(cat: &Catalog, result: &GrantShowResult) {
     println!("{}:  {}", cat.label_point_id(), result.id);
     println!("{}:  {}", cat.label_name(), result.name);
