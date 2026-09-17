@@ -186,6 +186,82 @@ pub struct LinkManager {
     /// to avoid real-time waits. The default matches
     /// [`VERIFICATION_WINDOW_SECS`].
     verification_window: Duration,
+    /// The pause of the next commit. Test use only.
+    #[cfg(feature = "test-util")]
+    commit_pause: Option<Arc<CommitPause>>,
+}
+
+/// The bound of one commit pause.
+///
+/// A hold that a test never releases stops its commit for this time
+/// only.
+#[cfg(feature = "test-util")]
+const COMMIT_PAUSE_BOUND: Duration = Duration::from_secs(10);
+
+/// The shared state of one commit pause. Test use only.
+#[cfg(feature = "test-util")]
+#[derive(Default)]
+struct CommitPause {
+    /// Whether the commit reached the pause.
+    reached: std::sync::atomic::AtomicBool,
+    /// Whether the test released the pause.
+    released: Mutex<bool>,
+    /// The wake of the paused commit.
+    released_cv: std::sync::Condvar,
+}
+
+#[cfg(feature = "test-util")]
+impl CommitPause {
+    /// Mark the pause as reached, then wait for the release or the bound.
+    fn reach_and_wait(&self) {
+        self.reached
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let Ok(released) = self.released.lock() else {
+            return;
+        };
+        let _ = self
+            .released_cv
+            .wait_timeout_while(released, COMMIT_PAUSE_BOUND, |released| !*released);
+    }
+
+    /// Let the paused commit go on.
+    fn release(&self) {
+        if let Ok(mut released) = self.released.lock() {
+            *released = true;
+            self.released_cv.notify_all();
+        }
+    }
+}
+
+/// A hold on the next commit of one link manager. Test use only.
+///
+/// The commit stops before its store write. The caller of the commit
+/// holds the link manager for the whole stop. A drop of the hold
+/// releases the commit.
+#[cfg(feature = "test-util")]
+pub struct CommitHold {
+    /// The pause that the commit waits at.
+    pause: Arc<CommitPause>,
+}
+
+#[cfg(feature = "test-util")]
+impl CommitHold {
+    /// Return true when the commit waits at the hold.
+    pub fn is_reached(&self) -> bool {
+        self.pause.reached.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Let the commit write the store.
+    pub fn release(self) {
+        self.pause.release();
+    }
+}
+
+#[cfg(feature = "test-util")]
+impl Drop for CommitHold {
+    fn drop(&mut self) {
+        self.pause.release();
+    }
 }
 
 impl LinkManager {
@@ -203,6 +279,8 @@ impl LinkManager {
             trust_store,
             failure_counter,
             verification_window: Duration::from_secs(VERIFICATION_WINDOW_SECS),
+            #[cfg(feature = "test-util")]
+            commit_pause: None,
         }
     }
 
@@ -211,6 +289,15 @@ impl LinkManager {
     #[cfg(feature = "test-util")]
     pub fn set_verification_window(&mut self, duration: Duration) {
         self.verification_window = duration;
+    }
+
+    /// Stop the next commit of this manager before its store write.
+    /// Test use only.
+    #[cfg(feature = "test-util")]
+    pub fn hold_next_commit(&mut self) -> CommitHold {
+        let pause = Arc::new(CommitPause::default());
+        self.commit_pause = Some(Arc::clone(&pause));
+        CommitHold { pause }
     }
 
     /// Return `true` when the service may start a link right now.
@@ -573,6 +660,13 @@ impl LinkManager {
         let now = store::now_unix();
         let grants_control = grants_control(direction, req.kind);
 
+        // A test can stop the commit here. The caller holds the link
+        // manager, and the store write has not started.
+        #[cfg(feature = "test-util")]
+        if let Some(pause) = self.commit_pause.take() {
+            pause.reach_and_wait();
+        }
+
         // Write the trust record to disk first. Set state to Linked only
         // on success so the in-memory state does not advance past the disk.
         //
@@ -714,6 +808,34 @@ impl LinkManager {
         Err(crate::TrustError::RequestNotFound {
             id: request_id.to_string(),
         })
+    }
+
+    /// Cancel the active inbound request of one peer.
+    ///
+    /// A pending request and a verifying request are active. A request
+    /// of another peer stays. The call returns the ID of the cancelled
+    /// request, or `None` when the peer holds no active inbound request.
+    ///
+    /// Each later step of the cancelled request fails with
+    /// [`crate::TrustError::RequestNotFound`]. Its commit therefore
+    /// writes no marker.
+    pub fn cancel_inbound_from(&mut self, peer: &DeviceId) -> Option<String> {
+        self.expire_stale_inbound();
+        let active = self.inbound.as_ref().is_some_and(|request| {
+            request.peer == *peer
+                && matches!(
+                    request.state,
+                    RequestState::Pending | RequestState::Verifying
+                )
+        });
+        if !active {
+            return None;
+        }
+        let mut request = self.inbound.take()?;
+        request.state = RequestState::Cancelled;
+        let id = request.id_hex();
+        self.archive(Some(request));
+        Some(id)
     }
 
     /// Mark a request as expired.
@@ -1189,6 +1311,70 @@ mod tests {
         assert!(
             record.control_link.is_none(),
             "the outbound side of a grant flow must write no control-link marker"
+        );
+    }
+
+    /// A cancel for one peer ends the active inbound request of that peer
+    /// only.
+    ///
+    /// A cancel for another peer leaves the verifying request alone. The
+    /// cancel for the peer moves the request to the archive. The commit
+    /// of the request then fails and writes no record. A second cancel
+    /// finds no request.
+    ///
+    /// Falsification: return `None` at the start of
+    /// `cancel_inbound_from`. The commit then writes the record, and the
+    /// case goes RED.
+    #[test]
+    fn cancel_inbound_from_ends_the_request_of_that_peer_only() {
+        let (local_id, ts, fc, _tmp) = make_test_env();
+        let mut mgr = LinkManager::new(local_id, ts, fc);
+
+        let (peer_id, outcome) = make_outcome(16);
+        let (other_id, _) = make_outcome(17);
+        let id = mgr
+            .create_inbound(&peer_id, outcome, "peer", LinkKind::Grant)
+            .unwrap();
+        let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
+        assert!(
+            mgr.validate_pick(&id, true_index).unwrap(),
+            "the correct pick must pass"
+        );
+
+        assert_eq!(
+            mgr.cancel_inbound_from(&other_id),
+            None,
+            "a cancel for another peer must find no request"
+        );
+        assert_eq!(
+            mgr.find(&id).map(|request| request.state),
+            Some(RequestState::Verifying),
+            "a cancel for another peer must leave the request active"
+        );
+
+        assert_eq!(
+            mgr.cancel_inbound_from(&peer_id),
+            Some(id.clone()),
+            "the cancel must name the request of the peer"
+        );
+        assert_eq!(
+            mgr.find(&id).map(|request| request.state),
+            Some(RequestState::Cancelled),
+            "the cancelled request must reach the archive"
+        );
+        let commit = mgr.complete_link(&id, Direction::Inbound);
+        assert!(
+            matches!(commit, Err(crate::TrustError::RequestNotFound { .. })),
+            "the commit of a cancelled request must fail: {commit:?}"
+        );
+        assert!(
+            mgr.trust_store().lock().unwrap().get(&peer_id).is_none(),
+            "the commit of a cancelled request must write no record"
+        );
+        assert_eq!(
+            mgr.cancel_inbound_from(&peer_id),
+            None,
+            "a second cancel must find no request"
         );
     }
 

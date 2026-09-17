@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use lptr_identity::DeviceId;
 use lptr_secure::session::{Session, SessionId, SessionInvalidation};
 use lptr_secure::{HandshakeOutcome, SessionMode};
+use lptr_trust::link::LinkManager;
 use lptr_trust::store::{TrustStore, TrustVersion};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
@@ -132,6 +133,27 @@ impl ConnectionShare {
         // Admission activates one Session for one connection, so the
         // cell is empty here.
         let _ = self.0.entry.request.set(request);
+    }
+}
+
+/// Cancel the captured connections and the link request of one peer.
+///
+/// The caller holds the link manager and the trust store, and its trust
+/// change is done. Every connection gets its cancel signal first, so a
+/// failed step after the call leaves no captured connection without it.
+/// A captured connection ends at its next wait. The cancelled request
+/// fails at its next step. A link flow that reaches its commit with no
+/// wait therefore writes no marker.
+fn cancel_captured(
+    manager: &mut LinkManager,
+    peer: &DeviceId,
+    connections: &[Arc<TrackedConnection>],
+) {
+    for connection in connections {
+        connection.cancel.send_replace(true);
+    }
+    if manager.cancel_inbound_from(peer).is_some() {
+        tracing::debug!(peer = %peer.short(), "link request of the peer cancelled");
     }
 }
 
@@ -859,11 +881,21 @@ impl Daemon {
     /// a Session as closed only after its owner released the transport.
     /// The process hook then ends the processes of the peer. A later
     /// connection of the peer stays open.
+    ///
+    /// A link commit writes the store while it holds the link manager.
+    /// The call takes the link manager before the trust store, in the
+    /// same order. It cancels the connections and the link request of
+    /// the peer before it releases either lock. A link flow of the peer
+    /// therefore commits before the removal, or it never commits.
     pub(crate) async fn revoke_grant_by_prefix(
         &self,
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
         let (peer, name, connections, row) = {
+            let mut manager = self
+                .link_manager
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
             let mut trust = self
                 .trust_store
                 .lock()
@@ -882,14 +914,12 @@ impl Daemon {
             if !trust.remove_grant(&peer)? {
                 return Ok(None);
             }
+            // Both locks still stand, and the grant is gone. A failed
+            // removal above therefore cancels nothing.
+            cancel_captured(&mut manager, &peer, &connections);
             (peer, name, connections, row)
         };
 
-        // Every connection gets its cancel signal first. A failed step
-        // below therefore leaves no captured connection without it.
-        for connection in &connections {
-            connection.cancel.send_replace(true);
-        }
         for connection in &connections {
             if let Some(request) = connection.request.get() {
                 self.invalidate_request(request, SessionInvalidation::Removed)

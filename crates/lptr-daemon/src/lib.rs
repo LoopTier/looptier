@@ -1648,10 +1648,8 @@ impl Daemon {
             registry.remove(id);
             // A closed flow leaves its request behind. The cancel frees
             // the inbound request of the link manager for the next flow.
-            if responded.is_none()
-                && let Ok(mut manager) = self.link_manager.lock()
-            {
-                let _ = manager.cancel(id);
+            if responded.is_none() {
+                cancel_closed_flow_request(&self.link_manager, id);
             }
         }
 
@@ -2529,6 +2527,23 @@ impl std::fmt::Debug for LinkOnlyEnd {
             LinkOnlyEnd::TimedOut => f.write_str("TimedOut"),
             LinkOnlyEnd::Closed => f.write_str("Closed"),
         }
+    }
+}
+
+/// Cancel the request of a link-only flow that the Service closed.
+///
+/// The trust change that closed the flow can have cancelled the request
+/// already. A commit can also have finished it before the close. The
+/// request is then gone, and the call changes nothing. Any other failure
+/// leaves the request in the link manager, so the call logs it.
+fn cancel_closed_flow_request(manager: &Mutex<LinkManager>, request_id: &str) {
+    let Ok(mut manager) = manager.lock() else {
+        tracing::warn!("the link manager lock is poisoned; a closed flow keeps its request");
+        return;
+    };
+    match manager.cancel(request_id) {
+        Ok(_) | Err(lptr_trust::TrustError::RequestNotFound { .. }) => {}
+        Err(error) => tracing::warn!("the cancel of a closed link flow failed: {error}"),
     }
 }
 

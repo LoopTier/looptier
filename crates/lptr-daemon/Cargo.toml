@@ -10,7 +10,8 @@ description = "LoopTier service daemon: startup, IPC server, request routing."
 default = ["net-tailscale", "net-easytier"]
 net-tailscale = ["lptr-transport/net-tailscale"]
 net-easytier = ["lptr-transport/net-easytier"]
-test-util = []
+# The commit hold of the link manager serves the revoke tests.
+test-util = ["lptr-trust/test-util"]
 # Pass the slow-close test hook of the transport crate through.
 close-test-hooks = ["lptr-transport/close-test-hooks"]
 
