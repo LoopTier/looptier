@@ -865,7 +865,10 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
                                             .serve_link_only(stream, outcome, None)
                                             .await
                                         {
-                                            lptr_daemon::LinkOnlyEnd::Done(_) => {}
+                                            // A revocation closes a flow on purpose,
+                                            // so that end prints nothing.
+                                            lptr_daemon::LinkOnlyEnd::Done(_)
+                                            | lptr_daemon::LinkOnlyEnd::Closed => {}
                                             lptr_daemon::LinkOnlyEnd::Failed(e) => {
                                                 eprintln!("link responder: {e}");
                                             }

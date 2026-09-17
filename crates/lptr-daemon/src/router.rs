@@ -2368,9 +2368,11 @@ mod tests {
 
     /// `grant revoke` closes the Session and keeps a record with a link.
     ///
-    /// The record holds both markers. The command removes the grant,
-    /// closes the Session of the table, and counts it. The process hook
-    /// ends no process. The record keeps its control-link marker.
+    /// The record holds both markers. The command removes the grant and
+    /// closes the Session row of the table. No Service task owns that
+    /// row, so the Service observes no end and counts no Session. The
+    /// process hook ends no process. The record keeps its control-link
+    /// marker.
     ///
     /// Falsification: skip `retire_captured` in
     /// `revoke_grant_by_prefix`. The Session then stays in the table and
@@ -2399,7 +2401,10 @@ mod tests {
             reply_body(route_point(&daemon, CMD_GRANT_REVOKE, &peer.full()[..8]).await);
         assert_eq!(revoked.short_id, peer.short());
         assert_eq!(revoked.name, "controller");
-        assert_eq!(revoked.sessions_closed, 1, "the open Session must close");
+        assert_eq!(
+            revoked.sessions_closed, 0,
+            "the count holds only the ends that the Service observed"
+        );
         assert_eq!(
             revoked.processes_ended, 0,
             "the process hook ends no process"

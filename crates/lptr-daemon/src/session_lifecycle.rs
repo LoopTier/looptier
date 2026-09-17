@@ -3,13 +3,13 @@
 //! The per-peer slot retains the task handle after table removal. Terminal request results contain no transport.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use lptr_identity::DeviceId;
 use lptr_secure::session::{Session, SessionId, SessionInvalidation};
 use lptr_secure::{HandshakeOutcome, SessionMode};
-use lptr_trust::store::TrustVersion;
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use lptr_trust::store::{TrustStore, TrustVersion};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::{Daemon, ProbeFailure, SessionCmd, SessionTaskContext};
@@ -46,13 +46,103 @@ pub enum AdmissionError {
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
-/// How long a revocation waits for the admission slot of the peer.
+/// How long a grant revocation waits for the ends of the connections.
 ///
-/// An admission holds the slot while it waits for the end of an old
-/// task. After this wait the revocation closes the captured Session
-/// through the session table. The whole revocation thus stays inside
-/// its five-second bound.
-const REVOKE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// The revocation cancels every connection of the Point first. It then
+/// counts each connection whose end it observes inside this bound.
+const REVOKE_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The authenticated connections of the Service, keyed by Point.
+///
+/// A linked candidate, a linked Session task, and a link-only flow each
+/// hold one entry. The entry stands from the end of the handshake to
+/// the release of the transport. A grant revocation cancels the entries
+/// of the Point and waits for their ends.
+pub(crate) type ConnectionMap = Arc<Mutex<HashMap<DeviceId, Vec<Arc<TrackedConnection>>>>>;
+
+/// One authenticated connection of a Point.
+pub(crate) struct TrackedConnection {
+    /// The cancel signal. A revocation sets it to true.
+    cancel: watch::Sender<bool>,
+    /// The end signal. Its sender closes when the last share drops.
+    ended: watch::Receiver<()>,
+    /// The request of the Session task. Admission sets it at activation.
+    request: OnceLock<SessionRequest>,
+}
+
+impl TrackedConnection {
+    /// Wait until the last share of the connection drops.
+    async fn ended(&self) {
+        let mut ended = self.ended.clone();
+        // No value is ever sent. The wait therefore ends at the close
+        // of the sender.
+        while ended.changed().await.is_ok() {}
+    }
+}
+
+/// One share of the ownership of a tracked connection.
+///
+/// The connection ends when the last share drops. The owner of the
+/// transport drops the transport before its share.
+#[derive(Clone)]
+pub(crate) struct ConnectionShare(Arc<ConnectionOwner>);
+
+/// The owner of one tracked connection.
+struct ConnectionOwner {
+    /// The table that holds the entry.
+    connections: ConnectionMap,
+    /// The Point of the connection.
+    peer: DeviceId,
+    /// The entry of the connection in the table.
+    entry: Arc<TrackedConnection>,
+    /// The sender of the end signal. It closes after the entry leaves.
+    _ended: watch::Sender<()>,
+}
+
+impl Drop for ConnectionOwner {
+    fn drop(&mut self) {
+        // The entry leaves the table before the end signal closes. A
+        // later capture therefore never finds a connection that ended.
+        if let Ok(mut connections) = self.connections.lock()
+            && let Some(entries) = connections.get_mut(&self.peer)
+        {
+            entries.retain(|entry| !Arc::ptr_eq(entry, &self.entry));
+            if entries.is_empty() {
+                connections.remove(&self.peer);
+            }
+        }
+    }
+}
+
+impl ConnectionShare {
+    /// Wait for the cancel signal of the connection.
+    pub(crate) async fn cancelled(&self) {
+        wait_for_cancel(self.cancel_signal()).await;
+    }
+
+    /// Return a receiver of the cancel signal.
+    pub(crate) fn cancel_signal(&self) -> watch::Receiver<bool> {
+        self.0.entry.cancel.subscribe()
+    }
+
+    /// Record the request of the Session task of this connection.
+    ///
+    /// A revocation closes that request without the admission slot.
+    fn set_request(&self, request: SessionRequest) {
+        // Admission activates one Session for one connection, so the
+        // cell is empty here.
+        let _ = self.0.entry.request.set(request);
+    }
+}
+
+/// Wait until a cancel signal turns true.
+///
+/// A closed signal never turns true. The wait then never ends.
+pub(crate) async fn wait_for_cancel(mut signal: watch::Receiver<bool>) {
+    if signal.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
 
 /// Errors from linked peer removal and from grant revocation.
 #[derive(Debug, thiserror::Error)]
@@ -84,12 +174,18 @@ struct OwnedSession {
 struct CapturedSession {
     /// The peer of the trust change.
     peer: DeviceId,
+    /// The table row of the peer.
+    row: TableRow,
+    /// The admission slot of the peer.
+    slot: Option<Arc<AsyncMutex<PeerSession>>>,
+}
+
+/// The Session table row of one peer at the moment of a trust change.
+struct TableRow {
     /// The identifier of the Session in the table, if one was open.
     session_id: Option<SessionId>,
     /// The command channel of that Session.
     channel: Option<mpsc::Sender<SessionCmd>>,
-    /// The admission slot of the peer.
-    slot: Option<Arc<AsyncMutex<PeerSession>>>,
 }
 
 /// The result of one grant revocation.
@@ -99,7 +195,8 @@ pub(crate) struct GrantRevoked {
     pub(crate) peer: DeviceId,
     /// The display name that the record held.
     pub(crate) name: String,
-    /// The number of Sessions with the peer that closed.
+    /// The number of Sessions with the peer whose end the revocation
+    /// observed inside its deadline.
     pub(crate) sessions_closed: usize,
     /// The number of processes of the peer that ended.
     pub(crate) processes_ended: usize,
@@ -335,6 +432,32 @@ impl CompletionHold {
     }
 }
 
+/// Check one linked candidate against a locked trust store.
+///
+/// It returns the membership version of the peer for the activation
+/// check.
+fn candidate_version_in(
+    trust: &TrustStore,
+    outcome: &HandshakeOutcome,
+    session: &Session,
+) -> Result<TrustVersion, AdmissionError> {
+    if outcome.mode() != SessionMode::Linked || session.mode() != SessionMode::Linked {
+        return Err(AdmissionError::WrongMode);
+    }
+    if outcome.peer_device_id() != session.peer() {
+        return Err(AdmissionError::PeerMismatch);
+    }
+    if !trust
+        .get(session.peer())
+        .is_some_and(|record| &record.public_key_spki == outcome.peer_spki())
+    {
+        return Err(AdmissionError::TrustChanged);
+    }
+    trust
+        .version(session.peer())
+        .ok_or(AdmissionError::TrustChanged)
+}
+
 impl Daemon {
     /// Lock one admission slot until the returned hold drops. Test use only.
     #[cfg(any(test, feature = "test-util"))]
@@ -420,25 +543,60 @@ impl Daemon {
         outcome: &HandshakeOutcome,
         session: &Session,
     ) -> Result<TrustVersion, AdmissionError> {
-        if outcome.mode() != SessionMode::Linked || session.mode() != SessionMode::Linked {
-            return Err(AdmissionError::WrongMode);
-        }
-        if outcome.peer_device_id() != session.peer() {
-            return Err(AdmissionError::PeerMismatch);
-        }
         let trust = self
             .trust_store
             .lock()
             .map_err(|_| AdmissionError::LockPoisoned)?;
-        if !trust
-            .get(session.peer())
-            .is_some_and(|record| &record.public_key_spki == outcome.peer_spki())
-        {
-            return Err(AdmissionError::TrustChanged);
-        }
-        trust
-            .version(session.peer())
-            .ok_or(AdmissionError::TrustChanged)
+        candidate_version_in(&trust, outcome, session)
+    }
+
+    /// Register one authenticated connection of a Point.
+    ///
+    /// The returned share owns the entry. The entry leaves the table
+    /// when the last share drops. A poisoned table gives `None`.
+    pub(crate) fn track_connection(&self, peer: &DeviceId) -> Option<ConnectionShare> {
+        let (ended, ended_signal) = watch::channel(());
+        let entry = Arc::new(TrackedConnection {
+            cancel: watch::Sender::new(false),
+            ended: ended_signal,
+            request: OnceLock::new(),
+        });
+        // The share exists before the entry enters the table. Every
+        // path after this point therefore takes the entry out again.
+        let share = ConnectionShare(Arc::new(ConnectionOwner {
+            connections: Arc::clone(&self.connections),
+            peer: peer.clone(),
+            entry: Arc::clone(&entry),
+            _ended: ended,
+        }));
+        self.connections
+            .lock()
+            .ok()?
+            .entry(peer.clone())
+            .or_default()
+            .push(entry);
+        Some(share)
+    }
+
+    /// Check one linked candidate and register its connection.
+    ///
+    /// The check and the registration run under one trust lock. A grant
+    /// revocation captures the connections of a Point under the same
+    /// lock. A candidate therefore meets the capture or the changed store.
+    fn track_candidate(
+        &self,
+        outcome: &HandshakeOutcome,
+        session: &Session,
+    ) -> Result<(TrustVersion, ConnectionShare), AdmissionError> {
+        let trust = self
+            .trust_store
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?;
+        let version = candidate_version_in(&trust, outcome, session)?;
+        let connection = self
+            .track_connection(session.peer())
+            .ok_or(AdmissionError::LockPoisoned)?;
+        Ok((version, connection))
     }
 
     /// Admit one locally authenticated candidate through the shared per-peer lifecycle.
@@ -446,6 +604,10 @@ impl Daemon {
     /// The stream and outcome must come from the same completed secure-channel handshake.
     /// Local, overlay, and outbound callers use this path before running linked application work.
     /// Readiness waits for actual old-task completion, but not for remote certificate acceptance.
+    ///
+    /// The candidate enters the connection table of its Point first. A
+    /// grant revocation of that Point cancels a waiting candidate. The
+    /// call then drops the stream and returns `TrustChanged`.
     pub async fn admit_session<S>(
         self: &Arc<Self>,
         stream: S,
@@ -460,7 +622,37 @@ impl Daemon {
             + Send
             + 'static,
     {
-        let version = self.candidate_version(&outcome, &session)?;
+        let (version, connection) = self.track_candidate(&outcome, &session)?;
+        // The call below owns the stream. The stream therefore drops
+        // before this share of the connection.
+        let admitted = self
+            .admit_tracked(stream, outcome, session, version, &connection)
+            .await;
+        drop(connection);
+        admitted
+    }
+
+    /// Admit one registered candidate.
+    ///
+    /// Each wait of the candidate also ends at the cancel signal of its
+    /// connection. The Session task holds its own share of the
+    /// connection and the cancel signal.
+    async fn admit_tracked<S>(
+        self: &Arc<Self>,
+        stream: S,
+        outcome: HandshakeOutcome,
+        session: Session,
+        version: TrustVersion,
+        connection: &ConnectionShare,
+    ) -> Result<SessionRequest, AdmissionError>
+    where
+        S: tokio::io::AsyncRead
+            + tokio::io::AsyncWrite
+            + Unpin
+            + lptr_secure::TrafficKeys
+            + Send
+            + 'static,
+    {
         let peer = session.peer().clone();
         let slot = {
             let mut slots = self
@@ -474,7 +666,11 @@ impl Daemon {
                     .or_insert_with(|| Arc::new(AsyncMutex::new(PeerSession::default()))),
             )
         };
-        let mut owner = slot.lock().await;
+        let mut owner = tokio::select! {
+            biased;
+            () = connection.cancelled() => return Err(AdmissionError::TrustChanged),
+            owner = slot.lock() => owner,
+        };
         // A queued candidate does not inherit authority from a later link of the same key.
         if self.candidate_version(&outcome, &session)? != version {
             return Err(AdmissionError::TrustChanged);
@@ -506,7 +702,11 @@ impl Daemon {
             current.retired = true;
             self.invalidate_request(&current.request, SessionInvalidation::Replaced)?;
             // Borrow the stored handle. Cancellation of this admission must not detach the old task.
-            let ended = (&mut current.task).await;
+            let ended = tokio::select! {
+                biased;
+                () = connection.cancelled() => return Err(AdmissionError::TrustChanged),
+                ended = &mut current.task => ended,
+            };
             owner.current = None;
             if ended.is_err() {
                 return Err(AdmissionError::TaskFailed);
@@ -560,14 +760,21 @@ impl Daemon {
             // The session task gates every stream of this peer with
             // the trust store and the providers of this Service.
             gate: Some(self.stream_gate()),
+            cancel: Some(connection.cancel_signal()),
         };
         let (activate, ready) = tokio::sync::oneshot::channel();
         let task_peer = peer.clone();
         let task_sessions = Arc::clone(&self.sessions);
         let task_channels = Arc::clone(&self.session_channels);
+        let task_connection = connection.clone();
         #[cfg(any(test, feature = "test-util"))]
         let task_terminal = Arc::clone(&terminal);
         let task = tokio::spawn(async move {
+            // The share of the task drops last. The stream drops before
+            // it on every path, so the end of the connection follows
+            // the release of the transport.
+            let _connection = task_connection;
+            let stream = stream;
             if ready.await.is_ok() {
                 crate::run_session_with_policy_inner(
                     stream,
@@ -597,6 +804,9 @@ impl Daemon {
             task,
             retired: false,
         });
+        // The trust lock stands here. A revocation therefore finds the
+        // request of every Session that it captures.
+        connection.set_request(request.clone());
         table.insert(session);
         channels.insert(peer.clone(), sender);
         tracing::debug!(peer = %peer.short(), session_id = id.as_u64(),
@@ -630,7 +840,7 @@ impl Daemon {
             captured
         };
 
-        self.retire_captured(captured, None).await?;
+        self.retire_captured(captured).await?;
         Ok(true)
     }
 
@@ -642,14 +852,18 @@ impl Daemon {
     /// without that marker goes with the grant.
     ///
     /// The store change comes first. The stream gate therefore refuses
-    /// the next capability stream of the peer at once. The captured
-    /// Session then closes, and the process hook ends the processes of
-    /// the peer. A later Session with another identifier stays open.
+    /// the next capability stream of the peer at once. The same trust
+    /// lock captures every connection of the peer: each linked Session,
+    /// each waiting candidate, and each link-only flow. The call cancels
+    /// all of them and waits for their ends under one deadline. It counts
+    /// a Session as closed only after its owner released the transport.
+    /// The process hook then ends the processes of the peer. A later
+    /// connection of the peer stays open.
     pub(crate) async fn revoke_grant_by_prefix(
         &self,
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
-        let (captured, name) = {
+        let (peer, name, connections, row) = {
             let mut trust = self
                 .trust_store
                 .lock()
@@ -663,18 +877,38 @@ impl Daemon {
                 return Ok(None);
             };
             let (peer, name) = granted[index].clone();
-            let captured = self.capture_session(&peer)?;
+            let connections = self.capture_connections(&peer)?;
+            let row = self.capture_row(&peer)?;
             if !trust.remove_grant(&peer)? {
                 return Ok(None);
             }
-            (captured, name)
+            (peer, name, connections, row)
         };
 
-        let peer = captured.peer.clone();
-        let sessions_closed = usize::from(
-            self.retire_captured(captured, Some(REVOKE_SLOT_WAIT))
-                .await?,
-        );
+        // Every connection gets its cancel signal first. A failed step
+        // below therefore leaves no captured connection without it.
+        for connection in &connections {
+            connection.cancel.send_replace(true);
+        }
+        for connection in &connections {
+            if let Some(request) = connection.request.get() {
+                self.invalidate_request(request, SessionInvalidation::Removed)
+                    .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            }
+        }
+        // A row that no Service task owns closes through the table.
+        self.close_row(&peer, row)?;
+
+        let deadline = tokio::time::Instant::now() + REVOKE_CLOSE_DEADLINE;
+        let mut sessions_closed = 0;
+        for connection in &connections {
+            if tokio::time::timeout_at(deadline, connection.ended())
+                .await
+                .is_ok()
+            {
+                sessions_closed += 1;
+            }
+        }
         let processes_ended = self.end_processes(&peer);
         Ok(Some(GrantRevoked {
             peer,
@@ -684,30 +918,31 @@ impl Daemon {
         }))
     }
 
+    /// Capture every tracked connection of one peer.
+    ///
+    /// The caller holds the trust lock. A candidate registers under the
+    /// same lock, so the capture holds each connection that the trust
+    /// change applies to.
+    fn capture_connections(
+        &self,
+        peer: &DeviceId,
+    ) -> Result<Vec<Arc<TrackedConnection>>, PeerRemovalError> {
+        Ok(self
+            .connections
+            .lock()
+            .map_err(|_| PeerRemovalError::LockPoisoned)?
+            .get(peer)
+            .cloned()
+            .unwrap_or_default())
+    }
+
     /// Capture the Session of one peer before a trust change.
     ///
     /// The caller holds the trust lock. Admission activates a Session
     /// under the same lock, so the capture names the Session that the
     /// change applies to.
     fn capture_session(&self, peer: &DeviceId) -> Result<CapturedSession, PeerRemovalError> {
-        let (session_id, channel) = {
-            let sessions = self
-                .sessions
-                .lock()
-                .map_err(|_| PeerRemovalError::LockPoisoned)?;
-            match sessions.get(peer) {
-                Some(session) => {
-                    let channel = self
-                        .session_channels
-                        .lock()
-                        .map_err(|_| PeerRemovalError::LockPoisoned)?
-                        .get(peer)
-                        .cloned();
-                    (Some(session.id()), channel)
-                }
-                None => (None, None),
-            }
-        };
+        let row = self.capture_row(peer)?;
         let slot = {
             let mut slots = self
                 .session_admissions
@@ -718,66 +953,86 @@ impl Daemon {
         };
         Ok(CapturedSession {
             peer: peer.clone(),
-            session_id,
-            channel,
+            row,
             slot,
         })
+    }
+
+    /// Capture the Session table row of one peer.
+    fn capture_row(&self, peer: &DeviceId) -> Result<TableRow, PeerRemovalError> {
+        let sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| PeerRemovalError::LockPoisoned)?;
+        Ok(match sessions.get(peer) {
+            Some(session) => {
+                let channel = self
+                    .session_channels
+                    .lock()
+                    .map_err(|_| PeerRemovalError::LockPoisoned)?
+                    .get(peer)
+                    .cloned();
+                TableRow {
+                    session_id: Some(session.id()),
+                    channel,
+                }
+            }
+            None => TableRow {
+                session_id: None,
+                channel: None,
+            },
+        })
+    }
+
+    /// Close a captured table row through the session table.
+    ///
+    /// The row closes only while it still holds the captured Session. A
+    /// later Session with another identifier stays open.
+    fn close_row(&self, peer: &DeviceId, row: TableRow) -> Result<(), PeerRemovalError> {
+        let TableRow {
+            session_id,
+            channel,
+        } = row;
+        let Some(session_id) = session_id else {
+            return Ok(());
+        };
+        self.sessions
+            .lock()
+            .map_err(|_| PeerRemovalError::LockPoisoned)?
+            .invalidate_if_id(peer, session_id, SessionInvalidation::Removed);
+        if let Some(channel) = channel {
+            let mut channels = self
+                .session_channels
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            if channels
+                .get(peer)
+                .is_some_and(|current| current.same_channel(&channel))
+            {
+                channels.remove(peer);
+            }
+        }
+        Ok(())
     }
 
     /// Retire the captured Session of one peer.
     ///
     /// The managed path marks the owner of the admission slot. Without
-    /// that owner, the Session closes through the session table. A
-    /// `slot_wait` bounds the wait for the slot. After the bound the
-    /// table path closes the Session.
-    ///
-    /// Returns true when a Session was open at the capture.
-    async fn retire_captured(
-        &self,
-        captured: CapturedSession,
-        slot_wait: Option<std::time::Duration>,
-    ) -> Result<bool, PeerRemovalError> {
-        let CapturedSession {
-            peer,
-            session_id,
-            channel,
-            slot,
-        } = captured;
-        let mut managed = false;
+    /// that owner, the Session closes through the session table.
+    async fn retire_captured(&self, captured: CapturedSession) -> Result<(), PeerRemovalError> {
+        let CapturedSession { peer, row, slot } = captured;
         if let Some(slot) = slot {
-            let owner = match slot_wait {
-                Some(bound) => tokio::time::timeout(bound, slot.lock()).await.ok(),
-                None => Some(slot.lock().await),
-            };
-            if let Some(mut owner) = owner
-                && let (Some(session_id), Some(current)) = (session_id, owner.current.as_mut())
+            let mut owner = slot.lock().await;
+            if let (Some(session_id), Some(current)) = (row.session_id, owner.current.as_mut())
                 && current.request.id == session_id
             {
                 current.retired = true;
                 self.invalidate_request(&current.request, SessionInvalidation::Removed)
                     .map_err(|_| PeerRemovalError::LockPoisoned)?;
-                managed = true;
+                return Ok(());
             }
         }
-        if !managed && let Some(session_id) = session_id {
-            self.sessions
-                .lock()
-                .map_err(|_| PeerRemovalError::LockPoisoned)?
-                .invalidate_if_id(&peer, session_id, SessionInvalidation::Removed);
-            if let Some(channel) = channel {
-                let mut channels = self
-                    .session_channels
-                    .lock()
-                    .map_err(|_| PeerRemovalError::LockPoisoned)?;
-                if channels
-                    .get(&peer)
-                    .is_some_and(|current| current.same_channel(&channel))
-                {
-                    channels.remove(&peer);
-                }
-            }
-        }
-        Ok(session_id.is_some())
+        self.close_row(&peer, row)
     }
 
     /// Return an active request handle without waiting for another peer's admission.

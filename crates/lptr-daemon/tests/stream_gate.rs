@@ -9,6 +9,7 @@
 mod common;
 
 use common::{Party, seed_trust};
+use lptr_daemon::session_lifecycle::{AdmissionError, SessionRequest};
 use lptr_daemon::{
     Capability, Daemon, LinkOnlyEnd, Provider, StreamMsg, decode_stream_msg, run_session,
 };
@@ -35,6 +36,15 @@ const ANSWER_DEADLINE: Duration = Duration::from_secs(5);
 /// The six capability purposes, in the order of the security model.
 const CAPABILITY_PURPOSES: [&str; 6] =
     ["screen", "terminal", "files", "clipboard", "agent", "input"];
+
+/// The bound of a revocation: the Sessions of the Point close inside it.
+const REVOKE_BOUND: Duration = Duration::from_secs(5);
+
+/// The wait for a connection of the peer to reach its waiting state.
+const STATE_WAIT: Duration = Duration::from_secs(5);
+
+/// The time that a held Session task waits after its stream release.
+const COMPLETION_DELAY: Duration = Duration::from_millis(300);
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -289,6 +299,20 @@ impl Fixture {
         lptr_secure::HandshakeOutcome,
         client::TlsStream<tokio::io::DuplexStream>,
     ) {
+        let (stream, outcome, peer_stream, _) = self.handshake_with_peer_outcome(kind).await;
+        (stream, outcome, peer_stream)
+    }
+
+    /// Run one handshake and return both ends with the outcome of each.
+    async fn handshake_with_peer_outcome(
+        &self,
+        kind: lptr_secure::DialKind,
+    ) -> (
+        tokio_rustls::server::TlsStream<tokio::io::DuplexStream>,
+        lptr_secure::HandshakeOutcome,
+        client::TlsStream<tokio::io::DuplexStream>,
+        lptr_secure::HandshakeOutcome,
+    ) {
         let (client_io, server_io) = duplex(DUPLEX_SIZE);
         let configs = self.configs();
         let policy = match kind {
@@ -302,8 +326,8 @@ impl Fixture {
             lptr_secure::connect(client_io, config, kind),
         );
         let (stream, outcome) = local.expect("the listener must admit the peer");
-        let (peer_stream, _) = remote.expect("the dial must complete");
-        (stream, outcome, peer_stream)
+        let (peer_stream, peer_outcome) = remote.expect("the dial must complete");
+        (stream, outcome, peer_stream, peer_outcome)
     }
 
     /// Run one linked handshake and hand the session to the Service.
@@ -311,6 +335,13 @@ impl Fixture {
     /// The Service runs its session task with the stream gate. The
     /// returned end belongs to the Controller.
     async fn linked_controller(&self) -> Controller {
+        self.linked_session().await.0
+    }
+
+    /// Run one linked handshake and return both ends of the Session.
+    ///
+    /// The second value is the request of the Session at the Service.
+    async fn linked_session(&self) -> (Controller, SessionRequest) {
         let (stream, outcome, peer_stream) = self.handshake(lptr_secure::DialKind::Linked).await;
         assert_eq!(
             outcome.mode(),
@@ -318,11 +349,12 @@ impl Fixture {
             "the linked dial must give a linked session"
         );
         let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
-        self.daemon
+        let request = self
+            .daemon
             .admit_session(stream, outcome, session)
             .await
             .expect("the Service must admit the session");
-        Controller {
+        let controller = Controller {
             stream: peer_stream,
             // The Controller dialed, so it is the initiator of the mux.
             session: Session::new(
@@ -330,7 +362,8 @@ impl Fixture {
                 SessionMode::Linked,
                 true,
             ),
-        }
+        };
+        (controller, request)
     }
 }
 
@@ -1086,5 +1119,251 @@ async fn revoked_point_without_a_link_is_refused_at_the_handshake() {
     assert!(
         local.is_err(),
         "the listener must refuse the linked dial of the revoked peer"
+    );
+}
+
+/// Wait until `ready` answers true, or until the bound passes.
+async fn wait_until(bound: Duration, ready: impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + bound;
+    while tokio::time::Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    ready()
+}
+
+/// `grant revoke` ends a candidate that waits behind a held admission
+/// slot.
+///
+/// The peer holds a grant, and the Target also controls the peer. One
+/// linked Session is open. The test holds the admission slot of the
+/// peer. A second linked candidate of the peer waits for that slot.
+/// The test also holds the end of the Session task for a moment after
+/// the Session loop released its stream.
+///
+/// The revoke must not wait for the slot. It ends the Session and the
+/// candidate within five seconds, and both connections close. The count
+/// holds both, and it follows the end of each owner.
+///
+/// Falsification: count the captured connections in
+/// `revoke_grant_by_prefix` of `lptr-daemon/src/session_lifecycle.rs`
+/// without the wait for their ends. The revoke then returns before the
+/// Session task ends, and the task assertion goes RED.
+#[tokio::test]
+async fn revoke_ends_a_candidate_behind_a_held_admission_slot() {
+    let fixture = Fixture::start(Relation::Both);
+    let peer = fixture.peer.device_id();
+    let (mut controller, request) = fixture.linked_session().await;
+    let completion = request
+        .hold_completion_for_test()
+        .expect("the completion hold must arm");
+
+    let slot = fixture
+        .daemon
+        .hold_admission_for_test(peer.clone())
+        .await
+        .expect("the admission slot must lock");
+    let references = |daemon: &Daemon| {
+        daemon
+            .admission_slot_reference_count_for_test(&peer)
+            .ok()
+            .flatten()
+    };
+    let held = references(&fixture.daemon).expect("the held slot must exist");
+    let (stream, outcome, mut waiting_peer) =
+        fixture.handshake(lptr_secure::DialKind::Linked).await;
+    let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+    let daemon = Arc::clone(&fixture.daemon);
+    let candidate = tokio::spawn(async move {
+        daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .map(|admitted| admitted.id())
+    });
+    assert!(
+        wait_until(STATE_WAIT, || references(&fixture.daemon) == Some(held + 1)).await,
+        "the candidate must wait for the held slot"
+    );
+
+    // The Session task ends a moment after its loop released the stream.
+    let release = tokio::spawn(async move {
+        completion.reached().await;
+        tokio::time::sleep(COMPLETION_DELAY).await;
+        completion.release();
+    });
+
+    let started = std::time::Instant::now();
+    let revoked = revoke(&fixture).await;
+    let elapsed = started.elapsed();
+    let task_ended = request.task_is_finished();
+    let candidate_ended = candidate.is_finished();
+
+    assert_eq!(
+        revoked.sessions_closed, 2,
+        "the count must hold the Session and the waiting candidate"
+    );
+    assert!(
+        task_ended,
+        "the count must follow the end of the Session task"
+    );
+    assert!(
+        candidate_ended,
+        "the count must follow the end of the waiting candidate"
+    );
+    assert!(
+        elapsed < REVOKE_BOUND,
+        "the revoke must end within {REVOKE_BOUND:?}: {elapsed:?}"
+    );
+    let admitted = candidate.await.expect("the candidate task must not panic");
+    assert!(
+        matches!(admitted, Err(AdmissionError::TrustChanged)),
+        "the revoke must refuse the waiting candidate: {admitted:?}"
+    );
+    let closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
+        .await
+        .expect("the Session must end inside the deadline");
+    assert!(
+        closed.is_err(),
+        "the Target must close the connection of the Session"
+    );
+    let closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut waiting_peer))
+        .await
+        .expect("the candidate must end inside the deadline");
+    assert!(
+        closed.is_err(),
+        "the Target must close the connection of the waiting candidate"
+    );
+
+    // The test held the slot for the whole revoke.
+    drop(slot);
+    release.await.expect("the release task must not panic");
+}
+
+/// Build the link manager of the peer over its own data directory.
+fn peer_link_manager(
+    peer: &Party,
+    dir: &std::path::Path,
+) -> Arc<Mutex<lptr_trust::link::LinkManager>> {
+    let store = lptr_trust::store::TrustStore::load(dir.to_path_buf())
+        .expect("the trust store of the peer must load");
+    let counter = lptr_trust::store::FailureCounter::load(dir.to_path_buf());
+    Arc::new(Mutex::new(lptr_trust::link::LinkManager::new(
+        peer.device_id(),
+        Arc::new(Mutex::new(store)),
+        Arc::new(Mutex::new(counter)),
+    )))
+}
+
+/// `grant revoke` ends an active link-only Session of the Point.
+///
+/// The peer holds a grant and nothing else. It opens a link-only
+/// connection and offers control of itself. The request of that flow
+/// waits in its pending window. The revoke removes the grant and the
+/// record. It must also end the link-only Session: a flow that runs on
+/// could still write a marker for the peer.
+///
+/// The flow ends with the closed state within five seconds. The count
+/// holds the Session and follows the end of the flow. The offer of the
+/// peer reads the close and links nothing. The request leaves the link
+/// manager, and no record of the peer stays.
+///
+/// Falsification: register the flow under the Device ID of the Target
+/// in `serve_link_only` of `lptr-daemon/src/lib.rs`. The revoke then
+/// captures no link-only Session, and the count assertion goes RED.
+#[tokio::test]
+async fn revoke_ends_an_active_link_only_session() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let target = fixture.daemon.identity().device_id().clone();
+    let (stream, outcome, mut peer_stream, peer_outcome) = fixture
+        .handshake_with_peer_outcome(lptr_secure::DialKind::Link)
+        .await;
+    assert_eq!(
+        outcome.mode(),
+        SessionMode::LinkOnly,
+        "the link dial must give a link-only session"
+    );
+    let daemon = Arc::clone(&fixture.daemon);
+    let flow = tokio::spawn(async move { daemon.serve_link_only(stream, outcome, None).await });
+
+    // The peer offers control of itself. The request then waits for the
+    // person at the Target. The cancel sender stays open: a dropped
+    // sender cancels the offer.
+    let peer_dir = tempfile::TempDir::new().expect("the data directory of the peer must exist");
+    let peer_manager = peer_link_manager(&fixture.peer, peer_dir.path());
+    let (_cancel, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let offer = tokio::spawn(async move {
+        lptr_trust::wire::run_initiator(
+            &mut peer_stream,
+            peer_outcome,
+            &target,
+            "controller",
+            lptr_trust::link::LinkKind::Grant,
+            &peer_manager,
+            cancel_rx,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+        .map(|result| result.linked)
+    });
+    let pending = |daemon: &Daemon| {
+        daemon
+            .link_manager()
+            .lock()
+            .map(|manager| manager.inbound_requests().len())
+            .unwrap_or(0)
+    };
+    assert!(
+        wait_until(STATE_WAIT, || pending(&fixture.daemon) == 1).await,
+        "the offer of the peer must wait in its pending window"
+    );
+
+    let started = std::time::Instant::now();
+    let revoked = revoke(&fixture).await;
+    let elapsed = started.elapsed();
+    let flow_ended = flow.is_finished();
+
+    assert_eq!(
+        revoked.sessions_closed, 1,
+        "the count must hold the link-only Session"
+    );
+    assert!(
+        flow_ended,
+        "the count must follow the end of the link-only flow"
+    );
+    assert!(
+        elapsed < REVOKE_BOUND,
+        "the revoke must end within {REVOKE_BOUND:?}: {elapsed:?}"
+    );
+    let end = flow.await.expect("the flow task must not panic");
+    assert!(
+        matches!(end, LinkOnlyEnd::Closed),
+        "the revoke must close the link-only flow: {end:?}"
+    );
+    let linked = tokio::time::timeout(ANSWER_DEADLINE, offer)
+        .await
+        .expect("the offer must read the close inside the deadline")
+        .expect("the offer task must not panic");
+    assert!(
+        !matches!(linked, Ok(true)),
+        "the closed flow must link nothing: {linked:?}"
+    );
+    assert_eq!(
+        pending(&fixture.daemon),
+        0,
+        "the closed flow must leave no request in the link manager"
+    );
+    assert!(
+        fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .get(&peer)
+            .is_none(),
+        "no record of the peer may stay after the revoke"
     );
 }

@@ -473,6 +473,11 @@ pub struct Daemon {
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// Per-peer admission and completion owners, independent of table metadata.
     session_admissions: session_lifecycle::AdmissionMap,
+    /// The authenticated connections of the Service, keyed by Point.
+    ///
+    /// A grant revocation cancels the connections of the Point and
+    /// counts their ends.
+    connections: session_lifecycle::ConnectionMap,
     /// The network registry.
     network_registry: Arc<Mutex<network::registry::Registry>>,
     /// Running embedded network stack instances and accept task handles.
@@ -1241,6 +1246,7 @@ impl Daemon {
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             session_admissions: Mutex::new(HashMap::new()),
+            connections: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
             overlay_state: Arc::new(Mutex::new(OverlayState {
                 shutting_down: false,
@@ -1503,11 +1509,46 @@ impl Daemon {
     /// denied, an expired, and a failed ceremony record nothing. An
     /// accept of the local network carries no route, because discovery
     /// names that path.
+    ///
+    /// The flow enters the connection table of its Point first. A grant
+    /// revocation of that Point closes the flow. The call then cancels
+    /// the request of the flow, closes the stream, and returns
+    /// [`LinkOnlyEnd::Closed`].
     pub async fn serve_link_only<S>(
+        &self,
+        stream: S,
+        outcome: lptr_secure::HandshakeOutcome,
+        route: Option<OverlayRoute>,
+    ) -> LinkOnlyEnd
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let Some(connection) = self.track_connection(outcome.peer_device_id()) else {
+            // A revocation could not close an untracked flow. The flow
+            // therefore ends here, and the stream closes.
+            return LinkOnlyEnd::Failed(lptr_trust::TrustError::Io {
+                context: "lock the connection table".to_string(),
+                source: std::io::Error::other("poisoned"),
+            });
+        };
+        // The call below owns the stream. The stream therefore drops
+        // before this share of the connection.
+        let end = self
+            .serve_tracked_link(stream, outcome, route, &connection)
+            .await;
+        drop(connection);
+        end
+    }
+
+    /// Serve one registered link-only connection to its end.
+    ///
+    /// The responder runs against the cancel signal of the connection.
+    async fn serve_tracked_link<S>(
         &self,
         mut stream: S,
         outcome: lptr_secure::HandshakeOutcome,
         route: Option<OverlayRoute>,
+        connection: &session_lifecycle::ConnectionShare,
     ) -> LinkOnlyEnd
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
@@ -1568,29 +1609,33 @@ impl Daemon {
             }
         };
 
-        let responded = tokio::time::timeout(
-            safety_bound,
-            lptr_trust::wire::run_responder_with_verify_hook(
-                &mut stream,
-                outcome,
-                &display_name,
-                &manager,
-                decision_fut,
-                decide_fn,
-                on_created,
-                record_route,
-            ),
-        )
-        .await;
+        // `None` marks a flow that the cancel signal ended.
+        let responded = tokio::select! {
+            biased;
+            () = connection.cancelled() => None,
+            responded = tokio::time::timeout(
+                safety_bound,
+                lptr_trust::wire::run_responder_with_verify_hook(
+                    &mut stream,
+                    outcome,
+                    &display_name,
+                    &manager,
+                    decision_fut,
+                    decide_fn,
+                    on_created,
+                    record_route,
+                ),
+            ) => Some(responded),
+        };
 
-        if let Ok(Err(ref error)) = responded {
+        if let Some(Ok(Err(ref error))) = responded {
             log_link_refusal(error);
         }
 
         let registered_id = request_id_holder.lock().ok().and_then(|held| held.clone());
         if let Some(ref id) = registered_id {
             let outcome = match &responded {
-                Ok(Ok(result)) => ResponderOutcome {
+                Some(Ok(Ok(result))) => ResponderOutcome {
                     linked: result.linked,
                     cancelled_by_requester: result.cancelled_by_requester,
                 },
@@ -1601,6 +1646,13 @@ impl Daemon {
             };
             let _ = result_tx.send(outcome);
             registry.remove(id);
+            // A closed flow leaves its request behind. The cancel frees
+            // the inbound request of the link manager for the next flow.
+            if responded.is_none()
+                && let Ok(mut manager) = self.link_manager.lock()
+            {
+                let _ = manager.cancel(id);
+            }
         }
 
         // The flow ended. The close of the stream ends the connection,
@@ -1608,9 +1660,10 @@ impl Daemon {
         drop(stream);
 
         match responded {
-            Ok(Ok(result)) => LinkOnlyEnd::Done(result),
-            Ok(Err(error)) => LinkOnlyEnd::Failed(error),
-            Err(_) => LinkOnlyEnd::TimedOut,
+            Some(Ok(Ok(result))) => LinkOnlyEnd::Done(result),
+            Some(Ok(Err(error))) => LinkOnlyEnd::Failed(error),
+            Some(Err(_)) => LinkOnlyEnd::TimedOut,
+            None => LinkOnlyEnd::Closed,
         }
     }
 
@@ -2458,6 +2511,8 @@ pub enum LinkOnlyEnd {
     Failed(lptr_trust::TrustError),
     /// The link flow passed its safety bound.
     TimedOut,
+    /// The Service closed the flow: the grant of the peer went.
+    Closed,
 }
 
 impl std::fmt::Debug for LinkOnlyEnd {
@@ -2472,6 +2527,7 @@ impl std::fmt::Debug for LinkOnlyEnd {
                 f.debug_tuple("Failed").field(&error.to_string()).finish()
             }
             LinkOnlyEnd::TimedOut => f.write_str("TimedOut"),
+            LinkOnlyEnd::Closed => f.write_str("Closed"),
         }
     }
 }
@@ -2709,6 +2765,11 @@ struct SessionTaskContext {
     /// closes every stream that the peer opens. Only a test entry
     /// point of the loop builds such a Session.
     gate: Option<StreamGate>,
+    /// The cancel signal of the connection of this Session.
+    ///
+    /// Session admission sets the signal. A grant revocation turns it
+    /// on, and the loop then ends like a removed Session.
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl SessionTaskContext {
@@ -2750,6 +2811,7 @@ impl SessionTaskContext {
             invalidation,
             channel_identity,
             gate: None,
+            cancel: None,
         }
     }
 }
@@ -3068,6 +3130,7 @@ async fn run_session_with_policy_inner<S>(
         invalidation,
         mut channel_identity,
         gate,
+        cancel,
     } = context;
 
     // Pending PONG waiters keyed by token.
@@ -3384,6 +3447,13 @@ async fn run_session_with_policy_inner<S>(
                     }
                 }
             };
+            // A Session without a connection signal waits on nothing here.
+            let cancelled = async move {
+                match cancel {
+                    Some(signal) => session_lifecycle::wait_for_cancel(signal).await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 biased;
                 _ = invalidated.changed() => {
@@ -3392,6 +3462,7 @@ async fn run_session_with_policy_inner<S>(
                         _ => SessionCloseReason::SessionRemoved,
                     }
                 }
+                () = cancelled => SessionCloseReason::SessionRemoved,
                 reason = session_loop => reason,
             }
         }
