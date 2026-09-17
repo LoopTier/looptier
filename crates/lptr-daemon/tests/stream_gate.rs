@@ -2350,7 +2350,7 @@ async fn revoke_counts_no_connection_that_ended_on_its_own() {
     );
 }
 
-/// A revoke waits for all connections of the Point together.
+/// A revoke counts a quick end and a slow end inside its bound.
 ///
 /// The peer holds a grant, and the Target also controls the peer. The
 /// Point holds two connections. The first one is a linked Session, and
@@ -2360,8 +2360,13 @@ async fn revoke_counts_no_connection_that_ended_on_its_own() {
 /// The flow must end while the first connection still waits. The revoke
 /// ends after the slow end, inside its bound, and it counts both
 /// connections.
+///
+/// The case shows no difference between one wait for all ends and one
+/// wait for each end in turn. An ended connection stays ready for its
+/// wait. The timeout polls that wait before it reads its deadline. Both
+/// forms therefore give the same count and the same end time.
 #[tokio::test]
-async fn revoke_waits_for_all_connections_together() {
+async fn revoke_counts_a_quick_end_and_a_slow_end_inside_its_bound() {
     let fixture = Fixture::start(Relation::Both);
     let (_controller, request) = fixture.linked_session().await;
     let completion = request
