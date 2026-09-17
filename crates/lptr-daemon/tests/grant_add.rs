@@ -2658,6 +2658,79 @@ async fn an_open_session_names_the_point_of_a_candidate() {
     let _ = session;
 }
 
+/// An inbound overlay Session names the address of its accept.
+///
+/// The controller opens a linked Session to the peer through the
+/// overlay. The accept of the peer names the overlay address of the
+/// controller. The inbound Session keeps that address, so `grant show`
+/// at the peer names it together with the profile.
+///
+/// Falsification: record an empty address in the linked branch of
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. `grant show` then
+/// names no address and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_inbound_overlay_session_names_the_address_of_the_accept() {
+    let controller = Service::software();
+    let peer = Service::software();
+    seed_control_link(&controller, &peer);
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let _dials = serve_overlay_dials(&controller, port);
+    seed_route(
+        &controller,
+        &peer.device_id(),
+        OVERLAY_PROFILE,
+        PEER_ADDRESS,
+        1,
+    );
+
+    let session = tokio::time::timeout(
+        STEP,
+        lptr_daemon::dial_session_by_id(&controller.daemon, &peer.device_id()),
+    )
+    .await
+    .expect("the dial must answer inside the step bound")
+    .expect("the linked dial must open the Session");
+
+    // The peer admits the inbound Session in its own task.
+    let deadline = std::time::Instant::now() + STEP;
+    while peer
+        .daemon
+        .sessions()
+        .lock()
+        .expect("the table lock must hold")
+        .get(&controller.device_id())
+        .is_none()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the peer must admit the inbound Session"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let params = encode_body(&lptr_ipc::PointParams {
+        point: controller.device_id().full(),
+    })
+    .expect("the params must encode");
+    let reply = lptr_daemon::router::route(&peer.daemon, lptr_ipc::CMD_GRANT_SHOW, &params).await;
+    let shown: lptr_ipc::GrantShowResult = match reply {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body(&body).expect("the result must decode"),
+        other => panic!("grant show must answer with a result: {other:?}"),
+    };
+    assert_eq!(
+        (shown.address.as_str(), shown.network.as_str()),
+        (DIALER_ADDRESS, OVERLAY_PROFILE),
+        "the inbound Session must name the address of the accept and its profile"
+    );
+    assert!(shown.online, "a Point with a Session is online");
+    let _ = session;
+    accepts.abort();
+}
+
 /// Read the result of a final reply.
 fn final_result(msg: ServerMsg) -> GrantAddResult {
     match msg {

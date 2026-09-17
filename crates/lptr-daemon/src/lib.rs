@@ -1739,9 +1739,16 @@ impl Daemon {
                                 lptr_secure::SessionMode::Linked,
                                 false,
                             );
-                            // Record the overlay profile so point paths
-                            // marks the active row for inbound sessions.
-                            session.set_connected_via(inbound_profile.clone(), String::new(), port);
+                            // Record the overlay profile and the address
+                            // of the peer. `point paths` marks the active
+                            // row with the profile. `grant show` names the
+                            // address. A stack that cannot name the
+                            // address records an empty one.
+                            session.set_connected_via(
+                                inbound_profile.clone(),
+                                peer_address.unwrap_or_default(),
+                                port,
+                            );
                             if let Err(error) = admission_daemon
                                 .admit_session(stream, outcome, session)
                                 .await
@@ -2284,7 +2291,8 @@ impl Daemon {
     }
 
     /// Return true when a linked peer is online (has a session or is in
-    /// the discovery cache). Used by `handle_point_list` in the router.
+    /// the discovery cache). The list and show commands of the router
+    /// read it.
     pub fn is_peer_online(&self, peer: &lptr_identity::DeviceId) -> bool {
         if let Ok(st) = self.sessions.lock()
             && st.get(peer).is_some()
