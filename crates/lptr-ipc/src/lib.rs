@@ -498,7 +498,10 @@ pub struct DiscoverParams {
     pub network: String,
 }
 
-/// Parameters for the `ping` command.
+/// Parameters for a command that names one Point.
+///
+/// `ping`, `paths`, `point_remove`, `grant_show`, and `grant_revoke`
+/// take this body.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PointParams {
     /// A prefix or full Device ID of the target Point.
@@ -1002,6 +1005,73 @@ pub struct GrantPickResult {
     /// cancelled the request). Absent in the normal path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<String>,
+}
+
+/// The value of an address or a network that no source knows.
+///
+/// `grant show` gives this value when no open Session, no discovery
+/// entry, and no route hint names the Point.
+pub const ADDRESS_UNKNOWN: &str = "-";
+
+/// The result of the `grant_list` command.
+///
+/// The list holds every Point that holds a grant on this Point. The
+/// Service reads its local records only and opens no connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantListResult {
+    /// The Points that hold a grant on this Point.
+    pub points: Vec<GrantedPointInfo>,
+}
+
+/// One Point that holds a grant on this Point.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantedPointInfo {
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The display name that the record holds.
+    pub name: String,
+    /// When the grant was created (Unix timestamp in seconds).
+    pub granted: u64,
+    /// Whether the Point has an open Session or a discovery entry.
+    pub online: bool,
+}
+
+/// The result of the `grant_show` command.
+///
+/// The address and the network come from the first source that knows
+/// them. The order is the open Session, the discovery cache, and the
+/// route hint. Without a source both fields hold [`ADDRESS_UNKNOWN`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantShowResult {
+    /// The full 52-character Device ID.
+    pub id: String,
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The display name that the record holds.
+    pub name: String,
+    /// When the grant was created (Unix timestamp in seconds).
+    pub granted: u64,
+    /// Whether the Point has an open Session or a discovery entry.
+    pub online: bool,
+    /// The last known address of the Point.
+    pub address: String,
+    /// The network of that address: `local` or an overlay profile ID.
+    pub network: String,
+    /// The number of processes that run for the Point.
+    pub processes: u64,
+}
+
+/// The result of the `grant_revoke` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GrantRevokeResult {
+    /// The short (12-character) Device ID.
+    pub short_id: String,
+    /// The display name that the record held.
+    pub name: String,
+    /// The number of Sessions with the Point that the command closed.
+    pub sessions_closed: u64,
+    /// The number of processes of the Point that the command ended.
+    pub processes_ended: u64,
 }
 
 /// The result of the `grant_add` command.

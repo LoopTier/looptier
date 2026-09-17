@@ -46,7 +46,15 @@ pub enum AdmissionError {
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
 
-/// Errors from linked peer removal.
+/// How long a revocation waits for the admission slot of the peer.
+///
+/// An admission holds the slot while it waits for the end of an old
+/// task. After this wait the revocation closes the captured Session
+/// through the session table. The whole revocation thus stays inside
+/// its five-second bound.
+const REVOKE_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Errors from linked peer removal and from grant revocation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PeerRemovalError {
     /// A local state lock is poisoned.
@@ -67,6 +75,34 @@ struct OwnedSession {
     request: SessionRequest,
     task: JoinHandle<()>,
     retired: bool,
+}
+
+/// The Session of one peer at the moment of a trust change.
+///
+/// A later Session of the same peer carries another identifier. The
+/// retirement of a capture therefore leaves that Session open.
+struct CapturedSession {
+    /// The peer of the trust change.
+    peer: DeviceId,
+    /// The identifier of the Session in the table, if one was open.
+    session_id: Option<SessionId>,
+    /// The command channel of that Session.
+    channel: Option<mpsc::Sender<SessionCmd>>,
+    /// The admission slot of the peer.
+    slot: Option<Arc<AsyncMutex<PeerSession>>>,
+}
+
+/// The result of one grant revocation.
+#[derive(Debug)]
+pub(crate) struct GrantRevoked {
+    /// The peer that lost its grant.
+    pub(crate) peer: DeviceId,
+    /// The display name that the record held.
+    pub(crate) name: String,
+    /// The number of Sessions with the peer that closed.
+    pub(crate) sessions_closed: usize,
+    /// The number of processes of the peer that ended.
+    pub(crate) processes_ended: usize,
 }
 
 enum RequestState {
@@ -578,7 +614,7 @@ impl Daemon {
         &self,
         prefix: &str,
     ) -> Result<bool, PeerRemovalError> {
-        let (peer, session_id, channel, slot) = {
+        let captured = {
             let mut trust = self
                 .trust_store
                 .lock()
@@ -587,43 +623,134 @@ impl Daemon {
             let Ok(index) = DeviceId::resolve_prefix(prefix, &known) else {
                 return Ok(false);
             };
-            let peer = known[index].clone();
-            let (session_id, channel) = {
-                let sessions = self
-                    .sessions
-                    .lock()
-                    .map_err(|_| PeerRemovalError::LockPoisoned)?;
-                match sessions.get(&peer) {
-                    Some(session) => {
-                        let channel = self
-                            .session_channels
-                            .lock()
-                            .map_err(|_| PeerRemovalError::LockPoisoned)?
-                            .get(&peer)
-                            .cloned();
-                        (Some(session.id()), channel)
-                    }
-                    None => (None, None),
-                }
-            };
-            let slot = {
-                let mut slots = self
-                    .session_admissions
-                    .lock()
-                    .map_err(|_| PeerRemovalError::LockPoisoned)?;
-                self.reclaim_completed_admissions(&mut slots);
-                slots.get(&peer).cloned()
-            };
-            if trust.remove(&peer)?.is_none() {
+            let captured = self.capture_session(&known[index])?;
+            if trust.remove(&captured.peer)?.is_none() {
                 return Ok(false);
             }
-            (peer, session_id, channel, slot)
+            captured
         };
 
+        self.retire_captured(captured, None).await?;
+        Ok(true)
+    }
+
+    /// Revoke the grant of one peer and close every Session with it.
+    ///
+    /// The prefix resolves against the records that hold a grant. A
+    /// prefix that names no such record changes nothing and returns
+    /// `None`. The record keeps its control-link marker. A record
+    /// without that marker goes with the grant.
+    ///
+    /// The store change comes first. The stream gate therefore refuses
+    /// the next capability stream of the peer at once. The captured
+    /// Session then closes, and the process hook ends the processes of
+    /// the peer. A later Session with another identifier stays open.
+    pub(crate) async fn revoke_grant_by_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
+        let (captured, name) = {
+            let mut trust = self
+                .trust_store
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            let granted: Vec<(DeviceId, String)> = trust
+                .grants()
+                .map(|record| (record.device_id.clone(), record.display_name.clone()))
+                .collect();
+            let ids: Vec<DeviceId> = granted.iter().map(|(id, _)| id.clone()).collect();
+            let Ok(index) = DeviceId::resolve_prefix(prefix, &ids) else {
+                return Ok(None);
+            };
+            let (peer, name) = granted[index].clone();
+            let captured = self.capture_session(&peer)?;
+            if !trust.remove_grant(&peer)? {
+                return Ok(None);
+            }
+            (captured, name)
+        };
+
+        let peer = captured.peer.clone();
+        let sessions_closed = usize::from(
+            self.retire_captured(captured, Some(REVOKE_SLOT_WAIT))
+                .await?,
+        );
+        let processes_ended = self.end_processes(&peer);
+        Ok(Some(GrantRevoked {
+            peer,
+            name,
+            sessions_closed,
+            processes_ended,
+        }))
+    }
+
+    /// Capture the Session of one peer before a trust change.
+    ///
+    /// The caller holds the trust lock. Admission activates a Session
+    /// under the same lock, so the capture names the Session that the
+    /// change applies to.
+    fn capture_session(&self, peer: &DeviceId) -> Result<CapturedSession, PeerRemovalError> {
+        let (session_id, channel) = {
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            match sessions.get(peer) {
+                Some(session) => {
+                    let channel = self
+                        .session_channels
+                        .lock()
+                        .map_err(|_| PeerRemovalError::LockPoisoned)?
+                        .get(peer)
+                        .cloned();
+                    (Some(session.id()), channel)
+                }
+                None => (None, None),
+            }
+        };
+        let slot = {
+            let mut slots = self
+                .session_admissions
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
+            self.reclaim_completed_admissions(&mut slots);
+            slots.get(peer).cloned()
+        };
+        Ok(CapturedSession {
+            peer: peer.clone(),
+            session_id,
+            channel,
+            slot,
+        })
+    }
+
+    /// Retire the captured Session of one peer.
+    ///
+    /// The managed path marks the owner of the admission slot. Without
+    /// that owner, the Session closes through the session table. A
+    /// `slot_wait` bounds the wait for the slot. After the bound the
+    /// table path closes the Session.
+    ///
+    /// Returns true when a Session was open at the capture.
+    async fn retire_captured(
+        &self,
+        captured: CapturedSession,
+        slot_wait: Option<std::time::Duration>,
+    ) -> Result<bool, PeerRemovalError> {
+        let CapturedSession {
+            peer,
+            session_id,
+            channel,
+            slot,
+        } = captured;
         let mut managed = false;
         if let Some(slot) = slot {
-            let mut owner = slot.lock().await;
-            if let (Some(session_id), Some(current)) = (session_id, owner.current.as_mut())
+            let owner = match slot_wait {
+                Some(bound) => tokio::time::timeout(bound, slot.lock()).await.ok(),
+                None => Some(slot.lock().await),
+            };
+            if let Some(mut owner) = owner
+                && let (Some(session_id), Some(current)) = (session_id, owner.current.as_mut())
                 && current.request.id == session_id
             {
                 current.retired = true;
@@ -650,7 +777,7 @@ impl Daemon {
                 }
             }
         }
-        Ok(true)
+        Ok(session_id.is_some())
     }
 
     /// Return an active request handle without waiting for another peer's admission.

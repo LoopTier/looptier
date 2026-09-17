@@ -40,6 +40,9 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
         CMD_GRANT_REQUESTS => handle_grant_requests(daemon),
         CMD_GRANT_DENY => handle_grant_deny(daemon, params),
+        CMD_GRANT_LIST => handle_grant_list(daemon),
+        CMD_GRANT_SHOW => handle_grant_show(daemon, params).await,
+        CMD_GRANT_REVOKE => handle_grant_revoke(daemon, params).await,
         CMD_POINT_REMOVE => handle_point_remove(daemon, params).await,
         CMD_NETWORK_ADD => handle_network_add(daemon, params).await,
         CMD_NETWORK_LIST => handle_network_list(daemon).await,
@@ -687,6 +690,232 @@ fn handle_grant_deny(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         }
         Err(e) => ServerMsg::err(trust_error_to_ipc(e)),
     }
+}
+
+/// The network name of the local path.
+const LOCAL_NETWORK: &str = "local";
+
+/// Handle the `grant_list` command.
+///
+/// The list holds every record with a grant. The rows come in the order
+/// of the grant time, then of the Device ID. The handler reads local
+/// state only and opens no connection.
+fn handle_grant_list(daemon: &Daemon) -> ServerMsg {
+    let mut granted = match granted_points(daemon) {
+        Ok(granted) => granted,
+        Err(msg) => return msg,
+    };
+    granted.sort_by(|a, b| {
+        a.granted
+            .cmp(&b.granted)
+            .then_with(|| a.id.full().cmp(&b.id.full()))
+    });
+    let points = granted
+        .into_iter()
+        .map(|point| GrantedPointInfo {
+            short_id: point.id.short(),
+            online: daemon.is_peer_online(&point.id),
+            name: point.name,
+            granted: point.granted,
+        })
+        .collect();
+    match encode_result(&GrantListResult { points }) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `grant_show` command.
+///
+/// The argument resolves against the records with a grant. A Point
+/// without a grant gets the `no_grant` error. The handler opens no
+/// connection.
+async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let pp: PointParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    if let Some(err) = validate_point_prefix(&pp.point) {
+        return ServerMsg::err(err);
+    }
+    let granted = match granted_points(daemon) {
+        Ok(granted) => granted,
+        Err(msg) => return msg,
+    };
+    let ids: Vec<DeviceId> = granted.iter().map(|point| point.id.clone()).collect();
+    let Ok(index) = DeviceId::resolve_prefix(&pp.point, &ids) else {
+        return no_grant();
+    };
+    let Some(point) = granted.into_iter().nth(index) else {
+        return no_grant();
+    };
+
+    let (address, network) = last_known_address(daemon, &point.id).await;
+    let result = GrantShowResult {
+        id: point.id.full(),
+        short_id: point.id.short(),
+        online: daemon.is_peer_online(&point.id),
+        processes: count_value(daemon.process_count(&point.id)),
+        name: point.name,
+        granted: point.granted,
+        address,
+        network,
+    };
+    match encode_result(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `grant_revoke` command.
+///
+/// The command removes the grant, closes every Session with the Point,
+/// and ends its processes. The record stays when this Point also
+/// controls the Point. A Point without a grant gets the `no_grant`
+/// error, and nothing changes.
+async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let pp: PointParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    if let Some(err) = validate_point_prefix(&pp.point) {
+        return ServerMsg::err(err);
+    }
+
+    match daemon.revoke_grant_by_prefix(&pp.point).await {
+        Ok(Some(revoked)) => {
+            let result = GrantRevokeResult {
+                short_id: revoked.peer.short(),
+                name: revoked.name,
+                sessions_closed: count_value(revoked.sessions_closed),
+                processes_ended: count_value(revoked.processes_ended),
+            };
+            match encode_result(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(e) => internal_error(&e),
+            }
+        }
+        Ok(None) => no_grant(),
+        Err(crate::session_lifecycle::PeerRemovalError::Trust(error)) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), error.to_string());
+            ServerMsg::err(IpcError::with_args("io_error", "error-io", args))
+        }
+        Err(crate::session_lifecycle::PeerRemovalError::LockPoisoned) => {
+            internal_error("lock poisoned")
+        }
+    }
+}
+
+/// One record that holds a grant on this Point.
+struct GrantedPoint {
+    /// The Device ID of the record.
+    id: DeviceId,
+    /// The display name of the record.
+    name: String,
+    /// The grant time of the record (Unix timestamp in seconds).
+    granted: u64,
+}
+
+/// Read every record that holds a grant on this Point.
+///
+/// The trust lock stands for the read alone. A poisoned lock gives the
+/// internal error.
+fn granted_points(daemon: &Daemon) -> Result<Vec<GrantedPoint>, ServerMsg> {
+    let store = daemon
+        .trust_store()
+        .lock()
+        .map_err(|_| internal_error("lock poisoned"))?;
+    Ok(store
+        .grants()
+        .filter_map(|record| {
+            record.control_grant.as_ref().map(|grant| GrantedPoint {
+                id: record.device_id.clone(),
+                name: record.display_name.clone(),
+                granted: grant.granted_at,
+            })
+        })
+        .collect())
+}
+
+/// Find the last known address and network of one Point.
+///
+/// The sources come in a fixed order:
+///
+/// 1. An open Session names the path that carries it now. A Session of
+///    the local network records no address, so the discovery entry
+///    gives that address.
+/// 2. A discovery entry names an address of the local network.
+/// 3. A route hint names an address of an overlay profile.
+///
+/// Without a source both values are [`ADDRESS_UNKNOWN`]. The call opens
+/// no connection.
+async fn last_known_address(daemon: &Daemon, peer: &DeviceId) -> (String, String) {
+    let unknown = || ADDRESS_UNKNOWN.to_string();
+    let discovered = || {
+        daemon.discovery_cache().lock().ok().and_then(|cache| {
+            cache.get(peer).and_then(|point| {
+                lptr_transport::local::order_addresses(&point.addrs)
+                    .first()
+                    .map(|address| address.to_string())
+            })
+        })
+    };
+
+    let session = daemon.sessions().lock().ok().and_then(|table| {
+        table.get(peer).map(|session| {
+            (
+                session.connected_profile().map(str::to_string),
+                session
+                    .connected_addr()
+                    .map(|(address, _)| address.to_string())
+                    .filter(|address| !address.is_empty()),
+            )
+        })
+    });
+    match session {
+        Some((Some(profile), address)) => return (address.unwrap_or_else(unknown), profile),
+        Some((None, address)) => {
+            let address = address.or_else(discovered).unwrap_or_else(unknown);
+            return (address, LOCAL_NETWORK.to_string());
+        }
+        None => {}
+    }
+
+    if let Some(address) = discovered() {
+        return (address, LOCAL_NETWORK.to_string());
+    }
+
+    // The hint store is a file, so the read runs on a blocking thread.
+    let data_dir = daemon
+        .network_registry()
+        .lock()
+        .ok()
+        .map(|reg| reg.data_dir().to_path_buf());
+    let device = peer.full();
+    let hint = match data_dir {
+        Some(dir) => tokio::task::spawn_blocking(move || {
+            crate::network::hints::HintStore::load(&dir)
+                .hints_for_device(&device)
+                .first()
+                .map(|(profile, hint)| (hint.address.clone(), profile.to_string()))
+        })
+        .await
+        .ok()
+        .flatten(),
+        None => None,
+    };
+    hint.unwrap_or_else(|| (unknown(), unknown()))
+}
+
+/// Build the reply for a Point that holds no grant on this Point.
+fn no_grant() -> ServerMsg {
+    ServerMsg::err(IpcError::simple(ERR_NO_GRANT, "error-no-grant"))
+}
+
+/// Convert a count of the Service to the width of the IPC body.
+fn count_value(count: usize) -> u64 {
+    u64::try_from(count).unwrap_or(u64::MAX)
 }
 
 /// Handle the `point_remove` command.
@@ -1914,6 +2143,364 @@ mod tests {
             resolution_code(&daemon, &base[..8]),
             ERR_TARGET_NOT_FOUND,
             "an argument that two candidates match must answer target not found"
+        );
+    }
+
+    /// Put one record with a grant in the trust store.
+    ///
+    /// `link` adds the control-link marker, so this Point controls the
+    /// recorded Point as well.
+    fn grant_point(daemon: &crate::Daemon, key: &lptr_identity::SpkiDer, link: bool) -> DeviceId {
+        let id = DeviceId::from_spki(key.as_bytes());
+        let mut store = daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold");
+        store
+            .insert(lptr_trust::store::PeerRecord {
+                device_id: id.clone(),
+                public_key_spki: key.clone(),
+                display_name: "controller".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: Some(lptr_trust::store::ControlGrant {
+                    controller_id: id.clone(),
+                    granted_at: 1_789_000_000,
+                    capabilities: Vec::new(),
+                }),
+                control_link: link.then_some(lptr_trust::store::ControlLink { since: 1000 }),
+            })
+            .expect("the record must go in");
+        id
+    }
+
+    /// Run one command that names a Point through the router.
+    async fn route_point(daemon: &Arc<crate::Daemon>, cmd: &str, point: &str) -> ServerMsg {
+        let params = encode_body(&PointParams {
+            point: point.to_string(),
+        })
+        .expect("the params must encode");
+        route(daemon, cmd, &params).await
+    }
+
+    /// Decode the result of a reply that must succeed.
+    fn reply_body<T: DeserializeOwned>(msg: ServerMsg) -> T {
+        match msg {
+            ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } => decode_body(&body).expect("the result must decode"),
+            other => panic!("the command must succeed: {other:?}"),
+        }
+    }
+
+    /// Return the error code of a reply that must fail.
+    fn reply_code(msg: ServerMsg) -> String {
+        match msg {
+            ServerMsg::Final {
+                ok: false,
+                error: Some(error),
+                ..
+            } => error.code,
+            other => panic!("the command must fail: {other:?}"),
+        }
+    }
+
+    /// Run `grant show` and return the address and the network.
+    async fn shown_address(daemon: &Arc<crate::Daemon>, peer: &DeviceId) -> (String, String) {
+        let shown: GrantShowResult =
+            reply_body(route_point(daemon, CMD_GRANT_SHOW, &peer.full()[..8]).await);
+        (shown.address, shown.network)
+    }
+
+    /// Replace the Session of a Point in the session table.
+    fn open_session(daemon: &crate::Daemon, session: lptr_secure::session::Session) {
+        let mut table = daemon.sessions().lock().expect("the table lock must hold");
+        table.remove(session.peer());
+        table.insert(session);
+    }
+
+    /// `grant show` reads the Session, the cache, and the hint in order.
+    ///
+    /// Every source names another address. An overlay Session names its
+    /// profile and its address. A Session of the local network names the
+    /// local network and the address of the discovery entry. Without a
+    /// Session the discovery entry wins over the hint. Without an entry
+    /// the hint names its profile. Without a hint both fields hold `-`.
+    ///
+    /// Falsification: read the hint before the Session in
+    /// `last_known_address`. The first assertion then finds the hint and
+    /// the case goes RED.
+    #[tokio::test]
+    async fn grant_show_reads_the_session_then_the_cache_then_the_hint() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let key = lptr_identity::SpkiDer::from(vec![21u8; 91]);
+        let peer = grant_point(&daemon, &key, false);
+        cache_point(&daemon, &peer, 47_100);
+        let mut hints = crate::network::hints::HintStore::load(tmp.path());
+        hints.put(
+            &peer.full(),
+            "hint-profile",
+            "100.64.0.77",
+            47_100,
+            1_789_000_000,
+            1,
+        );
+        hints.save().expect("the hint must reach the store");
+
+        let mut overlay = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            false,
+        );
+        overlay.set_connected_via(
+            "overlay-profile".to_string(),
+            "100.64.0.9".to_string(),
+            47_100,
+        );
+        open_session(&daemon, overlay);
+        let shown: GrantShowResult =
+            reply_body(route_point(&daemon, CMD_GRANT_SHOW, &peer.full()[..8]).await);
+        assert_eq!(shown.id, peer.full(), "the reply must name the Point ID");
+        assert_eq!(
+            shown.short_id,
+            peer.short(),
+            "the reply must name the short ID"
+        );
+        assert_eq!(shown.name, "controller", "the reply must name the record");
+        assert_eq!(
+            shown.granted, 1_789_000_000,
+            "the reply must hold the grant time"
+        );
+        assert!(shown.online, "a Point with a Session is online");
+        assert_eq!(shown.processes, 0, "the process hook counts no process");
+        assert_eq!(
+            (shown.address.as_str(), shown.network.as_str()),
+            ("100.64.0.9", "overlay-profile"),
+            "an overlay Session must name its own address and profile"
+        );
+
+        let local = lptr_secure::session::Session::new(
+            peer.clone(),
+            lptr_secure::SessionMode::Linked,
+            false,
+        );
+        open_session(&daemon, local);
+        assert_eq!(
+            shown_address(&daemon, &peer).await,
+            ("192.0.2.7".to_string(), "local".to_string()),
+            "a local Session must name the address of the discovery entry"
+        );
+
+        daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .remove(&peer);
+        assert_eq!(
+            shown_address(&daemon, &peer).await,
+            ("192.0.2.7".to_string(), "local".to_string()),
+            "without a Session the discovery entry must win over the hint"
+        );
+
+        daemon
+            .discovery_cache()
+            .lock()
+            .expect("the cache lock must hold")
+            .remove(&peer);
+        let shown: GrantShowResult =
+            reply_body(route_point(&daemon, CMD_GRANT_SHOW, &peer.full()[..8]).await);
+        assert!(
+            !shown.online,
+            "a Point without a Session or an entry is offline"
+        );
+        assert_eq!(
+            (shown.address.as_str(), shown.network.as_str()),
+            ("100.64.0.77", "hint-profile"),
+            "without an entry the hint must name its address and profile"
+        );
+
+        std::fs::remove_file(tmp.path().join("paths.json")).expect("the hint file must go");
+        assert_eq!(
+            shown_address(&daemon, &peer).await,
+            (ADDRESS_UNKNOWN.to_string(), ADDRESS_UNKNOWN.to_string()),
+            "without a source both fields must hold the unknown value"
+        );
+    }
+
+    /// `grant show` and `grant list` answer for the records with a grant.
+    ///
+    /// A record that holds the control-link marker alone is no grant. The
+    /// list leaves it out, and `grant show` answers `no_grant` for it.
+    ///
+    /// Falsification: read every record in `granted_points`. The list
+    /// then holds two rows and the case goes RED.
+    #[tokio::test]
+    async fn grant_list_and_show_read_the_grants_only() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let granted = grant_point(
+            &daemon,
+            &lptr_identity::SpkiDer::from(vec![22u8; 91]),
+            false,
+        );
+        let linked_key = lptr_identity::SpkiDer::from(vec![23u8; 91]);
+        record_point(&daemon, &linked_key);
+        let linked = DeviceId::from_spki(linked_key.as_bytes());
+
+        let list: GrantListResult = reply_body(route(&daemon, CMD_GRANT_LIST, &[]).await);
+        assert_eq!(list.points.len(), 1, "the list must hold the grant only");
+        assert_eq!(list.points[0].short_id, granted.short());
+        assert_eq!(list.points[0].granted, 1_789_000_000);
+        assert!(
+            !list.points[0].online,
+            "a Point without a source is offline"
+        );
+
+        assert_eq!(
+            reply_code(route_point(&daemon, CMD_GRANT_SHOW, &linked.full()[..8]).await),
+            ERR_NO_GRANT,
+            "a Point without a grant must answer no_grant"
+        );
+    }
+
+    /// `grant revoke` closes the Session and keeps a record with a link.
+    ///
+    /// The record holds both markers. The command removes the grant,
+    /// closes the Session of the table, and counts it. The process hook
+    /// ends no process. The record keeps its control-link marker.
+    ///
+    /// Falsification: skip `retire_captured` in
+    /// `revoke_grant_by_prefix`. The Session then stays in the table and
+    /// the case goes RED.
+    #[tokio::test]
+    async fn grant_revoke_closes_the_session_and_keeps_the_link() {
+        let (daemon, _tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let peer = grant_point(&daemon, &lptr_identity::SpkiDer::from(vec![24u8; 91]), true);
+        open_session(
+            &daemon,
+            lptr_secure::session::Session::new(
+                peer.clone(),
+                lptr_secure::SessionMode::Linked,
+                false,
+            ),
+        );
+        let (sender, _receiver) = tokio::sync::mpsc::channel(1);
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel lock must hold")
+            .insert(peer.clone(), sender);
+
+        let revoked: GrantRevokeResult =
+            reply_body(route_point(&daemon, CMD_GRANT_REVOKE, &peer.full()[..8]).await);
+        assert_eq!(revoked.short_id, peer.short());
+        assert_eq!(revoked.name, "controller");
+        assert_eq!(revoked.sessions_closed, 1, "the open Session must close");
+        assert_eq!(
+            revoked.processes_ended, 0,
+            "the process hook ends no process"
+        );
+
+        assert!(
+            daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the Session must leave the table"
+        );
+        assert!(
+            daemon
+                .session_channels()
+                .lock()
+                .expect("the channel lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the command channel must leave the registry"
+        );
+        let store = daemon
+            .trust_store()
+            .lock()
+            .expect("the store lock must hold");
+        let record = store.get(&peer).expect("the record must stay");
+        assert!(record.control_grant.is_none(), "the grant must go");
+        assert!(
+            record.control_link.is_some(),
+            "the control-link marker must stay"
+        );
+    }
+
+    /// `grant revoke` drops a record without a link.
+    ///
+    /// The record holds the grant alone. The grant goes, so no marker
+    /// stays and the record goes too. The trust file holds no peer.
+    ///
+    /// Falsification: keep a record without a marker in
+    /// `TrustStore::insert`. The record then stays and the case goes RED.
+    #[tokio::test]
+    async fn grant_revoke_drops_a_record_without_a_link() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let peer = grant_point(
+            &daemon,
+            &lptr_identity::SpkiDer::from(vec![25u8; 91]),
+            false,
+        );
+
+        let revoked: GrantRevokeResult =
+            reply_body(route_point(&daemon, CMD_GRANT_REVOKE, &peer.full()[..8]).await);
+        assert_eq!(revoked.sessions_closed, 0, "no Session was open");
+        assert!(
+            daemon
+                .trust_store()
+                .lock()
+                .expect("the store lock must hold")
+                .get(&peer)
+                .is_none(),
+            "the record must go with its last marker"
+        );
+        let file = std::fs::read_to_string(tmp.path().join("trust.json"))
+            .expect("the trust file must exist");
+        assert!(
+            !file.contains(&peer.full()),
+            "the trust file must hold no record of the Point: {file}"
+        );
+    }
+
+    /// `grant revoke` without a grant changes nothing.
+    ///
+    /// A Point that this Point controls holds no grant. An unknown prefix
+    /// names no record. Both answer `no_grant`, and the trust file keeps
+    /// its bytes.
+    ///
+    /// Falsification: resolve the prefix against every record in
+    /// `revoke_grant_by_prefix`. The first command then succeeds and the
+    /// case goes RED.
+    #[tokio::test]
+    async fn grant_revoke_without_a_grant_changes_nothing() {
+        let (daemon, tmp) = test_daemon();
+        let daemon = Arc::new(daemon);
+        let key = lptr_identity::SpkiDer::from(vec![26u8; 91]);
+        record_point(&daemon, &key);
+        let linked = DeviceId::from_spki(key.as_bytes());
+        let before = std::fs::read(tmp.path().join("trust.json")).expect("the file must exist");
+
+        for point in [&linked.full()[..8], "zzzz"] {
+            assert_eq!(
+                reply_code(route_point(&daemon, CMD_GRANT_REVOKE, point).await),
+                ERR_NO_GRANT,
+                "\"{point}\" must answer no_grant"
+            );
+        }
+        let after = std::fs::read(tmp.path().join("trust.json")).expect("the file must stay");
+        assert_eq!(
+            before, after,
+            "the refusal must leave the trust file as it was"
         );
     }
 
