@@ -223,6 +223,12 @@ unsafe extern "C" {
     /// The count of listener records of the overlay.
     #[link_name = "TsnetTrackedListenerCount"]
     fn tailscale_tracked_listener_count() -> c_int;
+    /// Build one listener record for a probe of its retirement.
+    #[link_name = "TsnetListenProbeRecord"]
+    fn tailscale_listen_probe_record(listener_out: *mut TailscaleListener) -> c_int;
+    /// The parts of the probe record that stay open.
+    #[link_name = "TsnetListenProbeOpenParts"]
+    fn tailscale_listen_probe_open_parts() -> c_int;
     /// Build one connection of the accept path and forward it.
     #[link_name = "TsnetTestTrackedConn"]
     fn tailscale_test_tracked_conn(
@@ -648,6 +654,64 @@ pub fn tracked_listeners() -> usize {
     // one Go map under the lock of that map.
     let count = unsafe { tailscale_tracked_listener_count() };
     count.max(0) as usize
+}
+
+/// One listener of the overlay, for a probe of its retirement.
+///
+/// The record is the record of [`open_test_listener`]. It also holds
+/// a network listener that counts its close calls. The overlay keeps
+/// the identity of each descriptor of the Go side. A test then reads
+/// the parts that stay open with [`probe_listener_parts`].
+///
+/// The value is the descriptor of this side. The test closes it.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn open_probe_listener() -> Option<c_int> {
+    let mut ld: TailscaleListener = -1;
+    // SAFETY: the overlay writes one descriptor into the pointer on
+    // success. It closes that descriptor itself on a failure.
+    let rc = unsafe { tailscale_listen_probe_record(&mut ld) };
+    if rc != 0 { None } else { Some(ld) }
+}
+
+/// The parts of a probe listener that stay open (test hook).
+///
+/// A retirement of the listener must close each part. The Go side
+/// holds a copy of the receive end and the send end. The record also
+/// holds the network listener of the node.
+#[cfg(looptier_test_hooks)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerParts {
+    /// The Go copy of the receive end still names its socket.
+    pub receive_copy: bool,
+    /// The send end still names its socket.
+    pub send_end: bool,
+    /// The network listener took no close call.
+    pub network_listener: bool,
+}
+
+/// Return the parts of the last probe listener that stay open.
+///
+/// A descriptor number that names another socket counts as closed.
+/// A later descriptor then took the free number.
+///
+/// It returns `None` when no probe listener exists.
+///
+/// The function belongs to the test hooks of the crate.
+#[cfg(looptier_test_hooks)]
+pub fn probe_listener_parts() -> Option<ListenerParts> {
+    // SAFETY: the function takes no argument and reads the probe of
+    // the Go package under the lock of that probe.
+    let bits = unsafe { tailscale_listen_probe_open_parts() };
+    if bits < 0 {
+        return None;
+    }
+    Some(ListenerParts {
+        receive_copy: bits & 1 != 0,
+        send_end: bits & 2 != 0,
+        network_listener: bits & 4 != 0,
+    })
 }
 
 /// One connection of the accept path, for a test of its ownership.

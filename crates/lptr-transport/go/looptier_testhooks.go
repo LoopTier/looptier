@@ -31,6 +31,7 @@ import (
 	"syscall"
 	"time"
 
+	"golang.org/x/sys/unix"
 	"tailscale.com/tsnet"
 )
 
@@ -666,6 +667,169 @@ func TsnetSendShortTestConn(ld C.int, fd C.int) C.int {
 		return -1
 	}
 	return 0
+}
+
+// probeListener stands for the network listener of a probe record.
+//
+// A probe record carries no tailnet listener. This listener counts its
+// close calls instead. No accept loop runs on a probe record, so the
+// accept call of this listener only waits for the close.
+type probeListener struct {
+	// closes counts the close calls.
+	closes atomic.Int32
+	// done closes at the first close call.
+	done chan struct{}
+	// once keeps the close of done to one call.
+	once sync.Once
+}
+
+// Accept waits for the close of the listener.
+func (p *probeListener) Accept() (net.Conn, error) {
+	<-p.done
+	return nil, net.ErrClosed
+}
+
+// Close counts one close call.
+func (p *probeListener) Close() error {
+	p.closes.Add(1)
+	p.once.Do(func() { close(p.done) })
+	return nil
+}
+
+// Addr gives an empty address. No caller of a probe record reads it.
+func (p *probeListener) Addr() net.Addr {
+	return &net.TCPAddr{}
+}
+
+// socketIdentity names one socket by its device and its inode.
+//
+// A descriptor number can name another socket after a close. The
+// identity names the socket itself, so a reused number shows a
+// different identity.
+type socketIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+// identityOf reads the identity of the socket of fd.
+//
+// It returns false when fd names no open descriptor.
+func identityOf(fd int) (socketIdentity, bool) {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return socketIdentity{}, false
+	}
+	return socketIdentity{dev: uint64(st.Dev), ino: uint64(st.Ino)}, true
+}
+
+// stillNames reports whether fd still names the socket of id.
+func stillNames(fd int, id socketIdentity) bool {
+	got, ok := identityOf(fd)
+	return ok && got == id
+}
+
+// listenerProbe holds the parts of the last probe record.
+//
+// The retirement sets the descriptor fields of a record to -1. The
+// probe keeps the numbers and the identities from before, so a test
+// can check each part after the retirement.
+var listenerProbe struct {
+	mu sync.Mutex
+	// set reports that a probe record exists.
+	set bool
+	// recvFd is the number of the Go copy of the receive end.
+	recvFd int
+	// recvID is the identity of the socket of recvFd.
+	recvID socketIdentity
+	// sendFd is the number of the send end.
+	sendFd int
+	// sendID is the identity of the socket of sendFd.
+	sendID socketIdentity
+	// ln is the network listener of the record.
+	ln *probeListener
+}
+
+// The bits of the answer of TsnetListenProbeOpenParts.
+const (
+	// probeRecvOpen marks a Go copy of the receive end that still
+	// names its socket.
+	probeRecvOpen = 1 << 0
+	// probeSendOpen marks a send end that still names its socket.
+	probeSendOpen = 1 << 1
+	// probeListenerOpen marks a network listener without a close.
+	probeListenerOpen = 1 << 2
+)
+
+// TsnetListenProbeRecord builds one listener record for a probe of its
+// retirement.
+//
+// The record is the record of TsnetListenTestRecord with a network
+// listener of the probe. The function keeps the numbers and the
+// identities of the two descriptors of the Go side. A later call of
+// TsnetListenProbeOpenParts checks each part of the record.
+//
+// It returns 0 on success and -1 for a failed step.
+//
+//export TsnetListenProbeRecord
+func TsnetListenProbeRecord(listenerOut *C.int) C.int {
+	s := &server{s: &tsnet.Server{}}
+	ln := &probeListener{done: make(chan struct{})}
+	l, rc := newTrackedListener(s, ln, listenerOut)
+	if rc != 0 {
+		return rc
+	}
+	trackedListeners.mu.Lock()
+	recvFd, sendFd := l.recvFd, l.sendFd
+	trackedListeners.mu.Unlock()
+	recvID, recvOK := identityOf(recvFd)
+	sendID, sendOK := identityOf(sendFd)
+	if !recvOK || !sendOK {
+		retireListener(*listenerOut, l)
+		syscall.Close(int(*listenerOut))
+		return -1
+	}
+
+	listenerProbe.mu.Lock()
+	defer listenerProbe.mu.Unlock()
+	listenerProbe.set = true
+	listenerProbe.recvFd = recvFd
+	listenerProbe.recvID = recvID
+	listenerProbe.sendFd = sendFd
+	listenerProbe.sendID = sendID
+	listenerProbe.ln = ln
+	return 0
+}
+
+// TsnetListenProbeOpenParts reports the parts of the probe record that
+// stay open.
+//
+// A number that names no descriptor is closed. A number that names
+// another socket is closed as well: a later descriptor took the free
+// number. The network listener is open while it took no close call.
+//
+// The answer holds one bit for each open part. Bit 1 names the Go copy
+// of the receive end. Bit 2 names the send end. Bit 4 names the
+// network listener. The answer is 0 when every part closed, and -1
+// when no probe record exists.
+//
+//export TsnetListenProbeOpenParts
+func TsnetListenProbeOpenParts() C.int {
+	listenerProbe.mu.Lock()
+	defer listenerProbe.mu.Unlock()
+	if !listenerProbe.set {
+		return -1
+	}
+	var open C.int
+	if stillNames(listenerProbe.recvFd, listenerProbe.recvID) {
+		open |= probeRecvOpen
+	}
+	if stillNames(listenerProbe.sendFd, listenerProbe.sendID) {
+		open |= probeSendOpen
+	}
+	if listenerProbe.ln.closes.Load() == 0 {
+		open |= probeListenerOpen
+	}
+	return open
 }
 
 // TsnetTrackedListenerCount reports the count of listener records of

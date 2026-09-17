@@ -26,11 +26,12 @@
 
 use lptr_transport::stack::NetworkStack;
 use lptr_transport::tailscale::{
-    TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold, arm_forward_hold,
-    close_test_listener, conn_cleanup_total, conn_copy_exit_total, open_test_conn,
-    open_test_dial_conn, open_test_listener, release_held_accept, release_held_conn_cleanup,
-    release_held_forward, reuse_test_conn_number, reuse_test_dial_number, send_short_test_conn,
-    send_test_conn, test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
+    ListenerParts, TailscaleNode, accept_test_conn, arm_accept_hold, arm_conn_cleanup_hold,
+    arm_forward_hold, close_test_listener, conn_cleanup_total, conn_copy_exit_total,
+    open_probe_listener, open_test_conn, open_test_dial_conn, open_test_listener,
+    probe_listener_parts, release_held_accept, release_held_conn_cleanup, release_held_forward,
+    reuse_test_conn_number, reuse_test_dial_number, send_short_test_conn, send_test_conn,
+    test_conn_cleanups, test_conn_copy_exits, tracked_conns, tracked_listeners,
     use_test_listen_records, wait_for_held_accept, wait_for_held_conn_cleanup,
     wait_for_held_forward,
 };
@@ -229,6 +230,50 @@ fn a_tracked_listener_delivers_one_descriptor() {
         close_test_listener(ld),
         0,
         "the retirement must find the record"
+    );
+    close_fd(ld);
+}
+
+/// A retirement closes every part of the listener on the Go side.
+///
+/// The Go side holds a copy of the receive end, the send end, and the
+/// network listener of the node. A retirement must close all three.
+/// The shutdown of the two sockets alone ends every accept call. A
+/// part that stays open therefore leaves no other trace.
+///
+/// The probe reads each part before the retirement as well. Every part
+/// must be open at that point, so the probe can see an open part.
+///
+/// Falsification: drop the `syscall.Close(held.sendFd)` call of
+/// `retireListener` in `go/looptier_listener.go`. The send end then
+/// stays open, and the send assertion goes RED.
+#[test]
+fn a_retirement_closes_both_ends_and_the_network_listener() {
+    let ld = open_probe_listener().expect("the probe listener must open");
+    assert_eq!(
+        probe_listener_parts(),
+        Some(ListenerParts {
+            receive_copy: true,
+            send_end: true,
+            network_listener: true,
+        }),
+        "every part of a new listener must be open"
+    );
+
+    assert_eq!(
+        close_test_listener(ld),
+        0,
+        "the retirement must find the record"
+    );
+    let parts = probe_listener_parts().expect("the probe must still read the parts");
+    assert!(
+        !parts.receive_copy,
+        "the retirement must close the Go copy of the receive end"
+    );
+    assert!(!parts.send_end, "the retirement must close the send end");
+    assert!(
+        !parts.network_listener,
+        "the retirement must close the network listener"
     );
     close_fd(ld);
 }
