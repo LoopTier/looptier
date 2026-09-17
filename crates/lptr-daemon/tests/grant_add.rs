@@ -1917,6 +1917,128 @@ async fn a_closed_stack_ends_the_accept_loop() {
     );
 }
 
+/// The count of listens that fail on the stack of the backoff case.
+///
+/// Two failures give the loop two waits, and the case compares them.
+const FAILED_LISTENS: usize = 2;
+
+/// The bound for one listen of the backoff case on the paused clock.
+///
+/// The bound stays above the longest wait of the loop. A loop that
+/// never listens again therefore fails the case at this bound.
+const RELISTEN_BOUND: Duration = Duration::from_secs(60);
+
+/// A fake overlay stack that stays open while its first listens fail.
+///
+/// Each failed listen stands for the accept of a listener that the
+/// overlay retired. The stack sends the clock time of each listen to
+/// the case. A listen after the failures never returns, so the loop
+/// stops there.
+struct RetiredListenStack {
+    /// The clock time of each listen goes to the case.
+    listen_times: tokio::sync::mpsc::UnboundedSender<tokio::time::Instant>,
+    /// The number of listens that this stack answered.
+    listens: AtomicUsize,
+}
+
+impl NetworkStack for RetiredListenStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the retired stack dials nowhere".to_string(),
+                source: std::io::Error::other("the stack dials nowhere"),
+            })
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        let answered = self
+            .listens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // The case holds the receiver until its last read. A send after
+        // that read has no reader, and the case needs no such time.
+        let _sent = self.listen_times.send(tokio::time::Instant::now());
+        if answered >= FAILED_LISTENS {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the fake overlay accept".to_string(),
+                source: std::io::Error::other("the listener retired"),
+            })
+        })
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// The accept loop makes its wait longer after each failed listen.
+///
+/// The stack of the case stays open, and its first two listens fail.
+/// The loop waits after each failure and then listens again. The case
+/// reads the clock time of each listen. The clock of the runtime is
+/// paused, and it jumps to the end of each wait. The time between two
+/// listens is therefore the wait of the loop alone.
+///
+/// The second wait must be longer than the first one. A fixed wait
+/// makes a broken listener listen again at the same rate forever.
+///
+/// Falsification: drop the doubling of the wait in
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. The second wait
+/// then equals the first wait, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn the_accept_loop_waits_longer_after_each_failed_listen() {
+    let service = Service::software();
+    service
+        .daemon
+        .set_handshake_materials(lptr_transport::DEFAULT_PORT, service.server_configs());
+    let (listen_times, mut times_rx) = tokio::sync::mpsc::unbounded_channel();
+    let stack = Arc::new(RetiredListenStack {
+        listen_times,
+        listens: AtomicUsize::new(0),
+    });
+    let task = service
+        .daemon
+        .spawn_overlay_accept(stack as Arc<dyn NetworkStack>, OVERLAY_PROFILE.to_string())
+        .expect("the accept loop must start");
+
+    // Two failed listens and the listen after them.
+    let mut times = Vec::new();
+    for _ in 0..=FAILED_LISTENS {
+        let time = tokio::time::timeout(RELISTEN_BOUND, times_rx.recv())
+            .await
+            .expect("the loop must listen again inside the bound")
+            .expect("the stack must report each listen");
+        times.push(time);
+    }
+    task.abort();
+
+    let first = times[1] - times[0];
+    let second = times[2] - times[1];
+    assert!(
+        first >= lptr_daemon::OVERLAY_LISTEN_RETRY_FIRST,
+        "the first wait must last at least the first wait of the loop, got {first:?}"
+    );
+    assert!(
+        second >= first + lptr_daemon::OVERLAY_LISTEN_RETRY_FIRST / 2,
+        "the second wait must exceed the first wait: first {first:?}, second {second:?}"
+    );
+}
+
 /// Run one overlay ceremony of the Service over a relay of frames.
 ///
 /// The peer runs `serve_link_only` with the route of the dialer, the
