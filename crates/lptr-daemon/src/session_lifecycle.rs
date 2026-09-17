@@ -3,6 +3,7 @@
 //! The per-peer slot retains the task handle after table removal. Terminal request results contain no transport.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use lptr_identity::DeviceId;
@@ -50,7 +51,8 @@ pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSessio
 /// How long a grant revocation waits for the ends of the connections.
 ///
 /// The revocation cancels every connection of the Point first. It then
-/// counts each connection whose end it observes inside this bound.
+/// waits for all ends together inside this bound. It counts each end
+/// that the owner acknowledged as an end at the cancel signal.
 const REVOKE_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The authenticated connections of the Service, keyed by Point.
@@ -69,6 +71,11 @@ pub(crate) struct TrackedConnection {
     ended: watch::Receiver<()>,
     /// The request of the Session task. Admission sets it at activation.
     request: OnceLock<SessionRequest>,
+    /// Whether the cancel signal ended the connection.
+    ///
+    /// The owner sets it before it drops its share. An end for another
+    /// reason leaves it false.
+    acknowledged: AtomicBool,
 }
 
 impl TrackedConnection {
@@ -78,6 +85,12 @@ impl TrackedConnection {
         // No value is ever sent. The wait therefore ends at the close
         // of the sender.
         while ended.changed().await.is_ok() {}
+    }
+
+    /// Return whether the owner ended the connection at the cancel
+    /// signal.
+    fn acknowledged(&self) -> bool {
+        self.acknowledged.load(Ordering::SeqCst)
     }
 }
 
@@ -124,6 +137,21 @@ impl ConnectionShare {
     /// Return a receiver of the cancel signal.
     pub(crate) fn cancel_signal(&self) -> watch::Receiver<bool> {
         self.0.entry.cancel.subscribe()
+    }
+
+    /// Return whether the cancel signal is on.
+    pub(crate) fn is_cancelled(&self) -> bool {
+        *self.0.entry.cancel.borrow()
+    }
+
+    /// Record that the cancel signal ended this connection.
+    ///
+    /// The owner calls it before it drops its share. A grant revocation
+    /// counts only an end with this record. A connection that ends for
+    /// another reason, such as the end of the stream of the peer, adds
+    /// no count.
+    pub(crate) fn acknowledge_cancel(&self) {
+        self.0.entry.acknowledged.store(true, Ordering::SeqCst);
     }
 
     /// Record the request of the Session task of this connection.
@@ -217,8 +245,8 @@ pub(crate) struct GrantRevoked {
     pub(crate) peer: DeviceId,
     /// The display name that the record held.
     pub(crate) name: String,
-    /// The number of Sessions with the peer whose end the revocation
-    /// observed inside its deadline.
+    /// The number of Sessions with the peer that ended at the cancel of
+    /// the revocation, inside its deadline.
     pub(crate) sessions_closed: usize,
     /// The number of processes of the peer that ended.
     pub(crate) processes_ended: usize,
@@ -582,6 +610,7 @@ impl Daemon {
             cancel: watch::Sender::new(false),
             ended: ended_signal,
             request: OnceLock::new(),
+            acknowledged: AtomicBool::new(false),
         });
         // The share exists before the entry enters the table. Every
         // path after this point therefore takes the entry out again.
@@ -650,6 +679,11 @@ impl Daemon {
         let admitted = self
             .admit_tracked(stream, outcome, session, version, &connection)
             .await;
+        // A candidate that the trust change refused after the cancel
+        // signal ends at that signal.
+        if matches!(admitted, Err(AdmissionError::TrustChanged)) && connection.is_cancelled() {
+            connection.acknowledge_cancel();
+        }
         drop(connection);
         admitted
     }
@@ -795,10 +829,10 @@ impl Daemon {
             // The share of the task drops last. The stream drops before
             // it on every path, so the end of the connection follows
             // the release of the transport.
-            let _connection = task_connection;
+            let connection = task_connection;
             let stream = stream;
             if ready.await.is_ok() {
-                crate::run_session_with_policy_inner(
+                let reason = crate::run_session_with_policy_inner(
                     stream,
                     task_peer,
                     context,
@@ -808,6 +842,14 @@ impl Daemon {
                     lptr_secure::KeyUpdatePolicy::new(),
                 )
                 .await;
+                // The loop ends as a removed Session at the cancel
+                // signal. The end of the stream of the peer and every
+                // failure give another reason.
+                if matches!(reason, crate::SessionCloseReason::SessionRemoved)
+                    && connection.is_cancelled()
+                {
+                    connection.acknowledge_cancel();
+                }
                 #[cfg(any(test, feature = "test-util"))]
                 task_terminal.finish_test_hold().await;
             }
@@ -894,8 +936,9 @@ impl Daemon {
     /// the next capability stream of the peer at once. The same trust
     /// lock captures every connection of the peer: each linked Session,
     /// each waiting candidate, and each link-only flow. The call cancels
-    /// all of them and waits for their ends under one deadline. It counts
-    /// a Session as closed only after its owner released the transport.
+    /// all of them and waits for their ends together under one deadline.
+    /// It counts a Session as closed only after its owner released the
+    /// transport and acknowledged the cancel.
     /// The process hook then ends the processes of the peer. A later
     /// connection of the peer stays open.
     ///
@@ -946,16 +989,25 @@ impl Daemon {
         // A row that no Service task owns closes through the table.
         self.close_row(&peer, row)?;
 
+        // The waits run together under the one deadline. A slow end
+        // therefore takes no time from the wait of another connection.
         let deadline = tokio::time::Instant::now() + REVOKE_CLOSE_DEADLINE;
+        let mut ends = tokio::task::JoinSet::new();
+        for connection in connections {
+            ends.spawn(async move {
+                connection.ended().await;
+                connection.acknowledged()
+            });
+        }
         let mut sessions_closed = 0;
-        for connection in &connections {
-            if tokio::time::timeout_at(deadline, connection.ended())
-                .await
-                .is_ok()
-            {
+        while let Ok(Some(end)) = tokio::time::timeout_at(deadline, ends.join_next()).await {
+            // Only an end that the owner acknowledged counts.
+            if end.is_ok_and(|acknowledged| acknowledged) {
                 sessions_closed += 1;
             }
         }
+        // The drop of the set ends the waits that passed the deadline.
+        drop(ends);
         let processes_ended = self.end_processes(&peer);
         Ok(Some(GrantRevoked {
             peer,

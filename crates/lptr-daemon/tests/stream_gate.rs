@@ -2047,3 +2047,113 @@ async fn point_remove_ends_an_active_link_only_session() {
         "no record or marker of the peer may stay: {record:?}"
     );
 }
+
+/// The time that the slow end of a Session takes in the case with two
+/// connections.
+const SLOW_END: Duration = Duration::from_millis(1500);
+
+/// A revoke counts no connection that ended on its own.
+///
+/// The peer holds a grant, and the Target also controls the peer. One
+/// linked Session is open. The test holds the end of the Session task
+/// after its stream release. The Controller then closes its end, so the
+/// Session loop ends at the end of the stream. The task still holds its
+/// share, so the connection stays in the table.
+///
+/// `grant revoke` captures the connection and waits for its end. The
+/// test releases the task during that wait. The revoke observes the end
+/// inside its deadline, but the end came from the peer. The count must
+/// stay at zero.
+///
+/// Falsification: count every observed end in `revoke_grant_by_prefix`
+/// of `lptr-daemon/src/session_lifecycle.rs`, with no check of the
+/// acknowledgement. The count then reads one, and the case goes RED.
+#[tokio::test]
+async fn revoke_counts_no_connection_that_ended_on_its_own() {
+    let fixture = Fixture::start(Relation::Both);
+    let (controller, request) = fixture.linked_session().await;
+    let completion = request
+        .hold_completion_for_test()
+        .expect("the completion hold must arm");
+    drop(controller);
+    tokio::time::timeout(ANSWER_DEADLINE, completion.reached())
+        .await
+        .expect("the Session loop must end at the end of the stream");
+
+    // The task ends during the wait of the revoke.
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(COMPLETION_DELAY).await;
+        completion.release();
+    });
+    let started = std::time::Instant::now();
+    let revoked = revoke(&fixture).await;
+    let elapsed = started.elapsed();
+    let task_ended = request.task_is_finished();
+    release.await.expect("the release task must not panic");
+
+    assert!(
+        task_ended,
+        "the revoke must wait for the end of the captured connection"
+    );
+    assert_eq!(
+        revoked.sessions_closed, 0,
+        "an end at the end of the stream of the peer must add no count"
+    );
+    assert!(
+        elapsed < REVOKE_BOUND,
+        "the revoke must end within {REVOKE_BOUND:?}: {elapsed:?}"
+    );
+}
+
+/// A revoke waits for all connections of the Point together.
+///
+/// The peer holds a grant, and the Target also controls the peer. The
+/// Point holds two connections. The first one is a linked Session, and
+/// the test holds the end of its task for a while. The second one is a
+/// link-only flow, and it ends at once.
+///
+/// The flow must end while the first connection still waits. The revoke
+/// ends after the slow end, inside its bound, and it counts both
+/// connections.
+#[tokio::test]
+async fn revoke_waits_for_all_connections_together() {
+    let fixture = Fixture::start(Relation::Both);
+    let (_controller, request) = fixture.linked_session().await;
+    let completion = request
+        .hold_completion_for_test()
+        .expect("the completion hold must arm");
+    let (flow, _offer) = fixture.start_flow(LinkKind::Grant).await;
+
+    // The Session task ends a while after its loop released the stream.
+    let release = tokio::spawn(async move {
+        completion.reached().await;
+        tokio::time::sleep(SLOW_END).await;
+        let quick_end_first = flow.is_finished();
+        completion.release();
+        (quick_end_first, flow)
+    });
+    let started = std::time::Instant::now();
+    let revoked = revoke(&fixture).await;
+    let elapsed = started.elapsed();
+    let task_ended = request.task_is_finished();
+    let (quick_end_first, flow) = release.await.expect("the release task must not panic");
+    let end = flow.await.expect("the flow task must not panic");
+
+    assert!(
+        quick_end_first,
+        "the flow must end while the slow Session still waits"
+    );
+    assert!(
+        matches!(end, LinkOnlyEnd::Closed),
+        "the revoke must close the flow: {end:?}"
+    );
+    assert!(task_ended, "the count must follow the slow end too");
+    assert_eq!(
+        revoked.sessions_closed, 2,
+        "the count must hold the slow Session and the quick flow"
+    );
+    assert!(
+        elapsed >= SLOW_END && elapsed < REVOKE_BOUND,
+        "the revoke must end after the slow end and within {REVOKE_BOUND:?}: {elapsed:?}"
+    );
+}

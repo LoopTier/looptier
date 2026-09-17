@@ -1631,6 +1631,11 @@ impl Daemon {
         if let Some(Ok(Err(ref error))) = responded {
             log_link_refusal(error);
         }
+        // Only the cancel signal ends a flow with no answer. The owner
+        // records that end for the count of a grant revocation.
+        if responded.is_none() {
+            connection.acknowledge_cancel();
+        }
 
         let registered_id = request_id_holder.lock().ok().and_then(|held| held.clone());
         if let Some(ref id) = registered_id {
@@ -3069,7 +3074,7 @@ pub async fn run_session<S>(
         cmd_rx,
         lptr_secure::KeyUpdatePolicy::new(),
     )
-    .await
+    .await;
 }
 
 /// Run the session loop with a chosen key update policy. Test use only.
@@ -3117,10 +3122,13 @@ pub async fn run_session_with_policy<S>(
         cmd_rx,
         key_update,
     )
-    .await
+    .await;
 }
 
 /// The body of the session loop. Both entry points call it.
+///
+/// The call returns the reason of the end. Session admission reads it to
+/// tell an end at the cancel signal from an end for another reason.
 ///
 /// The policy comes from the caller, and the loop writes every frame
 /// through it. The write and the count are therefore one call. No arm of
@@ -3133,7 +3141,8 @@ async fn run_session_with_policy_inner<S>(
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     mut cmd_rx: tokio::sync::mpsc::Receiver<SessionCmd>,
     mut key_update: lptr_secure::KeyUpdatePolicy,
-) where
+) -> SessionCloseReason
+where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
     use lptr_secure::session::{FrameReader, SessionId};
@@ -3545,6 +3554,7 @@ async fn run_session_with_policy_inner<S>(
         channel_cleanup_complete,
         "linked session closed"
     );
+    reason
 }
 
 // ---------------------------------------------------------------------------
