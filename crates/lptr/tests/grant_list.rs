@@ -814,9 +814,10 @@ fn lan_grant_show_without_grant_exits_one() {
 /// and the Controller both log the close of that Session within five
 /// seconds of the command start.
 ///
-/// Falsification: skip `retire_captured` in `revoke_grant_by_prefix`
-/// of `lptr-daemon/src/session_lifecycle.rs`. The report then counts
-/// the Session, no close follows, and the case goes RED.
+/// Falsification: skip the three close steps of `revoke_grant_by_prefix`
+/// in `lptr-daemon/src/session_lifecycle.rs`: the cancel signals, the
+/// request close, and the row close. No close then follows, the report
+/// counts no Session, and the case goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_revoke_closes_session_within_five_seconds() {

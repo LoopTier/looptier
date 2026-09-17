@@ -2374,7 +2374,7 @@ mod tests {
     /// process hook ends no process. The record keeps its control-link
     /// marker.
     ///
-    /// Falsification: skip `retire_captured` in
+    /// Falsification: skip the `close_row` call in
     /// `revoke_grant_by_prefix`. The Session then stays in the table and
     /// the case goes RED.
     #[tokio::test]
