@@ -2157,3 +2157,126 @@ async fn revoke_waits_for_all_connections_together() {
         "the revoke must end after the slow end and within {REVOKE_BOUND:?}: {elapsed:?}"
     );
 }
+
+/// The wait of the case that drives a link-only flow to its safety
+/// bound.
+///
+/// The bound of the flow covers the pending window, the verification
+/// window, and a margin. The case runs on a paused clock, so the wait
+/// costs no real time.
+const SAFETY_WAIT: Duration = Duration::from_secs(
+    lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 120,
+);
+
+/// A link-only flow at its safety bound leaves the connection table.
+///
+/// The peer opens the link stream and offers control of itself. The
+/// person at the Target allows the offer, and the flow sends the cards.
+/// The peer then stays silent, and no pick comes. Only the safety bound
+/// of the flow ends that wait. The case runs on a paused clock, so the
+/// bound passes at once.
+///
+/// The flow holds one row of the connection table while it waits. It
+/// ends with the timed-out state, and its row goes with it.
+///
+/// Falsification: keep the share of the connection on a timed-out end
+/// in `serve_link_only` of `lptr-daemon/src/lib.rs`. The row then stays,
+/// and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let rows = |daemon: &Daemon| daemon.connection_count_for_test(&peer).ok();
+    let (stream, outcome, mut peer_stream) = fixture.handshake(lptr_secure::DialKind::Link).await;
+    let daemon = Arc::clone(&fixture.daemon);
+    let flow = tokio::spawn(async move { daemon.serve_link_only(stream, outcome, None).await });
+
+    // The peer opens the link stream and sends its offer, then nothing.
+    let mut peer_session = Session::new(
+        fixture.daemon.identity().device_id().clone(),
+        SessionMode::LinkOnly,
+        true,
+    );
+    let stream_id = peer_session
+        .mux_mut()
+        .open_stream()
+        .expect("the stream must open");
+    let open = peer_session
+        .mux()
+        .build_open_stream(stream_id, "link")
+        .expect("the open frame must build");
+    write_frame(&mut peer_stream, &open)
+        .await
+        .expect("the open frame must reach the Target");
+    let info = lptr_trust::wire::encode_msg(&lptr_trust::wire::LinkMsg::link_info(
+        "controller",
+        LinkKind::Grant,
+    ))
+    .expect("the offer must encode");
+    let data = peer_session
+        .mux()
+        .build_data_frame(stream_id, &info)
+        .expect("the data frame must build");
+    write_frame(&mut peer_stream, &data)
+        .await
+        .expect("the offer must reach the Target");
+    assert!(
+        wait_until(STATE_WAIT, || pending_requests(&fixture.daemon) == 1).await,
+        "the offer of the peer must wait in its pending window"
+    );
+
+    // The person allows the offer. The flow then waits for the pick.
+    let request_id = fixture
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the link manager lock must hold")
+        .inbound_requests()
+        .first()
+        .map(|request| request.id_hex())
+        .expect("the request of the peer must wait");
+    let deadline = tokio::time::Instant::now() + STATE_WAIT;
+    let mut handles = loop {
+        match fixture
+            .daemon
+            .decision_registry()
+            .resolve_allow(&request_id)
+        {
+            Ok(handles) => break handles,
+            Err(error) => {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the request must take the allow: {error:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+    tokio::time::timeout(ANSWER_DEADLINE, &mut handles.cards_rx)
+        .await
+        .expect("the cards must arrive inside the deadline")
+        .expect("the flow must send the cards");
+    let row_while_waiting = rows(&fixture.daemon);
+
+    let end = tokio::time::timeout(SAFETY_WAIT, flow)
+        .await
+        .expect("the safety bound must end the flow")
+        .expect("the flow task must not panic");
+    let rows_after_end = rows(&fixture.daemon);
+    drop((handles, peer_stream));
+
+    assert_eq!(
+        row_while_waiting,
+        Some(1),
+        "the waiting flow must hold one row of the connection table"
+    );
+    assert!(
+        matches!(end, LinkOnlyEnd::TimedOut),
+        "only the safety bound may end the silent flow: {end:?}"
+    );
+    assert_eq!(
+        rows_after_end,
+        Some(0),
+        "the timed-out flow must leave the connection table"
+    );
+}

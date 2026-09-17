@@ -541,6 +541,17 @@ impl Daemon {
             .len())
     }
 
+    /// Return the number of tracked connections of one peer. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn connection_count_for_test(&self, peer: &DeviceId) -> Result<usize, AdmissionError> {
+        Ok(self
+            .connections
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?
+            .get(peer)
+            .map_or(0, Vec::len))
+    }
+
     /// Return the strong reference count for one admission slot. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     pub fn admission_slot_reference_count_for_test(
