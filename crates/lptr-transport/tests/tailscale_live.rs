@@ -419,11 +419,11 @@ fn close_fd(fd: i32) {
 /// overlay, so the table count rises by two.
 ///
 /// The test then forces a number reuse on the live listener record.
-/// The forwarding step closes its own copy of the descriptor number
-/// of each connection. A later connection can then take that number.
-/// Two connections of the test stand back to back on that record.
-/// Each one must keep its own record. The live connection must still
-/// carry bytes after the step.
+/// The accept closes the copy of the overlay after it reads the record
+/// of a connection. A later connection can then take that number. Two
+/// connections of the test stand back to back on that record. Each
+/// one must keep its own record. The live connection must still carry
+/// bytes after the step.
 ///
 /// The accept must also name the peer. The record of the overlay
 /// holds the connection of the tailnet. The address of that
@@ -556,17 +556,19 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
         .expect("the bytes must arrive inside the bound");
     });
 
-    // The forwarding step of a listener frees the descriptor number
-    // of each connection. A later connection can then take that
-    // number. The two connections below force that case on the live
-    // listener record. They stand back to back, so no descriptor of
-    // the node takes the free number between them.
+    // The accept of a record frees the descriptor number of its
+    // connection. A later connection can then take that number. The
+    // two connections below force that case on the live listener
+    // record. They stand back to back with the accept, so no
+    // descriptor of the node takes the free number between them.
     //
     // The number of the inbound connection above is out of reach. The
     // node opens and closes its own descriptors between the accept
     // and any later step. One of them takes that number.
     let first = open_test_conn(ld).expect("the first connection must take the live listener");
-    let reused = reuse_test_conn_number(ld).expect("a second connection must take the free number");
+    let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
+    let reused = reuse_test_conn_number(ld)
+        .expect("a second connection must take the number that the accept freed");
     assert_ne!(
         first.id, reused.id,
         "the two connections must carry two records"
@@ -577,7 +579,6 @@ fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
         "each connection of the live listener must take its own record"
     );
 
-    let first_fd = accept_test_conn(ld).expect("the accept must deliver the first connection");
     let second_fd = accept_test_conn(ld).expect("the accept must deliver the second connection");
     close_fd(first_fd);
     assert!(

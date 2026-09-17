@@ -789,9 +789,9 @@ pub struct TestDialConn {
 ///
 /// The overlay calls the forwarding step of its accept loop. That
 /// step builds the record first. It then sends the descriptor of the
-/// connection through the listener, and it closes its own copy of
-/// that number. This side takes the descriptor with
-/// [`accept_test_conn`].
+/// connection through the listener. The overlay keeps its copy of
+/// that number until the accept reads the record. This side takes the
+/// descriptor with [`accept_test_conn`].
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]
@@ -810,10 +810,12 @@ pub fn open_test_conn(ld: c_int) -> Option<TestConn> {
 /// Give the number of the last forwarded connection to a second
 /// forwarded connection.
 ///
-/// The forwarding step of the overlay closes its own copy of the
-/// number after the send. A later socket set can then take that
-/// number. The overlay holds every lower number, so the second
-/// connection takes the number of the first one.
+/// The accept closes the copy of the overlay after it reads the
+/// record. A later socket set can then take that number, so the test
+/// accepts the first connection before this call. The overlay holds
+/// every lower number, so the second connection takes the number of
+/// the first one. The call fails while the copy of the overlay still
+/// holds the number.
 ///
 /// The function belongs to the test hooks of the crate.
 #[cfg(looptier_test_hooks)]

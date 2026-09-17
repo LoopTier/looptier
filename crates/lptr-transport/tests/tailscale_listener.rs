@@ -120,11 +120,31 @@ fn write_mark(fd: i32) {
     assert_eq!(n, MARK.len() as isize, "the mark must reach the socket");
 }
 
+/// What one bounded read of a descriptor found.
+#[derive(Debug, PartialEq, Eq)]
+enum ReadEnd {
+    /// The first read that gave data returned these bytes.
+    Data(Vec<u8>),
+    /// A read gave zero bytes: the far end closed.
+    EndOfFile,
+    /// No byte and no end of file arrived inside the bound.
+    TimedOut,
+}
+
+impl ReadEnd {
+    /// The answer of a read that got the mark.
+    fn mark() -> Self {
+        Self::Data(MARK.to_vec())
+    }
+}
+
 /// Read the bytes of `fd` inside `bound`.
 ///
-/// It returns the bytes of the first read that gave data, or an empty
-/// vector.
-fn read_within(fd: i32, bound: Duration) -> Vec<u8> {
+/// It returns the bytes of the first read that gave data. A read of
+/// zero bytes returns the end of file at once. A closed connection
+/// therefore holds the test for no bound. A descriptor in the blocking
+/// mode waits in the read itself.
+fn read_within(fd: i32, bound: Duration) -> ReadEnd {
     let deadline = Instant::now() + bound;
     let mut buf = [0u8; 32];
     loop {
@@ -132,10 +152,13 @@ fn read_within(fd: i32, bound: Duration) -> Vec<u8> {
         // bytes of the read.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
         if n > 0 {
-            return buf[..n as usize].to_vec();
+            return ReadEnd::Data(buf[..n as usize].to_vec());
+        }
+        if n == 0 {
+            return ReadEnd::EndOfFile;
         }
         if Instant::now() >= deadline {
-            return Vec::new();
+            return ReadEnd::TimedOut;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -220,7 +243,8 @@ fn a_tracked_listener_delivers_one_descriptor() {
     write_mark(write_end);
     let got = read_within(conn, READ_WAIT);
     assert_eq!(
-        got, MARK,
+        got,
+        ReadEnd::mark(),
         "the received descriptor must name the pipe of the sender"
     );
 
@@ -649,7 +673,8 @@ fn a_closed_listener_leaves_a_reused_number_alone() {
 
     let got = read_within(ld, READ_WAIT);
     assert_eq!(
-        got, MARK,
+        got,
+        ReadEnd::mark(),
         "the accept call must leave the bytes of the unrelated socket"
     );
 
@@ -673,10 +698,11 @@ fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
 /// The overlay closes one accepted connection one time.
 ///
 /// The forwarding step of the accept loop sends the descriptor of a
-/// connection. It then closes its own copy of that number. A
-/// later socket set can take the free number. The record of the
-/// first connection must stay its own. Its cleanup must still close
-/// the Go end and the connection of the tailnet.
+/// connection. The overlay keeps its copy of that number while the
+/// record is in flight. The accept closes that copy after it reads
+/// the record. A later socket set can then take the free number. The
+/// record of the first connection must stay its own. Its cleanup must
+/// still close the Go end and the connection of the tailnet.
 ///
 /// The second connection enters the overlay before this side closes
 /// the first one. The cleanup of the first record therefore runs
@@ -687,6 +713,11 @@ fn join_within<T>(handle: std::thread::JoinHandle<T>, what: &str) -> T {
 /// cleanup look the record up by that number. The second connection
 /// then hides the first record. The cleanup count of the first
 /// connection stays at zero.
+///
+/// Falsification: close the copy right after the send in `sendConnFd`
+/// of `go/looptier_listener.go`, and keep it off the pending list. The
+/// number is then free before the accept, and the first reuse
+/// assertion goes RED.
 #[test]
 fn a_reused_connection_number_leaves_the_first_connection_alone() {
     let ld = open_test_listener().expect("the listener record must open");
@@ -697,9 +728,19 @@ fn a_reused_connection_number_leaves_the_first_connection_alone() {
         "the new connection must carry no cleanup"
     );
 
-    // The forwarding step closed its own copy of the number, so a
-    // second connection can take it. Both records then live.
-    let second = reuse_test_conn_number(ld).expect("a second connection must take the free number");
+    // The copy of the overlay holds the number while the record is in
+    // flight. No second connection can take the number yet.
+    assert!(
+        reuse_test_conn_number(ld).is_none(),
+        "the copy of the overlay must hold the number until the accept"
+    );
+
+    // This side takes the first connection. The accept closes the copy
+    // of the overlay, so a second connection can take the number. Both
+    // records then live.
+    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+    let second = reuse_test_conn_number(ld)
+        .expect("a second connection must take the number that the accept freed");
     assert_ne!(
         first.id, second.id,
         "the two connections must carry two records"
@@ -710,9 +751,8 @@ fn a_reused_connection_number_leaves_the_first_connection_alone() {
         "the second connection must clean no other record"
     );
 
-    // This side takes the first connection and closes it. The Go end
-    // of the first record then reaches its end of file.
-    let stream = accept_test_conn(ld).expect("the accept must deliver one descriptor");
+    // This side closes the first connection. The Go end of the first
+    // record then reaches its end of file.
     close_fd(stream);
     assert!(
         wait_until(CLEANUP_WAIT, || test_conn_cleanups(first.id) >= 1),
@@ -925,10 +965,10 @@ fn a_failed_send_closes_the_connection_through_its_record() {
 ///
 /// The forwarding step of the accept loop builds one record for each
 /// connection. The record enters the table of the overlay, and the
-/// cleanup takes it out. The step also closes its own copy of the
-/// descriptor, so this side holds the only copy after the accept. A
-/// close of that copy must end both copy goroutines, and the cleanup
-/// must run one time.
+/// cleanup takes it out. The accept closes the copy of the overlay,
+/// so this side holds the only copy after the accept. A close of that
+/// copy must end both copy goroutines, and the cleanup must run one
+/// time.
 ///
 /// Falsification: build the connection in `forwardOne` of
 /// `go/looptier_listener.go` with the upstream `newConn` again. The
@@ -951,7 +991,7 @@ fn a_host_first_close_ends_both_copies_of_a_connection() {
     write_mark(conn.peer_fd);
     assert_eq!(
         read_within(stream, READ_WAIT),
-        MARK,
+        ReadEnd::mark(),
         "the connection must carry the bytes of the tailnet"
     );
 
@@ -1016,7 +1056,7 @@ fn a_tailnet_first_close_ends_both_copies_of_a_connection() {
     write_mark(stream);
     assert_eq!(
         read_within(conn.peer_fd, READ_WAIT),
-        MARK,
+        ReadEnd::mark(),
         "the connection must carry the bytes of this side"
     );
     std::thread::sleep(SETTLE);

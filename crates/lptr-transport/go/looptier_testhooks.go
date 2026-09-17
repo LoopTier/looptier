@@ -609,8 +609,9 @@ func TsnetListenTestRecord(listenerOut *C.int) C.int {
 // TsnetSendTestConn sends one descriptor through the listener ld.
 //
 // The function mirrors the send step of the accept loop. It sends the
-// descriptor to the host program, and it then closes its own copy.
-// The caller therefore gives the descriptor away with the call.
+// descriptor to the host program. The copy of this side stays open
+// until the accept reads the record, or until the retirement. The
+// caller therefore gives the descriptor away with the call.
 //
 // The message carries the record id 0. No record holds that id, so
 // the accept of the descriptor names no peer address.
@@ -623,10 +624,11 @@ func TsnetSendTestConn(ld C.int, fd C.int) C.int {
 	trackedListeners.mu.Lock()
 	l := trackedListeners.m[ld]
 	trackedListeners.mu.Unlock()
-	defer syscall.Close(int(fd))
 	if l == nil {
+		syscall.Close(int(fd))
 		return C.EBADF
 	}
+	// The send owns the descriptor from here on.
 	if err := sendConnFd(l, fd, 0); err != nil {
 		return -1
 	}
@@ -1014,8 +1016,8 @@ func TsnetTrackedConnCount() C.int {
 // lastForwarded holds the record and the descriptor number of the
 // last connection that forwardOne gave to the host program.
 //
-// The forwarding step closes its own copy of that number after the
-// send. The number is therefore free after the step. A test of a
+// The accept call closes the copy of that number after it reads the
+// record. The number is therefore free after the accept. A test of a
 // reused number gives the number to a second connection.
 var lastForwarded struct {
 	mu sync.Mutex
@@ -1218,9 +1220,9 @@ func closeAll(fds []int) {
 //
 // The function calls forwardOne, the forwarding step of the accept
 // loop. That step builds the record of the connection first. It then
-// sends the C end of its socket pair, and it closes its own copy of
-// that number. A change of the step therefore reaches every test of
-// this export.
+// sends the C end of its socket pair. The copy of that number stays
+// open until the accept reads the record. A change of the step
+// therefore reaches every test of this export.
 //
 // A socket pair stands for the connection of the tailnet. The
 // function gives the far end of that pair to the caller. A read of
@@ -1263,12 +1265,13 @@ func TsnetTestTrackedConn(ld C.int, peerOut *C.int, idOut *C.ulonglong) C.int {
 // TsnetTestReuseConnNumber gives the number of the last forwarded
 // connection to a second forwarded connection.
 //
-// The forwarding step closes its own copy of the number after the
-// send. A later socket pair can therefore take that number. This
-// function mirrors that order. It holds every lower number. The socket
-// pair of the second connection then takes the number of the first
-// one. The two connections then carry the same number. The record of
-// the first one must stay its own.
+// The accept call closes the copy of the number after it reads the
+// record. A later socket pair can then take that number. The caller
+// therefore accepts the first connection before this call. The
+// function holds every lower number. The socket pair of the second
+// connection then takes the number of the first one. The two
+// connections then carry the same number. The record of the first one
+// must stay its own.
 //
 // The function writes the far end of the second connection into
 // peerOut, and its record id into idOut. The caller closes the far

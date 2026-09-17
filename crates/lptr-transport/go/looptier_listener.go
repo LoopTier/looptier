@@ -27,11 +27,12 @@
 // The file also owns the connections of the node. The upstream
 // newConn keys its record by the descriptor number that it gives to
 // the host program. Each path frees that number again. The accept
-// loop closes its own copy after the send. The host program closes
-// the number of a dialed connection at the end of that connection. A
-// later socket pair can take the free number, and the second record
-// then hides the first one. The cleanup of the first connection finds
-// the second record. It closes neither the Go end nor the connection.
+// call closes the copy of the Go side after it reads the record. The
+// host program closes the number of a dialed connection at the end of
+// that connection. A later socket pair can take the free number, and
+// the second record then hides the first one. The cleanup of the first
+// connection finds the second record. It closes neither the Go end nor
+// the connection.
 //
 // The record of this file carries its own id instead. A counter gives
 // the id, so no later connection can take it. The cleanup runs one
@@ -103,6 +104,18 @@ type trackedListener struct {
 	// closed marks a retired record. A send and an accept both stop
 	// at the flag.
 	closed bool
+	// pending holds the Go copies of the descriptors that the send
+	// path put on the socket, oldest first. Each copy stays open until
+	// the accept call reads its record. The retirement closes every
+	// copy.
+	//
+	// The copy keeps a second reference on a descriptor in flight. The
+	// darwin collector of unix sockets scans the queued messages alone.
+	// It misses a message that a receive has already taken off the
+	// queue. Without a second reference, it can then flush the socket
+	// of that descriptor. The accepted connection then reads the end of
+	// file.
+	pending []int
 }
 
 // trackedListeners holds one record for each tracked listener.
@@ -412,6 +425,11 @@ func closeReceived(fds []int) {
 // descriptor. The accept call reads that id, and it then names the
 // record of the connection that it received.
 //
+// The function owns connFd from the call on. It puts connFd on the
+// pending list of the record before the send. The copy therefore
+// stays open while the message is in flight. The accept call closes
+// it after it reads the record, and a retirement closes it too.
+//
 // The function takes the duplicate of the send end under the table
 // mutex, and it sends outside the mutex. A retirement of the record
 // therefore never closes the number under the send call. The send
@@ -420,19 +438,24 @@ func closeReceived(fds []int) {
 // It returns nil when the whole record reached the socket. It returns
 // errSendRefused for a retired record. It returns errPartialFrame
 // when the head of the record reached the socket and the rest did
-// not. The caller closes the connection on every error.
+// not. On every error the function closes connFd, unless a retirement
+// closed it first. The caller then retires the connection record.
 func sendConnFd(l *trackedListener, connFd C.int, id uint64) error {
 	trackedListeners.mu.Lock()
 	if l.closed {
 		trackedListeners.mu.Unlock()
+		syscall.Close(int(connFd))
 		return errSendRefused
 	}
 	dup, err := dupCloseOnExec(l.sendFd)
-	trackedListeners.mu.Unlock()
 	if err != nil {
+		trackedListeners.mu.Unlock()
+		syscall.Close(int(connFd))
 		l.logf("looptier.accept: dup: %v", err)
 		return err
 	}
+	l.pending = append(l.pending, int(connFd))
+	trackedListeners.mu.Unlock()
 	defer syscall.Close(dup)
 
 	var wire [connIDBytes]byte
@@ -443,10 +466,53 @@ func sendConnFd(l *trackedListener, connFd C.int, id uint64) error {
 		// retirement of the record shut the socket down. A record
 		// that went in part ends here as well. The caller of a
 		// record in part stops the forwarding of the listener.
+		dropPending(l, int(connFd))
 		l.logf("looptier.accept: sendmsg failed: %v", err)
 		return err
 	}
 	return nil
+}
+
+// dropPending takes the copy fd off the pending list of l and closes
+// it.
+//
+// A retirement of the record can close the copy first. The function
+// then finds no entry, and it closes nothing. The number therefore
+// closes one time, so a later descriptor with that number stays open.
+func dropPending(l *trackedListener, fd int) {
+	trackedListeners.mu.Lock()
+	found := false
+	for i, held := range l.pending {
+		if held == fd {
+			l.pending = append(l.pending[:i], l.pending[i+1:]...)
+			found = true
+			break
+		}
+	}
+	trackedListeners.mu.Unlock()
+	if found {
+		syscall.Close(fd)
+	}
+}
+
+// closeOldestPending closes the oldest copy on the pending list of l.
+//
+// The accept call runs it after it reads one whole record. The accept
+// loop sends the records of a listener one at a time. The list
+// therefore keeps the order of the socket, and the oldest copy
+// belongs to the record in hand. A retirement can empty the list
+// first. The function then closes nothing.
+func closeOldestPending(l *trackedListener) {
+	trackedListeners.mu.Lock()
+	fd := -1
+	if len(l.pending) > 0 {
+		fd = l.pending[0]
+		l.pending = l.pending[1:]
+	}
+	trackedListeners.mu.Unlock()
+	if fd >= 0 {
+		syscall.Close(fd)
+	}
 }
 
 // logf writes one line to the log route of the node.
@@ -527,10 +593,10 @@ var trackedConns struct {
 // reused number can receive it.
 //
 // The caller gives the C end of the pair to the host program. The
-// accept path sends that number and closes its own copy. The dial
-// path hands the number to the caller of the dial. A later socket
-// pair can take the free number of either path. Such a socket reaches
-// no record of this file.
+// accept path sends that number, and the accept call closes the copy
+// of the Go side. The dial path hands the number to the caller of the
+// dial. A later socket pair can take the free number of either path.
+// Such a socket reaches no record of this file.
 //
 // It returns the record and nil on success, and it writes the C end
 // of the pair into connOut. It returns nil and the error of the failed
@@ -662,9 +728,9 @@ var errSendRefused = errors.New("the host program took no connection of the list
 //
 // The function is the whole forwarding step of the accept path. It
 // builds the record of the connection first. It then sends the C end
-// of the socket pair through the socket pair of the listener. It
-// closes its own copy of that number last. The receiver holds its own
-// copy after the send.
+// of the socket pair through the socket pair of the listener. The
+// send keeps the copy of that number open until the accept call reads
+// the record. The receiver holds its own copy from that point on.
 //
 // One record covers every close. A failed socket pair leaves the
 // close of netConn to this function. A failed send leaves it to the
@@ -691,9 +757,7 @@ func forwardOne(l *trackedListener, netConn net.Conn) error {
 	// send. A test of a failed send retires the listener at that
 	// point.
 	holdForward()
-	// The receiver owns its own copy of the descriptor after the
-	// send. This side closes its copy on both paths.
-	defer syscall.Close(int(connFd))
+	// The send owns the copy of the descriptor from here on.
 	if err := sendConnFd(l, connFd, c.id); err != nil {
 		// The descriptor never left this side, or the record left
 		// in part. The host program cannot serve the connection on
@@ -741,7 +805,8 @@ func forwardAccepts(ld C.int, l *trackedListener) {
 // both return. The close of a number under such a call is safe: each
 // call holds its own duplicate.
 //
-// The function closes no descriptor of the host program. That side
+// The function also closes every pending copy of a record that no
+// accept read. It closes no descriptor of the host program. That side
 // closes its own copy after this function returns.
 //
 // The caller gives l to retire one known record, or nil to retire the
@@ -765,6 +830,12 @@ func retireListener(ld C.int, l *trackedListener) C.int {
 		syscall.Close(held.sendFd)
 		held.recvFd = -1
 		held.sendFd = -1
+		// The close of the pair ends every record in flight. The Go
+		// copies of those records close with it.
+		for _, fd := range held.pending {
+			syscall.Close(fd)
+		}
+		held.pending = nil
 	}
 	trackedListeners.mu.Unlock()
 
@@ -840,6 +911,10 @@ func TsnetListenTracked(sd C.int, network, addr *C.char, listenerOut *C.int) C.i
 // descriptor of that message that has a number on this side. It then
 // retires the listener.
 //
+// A whole record ends the second reference of the send path. The
+// function reads the record first. It then closes the oldest pending
+// copy of the listener, and it names the record last.
+//
 // It returns 0 on success, EBADF for an unknown or retired listener,
 // and -1 for a failed receive, a refused message, or a short record. A
 // caller reads the detail with tsnet_errmsg.
@@ -910,6 +985,9 @@ func TsnetAcceptTracked(ld C.int, connOut *C.int) C.int {
 		retireListener(ld, l)
 		return l.recErr(err)
 	}
+	// The whole record arrived, and this side holds its own copy of
+	// the descriptor. The copy of the send path can close now.
+	closeOldestPending(l)
 	bindHostConn(binary.LittleEndian.Uint64(wire[:]), C.int(conn))
 	*connOut = (C.int)(conn)
 	return 0
