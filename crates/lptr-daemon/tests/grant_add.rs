@@ -1317,11 +1317,16 @@ impl NetworkStack for DialStack {
 /// Each accept names the overlay address of the dialer, the way a real
 /// overlay accept does. A stack built without an address stands for a
 /// backend that cannot name the peer.
+///
+/// The first listens can fail. Such a listen stands for the accept of
+/// a listener that the overlay retired.
 struct AcceptStack {
     /// The listener of the accepts.
     listener: tokio::net::TcpListener,
     /// The overlay address that every accept reports.
     peer_address: Option<String>,
+    /// The count of listens that still fail before the first accept.
+    failures_left: Arc<AtomicUsize>,
 }
 
 impl NetworkStack for AcceptStack {
@@ -1352,6 +1357,20 @@ impl NetworkStack for AcceptStack {
 
     fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
         Box::pin(async move {
+            let failed = self
+                .failures_left
+                .fetch_update(
+                    std::sync::atomic::Ordering::SeqCst,
+                    std::sync::atomic::Ordering::SeqCst,
+                    |left| left.checked_sub(1),
+                )
+                .is_ok();
+            if failed {
+                return Err(lptr_transport::TransportError::Io {
+                    context: "the fake overlay accept".to_string(),
+                    source: std::io::Error::other("the listener retired"),
+                });
+            }
             let (stream, _) = self.listener.accept().await.map_err(|source| {
                 lptr_transport::TransportError::Io {
                     context: "the fake overlay accept".to_string(),
@@ -1493,6 +1512,22 @@ async fn serve_overlay_accepts(
     service: &Service,
     peer_address: Option<&str>,
 ) -> (u16, tokio::task::JoinHandle<()>) {
+    let failures_left = Arc::new(AtomicUsize::new(0));
+    serve_overlay_accepts_after_failures(service, peer_address, failures_left).await
+}
+
+/// Start the overlay accept loop of a Service on a stack whose first
+/// listens fail.
+///
+/// `failures_left` holds the count of listens that fail before the
+/// first accept. Every listen after them accepts on the local
+/// listener, the way [`serve_overlay_accepts`] does. The case reads
+/// the count to see that each failure took place.
+async fn serve_overlay_accepts_after_failures(
+    service: &Service,
+    peer_address: Option<&str>,
+    failures_left: Arc<AtomicUsize>,
+) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("the listener must bind");
@@ -1506,6 +1541,7 @@ async fn serve_overlay_accepts(
     let stack = Arc::new(AcceptStack {
         listener,
         peer_address: peer_address.map(str::to_string),
+        failures_left,
     });
     register_overlay(service, Arc::clone(&stack) as Arc<dyn NetworkStack>);
     let task = service
@@ -1693,6 +1729,140 @@ async fn denied_overlay_ceremony_records_no_route() {
     assert_eq!(record_count(&peer), 0, "the peer must write no record");
     assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
     accepts.abort();
+}
+
+/// The accept loop serves again after a failed listen.
+///
+/// The stack of the peer fails its first listen. The failure stands for
+/// the accept of a listener that the overlay retired. The loop of the
+/// Service waits, listens again, and serves the next connection. The
+/// ceremony over that connection then completes, and the peer records
+/// the route of the dialer.
+///
+/// Falsification: end the loop at a failed listen of an open stack in
+/// `spawn_overlay_accept` of `lptr-daemon/src/lib.rs`. Put a `break` in
+/// the place of the wait. No task then takes the connection of the
+/// dialer, and the offer fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_accept_loop_serves_again_after_a_failed_listen() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let failures_left = Arc::new(AtomicUsize::new(1));
+    let (port, accepts) = serve_overlay_accepts_after_failures(
+        &peer,
+        Some(DIALER_ADDRESS),
+        Arc::clone(&failures_left),
+    )
+    .await;
+    let _dials = serve_overlay_dials(&dialer, port);
+
+    let reply = offer_over_overlay(&dialer, &peer, true).await;
+    assert_eq!(
+        failures_left.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the first listen of the peer must fail"
+    );
+    let result = final_result(reply);
+    assert_eq!(
+        result.state, "granted",
+        "the loop must serve the connection after the failed listen"
+    );
+    assert_eq!(
+        route_of(&peer, &dialer.device_id()),
+        Some((DIALER_ADDRESS.to_string(), lptr_transport::DEFAULT_PORT)),
+        "the peer must record the route of the served connection"
+    );
+    accepts.abort();
+}
+
+/// A fake overlay stack whose close already started.
+///
+/// Every listen fails, the way a listen of a closed node fails. The
+/// counter holds the number of listens.
+struct ClosedStack {
+    /// The number of listens that this stack answered.
+    listens: Arc<AtomicUsize>,
+}
+
+impl NetworkStack for ClosedStack {
+    fn state_sync(&self) -> StackState {
+        StackState::Joined
+    }
+
+    fn self_addrs_sync(&self) -> Vec<std::net::IpAddr> {
+        Vec::new()
+    }
+
+    fn peers_sync(&self) -> Vec<OverlayPeer> {
+        Vec::new()
+    }
+
+    fn dial(&self, _addr: &str, _port: u16) -> BoxFut<'_, ConnResult> {
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the closed stack dials nowhere".to_string(),
+                source: std::io::Error::other("the node closed"),
+            })
+        })
+    }
+
+    fn listen(&self, _port: u16) -> BoxFut<'_, AcceptResult> {
+        self.listens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async {
+            Err(lptr_transport::TransportError::Io {
+                context: "the closed stack listens nowhere".to_string(),
+                source: std::io::Error::other("the node closed"),
+            })
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        true
+    }
+
+    fn close(&self) -> BoxFut<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// A closed stack ends the accept loop at its first failed listen.
+///
+/// The close of a stack takes its listener, so every later listen
+/// fails. The loop must end at once. A loop that waits and listens
+/// again keeps the task of a stopped node alive. The shutdown of the
+/// Service would then abort that task at its bound.
+///
+/// Falsification: drop the `is_closed` check of `spawn_overlay_accept`
+/// in `lptr-daemon/src/lib.rs`. The loop then waits and listens again.
+/// The task stays past the bound, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_closed_stack_ends_the_accept_loop() {
+    let service = Service::software();
+    service
+        .daemon
+        .set_handshake_materials(lptr_transport::DEFAULT_PORT, service.server_configs());
+    let listens = Arc::new(AtomicUsize::new(0));
+    let stack = Arc::new(ClosedStack {
+        listens: Arc::clone(&listens),
+    });
+    let task = service
+        .daemon
+        .spawn_overlay_accept(stack as Arc<dyn NetworkStack>, OVERLAY_PROFILE.to_string())
+        .expect("the accept loop must start");
+
+    // The bound stays under the first wait of the loop. A loop that
+    // waits for a new listen therefore misses it.
+    let ended = tokio::time::timeout(lptr_daemon::OVERLAY_LISTEN_RETRY_FIRST / 2, task).await;
+    assert!(
+        matches!(ended, Ok(Ok(()))),
+        "the loop of a closed stack must end before its first wait passes"
+    );
+    assert_eq!(
+        listens.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the loop of a closed stack must listen one time"
+    );
 }
 
 /// Run one overlay ceremony of the Service over a relay of frames.

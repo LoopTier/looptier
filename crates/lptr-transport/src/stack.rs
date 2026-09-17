@@ -154,7 +154,24 @@ pub trait NetworkStack: Send + Sync {
     /// The result carries the byte stream and the address of the peer.
     /// A stack that cannot name that address answers with
     /// [`OverlayAccept::without_address`].
+    ///
+    /// A failed listen of an open stack can succeed on a later call.
+    /// An accept loop therefore listens again after a wait. It stops
+    /// when [`NetworkStack::is_closed`] reports true.
     fn listen(&self, port: u16) -> BoxFut<'_, AcceptResult>;
+
+    /// Report whether the close of the stack started.
+    ///
+    /// A closed stack takes no new connection, so every later listen
+    /// fails. An accept loop reads this value after a failed listen,
+    /// and it ends when the value is true.
+    ///
+    /// The default answers false. A stack whose close ends its listen
+    /// overrides the method. An accept loop of a stack without that
+    /// override listens again until its task ends.
+    fn is_closed(&self) -> bool {
+        false
+    }
 
     /// Return the raw status as a JSON value for detailed queries.
     ///

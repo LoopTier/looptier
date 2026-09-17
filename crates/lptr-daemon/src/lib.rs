@@ -84,6 +84,19 @@ pub const NETWORK_CLOSE_DEADLINE: Duration = Duration::from_secs(8);
 /// time, so the bound covers all of them.
 const OVERLAY_TASK_DEADLINE: Duration = Duration::from_secs(2);
 
+/// The first wait of an overlay accept loop after a failed listen.
+///
+/// A failed listen of an open stack can succeed on a later call. The
+/// Tailscale stack builds a new listener after the overlay retired the
+/// old one. The loop therefore listens again after this wait.
+pub const OVERLAY_LISTEN_RETRY_FIRST: Duration = Duration::from_secs(1);
+
+/// The longest wait of an overlay accept loop between two listens.
+///
+/// Each failed listen doubles the wait up to this bound. A successful
+/// listen sets the wait back to [`OVERLAY_LISTEN_RETRY_FIRST`].
+pub const OVERLAY_LISTEN_RETRY_MAX: Duration = Duration::from_secs(30);
+
 /// The time bound for one outbound dial candidate walk.
 ///
 /// The walk tries three Local candidates at three seconds each, then
@@ -1635,6 +1648,12 @@ impl Daemon {
     /// listens on the service port through the overlay stack and feeds
     /// each accepted connection into the inbound handshake flow. It
     /// exits when the stack closes or the service shuts down.
+    ///
+    /// A failed listen of an open stack does not end the task. The task
+    /// logs one line, waits, and listens again. The wait starts at
+    /// [`OVERLAY_LISTEN_RETRY_FIRST`] and doubles up to
+    /// [`OVERLAY_LISTEN_RETRY_MAX`]. Every connection still passes the
+    /// TLS handshake, so a new listener admits no peer without a check.
     pub fn spawn_overlay_accept(
         self: &Arc<Self>,
         stack: Arc<dyn lptr_transport::stack::NetworkStack>,
@@ -1650,17 +1669,36 @@ impl Daemon {
         let sem = Arc::clone(&self.overlay_semaphore);
         let overlay_profile_id = profile_id;
         let handle = tokio::spawn(async move {
+            let mut retry = OVERLAY_LISTEN_RETRY_FIRST;
             loop {
                 let accepted = match stack.listen(port).await {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        retry = OVERLAY_LISTEN_RETRY_FIRST;
+                        c
+                    }
                     Err(e) => {
-                        // A failed listen ends the loop. The close of
-                        // the stack takes its listener, and every
-                        // later listen of that stack then fails. The
-                        // loop therefore ends at the close of the
+                        // The close of the stack takes its listener,
+                        // and every later listen of that stack fails.
+                        // The loop therefore ends at the close of the
                         // node, and it leaves no listener behind.
-                        tracing::warn!("overlay accept error: {e}");
-                        break;
+                        if stack.is_closed() {
+                            tracing::debug!(
+                                "overlay accept loop of profile {overlay_profile_id} ended: {e}"
+                            );
+                            break;
+                        }
+                        // An open stack can listen again. The overlay
+                        // of Tailscale retires a listener at a record
+                        // of another shape. The next listen then builds
+                        // a new one.
+                        tracing::warn!(
+                            "overlay accept error on profile {overlay_profile_id}: {e}; \
+                             the next listen follows in {} s",
+                            retry.as_secs()
+                        );
+                        tokio::time::sleep(retry).await;
+                        retry = (retry * 2).min(OVERLAY_LISTEN_RETRY_MAX);
+                        continue;
                     }
                 };
                 // Acquire an owned pre-handshake permit that moves into

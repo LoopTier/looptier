@@ -633,6 +633,15 @@ impl NetworkStack for EasytierNode {
         collect_info_sync(&self.inst_name)
     }
 
+    /// Report whether the close of the node started.
+    ///
+    /// The close sets the mark before it closes the data-plane session.
+    /// An accept that the close ended therefore always finds the mark.
+    fn is_closed(&self) -> bool {
+        self.close_started
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn dial(&self, addr: &str, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
         let addr = addr.to_string();
         let session = Arc::clone(&self.session);

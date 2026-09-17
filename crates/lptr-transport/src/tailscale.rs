@@ -2412,14 +2412,74 @@ pub struct TailscaleNode {
 /// an accept loop can stand between those two steps. The closed state
 /// makes that call fail, so it builds no listener that the close
 /// already passed.
+///
+/// A failed accept moves the state from [`ListenerState::Open`] back
+/// to [`ListenerState::None`]. The overlay retires a listener at a
+/// record of another shape, and such a listener takes no connection
+/// again. The next listen then builds a new listener. The closed state
+/// stays final: no listen leaves it.
 enum ListenerState {
-    /// The node made no listener yet.
+    /// The node holds no listener. The next listen builds one.
     None,
-    /// The node holds the listener of this descriptor.
-    Open(TailscaleListener),
+    /// The node holds one listener.
+    Open {
+        /// The descriptor of this side.
+        fd: TailscaleListener,
+        /// The number of the listen that built the listener.
+        ///
+        /// A failed accept frees the descriptor, and a later listener
+        /// can take the same number. The generation tells the two
+        /// listeners apart.
+        generation: u64,
+    },
     /// The close of the node took the listener. The node takes no new
     /// connection.
     Closed,
+}
+
+/// The source of the listener generations of the process.
+static LISTENER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Drop the listener of a failed accept from the cache of a node.
+///
+/// The function moves the state to [`ListenerState::None`] under the
+/// lock. It does so only while the cache still holds the same listener.
+/// The listener then belongs to this call alone. The close of the node
+/// finds no listener, and a later listen builds a new one. The function
+/// retires the listener in the overlay, and it closes the descriptor
+/// of this side last.
+///
+/// A closed cache stays closed. The close of the node owns its
+/// listener, and this function leaves it.
+fn drop_failed_listener(cache: &Mutex<ListenerState>, fd: TailscaleListener, generation: u64) {
+    // A poisoned lock names a panic of another thread inside one of
+    // these short sections. The state still holds, so the step takes
+    // it whatever the lock reports.
+    let taken = {
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match *guard {
+            ListenerState::Open {
+                fd: held,
+                generation: held_generation,
+            } if held == fd && held_generation == generation => {
+                *guard = ListenerState::None;
+                true
+            }
+            _ => false,
+        }
+    };
+    if taken {
+        // SAFETY: the descriptor comes from the tracked listen of the
+        // overlay. The overlay reports EBADF for a listener that it
+        // already retired.
+        unsafe { tailscale_listener_close_tracked(fd) };
+        // SAFETY: this side owns the descriptor, and the cache no
+        // longer names it. The retirement above returned, so no call
+        // of the Go side reads this number.
+        unsafe { libc::close(fd) };
+    }
 }
 
 /// The knob that makes each listen build a listener record of a test.
@@ -2996,7 +3056,7 @@ impl TailscaleNode {
     pub fn listener_fd(&self) -> Option<c_int> {
         let guard = self.persistent_listener.lock().ok()?;
         match *guard {
-            ListenerState::Open(l) => Some(l),
+            ListenerState::Open { fd, .. } => Some(fd),
             _ => None,
         }
     }
@@ -3055,6 +3115,16 @@ impl NetworkStack for TailscaleNode {
 
     fn status_detail(&self) -> Option<serde_json::Value> {
         self.status_json()
+    }
+
+    /// Report whether the close of the node started.
+    ///
+    /// The close sets the mark before it moves the listener cache to
+    /// its closed state. An accept that the close ended therefore
+    /// always finds the mark.
+    fn is_closed(&self) -> bool {
+        self.close_started
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn dial(&self, addr: &str, port: u16) -> crate::stack::BoxFut<'_, crate::stack::ConnResult> {
@@ -3154,8 +3224,8 @@ impl NetworkStack for TailscaleNode {
                     context: "listener lock".into(),
                     source: std::io::Error::other("poisoned"),
                 })?;
-                let listener = match *guard {
-                    ListenerState::Open(l) => l,
+                let (listener, generation) = match *guard {
+                    ListenerState::Open { fd, generation } => (fd, generation),
                     ListenerState::Closed => {
                         // The close of the node took the listener. A
                         // record from this call would have no owner:
@@ -3176,8 +3246,9 @@ impl NetworkStack for TailscaleNode {
                                 source: std::io::Error::other(errmsg(sd)),
                             });
                         }
-                        *guard = ListenerState::Open(l);
-                        l
+                        let generation = LISTENER_GENERATION.fetch_add(1, Ordering::Relaxed);
+                        *guard = ListenerState::Open { fd: l, generation };
+                        (l, generation)
                     }
                 };
                 drop(guard);
@@ -3191,9 +3262,16 @@ impl NetworkStack for TailscaleNode {
                 // only.
                 let rc = unsafe { tailscale_accept_tracked(listener, &mut conn) };
                 if rc != 0 {
+                    let detail = errmsg(sd);
+                    // The overlay retires a listener at a record of
+                    // another shape. That listener takes no connection
+                    // again, so the cache lets it go. The next listen
+                    // then builds a new listener. A closed cache keeps
+                    // its state, and no listener follows.
+                    drop_failed_listener(&listener_cache, listener, generation);
                     return Err(TransportError::Io {
                         context: "accept".into(),
-                        source: std::io::Error::other(errmsg(sd)),
+                        source: std::io::Error::other(detail),
                     });
                 }
                 // The read stands beside the accept. The overlay
@@ -3337,14 +3415,14 @@ fn close_node_handle(sd: TailscaleHandle, listener: &Mutex<ListenerState>) {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         std::mem::replace(&mut *guard, ListenerState::Closed)
     };
-    if let ListenerState::Open(l) = held {
+    if let ListenerState::Open { fd, .. } = held {
         // SAFETY: the descriptor comes from the tracked listen of the
         // overlay. The overlay reports EBADF for a listener that it
         // already retired.
-        unsafe { tailscale_listener_close_tracked(l) };
+        unsafe { tailscale_listener_close_tracked(fd) };
         // SAFETY: this side owns the descriptor, and the retirement
         // above returned. No call of the Go side reads this number.
-        unsafe { libc::close(l) };
+        unsafe { libc::close(fd) };
     }
     // The test hook of the shutdown bound. It holds this thread, so
     // the close of the node runs past the deadline of the service.

@@ -993,6 +993,119 @@ fn a_tailnet_first_close_ends_both_copies_of_a_connection() {
     close_fd(ld);
 }
 
+/// A failed accept lets the next listen build a new listener.
+///
+/// The overlay retires a listener at a record of another shape. The
+/// accept of the node then fails. The node must let the retired
+/// descriptor go: it takes no connection again. The next listen then
+/// builds a new listener, and that listener serves a connection.
+///
+/// The node of this test joins no tailnet. The knob of the crate makes
+/// each listen build a listener record of a test.
+///
+/// Falsification: keep the `Open` state at a failed accept in `listen`
+/// of `crates/lptr-transport/src/tailscale.rs`. Drop the
+/// `drop_failed_listener` call. The node then keeps the retired
+/// descriptor, and the state assertion goes RED.
+#[test]
+fn a_failed_accept_lets_the_next_listen_build_a_new_listener() {
+    use tokio::io::AsyncReadExt;
+
+    use_test_listen_records();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let node = Arc::new(TailscaleNode::new_for_test(
+        dir.path().join("retired-listen"),
+    ));
+    let baseline = tracked_listeners();
+    let runtime = test_runtime();
+
+    // The first listen builds a listener and waits in its accept.
+    let first_node = Arc::clone(&node);
+    let first = runtime.spawn(async move { first_node.listen(PORT).await.map(|_| ()) });
+    assert!(
+        wait_until(LISTEN_WAIT, || node.listener_fd().is_some()),
+        "the first listen must build a listener"
+    );
+    let retired = node
+        .listener_fd()
+        .expect("the node must hold its first listener");
+
+    // A record without rights makes the overlay retire the listener.
+    assert!(
+        send_rights_test_conn(retired, &[]),
+        "the record without rights must reach the socket of the listener"
+    );
+    let first_result = runtime
+        .block_on(async { tokio::time::timeout(ACCEPT_WAIT, first).await })
+        .expect("the first listen must return inside the bound")
+        .expect("the first listen task must not panic");
+    assert!(
+        first_result.is_err(),
+        "the accept of a retired listener must fail"
+    );
+    assert_eq!(
+        node.listener_fd(),
+        None,
+        "the failed accept must drop the retired listener from the node"
+    );
+    assert_eq!(
+        tracked_listeners(),
+        baseline,
+        "the overlay must hold no listener record after the failed accept"
+    );
+
+    // The next listen builds a new listener.
+    let second_node = Arc::clone(&node);
+    let second = runtime.spawn(async move { second_node.listen(PORT).await });
+    assert!(
+        wait_until(LISTEN_WAIT, || node.listener_fd().is_some()),
+        "the next listen must build a new listener"
+    );
+    let fresh = node
+        .listener_fd()
+        .expect("the node must hold its new listener");
+    assert_eq!(
+        tracked_listeners(),
+        baseline + 1,
+        "the overlay must hold the record of the new listener"
+    );
+
+    // The new listener serves one connection.
+    let (conn_end, far_end) = socket_pair();
+    assert!(
+        send_test_conn(fresh, conn_end),
+        "the connection must reach the new listener"
+    );
+    let accepted = runtime
+        .block_on(async { tokio::time::timeout(ACCEPT_WAIT, second).await })
+        .expect("the next listen must return inside the bound")
+        .expect("the next listen task must not panic")
+        .expect("the new listener must give one connection");
+    write_mark(far_end);
+    let got = runtime.block_on(async {
+        let mut conn = accepted.conn;
+        let mut buf = vec![0u8; MARK.len()];
+        tokio::time::timeout(READ_WAIT, conn.read_exact(&mut buf))
+            .await
+            .expect("the mark must arrive inside the bound")
+            .expect("the connection must read the mark");
+        buf
+    });
+    assert_eq!(
+        got, MARK,
+        "the connection of the new listener must carry the bytes of the far end"
+    );
+
+    runtime.block_on(async { node.close().await });
+    let records = tracked_listeners();
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    close_fd(far_end);
+    assert_eq!(
+        records, baseline,
+        "the close of the node must retire the new listener"
+    );
+}
+
 /// A listen after the close of the node builds no listener.
 ///
 /// The close moves the listener cache to its closed state. A listen
