@@ -1160,6 +1160,167 @@ fn a_failed_accept_lets_the_next_listen_build_a_new_listener() {
     );
 }
 
+/// Hold every free descriptor number below `number`.
+///
+/// Each file takes the lowest free number. The function keeps each file
+/// below `number`, and it closes the file that takes `number`. The next
+/// descriptor of the process then takes `number`. The caller drops the
+/// files after that step.
+fn hold_numbers_below(number: i32) -> Vec<std::fs::File> {
+    use std::os::fd::AsRawFd;
+
+    let mut held = Vec::new();
+    loop {
+        let file = std::fs::File::open("/dev/null").expect("the null device must open");
+        let fd = file.as_raw_fd();
+        if fd == number {
+            drop(file);
+            return held;
+        }
+        assert!(
+            fd < number,
+            "the number {number} must be free, but a new file took {fd}"
+        );
+        held.push(file);
+    }
+}
+
+/// A stale failed accept leaves a new listener at the same number.
+///
+/// Two listen calls of one node share its listener. The stale call
+/// stops in the hold of its accept. The other call receives a record
+/// without rights, so the overlay retires the listener. That failed
+/// accept drops the listener from the node, and it frees the number. A
+/// third listen then builds a new listener at that number.
+///
+/// The stale accept then goes on, and it fails on the retired socket.
+/// Its cleanup names the old listener: the same number with an older
+/// generation. The cleanup must leave the new listener in the node and
+/// in the overlay. The new listener must still serve a connection.
+///
+/// Falsification: match the listener by its descriptor alone in
+/// `drop_failed_listener` of `crates/lptr-transport/src/tailscale.rs`.
+/// Drop the generation clause. The stale cleanup then retires the new
+/// listener, and the state assertion goes RED.
+#[test]
+fn a_stale_failed_accept_leaves_a_new_listener_at_the_same_number() {
+    use tokio::io::AsyncReadExt;
+
+    use_test_listen_records();
+    let dir = tempfile::TempDir::new().expect("the temporary directory must open");
+    let node = Arc::new(TailscaleNode::new_for_test(dir.path().join("stale-accept")));
+    let baseline = tracked_listeners();
+    let runtime = test_runtime();
+
+    // The stale call builds the listener, and it stops in the window of
+    // its accept.
+    arm_accept_hold();
+    let stale_node = Arc::clone(&node);
+    let stale = runtime.spawn(async move { stale_node.listen(PORT).await.map(|_| ()) });
+    assert!(
+        wait_for_held_accept(HOLD_WAIT),
+        "the stale accept must reach the window of the hold"
+    );
+    let number = node
+        .listener_fd()
+        .expect("the node must hold its first listener");
+
+    // The other call shares the listener. A record without rights makes
+    // the overlay retire it.
+    let failing_node = Arc::clone(&node);
+    let failing = runtime.spawn(async move { failing_node.listen(PORT).await.map(|_| ()) });
+    assert!(
+        send_rights_test_conn(number, &[]),
+        "the record without rights must reach the socket of the listener"
+    );
+    let failing_result = runtime
+        .block_on(async { tokio::time::timeout(ACCEPT_WAIT, failing).await })
+        .expect("the failing listen must return inside the bound")
+        .expect("the failing listen task must not panic");
+    assert!(
+        failing_result.is_err(),
+        "the accept of the record without rights must fail"
+    );
+    assert_eq!(
+        node.listener_fd(),
+        None,
+        "the failed accept must drop the retired listener from the node"
+    );
+
+    // Every lower free number is held, so the new listener takes the
+    // number of the old one.
+    let held = hold_numbers_below(number);
+    let live_node = Arc::clone(&node);
+    let live = runtime.spawn(async move { live_node.listen(PORT).await });
+    assert!(
+        wait_until(LISTEN_WAIT, || node.listener_fd().is_some()),
+        "the next listen must build a new listener"
+    );
+    drop(held);
+    assert_eq!(
+        node.listener_fd(),
+        Some(number),
+        "the new listener must take the number of the old listener"
+    );
+
+    // The stale accept goes on. It fails on the retired socket, and its
+    // cleanup names the old listener.
+    release_held_accept();
+    let stale_result = runtime
+        .block_on(async { tokio::time::timeout(ACCEPT_WAIT, stale).await })
+        .expect("the stale listen must return inside the bound")
+        .expect("the stale listen task must not panic");
+    assert!(
+        stale_result.is_err(),
+        "the stale accept must fail on the retired listener"
+    );
+    assert_eq!(
+        node.listener_fd(),
+        Some(number),
+        "the stale failed accept must leave the new listener in the node"
+    );
+    assert_eq!(
+        tracked_listeners(),
+        baseline + 1,
+        "the stale failed accept must leave the record of the new listener"
+    );
+
+    // The new listener still serves one connection.
+    let (conn_end, far_end) = socket_pair();
+    assert!(
+        send_test_conn(number, conn_end),
+        "the connection must reach the new listener"
+    );
+    let accepted = runtime
+        .block_on(async { tokio::time::timeout(ACCEPT_WAIT, live).await })
+        .expect("the live listen must return inside the bound")
+        .expect("the live listen task must not panic")
+        .expect("the new listener must give one connection");
+    write_mark(far_end);
+    let got = runtime.block_on(async {
+        let mut conn = accepted.conn;
+        let mut buf = vec![0u8; MARK.len()];
+        tokio::time::timeout(READ_WAIT, conn.read_exact(&mut buf))
+            .await
+            .expect("the mark must arrive inside the bound")
+            .expect("the connection must read the mark");
+        buf
+    });
+    assert_eq!(
+        got, MARK,
+        "the connection of the new listener must carry the bytes of the far end"
+    );
+
+    runtime.block_on(async { node.close().await });
+    let records = tracked_listeners();
+    runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    close_fd(far_end);
+    assert_eq!(
+        records, baseline,
+        "the close of the node must retire the new listener"
+    );
+}
+
 /// A listen after the close of the node builds no listener.
 ///
 /// The close moves the listener cache to its closed state. A listen
