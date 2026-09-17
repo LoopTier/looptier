@@ -47,6 +47,9 @@ enum Relation {
     ControlLink,
     /// The peer controls the Target. The peer holds a grant.
     Grant,
+    /// Both directions. The peer holds a grant, and the Target controls
+    /// the peer.
+    Both,
 }
 
 /// A provider that serves one capability and does no work.
@@ -222,6 +225,14 @@ impl Fixture {
                     capabilities: Vec::new(),
                 }),
                 None,
+            ),
+            Relation::Both => (
+                Some(ControlGrant {
+                    controller_id: peer.device_id(),
+                    granted_at: 1000,
+                    capabilities: Vec::new(),
+                }),
+                Some(ControlLink { since: 1000 }),
             ),
         };
         seed_trust(
@@ -935,4 +946,145 @@ async fn session_without_a_gate_closes_every_stream() {
         "a session without a gate answers nothing: {answer:?}"
     );
     assert!(answer.closed, "the stream must close");
+}
+
+/// Revoke the grant of the peer through the router of the Target.
+///
+/// The call returns the result of the command.
+async fn revoke(fixture: &Fixture) -> lptr_ipc::GrantRevokeResult {
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: fixture.peer.device_id().full(),
+    })
+    .expect("the params must encode");
+    let reply =
+        lptr_daemon::router::route(&fixture.daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await;
+    match reply {
+        lptr_ipc::ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => lptr_ipc::decode_body(&body).expect("the result must decode"),
+        other => panic!("grant revoke must answer with a result: {other:?}"),
+    }
+}
+
+/// A revoked Point that opens a terminal stream gets `no_grant`.
+///
+/// The peer holds a grant, and the Target also controls the peer. The
+/// first terminal stream passes the gate. `grant revoke` then closes
+/// the Session within five seconds and counts it. The record keeps its
+/// control-link marker, so the next linked dial passes the handshake.
+/// Its terminal stream meets the refusal, and no work starts.
+///
+/// Falsification: keep the grant in `revoke_grant_by_prefix` of
+/// `lptr-daemon/src/session_lifecycle.rs`. The second stream then passes
+/// the gate and the case goes RED.
+#[tokio::test]
+async fn revoked_point_terminal_stream_gets_no_grant() {
+    let fixture = Fixture::start(Relation::Both);
+    fixture
+        .daemon
+        .providers()
+        .lock()
+        .expect("the registry lock must hold")
+        .register(Arc::new(StubProvider(Capability::Terminal)));
+
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("terminal").await;
+    assert!(
+        controller.answer(stream_id).await.admits(),
+        "a granted peer passes the gate before the revoke"
+    );
+
+    let started = std::time::Instant::now();
+    let revoked = revoke(&fixture).await;
+    assert_eq!(revoked.sessions_closed, 1, "the open Session must close");
+    assert_eq!(
+        revoked.processes_ended, 0,
+        "the process hook ends no process"
+    );
+    let closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
+        .await
+        .expect("the Session must end inside the deadline");
+    assert!(
+        closed.is_err(),
+        "the Target must close the connection of the revoked Session"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the revoke must close the Session within five seconds"
+    );
+
+    let record = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold")
+        .get(&fixture.peer.device_id())
+        .cloned()
+        .expect("the record must stay with its control-link marker");
+    assert!(record.control_grant.is_none(), "the grant must go");
+    assert!(
+        record.control_link.is_some(),
+        "the control-link marker must stay"
+    );
+
+    let mut controller = fixture.linked_controller().await;
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "the revoked peer must meet the grant refusal: {answer:?}"
+    );
+    assert!(answer.closed, "the Target must close the refused stream");
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the refused stream starts no work"
+    );
+}
+
+/// A revoked Point without a link is refused at the handshake.
+///
+/// The peer holds a grant and nothing else. `grant revoke` removes the
+/// grant, and the record goes with its last marker. The next linked
+/// dial of the peer then meets an unknown key, and the listener refuses
+/// it before any stream.
+///
+/// Falsification: keep a record without a marker in
+/// `TrustStore::insert` of `lptr-trust/src/store.rs`. The listener then
+/// admits the dial and the case goes RED.
+#[tokio::test]
+async fn revoked_point_without_a_link_is_refused_at_the_handshake() {
+    let fixture = Fixture::start(Relation::Grant);
+
+    let revoked = revoke(&fixture).await;
+    assert_eq!(revoked.sessions_closed, 0, "no Session was open");
+    assert!(
+        fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .get(&fixture.peer.device_id())
+            .is_none(),
+        "the record must go with its last marker"
+    );
+
+    let (client_io, server_io) = duplex(DUPLEX_SIZE);
+    let configs = fixture.configs();
+    let config = lptr_secure::client_config(
+        fixture.peer.signer(),
+        lptr_secure::ClientPolicy::Target(fixture.daemon.identity().device_id().clone()),
+    )
+    .expect("the dialer configuration must build");
+    let (local, _remote) = tokio::join!(
+        lptr_secure::accept(server_io, &configs),
+        lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+    );
+    assert!(
+        local.is_err(),
+        "the listener must refuse the linked dial of the revoked peer"
+    );
 }
