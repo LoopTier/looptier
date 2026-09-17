@@ -838,7 +838,18 @@ impl Daemon {
         Ok(request)
     }
 
-    /// Remove one linked peer and retire its captured managed Session.
+    /// Remove one linked peer and close every connection with it.
+    ///
+    /// The call takes the link manager before the trust store, like a
+    /// grant revocation. The same locks capture every connection of the
+    /// peer: each linked Session, each waiting candidate, and each
+    /// link-only flow. The call removes the record first. It then cancels
+    /// the connections and the link request of the peer before it
+    /// releases either lock. A link flow of the peer therefore writes no
+    /// marker after the removal.
+    ///
+    /// The call does not wait for the ends of the connections. It then
+    /// retires the captured Session row through its admission slot.
     ///
     /// Trust removal finishes before this method waits for per-peer admission state.
     /// A later Session with another identifier remains active.
@@ -847,6 +858,10 @@ impl Daemon {
         prefix: &str,
     ) -> Result<bool, PeerRemovalError> {
         let captured = {
+            let mut manager = self
+                .link_manager
+                .lock()
+                .map_err(|_| PeerRemovalError::LockPoisoned)?;
             let mut trust = self
                 .trust_store
                 .lock()
@@ -855,10 +870,12 @@ impl Daemon {
             let Ok(index) = DeviceId::resolve_prefix(prefix, &known) else {
                 return Ok(false);
             };
+            let connections = self.capture_connections(&known[index])?;
             let captured = self.capture_session(&known[index])?;
             if trust.remove(&captured.peer)?.is_none() {
                 return Ok(false);
             }
+            cancel_captured(&mut manager, &captured.peer, &connections);
             captured
         };
 

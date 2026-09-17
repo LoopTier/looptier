@@ -5992,18 +5992,20 @@ async fn handover_cancels_candidate_after_peer_removal() {
     })
     .await
     .expect("trust removal must precede the busy owner wait");
-    assert!(
-        !removal.is_finished(),
-        "the remove command must wait for the affected peer owner"
-    );
-    // A link with the same key again must not authorize the already waiting candidate.
-    seed_trust(h.daemon.trust_store(), h.peer.record("linked again"));
-    hold.release();
+    // The removal cancels the candidate. The candidate ends while the old
+    // task still waits at its completion hold.
     let result = tokio::time::timeout(Duration::from_secs(2), admission)
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(result, Err(AdmissionError::TrustChanged)));
+    assert!(
+        !old.request.task_is_finished(),
+        "the removal must end the candidate before the old task ends"
+    );
+    // A link with the same key again must not authorize the cancelled candidate.
+    seed_trust(h.daemon.trust_store(), h.peer.record("linked again"));
+    hold.release();
     let response = tokio::time::timeout(Duration::from_secs(2), removal)
         .await
         .unwrap()
@@ -6012,6 +6014,7 @@ async fn handover_cancels_candidate_after_peer_removal() {
         response,
         lptr_ipc::ServerMsg::Final { ok: true, .. }
     ));
+    wait_task(&old.request).await;
     assert!(old.request.task_is_finished());
     assert!(old.state.dropped.load(Ordering::SeqCst));
     assert!(candidate_state.dropped.load(Ordering::SeqCst));

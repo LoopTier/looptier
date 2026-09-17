@@ -1002,11 +1002,18 @@ async fn revoke(fixture: &Fixture) -> lptr_ipc::GrantRevokeResult {
 ///
 /// The call returns the reply of the command.
 async fn revoke_reply(daemon: Arc<Daemon>, point: DeviceId) -> lptr_ipc::ServerMsg {
+    point_reply(daemon, lptr_ipc::CMD_GRANT_REVOKE, point).await
+}
+
+/// Send one command about one Point to the router of a Service.
+///
+/// The call returns the reply of the command.
+async fn point_reply(daemon: Arc<Daemon>, command: &str, point: DeviceId) -> lptr_ipc::ServerMsg {
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
         point: point.full(),
     })
     .expect("the params must encode");
-    lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    lptr_daemon::router::route(&daemon, command, &params).await
 }
 
 /// Start `grant revoke` for the peer on a task of its own.
@@ -1856,4 +1863,187 @@ async fn a_revoke_that_removes_no_grant_closes_no_connection() {
     );
     flow.abort();
     drop(offer);
+}
+
+/// Start `point remove` for the peer on a task of its own.
+fn start_point_remove(fixture: &Fixture) -> JoinHandle<lptr_ipc::ServerMsg> {
+    let daemon = Arc::clone(&fixture.daemon);
+    let point = fixture.peer.device_id();
+    tokio::spawn(async move { point_reply(daemon, lptr_ipc::CMD_POINT_REMOVE, point).await })
+}
+
+/// `point remove` ends a candidate that waits behind a held admission
+/// slot.
+///
+/// Each Point controls the other one, and one linked Session is open.
+/// The test holds the admission slot of the peer. A second linked
+/// candidate of the peer waits for that slot. `point remove` then
+/// removes the record.
+///
+/// The candidate must end while the test still holds the slot. Its
+/// connection and the Session close, and no record of the peer stays.
+/// The command succeeds after the release of the slot.
+///
+/// Falsification: capture only the Session row in
+/// `remove_peer_by_prefix` of `lptr-daemon/src/session_lifecycle.rs`.
+/// The candidate then waits for the slot, and the case goes RED.
+#[tokio::test]
+async fn point_remove_ends_a_candidate_behind_a_held_admission_slot() {
+    let fixture = Fixture::start(Relation::Both);
+    let peer = fixture.peer.device_id();
+    let (mut controller, request) = fixture.linked_session().await;
+    let slot = fixture
+        .daemon
+        .hold_admission_for_test(peer.clone())
+        .await
+        .expect("the admission slot must lock");
+    let references = |daemon: &Daemon| {
+        daemon
+            .admission_slot_reference_count_for_test(&peer)
+            .ok()
+            .flatten()
+    };
+    let held = references(&fixture.daemon).expect("the held slot must exist");
+    let (stream, outcome, mut waiting_peer) =
+        fixture.handshake(lptr_secure::DialKind::Linked).await;
+    let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+    let daemon = Arc::clone(&fixture.daemon);
+    let candidate = tokio::spawn(async move {
+        daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .map(|admitted| admitted.id())
+    });
+    assert!(
+        wait_until(STATE_WAIT, || references(&fixture.daemon) == Some(held + 1)).await,
+        "the candidate must wait for the held slot"
+    );
+
+    let removal = start_point_remove(&fixture);
+    let candidate_ended = wait_until(STATE_WAIT, || candidate.is_finished()).await;
+    let record_gone = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold")
+        .get(&peer)
+        .is_none();
+    drop(slot);
+    let reply = tokio::time::timeout(ANSWER_DEADLINE, removal)
+        .await
+        .expect("the remove must end after the release of the slot")
+        .expect("the remove task must not panic");
+    let admitted = candidate.await.expect("the candidate task must not panic");
+    let candidate_closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut waiting_peer))
+        .await
+        .expect("the candidate must end inside the deadline");
+    let session_closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
+        .await
+        .expect("the Session must end inside the deadline");
+
+    assert!(
+        candidate_ended,
+        "the remove must end the candidate while the slot is held"
+    );
+    assert!(
+        matches!(admitted, Err(AdmissionError::TrustChanged)),
+        "the remove must refuse the waiting candidate: {admitted:?}"
+    );
+    assert!(record_gone, "the remove must drop the record at once");
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the remove must succeed: {reply:?}"
+    );
+    assert!(
+        candidate_closed.is_err(),
+        "the Target must close the connection of the waiting candidate"
+    );
+    assert!(
+        session_closed.is_err(),
+        "the Target must close the connection of the Session"
+    );
+    assert!(request.is_closed(), "the request of the Session must close");
+}
+
+/// `point remove` ends an active link-only Session of the Point.
+///
+/// The peer holds a grant and nothing else. It offers control of itself
+/// on a link-only connection, and the request waits in its pending
+/// window. `point remove` removes the record. It must also end the
+/// link-only Session. A flow that runs on could write a marker again.
+///
+/// The flow ends with the closed state. An allow of the old request
+/// finds no flow, and the offer of the peer links nothing. No request,
+/// no record, and no marker of the peer stay.
+///
+/// Falsification: capture only the Session row in
+/// `remove_peer_by_prefix` of `lptr-daemon/src/session_lifecycle.rs`.
+/// The flow then waits on, and the case goes RED.
+#[tokio::test]
+async fn point_remove_ends_an_active_link_only_session() {
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let (flow, offer) = fixture.start_flow(LinkKind::Grant).await;
+    let request_id = fixture
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the link manager lock must hold")
+        .inbound_requests()
+        .first()
+        .map(|request| request.id_hex())
+        .expect("the request of the peer must wait");
+
+    let reply = point_reply(
+        Arc::clone(&fixture.daemon),
+        lptr_ipc::CMD_POINT_REMOVE,
+        peer.clone(),
+    )
+    .await;
+    let end = tokio::time::timeout(ANSWER_DEADLINE, flow)
+        .await
+        .ok()
+        .map(|joined| joined.expect("the flow task must not panic"));
+    let allow = fixture
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .map(|_| ());
+    let linked = tokio::time::timeout(ANSWER_DEADLINE, offer.task)
+        .await
+        .ok()
+        .map(|joined| joined.expect("the offer task must not panic"));
+    let record = fixture
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold")
+        .get(&peer)
+        .cloned();
+
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the remove must succeed: {reply:?}"
+    );
+    assert!(
+        matches!(end, Some(LinkOnlyEnd::Closed)),
+        "the remove must close the link-only flow: {end:?}"
+    );
+    assert!(
+        allow.is_err(),
+        "an allow of the old request must find no flow"
+    );
+    assert!(
+        !matches!(linked, Some(Ok(true))),
+        "the closed flow must link nothing: {linked:?}"
+    );
+    assert_eq!(
+        pending_requests(&fixture.daemon),
+        0,
+        "the closed flow must leave no request in the link manager"
+    );
+    assert!(
+        record.is_none(),
+        "no record or marker of the peer may stay: {record:?}"
+    );
 }
