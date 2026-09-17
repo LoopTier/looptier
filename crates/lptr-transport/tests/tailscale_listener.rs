@@ -513,7 +513,7 @@ const CUT_RIGHTS: usize = 3;
 /// On darwin the third far end then reads no end of file, and the case
 /// goes RED.
 #[test]
-fn a_cut_control_part_retires_the_listener() {
+fn a_three_descriptor_record_closes_every_one() {
     let ld = open_probe_listener().expect("the probe listener must open");
     let pairs: Vec<(i32, i32)> = (0..CUT_RIGHTS).map(|_| socket_pair()).collect();
     let sent: Vec<i32> = pairs.iter().map(|&(end, _)| end).collect();
