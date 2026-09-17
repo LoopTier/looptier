@@ -457,7 +457,7 @@ fn close_fd(fd: i32) {
 /// `accepted_peer_address` call of `listen` in `src/tailscale.rs`. The
 /// accept then names no address, and the address assertion fails.
 #[test]
-fn a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
+fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let listen_node = std::sync::Arc::new(
