@@ -1,0 +1,593 @@
+//! The table of the running processes of the Service.
+//!
+//! The Target registers one entry before it spawns a process. The entry
+//! carries the state of that process and the signal that ends it. The
+//! entry leaves the table after the exit status is known.
+//!
+//! One Controller can ask for many processes. The table therefore
+//! carries a bound for the Service and a bound for one Controller.
+
+use lptr_identity::DeviceId;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::Notify;
+
+/// The largest number of processes of the Service.
+///
+/// The value matches the stream cap of one Session, so one Controller
+/// with every stream open still meets a bound here.
+pub const MAX_PROCESSES: usize = 256;
+
+/// The largest number of processes of one Controller.
+pub const MAX_PROCESSES_PER_CONTROLLER: usize = 64;
+
+/// The length of a registry ID in characters.
+///
+/// The ID carries four random bytes as lowercase hex, the form of the
+/// link request ID.
+pub const PROCESS_ID_LEN: usize = 8;
+
+/// How many times the registry tries a new ID.
+///
+/// Two entries never share an ID. A collision is improbable, and the
+/// retry covers it.
+const ID_ATTEMPTS: usize = 8;
+
+/// What one registered process serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProcessKind {
+    /// One command of the terminal capability.
+    Terminal,
+}
+
+impl ProcessKind {
+    /// The stable word of this kind.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcessKind::Terminal => "terminal",
+        }
+    }
+}
+
+/// Where one registered process stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessState {
+    /// The entry exists and the spawn did not run yet.
+    Starting,
+    /// The process runs. The entry carries its process ID.
+    Running,
+    /// The end of the process runs.
+    Ending,
+}
+
+impl ProcessState {
+    /// The stable word of this state.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProcessState::Starting => "starting",
+            ProcessState::Running => "running",
+            ProcessState::Ending => "ending",
+        }
+    }
+}
+
+/// The signal that ends one process.
+///
+/// The owner of the process waits on this signal. The Service raises it
+/// at a revoke, at the end of a Session, at a stop of the Controller,
+/// and at its own stop. The signal rises once and stays up.
+#[derive(Debug, Default)]
+pub struct EndSignal {
+    /// Whether the end was asked for.
+    asked: AtomicBool,
+    /// The wake-up of the waiting owner.
+    notify: Notify,
+}
+
+impl EndSignal {
+    /// Ask for the end of the process.
+    ///
+    /// The call returns true when it raised the signal, and false when
+    /// the signal already stood. The call never blocks.
+    pub fn ask(&self) -> bool {
+        let first = !self.asked.swap(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        first
+    }
+
+    /// Whether the end was asked for.
+    pub fn asked(&self) -> bool {
+        self.asked.load(Ordering::SeqCst)
+    }
+
+    /// Wait until the end is asked for.
+    ///
+    /// The call registers the wake-up before it reads the flag, so a
+    /// signal that rises in between still reaches the waiter.
+    pub async fn wait(&self) {
+        loop {
+            let waiting = self.notify.notified();
+            if self.asked() {
+                return;
+            }
+            waiting.await;
+        }
+    }
+}
+
+/// One registered process.
+#[derive(Debug, Clone)]
+pub struct ProcessEntry {
+    /// The registry ID (8 hex characters).
+    pub id: String,
+    /// What the process serves.
+    pub kind: ProcessKind,
+    /// The Controller that asked for the process.
+    pub controller: DeviceId,
+    /// The start time in unix seconds.
+    pub started_at: u64,
+    /// The working directory of the process.
+    pub cwd: PathBuf,
+    /// The command text. No log line ever carries it.
+    pub command: String,
+    /// Where the process stands.
+    pub state: ProcessState,
+    /// The process ID, after the spawn.
+    pub pid: Option<u32>,
+    /// The process group ID, after the spawn.
+    pub pgid: Option<i32>,
+    /// The signal that ends the process.
+    pub end: Arc<EndSignal>,
+}
+
+/// Why the registry refused a new entry.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProcessError {
+    /// The Service runs the largest number of processes.
+    #[error("the service runs {MAX_PROCESSES} processes")]
+    ServiceFull,
+
+    /// The Controller runs the largest number of processes.
+    #[error("the controller runs {MAX_PROCESSES_PER_CONTROLLER} processes")]
+    ControllerFull,
+
+    /// The registry found no free identifier.
+    #[error("the registry found no free identifier")]
+    NoFreeId,
+
+    /// The random source of the identifier failed.
+    #[error("the random source failed: {detail}")]
+    NoRandom {
+        /// What the random source reported.
+        detail: String,
+    },
+}
+
+/// The table of the running processes of the Service.
+///
+/// The table holds plain data behind one lock. Every call takes the
+/// lock, changes one entry, and releases it. No call awaits while it
+/// holds the lock.
+#[derive(Debug, Default)]
+pub struct ProcessRegistry {
+    /// The entries, keyed by the registry ID.
+    entries: Mutex<HashMap<String, ProcessEntry>>,
+}
+
+impl ProcessRegistry {
+    /// Build an empty registry.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take the table.
+    ///
+    /// A poisoned lock means a panic while a call held it. The table
+    /// holds plain data, and every call writes one entry. The recovery
+    /// therefore keeps the registry usable, so no process stays without
+    /// an entry.
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, ProcessEntry>> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Register one process before its spawn.
+    ///
+    /// The entry starts in [`ProcessState::Starting`] with no process
+    /// ID. The call returns the registry ID. A Service or a Controller
+    /// at its bound gets an error, and the caller spawns nothing.
+    pub fn register(
+        &self,
+        kind: ProcessKind,
+        controller: &DeviceId,
+        cwd: PathBuf,
+        command: String,
+        started_at: u64,
+    ) -> Result<ProcessEntry, ProcessError> {
+        let mut table = self.table();
+        if table.len() >= MAX_PROCESSES {
+            return Err(ProcessError::ServiceFull);
+        }
+        let for_controller = table
+            .values()
+            .filter(|entry| &entry.controller == controller)
+            .count();
+        if for_controller >= MAX_PROCESSES_PER_CONTROLLER {
+            return Err(ProcessError::ControllerFull);
+        }
+        let id = free_id(&table)?;
+        let entry = ProcessEntry {
+            id: id.clone(),
+            kind,
+            controller: controller.clone(),
+            started_at,
+            cwd,
+            command,
+            state: ProcessState::Starting,
+            pid: None,
+            pgid: None,
+            end: Arc::new(EndSignal::default()),
+        };
+        table.insert(id, entry.clone());
+        Ok(entry)
+    }
+
+    /// Record the spawn of one process.
+    ///
+    /// The entry moves to [`ProcessState::Running`] and keeps the
+    /// process ID and the process group ID. The call returns false when
+    /// the entry is gone.
+    pub fn mark_running(&self, id: &str, pid: u32, pgid: i32) -> bool {
+        let mut table = self.table();
+        match table.get_mut(id) {
+            Some(entry) => {
+                entry.state = ProcessState::Running;
+                entry.pid = Some(pid);
+                entry.pgid = Some(pgid);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Record the start of the end of one process.
+    ///
+    /// The entry moves to [`ProcessState::Ending`] and its end signal
+    /// rises. The call returns false when the entry is gone.
+    pub fn finish(&self, id: &str) -> bool {
+        let mut table = self.table();
+        match table.get_mut(id) {
+            Some(entry) => {
+                entry.state = ProcessState::Ending;
+                entry.end.ask();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Drop one entry after the exit status is known.
+    ///
+    /// The call returns the entry when the table held it. The end
+    /// signal rises, so an owner that still waits wakes up.
+    pub fn remove(&self, id: &str) -> Option<ProcessEntry> {
+        let entry = self.table().remove(id);
+        if let Some(entry) = &entry {
+            entry.end.ask();
+        }
+        entry
+    }
+
+    /// Return one entry.
+    pub fn get(&self, id: &str) -> Option<ProcessEntry> {
+        self.table().get(id).cloned()
+    }
+
+    /// Return every entry.
+    pub fn list(&self) -> Vec<ProcessEntry> {
+        self.table().values().cloned().collect()
+    }
+
+    /// Return the number of processes of one Controller.
+    pub fn count_for(&self, controller: &DeviceId) -> usize {
+        self.table()
+            .values()
+            .filter(|entry| &entry.controller == controller)
+            .count()
+    }
+
+    /// Return the registry IDs of one Controller.
+    pub fn ids_for(&self, controller: &DeviceId) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .table()
+            .values()
+            .filter(|entry| &entry.controller == controller)
+            .map(|entry| entry.id.clone())
+            .collect();
+        // One order serves a log line and a test.
+        ids.sort();
+        ids
+    }
+
+    /// Ask every process of one Controller to end.
+    ///
+    /// The call raises the end signal of each entry and moves it to
+    /// [`ProcessState::Ending`]. The owner of the process ends the
+    /// process group and drops the entry. The call returns the number
+    /// of entries that it asked.
+    pub fn end_for(&self, controller: &DeviceId) -> usize {
+        let mut table = self.table();
+        let mut asked = 0;
+        for entry in table.values_mut() {
+            if &entry.controller == controller {
+                entry.state = ProcessState::Ending;
+                entry.end.ask();
+                asked += 1;
+            }
+        }
+        asked
+    }
+
+    /// Ask every process of the Service to end.
+    ///
+    /// The Service stop calls this first, so no process survives it.
+    pub fn end_all(&self) -> usize {
+        let mut table = self.table();
+        for entry in table.values_mut() {
+            entry.state = ProcessState::Ending;
+            entry.end.ask();
+        }
+        table.len()
+    }
+
+    /// Return the number of entries.
+    pub fn len(&self) -> usize {
+        self.table().len()
+    }
+
+    /// Return true when no process runs.
+    pub fn is_empty(&self) -> bool {
+        self.table().is_empty()
+    }
+}
+
+/// Build one identifier that no entry holds.
+///
+/// The identifier carries four random bytes as lowercase hex. The form
+/// is the form of the link request ID.
+fn free_id(table: &HashMap<String, ProcessEntry>) -> Result<String, ProcessError> {
+    for _ in 0..ID_ATTEMPTS {
+        let mut bytes = [0u8; PROCESS_ID_LEN / 2];
+        getrandom::fill(&mut bytes).map_err(|error| ProcessError::NoRandom {
+            detail: error.to_string(),
+        })?;
+        let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+        if !table.contains_key(&id) {
+            return Ok(id);
+        }
+    }
+    Err(ProcessError::NoFreeId)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a Device ID from a seed byte.
+    fn test_id(seed: u8) -> DeviceId {
+        DeviceId::from_spki(&[seed; 91])
+    }
+
+    /// Register one entry for a Controller.
+    fn register(registry: &ProcessRegistry, controller: &DeviceId) -> ProcessEntry {
+        registry
+            .register(
+                ProcessKind::Terminal,
+                controller,
+                PathBuf::from("/tmp"),
+                "echo hello".to_string(),
+                1_700_000_000,
+            )
+            .expect("the registration must pass")
+    }
+
+    /// The entry stands before the spawn and leaves after the status.
+    ///
+    /// The Target registers the entry first, so a revoke or a Service
+    /// stop reaches every process. The entry carries the process ID
+    /// after the spawn, and it leaves the table after the exit status.
+    ///
+    /// Falsification: let `register` keep the entry out of the table
+    /// and let `mark_running` insert it. The first two assertions then
+    /// go RED.
+    #[test]
+    fn entry_before_spawn_gone_after_status() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(7);
+
+        let entry = register(&registry, &controller);
+        assert_eq!(entry.id.len(), PROCESS_ID_LEN, "the ID carries 8 hex");
+        assert!(
+            entry.id.chars().all(|c| c.is_ascii_hexdigit()),
+            "the ID carries hex only: {}",
+            entry.id
+        );
+
+        let stored = registry
+            .get(&entry.id)
+            .expect("the entry must stand before the spawn");
+        assert_eq!(stored.state, ProcessState::Starting);
+        assert_eq!(stored.pid, None, "no process ID before the spawn");
+        assert_eq!(stored.kind, ProcessKind::Terminal);
+        assert_eq!(stored.command, "echo hello");
+        assert_eq!(registry.len(), 1);
+
+        assert!(registry.mark_running(&entry.id, 4242, -4242));
+        let running = registry.get(&entry.id).expect("the entry must stand");
+        assert_eq!(running.state, ProcessState::Running);
+        assert_eq!(running.pid, Some(4242));
+        assert_eq!(running.pgid, Some(-4242));
+
+        assert!(registry.finish(&entry.id));
+        let ending = registry.get(&entry.id).expect("the entry must stand");
+        assert_eq!(ending.state, ProcessState::Ending);
+        assert!(ending.end.asked(), "the end signal must stand");
+
+        let gone = registry.remove(&entry.id).expect("the remove must answer");
+        assert_eq!(gone.id, entry.id);
+        assert!(registry.get(&entry.id).is_none(), "the entry must leave");
+        assert!(registry.is_empty(), "the table must be empty");
+        assert!(!registry.mark_running(&entry.id, 1, -1), "no entry is left");
+        assert!(!registry.finish(&entry.id), "no entry is left");
+    }
+
+    /// The counts follow the Controller of each entry.
+    ///
+    /// Falsification: drop the controller filter in `count_for`. The
+    /// count of the second Controller then goes RED.
+    #[test]
+    fn count_for_and_ids_for() {
+        let registry = ProcessRegistry::new();
+        let first = test_id(11);
+        let second = test_id(12);
+
+        let a = register(&registry, &first);
+        let b = register(&registry, &first);
+        let c = register(&registry, &second);
+
+        assert_eq!(registry.count_for(&first), 2);
+        assert_eq!(registry.count_for(&second), 1);
+        assert_eq!(registry.count_for(&test_id(13)), 0);
+        assert_eq!(registry.len(), 3);
+
+        let mut expected = vec![a.id.clone(), b.id.clone()];
+        expected.sort();
+        assert_eq!(registry.ids_for(&first), expected);
+        assert_eq!(registry.ids_for(&second), vec![c.id.clone()]);
+        assert!(registry.ids_for(&test_id(13)).is_empty());
+
+        // Two entries never share an identifier.
+        assert_ne!(a.id, b.id);
+        assert_ne!(a.id, c.id);
+
+        registry.remove(&a.id);
+        assert_eq!(registry.count_for(&first), 1);
+    }
+
+    /// The end of one Controller leaves the other Controller alone.
+    ///
+    /// Falsification: drop the controller filter in `end_for`. The
+    /// assertion on the second Controller then goes RED.
+    #[test]
+    fn end_for_reaches_one_controller() {
+        let registry = ProcessRegistry::new();
+        let first = test_id(21);
+        let second = test_id(22);
+        let a = register(&registry, &first);
+        let b = register(&registry, &second);
+
+        assert_eq!(registry.end_for(&first), 1);
+        let asked = registry.get(&a.id).expect("the entry must stand");
+        assert!(asked.end.asked(), "the end signal of the first must stand");
+        assert_eq!(asked.state, ProcessState::Ending);
+
+        let other = registry.get(&b.id).expect("the entry must stand");
+        assert!(!other.end.asked(), "the other controller keeps its process");
+        assert_eq!(other.state, ProcessState::Starting);
+
+        assert_eq!(registry.end_all(), 2, "the stop reaches every process");
+        assert!(
+            registry
+                .get(&b.id)
+                .expect("the entry must stand")
+                .end
+                .asked(),
+            "the stop must reach the second controller"
+        );
+    }
+
+    /// The table carries a bound for the Service and for one Controller.
+    ///
+    /// A peer that opens stream after stream meets the bound, and the
+    /// table stops growing.
+    ///
+    /// Falsification: remove the `MAX_PROCESSES_PER_CONTROLLER` check
+    /// in `register`. The first match then goes RED.
+    #[test]
+    fn the_table_carries_its_bounds() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(31);
+        for _ in 0..MAX_PROCESSES_PER_CONTROLLER {
+            register(&registry, &controller);
+        }
+        match registry.register(
+            ProcessKind::Terminal,
+            &controller,
+            PathBuf::from("/tmp"),
+            "echo".to_string(),
+            1,
+        ) {
+            Err(ProcessError::ControllerFull) => {}
+            other => panic!("expected the controller bound, got {other:?}"),
+        }
+        assert_eq!(
+            registry.count_for(&controller),
+            MAX_PROCESSES_PER_CONTROLLER
+        );
+
+        // Four Controllers fill the Service.
+        let mut seed = 40u8;
+        while registry.len() < MAX_PROCESSES {
+            let next = test_id(seed);
+            seed += 1;
+            for _ in 0..MAX_PROCESSES_PER_CONTROLLER {
+                if registry.len() == MAX_PROCESSES {
+                    break;
+                }
+                register(&registry, &next);
+            }
+        }
+        match registry.register(
+            ProcessKind::Terminal,
+            &test_id(200),
+            PathBuf::from("/tmp"),
+            "echo".to_string(),
+            1,
+        ) {
+            Err(ProcessError::ServiceFull) => {}
+            other => panic!("expected the service bound, got {other:?}"),
+        }
+        assert_eq!(registry.len(), MAX_PROCESSES);
+    }
+
+    /// The owner of a process wakes up at the end signal.
+    #[tokio::test]
+    async fn the_end_signal_wakes_the_owner() {
+        let registry = Arc::new(ProcessRegistry::new());
+        let controller = test_id(41);
+        let entry = register(&registry, &controller);
+        let signal = Arc::clone(&entry.end);
+
+        let waiter = tokio::spawn(async move { signal.wait().await });
+        // The signal can rise before or after the wait starts. Both
+        // orders wake the owner.
+        assert_eq!(registry.end_for(&controller), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("the owner must wake up inside the bound")
+            .expect("the wait task must finish");
+
+        // A signal that already stands returns at once.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            registry
+                .get(&entry.id)
+                .expect("the entry must stand")
+                .end
+                .wait(),
+        )
+        .await
+        .expect("a raised signal must return at once");
+    }
+}

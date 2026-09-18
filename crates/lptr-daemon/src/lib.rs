@@ -6,10 +6,13 @@
 
 pub mod ipc_server;
 pub mod network;
+/// The registry of the processes that the Service runs for its peers.
+pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
+pub use process::{ProcessEntry, ProcessKind, ProcessRegistry, ProcessState};
 pub use session_lifecycle::{AdmissionError, SessionRequest};
 
 use lptr_identity::keystore::{
@@ -543,6 +546,8 @@ pub struct Daemon {
     dial_walk_deadline_ms: std::sync::atomic::AtomicU64,
     /// The providers of the Service, keyed by capability.
     providers: Arc<Mutex<ProviderRegistry>>,
+    /// The processes that the Service runs for its peers.
+    processes: Arc<ProcessRegistry>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The lock of one route record.
@@ -1317,6 +1322,7 @@ impl Daemon {
                 DIAL_WALK_DEADLINE.as_millis() as u64,
             ),
             providers: Arc::new(Mutex::new(ProviderRegistry::new())),
+            processes: Arc::new(ProcessRegistry::new()),
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-util"))]
@@ -1411,20 +1417,31 @@ impl Daemon {
         StreamGate::new(Arc::clone(&self.trust_store), Arc::clone(&self.providers))
     }
 
+    /// Return the shared process registry.
+    pub fn processes(&self) -> &Arc<ProcessRegistry> {
+        &self.processes
+    }
+
     /// Return the number of processes that run for a peer.
-    ///
-    /// The hook answers 0 until the process registry arrives.
     pub fn process_count(&self, peer: &DeviceId) -> usize {
-        let _ = peer;
-        0
+        self.processes.count_for(peer)
     }
 
     /// End every process that runs for a peer and return the count.
     ///
-    /// The hook answers 0 until the process registry arrives.
+    /// The call raises the end signal of each entry. The owner of the
+    /// process then ends its process group and drops the entry. A
+    /// revoke and the end of a Session both reach this call.
     pub fn end_processes(&self, peer: &DeviceId) -> usize {
-        let _ = peer;
-        0
+        let ended = self.processes.end_for(peer);
+        if ended > 0 {
+            tracing::debug!(
+                peer = %peer.short(),
+                processes = ended,
+                "the service asked the processes of the peer to end"
+            );
+        }
+        ended
     }
 
     /// Return the shared failure counter.
