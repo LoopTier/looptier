@@ -15,7 +15,7 @@ pub mod spawn;
 pub mod wire;
 
 pub use port::{ExecEvent, ExecStream, ProcessPort, ProcessRefused, StreamGone};
-pub use provider::TerminalProvider;
+pub use provider::{CODE_SPAWN_FAILED, TerminalProvider};
 pub use spawn::{ExecEnd, LoginShell, end_group, login_shell, service_uid};
 pub use wire::{
     ExecMsg, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, MAX_PATH_BYTES, MAX_WORDS, WireError,
