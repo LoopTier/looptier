@@ -1148,7 +1148,7 @@ fn cmd_grant_add(
 ) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
-    rt.block_on(async {
+    let end = rt.block_on(async {
         // On the overlay path the positional argument is the peer
         // candidate, not a Device ID prefix.
         let params = lptr_ipc::encode_body(&GrantAddParams {
@@ -1162,7 +1162,7 @@ fn cmd_grant_add(
         })
         .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
 
-        let (mut reader, mut writer) = client::open_connection(data_dir)
+        let (reader, mut writer) = client::open_connection(data_dir)
             .await
             .map_err(CliError::Client)?;
 
@@ -1170,18 +1170,33 @@ fn cmd_grant_add(
             .await
             .map_err(CliError::Client)?;
 
+        // A task of its own reads the connection. The prompt of the
+        // pick can therefore wait beside the next message of the
+        // service, and no frame goes missing.
+        let mut messages = client::spawn_server_reader(reader);
+
         // The first message arrives late. The service resolves the
         // Point, dials it, and waits for the answer of the peer. That
         // read carries a longer deadline than the later ones.
         let mut first_read = true;
+        // The message that the prompt of the pick took from the
+        // service. The loop reads it before the next one.
+        let mut held: Option<ServerMsg> = None;
         loop {
-            let msg = if first_read {
-                first_read = false;
-                client::read_first_server_msg(&mut reader).await
-            } else {
-                client::read_server_msg(&mut reader).await
-            }
-            .map_err(CliError::Client)?;
+            let msg = match held.take() {
+                Some(msg) => msg,
+                None => {
+                    let deadline = if first_read {
+                        first_read = false;
+                        client::LINK_STREAM_FIRST_READ_TIMEOUT_SECS
+                    } else {
+                        client::LINK_STREAM_READ_TIMEOUT_SECS
+                    };
+                    client::next_server_msg(&mut messages, deadline)
+                        .await
+                        .map_err(CliError::Client)?
+                }
+            };
 
             match msg {
                 ServerMsg::Update { body } => {
@@ -1195,12 +1210,38 @@ fn cmd_grant_add(
                         }
                     } else if let Ok(cards) = lptr_ipc::decode_body::<GrantAllowResult>(&body) {
                         commands::grant::print_grant_allow(cat, &cards);
-                        let pick = read_card_pick(cat)?;
-                        let input_body = lptr_ipc::encode_body(&PickInput { pick })
-                            .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
-                        client::send_input(&mut writer, input_body)
-                            .await
-                            .map_err(CliError::Client)?;
+                        // The prompt runs beside the flow. The service
+                        // can end that flow, and the window of the
+                        // verification can run out. Either end needs no
+                        // key press here.
+                        match read_pick_or_end(&mut messages, cards.remaining_secs).await {
+                            PromptEnd::Pick(line) => {
+                                let pick = parse_card_pick(cat, &line)?;
+                                let input_body = lptr_ipc::encode_body(&PickInput { pick })
+                                    .map_err(|e| {
+                                        CliError::Client(ClientError::Protocol(e.to_string()))
+                                    })?;
+                                client::send_input(&mut writer, input_body)
+                                    .await
+                                    .map_err(CliError::Client)?;
+                            }
+                            // The service ended the flow. The loop reads
+                            // that message and prints its line.
+                            PromptEnd::Message(result) => {
+                                held = Some(result.map_err(CliError::Client)?);
+                            }
+                            // The window ran out, and no message of the
+                            // service arrived. The command names the
+                            // expiry itself.
+                            PromptEnd::Expired => {
+                                eprintln!(
+                                    "{}: {}",
+                                    cat.error_prefix(),
+                                    cat.get("error-verification-timeout")
+                                );
+                                return Err(CliError::Reported);
+                            }
+                        }
                     } else if let Ok(pick_result) = lptr_ipc::decode_body::<GrantPickResult>(&body)
                         && !pick_result.correct
                     {
@@ -1244,7 +1285,59 @@ fn cmd_grant_add(
                 }
             }
         }
-    })
+    });
+
+    // The prompt of the pick runs on a blocking thread, and a read of
+    // the terminal has no cancel. The runtime therefore leaves such a
+    // thread behind, and the command ends with no key press. The
+    // process exit takes the thread with it.
+    rt.shutdown_background();
+    end
+}
+
+/// How the wait for the pick of the person ended.
+enum PromptEnd {
+    /// The person answered on the terminal.
+    Pick(String),
+    /// The service sent the next message of the flow.
+    Message(Result<ServerMsg, ClientError>),
+    /// The verification window ran out.
+    Expired,
+}
+
+/// Wait for the pick of the person, for the service, or for the window.
+///
+/// The read of the terminal has no end of its own. The service can end
+/// the flow at any moment, and the window of the verification can run
+/// out. Either one ends this wait, so the person needs no key press
+/// after the end of a flow.
+///
+/// The message channel keeps every frame that this call does not read.
+/// The caller reads such a message next.
+async fn read_pick_or_end(
+    messages: &mut tokio::sync::mpsc::Receiver<Result<ServerMsg, ClientError>>,
+    window_secs: u64,
+) -> PromptEnd {
+    let mut line = tokio::task::spawn_blocking(|| {
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).map(|_| input)
+    });
+    let window = tokio::time::Duration::from_secs(window_secs);
+    tokio::select! {
+        answer = &mut line => match answer {
+            Ok(Ok(text)) => PromptEnd::Pick(text),
+            // The terminal gave no line. The window then ends the wait.
+            _ => {
+                tokio::time::sleep(window).await;
+                PromptEnd::Expired
+            }
+        },
+        result = messages.recv() => match result {
+            Some(result) => PromptEnd::Message(result),
+            None => PromptEnd::Message(Err(ClientError::LostConnection)),
+        },
+        () = tokio::time::sleep(window) => PromptEnd::Expired,
+    }
 }
 
 /// Read the end of an offer that this Point allowed.
@@ -1302,7 +1395,15 @@ fn read_card_pick(cat: &Catalog) -> Result<usize, CliError> {
     std::io::stdin()
         .read_line(&mut input)
         .map_err(|e| CliError::Client(ClientError::Io(e)))?;
-    let pick: usize = input.trim().parse::<usize>().map_err(|_| {
+    parse_card_pick(cat, &input)
+}
+
+/// Read the card number out of one line of the terminal.
+///
+/// The person answers with 1, 2, or 3. The value that goes to the
+/// service counts from zero.
+fn parse_card_pick(cat: &Catalog, line: &str) -> Result<usize, CliError> {
+    let pick: usize = line.trim().parse::<usize>().map_err(|_| {
         CliError::Client(ClientError::Protocol(cat.get("error-invalid-pick-number")))
     })?;
     Ok(pick.saturating_sub(1))

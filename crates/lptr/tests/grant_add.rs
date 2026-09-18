@@ -719,6 +719,60 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
     let _ = id_dialer;
 }
 
+/// The prompt of `grant add` ends when the flow ends.
+///
+/// The person at the peer allows the offer, and the dialer shows the
+/// three cards. The person at the dialer picks no card. The window of
+/// the verification runs out, and the service ends the flow. The
+/// command reads that end at its open prompt. It prints the expiry
+/// line and exits with code 1, and no person presses a key.
+///
+/// Falsification: read the pick with `read_card_pick` in
+/// `cmd_grant_add` of `lptr/src/main.rs`. The command then holds its
+/// prompt past the window, the driver ends it, and the status
+/// assertion goes RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_grant_add_prompt_ends_at_the_expiry() {
+    let tmp_dialer = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+    let _dialer = ServiceProcess::start(tmp_dialer.path());
+    let _peer = ServiceProcess::start(tmp_peer.path());
+    std::thread::sleep(DISCOVERY_WAIT);
+
+    let id_peer = self_device_id(tmp_peer.path());
+    let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
+
+    assert!(
+        run.request.exited_with_failure(),
+        "the command must end by itself with a failure: {}; stdout={} stderr={}",
+        run.request.end_text(),
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+    assert_eq!(
+        run.request.status.and_then(|status| status.code()),
+        Some(1),
+        "the expiry must give exit code 1: {}",
+        run.request.stderr_text()
+    );
+    assert!(
+        run.request.stderr_text().contains("verification window"),
+        "the command must name the expiry: {}",
+        run.request.stderr_text()
+    );
+    assert_eq!(
+        record_count(tmp_dialer.path()),
+        0,
+        "the expired window must leave the dialer without a record"
+    );
+    assert_eq!(
+        record_count(tmp_peer.path()),
+        0,
+        "the expired window must leave the peer without a record"
+    );
+}
+
 /// Read the link state file of one service.
 fn link_state(data_dir: &Path) -> Option<serde_json::Value> {
     let content = std::fs::read_to_string(data_dir.join("link-state.json")).ok()?;

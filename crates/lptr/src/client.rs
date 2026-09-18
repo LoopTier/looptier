@@ -399,6 +399,51 @@ pub async fn read_first_server_msg(
     read_bounded(reader, LINK_STREAM_FIRST_READ_TIMEOUT_SECS).await
 }
 
+/// Forward every message of one connection to the caller.
+///
+/// The task owns the read half of the connection. A caller can
+/// therefore drop its wait on a message and lose no frame. A command
+/// that races the terminal against the service needs that property.
+///
+/// The task applies no deadline. Each caller bounds its own wait with
+/// [`next_server_msg`]. The channel closes when the service ends the
+/// connection or sends a message that no decode reads.
+pub fn spawn_server_reader(
+    mut reader: tokio::net::unix::OwnedReadHalf,
+) -> tokio::sync::mpsc::Receiver<Result<ServerMsg, ClientError>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    tokio::spawn(async move {
+        loop {
+            let msg = read_msg(&mut reader).await.map_err(|e| match e {
+                CodecError::ConnectionClosed => ClientError::LostConnection,
+                other => ClientError::Protocol(other.to_string()),
+            });
+            let ended = msg.is_err();
+            if tx.send(msg).await.is_err() || ended {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Read the next message of a [`spawn_server_reader`] channel.
+///
+/// The wait carries the deadline of the caller in seconds. A service
+/// that holds the connection open and never answers gives
+/// [`ClientError::NoReply`]. A closed channel gives
+/// [`ClientError::LostConnection`].
+pub async fn next_server_msg(
+    messages: &mut tokio::sync::mpsc::Receiver<Result<ServerMsg, ClientError>>,
+    deadline_secs: u64,
+) -> Result<ServerMsg, ClientError> {
+    match tokio::time::timeout(Duration::from_secs(deadline_secs), messages.recv()).await {
+        Ok(Some(result)) => result,
+        Ok(None) => Err(ClientError::LostConnection),
+        Err(_) => Err(ClientError::NoReply(deadline_secs)),
+    }
+}
+
 /// Read one server message with the given deadline in seconds.
 async fn read_bounded(
     reader: &mut tokio::net::unix::OwnedReadHalf,

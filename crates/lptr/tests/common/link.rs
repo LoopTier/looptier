@@ -297,17 +297,18 @@ fn drive_flow(
 
     // Each outcome carries its own bound. A pick ends both commands at
     // once. Without a pick the end that shows the symbols waits out the
-    // window. The end that shows the cards stays in its read of the
-    // standard input, so the driver ends it.
+    // window.
+    //
+    // `grant add` shows the cards of a grant offer. Its prompt runs
+    // beside the flow, so the end of that flow ends the command. The
+    // prompt of `grant allow` holds its read of the standard input, so
+    // the driver ends that command.
     let (request_bound, allow_bound) = match (pick, dialer_picks) {
-        (Pick::None, true) => (Duration::ZERO, NO_PICK_BOUND),
+        (Pick::None, true) => (NO_PICK_BOUND, NO_PICK_BOUND),
         (Pick::None, false) => (NO_PICK_BOUND, Duration::ZERO),
         _ => (PICK_BOUND, PICK_BOUND),
     };
-    let request_status = match (pick, dialer_picks) {
-        (Pick::None, true) => None,
-        _ => request.wait(request_bound),
-    };
+    let request_status = request.wait(request_bound);
     let allow_status = match (pick, dialer_picks) {
         (Pick::None, false) => None,
         _ => allow.wait(allow_bound),
