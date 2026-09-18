@@ -1261,9 +1261,20 @@ where
         let event =
             match tokio::time::timeout(remaining, frame_reader.read_event(stream, session)).await {
                 // The window ran out. No person at the dialer picked a
-                // card inside it.
+                // card inside it. The message tells that end, so its
+                // person reads the expiry and not a closed stream.
                 Err(_) => {
                     end_request(&request_id);
+                    let _ = send_link_msg(
+                        stream,
+                        session,
+                        link_stream_id,
+                        &LinkMsg::VerifyResult {
+                            ok: false,
+                            reason: Some(REASON_TIMEOUT.to_string()),
+                        },
+                    )
+                    .await;
                     return Ok(ResponderResult {
                         request_id,
                         linked: false,
@@ -1565,6 +1576,11 @@ where
         Answer(Option<usize>),
         /// The peer sent a message that no honest peer sends now.
         Violation,
+        /// The peer ended the ceremony without a link.
+        ///
+        /// The window of that end ran out, or its person left the
+        /// flow. The value holds the reason of the message.
+        PeerFailed(Option<String>),
         /// The peer cancelled the flow.
         Cancelled,
         /// The stream of the peer ended.
@@ -1583,6 +1599,13 @@ where
                 event = &mut read => match event {
                     Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data) {
                         Ok(LinkMsg::LinkCancel {}) => break PickEnd::Cancelled,
+                        // The window of the peer ran out first, or
+                        // that end gave the flow up. No end writes.
+                        Ok(LinkMsg::VerifyResult { ok: false, reason }) => {
+                            break PickEnd::PeerFailed(reason);
+                        }
+                        // A result that admits the link never stands
+                        // for the pick of this end.
                         _ => break PickEnd::Violation,
                     },
                     Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
@@ -1612,6 +1635,28 @@ where
             return Err(TrustError::Io {
                 context: "the peer answered before the pick of this end".to_string(),
                 source: std::io::Error::other("protocol error"),
+            });
+        }
+        // The ceremony ended at the peer. The counter of this end
+        // rises, because this end validates the pick.
+        PickEnd::PeerFailed(reason) => {
+            {
+                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+                    context: "lock link manager".to_string(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let _ = mgr.record_failure(&request_id, Direction::Outbound);
+            }
+            if is_timeout(reason.as_deref()) {
+                return Err(TrustError::VerificationTimeout);
+            }
+            return Ok(InitiatorResult {
+                request_id,
+                linked: false,
+                cancelled: false,
+                triple: Some(triple),
+                deny_reason: None,
+                pick_correct: None,
             });
         }
         PickEnd::Cancelled => {

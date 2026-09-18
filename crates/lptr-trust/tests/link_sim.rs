@@ -3811,3 +3811,97 @@ async fn a_hostile_link_ack_gives_no_grant() {
         "the dialer must write no record for a peer that ran no ceremony"
     );
 }
+
+/// The expiry of the peer reaches the dialer inside its own wait.
+///
+/// The person at the peer allows the offer and reads the symbols. The
+/// person at the dialer then takes its time. The window of the peer
+/// runs out first, so its `verify_result` carries the timeout reason.
+/// The dialer reads that message while it waits for the pick.
+///
+/// The message ends the flow with the expiry error, and not with a
+/// protocol violation: it admits no link, and no end writes. The
+/// counter of the dialer rises, because the dialer validates the pick.
+///
+/// Falsification: read every message of the peer as a protocol
+/// violation in the pick wait of `run_grant_initiator`
+/// (`lptr-trust/src/wire.rs`). The error assertion then goes RED.
+#[tokio::test(start_paused = true)]
+async fn the_expiry_of_the_peer_reaches_the_dialer() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    // The window of the peer ends at once, so its message comes first.
+    {
+        let mut mgr = mgr_b.lock().unwrap();
+        mgr.set_verification_window(std::time::Duration::from_secs(0));
+    }
+
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let id_b2 = id_b.clone();
+    // The person at the dialer answers nothing inside the window.
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator_with_pick(
+            &mut stream_a,
+            dial_outcome,
+            &id_b2,
+            "Device A",
+            LinkKind::Grant,
+            &mgr_a2,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+            |_id, _cards, _true_index| async move { std::future::pending::<Option<usize>>().await },
+        )
+        .await
+    });
+
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let responder = tokio::spawn(async move {
+        wire::run_responder(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b2,
+            async { ResponderDecision::Allow },
+            |_id, _cards, _true_index| async move { None::<usize> },
+            |_| {},
+        )
+        .await
+    });
+
+    let init_result = match initiator.await.unwrap() {
+        Err(error) => error,
+        Ok(_) => panic!("the expiry of the peer must end the offer with an error"),
+    };
+    let resp_result = responder.await.unwrap().unwrap();
+
+    assert!(
+        matches!(init_result, lptr_trust::TrustError::VerificationTimeout),
+        "the expiry must reach the dialer as the timeout error: {init_result:?}"
+    );
+    assert!(!resp_result.linked, "the peer must not link on the expiry");
+    {
+        let ts = ts_a.lock().unwrap();
+        assert!(ts.is_empty(), "the dialer must write nothing on the expiry");
+    }
+    {
+        let ts = ts_b.lock().unwrap();
+        assert!(ts.is_empty(), "the peer must write nothing on the expiry");
+    }
+    {
+        let mgr = mgr_a.lock().unwrap();
+        let fc = mgr.failure_counter().lock().unwrap();
+        assert_eq!(
+            fc.consecutive, 1,
+            "the dialer validates the pick, so its counter rises"
+        );
+    }
+}
