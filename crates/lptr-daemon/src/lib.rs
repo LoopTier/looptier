@@ -3195,22 +3195,39 @@ enum StreamWork {
 /// The credit report and the close therefore never wait behind a body.
 /// It reads the body channel of a stream that carries no waiting body,
 /// so a stream without credit holds its own bodies only.
-async fn next_stream_message(open: &mut OpenStreams) -> (u32, StreamWork) {
-    std::future::poll_fn(|cx| match poll_slots(open, cx) {
-        Some(work) => std::task::Poll::Ready(work),
-        None => std::task::Poll::Pending,
+/// The cursor moves after each message. The next call therefore starts
+/// at the next stream, and one busy stream starves no other stream.
+async fn next_stream_message(open: &mut OpenStreams, cursor: &mut usize) -> (u32, StreamWork) {
+    let work = std::future::poll_fn(|cx| {
+        let count = open.len();
+        if count == 0 {
+            return std::task::Poll::Pending;
+        }
+        let start = *cursor % count;
+        if let Some(work) = poll_slots(open, cx, start, count - start) {
+            return std::task::Poll::Ready(work);
+        }
+        match poll_slots(open, cx, 0, start) {
+            Some(work) => std::task::Poll::Ready(work),
+            None => std::task::Poll::Pending,
+        }
     })
-    .await
+    .await;
+    *cursor = cursor.wrapping_add(1);
+    work
 }
 
-/// Poll the open streams for their next message.
+/// Poll a part of the open streams for their next message.
 ///
-/// The call returns the first message that it finds, or nothing.
+/// The call visits `take` streams, from the stream at `skip`. It
+/// returns the first message that it finds, or nothing.
 fn poll_slots(
     open: &mut OpenStreams,
     cx: &mut std::task::Context<'_>,
+    skip: usize,
+    take: usize,
 ) -> Option<(u32, StreamWork)> {
-    for (id, slot) in open.iter_mut() {
+    for (id, slot) in open.iter_mut().skip(skip).take(take) {
         // The control channel comes first, and it comes on every turn.
         // A body that waits for credit therefore holds no credit report
         // and no close.
@@ -3815,6 +3832,9 @@ where
     // The streams that this end handed to an owner. The mux cap bounds
     // the table, and every exit path of a stream removes its entry.
     let mut open_streams: OpenStreams = HashMap::new();
+    // Where the next read of the stream table starts. The cursor moves
+    // after each message, so one busy stream starves no other stream.
+    let mut stream_cursor: usize = 0;
 
     // Admission captures the signal before publishing the session. This closes the race
     // where immediate replacement removes the table entry before the task can subscribe.
@@ -4275,7 +4295,7 @@ where
                                 None => break SessionCloseReason::CommandChannelClosed,
                             }
                         }
-                        (stream_id, work) = next_stream_message(&mut open_streams) => {
+                        (stream_id, work) = next_stream_message(&mut open_streams, &mut stream_cursor) => {
                             let live = GatedSession {
                                 sessions: sessions.as_ref(),
                                 peer_id: &peer_id,

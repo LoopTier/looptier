@@ -830,3 +830,134 @@ async fn many_small_frames_keep_the_session() {
         "the Session must stay open"
     );
 }
+
+/// A busy stream starves no other stream of the Session.
+///
+/// Two owners write as fast as their credit allows. The case waits
+/// until both owners have work in their channels. The session then
+/// serves them in turn, so the peer reads the bodies of both streams.
+/// One stream therefore never holds the whole Session.
+///
+/// Falsification: let `next_stream_message` (`src/lib.rs`) always start
+/// at the first stream of the table. One stream then takes nearly every
+/// turn and the share assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_busy_stream_starves_no_other_stream() {
+    /// The bodies that each owner writes.
+    const BODIES: usize = 256;
+    /// The size of one body.
+    const BLOCK: usize = 4096;
+    /// The bodies that each owner writes before the count starts.
+    const READY: usize = 8;
+    /// The frames that the peer reads before the count starts.
+    ///
+    /// The buffer of the connection holds the first frames of the
+    /// session, and one owner can fill it alone. The count starts after
+    /// those frames leave the buffer.
+    const WARMUP: usize = DUPLEX_SIZE / BLOCK;
+    /// The frames that the peer reads for the count.
+    const SAMPLE: usize = 128;
+    /// The smallest share of one stream in the sample.
+    const SHARE: usize = SAMPLE / 4;
+    /// The longest run of one stream in the sample.
+    ///
+    /// The session serves the two streams in turn, so the run stays at
+    /// one frame while both owners hold work. The bound leaves room for
+    /// a host that holds one owner for a moment.
+    const RUN_LIMIT: usize = 8;
+
+    let mut fixture = Fixture::start().await;
+    let first = fixture.open(PURPOSE).await;
+    let second = fixture.open(PURPOSE).await;
+    let (first_id, second_id) = (first.id, second.id);
+    for _ in 0..2 {
+        match fixture.next_event().await {
+            MuxEvent::StreamOpened { stream_id, .. } => {
+                assert!(stream_id == first_id || stream_id == second_id);
+            }
+            other => panic!("expected the open of a stream, got {other:?}"),
+        }
+    }
+
+    let mut writers = Vec::new();
+    let mut counts = Vec::new();
+    for (handle, byte) in [(first, 0xaau8), (second, 0xbbu8)] {
+        let written = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        counts.push(Arc::clone(&written));
+        writers.push(tokio::spawn(async move {
+            for _ in 0..BODIES {
+                if handle.send(vec![byte; BLOCK]).await.is_err() {
+                    break;
+                }
+                written.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            handle
+        }));
+    }
+
+    // Both owners must hold work before the count starts. A host under
+    // load starts one task later than the other, and that delay is no
+    // part of this case.
+    let ready = tokio::time::timeout(STEP, async {
+        loop {
+            if counts
+                .iter()
+                .all(|count| count.load(std::sync::atomic::Ordering::SeqCst) >= READY)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "both owners must reach their first bodies");
+
+    // The frames of the buffer come from the owner that started first.
+    // They are no part of the count.
+    for _ in 0..WARMUP {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        match fixture.next_event().await {
+            MuxEvent::Data { .. } => {}
+            other => panic!("expected the data of an owner, got {other:?}"),
+        }
+    }
+
+    let mut from_first = 0usize;
+    let mut from_second = 0usize;
+    let mut run = 0usize;
+    let mut longest_run = 0usize;
+    let mut last: Option<u32> = None;
+    while from_first + from_second < SAMPLE {
+        // The peer reads slowly. The buffer of the connection therefore
+        // stays full, and both owners hold work at every turn of the
+        // session.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        match fixture.next_event().await {
+            MuxEvent::Data { stream_id, data } => {
+                assert_eq!(data.len(), BLOCK, "the peer reads a whole body");
+                if stream_id == first_id {
+                    from_first += 1;
+                } else {
+                    assert_eq!(stream_id, second_id, "the frame names one of the streams");
+                    from_second += 1;
+                }
+                run = if last == Some(stream_id) { run + 1 } else { 1 };
+                last = Some(stream_id);
+                longest_run = longest_run.max(run);
+            }
+            other => panic!("expected the data of an owner, got {other:?}"),
+        }
+    }
+    assert!(
+        from_first >= SHARE && from_second >= SHARE,
+        "each stream must keep its turn: {from_first} and {from_second} of {SAMPLE}"
+    );
+    assert!(
+        longest_run <= RUN_LIMIT,
+        "no stream may hold {longest_run} turns in a row of {SAMPLE}"
+    );
+
+    for writer in writers {
+        writer.abort();
+    }
+}
