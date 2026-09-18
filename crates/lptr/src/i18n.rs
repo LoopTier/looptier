@@ -807,7 +807,13 @@ impl Catalog {
 /// A locale outside this list may miss a key. The loader then falls back
 /// to English. The translation pass adds a locale here when its catalog
 /// holds every key.
-pub const TRANSLATED_LOCALES: &[&str] = &["en"];
+///
+/// The list holds all sixteen launch locales. Every catalog carries the
+/// full key set now.
+pub const TRANSLATED_LOCALES: &[&str] = &[
+    "en", "de", "es", "fr", "id", "it", "ja", "ko", "pl", "pt-BR", "ru", "tr", "uk", "vi",
+    "zh-Hans", "zh-Hant",
+];
 
 /// Collect the message keys of one Fluent catalog.
 ///

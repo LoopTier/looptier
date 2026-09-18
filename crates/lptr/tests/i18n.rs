@@ -359,8 +359,8 @@ fn no_dead_keys_in_en_catalog() {
 
 /// The locales whose catalog must hold the full English key set.
 ///
-/// The library holds the same list. The translation pass adds the other
-/// fifteen locales when their catalogs carry every key.
+/// The library holds the same list. It names all sixteen launch
+/// locales, because every catalog carries the full key set now.
 const KEY_COMPLETE_LOCALES: &[&str] = lptr::i18n::TRANSLATED_LOCALES;
 
 /// The stem of the retired relation word, built from two parts.
