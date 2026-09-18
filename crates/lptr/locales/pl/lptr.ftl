@@ -270,3 +270,15 @@ usage-point-list-removed = polecenie `point list` zostało usunięte. Użyj `con
 
 msg-discovery-no-point = brak punktów w pobliżu
 msg-discovery-points-nearby = punkty w pobliżu: { $count }
+
+# -- The terminal command --
+# The lines below hold the English text. The translation pass of this
+# feature replaces them.
+error-cwd-missing = the working directory does not exist on the target point
+error-cwd-unreadable = the target point cannot read that working directory
+error-spawn-failed = the target point could not start the command
+error-session-lost = the connection to the target point ended
+error-exec-no-words = no command follows `--`
+error-service-stopped-mid-stream = the service stopped while the command ran
+msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
+msg-exec-stopped = the command stopped

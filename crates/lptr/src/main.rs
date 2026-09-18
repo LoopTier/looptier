@@ -58,6 +58,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Run one command on a Point.
+    ///
+    /// The group is internal: it serves the acceptance of this
+    /// iteration and the test suites. The help output hides it, and no
+    /// graphical app shows it.
+    #[command(hide = true)]
+    Terminal {
+        #[command(subcommand)]
+        action: TerminalAction,
+    },
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -91,6 +101,21 @@ const RETIRED_CONTROL_GROUP: &str = concat!("pa", "ir");
 ///
 /// The two parts keep the retired command word out of the source text.
 const RETIRED_GRANT_GROUP: &str = concat!("acc", "ess");
+
+#[derive(Subcommand)]
+enum TerminalAction {
+    /// Run one command on a Point and print its output.
+    Exec {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The working directory on the Point.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The command, after the `--` separator.
+        #[arg(last = true, allow_hyphen_values = true, num_args = 0..)]
+        words: Vec<String>,
+    },
+}
 
 #[derive(Subcommand)]
 enum NetworkAction {
@@ -337,6 +362,18 @@ fn main() {
                 )
             }
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
+        },
+        Command::Terminal { action } => match action {
+            TerminalAction::Exec { point, cwd, words } => {
+                // A command without a word is a usage error. The Point
+                // reads no request at all.
+                if words.is_empty() {
+                    eprintln!("{}: {}", cat.error_prefix(), cat.error_exec_no_words());
+                    process::exit(lptr_ipc::EXIT_CODE_USAGE);
+                }
+                let code = cmd_terminal_exec(&cat, &data_dir, point, cwd, words);
+                process::exit(code);
+            }
         },
         Command::Status { json } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {
@@ -601,6 +638,33 @@ fn cmd_ipc_with_params(
             None => on_result(&[]).map_err(|e| CliError::Client(ClientError::Protocol(e))),
         }
     })
+}
+
+/// Run one command on a Point and return the exit code of the CLI.
+///
+/// The exit code is the code of the command, 128 plus the number of the
+/// signal that ended it, or the code of a failure of this command line.
+fn cmd_terminal_exec(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: String,
+    cwd: Option<String>,
+    words: Vec<String>,
+) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(commands::terminal::run_exec(
+        cat, data_dir, point, cwd, words,
+    ))
 }
 
 /// Resolve the data directory.

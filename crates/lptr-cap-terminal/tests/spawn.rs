@@ -153,7 +153,11 @@ async fn words_joined_with_one_space() {
         "b".to_string(),
         "c d".to_string(),
     ];
-    assert_eq!(join_words(&words), "echo a b c d", "one space joins a pair");
+    assert_eq!(
+        join_words(&words),
+        "echo a b c d",
+        "one space joins two words"
+    );
 
     let home = tempfile::TempDir::new().expect("the home must exist");
     let user = sh_user(home.path());

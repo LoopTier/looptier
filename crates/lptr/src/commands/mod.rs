@@ -11,3 +11,4 @@ pub mod point_remove;
 pub mod point_self;
 pub mod service;
 pub mod status;
+pub mod terminal;

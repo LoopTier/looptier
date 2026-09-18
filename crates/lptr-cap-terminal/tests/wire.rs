@@ -220,7 +220,7 @@ fn unknown_body_rejected() {
 /// and on the way in.
 ///
 /// Falsification: let the exit arm of `ExecMsg::check` (`src/wire.rs`)
-/// answer `Ok` for every pair. The two refusals then go RED.
+/// answer `Ok` for both fields. The two refusals then go RED.
 #[test]
 fn exit_without_one_status_rejected() {
     let empty = ExecMsg::Exit {

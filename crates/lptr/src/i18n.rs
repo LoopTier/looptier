@@ -599,6 +599,30 @@ impl Catalog {
     pub fn kind_grant(&self) -> String {
         self.get("kind-grant")
     }
+    /// Message when the service stopped in the middle of a reply
+    /// stream.
+    pub fn error_service_stopped_mid_stream(&self) -> String {
+        self.get("error-service-stopped-mid-stream")
+    }
+    /// Message when a command carries no word after the separator.
+    pub fn error_exec_no_words(&self) -> String {
+        self.get("error-exec-no-words")
+    }
+    /// Message that names the signal that ended a command.
+    pub fn msg_exec_ended_by_signal(&self, number: i64, name: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("number", FluentValue::from(number));
+        args.insert("name", FluentValue::from(name));
+        strip_bidi(
+            &self
+                .loader
+                .get_args_concrete("msg-exec-ended-by-signal", args),
+        )
+    }
+    /// Message when a command stopped at the ask of this Point.
+    pub fn msg_exec_stopped(&self) -> String {
+        self.get("msg-exec-stopped")
+    }
     /// Message when no grant exists for the named Point.
     pub fn error_no_grant(&self) -> String {
         self.get("error-no-grant")
