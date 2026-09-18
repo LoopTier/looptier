@@ -583,3 +583,151 @@ fn link_stream_has_no_credit() {
         "the case must cross one window"
     );
 }
+
+/// Fill the send window of one handle and leave one body waiting.
+///
+/// The writer runs on its own task, because the session writes into a
+/// buffer of a fixed size. The call reads every frame of the window and
+/// returns the handle with one body still waiting for the credit of the
+/// peer.
+async fn stall_the_send_window(fixture: &mut Fixture, handle: StreamHandle) -> StreamHandle {
+    let block = MAX_FRAME_PAYLOAD;
+    let frames = INITIAL_STREAM_CREDIT as usize / block;
+    let writer = tokio::spawn(async move {
+        for _ in 0..=frames {
+            handle
+                .send(vec![0x11u8; block])
+                .await
+                .expect("the body must reach the session");
+        }
+        handle
+    });
+    let mut read = 0usize;
+    while read < frames {
+        match fixture.next_event().await {
+            MuxEvent::Data { data, .. } => {
+                assert_eq!(data.len(), block, "the peer reads a full frame");
+                read += 1;
+            }
+            other => panic!("expected the data of the handle, got {other:?}"),
+        }
+    }
+    // The last body waits in the slot of the session: the window of the
+    // peer holds no room for it.
+    let handle = tokio::time::timeout(STEP, writer)
+        .await
+        .expect("the writer must finish")
+        .expect("the writer task must not panic");
+    let quiet = tokio::time::timeout(
+        Duration::from_millis(200),
+        read_frame(&mut fixture.peer_stream),
+    )
+    .await;
+    assert!(quiet.is_err(), "the last body must wait for the credit");
+    handle
+}
+
+/// The credit of the owner passes a body that waits for credit.
+///
+/// Both ends hold a full window. The Service waits for the credit of
+/// the peer, and the peer waits for the credit of the Service. The
+/// report of the owner must reach the peer, so the flow moves again.
+///
+/// Falsification: let `poll_slots` (`src/lib.rs`) skip the control
+/// channel of a stream whose body waits. The peer then reads no credit
+/// and the case goes RED at the bound.
+#[tokio::test]
+async fn consumed_credit_passes_a_waiting_body() {
+    let mut fixture = Fixture::start().await;
+    let handle = fixture.open(PURPOSE).await;
+    let stream_id = handle.id;
+    assert!(matches!(
+        fixture.next_event().await,
+        MuxEvent::StreamOpened { .. }
+    ));
+
+    let mut handle = stall_the_send_window(&mut fixture, handle).await;
+
+    // The peer fills the window of the Service in its own direction.
+    let block = MAX_FRAME_PAYLOAD;
+    let frames = INITIAL_STREAM_CREDIT as usize / block;
+    for _ in 0..frames {
+        fixture.send_data(stream_id, &vec![0x33u8; block]).await;
+    }
+    assert_eq!(
+        fixture
+            .peer_session
+            .mux()
+            .credit_for(stream_id, CreditDirection::Send),
+        Some(INITIAL_STREAM_CREDIT - (frames * block) as u32),
+        "the peer spent its window"
+    );
+
+    // The owner takes one message and reports it. The report must not
+    // wait behind the body of the Service.
+    match handle_event(&mut handle).await {
+        Some(StreamEvent::Data(data)) => assert_eq!(data.len(), block),
+        other => panic!("expected the data of the peer, got {other:?}"),
+    }
+    handle
+        .grant_credit(block as u32)
+        .await
+        .expect("the report must reach the session");
+
+    match fixture.next_event().await {
+        MuxEvent::Credit {
+            stream_id: id,
+            bytes,
+        } => {
+            assert_eq!(id, stream_id, "the credit names the stream");
+            assert_eq!(bytes as usize, block, "the credit carries the bytes");
+        }
+        other => panic!("expected the credit of the Service, got {other:?}"),
+    }
+    assert!(
+        fixture
+            .peer_session
+            .mux()
+            .credit_for(stream_id, CreditDirection::Send)
+            .is_some_and(|left| left as usize >= block),
+        "the peer may send again"
+    );
+}
+
+/// The close of the owner passes a body that waits for credit.
+///
+/// The peer withholds its credit. The owner closes the stream, and the
+/// close reaches the peer at once. The slot of the session leaves its
+/// table, so a peer that never grants credit holds no stream.
+///
+/// Falsification: let `poll_slots` (`src/lib.rs`) skip the control
+/// channel of a stream whose body waits. The peer then reads no close
+/// and the case goes RED at the bound.
+#[tokio::test]
+async fn close_passes_a_waiting_body() {
+    let mut fixture = Fixture::start().await;
+    let handle = fixture.open(PURPOSE).await;
+    let stream_id = handle.id;
+    assert!(matches!(
+        fixture.next_event().await,
+        MuxEvent::StreamOpened { .. }
+    ));
+
+    let handle = stall_the_send_window(&mut fixture, handle).await;
+
+    handle.close().await;
+    match fixture.next_event().await {
+        MuxEvent::StreamClosed { stream_id: id } => {
+            assert_eq!(id, stream_id, "the close names the stream");
+        }
+        other => panic!("expected the close of the stream, got {other:?}"),
+    }
+
+    // The Session stays open. A new stream still passes it.
+    let next = fixture.open(PURPOSE).await;
+    assert_ne!(next.id, stream_id, "the second stream takes its own ID");
+    match fixture.next_event().await {
+        MuxEvent::StreamOpened { stream_id: id, .. } => assert_eq!(id, next.id),
+        other => panic!("expected the open of the second stream, got {other:?}"),
+    }
+}

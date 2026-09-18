@@ -1161,12 +1161,19 @@ pub enum SessionCmd {
 // Stream handles
 // ---------------------------------------------------------------------------
 
-/// How many messages one handle can hold for its session.
+/// How many message bodies one handle can hold for its session.
 ///
-/// The session task takes one message per turn. A handle that fills the
+/// The session task takes one body per turn. A handle that fills the
 /// channel waits, so the work of the owner stops with the credit of the
 /// stream.
 pub const STREAM_OUTBOUND_DEPTH: usize = 8;
+
+/// How many control messages one handle can hold for its session.
+///
+/// The session task reads this channel on every turn, even while a body
+/// waits for the credit of the peer. The credit report and the close
+/// therefore never wait behind a body.
+pub const STREAM_CONTROL_DEPTH: usize = 8;
 
 /// How many inbound frames one handle can hold unread.
 ///
@@ -1175,17 +1182,25 @@ pub const STREAM_OUTBOUND_DEPTH: usize = 8;
 /// session.
 pub const STREAM_INBOUND_DEPTH: usize = 1024;
 
-/// What the owner of a stream sends to its session task.
+/// What the owner of a stream sends outside the order of its bodies.
+///
+/// The session task reads this channel on every turn. A body that waits
+/// for the credit of the peer therefore holds none of these messages.
 #[derive(Debug)]
-pub enum StreamOut {
-    /// One message body. The session sends it as one DATA frame.
-    Data(Vec<u8>),
-    /// The owner handed this many inbound bytes to its consumer.
+pub enum StreamControl {
+    /// The owner handed this many bytes of one inbound message to its
+    /// consumer.
     ///
-    /// The session gives the bytes back to the peer as credit.
+    /// The session gives the bytes back to the peer as credit. The
+    /// owner reports one message per call, so the session can apply the
+    /// charge of one frame.
     Consumed(u32),
-    /// The flow ends. The session closes the stream.
+    /// The flow ends. The session sends the bodies that the credit
+    /// allows and then closes the stream.
     Close,
+    /// The peer broke the protocol of the stream. The session closes
+    /// the whole Session.
+    Violation,
 }
 
 /// What the session task reports to the owner of a stream.
@@ -1229,8 +1244,10 @@ pub enum StreamError {
 pub struct StreamHandle {
     /// The stream ID on the Session.
     pub id: u32,
-    /// The outbound messages of this stream.
-    tx: tokio::sync::mpsc::Sender<StreamOut>,
+    /// The message bodies of this stream.
+    data: tokio::sync::mpsc::Sender<Vec<u8>>,
+    /// The control messages of this stream.
+    control: tokio::sync::mpsc::Sender<StreamControl>,
     /// The inbound events of this stream.
     rx: tokio::sync::mpsc::Receiver<StreamEvent>,
 }
@@ -1241,30 +1258,39 @@ impl StreamHandle {
     /// The call waits while the credit of the stream is empty. It
     /// returns an error when the Session ended.
     pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
-        self.tx
-            .send(StreamOut::Data(body))
+        self.data
+            .send(body)
             .await
             .map_err(|_| StreamError::SessionEnded)
     }
 
-    /// Report the inbound bytes that the consumer took.
+    /// Report the inbound bytes of one message that the consumer took.
     ///
     /// The session gives the bytes back to the peer as credit, so the
-    /// peer can send again. The owner calls this after the bytes leave
-    /// its own buffer.
+    /// peer can send again. The owner calls this once per message,
+    /// after the bytes leave its own buffer.
     pub async fn grant_credit(&self, bytes: u32) -> Result<(), StreamError> {
-        self.tx
-            .send(StreamOut::Consumed(bytes))
+        self.control
+            .send(StreamControl::Consumed(bytes))
             .await
             .map_err(|_| StreamError::SessionEnded)
     }
 
     /// Close the stream.
     ///
-    /// The session sends CLOSE_STREAM and drops its side. A Session
-    /// that already ended needs no close.
+    /// The session sends the bodies that the credit allows, then
+    /// CLOSE_STREAM, and drops its side. A Session that already ended
+    /// needs no close.
     pub async fn close(&self) {
-        let _ = self.tx.send(StreamOut::Close).await;
+        let _ = self.control.send(StreamControl::Close).await;
+    }
+
+    /// Report that the peer broke the protocol of this stream.
+    ///
+    /// The session closes the whole Session. The owner then stops its
+    /// own work.
+    pub async fn report_violation(&self) {
+        let _ = self.control.send(StreamControl::Violation).await;
     }
 
     /// Take the next inbound event of this stream.
@@ -3130,14 +3156,16 @@ impl SessionTaskContext {
 
 /// The session side of one handed-out stream.
 ///
-/// The slot holds the two ends that the handle does not own. It holds
+/// The slot holds the three ends that the handle does not own. It holds
 /// the one body that waits for credit. It also holds the credit that
 /// waits for room in the event channel. Both are bounded, so one slow
 /// owner holds one body and one number.
 #[derive(Debug)]
 struct StreamSlot {
-    /// The outbound messages of the handle.
-    outbound: tokio::sync::mpsc::Receiver<StreamOut>,
+    /// The message bodies of the handle.
+    data: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    /// The control messages of the handle.
+    control: tokio::sync::mpsc::Receiver<StreamControl>,
     /// The inbound events of the handle.
     events: tokio::sync::mpsc::Sender<StreamEvent>,
     /// The body that waits for the credit of the peer.
@@ -3149,27 +3177,59 @@ struct StreamSlot {
 /// The open streams of one session task, keyed by stream ID.
 type OpenStreams = HashMap<u32, StreamSlot>;
 
+/// What one turn of the session loop takes from a stream owner.
+#[derive(Debug)]
+enum StreamWork {
+    /// One message body. The session sends it as a DATA frame.
+    Body(Vec<u8>),
+    /// One control message of the owner.
+    Control(StreamControl),
+    /// The owner dropped its handle. The session closes the stream.
+    Gone,
+}
+
 /// Wait for the next message of any open stream handle.
 ///
-/// The call polls the streams that carry no waiting body. A stream that
-/// waits for credit therefore holds its own messages, and the other
-/// streams keep their turn.
-///
-/// The second value is nothing when the owner dropped its handle. The
-/// caller then closes the stream.
-async fn next_stream_message(open: &mut OpenStreams) -> (u32, Option<StreamOut>) {
-    std::future::poll_fn(|cx| {
-        for (id, slot) in open.iter_mut() {
-            if slot.pending.is_some() {
-                continue;
-            }
-            if let std::task::Poll::Ready(value) = slot.outbound.poll_recv(cx) {
-                return std::task::Poll::Ready((*id, value));
-            }
-        }
-        std::task::Poll::Pending
+/// The call reads the control channel of every stream on every turn.
+/// The credit report and the close therefore never wait behind a body.
+/// It reads the body channel of a stream that carries no waiting body,
+/// so a stream without credit holds its own bodies only.
+async fn next_stream_message(open: &mut OpenStreams) -> (u32, StreamWork) {
+    std::future::poll_fn(|cx| match poll_slots(open, cx) {
+        Some(work) => std::task::Poll::Ready(work),
+        None => std::task::Poll::Pending,
     })
     .await
+}
+
+/// Poll the open streams for their next message.
+///
+/// The call returns the first message that it finds, or nothing.
+fn poll_slots(
+    open: &mut OpenStreams,
+    cx: &mut std::task::Context<'_>,
+) -> Option<(u32, StreamWork)> {
+    for (id, slot) in open.iter_mut() {
+        // The control channel comes first, and it comes on every turn.
+        // A body that waits for credit therefore holds no credit report
+        // and no close.
+        match slot.control.poll_recv(cx) {
+            std::task::Poll::Ready(Some(message)) => {
+                return Some((*id, StreamWork::Control(message)));
+            }
+            std::task::Poll::Ready(None) => return Some((*id, StreamWork::Gone)),
+            std::task::Poll::Pending => {}
+        }
+        if slot.pending.is_some() {
+            continue;
+        }
+        match slot.data.poll_recv(cx) {
+            std::task::Poll::Ready(Some(body)) => return Some((*id, StreamWork::Body(body))),
+            std::task::Poll::Ready(None) => return Some((*id, StreamWork::Gone)),
+            std::task::Poll::Pending => {}
+        }
+    }
+    None
 }
 
 /// Give every waiting credit to its owner.
@@ -3415,6 +3475,78 @@ where
     })?
     .map_err(|_| SessionCloseReason::ProtocolViolation)?;
     write_session_frame(stream, key_update, &frame).await
+}
+
+/// Build the slot of one stream and return its handle.
+///
+/// The session task owns the slot. The owner of the handle sends its
+/// bodies and its control messages through the two channels, and it
+/// reads the inbound events of the stream.
+fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
+    let (data_tx, data_rx) = tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
+    let (control_tx, control_rx) = tokio::sync::mpsc::channel(STREAM_CONTROL_DEPTH);
+    let (event_tx, event_rx) = tokio::sync::mpsc::channel(STREAM_INBOUND_DEPTH);
+    open.insert(
+        stream_id,
+        StreamSlot {
+            data: data_rx,
+            control: control_rx,
+            events: event_tx,
+            pending: None,
+            pending_credit: 0,
+        },
+    );
+    StreamHandle {
+        id: stream_id,
+        data: data_tx,
+        control: control_tx,
+        rx: event_rx,
+    }
+}
+
+/// Send what the credit allows, then close one handed-out stream.
+///
+/// The owner asked for the close, or it dropped its handle. The call
+/// sends the waiting body and the bodies that still stand in the
+/// channel, while the credit of the peer holds them. The first body
+/// that the credit refuses ends the flush, and the stream closes.
+///
+/// A peer that withholds credit therefore loses the rest of the flow,
+/// and the slot leaves the table at once.
+async fn flush_and_close_handed_stream<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+    stream_id: u32,
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    loop {
+        let Some(slot) = open.get_mut(&stream_id) else {
+            return Ok(());
+        };
+        let body = match slot.pending.take() {
+            Some(body) => body,
+            None => match slot.data.try_recv() {
+                Ok(body) => body,
+                Err(_) => break,
+            },
+        };
+        match send_stream_body(stream, key_update, live, open, stream_id, body).await? {
+            SendOutcome::Sent => {}
+            // The credit of the peer holds the body. The close comes
+            // first, so the body leaves with the stream.
+            SendOutcome::Waiting | SendOutcome::Closed => {
+                if let Some(slot) = open.get_mut(&stream_id) {
+                    slot.pending = None;
+                }
+                break;
+            }
+        }
+    }
+    close_handed_stream(stream, key_update, live, open, stream_id).await
 }
 
 /// Send the message bodies that wait for the credit of the peer.
@@ -4116,24 +4248,7 @@ where
                                         let _ = reply.send(Err(StreamError::SessionEnded));
                                         break reason;
                                     }
-                                    let (out_tx, out_rx) =
-                                        tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
-                                    let (event_tx, event_rx) =
-                                        tokio::sync::mpsc::channel(STREAM_INBOUND_DEPTH);
-                                    open_streams.insert(
-                                        stream_id,
-                                        StreamSlot {
-                                            outbound: out_rx,
-                                            events: event_tx,
-                                            pending: None,
-                                            pending_credit: 0,
-                                        },
-                                    );
-                                    let handle = StreamHandle {
-                                        id: stream_id,
-                                        tx: out_tx,
-                                        rx: event_rx,
-                                    };
+                                    let handle = hand_out_stream(&mut open_streams, stream_id);
                                     if reply.send(Ok(handle)).is_err() {
                                         // The caller left. The stream
                                         // closes at once.
@@ -4159,15 +4274,15 @@ where
                                 None => break SessionCloseReason::CommandChannelClosed,
                             }
                         }
-                        (stream_id, message) = next_stream_message(&mut open_streams) => {
+                        (stream_id, work) = next_stream_message(&mut open_streams) => {
                             let live = GatedSession {
                                 sessions: sessions.as_ref(),
                                 peer_id: &peer_id,
                                 session_id,
                                 gate: gate.as_ref(),
                             };
-                            match message {
-                                Some(StreamOut::Data(body)) => {
+                            match work {
+                                StreamWork::Body(body) => {
                                     let outcome = send_stream_body(
                                         &mut stream,
                                         &mut key_update,
@@ -4195,7 +4310,7 @@ where
                                         Err(reason) => break reason,
                                     }
                                 }
-                                Some(StreamOut::Consumed(bytes)) => {
+                                StreamWork::Control(StreamControl::Consumed(bytes)) => {
                                     // The owner handed the bytes on. The
                                     // peer may send that many again.
                                     let built = match with_mux(&live, |mux| {
@@ -4220,10 +4335,20 @@ where
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     }
                                 }
-                                Some(StreamOut::Close) | None => {
+                                StreamWork::Control(StreamControl::Violation) => {
+                                    // The owner read a message that the
+                                    // protocol does not allow.
+                                    tracing::debug!(
+                                        peer = %peer_id.short(),
+                                        stream = stream_id,
+                                        "the owner of the stream reported a protocol violation"
+                                    );
+                                    break SessionCloseReason::ProtocolViolation;
+                                }
+                                StreamWork::Control(StreamControl::Close) | StreamWork::Gone => {
                                     // The owner closed the stream, or it
                                     // dropped its handle.
-                                    if let Err(reason) = close_handed_stream(
+                                    if let Err(reason) = flush_and_close_handed_stream(
                                         &mut stream,
                                         &mut key_update,
                                         &live,
