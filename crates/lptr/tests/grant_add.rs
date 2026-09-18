@@ -229,7 +229,7 @@ fn lan_grant_add_existing_grant_exits_zero() {
 /// The argument of the first command reaches no candidate, so the
 /// service answers the target-not-found error. The argument of the
 /// second command reaches two records, so the prefix names no single
-/// Point and the service answers the same error. The argument of the
+/// Point. The service answers the same error. The argument of the
 /// third command is too short for a prefix, so the service answers the
 /// prefix error. Every command exits with code 1 and writes no record.
 /// `control request` gives the same text for the two prefixes that it

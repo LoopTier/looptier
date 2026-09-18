@@ -1313,8 +1313,8 @@ async fn handle_grant_add_flow(
     // One flow per key. A second command for the same key waits for
     // the outcome of the first and reports the same answer. One record
     // therefore comes out of two commands. A candidate without a Device
-    // ID keys its flow by the profile and the address, so two commands
-    // for that candidate run one ceremony.
+    // ID keys its flow by the profile and the address. Two commands for
+    // that candidate then run one ceremony.
     let owner = match daemon.grant_add_entry(route.flow_key()) {
         crate::GrantAddEntry::Owner(owner) => owner,
         crate::GrantAddEntry::Waiter(waiter) => {
