@@ -61,6 +61,7 @@ error-prefix-too-short = el prefijo del punto es demasiado corto ({ $len } carac
 error-prefix-not-base32 = el argumento del punto contiene caracteres fuera del alfabeto base32
 error-already-pending = ya hay una solicitud de vinculación pendiente
 error-link-exists = el destino ya está vinculado
+error-peer-link-exists = { $peer } informa de que ya existe un vínculo. Ejecuta `lptr grant revoke` en ese punto y vuelve a enviar la solicitud.
 error-cooldown-active = tiempo de espera activo: quedan { $remaining } segundos para el próximo intento
 error-request-not-found = solicitud no encontrada: { $id }
 error-wrong-state = la solicitud { $id } está en el estado { $state }, se esperaba { $expected }
@@ -86,13 +87,15 @@ msg-overlay-peer-id = peer: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = ESTADO
 header-last-seen = ÚLTIMA VEZ VISTO
-msg-no-control-links = no hay puntos vinculados
+msg-no-control-links = no hay vínculos de control
+msg-no-grants = no hay autorizaciones
 msg-no-grant-requests = no hay solicitudes pendientes
 status-online = en línea
 status-offline = sin conexión
 msg-link-complete = vinculado con { $peer }
 msg-link-failed = la vinculación falló: { $detail }
 msg-point-removed = punto eliminado
+msg-point-removed-hint = para volver a vincular el punto, ejecuta `lptr control request <point>` o `lptr grant add <point>`
 msg-pick-prompt = Elige 1, 2 o 3:
 msg-link-denied-or-failed = el destino rechazó la solicitud o la verificación falló
 msg-handshake-rejections-one = 1 handshake rechazado en el último segundo
@@ -201,7 +204,7 @@ emoji-63 = alfiler
 
 # -- Status screen --
 status-service-line = servicio: { $state } (v{ $version }, tiempo de actividad { $uptime } s)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = vínculos: { $control } de control, { $grant } de autorización, { $online } en línea
 status-discovery-line = descubrimiento: anuncio { $adv }
 service-status-stopped = servicio: detenido. Inicia con: lptr service run
 service-status-not-responding = servicio: no responde
@@ -231,31 +234,39 @@ error-dial-walk-timeout =
         [one] ningún candidato respondió en { $secs } segundo
        *[other] ningún candidato respondió en { $secs } segundos
     }
-msg-discovery-no-point = no hay ningún punto cerca
-msg-discovery-points-nearby = { $count } puntos cerca
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
+# -- Link and grant output --
+header-link = VÍNCULO
+header-kind = TIPO
+header-request-id = ID
+header-remaining = RESTANTE
+header-since = DESDE
+header-granted = AUTORIZADO
+header-processes = PROCESOS
 link-none = -
 link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }
+link-grant = autorización
+link-both = ambos
+kind-control = control
+kind-grant = autorización
+error-no-grant = no hay ninguna autorización para ese punto
+error-no-provider = el punto de destino no proporciona { $capability }
+msg-grant-exists = { $peer } ya controla este punto
+msg-grant-complete = { $peer } ahora puede controlar este punto
+msg-grant-revoked = se eliminó la autorización de { $peer } ({ $name })
+msg-grant-revoke-counts = sesiones cerradas: { $sessions }, procesos finalizados: { $processes }
+label-granted = Autorizado
+label-status = Estado
+label-address = Dirección
+label-network = Red
+label-processes = Procesos
+status-requests-line = solicitudes: { $pending } pendientes
+status-sessions-line = sesiones: { $sessions }
+status-processes-line = procesos: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = se eliminó este comando. Usa `control` en su lugar.
+usage-removed-use-grant = se eliminó este comando. Usa `grant` en su lugar.
+usage-point-list-removed = se eliminó `point list`. Usa `control list`, `grant list` o `point discover`.
+
+msg-discovery-no-point = no hay ningún punto cerca
+msg-discovery-points-nearby = { $count } puntos cerca

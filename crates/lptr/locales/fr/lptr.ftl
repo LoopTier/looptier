@@ -26,7 +26,7 @@ error-missing-key-with-trust = le fichier de clé est manquant : { $path }. Un f
 error-loose-permissions = le fichier de clé { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-loose-dir-permissions = le répertoire d'identité { $path } a le mode { $mode } ; l'accès pour le groupe et les autres doit être retiré. Exécutez : chmod go= { $path }
 error-identity-exists = le fichier d'identité existe déjà : { $path }
-error-identity-v1 = l'identité est au format obsolète de la version 1. Déplacez ces trois éléments, puis redémarrez le service : { $identity }, { $trust }, { $paths }. Les profils réseau restent en place. Appairez de nouveau les appareils après le déplacement.
+error-identity-v1 = l'identité est au format obsolète de la version 1. Déplacez ces trois éléments, puis redémarrez le service : { $identity }, { $trust }, { $paths }. Les profils réseau restent en place. Rétablissez les liens entre les Points après le déplacement.
 error-identity-signer-unavailable = le fichier d'identité { $path } désigne le signataire "{ $signer }". Cette identité nécessite le programme qui l'a créée. Le service ne créera pas de nouvelle identité.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = LATENCE
 msg-no-paths = aucune route
 
 # -- IPC errors --
-error-no-link = le point cible n'est pas appairé. Exécutez d'abord `lptr control request <point>`.
+error-no-link = aucun lien n'existe avec le point cible. Exécutez d'abord `lptr control request <point>`.
 error-prefix-empty = l'argument du point est vide
 error-prefix-too-long = l'argument du point est trop long ({ $len } caractères, maximum { $max })
 error-prefix-too-short = le préfixe du point est trop court ({ $len } caractères, minimum { $min })
 error-prefix-not-base32 = l'argument du point contient des caractères hors de l'alphabet base32
-error-already-pending = une demande d'appairage est déjà en attente
-error-link-exists = la cible est déjà appairée
+error-already-pending = une demande de lien est déjà en attente
+error-link-exists = un lien avec la cible existe déjà
+error-peer-link-exists = { $peer } signale qu'un lien existe déjà. Exécutez `lptr grant revoke` sur ce point, puis renvoyez la demande.
 error-cooldown-active = délai de sécurité actif : { $remaining } secondes restantes avant la prochaine tentative
 error-request-not-found = demande introuvable : { $id }
 error-wrong-state = la demande { $id } est dans l'état { $state }, { $expected } était attendu
-error-wrong-pick = mauvais choix de vérification. L'appairage n'a pas abouti.
+error-wrong-pick = mauvais choix de vérification. Le lien n'a pas été établi.
 error-verification-timeout = la fenêtre de vérification a expiré
 error-peer-binding-mismatch = l'identité du pair ne correspond pas à la cible
 error-target-not-found = aucune cible trouvée pour "{ $prefix }" dans le résultat de la découverte
@@ -86,13 +87,15 @@ msg-overlay-peer-id = pair : { $peer }
 msg-verification-emoji = { $emoji } - { $secs } s
 header-status = STATUT
 header-last-seen = DERNIÈRE ACTIVITÉ
-msg-no-control-links = aucun point appairé
+msg-no-control-links = aucun lien de contrôle
+msg-no-grants = aucune autorisation
 msg-no-grant-requests = aucune demande en attente
 status-online = en ligne
 status-offline = hors ligne
-msg-link-complete = appairé avec { $peer }
-msg-link-failed = l'appairage a échoué : { $detail }
+msg-link-complete = lien établi avec { $peer }
+msg-link-failed = le lien a échoué : { $detail }
 msg-point-removed = point supprimé
+msg-point-removed-hint = pour rétablir le lien avec le point, exécutez `lptr control request <point>` ou `lptr grant add <point>`
 msg-pick-prompt = Choisissez 1, 2 ou 3 :
 msg-link-denied-or-failed = la cible a refusé, ou la vérification a échoué
 msg-handshake-rejections-one = 1 négociation rejetée au cours de la dernière seconde
@@ -201,11 +204,11 @@ emoji-63 = punaise
 
 # -- Status screen --
 status-service-line = service : { $state } (v{ $version }, durée de fonctionnement { $uptime } s)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = liens : { $control } contrôle, { $grant } autorisation, { $online } en ligne
 status-discovery-line = découverte : annonce { $adv }
 service-status-stopped = service : arrêté. Démarrez avec : lptr service run
 service-status-not-responding = service : ne répond pas
-msg-wrong-pick = mauvais choix : l'appairage n'a pas abouti
+msg-wrong-pick = mauvais choix : le lien n'a pas été établi
 msg-request-ended = demande { $id } { $state }
 
 # -- Client connector errors --
@@ -219,10 +222,10 @@ error-lost-connection = la connexion au service a été perdue
 error-protocol = erreur de protocole : { $detail }
 error-invalid-pick-number = numéro de choix invalide
 
-error-wire-responder-exited = le répondeur d'appairage s'est arrêté avant la fin de l'échange
+error-wire-responder-exited = le répondeur du lien s'est arrêté avant la fin de l'échange
 error-expected-input = un message de saisie de choix était attendu
-msg-link-cancelled = la demande d'appairage a été annulée
-msg-link-cancelled-by-requester = le demandeur a annulé la demande d'appairage
+msg-link-cancelled = la demande de lien a été annulée
+msg-link-cancelled-by-requester = le demandeur a annulé la demande de lien
 
 error-peer-rejected = le pair a rejeté la connexion. Le pair a peut-être supprimé cet appareil. Exécutez `lptr point remove <point>`, puis envoyez une nouvelle `lptr control request`.
 error-dial-failed = la connexion a échoué : { $detail }
@@ -231,31 +234,39 @@ error-dial-walk-timeout =
         [one] aucun candidat n'a répondu en { $secs } seconde
        *[other] aucun candidat n'a répondu en { $secs } secondes
     }
+# -- Link and grant output --
+header-link = LIEN
+header-kind = TYPE
+header-request-id = ID
+header-remaining = RESTANT
+header-since = DEPUIS
+header-granted = AUTORISÉ
+header-processes = PROCESSUS
+link-none = -
+link-control = contrôle
+link-grant = autorisation
+link-both = les deux
+kind-control = contrôle
+kind-grant = autorisation
+error-no-grant = aucune autorisation n'existe pour ce point
+error-no-provider = le point cible ne fournit pas la capacité { $capability }
+msg-grant-exists = { $peer } contrôle déjà ce point
+msg-grant-complete = { $peer } peut maintenant contrôler ce point
+msg-grant-revoked = l'autorisation accordée à { $peer } ({ $name }) est supprimée
+msg-grant-revoke-counts = sessions fermées : { $sessions }, processus arrêtés : { $processes }
+label-granted = Autorisé depuis
+label-status = Statut
+label-address = Adresse
+label-network = Réseau
+label-processes = Processus
+status-requests-line = demandes : { $pending } en attente
+status-sessions-line = sessions : { $sessions }
+status-processes-line = processus : { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = cette commande a été supprimée. Utilisez `control` à la place.
+usage-removed-use-grant = cette commande a été supprimée. Utilisez `grant` à la place.
+usage-point-list-removed = la commande `point list` a été supprimée. Utilisez `control list`, `grant list` ou `point discover`.
+
 msg-discovery-no-point = aucun point à proximité
 msg-discovery-points-nearby = { $count } points à proximité
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

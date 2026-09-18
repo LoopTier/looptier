@@ -26,7 +26,7 @@ error-missing-key-with-trust = berkas kunci tidak ada: { $path }. Berkas keperca
 error-loose-permissions = berkas kunci { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-loose-dir-permissions = direktori identitas { $path } memiliki mode { $mode }; akses grup dan lainnya harus dihapus. Jalankan: chmod go= { $path }
 error-identity-exists = berkas identitas sudah ada: { $path }
-error-identity-v1 = identitas menggunakan format versi 1 yang sudah tidak digunakan. Pindahkan ketiga item ini ke tempat lain, lalu mulai ulang layanan: { $identity }, { $trust }, { $paths }. Profil jaringan tetap ada. Pasangkan kembali perangkat setelah pemindahan tersebut.
+error-identity-v1 = identitas menggunakan format versi 1 yang sudah tidak digunakan. Pindahkan ketiga item ini ke tempat lain, lalu mulai ulang layanan: { $identity }, { $trust }, { $paths }. Profil jaringan tetap ada. Tautkan kembali perangkat setelah pemindahan tersebut.
 error-identity-signer-unavailable = berkas identitas { $path } menentukan penanda tangan "{ $signer }". Identitas ini memerlukan program yang membuatnya. Layanan tidak akan membuat identitas baru.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = LATENSI
 msg-no-paths = tidak ada jalur
 
 # -- IPC errors --
-error-no-link = titik tujuan belum dipasangkan. Jalankan `lptr control request <point>` terlebih dahulu.
+error-no-link = tidak ada tautan dengan titik tujuan. Jalankan `lptr control request <point>` terlebih dahulu.
 error-prefix-empty = argumen titik kosong
 error-prefix-too-long = argumen titik terlalu panjang ({ $len } karakter, maksimum { $max })
 error-prefix-too-short = awalan titik terlalu pendek ({ $len } karakter, minimum { $min })
 error-prefix-not-base32 = argumen titik berisi karakter di luar alfabet base32
-error-already-pending = permintaan pemasangan sudah menunggu
-error-link-exists = tujuan sudah dipasangkan
+error-already-pending = permintaan tautan sudah tertunda
+error-link-exists = tautan dengan tujuan sudah ada
+error-peer-link-exists = { $peer } melaporkan bahwa tautan sudah ada. Jalankan `lptr grant revoke` pada titik tersebut, lalu kirim ulang permintaan.
 error-cooldown-active = masa jeda aktif: { $remaining } detik lagi sebelum percobaan berikutnya
 error-request-not-found = permintaan tidak ditemukan: { $id }
 error-wrong-state = permintaan { $id } berada dalam status { $state }, seharusnya { $expected }
-error-wrong-pick = pilihan verifikasi salah. Pemasangan tidak selesai.
+error-wrong-pick = pilihan verifikasi salah. Tautan tidak selesai.
 error-verification-timeout = jendela waktu verifikasi habis
 error-peer-binding-mismatch = identitas rekan tidak cocok dengan tujuan
 error-target-not-found = tidak ada tujuan ditemukan untuk "{ $prefix }" pada hasil penemuan
@@ -86,13 +87,15 @@ msg-overlay-peer-id = rekan: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }s
 header-status = STATUS
 header-last-seen = TERLIHAT TERAKHIR
-msg-no-control-links = tidak ada titik yang dipasangkan
+msg-no-control-links = tidak ada tautan kontrol
+msg-no-grants = tidak ada izin
 msg-no-grant-requests = tidak ada permintaan tertunda
 status-online = daring
 status-offline = luring
-msg-link-complete = dipasangkan dengan { $peer }
-msg-link-failed = pemasangan gagal: { $detail }
+msg-link-complete = ditautkan dengan { $peer }
+msg-link-failed = tautan gagal: { $detail }
 msg-point-removed = titik dihapus
+msg-point-removed-hint = untuk menautkan titik lagi, jalankan `lptr control request <point>` atau `lptr grant add <point>`
 msg-pick-prompt = Pilih 1, 2, atau 3:
 msg-link-denied-or-failed = tujuan menolak atau verifikasi gagal
 msg-handshake-rejections-one = 1 jabat tangan ditolak dalam detik terakhir
@@ -201,11 +204,11 @@ emoji-63 = pin
 
 # -- Status screen --
 status-service-line = layanan: { $state } (v{ $version }, waktu aktif { $uptime }s)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = tautan: { $control } kontrol, { $grant } izin, { $online } daring
 status-discovery-line = penemuan: penyiaran { $adv }
 service-status-stopped = layanan: berhenti. Mulai dengan: lptr service run
 service-status-not-responding = layanan: tidak merespons
-msg-wrong-pick = pilihan salah: pemasangan tidak selesai
+msg-wrong-pick = pilihan salah: tautan tidak selesai
 msg-request-ended = permintaan { $id } { $state }
 
 # -- Client connector errors --
@@ -215,39 +218,47 @@ error-lost-connection = koneksi ke layanan terputus
 error-protocol = galat protokol: { $detail }
 error-invalid-pick-number = nomor pilihan tidak valid
 
-error-wire-responder-exited = penangan pemasangan keluar sebelum pertukaran selesai
+error-wire-responder-exited = penanggap tautan keluar sebelum pertukaran selesai
 error-expected-input = pesan input pilihan seharusnya diterima
-msg-link-cancelled = permintaan pemasangan dibatalkan
-msg-link-cancelled-by-requester = pemohon membatalkan permintaan pemasangan
+msg-link-cancelled = permintaan tautan dibatalkan
+msg-link-cancelled-by-requester = pemohon membatalkan permintaan tautan
 
 error-peer-rejected = rekan menolak koneksi. Rekan mungkin telah menghapus perangkat ini. Jalankan `lptr point remove <point>` lalu kirim `lptr control request` baru.
 error-dial-failed = koneksi gagal: { $detail }
 error-dial-walk-timeout = tidak ada kandidat yang menjawab dalam { $secs } detik
+# -- Link and grant output --
+header-link = TAUTAN
+header-kind = JENIS
+header-request-id = ID
+header-remaining = SISA
+header-since = SEJAK
+header-granted = DIBERIKAN
+header-processes = PROSES
+link-none = -
+link-control = kontrol
+link-grant = izin
+link-both = keduanya
+kind-control = kontrol
+kind-grant = izin
+error-no-grant = tidak ada izin untuk titik tersebut
+error-no-provider = titik tujuan tidak menyediakan { $capability }
+msg-grant-exists = { $peer } sudah mengontrol titik ini
+msg-grant-complete = { $peer } sekarang dapat mengontrol titik ini
+msg-grant-revoked = izin untuk { $peer } ({ $name }) dihapus
+msg-grant-revoke-counts = sesi ditutup: { $sessions }, proses diakhiri: { $processes }
+label-granted = Diberikan
+label-status = Status
+label-address = Alamat
+label-network = Jaringan
+label-processes = Proses
+status-requests-line = permintaan: { $pending } tertunda
+status-sessions-line = sesi: { $sessions }
+status-processes-line = proses: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = perintah ini sudah dihapus. Gunakan `control` sebagai gantinya.
+usage-removed-use-grant = perintah ini sudah dihapus. Gunakan `grant` sebagai gantinya.
+usage-point-list-removed = `point list` sudah dihapus. Gunakan `control list`, `grant list`, atau `point discover`.
+
 msg-discovery-no-point = tidak ada titik di sekitar
 msg-discovery-points-nearby = { $count } titik di sekitar
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

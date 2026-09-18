@@ -26,7 +26,7 @@ error-missing-key-with-trust = anahtar dosyası eksik: { $path }. Bir güven dos
 error-loose-permissions = { $path } anahtar dosyasının izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-loose-dir-permissions = { $path } kimlik dizininin izin kipi { $mode }; grup ve diğerleri için erişim kaldırılmalı. Çalıştırın: chmod go= { $path }
 error-identity-exists = kimlik dosyası zaten var: { $path }
-error-identity-v1 = kimlik artık kullanılmayan sürüm 1 biçimindedir. Bu üç öğeyi başka bir yere taşıyın, ardından hizmeti yeniden başlatın: { $identity }, { $trust }, { $paths }. Ağ profilleri yerinde kalır. Taşıma işleminden sonra cihazları yeniden eşleştirin.
+error-identity-v1 = kimlik artık kullanılmayan sürüm 1 biçimindedir. Bu üç öğeyi başka bir yere taşıyın, ardından hizmeti yeniden başlatın: { $identity }, { $trust }, { $paths }. Ağ profilleri yerinde kalır. Taşıma işleminden sonra cihazlar arasında yeniden bağlantı kurun.
 error-identity-signer-unavailable = { $path } kimlik dosyası "{ $signer }" imzalayıcısını belirtir. Bu kimlik, onu oluşturan programı gerektirir. Hizmet yeni bir kimlik oluşturmayacak.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = GECİKME
 msg-no-paths = yol yok
 
 # -- IPC errors --
-error-no-link = hedef nokta eşleştirilmemiş. Önce `lptr control request <point>` komutunu çalıştırın.
+error-no-link = hedef noktayla bağlantı yok. Önce `lptr control request <point>` komutunu çalıştırın.
 error-prefix-empty = nokta bağımsız değişkeni boş
 error-prefix-too-long = nokta bağımsız değişkeni çok uzun ({ $len } karakter, en fazla { $max })
 error-prefix-too-short = nokta öneki çok kısa ({ $len } karakter, en az { $min })
 error-prefix-not-base32 = nokta bağımsız değişkeni base32 alfabesi dışında karakterler içeriyor
-error-already-pending = bir eşleştirme isteği zaten beklemede
-error-link-exists = hedef zaten eşleştirilmiş
+error-already-pending = bir bağlantı isteği zaten beklemede
+error-link-exists = hedefle zaten bağlantı var
+error-peer-link-exists = { $peer }, mevcut bir bağlantı olduğunu bildiriyor. O noktada `lptr grant revoke` komutunu çalıştırın, ardından isteği yeniden gönderin.
 error-cooldown-active = bekleme süresi aktif: sonraki denemeye { $remaining } saniye kaldı
 error-request-not-found = istek bulunamadı: { $id }
 error-wrong-state = { $id } isteği { $state } durumunda, { $expected } bekleniyordu
-error-wrong-pick = yanlış doğrulama seçimi. Eşleştirme tamamlanamadı.
+error-wrong-pick = yanlış doğrulama seçimi. Bağlantı tamamlanamadı.
 error-verification-timeout = doğrulama penceresinin süresi doldu
 error-peer-binding-mismatch = eşin kimliği hedefle eşleşmiyor
 error-target-not-found = keşif sonucunda "{ $prefix }" için hedef bulunamadı
@@ -86,13 +87,15 @@ msg-overlay-peer-id = eş: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } sn
 header-status = DURUM
 header-last-seen = SON GÖRÜLME
-msg-no-control-links = eşleştirilmiş nokta yok
+msg-no-control-links = kontrol bağlantısı yok
+msg-no-grants = yetki yok
 msg-no-grant-requests = bekleyen istek yok
 status-online = çevrimiçi
 status-offline = çevrimdışı
-msg-link-complete = { $peer } ile eşleştirildi
-msg-link-failed = eşleştirme başarısız oldu: { $detail }
+msg-link-complete = { $peer } ile bağlantı kuruldu
+msg-link-failed = bağlantı başarısız oldu: { $detail }
 msg-point-removed = nokta kaldırıldı
+msg-point-removed-hint = noktaya yeniden bağlanmak için `lptr control request <point>` veya `lptr grant add <point>` komutunu çalıştırın
 msg-pick-prompt = 1, 2 veya 3 seçin:
 msg-link-denied-or-failed = hedef reddetti veya doğrulama başarısız oldu
 msg-handshake-rejections-one = son bir saniyede 1 el sıkışma reddedildi
@@ -201,11 +204,11 @@ emoji-63 = toplu iğne
 
 # -- Status screen --
 status-service-line = hizmet: { $state } (v{ $version }, çalışma süresi { $uptime } sn)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = bağlantılar: { $control } kontrol, { $grant } yetki, { $online } çevrimiçi
 status-discovery-line = keşif: duyuru { $adv }
 service-status-stopped = hizmet: durduruldu. Başlatın: lptr service run
 service-status-not-responding = hizmet: yanıt vermiyor
-msg-wrong-pick = yanlış seçim: eşleştirme tamamlanamadı
+msg-wrong-pick = yanlış seçim: bağlantı tamamlanamadı
 msg-request-ended = istek { $id } { $state }
 
 # -- Client connector errors --
@@ -215,39 +218,48 @@ error-lost-connection = hizmetle bağlantı kesildi
 error-protocol = protokol hatası: { $detail }
 error-invalid-pick-number = geçersiz seçim numarası
 
-error-wire-responder-exited = eşleştirme yanıtlayıcısı, değişim tamamlanmadan önce sonlandı
+error-wire-responder-exited = bağlantı yanıtlayıcısı, değişim tamamlanmadan önce sonlandı
 error-expected-input = seçim girişi iletisi bekleniyordu
-msg-link-cancelled = eşleştirme isteği iptal edildi
-msg-link-cancelled-by-requester = istek sahibi eşleştirme isteğini iptal etti
+msg-link-cancelled = bağlantı isteği iptal edildi
+msg-link-cancelled-by-requester = istek sahibi bağlantı isteğini iptal etti
 
 error-peer-rejected = eş bağlantıyı reddetti. Eş bu cihazı kaldırmış olabilir. `lptr point remove <point>` komutunu çalıştırın ve yeni bir `lptr control request` gönderin.
 error-dial-failed = bağlantı başarısız oldu: { $detail }
 error-dial-walk-timeout = hiçbir aday { $secs } saniye içinde yanıt vermedi
+
+# -- Link and grant output --
+header-link = BAĞLANTI
+header-kind = TÜR
+header-request-id = İSTEK KİMLİĞİ
+header-remaining = KALAN
+header-since = BAĞLANTI TARİHİ
+header-granted = YETKİ TARİHİ
+header-processes = SÜREÇLER
+link-none = -
+link-control = kontrol
+link-grant = yetki
+link-both = ikisi de
+kind-control = kontrol
+kind-grant = yetki
+error-no-grant = bu nokta için yetki yok
+error-no-provider = hedef nokta { $capability } hizmeti sunmuyor
+msg-grant-exists = { $peer } bu noktayı zaten kontrol ediyor
+msg-grant-complete = { $peer } artık bu noktayı kontrol edebilir
+msg-grant-revoked = { $peer } ({ $name }) için verilen yetki kaldırıldı
+msg-grant-revoke-counts = kapatılan oturumlar: { $sessions }, sonlandırılan süreçler: { $processes }
+label-granted = Yetki tarihi
+label-status = Durum
+label-address = Adres
+label-network = Ağ
+label-processes = Süreçler
+status-requests-line = istekler: { $pending } beklemede
+status-sessions-line = oturumlar: { $sessions }
+status-processes-line = süreçler: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = bu komut kaldırıldı. Bunun yerine `control` kullanın.
+usage-removed-use-grant = bu komut kaldırıldı. Bunun yerine `grant` kullanın.
+usage-point-list-removed = `point list` kaldırıldı. `control list`, `grant list` veya `point discover` kullanın.
+
 msg-discovery-no-point = yakında nokta yok
 msg-discovery-points-nearby = yakında { $count } nokta var
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

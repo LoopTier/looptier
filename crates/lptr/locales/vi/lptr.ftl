@@ -26,7 +26,7 @@ error-missing-key-with-trust = tệp khóa bị thiếu: { $path }. Tệp tin c�
 error-loose-permissions = tệp khóa { $path } có chế độ { $mode }; phải gỡ bỏ quyền truy cập của nhóm và người khác. Chạy: chmod go= { $path }
 error-loose-dir-permissions = thư mục danh tính { $path } có chế độ { $mode }; phải gỡ bỏ quyền truy cập của nhóm và người khác. Chạy: chmod go= { $path }
 error-identity-exists = tệp danh tính đã tồn tại: { $path }
-error-identity-v1 = danh tính có dạng phiên bản 1 đã ngừng sử dụng. Di chuyển ba mục này sang vị trí khác, rồi khởi động lại dịch vụ: { $identity }, { $trust }, { $paths }. Các hồ sơ mạng được giữ nguyên. Ghép cặp lại các thiết bị sau khi di chuyển.
+error-identity-v1 = danh tính có dạng phiên bản 1 đã ngừng sử dụng. Di chuyển ba mục này sang vị trí khác, rồi khởi động lại dịch vụ: { $identity }, { $trust }, { $paths }. Các hồ sơ mạng được giữ nguyên. Liên kết lại các thiết bị sau khi di chuyển.
 error-identity-signer-unavailable = tệp danh tính { $path } nêu trình ký "{ $signer }". Danh tính này cần chương trình đã tạo ra nó. Dịch vụ sẽ không tạo danh tính mới.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = ĐỘ TRỄ
 msg-no-paths = không có đường dẫn nào
 
 # -- IPC errors --
-error-no-link = điểm đích chưa được ghép cặp. Trước tiên, hãy chạy `lptr control request <point>`.
+error-no-link = không có liên kết với điểm đích. Trước tiên, hãy chạy `lptr control request <point>`.
 error-prefix-empty = đối số điểm bị trống
 error-prefix-too-long = đối số điểm quá dài ({ $len } ký tự, tối đa { $max })
 error-prefix-too-short = tiền tố điểm quá ngắn ({ $len } ký tự, tối thiểu { $min })
 error-prefix-not-base32 = đối số điểm chứa ký tự ngoài bảng chữ cái base32
-error-already-pending = đã có một yêu cầu ghép cặp đang chờ xử lý
-error-link-exists = đích đã được ghép cặp
+error-already-pending = đã có một yêu cầu liên kết đang chờ xử lý
+error-link-exists = đã có liên kết với đích
+error-peer-link-exists = { $peer } báo đã có liên kết. Hãy chạy `lptr grant revoke` trên điểm đó, rồi gửi lại yêu cầu.
 error-cooldown-active = đang trong thời gian chờ: còn { $remaining } giây nữa mới đến lần thử tiếp theo
 error-request-not-found = không tìm thấy yêu cầu: { $id }
 error-wrong-state = yêu cầu { $id } đang ở trạng thái { $state }, trạng thái mong đợi là { $expected }
-error-wrong-pick = lựa chọn xác minh sai. Việc ghép cặp chưa hoàn tất.
+error-wrong-pick = lựa chọn xác minh sai. Liên kết chưa hoàn tất.
 error-verification-timeout = cửa sổ xác minh đã hết hạn
 error-peer-binding-mismatch = danh tính của thiết bị ngang hàng không khớp với đích
 error-target-not-found = không tìm thấy đích nào cho "{ $prefix }" trong kết quả khám phá
@@ -86,13 +87,15 @@ msg-overlay-peer-id = thiết bị ngang hàng: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } giây
 header-status = TRẠNG THÁI
 header-last-seen = LẦN CUỐI THẤY
-msg-no-control-links = không có điểm nào đã ghép cặp
+msg-no-control-links = không có liên kết điều khiển nào
+msg-no-grants = không có quyền điều khiển nào đã cấp
 msg-no-grant-requests = không có yêu cầu nào đang chờ xử lý
 status-online = trực tuyến
 status-offline = ngoại tuyến
-msg-link-complete = đã ghép cặp với { $peer }
-msg-link-failed = ghép cặp thất bại: { $detail }
+msg-link-complete = đã liên kết với { $peer }
+msg-link-failed = liên kết thất bại: { $detail }
 msg-point-removed = đã xóa điểm
+msg-point-removed-hint = để liên kết lại điểm, hãy chạy `lptr control request <point>` hoặc `lptr grant add <point>`
 msg-pick-prompt = Chọn 1, 2 hoặc 3:
 msg-link-denied-or-failed = đích đã từ chối hoặc xác minh thất bại
 msg-handshake-rejections-one = đã từ chối 1 lần bắt tay trong giây vừa qua
@@ -201,53 +204,69 @@ emoji-63 = ghim
 
 # -- Status screen --
 status-service-line = dịch vụ: { $state } (v{ $version }, thời gian hoạt động { $uptime } giây)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = liên kết: { $control } điều khiển, { $grant } cấp quyền, { $online } trực tuyến
 status-discovery-line = khám phá: quảng bá { $adv }
 service-status-stopped = dịch vụ: đã dừng. Bắt đầu bằng: lptr service run
 service-status-not-responding = dịch vụ: không phản hồi
-msg-wrong-pick = lựa chọn sai: việc ghép cặp chưa hoàn tất
+msg-wrong-pick = lựa chọn sai: liên kết chưa hoàn tất
 msg-request-ended = yêu cầu { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = không có dịch vụ nào đang chạy. Bắt đầu bằng: lptr service run
-error-service-no-reply = dịch vụ không trả lời trong { $secs } giây. Khởi động lại bằng: lptr service run
+error-service-no-reply =
+    { $secs ->
+        [one] dịch vụ không trả lời trong { $secs } giây. Khởi động lại bằng: lptr service run
+       *[other] dịch vụ không trả lời trong { $secs } giây. Khởi động lại bằng: lptr service run
+    }
 error-lost-connection = mất kết nối đến dịch vụ
 error-protocol = lỗi giao thức: { $detail }
 error-invalid-pick-number = số lựa chọn không hợp lệ
 
-error-wire-responder-exited = bên phản hồi ghép cặp đã thoát trước khi trao đổi hoàn tất
+error-wire-responder-exited = bên phản hồi liên kết đã thoát trước khi trao đổi hoàn tất
 error-expected-input = mong đợi một thông báo nhập lựa chọn
-msg-link-cancelled = yêu cầu ghép cặp đã bị hủy
-msg-link-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu ghép cặp
+msg-link-cancelled = yêu cầu liên kết đã bị hủy
+msg-link-cancelled-by-requester = bên yêu cầu đã hủy yêu cầu liên kết
 
 error-peer-rejected = thiết bị ngang hàng đã từ chối kết nối. Thiết bị ngang hàng có thể đã xóa thiết bị này. Hãy chạy `lptr point remove <point>` rồi gửi `lptr control request` mới.
 error-dial-failed = kết nối thất bại: { $detail }
-error-dial-walk-timeout = không có ứng viên nào trả lời trong { $secs } giây
+error-dial-walk-timeout =
+    { $secs ->
+        [one] không có ứng viên nào trả lời trong { $secs } giây
+       *[other] không có ứng viên nào trả lời trong { $secs } giây
+    }
+# -- Link and grant output --
+header-link = LIÊN KẾT
+header-kind = LOẠI
+header-request-id = ID
+header-remaining = CÒN LẠI
+header-since = TỪ
+header-granted = ĐÃ CẤP
+header-processes = TIẾN TRÌNH
+link-none = -
+link-control = điều khiển
+link-grant = cấp quyền
+link-both = cả hai
+kind-control = điều khiển
+kind-grant = cấp quyền
+error-no-grant = không có quyền điều khiển nào được cấp cho điểm đó
+error-no-provider = điểm đích không cung cấp { $capability }
+msg-grant-exists = { $peer } đã điều khiển điểm này
+msg-grant-complete = { $peer } giờ có thể điều khiển điểm này
+msg-grant-revoked = quyền điều khiển của { $peer } ({ $name }) đã bị thu hồi
+msg-grant-revoke-counts = phiên đã đóng: { $sessions }, tiến trình đã kết thúc: { $processes }
+label-granted = Đã cấp
+label-status = Trạng thái
+label-address = Địa chỉ
+label-network = Mạng
+label-processes = Tiến trình
+status-requests-line = yêu cầu: { $pending } đang chờ
+status-sessions-line = phiên: { $sessions }
+status-processes-line = tiến trình: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = lệnh này đã bị xóa. Hãy dùng `control`.
+usage-removed-use-grant = lệnh này đã bị xóa. Hãy dùng `grant`.
+usage-point-list-removed = `point list` đã bị xóa. Hãy dùng `control list`, `grant list` hoặc `point discover`.
+
 msg-discovery-no-point = không có điểm nào ở gần
 msg-discovery-points-nearby = { $count } điểm ở gần
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

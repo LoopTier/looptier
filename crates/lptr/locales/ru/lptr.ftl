@@ -26,7 +26,7 @@ error-missing-key-with-trust = файл ключа отсутствует: { $pa
 error-loose-permissions = файл ключа { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-loose-dir-permissions = каталог идентификации { $path } имеет режим { $mode }; уберите доступ для группы и остальных. Выполните: chmod go= { $path }
 error-identity-exists = файл идентификации уже существует: { $path }
-error-identity-v1 = идентификация имеет устаревший формат версии 1. Переместите эти три объекта в другое место, затем снова запустите службу: { $identity }, { $trust }, { $paths }. Сетевые профили останутся на месте. После перемещения снова сопрягите устройства.
+error-identity-v1 = идентификация имеет устаревший формат версии 1. Переместите эти три объекта в другое место, затем снова запустите службу: { $identity }, { $trust }, { $paths }. Сетевые профили останутся на месте. После перемещения снова установите связь между устройствами.
 error-identity-signer-unavailable = файл идентификации { $path } указывает тип подписанта "{ $signer }". Для этой идентификации требуется программа, которая её создала. Служба не создаст новую идентификацию.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = ЗАДЕРЖКА
 msg-no-paths = нет путей
 
 # -- IPC errors --
-error-no-link = целевая точка не сопряжена. Сначала выполните `lptr control request <point>`.
+error-no-link = связь с целевой точкой отсутствует. Сначала выполните `lptr control request <point>`.
 error-prefix-empty = аргумент точки пуст
 error-prefix-too-long = аргумент точки слишком длинный (символов: { $len }, максимум { $max })
 error-prefix-too-short = префикс точки слишком короткий (символов: { $len }, минимум { $min })
 error-prefix-not-base32 = аргумент точки содержит символы вне алфавита base32
-error-already-pending = запрос на сопряжение уже ожидает ответа
-error-link-exists = цель уже сопряжена
+error-already-pending = запрос на установление связи уже ожидает ответа
+error-link-exists = связь с целевой точкой уже существует
+error-peer-link-exists = { $peer } сообщает о существующей связи. Выполните `lptr grant revoke` на этой точке, затем отправьте запрос ещё раз.
 error-cooldown-active = действует задержка: до следующей попытки осталось секунд: { $remaining }
 error-request-not-found = запрос не найден: { $id }
 error-wrong-state = запрос { $id } находится в состоянии { $state }, ожидалось { $expected }
-error-wrong-pick = неверный выбор при проверке. Сопряжение не завершено.
+error-wrong-pick = неверный выбор при проверке. Связь не установлена.
 error-verification-timeout = истекло время окна проверки
 error-peer-binding-mismatch = идентификация узла не соответствует цели
 error-target-not-found = цель для "{ $prefix }" не найдена в результате обнаружения
@@ -86,13 +87,15 @@ msg-overlay-peer-id = узел: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } с
 header-status = СТАТУС
 header-last-seen = ПОСЛЕДНИЙ РАЗ
-msg-no-control-links = нет сопряжённых точек
+msg-no-control-links = нет связей управления
+msg-no-grants = нет разрешений на управление
 msg-no-grant-requests = нет ожидающих запросов
 status-online = в сети
 status-offline = не в сети
-msg-link-complete = сопряжено с { $peer }
-msg-link-failed = сопряжение не удалось: { $detail }
+msg-link-complete = связь с { $peer } установлена
+msg-link-failed = не удалось установить связь: { $detail }
 msg-point-removed = точка удалена
+msg-point-removed-hint = чтобы снова связать точку, выполните `lptr control request <point>` или `lptr grant add <point>`
 msg-pick-prompt = Выберите 1, 2 или 3:
 msg-link-denied-or-failed = цель отклонила запрос, либо проверка не удалась
 msg-handshake-rejections-one = отклонено рукопожатий за последнюю секунду: 1
@@ -202,11 +205,11 @@ emoji-63 = булавка
 
 # -- Status screen --
 status-service-line = служба: { $state } (v{ $version }, время работы { $uptime } с)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = связи управления: { $control }, разрешения на управление: { $grant }, в сети: { $online }
 status-discovery-line = обнаружение: анонс { $adv }
 service-status-stopped = служба: остановлена. Запустите: lptr service run
 service-status-not-responding = служба: не отвечает
-msg-wrong-pick = неверный выбор: сопряжение не завершено
+msg-wrong-pick = неверный выбор: связь не установлена
 msg-request-ended = запрос { $id } { $state }
 
 # -- Client connector errors --
@@ -221,10 +224,10 @@ error-lost-connection = соединение со службой потерян�
 error-protocol = ошибка протокола: { $detail }
 error-invalid-pick-number = недопустимый номер выбора
 
-error-wire-responder-exited = обработчик сопряжения завершился раньше, чем закончился обмен
+error-wire-responder-exited = обработчик связи завершился раньше, чем закончился обмен
 error-expected-input = ожидалось сообщение с выбором
-msg-link-cancelled = запрос на сопряжение отменён
-msg-link-cancelled-by-requester = инициатор отменил запрос на сопряжение
+msg-link-cancelled = запрос на установление связи отменён
+msg-link-cancelled-by-requester = инициатор отменил запрос на установление связи
 
 error-peer-rejected = узел отклонил соединение. Возможно, узел удалил это устройство. Выполните `lptr point remove <point>` и отправьте новый `lptr control request`.
 error-dial-failed = не удалось подключиться: { $detail }
@@ -234,31 +237,39 @@ error-dial-walk-timeout =
         [few] ни один кандидат не ответил за { $secs } секунды
        *[other] ни один кандидат не ответил за { $secs } секунд
     }
+# -- Link and grant output --
+header-link = СВЯЗЬ
+header-kind = ТИП
+header-request-id = ID
+header-remaining = ОСТАЛОСЬ
+header-since = С МОМЕНТА
+header-granted = ПРЕДОСТАВЛЕНО
+header-processes = ПРОЦЕССЫ
+link-none = -
+link-control = управление
+link-grant = разрешение
+link-both = обе
+kind-control = управление
+kind-grant = разрешение
+error-no-grant = для этой точки нет разрешения на управление
+error-no-provider = целевая точка не предоставляет функцию { $capability }
+msg-grant-exists = { $peer } уже управляет этой точкой
+msg-grant-complete = теперь { $peer } может управлять этой точкой
+msg-grant-revoked = разрешение на управление для { $peer } ({ $name }) удалено
+msg-grant-revoke-counts = сеансов закрыто: { $sessions }, процессов завершено: { $processes }
+label-granted = Предоставлено
+label-status = Состояние
+label-address = Адрес
+label-network = Сеть
+label-processes = Процессы
+status-requests-line = ожидающих запросов: { $pending }
+status-sessions-line = сеансов: { $sessions }
+status-processes-line = процессов: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = эта команда удалена. Вместо неё используйте `control`.
+usage-removed-use-grant = эта команда удалена. Вместо неё используйте `grant`.
+usage-point-list-removed = команда `point list` удалена. Используйте `control list`, `grant list` или `point discover`.
+
 msg-discovery-no-point = поблизости нет точек
 msg-discovery-points-nearby = точек поблизости: { $count }
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

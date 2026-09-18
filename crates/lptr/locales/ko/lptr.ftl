@@ -26,7 +26,7 @@ error-missing-key-with-trust = 키 파일을 찾을 수 없습니다: { $path }.
 error-loose-permissions = 키 파일 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-loose-dir-permissions = ID 디렉터리 { $path }의 모드가 { $mode }입니다. 그룹 및 기타 사용자의 접근 권한을 제거해야 합니다. 실행: chmod go= { $path }
 error-identity-exists = ID 파일이 이미 존재합니다: { $path }
-error-identity-v1 = ID가 사용이 중단된 버전 1 형식입니다. 다음 세 항목을 다른 위치로 옮긴 후 서비스를 다시 시작하세요: { $identity }, { $trust }, { $paths }. 네트워크 프로필은 그대로 유지됩니다. 항목을 옮긴 후 포인트를 다시 페어링하세요.
+error-identity-v1 = ID가 사용이 중단된 버전 1 형식입니다. 다음 세 항목을 다른 위치로 옮긴 후 서비스를 다시 시작하세요: { $identity }, { $trust }, { $paths }. 네트워크 프로필은 그대로 유지됩니다. 항목을 옮긴 후 포인트를 다시 링크하세요.
 error-identity-signer-unavailable = ID 파일 { $path }에 서명자 "{ $signer }"이(가) 지정되어 있습니다. 이 ID에는 해당 ID를 생성한 프로그램이 필요합니다. 서비스는 새 ID를 생성하지 않습니다.
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = 지연 시간
 msg-no-paths = 경로가 없습니다
 
 # -- IPC errors --
-error-no-link = 대상 포인트가 페어링되지 않았습니다. 먼저 `lptr control request <point>`를 실행하세요.
+error-no-link = 대상 포인트와의 링크가 없습니다. 먼저 `lptr control request <point>`를 실행하세요.
 error-prefix-empty = 포인트 인수가 비어 있습니다
 error-prefix-too-long = 포인트 인수가 너무 깁니다 ({ $len }자, 최대 { $max })
 error-prefix-too-short = 포인트 접두사가 너무 짧습니다 ({ $len }자, 최소 { $min })
 error-prefix-not-base32 = 포인트 인수에 base32 알파벳 이외의 문자가 포함되어 있습니다
-error-already-pending = 페어링 요청이 이미 대기 중입니다
-error-link-exists = 대상이 이미 페어링되어 있습니다
+error-already-pending = 링크 요청이 이미 대기 중입니다
+error-link-exists = 대상과의 링크가 이미 있습니다
+error-peer-link-exists = { $peer }이(가) 기존 링크를 보고했습니다. 해당 포인트에서 `lptr grant revoke`를 실행한 후 요청을 다시 보내세요.
 error-cooldown-active = 대기 시간이 진행 중입니다: 다음 시도까지 { $remaining }초 남음
 error-request-not-found = 요청을 찾을 수 없습니다: { $id }
 error-wrong-state = 요청 { $id }의 상태가 { $state }입니다 (예상 상태: { $expected })
-error-wrong-pick = 검증 중 잘못된 선택입니다. 페어링이 완료되지 않았습니다.
+error-wrong-pick = 검증 선택이 잘못되었습니다. 링크가 완료되지 않았습니다.
 error-verification-timeout = 검증 시간이 만료되었습니다
 error-peer-binding-mismatch = 상대방의 ID가 대상과 일치하지 않습니다
 error-target-not-found = 검색 결과에서 "{ $prefix }"와 일치하는 대상을 찾을 수 없습니다
@@ -86,15 +87,19 @@ msg-overlay-peer-id = 상대방: { $peer }
 msg-verification-emoji = { $emoji } - { $secs }초
 header-status = 상태
 header-last-seen = 마지막 접속
-msg-no-control-links = 페어링된 포인트가 없습니다
+msg-no-control-links = 제어 링크가 없습니다
+msg-no-grants = 부여한 제어 권한이 없습니다
 msg-no-grant-requests = 대기 중인 요청이 없습니다
 status-online = 온라인
 status-offline = 오프라인
-msg-link-complete = { $peer }와(과) 페어링되었습니다
-msg-link-failed = 페어링에 실패했습니다: { $detail }
+msg-link-complete = { $peer }와(과) 링크되었습니다
+msg-link-failed = 링크에 실패했습니다: { $detail }
 msg-point-removed = 포인트가 제거되었습니다
+msg-point-removed-hint = 포인트를 다시 링크하려면 `lptr control request <point>` 또는 `lptr grant add <point>`를 실행하세요
 msg-pick-prompt = 1, 2, 3 중에서 선택하세요:
 msg-link-denied-or-failed = 대상이 요청을 거부했거나 검증에 실패했습니다
+msg-link-cancelled = 링크 요청이 취소되었습니다
+msg-link-cancelled-by-requester = 요청자가 링크 요청을 취소했습니다
 msg-handshake-rejections-one = 지난 1초 동안 핸드셰이크 1건이 거부되었습니다
 msg-handshake-rejections = 지난 1초 동안 핸드셰이크 { $count }건이 거부되었습니다
 error-ping-connection-failed = 상대방에 대한 연결이 실패했습니다
@@ -201,53 +206,68 @@ emoji-63 = 압정
 
 # -- Status screen --
 status-service-line = 서비스: { $state } (v{ $version }, 가동 시간 { $uptime }초)
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = 링크: 제어 { $control }개, 권한 부여 { $grant }개, 온라인 { $online }개
 status-discovery-line = 검색: 광고 중 { $adv }
 service-status-stopped = 서비스: 중지됨. 실행: lptr service run
 service-status-not-responding = 서비스: 응답 없음
-msg-wrong-pick = 잘못된 선택: 페어링이 완료되지 않았습니다
+msg-wrong-pick = 잘못된 선택: 링크가 완료되지 않았습니다
 msg-request-ended = 요청 { $id } { $state }
 
 # -- Client connector errors --
 error-no-service = 서비스가 실행되고 있지 않습니다. 실행: lptr service run
-error-service-no-reply = 서비스가 { $secs }초 안에 응답하지 않았습니다. 다시 실행: lptr service run
+error-service-no-reply =
+    { $secs ->
+        [one] 서비스가 { $secs }초 안에 응답하지 않았습니다. 다시 실행: lptr service run
+       *[other] 서비스가 { $secs }초 안에 응답하지 않았습니다. 다시 실행: lptr service run
+    }
 error-lost-connection = 서비스와의 연결이 끊어졌습니다
 error-protocol = 프로토콜 오류: { $detail }
 error-invalid-pick-number = 선택 번호가 유효하지 않습니다
 
-error-wire-responder-exited = 페어링 응답자가 교환이 완료되기 전에 종료되었습니다
+error-wire-responder-exited = 링크 응답자가 교환이 완료되기 전에 종료되었습니다
 error-expected-input = 선택 입력 메시지를 예상했습니다
-msg-link-cancelled = 페어링 요청이 취소되었습니다
-msg-link-cancelled-by-requester = 요청자가 페어링 요청을 취소했습니다
 
 error-peer-rejected = 상대방이 연결을 거부했습니다. 상대방이 이 기기를 제거했을 수 있습니다. `lptr point remove <point>`를 실행한 후 새 `lptr control request`를 보내세요.
 error-dial-failed = 연결에 실패했습니다: { $detail }
-error-dial-walk-timeout = { $secs }초 안에 응답한 후보가 없습니다
+error-dial-walk-timeout =
+    { $secs ->
+        [one] { $secs }초 안에 응답한 후보가 없습니다
+       *[other] { $secs }초 안에 응답한 후보가 없습니다
+    }
+
+# -- Link and grant output --
+header-link = 링크
+header-kind = 종류
+header-request-id = ID
+header-remaining = 남은 시간
+header-since = 링크 시각
+header-granted = 부여 시각
+header-processes = 프로세스
+link-none = -
+link-control = 제어
+link-grant = 권한 부여
+link-both = 모두
+kind-control = 제어
+kind-grant = 권한 부여
+error-no-grant = 해당 포인트에 부여한 제어 권한이 없습니다
+error-no-provider = 대상 포인트가 { $capability } 기능을 제공하지 않습니다
+msg-grant-exists = { $peer }이(가) 이미 이 포인트를 제어하고 있습니다
+msg-grant-complete = 이제 { $peer }이(가) 이 포인트를 제어할 수 있습니다
+msg-grant-revoked = { $peer } ({ $name })에게 부여한 제어 권한을 삭제했습니다
+msg-grant-revoke-counts = 종료한 세션: { $sessions }개, 종료한 프로세스: { $processes }개
+label-granted = 부여 시각
+label-status = 상태
+label-address = 주소
+label-network = 네트워크
+label-processes = 프로세스
+status-requests-line = 요청: 대기 중 { $pending }개
+status-sessions-line = 세션: { $sessions }개
+status-processes-line = 프로세스: { $processes }개
+
+# -- Removed commands --
+usage-removed-use-control = 이 명령은 제거되었습니다. 대신 `control`을 사용하세요.
+usage-removed-use-grant = 이 명령은 제거되었습니다. 대신 `grant`를 사용하세요.
+usage-point-list-removed = `point list`는 제거되었습니다. `control list`, `grant list` 또는 `point discover`를 사용하세요.
+
 msg-discovery-no-point = 근처에 포인트가 없습니다
 msg-discovery-points-nearby = 근처에 포인트가 { $count }개 있습니다
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

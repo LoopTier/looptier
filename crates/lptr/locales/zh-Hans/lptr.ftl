@@ -26,7 +26,7 @@ error-missing-key-with-trust = 找不到密钥文件: { $path }。信任文件�
 error-loose-permissions = 密钥文件 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
 error-loose-dir-permissions = 身份目录 { $path } 的权限模式为 { $mode }；必须移除群组与其他用户的访问权限。请执行: chmod go= { $path }
 error-identity-exists = 身份文件已存在: { $path }
-error-identity-v1 = 该身份采用已停用的版本 1 格式。请将以下三项移走，然后重新启动服务：{ $identity }、{ $trust }、{ $paths }。网络配置会保留。移走后，请重新配对设备。
+error-identity-v1 = 该身份采用已停用的版本 1 格式。请将以下三项移走，然后重新启动服务：{ $identity }、{ $trust }、{ $paths }。网络配置会保留。移走后，请重新链接设备。
 error-identity-signer-unavailable = 身份文件 { $path } 指定的签名器是 "{ $signer }"。此身份需要创建它的程序才能使用。服务不会创建新的身份。
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = 延迟
 msg-no-paths = 没有路径
 
 # -- IPC errors --
-error-no-link = 目标节点尚未配对。请先执行 `lptr control request <point>`。
+error-no-link = 与目标节点不存在链接。请先执行 `lptr control request <point>`。
 error-prefix-empty = 节点参数为空
 error-prefix-too-long = 节点参数过长（{ $len } 个字符，上限为 { $max }）
 error-prefix-too-short = 节点前缀过短（{ $len } 个字符，下限为 { $min }）
 error-prefix-not-base32 = 节点参数包含 base32 字母表以外的字符
-error-already-pending = 已有一个配对请求正在等待中
-error-link-exists = 目标已配对
+error-already-pending = 已有一个链接请求待处理
+error-link-exists = 与目标已存在链接
+error-peer-link-exists = { $peer } 报告已有链接。请在该节点上执行 `lptr grant revoke`，然后重新发送请求。
 error-cooldown-active = 冷却时间仍在进行: 距离下次尝试还剩 { $remaining } 秒
 error-request-not-found = 找不到请求: { $id }
 error-wrong-state = 请求 { $id } 当前状态为 { $state }，预期状态为 { $expected }
-error-wrong-pick = 验证时选择错误。配对未完成。
+error-wrong-pick = 验证时选择错误。链接未完成。
 error-verification-timeout = 验证时间已过期
 error-peer-binding-mismatch = 对方的身份与目标不符
 error-target-not-found = 在发现结果中找不到符合“{ $prefix }”的目标
@@ -86,13 +87,15 @@ msg-overlay-peer-id = 对方: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = 状态
 header-last-seen = 最后上线
-msg-no-control-links = 没有已配对的节点
+msg-no-control-links = 没有控制链接
+msg-no-grants = 没有授权
 msg-no-grant-requests = 没有待处理的请求
 status-online = 在线
 status-offline = 离线
-msg-link-complete = 已与 { $peer } 配对
-msg-link-failed = 配对失败: { $detail }
+msg-link-complete = 已与 { $peer } 建立链接
+msg-link-failed = 链接失败: { $detail }
 msg-point-removed = 节点已移除
+msg-point-removed-hint = 要重新链接该节点，请执行 `lptr control request <point>` 或 `lptr grant add <point>`
 msg-pick-prompt = 请选择 1、2 或 3:
 msg-link-denied-or-failed = 目标拒绝了请求，或验证失败
 msg-handshake-rejections-one = 上一秒有 1 次握手遭拒绝
@@ -201,11 +204,11 @@ emoji-63 = 图钉
 
 # -- Status screen --
 status-service-line = 服务: { $state }（v{ $version }，运行时间 { $uptime } 秒）
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = 链接: 控制 { $control }，授权 { $grant }，在线 { $online }
 status-discovery-line = 发现: 正在广播 { $adv }
 service-status-stopped = 服务: 已停止。请执行: lptr service run
 service-status-not-responding = 服务: 无响应
-msg-wrong-pick = 选择错误: 配对未完成
+msg-wrong-pick = 选择错误: 链接未完成
 msg-request-ended = 请求 { $id } { $state }
 
 # -- Client connector errors --
@@ -215,39 +218,48 @@ error-lost-connection = 与服务的连接已断开
 error-protocol = 协议错误: { $detail }
 error-invalid-pick-number = 选择编号无效
 
-error-wire-responder-exited = 配对响应方在交换完成前已退出
+error-wire-responder-exited = 链接响应方在交换完成前已退出
 error-expected-input = 预期收到选择输入消息
-msg-link-cancelled = 配对请求已取消
-msg-link-cancelled-by-requester = 请求方取消了配对请求
+msg-link-cancelled = 链接请求已取消
+msg-link-cancelled-by-requester = 请求方取消了链接请求
 
 error-peer-rejected = 对方拒绝了连接。对方可能已移除此设备。请执行 `lptr point remove <point>`，然后发送新的 `lptr control request`。
 error-dial-failed = 连接失败: { $detail }
 error-dial-walk-timeout = 没有候选地址在 { $secs } 秒内响应
+
+# -- Link and grant output --
+header-link = 链接
+header-kind = 类型
+header-request-id = 请求 ID
+header-remaining = 剩余时间
+header-since = 链接时间
+header-granted = 授权时间
+header-processes = 进程
+link-none = -
+link-control = 控制
+link-grant = 授权
+link-both = 两者
+kind-control = 控制
+kind-grant = 授权
+error-no-grant = 该节点没有授权
+error-no-provider = 目标节点未提供 { $capability } 功能
+msg-grant-exists = { $peer } 已可控制此节点
+msg-grant-complete = { $peer } 现在可以控制此节点
+msg-grant-revoked = 已撤销 { $peer }（{ $name }）的授权
+msg-grant-revoke-counts = 已关闭的会话: { $sessions }，已结束的进程: { $processes }
+label-granted = 授权时间
+label-status = 状态
+label-address = 地址
+label-network = 网络
+label-processes = 进程
+status-requests-line = 请求: { $pending } 个待处理
+status-sessions-line = 会话: { $sessions }
+status-processes-line = 进程: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = 此命令已移除。请改用 `control`。
+usage-removed-use-grant = 此命令已移除。请改用 `grant`。
+usage-point-list-removed = `point list` 已移除。请改用 `control list`、`grant list` 或 `point discover`。
+
 msg-discovery-no-point = 附近没有节点
 msg-discovery-points-nearby = 附近有 { $count } 个节点
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }

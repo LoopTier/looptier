@@ -26,7 +26,7 @@ error-missing-key-with-trust = 鍵ファイルが見つかりません: { $path 
 error-loose-permissions = 鍵ファイル { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-loose-dir-permissions = ID ディレクトリ { $path } のモードは { $mode } です。グループとその他のアクセス権を削除してください。実行: chmod go= { $path }
 error-identity-exists = ID ファイルは既に存在します: { $path }
-error-identity-v1 = ID は廃止されたバージョン 1 の形式です。次の 3 項目を別の場所に移動してから、サービスを再度開始してください: { $identity }, { $trust }, { $paths }。ネットワークのプロファイルは残ります。移動後にデバイスを再度ペアリングしてください。
+error-identity-v1 = ID は廃止されたバージョン 1 の形式です。次の 3 項目を別の場所に移動してから、サービスを再度開始してください: { $identity }, { $trust }, { $paths }。ネットワークのプロファイルは残ります。移動後にデバイスを再度リンクしてください。
 error-identity-signer-unavailable = ID ファイル { $path } は署名者 "{ $signer }" を指定しています。この ID を使うには、作成したプログラムが必要です。サービスは新しい ID を作成しません。
 
 # -- Informational messages --
@@ -54,17 +54,18 @@ header-latency = レイテンシ
 msg-no-paths = パスがありません
 
 # -- IPC errors --
-error-no-link = 対象のポイントはペアリングされていません。先に `lptr control request <point>` を実行してください。
+error-no-link = 対象ポイントとのリンクはありません。先に `lptr control request <point>` を実行してください。
 error-prefix-empty = ポイント引数が空です
 error-prefix-too-long = ポイント引数が長すぎます（{ $len } 文字、上限は { $max }）
 error-prefix-too-short = ポイントのプレフィックスが短すぎます（{ $len } 文字、下限は { $min }）
 error-prefix-not-base32 = ポイント引数に base32 アルファベット以外の文字が含まれています
-error-already-pending = ペアリングリクエストは既に保留中です
-error-link-exists = 対象は既にペアリング済みです
+error-already-pending = リンクリクエストは既に保留中です
+error-link-exists = 対象とのリンクは既に存在します
+error-peer-link-exists = { $peer } には既存のリンクがあります。そのポイントで `lptr grant revoke` を実行してから、リクエストを再送信してください。
 error-cooldown-active = クールダウン中です: 次の試行まで残り { $remaining } 秒
 error-request-not-found = リクエストが見つかりません: { $id }
 error-wrong-state = リクエスト { $id } の状態は { $state } です（期待される状態: { $expected }）
-error-wrong-pick = 検証時の選択が誤っています。ペアリングは完了しませんでした。
+error-wrong-pick = 検証時の選択が誤っています。リンクは完了しませんでした。
 error-verification-timeout = 検証時間の期限が切れました
 error-peer-binding-mismatch = 相手の ID が対象と一致しません
 error-target-not-found = 検出結果に「{ $prefix }」に一致する対象が見つかりません
@@ -86,13 +87,15 @@ msg-overlay-peer-id = 相手: { $peer }
 msg-verification-emoji = { $emoji } - { $secs } 秒
 header-status = ステータス
 header-last-seen = 最終確認
-msg-no-control-links = ペアリング済みのポイントはありません
+msg-no-control-links = 制御リンクはありません
+msg-no-grants = 許可はありません
 msg-no-grant-requests = 保留中のリクエストはありません
 status-online = オンライン
 status-offline = オフライン
-msg-link-complete = { $peer } とペアリングしました
-msg-link-failed = ペアリングに失敗しました: { $detail }
+msg-link-complete = { $peer } とリンクしました
+msg-link-failed = リンクに失敗しました: { $detail }
 msg-point-removed = ポイントを削除しました
+msg-point-removed-hint = ポイントを再度リンクするには、`lptr control request <point>` または `lptr grant add <point>` を実行してください
 msg-pick-prompt = 1、2、3 のいずれかを選択してください:
 msg-link-denied-or-failed = 対象がリクエストを拒否したか、検証に失敗しました
 msg-handshake-rejections-one = 直前の1秒間に1件のハンドシェイクが拒否されました
@@ -201,11 +204,11 @@ emoji-63 = ピン
 
 # -- Status screen --
 status-service-line = サービス: { $state }（v{ $version }、稼働時間 { $uptime } 秒）
-status-links-line = links: { $control } control, { $grant } grant, { $online } online
+status-links-line = リンク: 制御 { $control }、許可 { $grant }、オンライン { $online }
 status-discovery-line = 検出: 公開中 { $adv }
 service-status-stopped = サービス: 停止中。実行: lptr service run
 service-status-not-responding = サービス: 応答なし
-msg-wrong-pick = 選択の誤り: ペアリングは完了しませんでした
+msg-wrong-pick = 選択の誤り: リンクは完了しませんでした
 msg-request-ended = リクエスト { $id } { $state }
 
 # -- Client connector errors --
@@ -215,39 +218,48 @@ error-lost-connection = サービスへの接続が失われました
 error-protocol = プロトコルエラー: { $detail }
 error-invalid-pick-number = 選択番号が無効です
 
-error-wire-responder-exited = ペアリングのレスポンダーが、交換の完了前に終了しました
+error-wire-responder-exited = リンクのレスポンダーが、交換の完了前に終了しました
 error-expected-input = 選択の入力メッセージを期待していました
-msg-link-cancelled = ペアリングリクエストはキャンセルされました
-msg-link-cancelled-by-requester = リクエスト元がペアリングリクエストをキャンセルしました
+msg-link-cancelled = リンクリクエストはキャンセルされました
+msg-link-cancelled-by-requester = リクエスト元がリンクリクエストをキャンセルしました
 
 error-peer-rejected = 相手が接続を拒否しました。相手がこのデバイスを削除した可能性があります。`lptr point remove <point>` を実行してから、新しい `lptr control request` を送信してください。
 error-dial-failed = 接続に失敗しました: { $detail }
 error-dial-walk-timeout = { $secs } 秒以内に応答した候補はありませんでした
+
+# -- Link and grant output --
+header-link = リンク
+header-kind = 種類
+header-request-id = ID
+header-remaining = 残り
+header-since = リンク日時
+header-granted = 許可日時
+header-processes = プロセス
+link-none = -
+link-control = 制御
+link-grant = 許可
+link-both = 両方
+kind-control = 制御
+kind-grant = 許可
+error-no-grant = そのポイントに付与した許可はありません
+error-no-provider = 対象ポイントは { $capability } を提供していません
+msg-grant-exists = { $peer } は既にこのポイントを制御しています
+msg-grant-complete = { $peer } はこのポイントを制御できるようになりました
+msg-grant-revoked = { $peer }（{ $name }）への許可を削除しました
+msg-grant-revoke-counts = 終了したセッション: { $sessions }、終了したプロセス: { $processes }
+label-granted = 許可日時
+label-status = 状態
+label-address = アドレス
+label-network = ネットワーク
+label-processes = プロセス
+status-requests-line = リクエスト: 保留中 { $pending }
+status-sessions-line = セッション: { $sessions }
+status-processes-line = プロセス: { $processes }
+
+# -- Removed commands --
+usage-removed-use-control = このコマンドは廃止されました。代わりに `control` を使用してください。
+usage-removed-use-grant = このコマンドは廃止されました。代わりに `grant` を使用してください。
+usage-point-list-removed = `point list` は廃止されました。`control list`、`grant list`、または `point discover` を使用してください。
+
 msg-discovery-no-point = 近くにポイントはありません
 msg-discovery-points-nearby = { $count } 個のポイントが近くにあります
-
-# -- Grant list, show, and revoke (English text until the translation pass) --
-msg-no-grants = no grants
-header-granted = GRANTED
-error-no-grant = no grant exists for that point
-msg-grant-revoked = the grant of { $peer } ({ $name }) is removed
-msg-grant-revoke-counts = sessions closed: { $sessions }, processes ended: { $processes }
-label-granted = Granted
-label-status = Status
-label-address = Address
-label-network = Network
-label-processes = Processes
-msg-point-removed-hint = to link the point again, run `lptr control request <point>` or `lptr grant add <point>`
-
-# -- Control list (English text until the translation pass) --
-header-since = SINCE
-
-# -- Point discover and status counts (English text until the translation pass) --
-header-link = LINK
-link-none = -
-link-control = control
-link-grant = grant
-link-both = both
-status-requests-line = requests: { $pending } pending
-status-sessions-line = sessions: { $sessions }
-status-processes-line = processes: { $processes }
