@@ -673,8 +673,8 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
             run.request.end_text()
         );
         assert!(
-            run.request.stderr_text().contains("wrong card"),
-            "round {round}: the dialer must name the wrong card: {}",
+            run.request.stderr_text().contains("wrong pick"),
+            "round {round}: the dialer must name the wrong pick: {}",
             run.request.stderr_text()
         );
         assert_eq!(
