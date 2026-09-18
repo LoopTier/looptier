@@ -370,6 +370,14 @@ pub const ERR_PEERS_LOCAL: &str = "peers_local";
 pub const ERR_DUPLICATE_NAME: &str = "duplicate_name";
 /// Error code: the network add join failed.
 pub const ERR_JOIN_FAILED: &str = "join_failed";
+/// Error code: the working directory of the command does not exist.
+pub const ERR_CWD_MISSING: &str = "cwd_missing";
+/// Error code: the Service user cannot read the working directory.
+pub const ERR_CWD_UNREADABLE: &str = "cwd_unreadable";
+/// Error code: the Target could not start the process.
+pub const ERR_SPAWN_FAILED: &str = "spawn_failed";
+/// Error code: the Session to the Target ended during the command.
+pub const ERR_SESSION_LOST: &str = "session_lost";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -421,6 +429,10 @@ pub const CMD_NETWORK_SHOW: &str = "network_show";
 pub const CMD_NETWORK_PEERS: &str = "network_peers";
 /// Command name: add a network profile.
 pub const CMD_NETWORK_ADD: &str = "network_add";
+/// Command name: run one command on a Point.
+///
+/// The reply is a stream: zero or more updates and one final.
+pub const CMD_TERMINAL_EXEC: &str = "terminal_exec";
 
 /// Every request kind of the IPC surface.
 ///
@@ -452,6 +464,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_SHOW,
     CMD_NETWORK_PEERS,
     CMD_NETWORK_ADD,
+    CMD_TERMINAL_EXEC,
 ];
 
 // ---------------------------------------------------------------------------
@@ -1258,6 +1271,93 @@ pub struct ServiceInfoResult {
 }
 
 // ---------------------------------------------------------------------------
+// Terminal exec types
+// ---------------------------------------------------------------------------
+
+/// The largest output block of one update, in bytes.
+///
+/// The Target reads its pipes in blocks of this size, so one update
+/// carries at most this many bytes. The client reads the same bound.
+pub const TERMINAL_OUTPUT_LIMIT: usize = 32_768;
+
+/// The file descriptor number of the standard output.
+pub const FD_STDOUT: u8 = 1;
+
+/// The file descriptor number of the standard error.
+pub const FD_STDERR: u8 = 2;
+
+/// Parameters for the `terminal_exec` command.
+///
+/// The words come from the command line of the client, after the `--`
+/// separator. The Target joins them with one space and runs the result
+/// through the login shell of the Service user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalExecParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The words of the command. The list is never empty.
+    pub words: Vec<String>,
+    /// The working directory on the Target, when the client names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// An update of the `terminal_exec` reply stream.
+///
+/// The Service sends one `started` update, then one `output` update per
+/// block that the process writes. The final reply carries the exit
+/// status. No update carries localized text.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum TerminalExecUpdate {
+    /// The Target started the process.
+    #[serde(rename = "started")]
+    Started {
+        /// The registry ID of the process (8 hex characters).
+        id: String,
+        /// The short (12-character) Device ID of the Target.
+        peer_short_id: String,
+    },
+    /// The process wrote a block of output.
+    #[serde(rename = "output")]
+    Output {
+        /// The file descriptor: [`FD_STDOUT`] or [`FD_STDERR`].
+        fd: u8,
+        /// The bytes, unchanged. At most [`TERMINAL_OUTPUT_LIMIT`].
+        #[serde(with = "serde_bytes")]
+        data: Vec<u8>,
+    },
+}
+
+/// The final reply of the `terminal_exec` command.
+///
+/// A command that ended on its own carries `code`. A command that a
+/// signal ended carries `signal` and `signal_name`. One of the two
+/// fields is always present.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalExecResult {
+    /// The exit code of the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// The number of the signal that ended the command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+    /// The name of that signal, such as `SIGTERM`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_name: Option<String>,
+}
+
+/// The input body that stops a running command.
+///
+/// The client sends it when the person presses Ctrl-C. The Service
+/// then ends the remote process group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StopInput {
+    /// Always true. The field names the one meaning of the message.
+    pub stop: bool,
+}
+
+// ---------------------------------------------------------------------------
 // Transport error types
 // ---------------------------------------------------------------------------
 
@@ -1906,5 +2006,86 @@ mod tests {
             ["none", "control", "grant", "both"],
             "each direction holds its word"
         );
+    }
+
+    /// The exec bodies round-trip through the embedded CBOR codec.
+    ///
+    /// The output bytes cross the codec unchanged, so a binary stream
+    /// reaches the client byte for byte. The kind is on the surface
+    /// list, so the router of the Service reads the request.
+    ///
+    /// Falsification: drop `with = "serde_bytes"` from the output
+    /// field. The decode of the binary block then fails, and the case
+    /// goes RED.
+    #[test]
+    fn terminal_exec_bodies_round_trip() {
+        assert_eq!(CMD_TERMINAL_EXEC, "terminal_exec");
+        assert!(
+            REQUEST_KINDS.contains(&CMD_TERMINAL_EXEC),
+            "the IPC surface must serve the exec kind"
+        );
+
+        let params = TerminalExecParams {
+            point: "abcdefghijkl".to_string(),
+            words: vec!["echo".to_string(), "a  b".to_string()],
+            cwd: Some("/tmp".to_string()),
+        };
+        let body = encode_body(&params).expect("the params must encode");
+        let back: TerminalExecParams = decode_body(&body).expect("the params must decode");
+        assert_eq!(back.point, params.point);
+        assert_eq!(back.words, params.words);
+        assert_eq!(back.cwd, params.cwd);
+
+        let started = TerminalExecUpdate::Started {
+            id: "0a1b2c3d".to_string(),
+            peer_short_id: "abcdefghijkl".to_string(),
+        };
+        let body = encode_body(&started).expect("the update must encode");
+        match decode_body::<TerminalExecUpdate>(&body).expect("the update must decode") {
+            TerminalExecUpdate::Started { id, peer_short_id } => {
+                assert_eq!(id, "0a1b2c3d");
+                assert_eq!(peer_short_id, "abcdefghijkl");
+            }
+            other => panic!("expected the started update, got {other:?}"),
+        }
+
+        // Every byte value, with the two line bytes inside.
+        let raw: Vec<u8> = (0..=255u8).collect();
+        let output = TerminalExecUpdate::Output {
+            fd: FD_STDERR,
+            data: raw.clone(),
+        };
+        let body = encode_body(&output).expect("the output must encode");
+        match decode_body::<TerminalExecUpdate>(&body).expect("the output must decode") {
+            TerminalExecUpdate::Output { fd, data } => {
+                assert_eq!(fd, FD_STDERR);
+                assert_eq!(data, raw, "the output bytes must cross unchanged");
+            }
+            other => panic!("expected the output update, got {other:?}"),
+        }
+        assert_eq!(FD_STDOUT, 1);
+        assert_eq!(TERMINAL_OUTPUT_LIMIT, 32_768);
+
+        let result = TerminalExecResult {
+            code: None,
+            signal: Some(15),
+            signal_name: Some("SIGTERM".to_string()),
+        };
+        let body = encode_body(&result).expect("the result must encode");
+        let back: TerminalExecResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(back.code, None);
+        assert_eq!(back.signal, Some(15));
+        assert_eq!(back.signal_name.as_deref(), Some("SIGTERM"));
+
+        let stop = StopInput { stop: true };
+        let body = encode_body(&stop).expect("the input must encode");
+        let back: StopInput = decode_body(&body).expect("the input must decode");
+        assert!(back.stop);
+
+        // The four codes of this command are the stable words.
+        assert_eq!(ERR_CWD_MISSING, "cwd_missing");
+        assert_eq!(ERR_CWD_UNREADABLE, "cwd_unreadable");
+        assert_eq!(ERR_SPAWN_FAILED, "spawn_failed");
+        assert_eq!(ERR_SESSION_LOST, "session_lost");
     }
 }
