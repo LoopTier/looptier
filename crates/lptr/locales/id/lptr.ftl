@@ -201,7 +201,7 @@ emoji-63 = pin
 
 # -- Status screen --
 status-service-line = layanan: { $state } (v{ $version }, waktu aktif { $uptime }s)
-status-links-line = rekan: { $linked } dipasangkan, { $online } daring
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = penemuan: penyiaran { $adv }
 service-status-stopped = layanan: berhenti. Mulai dengan: lptr service run
 service-status-not-responding = layanan: tidak merespons
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

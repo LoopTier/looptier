@@ -201,7 +201,7 @@ emoji-63 = ghim
 
 # -- Status screen --
 status-service-line = dịch vụ: { $state } (v{ $version }, thời gian hoạt động { $uptime } giây)
-status-links-line = thiết bị ngang hàng: { $linked } đã ghép cặp, { $online } trực tuyến
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = khám phá: quảng bá { $adv }
 service-status-stopped = dịch vụ: đã dừng. Bắt đầu bằng: lptr service run
 service-status-not-responding = dịch vụ: không phản hồi
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

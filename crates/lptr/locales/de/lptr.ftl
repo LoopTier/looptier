@@ -201,7 +201,7 @@ emoji-63 = Stecknadel
 
 # -- Status screen --
 status-service-line = Dienst: { $state } (v{ $version }, Laufzeit { $uptime } s)
-status-links-line = Peers: { $linked } gekoppelt, { $online } online
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = Erkennung: Ankündigung { $adv }
 service-status-stopped = Dienst: gestoppt. Starte mit: lptr service run
 service-status-not-responding = Dienst: antwortet nicht
@@ -249,3 +249,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

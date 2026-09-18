@@ -31,8 +31,15 @@ pub fn print_status(cat: &Catalog, result: &StatusResult) {
     );
     println!(
         "{}",
-        cat.status_links_line(result.peers.linked, result.peers.online)
+        cat.status_links_line(
+            result.links.control,
+            result.links.grant,
+            result.links.online
+        )
     );
+    println!("{}", cat.status_requests_line(result.requests.pending));
+    println!("{}", cat.status_sessions_line(result.sessions));
+    println!("{}", cat.status_processes_line(result.processes));
     let adv = cat.format_bool(result.discovery.advertising);
     println!("{}", cat.status_discovery_line(&adv));
 }
@@ -52,10 +59,16 @@ pub fn print_status_json(result: &StatusResult) {
             "version": result.service.version,
             "uptime_seconds": result.service.uptime_seconds,
         },
-        "peers": {
-            "linked": result.peers.linked,
-            "online": result.peers.online,
+        "links": {
+            "control": result.links.control,
+            "grant": result.links.grant,
+            "online": result.links.online,
         },
+        "requests": {
+            "pending": result.requests.pending,
+        },
+        "sessions": result.sessions,
+        "processes": result.processes,
         "discovery": {
             "advertising": result.discovery.advertising,
         },

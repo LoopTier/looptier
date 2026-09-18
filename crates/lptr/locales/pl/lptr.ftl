@@ -201,7 +201,7 @@ emoji-63 = pinezka
 
 # -- Status screen --
 status-service-line = usługa: { $state } (v{ $version }, czas działania { $uptime } s)
-status-links-line = węzły: { $linked } sparowanych, { $online } online
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = wykrywanie: rozgłaszanie { $adv }
 service-status-stopped = usługa: zatrzymana. Uruchom: lptr service run
 service-status-not-responding = usługa: nie odpowiada
@@ -249,3 +249,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

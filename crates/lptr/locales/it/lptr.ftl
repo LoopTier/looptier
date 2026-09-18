@@ -202,7 +202,7 @@ emoji-63 = puntina
 
 # -- Status screen --
 status-service-line = servizio: { $state } (v{ $version }, tempo di attività { $uptime }s)
-status-links-line = peer: { $linked } abbinati, { $online } online
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = rilevamento: annuncio { $adv }
 service-status-stopped = servizio: arrestato. Avviare con: lptr service run
 service-status-not-responding = servizio: non risponde
@@ -250,3 +250,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

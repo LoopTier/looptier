@@ -756,15 +756,13 @@ impl Catalog {
         args.insert("uptime", FluentValue::from(uptime as i64));
         strip_bidi(&self.loader.get_args_concrete("status-service-line", args))
     }
-    /// Format the peers line (linked count, online count).
-    pub fn status_links_line(&self, linked: usize, online: usize) -> String {
-        self.getn2(
-            "status-links-line",
-            "linked",
-            linked as i64,
-            "online",
-            online as i64,
-        )
+    /// Format the link line (control count, grant count, online count).
+    pub fn status_links_line(&self, control: usize, grant: usize, online: usize) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("control", FluentValue::from(control as i64));
+        args.insert("grant", FluentValue::from(grant as i64));
+        args.insert("online", FluentValue::from(online as i64));
+        strip_bidi(&self.loader.get_args_concrete("status-links-line", args))
     }
     /// Format the open request line (pending count).
     pub fn status_requests_line(&self, pending: usize) -> String {
@@ -1323,10 +1321,10 @@ mod tests {
             "Japanese and English status lines must differ"
         );
 
-        let peers = cat.status_links_line(3, 1);
+        let links = cat.status_links_line(3, 2, 1);
         assert!(
-            peers.contains("3") && peers.contains("1"),
-            "peers line must contain counts: {peers}"
+            links.contains("3") && links.contains("2") && links.contains("1"),
+            "the link line must contain the three counts: {links}"
         );
     }
 

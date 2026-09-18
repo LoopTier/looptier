@@ -5,8 +5,8 @@
 //! params, runs the logic, and returns a server message.
 
 use crate::{
-    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, filter_linked,
-    transport_error_to_info, trust_error_to_ipc,
+    Daemon, DialError, SessionCmd, SessionRequest, dial_session_by_id, transport_error_to_info,
+    trust_error_to_ipc,
 };
 use lptr_identity::DeviceId;
 use lptr_identity::device_id::MIN_PREFIX_LEN;
@@ -118,6 +118,13 @@ fn handle_self(daemon: &Daemon) -> ServerMsg {
 ///
 /// The blocking browse runs on a separate thread to avoid blocking the
 /// async runtime.
+///
+/// Every reported Point carries its link direction. A local advert
+/// names the Device ID of the Point, so the record lookup runs on that
+/// value. An overlay peer names an address alone, so
+/// [`crate::ipc_server::resolve_overlay_device`] reads the Device ID of
+/// that address from an open Session or from a route hint. The command
+/// opens no connection.
 async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let dp: DiscoverParams = match decode_params(params) {
         Ok(v) => v,
@@ -158,16 +165,24 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
                 .unwrap_or_default(),
             None => Vec::new(),
         };
+        let directions = daemon.link_directions();
         let points: Vec<DiscoveredPointInfo> = peers
             .into_iter()
             // A peer without an overlay address is no dial candidate.
             .filter(|p| !p.address.is_empty())
-            .map(|p| DiscoveredPointInfo {
-                device_id: String::new(), // No Device ID for overlay peers.
-                short_id: String::new(),
-                addrs: vec![p.address.clone()],
-                port: lptr_transport::DEFAULT_PORT,
-                target_capable: true,
+            .map(|p| {
+                let link =
+                    crate::ipc_server::resolve_overlay_device(daemon, &profile.id, &p.address)
+                        .and_then(|device| directions.get(&device.full()).copied())
+                        .unwrap_or_default();
+                DiscoveredPointInfo {
+                    device_id: String::new(), // No Device ID for overlay peers.
+                    short_id: String::new(),
+                    addrs: vec![p.address.clone()],
+                    port: lptr_transport::DEFAULT_PORT,
+                    target_capable: true,
+                    link,
+                }
             })
             .collect();
         let result = DiscoverResult { points };
@@ -178,7 +193,7 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     }
 
     let device_id = daemon.identity().device_id().clone();
-    let linked = daemon.linked_ids();
+    let directions = daemon.link_directions();
 
     // Run the blocking browse on a plain thread. The browse_once function
     // creates its own tokio runtime internally, so it must not run on a
@@ -196,15 +211,17 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
             let infos: Vec<DiscoveredPointInfo> = points
                 .into_iter()
                 .filter(|p| p.target_capable)
-                .filter(|p| filter_linked(&p.device_id, &linked))
                 .map(|p| {
                     let ordered = lptr_transport::local::order_addresses(&p.addrs);
+                    let full = p.device_id.full();
+                    let link = directions.get(&full).copied().unwrap_or_default();
                     DiscoveredPointInfo {
-                        device_id: p.device_id.full(),
+                        device_id: full,
                         short_id: p.device_id.short(),
                         addrs: ordered.iter().map(|a| a.to_string()).collect(),
                         port: p.port,
                         target_capable: p.target_capable,
+                        link,
                     }
                 })
                 .collect();

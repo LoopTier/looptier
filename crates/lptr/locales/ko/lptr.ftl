@@ -201,7 +201,7 @@ emoji-63 = 압정
 
 # -- Status screen --
 status-service-line = 서비스: { $state } (v{ $version }, 가동 시간 { $uptime }초)
-status-links-line = 상대방: { $linked }개 페어링됨, { $online }개 온라인
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = 검색: 광고 중 { $adv }
 service-status-stopped = 서비스: 중지됨. 실행: lptr service run
 service-status-not-responding = 서비스: 응답 없음
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

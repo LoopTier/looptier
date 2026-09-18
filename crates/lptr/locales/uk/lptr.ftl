@@ -201,7 +201,7 @@ emoji-63 = кнопка
 
 # -- Status screen --
 status-service-line = служба: { $state } (v{ $version }, час роботи { $uptime } с)
-status-links-line = вузли: спряжено { $linked }, у мережі { $online }
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = виявлення: оголошення { $adv }
 service-status-stopped = служба: зупинено. Запустіть: lptr service run
 service-status-not-responding = служба: не відповідає
@@ -251,3 +251,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

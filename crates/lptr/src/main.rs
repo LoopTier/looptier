@@ -170,6 +170,9 @@ enum PointAction {
         /// The network to browse. Only "local" is available.
         #[arg(long, default_value = "local")]
         network: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Send ping probes to a Point through the secure channel.
     Ping {
@@ -342,7 +345,7 @@ fn main() {
                 commands::point_self::print_self_info(&cat, &info);
                 Ok(())
             }),
-            PointAction::Discover { network } => {
+            PointAction::Discover { network, json } => {
                 let params = encode_body(&DiscoverParams { network }).ok();
                 cmd_ipc_with_params(
                     &cat,
@@ -351,7 +354,11 @@ fn main() {
                     params.as_deref().unwrap_or(&[]),
                     |body| {
                         let result: DiscoverResult = decode_body(body)?;
-                        commands::point_discover::print_discover_result(&cat, &result);
+                        if json {
+                            commands::point_discover::print_discover_result_json(&result);
+                        } else {
+                            commands::point_discover::print_discover_result(&cat, &result);
+                        }
                         Ok(())
                     },
                 )

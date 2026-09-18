@@ -201,7 +201,7 @@ emoji-63 = 图钉
 
 # -- Status screen --
 status-service-line = 服务: { $state }（v{ $version }，运行时间 { $uptime } 秒）
-status-links-line = 对方: 已配对 { $linked }，在线 { $online }
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = 发现: 正在广播 { $adv }
 service-status-stopped = 服务: 已停止。请执行: lptr service run
 service-status-not-responding = 服务: 无响应
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

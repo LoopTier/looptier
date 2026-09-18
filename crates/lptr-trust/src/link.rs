@@ -88,6 +88,15 @@ pub enum RequestState {
     Failed,
 }
 
+impl RequestState {
+    /// Whether the request waits for an answer or runs the verification.
+    ///
+    /// An open request holds a window. Every other state is terminal.
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Pending | Self::Verifying)
+    }
+}
+
 impl std::fmt::Display for RequestState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let label = match self {
@@ -899,6 +908,18 @@ impl LinkManager {
         }
         // Fall back to the most recent terminal request.
         self.last_terminal.as_ref()
+    }
+
+    /// Count the open link requests of both directions.
+    ///
+    /// A request is open while it waits for the answer of the person or
+    /// runs the verification. The status overview reads this count.
+    pub fn open_requests(&self) -> usize {
+        [self.outbound.as_ref(), self.inbound.as_ref()]
+            .into_iter()
+            .flatten()
+            .filter(|request| request.state.is_open())
+            .count()
     }
 
     /// List all inbound pending requests (for `access requests`).

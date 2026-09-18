@@ -201,7 +201,7 @@ emoji-63 = alfinete
 
 # -- Status screen --
 status-service-line = serviço: { $state } (v{ $version }, tempo de atividade { $uptime } s)
-status-links-line = peers: { $linked } pareados, { $online } on-line
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = descoberta: anúncio { $adv }
 service-status-stopped = serviço: parado. Inicie com: lptr service run
 service-status-not-responding = serviço: sem resposta
@@ -249,3 +249,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

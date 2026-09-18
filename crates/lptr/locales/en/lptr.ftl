@@ -85,7 +85,7 @@ error-transport-unknown-network = unknown network "{ $detail }"; only "local" is
 
 # -- Status screen --
 status-service-line = service: { $state } (v{ $version }, uptime { $uptime }s)
-status-links-line = links: { $linked } linked, { $online } online
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = discovery: advertising { $adv }
 service-status-stopped = service: stopped. Start with: lptr service run
 service-status-not-responding = service: not responding

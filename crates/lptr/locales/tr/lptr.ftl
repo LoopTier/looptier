@@ -201,7 +201,7 @@ emoji-63 = toplu iğne
 
 # -- Status screen --
 status-service-line = hizmet: { $state } (v{ $version }, çalışma süresi { $uptime } sn)
-status-links-line = eşler: { $linked } eşleştirildi, { $online } çevrimiçi
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = keşif: duyuru { $adv }
 service-status-stopped = hizmet: durduruldu. Başlatın: lptr service run
 service-status-not-responding = hizmet: yanıt vermiyor
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

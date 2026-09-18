@@ -201,7 +201,7 @@ emoji-63 = ピン
 
 # -- Status screen --
 status-service-line = サービス: { $state }（v{ $version }、稼働時間 { $uptime } 秒）
-status-links-line = 相手: ペアリング済み { $linked } 件、オンライン { $online } 件
+status-links-line = links: { $control } control, { $grant } grant, { $online } online
 status-discovery-line = 検出: 公開中 { $adv }
 service-status-stopped = サービス: 停止中。実行: lptr service run
 service-status-not-responding = サービス: 応答なし
@@ -241,3 +241,13 @@ msg-point-removed-hint = to link the point again, run `lptr control request <poi
 
 # -- Control list (English text until the translation pass) --
 header-since = SINCE
+
+# -- Point discover and status counts (English text until the translation pass) --
+header-link = LINK
+link-none = -
+link-control = control
+link-grant = grant
+link-both = both
+status-requests-line = requests: { $pending } pending
+status-sessions-line = sessions: { $sessions }
+status-processes-line = processes: { $processes }

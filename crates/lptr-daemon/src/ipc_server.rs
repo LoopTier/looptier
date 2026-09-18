@@ -637,7 +637,7 @@ async fn resolve_overlay_candidate(
 ///
 /// The answer is `None` when neither source knows the address. The
 /// caller then treats the candidate as a new Point.
-fn resolve_overlay_device(
+pub(crate) fn resolve_overlay_device(
     daemon: &Daemon,
     profile_id: &str,
     address: &str,

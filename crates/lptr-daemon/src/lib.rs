@@ -17,14 +17,15 @@ use lptr_identity::keystore::{
 };
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
-    IpcError, SelfInfo, ServiceInfoResult, StatusDiscovery, StatusPeers, StatusPoint, StatusResult,
-    StatusService, TransportErrorInfo, TransportErrorKind,
+    IpcError, LinkDirection, SelfInfo, ServiceInfoResult, StatusDiscovery, StatusLinks,
+    StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
+    TransportErrorKind,
 };
 use lptr_transport::TransportError;
 use lptr_trust::link::LinkManager;
 use lptr_trust::store::{FailureCounter, TrustStore};
 use lptr_trust::wire::ResponderDecision;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -2266,13 +2267,29 @@ impl Daemon {
         }
     }
 
-    /// Return the set of linked Device IDs. When the set is non-empty, the
-    /// discover filter hides linked Points from the unlinked list.
-    pub fn linked_ids(&self) -> HashSet<String> {
-        match self.trust_store.lock() {
-            Ok(ts) => ts.linked_ids(),
-            Err(_) => HashSet::new(),
-        }
+    /// Return the link direction of every record that holds a marker.
+    ///
+    /// The map keys are the full Device IDs. A Point without a record
+    /// is absent from the map, and the caller reads
+    /// [`LinkDirection::None`] for it. The discover handler reads the
+    /// map for the LINK column.
+    ///
+    /// A poisoned trust lock gives an empty map. Every Point then reads
+    /// as unlinked, and no list shows a link that the store denies.
+    pub fn link_directions(&self) -> HashMap<String, LinkDirection> {
+        let Ok(store) = self.trust_store.lock() else {
+            return HashMap::new();
+        };
+        store
+            .peers()
+            .filter_map(|record| {
+                let direction = LinkDirection::from_markers(
+                    record.control_link.is_some(),
+                    record.control_grant.is_some(),
+                );
+                (direction != LinkDirection::None).then(|| (record.device_id.full(), direction))
+            })
+            .collect()
     }
 
     /// Build the self-info reply.
@@ -2296,7 +2313,13 @@ impl Daemon {
     pub fn status_result(&self) -> StatusResult {
         let info = self.self_info();
         let uptime = self.started_at.elapsed().as_secs();
-        let (linked, online) = self.link_counts();
+        let links = self.link_counts();
+        let pending = self
+            .link_manager
+            .lock()
+            .map(|manager| manager.open_requests())
+            .unwrap_or(0);
+        let sessions = self.sessions.lock().map(|table| table.len()).unwrap_or(0);
         let advertising = self.advertising.lock().map(|v| *v).unwrap_or(false);
 
         StatusResult {
@@ -2312,7 +2335,10 @@ impl Daemon {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 uptime_seconds: uptime,
             },
-            peers: StatusPeers { linked, online },
+            links,
+            requests: StatusRequests { pending },
+            sessions,
+            processes: self.process_total(),
             discovery: StatusDiscovery { advertising },
         }
     }
@@ -2326,33 +2352,49 @@ impl Daemon {
         }
     }
 
-    /// Count linked and online peers.
+    /// Count the links per direction and the online Points.
     ///
-    /// A linked peer is online when it has a live session in the
-    /// session table OR is present in the discovery cache.
-    fn link_counts(&self) -> (usize, usize) {
-        let ts = match self.trust_store.lock() {
-            Ok(g) => g,
-            Err(_) => return (0, 0),
+    /// A Point with both markers counts in both directions. A linked
+    /// Point is online when [`Daemon::is_peer_online`] says so.
+    fn link_counts(&self) -> StatusLinks {
+        let Ok(store) = self.trust_store.lock() else {
+            return StatusLinks {
+                control: 0,
+                grant: 0,
+                online: 0,
+            };
         };
-        let linked = ts.peers().count();
-        let sessions = self.sessions.lock().ok();
-        let cache = self.discovery_cache.lock().ok();
-        let online = ts
+        let mut counts = StatusLinks {
+            control: 0,
+            grant: 0,
+            online: 0,
+        };
+        for record in store.peers() {
+            if record.control_link.is_some() {
+                counts.control += 1;
+            }
+            if record.control_grant.is_some() {
+                counts.grant += 1;
+            }
+            if self.is_peer_online(&record.device_id) {
+                counts.online += 1;
+            }
+        }
+        counts
+    }
+
+    /// Count the processes of every linked Point.
+    ///
+    /// The count reads the process hook of each record. The hook
+    /// answers 0 until the process registry arrives.
+    fn process_total(&self) -> usize {
+        let Ok(store) = self.trust_store.lock() else {
+            return 0;
+        };
+        store
             .peers()
-            .filter(|r| {
-                let in_session = sessions
-                    .as_ref()
-                    .map(|st| st.get(&r.device_id).is_some())
-                    .unwrap_or(false);
-                let in_cache = cache
-                    .as_ref()
-                    .map(|c| c.contains(&r.device_id))
-                    .unwrap_or(false);
-                in_session || in_cache
-            })
-            .count();
-        (linked, online)
+            .map(|record| self.process_count(&record.device_id))
+            .sum()
     }
 
     /// Return true when a linked peer is online (has a session or is in
@@ -3895,18 +3937,6 @@ pub(crate) fn dial_secure_error(error: lptr_secure::SecureError) -> DialError {
     }
 }
 
-/// Filter discovered peers by the linked-device set.
-///
-/// When the linked set is empty, all peers pass (no link filter active).
-/// When the set is non-empty, only peers whose full Device ID is NOT in the
-/// set pass. Linked Points leave the discover result.
-pub fn filter_linked(device_id: &lptr_identity::DeviceId, linked: &HashSet<String>) -> bool {
-    if linked.is_empty() {
-        return true;
-    }
-    !linked.contains(&device_id.full())
-}
-
 /// Map a transport error to the serializable IPC representation.
 pub fn transport_error_to_info(err: &TransportError) -> TransportErrorInfo {
     let (kind, detail) = match err {
@@ -4049,40 +4079,6 @@ fn platform_can_be_controlled() -> bool {
 mod tests {
     use super::*;
     use lptr_identity::DeviceId;
-
-    /// Linked IDs are excluded from the discover result; unlinked IDs pass.
-    #[test]
-    fn filter_linked_excludes_linked_ids() {
-        let pk_linked = [1u8; 32];
-        let pk_unlinked = [2u8; 32];
-        let id_linked = DeviceId::from_spki(&pk_linked);
-        let id_unlinked = DeviceId::from_spki(&pk_unlinked);
-
-        let mut linked = HashSet::new();
-        linked.insert(id_linked.full());
-
-        assert!(
-            !filter_linked(&id_linked, &linked),
-            "linked ID must be excluded"
-        );
-        assert!(
-            filter_linked(&id_unlinked, &linked),
-            "unlinked ID must pass"
-        );
-    }
-
-    /// An empty linked set passes all IDs.
-    #[test]
-    fn filter_linked_empty_set_passes_all() {
-        let pk = [3u8; 32];
-        let id = DeviceId::from_spki(&pk);
-        let empty: HashSet<String> = HashSet::new();
-
-        assert!(
-            filter_linked(&id, &empty),
-            "empty linked set must pass all IDs"
-        );
-    }
 
     /// A refused link dial reaches the client as the peer refusal.
     ///
@@ -4466,8 +4462,11 @@ mod tests {
             !daemon.is_peer_online(&peer_id),
             "peer with no session and no cache entry must be offline"
         );
-        let (_, online) = daemon.link_counts();
-        assert_eq!(online, 0, "online count must be 0 with no presence");
+        assert_eq!(
+            daemon.link_counts().online,
+            0,
+            "online count must be 0 with no presence"
+        );
 
         // Cache-only: online via discovery presence.
         {
@@ -4484,8 +4483,11 @@ mod tests {
             daemon.is_peer_online(&peer_id),
             "peer in discovery cache must be online"
         );
-        let (_, online) = daemon.link_counts();
-        assert_eq!(online, 1, "online count must be 1 with cache presence");
+        assert_eq!(
+            daemon.link_counts().online,
+            1,
+            "online count must be 1 with cache presence"
+        );
 
         // Remove from cache: offline again.
         {
@@ -4496,7 +4498,10 @@ mod tests {
             !daemon.is_peer_online(&peer_id),
             "peer removed from cache must be offline"
         );
-        let (_, online) = daemon.link_counts();
-        assert_eq!(online, 0, "online count must be 0 after cache removal");
+        assert_eq!(
+            daemon.link_counts().online,
+            0,
+            "online count must be 0 after cache removal"
+        );
     }
 }

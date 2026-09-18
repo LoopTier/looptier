@@ -647,6 +647,56 @@ pub struct DiscoveredPointInfo {
     pub port: u16,
     /// Whether this Point can be controlled.
     pub target_capable: bool,
+    /// The direction of the link with this Point.
+    #[serde(default)]
+    pub link: LinkDirection,
+}
+
+/// The direction of the link between this Point and another Point.
+///
+/// The two markers of an identity record give the value. A Point
+/// without a record, or with a record without a marker, is
+/// [`LinkDirection::None`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LinkDirection {
+    /// No link exists in either direction.
+    #[default]
+    None,
+    /// This Point controls the other Point.
+    Control,
+    /// The other Point controls this Point.
+    Grant,
+    /// Each Point controls the other one.
+    Both,
+}
+
+impl LinkDirection {
+    /// Build the direction from the two markers of one record.
+    ///
+    /// `control_link` says that this Point controls the other Point.
+    /// `control_grant` says that the other Point controls this Point.
+    /// This function is the one rule of the link direction.
+    pub fn from_markers(control_link: bool, control_grant: bool) -> Self {
+        match (control_link, control_grant) {
+            (true, true) => Self::Both,
+            (true, false) => Self::Control,
+            (false, true) => Self::Grant,
+            (false, false) => Self::None,
+        }
+    }
+
+    /// The stable English word of the direction.
+    ///
+    /// The `--json` output of the commands holds this word.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Control => "control",
+            Self::Grant => "grant",
+            Self::Both => "both",
+        }
+    }
 }
 
 /// The combined ping result: all probes and the summary.
@@ -1133,8 +1183,14 @@ pub struct StatusResult {
     pub point: StatusPoint,
     /// The service state.
     pub service: StatusService,
-    /// Linked and online peer counts.
-    pub peers: StatusPeers,
+    /// The link counts per direction.
+    pub links: StatusLinks,
+    /// The open link requests.
+    pub requests: StatusRequests,
+    /// The number of open Sessions.
+    pub sessions: usize,
+    /// The number of running processes.
+    pub processes: usize,
     /// The discovery state.
     pub discovery: StatusDiscovery,
 }
@@ -1165,13 +1221,22 @@ pub struct StatusService {
     pub uptime_seconds: u64,
 }
 
-/// Peer counts in the status overview.
+/// The link counts in the status overview.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StatusPeers {
-    /// The number of linked Points.
-    pub linked: usize,
-    /// The number of Points currently online.
+pub struct StatusLinks {
+    /// The number of Points that this Point controls.
+    pub control: usize,
+    /// The number of Points that control this Point.
+    pub grant: usize,
+    /// The number of linked Points that are online.
     pub online: usize,
+}
+
+/// The link request counts in the status overview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatusRequests {
+    /// The number of open link requests of both directions.
+    pub pending: usize,
 }
 
 /// The discovery state in the status overview.
@@ -1783,5 +1848,63 @@ mod tests {
         assert_eq!(old.peers[0].name, "node");
         assert_eq!(old.peers[0].address, "198.51.100.2");
         assert_eq!(old.peers[0].presence, "online");
+    }
+
+    /// The two markers give the four link directions.
+    ///
+    /// The rule is one function. The discover handler reads it for
+    /// every reported Point.
+    ///
+    /// Falsification: return `Control` for a grant alone in
+    /// `LinkDirection::from_markers` of `crates/lptr-ipc/src/lib.rs`.
+    /// The run then fails on "a grant alone is the grant direction".
+    #[test]
+    fn markers_give_the_four_directions() {
+        assert_eq!(
+            LinkDirection::from_markers(false, false),
+            LinkDirection::None,
+            "no marker is no link"
+        );
+        assert_eq!(
+            LinkDirection::from_markers(true, false),
+            LinkDirection::Control,
+            "a control link alone is the control direction"
+        );
+        assert_eq!(
+            LinkDirection::from_markers(false, true),
+            LinkDirection::Grant,
+            "a grant alone is the grant direction"
+        );
+        assert_eq!(
+            LinkDirection::from_markers(true, true),
+            LinkDirection::Both,
+            "two markers are both directions"
+        );
+    }
+
+    /// Each direction holds its stable English word.
+    ///
+    /// The `--json` output of `point discover` prints this word.
+    ///
+    /// Falsification: print the word of the control direction for the
+    /// grant direction in `LinkDirection::as_str` of
+    /// `crates/lptr-ipc/src/lib.rs`. The run then fails on "each
+    /// direction holds its word".
+    #[test]
+    fn each_direction_holds_its_word() {
+        let words: Vec<&str> = [
+            LinkDirection::None,
+            LinkDirection::Control,
+            LinkDirection::Grant,
+            LinkDirection::Both,
+        ]
+        .into_iter()
+        .map(LinkDirection::as_str)
+        .collect();
+        assert_eq!(
+            words,
+            ["none", "control", "grant", "both"],
+            "each direction holds its word"
+        );
     }
 }
