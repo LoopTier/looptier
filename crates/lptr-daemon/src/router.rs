@@ -125,6 +125,11 @@ fn handle_self(daemon: &Daemon) -> ServerMsg {
 /// [`crate::ipc_server::resolve_overlay_device`] then reads the Device
 /// ID of that address. It reads an open Session or a route hint. The
 /// command opens no connection.
+///
+/// The list holds every Point that the browse reports. A Point that
+/// only controls sends the target mark 0. The list holds that Point
+/// too. The target mark stops a control request, and it stops no
+/// list.
 async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let dp: DiscoverParams = match decode_params(params) {
         Ok(v) => v,
@@ -210,7 +215,6 @@ async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Ok(Ok(points)) => {
             let infos: Vec<DiscoveredPointInfo> = points
                 .into_iter()
-                .filter(|p| p.target_capable)
                 .map(|p| {
                     let ordered = lptr_transport::local::order_addresses(&p.addrs);
                     let full = p.device_id.full();

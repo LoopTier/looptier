@@ -61,9 +61,21 @@ fn points(count: usize) -> Vec<TempDir> {
 /// No service answers the port. The caller keeps the handle, because a
 /// drop of the handle ends the advert.
 fn advertise(data_dir: &Path, port: u16) -> lptr_transport::dnssd::RegistrationHandle {
+    advertise_target(data_dir, port, true)
+}
+
+/// Advertise the Point of one data directory with a chosen target mark.
+///
+/// A Point that only controls sends the mark `false`. The rest of the
+/// advert follows [`advertise`].
+fn advertise_target(
+    data_dir: &Path,
+    port: u16,
+    target_capable: bool,
+) -> lptr_transport::dnssd::RegistrationHandle {
     let id = identity_id(data_dir).0;
     let device = lptr_identity::DeviceId::parse(&id).expect("the Device ID must parse");
-    let (handle, error) = lptr_transport::dnssd::register(&device, port, true)
+    let (handle, error) = lptr_transport::dnssd::register(&device, port, target_capable)
         .expect("the advert must reach the daemon");
     assert!(error.is_none(), "the advert must start: {error:?}");
     handle
@@ -474,6 +486,46 @@ fn lan_link_column_four_values() {
         log_line_with(&both_service, "linked session ready", &mine_id),
         None,
         "the list must open no Session at the linked Point"
+    );
+}
+
+/// A Point that only controls stays on the list.
+///
+/// The advert of that Point carries the target mark `false`. My Point
+/// holds no record of it. The row of that Point therefore shows the
+/// empty direction, and its JSON entry holds the empty word.
+///
+/// Falsification: filter the browse result on `target_capable` in
+/// `handle_discover` of `crates/lptr-daemon/src/router.rs`. The run
+/// then fails on "the list must hold [...] inside 30s: no points
+/// found".
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_control_only_point_appears() {
+    let dirs = points(2);
+    let (mine, control_only) = (dirs[0].path(), dirs[1].path());
+    let other_id = identity_id(control_only).0;
+    let short = &other_id[..lptr_identity::device_id::SHORT_LEN];
+
+    let _advert = advertise_target(control_only, ADVERT_PORT + 6, false);
+    let _service = ServiceProcess::start(mine);
+
+    let stdout = wait_for_rows(mine, &[&other_id]);
+    assert_eq!(
+        link_of(&stdout, &other_id),
+        "-",
+        "the Point that only controls shows no link: {stdout}"
+    );
+
+    let json = wait_for_entries(mine, &[&other_id]);
+    let entry = json["points"]
+        .as_array()
+        .and_then(|entries| entries.iter().find(|entry| entry["short_id"] == short))
+        .unwrap_or_else(|| panic!("the JSON must hold {short}: {json}"))
+        .clone();
+    assert_eq!(
+        entry["link"], "none",
+        "the entry of that Point holds the empty word: {entry}"
     );
 }
 
