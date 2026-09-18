@@ -121,10 +121,10 @@ fn handle_self(daemon: &Daemon) -> ServerMsg {
 ///
 /// Every reported Point carries its link direction. A local advert
 /// names the Device ID of the Point, so the record lookup runs on that
-/// value. An overlay peer names an address alone, so
-/// [`crate::ipc_server::resolve_overlay_device`] reads the Device ID of
-/// that address from an open Session or from a route hint. The command
-/// opens no connection.
+/// value. An overlay peer names an address alone.
+/// [`crate::ipc_server::resolve_overlay_device`] then reads the Device
+/// ID of that address. It reads an open Session or a route hint. The
+/// command opens no connection.
 async fn handle_discover(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let dp: DiscoverParams = match decode_params(params) {
         Ok(v) => v,

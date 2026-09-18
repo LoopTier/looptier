@@ -396,15 +396,15 @@ fn peer_appears_within_window() {
 /// The LINK column holds the four values on one list.
 ///
 /// Four Points are visible on the local network. My Point controls the
-/// first one, the second one controls my Point, the third one holds
+/// first one, and the second one controls my Point. The third one holds
 /// both markers, and the fourth one has no record. The row of each
 /// Point holds its direction, and the header names the four columns.
 /// The list opens no Session at either end.
 ///
-/// Falsification: return the direction of the first record for every
-/// Point in `Daemon::link_directions` of
-/// `crates/lptr-daemon/src/lib.rs`. The run then fails on "the Point
-/// that controls mine shows the grant direction".
+/// Falsification: return the control direction for every record in
+/// `Daemon::link_directions` of `crates/lptr-daemon/src/lib.rs`. The
+/// run then fails on "the Point that controls mine shows the grant
+/// direction".
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_link_column_four_values() {
