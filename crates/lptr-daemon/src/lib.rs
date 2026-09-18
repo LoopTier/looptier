@@ -1108,7 +1108,15 @@ pub enum GrantStreamAnswer {
     /// The peer refused the stream with this code.
     Refused(String),
     /// The stream carried no answer of the gate.
+    ///
+    /// The peer closed the stream, or it stayed silent to the bound.
     NoAnswer,
+    /// The Session of this Point ended before the answer.
+    ///
+    /// The command reuses an open Session. That Session can close
+    /// under the command, and the peer then sends nothing. The two
+    /// causes carry different lines, so the person reads the real one.
+    SessionEnded,
 }
 
 /// Read the answer of the gate from the first frame of the stream.
@@ -3591,7 +3599,8 @@ where
                 }
             }
             SessionCmd::OpenGrantStream { reply } => {
-                let _ = reply.send(GrantStreamAnswer::NoAnswer);
+                // The Session is gone, so the peer reads no request.
+                let _ = reply.send(GrantStreamAnswer::SessionEnded);
             }
         }
     }
@@ -3718,8 +3727,12 @@ pub async fn grant_add_over_session(
 
     let bound = Duration::from_secs(GRANT_STREAM_ANSWER_SECS);
     let answer = match tokio::time::timeout(bound, reply_rx).await {
-        // The session task ended before the answer. Nothing is written.
-        Ok(Err(_)) | Err(_) => GrantStreamAnswer::NoAnswer,
+        // The Session task dropped the channel. The Session of this
+        // Point ended under the command, and the peer sent nothing.
+        Ok(Err(_)) => GrantStreamAnswer::SessionEnded,
+        // The bound ran out. The Session stands, so the peer holds the
+        // answer back.
+        Err(_) => GrantStreamAnswer::NoAnswer,
         Ok(Ok(answer)) => answer,
     };
 

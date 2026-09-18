@@ -1479,6 +1479,11 @@ async fn run_reverse_grant(
                 "the peer sent no answer on the grant stream".to_string(),
             ),
         )),
+        // The Session of this Point ended under the command. The peer
+        // read no request, so the line names the Session.
+        Ok(crate::GrantStreamAnswer::SessionEnded) => Err(crate::router::dial_error_to_ipc(
+            crate::DialError::ConnectFailed("the session to the peer ended".to_string()),
+        )),
         Err(crate::ReverseGrantError::Dial(error)) => Err(crate::router::dial_error_to_ipc(error)),
         Err(crate::ReverseGrantError::NoRecord) => {
             Err(IpcError::simple(ERR_NO_LINK, "error-no-link"))

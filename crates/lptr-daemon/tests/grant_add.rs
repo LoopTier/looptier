@@ -789,14 +789,17 @@ async fn reverse_link_needs_no_action_at_peer() {
 
 /// A lost answer heals on the next run.
 ///
-/// The relay loses the answer of the peer. The peer wrote its marker
-/// before it answered, so that marker stays. The controller writes
-/// nothing. The next run of the command reads the answer and writes the
-/// grant. The marker of the peer keeps the time of the first write.
+/// The relay loses the answer of the peer, and the Session of the
+/// controller ends with it. The caller therefore reads the end of its
+/// Session, and not a silent peer. The peer wrote its marker before it
+/// answered, so that marker stays. The controller writes nothing. The
+/// next run of the command reads the answer and writes the grant. The
+/// marker of the peer keeps the time of the first write.
 ///
 /// Falsification: answer the grant stream before the write of the
 /// marker. The first assertion then finds no marker and the case goes
-/// RED.
+/// RED. Map the dropped reply channel to `NoAnswer` again in
+/// `grant_add_over_session`: the answer assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reverse_link_lost_ack_heals_on_retry() {
     let controller = Service::software();
@@ -814,8 +817,8 @@ async fn reverse_link_lost_ack_heals_on_retry() {
     .expect("the reverse path must run");
     assert_eq!(
         answer,
-        GrantStreamAnswer::NoAnswer,
-        "the lost answer must reach the caller as no answer"
+        GrantStreamAnswer::SessionEnded,
+        "the end of the Session must reach the caller as its own cause"
     );
     drop(session);
 
