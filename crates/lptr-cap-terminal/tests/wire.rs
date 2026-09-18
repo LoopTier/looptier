@@ -211,3 +211,54 @@ fn unknown_body_rejected() {
     };
     assert!(matches!(decode(&body), Err(WireError::Decode { .. })));
 }
+
+/// The exit message carries one status.
+///
+/// A command ends with an exit code or with a signal. A message with
+/// both, and a message with neither, carries no status that the
+/// Controller can report. The codec refuses both forms on the way out
+/// and on the way in.
+///
+/// Falsification: let the exit arm of `ExecMsg::check` (`src/wire.rs`)
+/// answer `Ok` for every pair. The two refusals then go RED.
+#[test]
+fn exit_without_one_status_rejected() {
+    let empty = ExecMsg::Exit {
+        code: None,
+        signal: None,
+    };
+    assert!(
+        matches!(encode(&empty), Err(WireError::NoStatus)),
+        "an exit without a status must not leave this end"
+    );
+    let both = ExecMsg::Exit {
+        code: Some(0),
+        signal: Some(15),
+    };
+    assert!(
+        matches!(encode(&both), Err(WireError::NoStatus)),
+        "an exit with two statuses must not leave this end"
+    );
+
+    // A peer can build the body without the check of this crate.
+    let body = hostile_exit_body();
+    assert!(
+        matches!(decode(&body), Err(WireError::NoStatus)),
+        "an exit without a status must not enter this end"
+    );
+}
+
+/// Build an exit body with no status at all.
+///
+/// The helper writes the CBOR map by hand, so the bound check of this
+/// crate does not run.
+fn hostile_exit_body() -> Vec<u8> {
+    #[derive(serde::Serialize)]
+    struct Body {
+        #[serde(rename = "type")]
+        kind: &'static str,
+    }
+    let mut body = Vec::new();
+    ciborium::into_writer(&Body { kind: "exec_exit" }, &mut body).expect("the body must encode");
+    body
+}

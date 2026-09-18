@@ -1,0 +1,611 @@
+//! The spawn of one command and the end of its process group.
+//!
+//! The Target runs one command as the Service user. The shell comes
+//! from the passwd entry of that user. The command runs as
+//! `<shell> -l -c <text>`, so the login shell builds the environment of
+//! the child.
+//!
+//! Every command runs in a new process group. The end of the command
+//! therefore reaches every child of the shell. The Service never
+//! elevates: the child keeps the user and the groups of the Service.
+
+use std::ffi::{CStr, OsStr};
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
+use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::sync::Notify;
+
+use crate::wire::MAX_OUTPUT_BYTES;
+
+/// The shell of a user without a passwd entry.
+pub const FALLBACK_SHELL: &str = "/bin/sh";
+
+/// The working directory of a user without a passwd entry.
+pub const FALLBACK_HOME: &str = "/";
+
+/// The name of a user without a passwd entry.
+pub const FALLBACK_USER: &str = "unknown";
+
+/// The search path that the child starts with.
+///
+/// The login shell reads the profile of the system and of the user. The
+/// profile sets the search path of the session. This value is the start
+/// of that work, so a shell without a profile still finds the standard
+/// commands.
+pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+
+/// The time between the SIGTERM and the SIGKILL of a process group.
+pub const END_GRACE: Duration = Duration::from_secs(5);
+
+/// The first buffer of the passwd lookup, in bytes.
+const PASSWD_BUFFER: usize = 1024;
+
+/// The largest buffer of the passwd lookup, in bytes.
+const PASSWD_BUFFER_LIMIT: usize = 64 * 1024;
+
+/// The login shell and the home of one user.
+///
+/// The Service reads the entry of its own user once. Every command of
+/// that Service then runs with these values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoginShell {
+    /// The path of the login shell.
+    pub shell: PathBuf,
+    /// The home directory. It is the working directory of a command
+    /// without a named one.
+    pub home: PathBuf,
+    /// The login name of the user.
+    pub name: String,
+}
+
+impl LoginShell {
+    /// The values of a user without a passwd entry.
+    ///
+    /// The shell is [`FALLBACK_SHELL`] and the home is
+    /// [`FALLBACK_HOME`].
+    pub fn fallback() -> Self {
+        Self {
+            shell: PathBuf::from(FALLBACK_SHELL),
+            home: PathBuf::from(FALLBACK_HOME),
+            name: FALLBACK_USER.to_string(),
+        }
+    }
+}
+
+/// Read the login shell and the home of one user.
+///
+/// The values come from the passwd entry of the user. An entry without
+/// a shell, and a user without an entry, both give
+/// [`LoginShell::fallback`].
+pub fn login_shell(uid: u32) -> LoginShell {
+    passwd_entry(uid).unwrap_or_else(LoginShell::fallback)
+}
+
+/// The effective user of this process.
+///
+/// The Service reads its own user with this call. The spawn never
+/// changes the user, so the child runs as this user.
+pub fn service_uid() -> u32 {
+    // SAFETY: `geteuid` takes no argument and reads no memory of this
+    // process. The call always succeeds, and it returns a plain number.
+    unsafe { libc::geteuid() }
+}
+
+/// Read one passwd entry, or nothing.
+///
+/// The lookup grows its buffer while the C library asks for more room.
+/// It stops at [`PASSWD_BUFFER_LIMIT`], so one call holds a bounded
+/// amount of memory.
+fn passwd_entry(uid: u32) -> Option<LoginShell> {
+    let mut size = PASSWD_BUFFER;
+    loop {
+        let mut buffer = vec![0u8; size];
+        // SAFETY: `libc::passwd` holds plain numbers and raw pointers.
+        // A zeroed value of that shape is valid, and `getpwuid_r`
+        // writes every field that it reports.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `entry` and `found` are live local values. The buffer
+        // is live and holds `size` writable bytes. The call writes the
+        // strings of the entry into that buffer and sets `found` to
+        // `&mut entry` when it finds the user.
+        let code = unsafe {
+            libc::getpwuid_r(
+                libc::uid_t::from(uid),
+                &mut entry,
+                buffer.as_mut_ptr().cast::<libc::c_char>(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if code == libc::ERANGE && size < PASSWD_BUFFER_LIMIT {
+            size = size.saturating_mul(2).min(PASSWD_BUFFER_LIMIT);
+            continue;
+        }
+        if code != 0 || found.is_null() {
+            return None;
+        }
+        // SAFETY: the call reported an entry, so every string pointer
+        // of `entry` is null or points into `buffer`. The buffer lives
+        // until the end of this turn, and the read copies the bytes.
+        let shell = unsafe { read_c_path(entry.pw_shell) };
+        // SAFETY: the same report covers this pointer.
+        let home = unsafe { read_c_path(entry.pw_dir) };
+        // SAFETY: the same report covers this pointer.
+        let name = unsafe { read_c_path(entry.pw_name) };
+        let fallback = LoginShell::fallback();
+        return Some(LoginShell {
+            shell: shell.unwrap_or(fallback.shell),
+            home: home.unwrap_or(fallback.home),
+            name: name
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or(fallback.name),
+        });
+    }
+}
+
+/// Read one C string of a passwd entry as a path.
+///
+/// An empty string reads as nothing, so the caller takes its fallback.
+///
+/// # Safety
+///
+/// `text` must be null, or must point at a null-ended string that lives
+/// for the whole call.
+unsafe fn read_c_path(text: *const libc::c_char) -> Option<PathBuf> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: the caller promises a live null-ended string.
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
+/// Join the words of a command with one space.
+///
+/// The shell splits the text again. The Target adds no quotation, so
+/// the words reach the shell as the Controller wrote them.
+pub fn join_words(words: &[String]) -> String {
+    words.join(" ")
+}
+
+/// Why a working directory does not serve a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum CwdError {
+    /// No directory stands at the path.
+    #[error("no directory stands at that path")]
+    Missing,
+    /// The Service user cannot read the directory.
+    #[error("the service user cannot read that directory")]
+    Unreadable,
+}
+
+impl CwdError {
+    /// The stable code of this refusal.
+    pub fn code(self) -> &'static str {
+        match self {
+            CwdError::Missing => "cwd_missing",
+            CwdError::Unreadable => "cwd_unreadable",
+        }
+    }
+}
+
+/// Classify one failure of a directory read.
+///
+/// A path that no entry holds is missing. Every other failure is a
+/// directory that this user cannot read.
+fn classify_cwd(error: &io::Error) -> CwdError {
+    match error.kind() {
+        io::ErrorKind::NotFound => CwdError::Missing,
+        _ => CwdError::Unreadable,
+    }
+}
+
+/// Check the working directory of a command before any process starts.
+///
+/// The path comes from the Controller. The check reads it as the
+/// Service user, so the answer is the answer that the child would get.
+pub fn check_cwd(path: &str) -> Result<PathBuf, CwdError> {
+    let path = PathBuf::from(path);
+    match std::fs::metadata(&path) {
+        Ok(entry) if entry.is_dir() => {}
+        Ok(_) => return Err(CwdError::Missing),
+        Err(error) => return Err(classify_cwd(&error)),
+    }
+    match std::fs::read_dir(&path) {
+        Ok(_) => Ok(path),
+        Err(error) => Err(classify_cwd(&error)),
+    }
+}
+
+/// Why one command did not start.
+#[derive(Debug, thiserror::Error)]
+pub enum SpawnError {
+    /// The working directory does not serve the command.
+    #[error("the working directory does not serve the command: {0}")]
+    Cwd(#[from] CwdError),
+
+    /// The shell did not start.
+    #[error("the shell did not start: {source}")]
+    Start {
+        /// What the operating system reported.
+        #[source]
+        source: io::Error,
+    },
+
+    /// The child started without a pipe or without a process ID.
+    #[error("the child started without {part}")]
+    NoHandle {
+        /// The part that the child did not carry.
+        part: &'static str,
+    },
+}
+
+/// One command that is ready to start.
+///
+/// The value holds the checked working directory and the joined text.
+/// No field comes from the peer after the check.
+#[derive(Debug, Clone)]
+pub struct SpawnRequest {
+    /// The login shell and the user of the Service.
+    user: LoginShell,
+    /// The working directory of the command.
+    cwd: PathBuf,
+    /// The joined command text.
+    command: String,
+}
+
+impl SpawnRequest {
+    /// Build the request of one command.
+    ///
+    /// The words join with one space. A named working directory passes
+    /// the check of [`check_cwd`] before this call returns, so a bad
+    /// path starts no process. Without a named directory the command
+    /// runs in the home of the user.
+    pub fn prepare(
+        user: LoginShell,
+        words: &[String],
+        cwd: Option<&str>,
+    ) -> Result<Self, SpawnError> {
+        let cwd = match cwd {
+            Some(path) => check_cwd(path)?,
+            None => user.home.clone(),
+        };
+        Ok(Self {
+            command: join_words(words),
+            user,
+            cwd,
+        })
+    }
+
+    /// The working directory of the command.
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+
+    /// The joined command text.
+    ///
+    /// No log line ever carries this text.
+    pub fn command(&self) -> &str {
+        &self.command
+    }
+
+    /// The arguments of the child, after the shell.
+    ///
+    /// The list is the login form with one command text.
+    pub fn shell_arguments(&self) -> [&str; 3] {
+        ["-l", "-c", &self.command]
+    }
+
+    /// The path of the shell that runs the command.
+    pub fn shell(&self) -> &Path {
+        &self.user.shell
+    }
+}
+
+/// One started command.
+///
+/// The value owns the child and both of its pipes. The child ends when
+/// this value drops, so no exit path of the owner leaves a process.
+#[derive(Debug)]
+pub struct Spawned {
+    /// The child process: the login shell.
+    pub child: Child,
+    /// The standard output pipe of the child.
+    pub stdout: ChildStdout,
+    /// The standard error pipe of the child.
+    pub stderr: ChildStderr,
+    /// The process ID of the shell.
+    pub pid: u32,
+    /// The process group of the command. The shell leads it.
+    pub pgid: i32,
+}
+
+/// Start one command.
+///
+/// The child reads nothing: its standard input is the null device. It
+/// writes its two outputs into pipes. It leads a new process group, so
+/// the end of the command reaches every process that it starts.
+///
+/// The environment starts clean. The child gets the home, the shell,
+/// the user, and a base search path. The login shell then builds the
+/// rest from the profile of the system and of the user. No variable of
+/// the Service reaches the child, so no secret of the Service leaks
+/// through the environment.
+pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
+    let mut command = Command::new(&request.user.shell);
+    command
+        .arg("-l")
+        .arg("-c")
+        .arg(&request.command)
+        .current_dir(&request.cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env_clear()
+        .env("HOME", &request.user.home)
+        .env("SHELL", &request.user.shell)
+        .env("USER", &request.user.name)
+        .env("LOGNAME", &request.user.name)
+        .env("PATH", DEFAULT_PATH)
+        .process_group(0)
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|source| SpawnError::Start { source })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or(SpawnError::NoHandle { part: "an output" })?;
+    let stderr = child.stderr.take().ok_or(SpawnError::NoHandle {
+        part: "an error output",
+    })?;
+    let pid = child.id().ok_or(SpawnError::NoHandle {
+        part: "a process number",
+    })?;
+    let pgid = i32::try_from(pid).map_err(|_| SpawnError::NoHandle {
+        part: "a process number that fits",
+    })?;
+    Ok(Spawned {
+        child,
+        stdout,
+        stderr,
+        pid,
+        pgid,
+    })
+}
+
+/// Send one signal to a process group.
+///
+/// The call reports the failure of the operating system. A group that
+/// is already gone reports an error, and the caller ignores it.
+pub fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
+    if pgid <= 1 {
+        // The call would reach every process of the session, or the
+        // process that starts the system. No command of this crate
+        // leads such a group.
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. A negative first argument names the process group.
+    let answer = unsafe { libc::kill(-pgid, signal) };
+    if answer == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Report whether a process group still holds a process.
+///
+/// The probe signal reaches no process. It reports the state of the
+/// group only.
+pub fn group_lives(pgid: i32) -> bool {
+    signal_group(pgid, 0).is_ok()
+}
+
+/// End one process group.
+///
+/// The call sends SIGTERM, waits the grace, and then sends SIGKILL to
+/// the group that still lives. The caller drops this future as soon as
+/// its child ends, so a group that ends inside the grace reads no
+/// SIGKILL.
+///
+/// The process group keeps its number while the caller holds the child.
+/// The leader of the group stays a process until the owner reaps it, so
+/// the SIGKILL of this call never reaches another group.
+pub async fn end_group(pgid: i32, grace: Duration) {
+    let _ = signal_group(pgid, libc::SIGTERM);
+    tokio::time::sleep(grace).await;
+    if group_lives(pgid) {
+        let _ = signal_group(pgid, libc::SIGKILL);
+    }
+}
+
+/// How one command ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecEnd {
+    /// The command ended on its own with this exit code.
+    Code(i32),
+    /// A signal with this number ended the command.
+    Signal(i32),
+}
+
+impl ExecEnd {
+    /// Read the end of one child.
+    ///
+    /// A status without a code and without a signal cannot come from a
+    /// POSIX system. Such a status reads as the failure code 1, so the
+    /// Controller always gets one status.
+    pub fn from_status(status: ExitStatus) -> Self {
+        match status.code() {
+            Some(code) => ExecEnd::Code(code),
+            None => match status.signal() {
+                Some(signal) => ExecEnd::Signal(signal),
+                None => ExecEnd::Code(1),
+            },
+        }
+    }
+
+    /// The exit code, when the command ended on its own.
+    pub fn code(self) -> Option<i32> {
+        match self {
+            ExecEnd::Code(code) => Some(code),
+            ExecEnd::Signal(_) => None,
+        }
+    }
+
+    /// The signal number, when a signal ended the command.
+    pub fn signal(self) -> Option<i32> {
+        match self {
+            ExecEnd::Code(_) => None,
+            ExecEnd::Signal(signal) => Some(signal),
+        }
+    }
+}
+
+/// The send credit of one exec stream, in bytes.
+///
+/// The pipe readers take from this window before they read. The window
+/// grows again when the peer gives credit back. A window at zero stops
+/// every reader, so the process blocks on its pipe and the Target holds
+/// no more than one window of output.
+#[derive(Debug)]
+pub struct CreditWindow {
+    /// The bytes that the readers may still take.
+    left: Mutex<u32>,
+    /// The wake-up of the readers that wait for bytes.
+    wake: Notify,
+}
+
+impl CreditWindow {
+    /// Build a window with a start credit.
+    pub fn new(bytes: u32) -> Self {
+        Self {
+            left: Mutex::new(bytes),
+            wake: Notify::new(),
+        }
+    }
+
+    /// Take the lock of the window.
+    ///
+    /// A poisoned lock means a panic while a call held it. The window
+    /// holds one number, so the recovery keeps it usable.
+    fn left(&self) -> std::sync::MutexGuard<'_, u32> {
+        self.left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take at most `most` bytes of the window.
+    ///
+    /// The call waits while the window is empty. It returns the number
+    /// that it took. The reader gives back what it did not use.
+    pub async fn take(&self, most: usize) -> usize {
+        loop {
+            // The wake-up registers before the read of the window. A
+            // credit that arrives in between therefore reaches this
+            // waiter.
+            let waiting = self.wake.notified();
+            {
+                let mut left = self.left();
+                if *left > 0 {
+                    let take = most.min(*left as usize);
+                    *left -= u32::try_from(take).unwrap_or(*left);
+                    return take;
+                }
+            }
+            waiting.await;
+        }
+    }
+
+    /// Give bytes to the window.
+    ///
+    /// The peer sends credit for the bytes that it took. The window
+    /// never grows over its start size.
+    pub fn give(&self, bytes: u32) {
+        {
+            let mut left = self.left();
+            *left = left.saturating_add(bytes);
+        }
+        self.wake.notify_waiters();
+    }
+
+    /// Give back bytes that a reader took and did not use.
+    pub fn give_back(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.give(u32::try_from(bytes).unwrap_or(u32::MAX));
+    }
+
+    /// The bytes that the window still holds.
+    pub fn left_bytes(&self) -> u32 {
+        *self.left()
+    }
+}
+
+/// One block of output of a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputBlock {
+    /// The file descriptor that wrote the block: 1 or 2.
+    pub fd: u8,
+    /// The bytes, unchanged.
+    pub data: Vec<u8>,
+}
+
+/// Read one pipe of the child and send its blocks.
+///
+/// The reader takes credit before every read. A window at zero
+/// therefore stops the reader, and the process blocks on its pipe.
+///
+/// The reader ends at the end of the pipe, at a read failure, and when
+/// the owner drops the receiver.
+pub async fn read_pipe<R>(
+    fd: u8,
+    mut pipe: R,
+    credit: std::sync::Arc<CreditWindow>,
+    blocks: tokio::sync::mpsc::Sender<OutputBlock>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut buffer = vec![0u8; MAX_OUTPUT_BYTES];
+    loop {
+        let budget = tokio::select! {
+            budget = credit.take(MAX_OUTPUT_BYTES) => budget,
+            () = blocks.closed() => return,
+        };
+        if budget == 0 {
+            return;
+        }
+        let read = match pipe.read(&mut buffer[..budget]).await {
+            Ok(read) => read,
+            Err(_) => {
+                credit.give_back(budget);
+                return;
+            }
+        };
+        credit.give_back(budget - read);
+        if read == 0 {
+            return;
+        }
+        if blocks
+            .send(OutputBlock {
+                fd,
+                data: buffer[..read].to_vec(),
+            })
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
+}

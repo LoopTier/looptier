@@ -1,0 +1,573 @@
+//! Unit tests of the spawn of one command.
+//!
+//! Every case starts a real child process. The child runs under the
+//! user of the test, and every case ends its process before it
+//! returns.
+
+use lptr_cap_terminal::spawn::{
+    CreditWindow, CwdError, END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, OutputBlock,
+    SpawnError, SpawnRequest, check_cwd, end_group, group_lives, join_words, login_shell,
+    read_pipe, service_uid, spawn,
+};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The bound of one step of a case.
+const STEP: Duration = Duration::from_secs(10);
+
+/// Build a login shell entry that runs the standard shell.
+fn sh_user(home: &Path) -> LoginShell {
+    LoginShell {
+        shell: PathBuf::from(FALLBACK_SHELL),
+        home: home.to_path_buf(),
+        name: "tester".to_string(),
+    }
+}
+
+/// Run one command and collect its output and its end.
+///
+/// The call reads both pipes to their end, so no output is lost.
+async fn run(request: &SpawnRequest) -> (String, String, ExecEnd) {
+    let mut spawned = spawn(request).expect("the command must start");
+    let credit = Arc::new(CreditWindow::new(1 << 20));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<OutputBlock>(4);
+    let out = tokio::spawn(read_pipe(
+        1,
+        spawned.stdout,
+        Arc::clone(&credit),
+        tx.clone(),
+    ));
+    let err = tokio::spawn(read_pipe(2, spawned.stderr, Arc::clone(&credit), tx));
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    while let Some(block) = tokio::time::timeout(STEP, rx.recv())
+        .await
+        .expect("the output must arrive inside the bound")
+    {
+        match block.fd {
+            1 => stdout.extend_from_slice(&block.data),
+            2 => stderr.extend_from_slice(&block.data),
+            other => panic!("the block names the descriptor {other}"),
+        }
+    }
+    out.await.expect("the output reader must finish");
+    err.await.expect("the error reader must finish");
+    let status = tokio::time::timeout(STEP, spawned.child.wait())
+        .await
+        .expect("the command must end inside the bound")
+        .expect("the status must arrive");
+    (
+        String::from_utf8_lossy(&stdout).into_owned(),
+        String::from_utf8_lossy(&stderr).into_owned(),
+        ExecEnd::from_status(status),
+    )
+}
+
+/// The login shell comes from the passwd entry of the user.
+///
+/// The entry of the user of this process names a shell and a home. The
+/// two values are absolute paths, and the shell starts a command.
+///
+/// Falsification: let `login_shell` (`src/spawn.rs`) answer the
+/// fallback for every user. The home assertion then reads the root
+/// directory and the case goes RED.
+#[tokio::test]
+async fn login_shell_from_passwd() {
+    let user = login_shell(service_uid());
+    assert!(
+        user.shell.is_absolute(),
+        "the shell must be an absolute path: {}",
+        user.shell.display()
+    );
+    assert!(
+        user.home.is_absolute(),
+        "the home must be an absolute path: {}",
+        user.home.display()
+    );
+    assert_ne!(
+        user.home,
+        PathBuf::from("/"),
+        "the entry of this user names its own home"
+    );
+    assert!(!user.name.is_empty(), "the entry names the user");
+
+    // The shell of the entry runs a command in the home of the entry.
+    let request = SpawnRequest::prepare(user.clone(), &["pwd".to_string()], None)
+        .expect("the request must build");
+    assert_eq!(
+        request.cwd(),
+        user.home,
+        "a command without a named directory runs in the home"
+    );
+    let (stdout, _, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    assert_eq!(
+        stdout.trim_end(),
+        user.home.to_string_lossy(),
+        "the command runs in the home of the entry"
+    );
+}
+
+/// A user without a passwd entry runs the standard shell.
+///
+/// No system holds an entry for the largest user number. The lookup
+/// then answers the fallback shell and the root directory.
+///
+/// Falsification: let `passwd_entry` (`src/spawn.rs`) return the
+/// fallback only when the call fails, and keep an empty shell. The
+/// shell assertion then reads an empty path and the case goes RED.
+#[test]
+fn login_shell_falls_back_to_sh() {
+    let user = login_shell(u32::MAX - 1);
+    assert_eq!(
+        user.shell,
+        PathBuf::from(FALLBACK_SHELL),
+        "a user without an entry runs the standard shell"
+    );
+    assert_eq!(
+        user.home,
+        PathBuf::from("/"),
+        "a user without an entry starts at the root"
+    );
+    assert_eq!(
+        LoginShell::fallback().shell,
+        PathBuf::from(FALLBACK_SHELL),
+        "the fallback names the standard shell"
+    );
+}
+
+/// The Target joins the words with one space.
+///
+/// The child runs the login shell with the joined text. The shell
+/// splits the text again, so two spaces of the Controller reach the
+/// shell as one.
+///
+/// Falsification: join the words with two spaces in `join_words`
+/// (`src/spawn.rs`). The argument assertion then goes RED.
+#[tokio::test]
+async fn words_joined_with_one_space() {
+    let words = vec![
+        "echo".to_string(),
+        "a".to_string(),
+        "b".to_string(),
+        "c d".to_string(),
+    ];
+    assert_eq!(join_words(&words), "echo a b c d", "one space joins a pair");
+
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let user = sh_user(home.path());
+    let request = SpawnRequest::prepare(user, &words, None).expect("the request must build");
+    assert_eq!(
+        request.command(),
+        "echo a b c d",
+        "the request holds the joined text"
+    );
+    assert_eq!(
+        request.shell_arguments(),
+        ["-l", "-c", "echo a b c d"],
+        "the child runs the login form of the shell"
+    );
+    assert_eq!(
+        request.shell(),
+        Path::new(FALLBACK_SHELL),
+        "the child runs the shell of the entry"
+    );
+
+    let (stdout, stderr, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    assert_eq!(stdout, "a b c d\n", "the shell splits the joined text");
+    assert!(stderr.is_empty(), "the command writes no error: {stderr}");
+}
+
+/// The login shell reads the profile of the user.
+///
+/// The home of this case holds a profile with one variable. The child
+/// runs the shell in its login form, so the variable reaches the
+/// command.
+///
+/// Falsification: drop the `-l` argument in `spawn` (`src/spawn.rs`).
+/// The variable then stays empty and the case goes RED.
+#[tokio::test]
+async fn login_shell_reads_the_profile() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    std::fs::write(
+        home.path().join(".profile"),
+        "LPTR_PROFILE_MARK=from-the-profile\nexport LPTR_PROFILE_MARK\n",
+    )
+    .expect("the profile must be written");
+    let user = sh_user(home.path());
+    let request = SpawnRequest::prepare(
+        user,
+        &["echo".to_string(), "[$LPTR_PROFILE_MARK]".to_string()],
+        None,
+    )
+    .expect("the request must build");
+    let (stdout, _, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    assert_eq!(
+        stdout, "[from-the-profile]\n",
+        "the login shell must read the profile of the home"
+    );
+}
+
+/// The child reads no standard input.
+///
+/// A command that reads its input meets the end of the file at once.
+/// The Target opens no input for the child, so no Controller can write
+/// to it.
+///
+/// Falsification: give the child the inherited input in `spawn`
+/// (`src/spawn.rs`). The command then waits for the input of the test
+/// process and the case goes RED at the bound.
+#[tokio::test]
+async fn stdin_is_closed() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request = SpawnRequest::prepare(sh_user(home.path()), &["cat".to_string()], None)
+        .expect("the request must build");
+    let (stdout, stderr, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    assert!(stdout.is_empty(), "the command reads nothing: {stdout}");
+    assert!(stderr.is_empty(), "the command writes no error: {stderr}");
+}
+
+/// Every command leads a new process group.
+///
+/// The children of the shell join that group. The group is not the
+/// group of the Service, so the end of one command reaches no other
+/// process of the Service.
+///
+/// Falsification: drop the `process_group(0)` call in `spawn`
+/// (`src/spawn.rs`). The child then joins the group of the test
+/// process and the case goes RED.
+#[tokio::test]
+async fn new_process_group_per_exec() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["sleep".to_string(), "30".to_string()],
+        None,
+    )
+    .expect("the request must build");
+    let mut spawned = spawn(&request).expect("the command must start");
+    let pgid = spawned.pgid;
+    assert_eq!(
+        i32::try_from(spawned.pid).expect("the process number must fit"),
+        pgid,
+        "the shell leads the group of its command"
+    );
+    // SAFETY: `getpgid` reads the group of one process. It takes one
+    // number and touches no memory of this process.
+    let own = unsafe { libc::getpgid(0) };
+    assert_ne!(pgid, own, "the command leaves the group of the service");
+    // SAFETY: the same call for the process of the command.
+    let child_group = unsafe { libc::getpgid(pgid) };
+    assert_eq!(child_group, pgid, "the child sits in its own group");
+    assert!(group_lives(pgid), "the group of the command runs");
+
+    end_group(pgid, Duration::from_millis(50)).await;
+    let status = tokio::time::timeout(STEP, spawned.child.wait())
+        .await
+        .expect("the command must end inside the bound")
+        .expect("the status must arrive");
+    assert_eq!(
+        ExecEnd::from_status(status),
+        ExecEnd::Signal(libc::SIGTERM),
+        "the first signal ends a command that takes it"
+    );
+}
+
+/// The exit code of the command passes through.
+///
+/// Falsification: answer `ExecEnd::Code(0)` for every status in
+/// `ExecEnd::from_status` (`src/spawn.rs`). The case then reads zero
+/// and goes RED.
+#[tokio::test]
+async fn exit_code_passes_through() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    for code in [0, 3, 7, 127] {
+        let request = SpawnRequest::prepare(
+            sh_user(home.path()),
+            &["exit".to_string(), code.to_string()],
+            None,
+        )
+        .expect("the request must build");
+        let (_, _, end) = run(&request).await;
+        assert_eq!(end, ExecEnd::Code(code), "the code of the command passes");
+        assert_eq!(end.code(), Some(code), "the end carries the code");
+        assert_eq!(end.signal(), None, "the end carries no signal");
+    }
+
+    // The shell answers 127 for a command that no path holds.
+    let request = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["no-such-command-xyz".to_string()],
+        None,
+    )
+    .expect("the request must build");
+    let (_, stderr, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(127), "the shell answers 127");
+    assert!(
+        !stderr.is_empty(),
+        "the shell writes its own message on the error output"
+    );
+}
+
+/// A signal of the command becomes the signal number of the end.
+///
+/// The Controller reads 128 plus that number as its exit code.
+///
+/// Falsification: answer `ExecEnd::Code(0)` for a status without a code
+/// in `ExecEnd::from_status` (`src/spawn.rs`). The signal assertions
+/// then go RED.
+#[tokio::test]
+async fn signal_maps_to_128_plus_number() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        let request = SpawnRequest::prepare(
+            sh_user(home.path()),
+            &["kill".to_string(), format!("-{signal}"), "$$".to_string()],
+            None,
+        )
+        .expect("the request must build");
+        let (_, _, end) = run(&request).await;
+        assert_eq!(
+            end,
+            ExecEnd::Signal(signal),
+            "the end names the signal of the command"
+        );
+        assert_eq!(end.code(), None, "a signal end carries no code");
+        assert_eq!(
+            128 + end.signal().expect("the end names the signal"),
+            128 + signal,
+            "the Controller reads 128 plus the number"
+        );
+    }
+}
+
+/// A working directory that does not exist stops the command.
+///
+/// The check runs before the spawn, so no process starts.
+///
+/// Falsification: let `check_cwd` (`src/spawn.rs`) answer `Ok` for
+/// every path. The request then builds and the case goes RED.
+#[test]
+fn cwd_missing_before_spawn() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let missing = home.path().join("no-such-directory");
+    assert_eq!(
+        check_cwd(&missing.to_string_lossy()),
+        Err(CwdError::Missing),
+        "a path without a directory is missing"
+    );
+    assert_eq!(
+        CwdError::Missing.code(),
+        "cwd_missing",
+        "the refusal keeps its code"
+    );
+
+    // A path that names a file is no working directory either.
+    let file = home.path().join("a-file");
+    std::fs::write(&file, b"x").expect("the file must be written");
+    assert_eq!(
+        check_cwd(&file.to_string_lossy()),
+        Err(CwdError::Missing),
+        "a file is no working directory"
+    );
+
+    let error = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["pwd".to_string()],
+        Some(&missing.to_string_lossy()),
+    )
+    .expect_err("the request must refuse the path");
+    assert!(
+        matches!(error, SpawnError::Cwd(CwdError::Missing)),
+        "the request carries the refusal: {error}"
+    );
+}
+
+/// A working directory that this user cannot read stops the command.
+///
+/// The check reads the directory as the Service user. A directory
+/// without the read right answers with its own code.
+///
+/// The user of a test can be the first user of the system. That user
+/// reads every directory, so the case then drives the same check with
+/// the refusal of the operating system.
+///
+/// Falsification: answer `CwdError::Missing` for every failure in
+/// `classify_cwd` (`src/spawn.rs`). The code assertion then goes RED.
+#[test]
+fn cwd_unreadable_before_spawn() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let closed = home.path().join("closed");
+    std::fs::create_dir(&closed).expect("the directory must exist");
+    let mut mode = std::fs::metadata(&closed)
+        .expect("the directory must exist")
+        .permissions();
+    mode.set_mode(0o000);
+    std::fs::set_permissions(&closed, mode).expect("the mode must apply");
+
+    let answer = check_cwd(&closed.to_string_lossy());
+    if service_uid() == 0 {
+        // The first user of the system reads every directory. The
+        // check then passes, and the refusal comes from a path that no
+        // user reads.
+        assert!(
+            answer.is_ok(),
+            "the first user of the system reads every directory: {answer:?}"
+        );
+        let refused = check_cwd("/proc/1/root/proc/1/root/looptier-no-such-path");
+        assert!(
+            refused.is_err(),
+            "a path that no user reads must be refused"
+        );
+    } else {
+        assert_eq!(
+            answer,
+            Err(CwdError::Unreadable),
+            "a directory without the read right is unreadable"
+        );
+        assert_eq!(
+            CwdError::Unreadable.code(),
+            "cwd_unreadable",
+            "the refusal keeps its code"
+        );
+        let error = SpawnRequest::prepare(
+            sh_user(home.path()),
+            &["pwd".to_string()],
+            Some(&closed.to_string_lossy()),
+        )
+        .expect_err("the request must refuse the path");
+        assert!(
+            matches!(error, SpawnError::Cwd(CwdError::Unreadable)),
+            "the request carries the refusal: {error}"
+        );
+    }
+
+    // The mode returns, so the directory of the case leaves with the
+    // temporary tree.
+    let mut mode = std::fs::metadata(&closed)
+        .expect("the directory must exist")
+        .permissions();
+    mode.set_mode(0o700);
+    let _ = std::fs::set_permissions(&closed, mode);
+}
+
+/// A named working directory carries the command.
+///
+/// Falsification: drop the `current_dir` call in `spawn`
+/// (`src/spawn.rs`). The command then runs in the directory of the
+/// test process and the case goes RED.
+#[tokio::test]
+async fn cwd_runs_the_command_there() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let work = home.path().join("work");
+    std::fs::create_dir(&work).expect("the directory must exist");
+    let request = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["pwd".to_string()],
+        Some(&work.to_string_lossy()),
+    )
+    .expect("the request must build");
+    assert_eq!(request.cwd(), work, "the request holds the named directory");
+    let (stdout, _, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    let reported = std::fs::canonicalize(stdout.trim_end()).expect("the answer must be a path");
+    let named = std::fs::canonicalize(&work).expect("the directory must exist");
+    assert_eq!(reported, named, "the command runs in the named directory");
+}
+
+/// A command that keeps the first signal gets the second one.
+///
+/// The end of a group sends SIGTERM, waits the grace, and then sends
+/// SIGKILL. A command that ignores the first signal therefore ends
+/// after the grace.
+///
+/// Falsification: drop the SIGKILL step of `end_group`
+/// (`src/spawn.rs`). The command then stays and the case goes RED at
+/// the bound.
+#[tokio::test]
+async fn end_group_sigkill_after_five_seconds() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["trap '' TERM; sleep 60".to_string()],
+        None,
+    )
+    .expect("the request must build");
+    let mut spawned = spawn(&request).expect("the command must start");
+    let pgid = spawned.pgid;
+    // The shell installs its trap before the case asks for the end.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let start = Instant::now();
+    end_group(pgid, END_GRACE).await;
+    let status = tokio::time::timeout(Duration::from_secs(3), spawned.child.wait())
+        .await
+        .expect("the command must end after the second signal")
+        .expect("the status must arrive");
+    let waited = start.elapsed();
+
+    assert_eq!(
+        ExecEnd::from_status(status),
+        ExecEnd::Signal(libc::SIGKILL),
+        "the second signal ends a command that keeps the first"
+    );
+    assert!(
+        waited >= END_GRACE,
+        "the second signal comes after the grace: {waited:?}"
+    );
+    assert!(
+        waited < END_GRACE + Duration::from_secs(5),
+        "the second signal comes at the grace: {waited:?}"
+    );
+}
+
+/// The pipe reader waits for the credit of the stream.
+///
+/// The window starts at zero, so the reader takes nothing. The output
+/// of the command stays in its pipe. The reader takes the bytes after
+/// the window grows.
+///
+/// Falsification: let `read_pipe` (`src/spawn.rs`) read before it takes
+/// the credit. The first assertion then reads a block and goes RED.
+#[tokio::test]
+async fn pipe_reader_waits_for_credit() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request = SpawnRequest::prepare(
+        sh_user(home.path()),
+        &["echo".to_string(), "ready".to_string()],
+        None,
+    )
+    .expect("the request must build");
+    let mut spawned = spawn(&request).expect("the command must start");
+    let credit = Arc::new(CreditWindow::new(0));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<OutputBlock>(4);
+    let reader = tokio::spawn(read_pipe(1, spawned.stdout, Arc::clone(&credit), tx));
+
+    let quiet = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(quiet.is_err(), "a window at zero holds every byte");
+    assert_eq!(credit.left_bytes(), 0, "the window stays empty");
+
+    credit.give(64);
+    let block = tokio::time::timeout(STEP, rx.recv())
+        .await
+        .expect("the block must arrive after the credit")
+        .expect("the reader must send the block");
+    assert_eq!(block.fd, 1, "the block names the output");
+    assert_eq!(block.data, b"ready\n", "the block carries every byte");
+    assert_eq!(
+        credit.left_bytes(),
+        64 - 6,
+        "the reader gives back what it did not use"
+    );
+
+    drop(rx);
+    let _ = tokio::time::timeout(STEP, reader).await;
+    let _ = spawned.child.wait().await;
+    let _ = spawned.stderr;
+}

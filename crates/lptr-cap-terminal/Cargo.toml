@@ -21,7 +21,7 @@ thiserror = { workspace = true }
 # The spawn reads the passwd entry of the Service user and ends the
 # process group with a signal.
 libc = "0.2"
-tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["process", "io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
 # The tests build a hostile body by hand, without the bound check of
@@ -29,3 +29,8 @@ tokio = { version = "1", features = ["process", "io-util", "rt", "sync", "time"]
 ciborium = "0.2.2"
 serde = { workspace = true }
 serde_bytes = "0.11"
+# The spawn tests read the process group of a child and send signals.
+libc = "0.2"
+# The spawn tests give each command its own home directory.
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

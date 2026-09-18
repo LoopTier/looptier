@@ -146,7 +146,12 @@ impl ExecMsg {
                 }
                 Ok(())
             }
-            ExecMsg::Exit { .. } | ExecMsg::Stop {} => Ok(()),
+            ExecMsg::Exit { code, signal } => match (code, signal) {
+                (Some(_), None) | (None, Some(_)) => Ok(()),
+                // A command ends with one status: a code or a signal.
+                _ => Err(WireError::NoStatus),
+            },
+            ExecMsg::Stop {} => Ok(()),
         }
     }
 }
@@ -252,6 +257,10 @@ pub enum WireError {
         /// The length of the block.
         len: usize,
     },
+
+    /// The exit message carries no status, or two.
+    #[error("the exit message must carry one code or one signal")]
+    NoStatus,
 
     /// The file descriptor number names neither output.
     #[error("the file descriptor {fd} is neither the output nor the error")]
