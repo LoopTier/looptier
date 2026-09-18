@@ -65,6 +65,11 @@ threads-required = "num-test-threads"
 # `grant add --network` cases of that binary carry the prefix, so the
 # prefix rule selects them. The binary entry covers the three older
 # names of the same binary. It ends with the round that renames them.
+#
+# The LINK case of an overlay list starts an EasyTier seed. That seed
+# binds the fixed overlay port. The case carries the prefix, so it
+# joins this group and reserves every test slot. No member of the
+# EasyTier group therefore runs beside it.
 [test-groups.dnssd]
 max-threads = 1
 
