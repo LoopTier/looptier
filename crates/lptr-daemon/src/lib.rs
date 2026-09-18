@@ -223,8 +223,9 @@ pub struct CardsPayload {
     pub remaining_secs: u64,
 }
 
-/// The symbols that the wire responder sends to the IPC handler after
-/// the person allows an offer of the grant kind.
+/// The symbols of an offer of the grant kind.
+///
+/// The wire responder sends them to the IPC handler after the allow.
 ///
 /// The person at this end reads the symbols. The person at the dialer
 /// picks the matching card, and the dialer validates that pick.
@@ -266,8 +267,8 @@ pub struct AllowHandles {
     /// Receive the view of this end from the wire responder.
     ///
     /// The channel carries one value. The wire responder holds its
-    /// sender for the cards and for the symbols, and one of the two
-    /// runs in one flow.
+    /// sender for the cards and for the symbols. One of the two runs
+    /// in one flow.
     pub view_rx: tokio::sync::mpsc::Receiver<AllowView>,
     /// Send the human's card pick to the wire responder.
     ///
@@ -1504,8 +1505,8 @@ impl Daemon {
     /// reads no answer, because its own wait ended.
     ///
     /// The call answers the failure of the save. A ceremony that needs
-    /// the route therefore ends with the failure, and it leaves no
-    /// hint of a flow that failed.
+    /// the route then ends with that failure. It leaves no hint of a
+    /// flow that failed.
     pub async fn record_overlay_peer(
         &self,
         profile_id: &str,
@@ -1684,8 +1685,8 @@ impl Daemon {
         };
 
         // The second hook writes the route of the peer inside the
-        // flow, so the answer of this end follows the record. In a
-        // grant flow the marker of this end stands at this point.
+        // flow. The answer of this end follows that record. In a grant
+        // flow the marker of this end stands at this point.
         //
         // A failed record ends the ceremony at this end. The answer of
         // this end never leaves, so the peer writes nothing on a hint

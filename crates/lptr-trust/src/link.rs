@@ -518,7 +518,7 @@ impl LinkManager {
     ///
     /// The dialer of a control flow asks for control, so this end
     /// writes the grant. The end that writes the grant validates the
-    /// pick, so the person at this end picks the card of the dialer.
+    /// pick. The person at this end therefore picks the card.
     ///
     /// A request of the grant kind takes
     /// [`LinkManager::allow_grant_offer`] instead. This call refuses
@@ -721,9 +721,9 @@ impl LinkManager {
     /// Validate the pick of the person at this end.
     ///
     /// `direction` names the request of this end. Only the end that
-    /// writes the grant validates a pick: the responder of a control
-    /// flow, and the dialer of a grant flow. The call refuses the other
-    /// end, so a peer can never move the check away from the grant.
+    /// writes the grant validates a pick. That end is the responder of
+    /// a control flow, or the dialer of a grant flow. The call refuses
+    /// the other end, so a peer can never move the check away.
     ///
     /// Returns `Ok(true)` on a correct pick. A wrong pick records the
     /// failure, transitions the request to [`RequestState::Failed`], and
@@ -880,13 +880,14 @@ impl LinkManager {
 
     /// Record a verification failure (wrong pick or timeout).
     ///
-    /// The counter rises at the end that validates the pick: the
-    /// responder of a control flow, and the dialer of a grant flow. The
-    /// cooldown then protects the end that a wrong pick attacks.
+    /// The counter rises at the end that validates the pick. That end
+    /// is the responder of a control flow, or the dialer of a grant
+    /// flow. The cooldown then protects the end that a wrong pick
+    /// attacks.
     ///
     /// The window of the request can run out at the same moment. The
-    /// lookup of the kind therefore reads the archive too, so a
-    /// failure at the end of the window still counts.
+    /// lookup of the kind therefore reads the archive too. A failure at
+    /// the end of the window still counts.
     pub fn record_failure(
         &mut self,
         request_id: &str,
@@ -905,8 +906,8 @@ impl LinkManager {
             let _ = fc.record_failure();
         }
 
-        // The slot of the direction still holds the request, unless a
-        // window that ran out moved it to the archive already.
+        // The slot of the direction still holds the request. A window
+        // that ran out moved it to the archive already.
         let held = match direction {
             Direction::Inbound => self.inbound.as_mut(),
             Direction::Outbound => self.outbound.as_mut(),
@@ -1534,8 +1535,8 @@ mod tests {
         let id = mgr
             .create_outbound(&peer_id, outcome, LinkKind::Grant)
             .unwrap();
-        // The dialer of a grant flow writes the grant, so it builds
-        // the cards and validates the pick of its own person.
+        // The dialer of a grant flow writes the grant. It builds the
+        // cards and validates the pick of its own person.
         let (_triple, _cards, true_index) = mgr.start_grant_verification(&id).unwrap();
         assert!(
             mgr.validate_pick(&id, true_index, Direction::Outbound)

@@ -628,13 +628,13 @@ where
 /// from the screen of this Point and picks the matching card.
 ///
 /// `on_verified` runs one time. It runs after the pick of the person
-/// proves the identity of the peer, and before the marker of this end
-/// commits.
+/// proves the identity of the peer. It runs before the marker of this
+/// end commits.
 ///
 /// `on_answer` runs one time, before the success message of this end
 /// leaves. The command of the peer therefore finds the work of the
 /// hook when it returns. In a flow of the grant kind the marker of
-/// this end stands at that point, so the hook follows a committed
+/// this end stands at that point. The hook then follows a committed
 /// record.
 ///
 /// A denied, an expired, and a failed ceremony all end before that
@@ -1188,7 +1188,7 @@ where
 ///
 /// A wrong pick, an expiry, a cancel, and a closed stream all end the
 /// flow with no write. The failure counter of a grant flow lives at
-/// the dialer, the end that validates the pick, so this end counts
+/// the dialer. That end validates the pick, so this end counts
 /// nothing.
 #[allow(clippy::too_many_arguments)]
 async fn run_grant_responder<S, Hook, HookFut, Answer, AnswerFut>(
@@ -1464,13 +1464,13 @@ where
 ///
 /// The dialer of a grant flow writes the grant, so it validates the
 /// pick itself. The person at this end reads the three symbols from
-/// the screen of the peer and picks the card that carries them. No
-/// message of the peer stands for that pick: a `verify_result` or a
-/// `link_ack` before the pick ends the flow as a protocol violation,
-/// with nothing written.
+/// the screen of the peer. That person picks the card of those
+/// symbols. No message of the peer stands for that pick: a
+/// `verify_result` or a `link_ack` before the pick ends the flow. That
+/// end is a protocol violation, and it writes nothing.
 ///
-/// The callback is async, so the caller can wait for a person over a
-/// cross-process channel with no block of a tokio worker.
+/// The callback is async. The caller can therefore wait for a person
+/// over a cross-process channel, with no block of a tokio worker.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator_with_pick<S, Fut>(
     stream: &mut S,
@@ -1533,8 +1533,8 @@ const ACK_WAIT_FLOOR_SECS: u64 = 5;
 /// sends `verify_result { ok: false }`, and no end writes.
 ///
 /// The peer cannot move the check away from this end. A `verify_result`
-/// or a `link_ack` before the pick of this end ends the flow as a
-/// protocol violation, with nothing written.
+/// or a `link_ack` before the pick of this end ends the flow. That end
+/// is a protocol violation, and it writes nothing.
 ///
 /// The failure counter of this end counts a wrong pick and an expiry,
 /// because this end validates the pick.

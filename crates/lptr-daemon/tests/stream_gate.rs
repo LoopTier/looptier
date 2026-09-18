@@ -1330,8 +1330,9 @@ struct Offer {
     task: JoinHandle<Result<bool, lptr_trust::TrustError>>,
     /// The symbols that the peer shows in a flow of the control kind.
     symbols: oneshot::Receiver<[u8; 3]>,
-    /// The cards of the peer in a flow of the grant kind, with the
-    /// index of the card that carries the symbols.
+    /// The cards of the peer in a flow of the grant kind.
+    ///
+    /// The value also holds the index of the card of the symbols.
     cards: tokio::sync::mpsc::Receiver<(Vec<[u8; 3]>, usize)>,
     /// The pick of the person at the peer, in a flow of the grant kind.
     pick: Option<oneshot::Sender<usize>>,
@@ -1370,7 +1371,7 @@ impl Offer {
     /// the ceremony.
     ///
     /// The call returns the pick sender of the end that validates the
-    /// pick, and the index of the card that carries the symbols. A
+    /// pick. It also returns the index of the card of the symbols. A
     /// request of the control kind validates at the Service. An offer
     /// of the grant kind validates at the peer, the end that writes the
     /// grant.

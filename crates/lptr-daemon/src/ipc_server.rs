@@ -1822,7 +1822,7 @@ fn transport_ipc_error(detail: &str) -> IpcError {
 
 /// The cards of a grant offer and the channel of the pick.
 ///
-/// The dialer of a grant flow validates the pick, so its client shows
+/// The dialer of a grant flow validates the pick. Its client shows
 /// the cards and answers with the choice of the person.
 struct PickPrompt {
     /// The request ID of the flow.

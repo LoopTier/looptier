@@ -1787,7 +1787,7 @@ async fn denied_overlay_ceremony_records_no_route() {
 /// The failed record ends the flow before its answer leaves. The
 /// dialer therefore writes no grant, and no route of a failed ceremony
 /// stays at the peer. The marker of the peer stands alone, as it does
-/// after a lost message, and the next run of the command completes the
+/// after a lost message. The next run of the command completes the
 /// offer.
 ///
 /// Falsification: ignore the answer of `record_overlay_peer` in the
@@ -1830,8 +1830,8 @@ async fn a_failed_route_record_ends_the_ceremony() {
 
 /// A wrong pick over the overlay records no route.
 ///
-/// The person at the peer allows the offer, and the person at the
-/// dialer then picks a card that carries other symbols. The ceremony
+/// The person at the peer allows the offer. The person at the dialer
+/// then picks a card that carries other symbols. The ceremony
 /// therefore verifies no identity behind the address. Neither end
 /// records a route of the other one, and neither end writes a record.
 /// The failure counter of the dialer rises, because the dialer writes

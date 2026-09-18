@@ -1446,7 +1446,7 @@ async fn grant_offer_timeout_reports_the_expiry() {
 /// The dialer offers control of itself. The person at the peer allows
 /// the offer and reads the three symbols. The person at the dialer
 /// then picks no card. The dialer writes the grant, so the dialer
-/// validates the pick: its own window ends the flow, and its client
+/// validates the pick. Its own window ends the flow, and its client
 /// reads the expiry. The counter of the dialer rises, and the counter
 /// of the peer stays.
 ///
@@ -3786,7 +3786,7 @@ async fn a_hostile_verify_result_gives_no_grant() {
 /// A peer that acknowledges without a pick gets no grant.
 ///
 /// The peer answers the offer with `link_ack`, the message that follows
-/// a correct pick. No person picked a card at the dialer, so the dialer
+/// a correct pick. No person picked a card at the dialer. The dialer
 /// ends the flow as a protocol violation and writes nothing.
 ///
 /// Falsification: write the grant on the `link_ack` of the peer before
@@ -3820,7 +3820,7 @@ async fn a_hostile_link_ack_gives_no_grant() {
 /// The dialer reads that message while it waits for the pick.
 ///
 /// The message ends the flow with the expiry error, and not with a
-/// protocol violation: it admits no link, and no end writes. The
+/// protocol violation. It admits no link, so no end writes. The
 /// counter of the dialer rises, because the dialer validates the pick.
 ///
 /// Falsification: read every message of the peer as a protocol

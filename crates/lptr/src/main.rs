@@ -1127,10 +1127,10 @@ fn cmd_control_request_ipc(
 ///
 /// The command has two paths, and the service selects one. On first
 /// contact the person at the peer allows the offer and reads three
-/// symbols. The service then shows the three cards of this Point, and
-/// the person here picks the card that carries those symbols. This
-/// Point gives the grant away, so this Point validates the pick. When
-/// this Point already controls the peer, the service needs no ceremony.
+/// symbols. The service then shows the three cards of this Point. The
+/// person here picks the card of those symbols. This Point gives the
+/// grant away, so this Point validates the pick. When this Point
+/// already controls the peer, the service needs no ceremony.
 ///
 /// An existing grant is no failure: the command reports it and exits
 /// with zero. A report of the peer that it already holds the link is a
@@ -1185,10 +1185,10 @@ fn cmd_grant_add(
 
             match msg {
                 ServerMsg::Update { body } => {
-                    // The update carries the Point of an overlay peer,
-                    // the three cards of the ceremony, or the result of
-                    // the pick. Each body holds fields of its own, so
-                    // one of the three reads it.
+                    // The update carries the Point of an overlay peer.
+                    // It carries the three cards, or the result of the
+                    // pick. Each body holds fields of its own, so one
+                    // of the three reads it.
                     if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body) {
                         if let Some(ref peer_id) = update.peer_short_id {
                             println!("{}", cat.msg_overlay_peer_id(peer_id));

@@ -618,8 +618,8 @@ fn lan_grant_add_key_mismatch_refused_before_app_byte() {
 /// Falsification: give the verification wait of the dialer an hour in
 /// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The first round
 /// then runs past the bound of the driver and the case goes RED. Count
-/// the failure of a grant flow at the peer again in `record_failure` of
-/// `lptr-trust/src/link.rs`: the counter assertions then go RED.
+/// the failure of a grant flow at the peer again, in `record_failure`
+/// of `lptr-trust/src/link.rs`. The counter assertions then go RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_expiry_leaves_links_unchanged() {
@@ -639,7 +639,7 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
     let id_peer = self_device_id(tmp_peer.path());
 
     // The window of the ceremony runs out. The person at the dialer
-    // picks no card, so the command of the dialer holds its prompt and
+    // picks no card. The command of the dialer holds its prompt, and
     // the driver ends it. The peer reads the failed ceremony.
     let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
     assert!(
