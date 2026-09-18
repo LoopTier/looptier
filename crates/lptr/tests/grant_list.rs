@@ -759,14 +759,11 @@ fn lan_grant_revoke_keeps_record_with_link() {
 /// `grant revoke` drops a record without a link.
 ///
 /// The recorded Point holds a grant, and the Target does not control
-/// it. Before the revoke `point discover` hides the recorded Point. The
-/// revoke removes the grant, and the record goes with its last marker.
-/// `point discover` then shows the Point with no link. The next linked
-/// dial of the Point meets the refusal at the handshake.
-///
-/// The LINK column of `point discover` arrives with a later story. Until
-/// then a Point with a record stays out of the result, so the row
-/// itself shows the missing link.
+/// it. Before the revoke `point discover` shows the recorded Point with
+/// the grant direction. The revoke removes the grant, and the record
+/// goes with its last marker. `point discover` then shows the Point
+/// with no link. The next linked dial of the Point meets the refusal at
+/// the handshake.
 ///
 /// Falsification: keep a record without a marker in
 /// `TrustStore::insert` of `lptr-trust/src/store.rs`. The record then
@@ -787,11 +784,12 @@ fn lan_grant_revoke_drops_last_link_record() {
     wait_for_discovery(&target, &controller_id);
     let short = &controller_id[..12];
 
-    let hidden = run_lptr(tmp_target.path(), &["point", "discover"]);
+    let listed = texts(&run_lptr(tmp_target.path(), &["point", "discover"])).0;
     assert!(
-        !texts(&hidden).0.contains(short),
-        "a Point with a record stays out of the result: {}",
-        texts(&hidden).0
+        row_of(&listed, &controller_id)
+            .trim_end()
+            .ends_with("grant"),
+        "the Point with the grant shows the grant direction: {listed}"
     );
 
     let output = run_lptr(tmp_target.path(), &["grant", "revoke", &controller_id[..8]]);
@@ -815,14 +813,16 @@ fn lan_grant_revoke_drops_last_link_record() {
 
     let deadline = Instant::now() + STATE_BUDGET;
     loop {
-        let shown = run_lptr(tmp_target.path(), &["point", "discover"]);
-        if texts(&shown).0.contains(short) {
+        let shown = texts(&run_lptr(tmp_target.path(), &["point", "discover"])).0;
+        if shown
+            .lines()
+            .any(|line| line.starts_with(short) && line.trim_end().ends_with('-'))
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the Point without a link must appear in the result: {}",
-            texts(&shown).0
+            "the Point without a link must show no direction: {shown}"
         );
     }
 

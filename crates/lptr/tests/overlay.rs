@@ -472,9 +472,10 @@ fn link_ping_fixture_tailnet() {
         .output()
         .expect("status A");
     let sa = String::from_utf8_lossy(&status_a.stdout);
+    // A asked for the link, so A controls B.
     assert!(
-        sa.contains("\"linked\":1") || sa.contains("\"linked\": 1"),
-        "A must show linked 1; got: {sa}"
+        sa.contains("\"control\":1") || sa.contains("\"control\": 1"),
+        "A must show one control link; got: {sa}"
     );
 
     let status_b = lptr_cmd(tmp_b.path())
@@ -483,9 +484,10 @@ fn link_ping_fixture_tailnet() {
         .output()
         .expect("status B");
     let sb = String::from_utf8_lossy(&status_b.stdout);
+    // B gave the grant, so A controls B from the view of B.
     assert!(
-        sb.contains("\"linked\":1") || sb.contains("\"linked\": 1"),
-        "B must show linked 1; got: {sb}"
+        sb.contains("\"grant\":1") || sb.contains("\"grant\": 1"),
+        "B must show one grant; got: {sb}"
     );
 
     // Ping B from A over the linked channel. Run in the background so
