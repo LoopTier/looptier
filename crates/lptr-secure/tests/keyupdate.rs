@@ -535,13 +535,17 @@ async fn the_volume_count_holds_the_frame_prefix() {
         .mux_mut()
         .open_stream("test")
         .expect("the stream must open");
-    let frame = test_frame(&mut session, stream_id, SMALL_PAYLOAD);
-    let wire = SMALL_FRAME_COUNT * (lptr_proto::FRAME_LEN_SIZE + frame.len());
+    // Every round builds its own frame. The mux takes the credit of one
+    // frame per round, so the count follows ten real frames.
+    let frame_len = lptr_proto::INNER_HEADER_LEN + SMALL_PAYLOAD;
+    let wire = SMALL_FRAME_COUNT * (lptr_proto::FRAME_LEN_SIZE + frame_len);
 
     let mut policy = KeyUpdatePolicy::with_triggers(wire as u64, TEST_TIME_TRIGGER);
     let mut total = 0;
     let mut fired = 0;
     for round in 1..=SMALL_FRAME_COUNT {
+        let frame = test_frame(&mut session, stream_id, SMALL_PAYLOAD);
+        assert_eq!(frame.len(), frame_len, "every frame holds one header");
         let sent = policy
             .write_frame(&mut link.dial, &frame)
             .await
