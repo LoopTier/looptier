@@ -43,10 +43,55 @@ pub enum AdmissionError {
     /// The requested session state is not available.
     #[error("the session state is not available")]
     Unavailable,
+    /// Another candidate of the peer holds the admission place.
+    #[error("the peer already has a candidate in admission")]
+    NoAdmissionPlace,
 }
 
 /// The per-peer owners. A short map lock only obtains the affected peer's slot.
 pub(crate) type AdmissionMap = Mutex<HashMap<DeviceId, Arc<AsyncMutex<PeerSession>>>>;
+
+/// The admission places that the candidates of each Point hold.
+pub(crate) type AdmissionPlaces = Arc<Mutex<HashMap<DeviceId, usize>>>;
+
+/// The candidates of one Point that admission holds at one time.
+///
+/// One candidate runs the admission of its Point. That candidate
+/// becomes the Session of the Point, or it replaces the open one. The
+/// Service therefore holds one Session and one candidate of a Point,
+/// and no queue behind them. A further candidate finds no place and
+/// ends at once. A linked peer cannot fill the memory of the Service
+/// with waiting connections.
+const ADMISSION_PLACES_PER_PEER: usize = 1;
+
+/// The log code of a candidate that found no admission place.
+const NO_ADMISSION_PLACE_CODE: &str = "no_admission_place";
+
+/// One reserved place in the admission of a Point.
+///
+/// The guard stands from the reservation to the end of the admission.
+/// Its drop frees the place, so every end of an admission frees it.
+struct AdmissionPlace {
+    /// The places of every Point.
+    places: AdmissionPlaces,
+    /// The Point of this place.
+    peer: DeviceId,
+}
+
+impl Drop for AdmissionPlace {
+    fn drop(&mut self) {
+        let Ok(mut places) = self.places.lock() else {
+            return;
+        };
+        let Some(held) = places.get_mut(&self.peer) else {
+            return;
+        };
+        *held = held.saturating_sub(1);
+        if *held == 0 {
+            places.remove(&self.peer);
+        }
+    }
+}
 
 /// How long a grant revocation waits for the ends of the connections.
 ///
@@ -768,6 +813,46 @@ impl Daemon {
         candidate_version_in(&trust, outcome, session)
     }
 
+    /// Reserve the admission place of one candidate.
+    ///
+    /// The Service holds [`ADMISSION_PLACES_PER_PEER`] candidates of a
+    /// Point in admission. A candidate above that number gets
+    /// [`AdmissionError::NoAdmissionPlace`], and the caller drops its
+    /// stream. The log line names the Point and the code of the
+    /// refusal. It carries no key and no address.
+    fn reserve_admission_place(&self, peer: &DeviceId) -> Result<AdmissionPlace, AdmissionError> {
+        let mut places = self
+            .admission_places
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?;
+        let held = places.entry(peer.clone()).or_insert(0);
+        if *held >= ADMISSION_PLACES_PER_PEER {
+            tracing::debug!(
+                peer = %peer.short(),
+                code = NO_ADMISSION_PLACE_CODE,
+                "candidate refused"
+            );
+            return Err(AdmissionError::NoAdmissionPlace);
+        }
+        *held += 1;
+        Ok(AdmissionPlace {
+            places: Arc::clone(&self.admission_places),
+            peer: peer.clone(),
+        })
+    }
+
+    /// Return the admission places that one Point holds. Test use only.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn admission_places_for_test(&self, peer: &DeviceId) -> Result<usize, AdmissionError> {
+        Ok(self
+            .admission_places
+            .lock()
+            .map_err(|_| AdmissionError::LockPoisoned)?
+            .get(peer)
+            .copied()
+            .unwrap_or(0))
+    }
+
     /// Register one authenticated connection of a Point.
     ///
     /// The returned share owns the entry. The entry leaves the table
@@ -824,6 +909,10 @@ impl Daemon {
     /// Local, overlay, and outbound callers use this path before running linked application work.
     /// Readiness waits for actual old-task completion, but not for remote certificate acceptance.
     ///
+    /// The candidate takes the admission place of its Point before it
+    /// enters the connection table. A Point without a free place keeps
+    /// no second candidate, so the return drops the stream at once.
+    ///
     /// The candidate enters the connection table of its Point first. A
     /// grant revocation of that Point cancels a waiting candidate. The
     /// call then drops the stream and returns `TrustChanged`.
@@ -841,6 +930,9 @@ impl Daemon {
             + Send
             + 'static,
     {
+        // The place stands to the end of this call. The stream and the
+        // table row of a refused candidate never exist.
+        let _place = self.reserve_admission_place(session.peer())?;
         let (version, connection) = self.track_candidate(&outcome, &session)?;
         // The call below owns the stream. The stream therefore drops
         // before this share of the connection.

@@ -6248,6 +6248,11 @@ async fn reclamation_preserves_a_retained_terminal_reply() {
 }
 
 /// Reclamation preserves a queued same-key relink after another admission is cancelled.
+///
+/// The Service holds one candidate of a Point in admission. The second
+/// candidate of the case therefore finds no place while the first one
+/// waits. The cancel of the first candidate frees that place, and the
+/// next candidate takes it.
 #[tokio::test]
 async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellation() {
     let h = HandoverFixture::new();
@@ -6287,6 +6292,26 @@ async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellati
     wait_for_admission_references(&h.daemon, &peer, 2).await;
     assert!(!first.is_finished());
 
+    // The waiting candidate holds the one admission place of the
+    // Point. A candidate beside it finds no place and ends at once.
+    let crowd = h.incoming().await;
+    let refused = h
+        .daemon
+        .admit_session(crowd.stream, crowd.outcome, crowd.session)
+        .await;
+    assert!(
+        matches!(refused, Err(AdmissionError::NoAdmissionPlace)),
+        "a second candidate of the Point must find no place: {refused:?}"
+    );
+
+    let absent_peer = Party::new().device_id();
+    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
+    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    assert!(first_state.dropped.load(Ordering::SeqCst));
+
+    // The cancel of the first candidate frees the place of the Point.
     let second_candidate = h.incoming().await;
     let second_id = second_candidate.session.id();
     let second_state = Arc::clone(&second_candidate.state);
@@ -6306,15 +6331,6 @@ async fn reclamation_preserves_queued_same_key_relink_after_admission_cancellati
             )
             .await
     });
-    wait_for_admission_references(&h.daemon, &peer, 3).await;
-    assert!(!second.is_finished());
-
-    let absent_peer = Party::new().device_id();
-    assert!(h.daemon.session_request(&absent_peer).unwrap().is_none());
-    assert_eq!(h.daemon.admission_slot_count_for_test().unwrap(), 1);
-    first.abort();
-    assert!(first.await.unwrap_err().is_cancelled());
-    assert!(first_state.dropped.load(Ordering::SeqCst));
     wait_for_admission_references(&h.daemon, &peer, 2).await;
     assert!(!second.is_finished());
     assert!(!old.request.task_is_finished());

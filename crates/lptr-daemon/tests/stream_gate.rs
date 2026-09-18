@@ -2530,3 +2530,95 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
         "the timed-out flow must leave the connection table"
     );
 }
+
+/// The candidates that the case opens above the admission place.
+const EXTRA_CANDIDATES: usize = 5;
+
+/// A linked peer builds no admission queue.
+///
+/// One Session of the peer is open, and the case holds the admission
+/// slot of that Point. One candidate therefore waits inside its
+/// admission. The peer then opens five more authenticated connections.
+/// Each one finds no admission place, and the Service closes it at
+/// once. The connection table of the peer holds two rows at every
+/// step: the open Session and the one waiting candidate. The Session
+/// answers a stream after the refusals, so it stands.
+///
+/// Falsification: drop the `reserve_admission_place` call of
+/// `admit_session` in `lptr-daemon/src/session_lifecycle.rs`. Every
+/// extra candidate then waits for the slot, the row count rises above
+/// two, and the case goes RED.
+#[tokio::test]
+async fn a_linked_peer_fills_no_admission_queue() {
+    let fixture = Fixture::start(Relation::Both);
+    let peer = fixture.peer.device_id();
+    let rows = |daemon: &Daemon| daemon.connection_count_for_test(&peer).ok();
+    let (mut controller, _request) = fixture.linked_session().await;
+
+    // The held slot keeps the first candidate inside its admission.
+    let slot = fixture
+        .daemon
+        .hold_admission_for_test(peer.clone())
+        .await
+        .expect("the admission slot must lock");
+    let (stream, outcome, _waiting_peer) = fixture.handshake(lptr_secure::DialKind::Linked).await;
+    let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+    let daemon = Arc::clone(&fixture.daemon);
+    let waiting = tokio::spawn(async move {
+        daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .map(|admitted| admitted.id())
+    });
+    assert!(
+        wait_until(STATE_WAIT, || rows(&fixture.daemon) == Some(2)).await,
+        "the Session and the waiting candidate must hold the two rows"
+    );
+
+    // Every further candidate of the peer finds no place.
+    for candidate in 0..EXTRA_CANDIDATES {
+        let (stream, outcome, mut peer_stream) =
+            fixture.handshake(lptr_secure::DialKind::Linked).await;
+        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        let refused = tokio::time::timeout(
+            ANSWER_DEADLINE,
+            fixture.daemon.admit_session(stream, outcome, session),
+        )
+        .await
+        .expect("the refusal must come inside the deadline");
+        assert!(
+            matches!(refused, Err(AdmissionError::NoAdmissionPlace)),
+            "candidate {candidate} must find no admission place: {refused:?}"
+        );
+        assert_eq!(
+            rows(&fixture.daemon),
+            Some(2),
+            "candidate {candidate} must add no row to the connection table"
+        );
+        let closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut peer_stream))
+            .await
+            .expect("the refused candidate must end inside the deadline");
+        assert!(
+            closed.is_err(),
+            "the Service must close candidate {candidate} at once"
+        );
+    }
+
+    // The open Session still serves the peer. The Target holds no
+    // provider, so the answer names the missing provider.
+    let stream_id = controller.open("terminal").await;
+    let answer = controller.answer(stream_id).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some(lptr_ipc::ERR_NO_PROVIDER),
+        "the Session of the peer must stand after the refusals: {answer:?}"
+    );
+
+    // The waiting candidate takes the slot at its release.
+    drop(slot);
+    tokio::time::timeout(STATE_WAIT, waiting)
+        .await
+        .expect("the waiting candidate must end inside the bound")
+        .expect("the candidate task must not panic")
+        .expect("the waiting candidate must take the released slot");
+}

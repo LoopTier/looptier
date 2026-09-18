@@ -474,6 +474,11 @@ pub struct Daemon {
     session_channels: Arc<Mutex<HashMap<DeviceId, tokio::sync::mpsc::Sender<SessionCmd>>>>,
     /// Per-peer admission and completion owners, independent of table metadata.
     session_admissions: session_lifecycle::AdmissionMap,
+    /// The admission places that the candidates of each Point hold.
+    ///
+    /// The Service holds one candidate of a Point in admission. A
+    /// further candidate of that Point finds no place and ends at once.
+    admission_places: session_lifecycle::AdmissionPlaces,
     /// The authenticated connections of the Service, keyed by Point.
     ///
     /// A grant revocation cancels the connections of the Point and
@@ -1258,6 +1263,7 @@ impl Daemon {
             discovery_cache: Arc::new(Mutex::new(lptr_transport::dnssd::DiscoveryCache::new())),
             session_channels: Arc::new(Mutex::new(HashMap::new())),
             session_admissions: Mutex::new(HashMap::new()),
+            admission_places: Arc::new(Mutex::new(HashMap::new())),
             connections: Arc::new(Mutex::new(HashMap::new())),
             network_registry,
             overlay_state: Arc::new(Mutex::new(OverlayState {
