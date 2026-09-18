@@ -530,13 +530,13 @@ where
 
 /// Build a DATA frame that carries a link message.
 fn build_link_frame(
-    session: &Session,
+    session: &mut Session,
     stream_id: u32,
     msg: &LinkMsg,
 ) -> Result<Vec<u8>, TrustError> {
     let body = encode_msg(msg)?;
     session
-        .mux()
+        .mux_mut()
         .build_data_frame(stream_id, &body)
         .map_err(|e| TrustError::Io {
             context: format!("build data frame: {e}"),
@@ -2090,7 +2090,7 @@ where
     // Open the link stream.
     let link_stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("link")
         .map_err(|e| TrustError::Io {
             context: format!("open link stream: {e}"),
             source: std::io::Error::other(e.to_string()),
@@ -2108,7 +2108,7 @@ where
 
     // Send link_info with the kind of this flow.
     let info_frame = build_link_frame(
-        &session,
+        &mut session,
         link_stream_id,
         &LinkMsg::link_info(local_display_name, kind),
     )?;

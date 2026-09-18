@@ -1576,7 +1576,7 @@ async fn responder_detects_requester_abort() {
     let initiator = tokio::spawn(async move {
         let peer_id = dial_outcome.peer_device_id().clone();
         let mut session = lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
-        let link_stream_id = session.mux_mut().open_stream().unwrap();
+        let link_stream_id = session.mux_mut().open_stream("link").unwrap();
         let open_frame = session
             .mux()
             .build_open_stream(link_stream_id, "link")
@@ -1593,7 +1593,7 @@ async fn responder_detects_requester_abort() {
         ))
         .unwrap();
         let data_frame = session
-            .mux()
+            .mux_mut()
             .build_data_frame(link_stream_id, &msg)
             .unwrap();
         lptr_secure::session::write_frame(&mut stream_a, &data_frame)
@@ -3507,7 +3507,7 @@ async fn link_info_without_kind_ends_stream() {
             let peer_id = dial_outcome.peer_device_id().clone();
             let mut session =
                 lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
-            let stream_id = session.mux_mut().open_stream().unwrap();
+            let stream_id = session.mux_mut().open_stream("link").unwrap();
             let open_frame = session.mux().build_open_stream(stream_id, "link").unwrap();
             lptr_secure::session::write_frame(&mut stream_a, &open_frame)
                 .await
@@ -3517,7 +3517,10 @@ async fn link_info_without_kind_ends_stream() {
                 kind: sent_kind,
             })
             .unwrap();
-            let data_frame = session.mux().build_data_frame(stream_id, &body).unwrap();
+            let data_frame = session
+                .mux_mut()
+                .build_data_frame(stream_id, &body)
+                .unwrap();
             lptr_secure::session::write_frame(&mut stream_a, &data_frame)
                 .await
                 .unwrap();
@@ -3678,7 +3681,7 @@ async fn start_the_offer(
 
     send_link_message(
         stream,
-        &session,
+        &mut session,
         stream_id,
         &lptr_trust::wire::LinkMsg::link_info("Impostor", LinkKind::Grant),
     )
@@ -3686,7 +3689,7 @@ async fn start_the_offer(
     // The message moves the dialer into its verification step.
     send_link_message(
         stream,
-        &session,
+        &mut session,
         stream_id,
         &lptr_trust::wire::LinkMsg::VerifyStart {},
     )
@@ -3701,7 +3704,7 @@ async fn start_the_offer(
 /// this call returns.
 async fn send_link_message<S>(
     stream: &mut S,
-    session: &lptr_secure::session::Session,
+    session: &mut lptr_secure::session::Session,
     stream_id: u32,
     msg: &lptr_trust::wire::LinkMsg,
 ) where
@@ -3717,14 +3720,14 @@ async fn send_link_message<S>(
 /// can therefore send a message that the encoder never writes.
 async fn send_raw_message<S>(
     stream: &mut S,
-    session: &lptr_secure::session::Session,
+    session: &mut lptr_secure::session::Session,
     stream_id: u32,
     body: &[u8],
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let frame = session
-        .mux()
+        .mux_mut()
         .build_data_frame(stream_id, body)
         .expect("the frame must build");
     lptr_secure::session::write_frame(stream, &frame)
@@ -3766,7 +3769,7 @@ async fn hostile_grant_responder(
     outcome: HandshakeOutcome,
     answer: HostileAnswer,
 ) {
-    let (session, stream_id) = start_the_offer(&mut stream, &outcome).await;
+    let (mut session, stream_id) = start_the_offer(&mut stream, &outcome).await;
 
     let message = match answer {
         HostileAnswer::VerifyResultOk => lptr_trust::wire::LinkMsg::VerifyResult {
@@ -3776,7 +3779,7 @@ async fn hostile_grant_responder(
         },
         HostileAnswer::LinkAck => lptr_trust::wire::LinkMsg::LinkAck { nonce: None },
     };
-    send_link_message(&mut stream, &session, stream_id, &message).await;
+    send_link_message(&mut stream, &mut session, stream_id, &message).await;
 
     // The dialer ends the flow. The stream stays open until then.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -4019,14 +4022,14 @@ async fn an_early_acknowledgement_never_crosses_the_pick() {
 
     let keep = Arc::clone(&holder);
     let decide = |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
-        let (mut stream, session, stream_id) =
+        let (mut stream, mut session, stream_id) =
             hand_rx.await.expect("the peer must hand its stream");
         // The write ends inside this poll. The acknowledgement of the
         // peer therefore waits in the buffer when the pick leaves this
         // callback. Both are ready in one poll of the flow.
         send_link_message(
             &mut stream,
-            &session,
+            &mut session,
             stream_id,
             &lptr_trust::wire::LinkMsg::LinkAck { nonce: None },
         )
@@ -4110,7 +4113,7 @@ async fn an_acknowledgement_with_another_nonce_gives_no_grant() {
         wrong[0] ^= 0x01;
         send_link_message(
             &mut stream_b,
-            &session,
+            &mut session,
             stream_id,
             &lptr_trust::wire::LinkMsg::LinkAck {
                 nonce: Some(lptr_trust::wire::LinkNonce::from_bytes(wrong)),
@@ -4505,7 +4508,7 @@ async fn open_the_offer_by_hand(
     let mut session = lptr_secure::session::Session::new(peer, SessionMode::LinkOnly, true);
     let stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("link")
         .expect("the link stream must open");
     let open_frame = session
         .mux()
@@ -4516,7 +4519,7 @@ async fn open_the_offer_by_hand(
         .expect("the peer must read the open frame");
     send_link_message(
         stream,
-        &session,
+        &mut session,
         stream_id,
         &lptr_trust::wire::LinkMsg::link_info("Impostor", LinkKind::Grant),
     )
@@ -4553,9 +4556,9 @@ async fn offer_with_a_raw_result(
         link_pair_of_stores(&device_a, &device_b).await;
 
     let dialer = tokio::spawn(async move {
-        let (session, stream_id) = open_the_offer_by_hand(&mut stream_a, &dial_outcome).await;
+        let (mut session, stream_id) = open_the_offer_by_hand(&mut stream_a, &dial_outcome).await;
         let body = raw_verify_result_with_nonce(&vec![0xAA; length]);
-        send_raw_message(&mut stream_a, &session, stream_id, &body).await;
+        send_raw_message(&mut stream_a, &mut session, stream_id, &body).await;
         // The peer ends the flow. The stream stays open until then.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     });
@@ -4612,7 +4615,7 @@ async fn offer_with_a_raw_acknowledgement(
         let mut answer = nonce.as_bytes().to_vec();
         answer.resize(length, 0x00);
         let body = raw_link_ack_with_nonce(&answer);
-        send_raw_message(&mut stream_b, &session, stream_id, &body).await;
+        send_raw_message(&mut stream_b, &mut session, stream_id, &body).await;
         // The dialer ends the flow. The stream stays open until then.
         tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     });

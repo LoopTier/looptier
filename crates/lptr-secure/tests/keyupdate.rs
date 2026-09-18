@@ -306,9 +306,9 @@ async fn paired_link() -> Link {
 }
 
 /// Return one frame of the given payload size.
-fn test_frame(session: &Session, stream_id: u32, size: usize) -> Vec<u8> {
+fn test_frame(session: &mut Session, stream_id: u32, size: usize) -> Vec<u8> {
     session
-        .mux()
+        .mux_mut()
         .build_data_frame(stream_id, &vec![0xa5; size])
         .expect("the data frame must build")
 }
@@ -374,12 +374,12 @@ async fn trigger_fires() {
     let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("test")
         .expect("the stream must open");
 
     let mut updates = 0;
     for round in 1..=4 {
-        let frame = test_frame(&session, stream_id, FRAME_PAYLOAD);
+        let frame = test_frame(&mut session, stream_id, FRAME_PAYLOAD);
         policy
             .write_frame(&mut link.dial, &frame)
             .await
@@ -439,7 +439,7 @@ async fn large_frame_intact() {
 
     let stream_id = dial_session
         .mux_mut()
-        .open_stream()
+        .open_stream("test")
         .expect("the stream must open");
     let open = dial_session
         .mux()
@@ -452,7 +452,7 @@ async fn large_frame_intact() {
 
     // The large frame goes out and stays in the connection. The peer reads
     // nothing yet, so the update fires while the frame is in flight.
-    let large = test_frame(&dial_session, stream_id, LARGE_PAYLOAD);
+    let large = test_frame(&mut dial_session, stream_id, LARGE_PAYLOAD);
     policy
         .write_frame(&mut link.dial, &large)
         .await
@@ -465,7 +465,7 @@ async fn large_frame_intact() {
         "the large frame must cross the volume trigger"
     );
 
-    let tail = test_frame(&dial_session, stream_id, FRAME_PAYLOAD);
+    let tail = test_frame(&mut dial_session, stream_id, FRAME_PAYLOAD);
     policy
         .write_frame(&mut link.dial, &tail)
         .await
@@ -533,9 +533,9 @@ async fn the_volume_count_holds_the_frame_prefix() {
     let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("test")
         .expect("the stream must open");
-    let frame = test_frame(&session, stream_id, SMALL_PAYLOAD);
+    let frame = test_frame(&mut session, stream_id, SMALL_PAYLOAD);
     let wire = SMALL_FRAME_COUNT * (lptr_proto::FRAME_LEN_SIZE + frame.len());
 
     let mut policy = KeyUpdatePolicy::with_triggers(wire as u64, TEST_TIME_TRIGGER);
@@ -606,9 +606,9 @@ async fn idle_session_no_update() {
     let mut session = Session::new(link.listener_id.clone(), SessionMode::Linked, true);
     let stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("test")
         .expect("the stream must open");
-    let frame = test_frame(&session, stream_id, SMALL_PAYLOAD);
+    let frame = test_frame(&mut session, stream_id, SMALL_PAYLOAD);
     policy
         .write_frame(&mut link.dial, &frame)
         .await

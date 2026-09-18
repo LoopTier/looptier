@@ -6,8 +6,8 @@
 
 use crate::SecureError;
 use lptr_proto::{
-    CONTROL_STREAM, INNER_HEADER_LEN, MAX_FRAME_PAYLOAD, MessageType, decode_inner_header,
-    encode_inner_header, first_data_stream, next_stream_id,
+    CONTROL_STREAM, CreditMsg, INITIAL_STREAM_CREDIT, INNER_HEADER_LEN, MAX_FRAME_PAYLOAD,
+    MessageType, decode_inner_header, encode_inner_header, first_data_stream, next_stream_id,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -67,6 +67,45 @@ fn encode_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, SecureError> {
 // Stream state
 // ---------------------------------------------------------------------------
 
+/// The purposes that carry no credit.
+///
+/// The link stream runs the link ceremony, and the grant stream carries
+/// one answer. Both are short and bounded by their own flows. Every
+/// other purpose runs under the credit rule.
+pub const CREDIT_EXEMPT_PURPOSES: [&str; 2] = ["link", "grant"];
+
+/// One direction of the credit of a stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreditDirection {
+    /// The bytes that this end may still send on the stream.
+    Send,
+    /// The bytes that the peer may still send on the stream.
+    Receive,
+}
+
+/// The credit of one stream in both directions.
+///
+/// Each side starts at [`INITIAL_STREAM_CREDIT`]. A DATA frame lowers
+/// the credit of its direction. A CREDIT message raises it again, never
+/// over the initial value.
+#[derive(Debug, Clone, Copy)]
+struct StreamCredit {
+    /// The bytes that this end may still send.
+    send: u32,
+    /// The bytes that the peer may still send.
+    receive: u32,
+}
+
+impl StreamCredit {
+    /// The credit of a stream that the gate just opened.
+    fn new() -> Self {
+        Self {
+            send: INITIAL_STREAM_CREDIT,
+            receive: INITIAL_STREAM_CREDIT,
+        }
+    }
+}
+
 /// The state of one multiplexed stream.
 ///
 /// A stream exists in the table only while it is open. Closing a stream
@@ -75,11 +114,22 @@ fn encode_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, SecureError> {
 #[derive(Debug)]
 pub struct Stream {
     id: u32,
+    /// The credit of the stream, or nothing on an exempt stream.
+    credit: Option<StreamCredit>,
 }
 
 impl Stream {
+    /// Build a stream that runs under the credit rule.
     fn new(id: u32) -> Self {
-        Self { id }
+        Self {
+            id,
+            credit: Some(StreamCredit::new()),
+        }
+    }
+
+    /// Build a stream that carries no credit.
+    fn exempt(id: u32) -> Self {
+        Self { id, credit: None }
     }
 
     /// The stream ID.
@@ -168,13 +218,22 @@ pub enum MuxEvent {
     },
     /// A PONG was received.
     Pong(PingResult),
+    /// The peer raised the send credit of one stream.
+    Credit {
+        /// The stream that gained the credit.
+        stream_id: u32,
+        /// The bytes that the credit added.
+        bytes: u32,
+    },
 }
 
 impl Mux {
     /// Create a new multiplexer.
     pub fn new(is_initiator: bool, link_only: bool) -> Self {
         let mut streams = HashMap::new();
-        streams.insert(CONTROL_STREAM, Stream::new(CONTROL_STREAM));
+        // The control stream carries PING, PONG, and CREDIT. It never
+        // carries DATA, so it holds no credit.
+        streams.insert(CONTROL_STREAM, Stream::exempt(CONTROL_STREAM));
         Self {
             streams,
             next_id: first_data_stream(is_initiator),
@@ -194,11 +253,15 @@ impl Mux {
 
     /// Allocate and open the next data stream for this end.
     ///
-    /// Returns the stream ID. The caller sends an OPEN_STREAM message.
+    /// Returns the stream ID. The caller sends an OPEN_STREAM message
+    /// with the same purpose. The purpose decides the credit: the
+    /// purposes of [`CREDIT_EXEMPT_PURPOSES`] and every stream of a
+    /// link-only session carry none.
+    ///
     /// In link-only mode, only the first data stream is allowed (the
     /// link stream). Returns an error when the cap is reached or the
     /// stream ID space is exhausted.
-    pub fn open_stream(&mut self) -> Result<u32, SecureError> {
+    pub fn open_stream(&mut self, purpose: &str) -> Result<u32, SecureError> {
         if self.link_only && self.data_stream_count() > 0 {
             return Err(SecureError::ProtocolViolation {
                 detail: "only one stream is allowed on a link-only session".to_string(),
@@ -216,8 +279,75 @@ impl Mux {
         self.next_id = next_stream_id(id).ok_or_else(|| SecureError::ProtocolViolation {
             detail: "stream ID space exhausted".to_string(),
         })?;
-        self.streams.insert(id, Stream::new(id));
+        self.streams.insert(id, self.new_stream(id, purpose));
         Ok(id)
+    }
+
+    /// Build the table entry of one stream from its purpose.
+    ///
+    /// A link-only session runs the ceremony and nothing else, so no
+    /// stream of it carries credit.
+    fn new_stream(&self, id: u32, purpose: &str) -> Stream {
+        if self.link_only || CREDIT_EXEMPT_PURPOSES.contains(&purpose) {
+            Stream::exempt(id)
+        } else {
+            Stream::new(id)
+        }
+    }
+
+    /// The credit of one open stream in one direction.
+    ///
+    /// Returns nothing when the stream is not open, or when its purpose
+    /// stays outside the credit rule.
+    pub fn credit_for(&self, stream_id: u32, direction: CreditDirection) -> Option<u32> {
+        let credit = self.streams.get(&stream_id)?.credit?;
+        match direction {
+            CreditDirection::Send => Some(credit.send),
+            CreditDirection::Receive => Some(credit.receive),
+        }
+    }
+
+    /// Build a CREDIT frame that gives bytes back to the peer.
+    ///
+    /// The caller passes the bytes that it handed to its consumer. The
+    /// call raises the receive credit of that stream by the same
+    /// number, never over [`INITIAL_STREAM_CREDIT`], and returns the
+    /// frame that carries it.
+    ///
+    /// The call returns nothing when the stream is closed, when its
+    /// purpose carries no credit, or when the window is already full.
+    /// The caller then sends no frame.
+    pub fn build_credit(
+        &mut self,
+        stream_id: u32,
+        bytes: u32,
+    ) -> Result<Option<Vec<u8>>, SecureError> {
+        let Some(credit) = self
+            .streams
+            .get_mut(&stream_id)
+            .and_then(|stream| stream.credit.as_mut())
+        else {
+            return Ok(None);
+        };
+        // The window never grows over its initial size. The granted
+        // number and the counter therefore hold the same value at both
+        // ends.
+        let room = INITIAL_STREAM_CREDIT.saturating_sub(credit.receive);
+        let granted = bytes.min(room);
+        if granted == 0 {
+            return Ok(None);
+        }
+        credit.receive = credit.receive.saturating_add(granted);
+        let body = CreditMsg {
+            stream_id,
+            bytes: granted,
+        }
+        .encode();
+        let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+        let mut frame = Vec::with_capacity(INNER_HEADER_LEN + body.len());
+        frame.extend_from_slice(&header);
+        frame.extend_from_slice(&body);
+        Ok(Some(frame))
     }
 
     /// The number of open data streams (excludes the control stream).
@@ -316,14 +446,41 @@ impl Mux {
 
     /// Build a DATA frame for the given stream ID.
     ///
-    /// Returns [`SecureError::PayloadTooLarge`] when the data exceeds the
-    /// maximum frame payload.
-    pub fn build_data_frame(&self, stream_id: u32, data: &[u8]) -> Result<Vec<u8>, SecureError> {
+    /// The call takes the bytes from the send credit of the stream, so
+    /// the two ends count the same bytes. A stream outside the credit
+    /// rule pays nothing.
+    ///
+    /// Returns [`SecureError::PayloadTooLarge`] when the data exceeds
+    /// the maximum frame payload. Returns [`SecureError::NoSendCredit`]
+    /// when the credit is too small. The caller then waits for the
+    /// CREDIT of the peer and builds the frame again.
+    pub fn build_data_frame(
+        &mut self,
+        stream_id: u32,
+        data: &[u8],
+    ) -> Result<Vec<u8>, SecureError> {
         if data.len() > MAX_FRAME_PAYLOAD {
             return Err(SecureError::PayloadTooLarge {
                 len: data.len(),
                 max: MAX_FRAME_PAYLOAD,
             });
+        }
+        if let Some(credit) = self
+            .streams
+            .get_mut(&stream_id)
+            .and_then(|stream| stream.credit.as_mut())
+        {
+            // A length that no u32 holds falls back to the largest
+            // value. The check below then refuses the frame.
+            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            if len > credit.send {
+                return Err(SecureError::NoSendCredit {
+                    stream_id,
+                    len: data.len(),
+                    credit: credit.send,
+                });
+            }
+            credit.send -= len;
         }
         let header = encode_inner_header(MessageType::Data, stream_id);
         let mut frame = Vec::with_capacity(INNER_HEADER_LEN + data.len());
@@ -365,6 +522,11 @@ impl Mux {
                         detail: "PING/PONG is not allowed on a link-only session".to_string(),
                     });
                 }
+                MessageType::Credit => {
+                    return Err(SecureError::ProtocolViolation {
+                        detail: "CREDIT is not allowed on a link-only session".to_string(),
+                    });
+                }
                 MessageType::OpenStream
                     if self.peer_high_water > 0 || self.data_stream_count() > 0 =>
                 {
@@ -382,6 +544,7 @@ impl Mux {
             MessageType::CloseStream => self.handle_close_stream(stream_id, payload),
             MessageType::Ping => self.handle_ping(stream_id, payload),
             MessageType::Pong => self.handle_pong(stream_id, payload),
+            MessageType::Credit => self.handle_credit(stream_id, payload),
         }
     }
 
@@ -432,7 +595,8 @@ impl Mux {
 
         let msg: OpenStreamMsg = decode_cbor(payload)?;
         self.peer_high_water = stream_id;
-        self.streams.insert(stream_id, Stream::new(stream_id));
+        let entry = self.new_stream(stream_id, &msg.purpose);
+        self.streams.insert(stream_id, entry);
         Ok(Some(MuxEvent::StreamOpened {
             stream_id,
             purpose: msg.purpose,
@@ -451,10 +615,25 @@ impl Mux {
             });
         }
 
-        if !self.streams.contains_key(&stream_id) {
+        let Some(stream) = self.streams.get_mut(&stream_id) else {
             return Err(SecureError::ProtocolViolation {
                 detail: format!("data on unopened stream {stream_id}"),
             });
+        };
+
+        // The credit bounds the bytes that the peer can hold in flight
+        // on one stream. A frame over that credit closes the session.
+        if let Some(credit) = stream.credit.as_mut() {
+            let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+            if len > credit.receive {
+                return Err(SecureError::ProtocolViolation {
+                    detail: format!(
+                        "stream {stream_id}: {len} bytes over a receive credit of {}",
+                        credit.receive
+                    ),
+                });
+            }
+            credit.receive -= len;
         }
 
         // Deliver through the event. The inbound data bound is
@@ -464,6 +643,55 @@ impl Mux {
         Ok(Some(MuxEvent::Data {
             stream_id,
             data: payload.to_vec(),
+        }))
+    }
+
+    /// Take one CREDIT message of the peer.
+    ///
+    /// The message rides the control stream, and its body names the
+    /// stream that gains the credit. The credit never grows over
+    /// [`INITIAL_STREAM_CREDIT`].
+    ///
+    /// A message for a stream that this end closed, and a message for a
+    /// stream outside the credit rule, change nothing and create no
+    /// entry. The peer can send the message before the close reaches
+    /// it, so the race is not a violation. A flood of such messages
+    /// therefore grows no table.
+    fn handle_credit(
+        &mut self,
+        stream_id: u32,
+        payload: &[u8],
+    ) -> Result<Option<MuxEvent>, SecureError> {
+        if stream_id != CONTROL_STREAM {
+            return Err(SecureError::ProtocolViolation {
+                detail: "CREDIT must be on the control stream".to_string(),
+            });
+        }
+        // The body has one fixed length. Every other length fails here.
+        let msg = CreditMsg::decode(payload)?;
+        if msg.stream_id == CONTROL_STREAM {
+            return Err(SecureError::ProtocolViolation {
+                detail: "CREDIT for the control stream".to_string(),
+            });
+        }
+        let Some(credit) = self
+            .streams
+            .get_mut(&msg.stream_id)
+            .and_then(|stream| stream.credit.as_mut())
+        else {
+            return Ok(None);
+        };
+        let raised = INITIAL_STREAM_CREDIT.min(credit.send.saturating_add(msg.bytes));
+        let added = raised - credit.send;
+        credit.send = raised;
+        if added == 0 {
+            // A zero credit, and a credit at the full window, add
+            // nothing. The sender waits for the next message.
+            return Ok(None);
+        }
+        Ok(Some(MuxEvent::Credit {
+            stream_id: msg.stream_id,
+            bytes: added,
         }))
     }
 
@@ -685,7 +913,7 @@ mod tests {
     #[test]
     fn data_on_unopened_stream_violation() {
         let mut mux = Mux::new(true, false);
-        let helper = Mux::new(false, false);
+        let mut helper = Mux::new(false, false);
         let data_frame = helper.build_data_frame(99, b"hello").unwrap();
         let result = mux.process_frame(&data_frame);
         assert!(matches!(result, Err(SecureError::ProtocolViolation { .. })));
@@ -771,10 +999,10 @@ mod tests {
     #[test]
     fn link_only_allows_first_stream() {
         let mut mux = Mux::new(true, true);
-        let id = mux.open_stream();
+        let id = mux.open_stream("terminal");
         assert!(id.is_ok(), "first open_stream on link-only must succeed");
 
-        let second = mux.open_stream();
+        let second = mux.open_stream("terminal");
         assert!(
             matches!(second, Err(SecureError::ProtocolViolation { .. })),
             "second open_stream on link-only must be a violation: {second:?}"
@@ -845,24 +1073,376 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// The reserved type byte 0x06 is rejected.
+    /// A credit body of the wrong length closes the session.
     ///
-    /// The REKEY type is gone. The mux refuses the byte as an unknown type,
-    /// and the session loop closes the session on that error.
+    /// The type byte 0x06 now carries CREDIT. The body has one fixed
+    /// length. A body of any other length is a protocol error, and the
+    /// session loop closes the session on it.
+    ///
+    /// Falsification: pad a short body in `CreditMsg::decode`. The
+    /// match on the error then goes RED.
     #[test]
-    fn rekey_message_rejected() {
+    fn credit_body_length_is_fixed() {
         let mut mux = Mux::new(true, false);
         // Hand-craft the header: type byte 0x06 on the control stream.
-        let mut header = [0u8; INNER_HEADER_LEN];
-        header[0] = 0x06;
-        header[1..5].copy_from_slice(&CONTROL_STREAM.to_be_bytes());
-        let result = mux.process_frame(&header);
-        assert!(matches!(
-            result,
-            Err(SecureError::Proto(
-                lptr_proto::ProtoError::UnknownMessageType { code: 0x06 }
-            ))
-        ));
+        let mut frame = [0u8; INNER_HEADER_LEN];
+        frame[0] = MessageType::Credit.as_u8();
+        frame[1..5].copy_from_slice(&CONTROL_STREAM.to_be_bytes());
+        let result = mux.process_frame(&frame);
+        assert!(
+            matches!(
+                result,
+                Err(SecureError::Proto(lptr_proto::ProtoError::BadCreditBody {
+                    len: 0
+                }))
+            ),
+            "an empty credit body must fail: {result:?}"
+        );
+    }
+
+    /// Open one credited stream on both ends of a pair.
+    ///
+    /// The initiator opens the stream and the responder takes the open
+    /// frame. Both ends then hold the same stream ID.
+    fn credited_pair(purpose: &str) -> (Mux, Mux, u32) {
+        let mut sender = Mux::new(true, false);
+        let mut receiver = Mux::new(false, false);
+        let stream_id = sender.open_stream(purpose).expect("the stream must open");
+        let open = sender
+            .build_open_stream(stream_id, purpose)
+            .expect("the open frame must build");
+        receiver
+            .process_frame(&open)
+            .expect("the open frame must reach the receiver");
+        (sender, receiver, stream_id)
+    }
+
+    /// The credit counters follow the data of each direction.
+    ///
+    /// Both ends start at the full window. A DATA frame lowers the send
+    /// credit of the sender and the receive credit of the receiver by
+    /// the same number. A CREDIT message raises the send credit again.
+    ///
+    /// Falsification: let `credit_for` answer the send credit for both
+    /// directions. The receive assertions then go RED.
+    #[test]
+    fn credit_counters() {
+        let (mut sender, mut receiver, stream_id) = credited_pair("terminal");
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Send),
+            Some(INITIAL_STREAM_CREDIT),
+            "a new stream starts with the full send credit"
+        );
+        assert_eq!(
+            receiver.credit_for(stream_id, CreditDirection::Receive),
+            Some(INITIAL_STREAM_CREDIT),
+            "a new stream starts with the full receive credit"
+        );
+
+        let payload = vec![0x5au8; 1000];
+        let data = sender
+            .build_data_frame(stream_id, &payload)
+            .expect("the data frame must build");
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Send),
+            Some(INITIAL_STREAM_CREDIT - 1000),
+            "the frame takes its bytes from the send credit"
+        );
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Receive),
+            Some(INITIAL_STREAM_CREDIT),
+            "the other direction keeps its credit"
+        );
+
+        let event = receiver
+            .process_frame(&data)
+            .expect("the data frame must arrive");
+        assert!(matches!(event, Some(MuxEvent::Data { .. })));
+        assert_eq!(
+            receiver.credit_for(stream_id, CreditDirection::Receive),
+            Some(INITIAL_STREAM_CREDIT - 1000),
+            "the receiver counts the same bytes"
+        );
+        assert_eq!(
+            receiver.credit_for(stream_id, CreditDirection::Send),
+            Some(INITIAL_STREAM_CREDIT),
+            "the receiver keeps its own send credit"
+        );
+
+        // The receiver hands the bytes to its consumer and gives the
+        // credit back.
+        let credit = receiver
+            .build_credit(stream_id, 1000)
+            .expect("the credit frame must build")
+            .expect("the credit frame must carry bytes");
+        assert_eq!(
+            receiver.credit_for(stream_id, CreditDirection::Receive),
+            Some(INITIAL_STREAM_CREDIT),
+            "the window is full again"
+        );
+        let event = sender
+            .process_frame(&credit)
+            .expect("the credit frame must arrive");
+        match event {
+            Some(MuxEvent::Credit {
+                stream_id: id,
+                bytes,
+            }) => {
+                assert_eq!(id, stream_id);
+                assert_eq!(bytes, 1000);
+            }
+            other => panic!("expected a credit event, got {other:?}"),
+        }
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Send),
+            Some(INITIAL_STREAM_CREDIT),
+            "the sender may send the window again"
+        );
+    }
+
+    /// Data over the receive credit closes the session.
+    ///
+    /// The receiver keeps a counter per stream. A frame that carries
+    /// more bytes than the counter is a protocol violation, and the
+    /// session loop closes the session on it.
+    ///
+    /// Falsification: remove the credit check in `handle_data`. The
+    /// last match then goes RED.
+    #[test]
+    fn data_over_the_credit_is_a_violation() {
+        let (mut sender, mut receiver, stream_id) = credited_pair("terminal");
+
+        // Fill the window of the receiver with frames that fit.
+        let chunk = vec![0u8; MAX_FRAME_PAYLOAD];
+        let mut sent = 0usize;
+        while sent + MAX_FRAME_PAYLOAD <= INITIAL_STREAM_CREDIT as usize {
+            let frame = sender
+                .build_data_frame(stream_id, &chunk)
+                .expect("the frame must build inside the credit");
+            receiver
+                .process_frame(&frame)
+                .expect("a frame inside the credit must arrive");
+            sent += MAX_FRAME_PAYLOAD;
+        }
+        let left = INITIAL_STREAM_CREDIT as usize - sent;
+        let tail = vec![0u8; left];
+        let frame = sender
+            .build_data_frame(stream_id, &tail)
+            .expect("the last frame must build");
+        receiver
+            .process_frame(&frame)
+            .expect("the last frame must arrive");
+        assert_eq!(
+            receiver.credit_for(stream_id, CreditDirection::Receive),
+            Some(0),
+            "the window is empty"
+        );
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Send),
+            Some(0),
+            "the sender holds no credit either"
+        );
+
+        // The sender refuses to build one more byte.
+        let result = sender.build_data_frame(stream_id, b"x");
+        assert!(
+            matches!(result, Err(SecureError::NoSendCredit { .. })),
+            "the sender must wait for credit: {result:?}"
+        );
+
+        // A peer that ignores the rule reaches the receiver. One byte
+        // over the credit is a violation.
+        let mut hostile = Mux::new(true, false);
+        hostile
+            .open_stream("link")
+            .expect("the exempt stream must open");
+        let over = hostile
+            .build_data_frame(stream_id, b"x")
+            .expect("the hostile frame must build outside the credit");
+        let result = receiver.process_frame(&over);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "one byte over the credit must close the session: {result:?}"
+        );
+    }
+
+    /// A credit for a stream that is gone changes nothing.
+    ///
+    /// The peer can send the message before the close reaches it. The
+    /// mux therefore ignores it. A flood of such messages creates no
+    /// entry and grows no table.
+    ///
+    /// Falsification: insert a stream entry in `handle_credit` for an
+    /// unknown ID. The table assertion then goes RED.
+    #[test]
+    fn credit_for_an_unknown_stream_grows_nothing() {
+        let mut mux = Mux::new(true, false);
+        let before = mux.streams.len();
+        let mut helper = Mux::new(false, false);
+        helper
+            .open_stream("terminal")
+            .expect("the helper stream must open");
+
+        for id in [1u32, 3, 5, 99, u32::MAX] {
+            let body = CreditMsg {
+                stream_id: id,
+                bytes: 4096,
+            }
+            .encode();
+            let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+            let mut frame = Vec::from(header);
+            frame.extend_from_slice(&body);
+            let event = mux
+                .process_frame(&frame)
+                .expect("a credit for an unknown stream is not a violation");
+            assert!(event.is_none(), "an unknown stream gives no event");
+        }
+        assert_eq!(
+            mux.streams.len(),
+            before,
+            "a credit flood must create no stream entry"
+        );
+    }
+
+    /// A credit outside the control stream closes the session.
+    ///
+    /// The message rides the control stream. Its body names the stream
+    /// that gains the credit.
+    #[test]
+    fn credit_off_the_control_stream_is_a_violation() {
+        let (_sender, mut receiver, stream_id) = credited_pair("terminal");
+        let body = CreditMsg {
+            stream_id,
+            bytes: 16,
+        }
+        .encode();
+        let header = encode_inner_header(MessageType::Credit, stream_id);
+        let mut frame = Vec::from(header);
+        frame.extend_from_slice(&body);
+        let result = receiver.process_frame(&frame);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "a credit off the control stream must be a violation: {result:?}"
+        );
+    }
+
+    /// A credit for the control stream closes the session.
+    #[test]
+    fn credit_for_the_control_stream_is_a_violation() {
+        let mut mux = Mux::new(true, false);
+        let body = CreditMsg {
+            stream_id: CONTROL_STREAM,
+            bytes: 16,
+        }
+        .encode();
+        let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+        let mut frame = Vec::from(header);
+        frame.extend_from_slice(&body);
+        let result = mux.process_frame(&frame);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "the control stream carries no credit: {result:?}"
+        );
+    }
+
+    /// The credit never grows over the window.
+    ///
+    /// A peer that grants more than the window cannot make the counter
+    /// overflow. The sender keeps the bound of one window.
+    #[test]
+    fn credit_stays_inside_the_window() {
+        let (mut sender, mut receiver, stream_id) = credited_pair("terminal");
+        // The receiver gives back more than it ever took.
+        assert!(
+            receiver
+                .build_credit(stream_id, 4096)
+                .expect("the call must succeed")
+                .is_none(),
+            "a full window grants nothing"
+        );
+
+        // A hostile peer sends the credit anyway.
+        let body = CreditMsg {
+            stream_id,
+            bytes: u32::MAX,
+        }
+        .encode();
+        let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+        let mut frame = Vec::from(header);
+        frame.extend_from_slice(&body);
+        let event = sender
+            .process_frame(&frame)
+            .expect("the credit must not close the session");
+        assert!(event.is_none(), "a full window adds nothing");
+        assert_eq!(
+            sender.credit_for(stream_id, CreditDirection::Send),
+            Some(INITIAL_STREAM_CREDIT),
+            "the credit stays at the window"
+        );
+    }
+
+    /// The link and grant purposes carry no credit.
+    ///
+    /// Both flows are short and bounded by their own rules. The mux
+    /// counts no byte of them, and it gives no credit back.
+    ///
+    /// Falsification: drop the `CREDIT_EXEMPT_PURPOSES` check in
+    /// `new_stream`. The first assertion then goes RED.
+    #[test]
+    fn exempt_purposes_carry_no_credit() {
+        for purpose in CREDIT_EXEMPT_PURPOSES {
+            let (mut sender, mut receiver, stream_id) = credited_pair(purpose);
+            assert_eq!(
+                sender.credit_for(stream_id, CreditDirection::Send),
+                None,
+                "the {purpose} stream stays outside the credit"
+            );
+            assert_eq!(
+                receiver.credit_for(stream_id, CreditDirection::Receive),
+                None,
+                "the {purpose} stream stays outside the credit"
+            );
+
+            // More than one window of data crosses the stream.
+            let chunk = vec![0u8; MAX_FRAME_PAYLOAD];
+            for _ in 0..20 {
+                let frame = sender
+                    .build_data_frame(stream_id, &chunk)
+                    .expect("an exempt stream needs no credit");
+                receiver
+                    .process_frame(&frame)
+                    .expect("an exempt stream takes every frame");
+            }
+            assert!(
+                receiver
+                    .build_credit(stream_id, 4096)
+                    .expect("the call must succeed")
+                    .is_none(),
+                "an exempt stream sends no credit"
+            );
+        }
+    }
+
+    /// A link-only session refuses a credit frame.
+    ///
+    /// The link ceremony carries its own bounds. The session holds no
+    /// flow control, so the message has no meaning there.
+    #[test]
+    fn link_only_refuses_a_credit() {
+        let mut mux = Mux::new(false, true);
+        let body = CreditMsg {
+            stream_id: 1,
+            bytes: 16,
+        }
+        .encode();
+        let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+        let mut frame = Vec::from(header);
+        frame.extend_from_slice(&body);
+        let result = mux.process_frame(&frame);
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "a link-only session carries no credit: {result:?}"
+        );
     }
 
     /// Open and close a data stream.
@@ -956,7 +1536,7 @@ mod tests {
     #[test]
     fn close_stream_blocks_later_data() {
         let mut mux = Mux::new(false, false);
-        let helper = Mux::new(true, false);
+        let mut helper = Mux::new(true, false);
 
         let open = helper.build_open_stream(1, "terminal").unwrap();
         mux.process_frame(&open).unwrap();
@@ -998,7 +1578,7 @@ mod tests {
     /// build_data_frame rejects oversize payloads.
     #[test]
     fn data_frame_payload_limit() {
-        let mux = Mux::new(true, false);
+        let mut mux = Mux::new(true, false);
         let data = vec![0u8; MAX_FRAME_PAYLOAD + 1];
         let result = mux.build_data_frame(1, &data);
         assert!(

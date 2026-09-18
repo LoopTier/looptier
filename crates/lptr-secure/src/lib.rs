@@ -122,6 +122,20 @@ pub enum SecureError {
         max: usize,
     },
 
+    /// The send credit of a stream is too small for the data.
+    ///
+    /// The sender waits for the CREDIT of the peer. The error stops the
+    /// frame; it does not close the session.
+    #[error("stream {stream_id}: {len} bytes over a send credit of {credit}")]
+    NoSendCredit {
+        /// The stream that carries the data.
+        stream_id: u32,
+        /// The length of the data.
+        len: usize,
+        /// The credit that is left on that stream.
+        credit: u32,
+    },
+
     /// A protocol violation (unknown message type, oversize control, etc.).
     #[error("protocol violation: {detail}")]
     ProtocolViolation {

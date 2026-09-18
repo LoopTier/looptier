@@ -3093,7 +3093,7 @@ where
                 let body = encode_stream_msg(&msg).map_err(|_| SessionCloseReason::WriteFailed)?;
                 Some(
                     session
-                        .mux()
+                        .mux_mut()
                         .build_data_frame(stream_id, &body)
                         .map_err(|_| SessionCloseReason::ProtocolViolation)?,
                 )
@@ -3583,12 +3583,18 @@ where
                                             Some(_) => break SessionCloseReason::SessionReplaced,
                                             None => break SessionCloseReason::SessionRemoved,
                                         };
-                                        session.mux_mut().open_stream().and_then(|stream_id| {
-                                            session
-                                                .mux()
-                                                .build_open_stream(stream_id, GRANT_STREAM_PURPOSE)
-                                                .map(|frame| (stream_id, frame))
-                                        })
+                                        session
+                                            .mux_mut()
+                                            .open_stream(GRANT_STREAM_PURPOSE)
+                                            .and_then(|stream_id| {
+                                                session
+                                                    .mux()
+                                                    .build_open_stream(
+                                                        stream_id,
+                                                        GRANT_STREAM_PURPOSE,
+                                                    )
+                                                    .map(|frame| (stream_id, frame))
+                                            })
                                     };
                                     let (stream_id, frame) = match opened {
                                         Ok(opened) => opened,

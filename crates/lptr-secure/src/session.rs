@@ -800,17 +800,23 @@ mod tests {
         assert!(session.mux().is_link_only());
         session
             .mux_mut()
-            .open_stream()
+            .open_stream("link")
             .expect("the link stream must open");
         assert!(
-            session.mux_mut().open_stream().is_err(),
+            session.mux_mut().open_stream("link").is_err(),
             "a link-only session carries one stream"
         );
 
         let mut linked = Session::new(test_id(4), SessionMode::Linked, true);
         assert!(!linked.mux().is_link_only());
-        linked.mux_mut().open_stream().expect("the first stream");
-        linked.mux_mut().open_stream().expect("the second stream");
+        linked
+            .mux_mut()
+            .open_stream("terminal")
+            .expect("the first stream");
+        linked
+            .mux_mut()
+            .open_stream("terminal")
+            .expect("the second stream");
     }
 
     /// A frame round-trips through the codec with its bytes intact.

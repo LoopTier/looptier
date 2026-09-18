@@ -781,7 +781,7 @@ async fn open_link_stream(port: u16, kind: LinkKind) -> impl Sized {
     );
     let stream_id = session
         .mux_mut()
-        .open_stream()
+        .open_stream("link")
         .expect("the link stream must open");
     let open_frame = session
         .mux()
@@ -796,7 +796,7 @@ async fn open_link_stream(port: u16, kind: LinkKind) -> impl Sized {
     ))
     .expect("the message must encode");
     let data_frame = session
-        .mux()
+        .mux_mut()
         .build_data_frame(stream_id, &body)
         .expect("the data frame must build");
     lptr_secure::session::write_frame(&mut stream, &data_frame)

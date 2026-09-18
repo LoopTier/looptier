@@ -158,7 +158,7 @@ impl Controller {
         let stream_id = self
             .session
             .mux_mut()
-            .open_stream()
+            .open_stream(purpose)
             .expect("the stream must open");
         let frame = self
             .session
@@ -705,7 +705,7 @@ async fn link_only_session_allows_link_only() {
     );
     let stream_id = peer_session
         .mux_mut()
-        .open_stream()
+        .open_stream("terminal")
         .expect("the stream must open");
     let frame = peer_session
         .mux()
@@ -2502,7 +2502,7 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
     );
     let stream_id = peer_session
         .mux_mut()
-        .open_stream()
+        .open_stream("link")
         .expect("the stream must open");
     let open = peer_session
         .mux()
@@ -2517,7 +2517,7 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
     ))
     .expect("the request must encode");
     let data = peer_session
-        .mux()
+        .mux_mut()
         .build_data_frame(stream_id, &info)
         .expect("the data frame must build");
     write_frame(&mut peer_stream, &data)

@@ -267,7 +267,7 @@ struct FirstFrames {
 /// frames, so one builder serves every intent. The helper multiplexer builds the
 /// frames only; it processes none.
 fn first_frames() -> FirstFrames {
-    let helper = Mux::new(true, false);
+    let mut helper = Mux::new(true, false);
     let open = helper
         .build_open_stream(1, "link")
         .expect("the open frame must build");
@@ -901,7 +901,7 @@ async fn pairing_only_ping() {
 /// RED.
 #[tokio::test]
 async fn pairing_only_unopened_stream() {
-    let helper = Mux::new(true, false);
+    let mut helper = Mux::new(true, false);
     let stray = helper
         .build_data_frame(5, b"stray")
         .expect("the data frame must build");

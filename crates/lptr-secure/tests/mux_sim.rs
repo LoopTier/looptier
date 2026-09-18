@@ -54,8 +54,8 @@ async fn two_streams_interleaved() {
     let (mut sess_a, mut sess_b, mut io_a, mut io_b) = paired_sessions();
 
     // A opens two streams (odd IDs: 1 and 3).
-    let s1 = sess_a.mux_mut().open_stream().unwrap();
-    let s3 = sess_a.mux_mut().open_stream().unwrap();
+    let s1 = sess_a.mux_mut().open_stream("terminal").unwrap();
+    let s3 = sess_a.mux_mut().open_stream("terminal").unwrap();
     assert_eq!(s1, 1);
     assert_eq!(s3, 3);
 
@@ -81,7 +81,10 @@ async fn two_streams_interleaved() {
     let mut s3_received = Vec::new();
 
     for (stream_id, payload) in data {
-        let frame = sess_a.mux().build_data_frame(*stream_id, payload).unwrap();
+        let frame = sess_a
+            .mux_mut()
+            .build_data_frame(*stream_id, payload)
+            .unwrap();
         let event = deliver(&mut io_a, &mut io_b, &mut sess_b, &frame)
             .await
             .unwrap()
@@ -141,7 +144,7 @@ fn pairing_session_violations() {
 #[test]
 fn pairing_session_refuses_an_unopened_stream() {
     let mut mux = Mux::new(false, true);
-    let helper = Mux::new(true, false);
+    let mut helper = Mux::new(true, false);
     let frame = helper.build_data_frame(1, b"early").unwrap();
     let result = mux.process_frame(&frame);
     assert!(
@@ -216,11 +219,11 @@ async fn interleaved_streams_keep_order() {
     let (mut sess_a, mut sess_b, mut io_a, mut io_b) = paired_sessions();
 
     // A opens stream 1 (odd ID, initiator).
-    let s1 = sess_a.mux_mut().open_stream().unwrap();
+    let s1 = sess_a.mux_mut().open_stream("terminal").unwrap();
     assert_eq!(s1, 1);
 
     // B opens stream 2 (even ID, responder).
-    let s2 = sess_b.mux_mut().open_stream().unwrap();
+    let s2 = sess_b.mux_mut().open_stream("terminal").unwrap();
     assert_eq!(s2, 2);
 
     // Exchange OPEN_STREAM messages both ways.
@@ -241,7 +244,7 @@ async fn interleaved_streams_keep_order() {
     let mut a_expected: Vec<Vec<u8>> = Vec::with_capacity(count);
     for i in 0..count {
         let data = format!("a{i}").into_bytes();
-        a_frames.push(sess_a.mux().build_data_frame(s1, &data).unwrap());
+        a_frames.push(sess_a.mux_mut().build_data_frame(s1, &data).unwrap());
         a_expected.push(data);
     }
 
@@ -249,7 +252,7 @@ async fn interleaved_streams_keep_order() {
     let mut b_expected: Vec<Vec<u8>> = Vec::with_capacity(count);
     for i in 0..count {
         let data = format!("b{i}").into_bytes();
-        b_frames.push(sess_b.mux().build_data_frame(s2, &data).unwrap());
+        b_frames.push(sess_b.mux_mut().build_data_frame(s2, &data).unwrap());
         b_expected.push(data);
     }
 
@@ -347,7 +350,7 @@ async fn max_frame_payload_end_to_end() {
     let (mut sess_a, mut sess_b, mut io_a, mut io_b) = paired_sessions();
 
     // Open a stream.
-    let s1 = sess_a.mux_mut().open_stream().unwrap();
+    let s1 = sess_a.mux_mut().open_stream("terminal").unwrap();
     let open = sess_a.mux().build_open_stream(s1, "big").unwrap();
     deliver(&mut io_a, &mut io_b, &mut sess_b, &open)
         .await
@@ -358,7 +361,7 @@ async fn max_frame_payload_end_to_end() {
     assert_eq!(payload.len(), MAX_FRAME_PAYLOAD);
     assert_eq!(payload.len(), 65530, "the body limit of the protocol");
 
-    let frame = sess_a.mux().build_data_frame(s1, &payload).unwrap();
+    let frame = sess_a.mux_mut().build_data_frame(s1, &payload).unwrap();
     let event = deliver(&mut io_a, &mut io_b, &mut sess_b, &frame)
         .await
         .unwrap()
@@ -374,4 +377,79 @@ async fn max_frame_payload_end_to_end() {
         }
         other => panic!("expected Data event, got {other:?}"),
     }
+}
+
+/// A stream carries more than one window when the credit refills.
+///
+/// The sender fills the window and then waits. The receiver hands the
+/// bytes to its consumer and gives the credit back on the control
+/// stream. The sender then sends the rest. The test proves the two ends
+/// agree on the counter over the wire.
+///
+/// Falsification: drop the `credit.send -= len` line in
+/// `Mux::build_data_frame`. The sender then never waits, and the
+/// receiver closes the session on the first frame over its window. The
+/// delivery assertion goes RED.
+#[tokio::test]
+async fn credit_refill_carries_more_than_one_window() {
+    use lptr_proto::{INITIAL_STREAM_CREDIT, MAX_FRAME_PAYLOAD};
+    use lptr_secure::mux::CreditDirection;
+
+    let (mut sess_a, mut sess_b, mut io_a, mut io_b) = paired_sessions();
+    let stream = sess_a.mux_mut().open_stream("terminal").unwrap();
+    let open = sess_a.mux().build_open_stream(stream, "terminal").unwrap();
+    deliver(&mut io_a, &mut io_b, &mut sess_b, &open)
+        .await
+        .expect("the open frame must arrive");
+
+    let chunk = vec![0x7eu8; MAX_FRAME_PAYLOAD];
+    let total = INITIAL_STREAM_CREDIT as usize * 2;
+    let mut sent = 0usize;
+    let mut received = 0usize;
+    let mut refills = 0usize;
+
+    while sent < total {
+        let frame = match sess_a.mux_mut().build_data_frame(stream, &chunk) {
+            Ok(frame) => frame,
+            Err(SecureError::NoSendCredit { .. }) => {
+                // The window is empty. The receiver gives it back.
+                let credit = sess_b
+                    .mux_mut()
+                    .build_credit(stream, received as u32)
+                    .expect("the credit frame must build")
+                    .expect("an empty window grants bytes");
+                received = 0;
+                refills += 1;
+                deliver(&mut io_b, &mut io_a, &mut sess_a, &credit)
+                    .await
+                    .expect("the credit frame must arrive")
+                    .expect("the credit must raise the send window");
+                continue;
+            }
+            Err(other) => panic!("unexpected frame error: {other:?}"),
+        };
+        let event = deliver(&mut io_a, &mut io_b, &mut sess_b, &frame)
+            .await
+            .expect("a frame inside the credit must arrive")
+            .expect("the frame must carry a data event");
+        match event {
+            MuxEvent::Data { stream_id, data } => {
+                assert_eq!(stream_id, stream);
+                assert_eq!(data.len(), MAX_FRAME_PAYLOAD);
+                received += data.len();
+                sent += data.len();
+            }
+            other => panic!("expected a data event, got {other:?}"),
+        }
+    }
+
+    assert!(
+        refills > 0,
+        "the sender must wait for at least one refill: {sent} bytes"
+    );
+    assert_eq!(
+        sess_a.mux().credit_for(stream, CreditDirection::Send),
+        sess_b.mux().credit_for(stream, CreditDirection::Receive),
+        "both ends must hold the same counter"
+    );
 }
