@@ -1100,7 +1100,7 @@ mod tests {
         );
     }
 
-    /// Open one credited stream on both ends of a pair.
+    /// Open one credited stream on two ends.
     ///
     /// The initiator opens the stream and the responder takes the open
     /// frame. Both ends then hold the same stream ID.

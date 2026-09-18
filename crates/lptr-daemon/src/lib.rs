@@ -1202,8 +1202,10 @@ pub enum StreamEvent {
 /// Why a stream did not open, or why a message did not reach the peer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StreamError {
-    /// The Session ended before the call.
-    #[error("the session ended")]
+    /// The stream is gone.
+    ///
+    /// The Session ended, or the stream closed before the call.
+    #[error("the stream is gone")]
     SessionEnded,
 
     /// The mux of the Session refused the stream.
