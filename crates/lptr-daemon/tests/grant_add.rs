@@ -1777,6 +1777,57 @@ async fn denied_overlay_ceremony_records_no_route() {
     accepts.abort();
 }
 
+/// A failed route record ends the ceremony at the peer.
+///
+/// The route store of the peer takes no write, because a directory
+/// stands at its path. The person at the peer allows the offer, and
+/// the person at the dialer picks the right card. The peer commits its
+/// marker and then fails to record the route.
+///
+/// The failed record ends the flow before its answer leaves. The
+/// dialer therefore writes no grant, and no route of a failed ceremony
+/// stays at the peer. The marker of the peer stands alone, as it does
+/// after a lost message, and the next run of the command completes the
+/// offer.
+///
+/// Falsification: ignore the answer of `record_overlay_peer` in the
+/// route hook of `serve_link_only` in `lptr-daemon/src/lib.rs`. The
+/// offer then reports the grant and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_route_record_ends_the_ceremony() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, accepts) = serve_overlay_accepts(&peer, Some(DIALER_ADDRESS)).await;
+    let _dials = serve_overlay_dials(&dialer, port);
+    // A directory at the path of the route store fails every save.
+    std::fs::create_dir(peer.data_dir.path().join("paths.json"))
+        .expect("the directory of the case must exist");
+
+    let result = final_result(offer_over_overlay(&dialer, &peer, Some(Pick::True)).await);
+    assert_eq!(
+        result.state, "failed",
+        "the failed record must end the offer"
+    );
+
+    assert!(
+        record_of(&dialer, &peer.device_id())
+            .and_then(|record| record.control_grant)
+            .is_none(),
+        "the dialer must write no grant"
+    );
+    let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold its record");
+    assert!(
+        at_peer.control_link.is_some(),
+        "the marker of the peer must stand alone"
+    );
+    assert_eq!(
+        route_of(&peer, &dialer.device_id()),
+        None,
+        "no route of the failed ceremony may stay"
+    );
+    accepts.abort();
+}
+
 /// A wrong pick over the overlay records no route.
 ///
 /// The person at the peer allows the offer, and the person at the
@@ -2257,7 +2308,7 @@ async fn concurrent_route_records_keep_every_route() {
         let point = point.clone();
         let address = format!("198.51.100.{}", index + 10);
         tasks.push(tokio::spawn(async move {
-            daemon
+            let _ = daemon
                 .record_overlay_peer(
                     OVERLAY_PROFILE,
                     &point,
@@ -2367,7 +2418,8 @@ async fn a_cancelled_record_holds_the_store_to_the_end_of_its_write() {
     );
     drop(record);
 
-    // The second record runs beside that write.
+    // The second record runs beside that write. It answers its own
+    // save, and that save must stand.
     service
         .daemon
         .record_overlay_peer(
@@ -2376,7 +2428,8 @@ async fn a_cancelled_record_holds_the_store_to_the_end_of_its_write() {
             FOLLOWING_ADDRESS,
             lptr_transport::DEFAULT_PORT,
         )
-        .await;
+        .await
+        .expect("the second record must save");
 
     assert_eq!(
         route_of(&service, &first),

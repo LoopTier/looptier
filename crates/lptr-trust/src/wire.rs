@@ -612,7 +612,7 @@ where
         on_request_created,
         |_id, _triple| {},
         || async {},
-        || async {},
+        || async { Ok(()) },
     )
     .await
 }
@@ -662,7 +662,7 @@ where
     Hook: FnOnce() -> HookFut,
     HookFut: std::future::Future<Output = ()>,
     Answer: FnOnce() -> AnswerFut,
-    AnswerFut: std::future::Future<Output = ()>,
+    AnswerFut: std::future::Future<Output = Result<(), TrustError>>,
 {
     let peer_id = outcome.peer_device_id().clone();
 
@@ -1026,7 +1026,7 @@ where
                 // marker of this end therefore stands after the
                 // acknowledgement of the peer, and not here.
                 on_verified().await;
-                on_answer().await;
+                on_answer().await?;
 
                 // The side that gains the grant writes last. A lost
                 // message therefore never leaves a grant without the
@@ -1213,7 +1213,7 @@ where
     Hook: FnOnce() -> HookFut,
     HookFut: std::future::Future<Output = ()>,
     Answer: FnOnce() -> AnswerFut,
-    AnswerFut: std::future::Future<Output = ()>,
+    AnswerFut: std::future::Future<Output = Result<(), TrustError>>,
 {
     // The allow starts the verification window of this end. The call
     // builds no cards here, so the true card never exists at this end.
@@ -1332,8 +1332,9 @@ where
 
     // The second hook runs on the committed marker, before the answer
     // of this end leaves. The command at the dialer therefore finds
-    // its work when it ends.
-    on_answer().await;
+    // its work when it ends. A failed hook ends the flow here: the
+    // marker of this end stands alone, and the dialer writes no grant.
+    on_answer().await?;
 
     // The message tells the dialer to write its grant.
     send_link_msg(stream, session, link_stream_id, &LinkMsg::LinkAck {}).await?;

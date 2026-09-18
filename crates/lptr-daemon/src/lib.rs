@@ -1500,14 +1500,19 @@ impl Daemon {
     /// The blocking thread owns the lock guard. The transaction
     /// therefore holds the lock to the end of the save. A caller can
     /// go away in the middle of the write. The lock still stands, so
-    /// no second record opens the file under that write.
+    /// no second record opens the file under that write. That caller
+    /// reads no answer, because its own wait ended.
+    ///
+    /// The call answers the failure of the save. A ceremony that needs
+    /// the route therefore ends with the failure, and it leaves no
+    /// hint of a flow that failed.
     pub async fn record_overlay_peer(
         &self,
         profile_id: &str,
         peer: &DeviceId,
         address: &str,
         port: u16,
-    ) {
+    ) -> Result<(), std::io::Error> {
         let Some((data_dir, added)) = self.network_registry().lock().ok().map(|reg| {
             let data_dir = reg.data_dir().to_path_buf();
             let added = reg
@@ -1516,7 +1521,7 @@ impl Daemon {
                 .unwrap_or(0);
             (data_dir, added)
         }) else {
-            return;
+            return Err(std::io::Error::other("lock the network registry"));
         };
         let device = peer.full();
         let profile_id = profile_id.to_string();
@@ -1525,7 +1530,7 @@ impl Daemon {
         // The wait for the lock runs here, so the records take the
         // lock in the order of the calls.
         let guard = Arc::clone(&self.route_write).lock_owned().await;
-        let _ = tokio::task::spawn_blocking(move || {
+        let written = tokio::task::spawn_blocking(move || {
             // The blocking thread owns the guard. The lock therefore
             // stands until this write ends, even when the caller
             // above went away.
@@ -1537,11 +1542,13 @@ impl Daemon {
                 .as_secs();
             let added = if added == 0 { now } else { added };
             hints.put(&device, &profile_id, &address, port, now, added);
-            if let Err(e) = hints.save() {
-                tracing::warn!("overlay hint save: {e}");
-            }
+            hints.save()
         })
         .await;
+        match written {
+            Ok(result) => result,
+            Err(error) => Err(std::io::Error::other(format!("the record failed: {error}"))),
+        }
     }
 
     /// Serve one inbound link-only connection to its end.
@@ -1679,11 +1686,20 @@ impl Daemon {
         // The second hook writes the route of the peer inside the
         // flow, so the answer of this end follows the record. In a
         // grant flow the marker of this end stands at this point.
+        //
+        // A failed record ends the ceremony at this end. The answer of
+        // this end never leaves, so the peer writes nothing on a hint
+        // that no file holds.
         let record_route = move || async move {
-            if let Some(route) = route {
-                self.record_overlay_peer(&route.profile_id, &peer_id, &route.address, route.port)
-                    .await;
-            }
+            let Some(route) = route else {
+                return Ok(());
+            };
+            self.record_overlay_peer(&route.profile_id, &peer_id, &route.address, route.port)
+                .await
+                .map_err(|error| lptr_trust::TrustError::Io {
+                    context: "record the route of the peer".to_string(),
+                    source: error,
+                })
         };
 
         // `None` marks a flow that the cancel signal ended.
@@ -3962,13 +3978,15 @@ pub async fn dial_session_by_id(
         session.set_connected_via(profile.clone(), addr.clone(), port);
     }
     // Record the address hint for overlay paths. The next dial of the
-    // peer reads it and needs no peer list.
+    // peer reads it and needs no peer list. The dial stands without
+    // the hint, so a failed record only costs the next peer list.
     if let Some(ref profile) = connected_profile
         && let Some((ref addr, dial_port)) = connected_addr
-    {
-        daemon
+        && let Err(error) = daemon
             .record_overlay_peer(profile, peer_id, addr, dial_port)
-            .await;
+            .await
+    {
+        tracing::warn!("overlay hint save: {error}");
     }
 
     daemon

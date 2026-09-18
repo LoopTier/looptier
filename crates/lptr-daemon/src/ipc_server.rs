@@ -1006,13 +1006,16 @@ async fn handle_control_request_flow(
             }
         };
 
-        // Record the address hint after a successful overlay link.
+        // Record the address hint after a successful overlay link. The
+        // link stands without the hint, so a failed record only costs
+        // the next peer list.
         if let Ok(ref r) = initiator_result
             && r.linked
-        {
-            daemon
+            && let Err(error) = daemon
                 .record_overlay_peer(&profile_id, &target_id, &peer_addr, port)
-                .await;
+                .await
+        {
+            tracing::warn!("overlay hint save: {error}");
         }
 
         // Send the final result. The peer_short_id uses the Device ID
@@ -1791,12 +1794,15 @@ async fn run_first_contact_grant_overlay(
     )
     .await;
 
+    // The grant stands without the hint, so a failed record only costs
+    // the next peer list.
     if let Some(Ok(ref result)) = flow
         && result.linked
-    {
-        daemon
+        && let Err(error) = daemon
             .record_overlay_peer(&candidate.profile_id, &peer, address, port)
-            .await;
+            .await
+    {
+        tracing::warn!("overlay hint save: {error}");
     }
 
     match flow {
