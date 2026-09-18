@@ -3646,22 +3646,25 @@ enum HostileAnswer {
     LinkAck,
 }
 
-/// Answer one grant offer without a person and without a pick.
+/// The stream of a peer that answers a grant offer by hand.
+type PeerStream = server::TlsStream<tokio::io::DuplexStream>;
+
+/// Open the link stream of an offer and start the verification.
 ///
-/// The peer runs its own software, so it can send any message. It
-/// sends `link_info`, then `verify_start`, then the message of the
-/// case. No person allowed the offer, and no card was picked.
-async fn hostile_grant_responder(
-    mut stream: server::TlsStream<tokio::io::DuplexStream>,
-    outcome: HandshakeOutcome,
-    answer: HostileAnswer,
-) {
+/// The call reads the frames of the dialer until that end opens the
+/// link stream. It answers with `link_info` of the grant kind and with
+/// `verify_start`. The dialer then shows its three cards. The return
+/// value holds the session of this end and the link stream.
+async fn start_the_offer(
+    stream: &mut PeerStream,
+    outcome: &HandshakeOutcome,
+) -> (lptr_secure::session::Session, u32) {
     let peer = outcome.peer_device_id().clone();
     let mut session = lptr_secure::session::Session::new(peer, SessionMode::LinkOnly, false);
 
     // Read frames until the dialer opens the link stream.
     let stream_id = loop {
-        let frame = lptr_secure::session::read_frame(&mut stream)
+        let frame = lptr_secure::session::read_frame(stream)
             .await
             .expect("the dialer must open the link stream");
         match session.mux_mut().process_frame(&frame) {
@@ -3673,39 +3676,87 @@ async fn hostile_grant_responder(
         }
     };
 
-    let send = |session: &lptr_secure::session::Session, msg: &lptr_trust::wire::LinkMsg| {
-        let body = wire::encode_msg(msg).expect("the message must encode");
-        session
-            .mux()
-            .build_data_frame(stream_id, &body)
-            .expect("the frame must build")
-    };
-
-    let info = send(
+    send_to_the_dialer(
+        stream,
         &session,
+        stream_id,
         &lptr_trust::wire::LinkMsg::link_info("Impostor", LinkKind::Grant),
-    );
-    lptr_secure::session::write_frame(&mut stream, &info)
-        .await
-        .expect("the answer must reach the dialer");
-
+    )
+    .await;
     // The message moves the dialer into its verification step.
-    let start = send(&session, &lptr_trust::wire::LinkMsg::VerifyStart {});
-    lptr_secure::session::write_frame(&mut stream, &start)
+    send_to_the_dialer(
+        stream,
+        &session,
+        stream_id,
+        &lptr_trust::wire::LinkMsg::VerifyStart {},
+    )
+    .await;
+    (session, stream_id)
+}
+
+/// Send one link message of the peer to the dialer.
+///
+/// The write of an in-memory connection ends inside the poll of the
+/// caller. The bytes therefore wait in the buffer of the dialer when
+/// this call returns.
+async fn send_to_the_dialer(
+    stream: &mut PeerStream,
+    session: &lptr_secure::session::Session,
+    stream_id: u32,
+    msg: &lptr_trust::wire::LinkMsg,
+) {
+    let body = wire::encode_msg(msg).expect("the message must encode");
+    let frame = session
+        .mux()
+        .build_data_frame(stream_id, &body)
+        .expect("the frame must build");
+    lptr_secure::session::write_frame(stream, &frame)
         .await
-        .expect("the start must reach the dialer");
+        .expect("the message must reach the dialer");
+}
+
+/// Read one link message of the dialer at the peer.
+///
+/// The call reads frames until one carries a link message.
+async fn read_from_the_dialer(
+    stream: &mut PeerStream,
+    session: &mut lptr_secure::session::Session,
+) -> lptr_trust::wire::LinkMsg {
+    loop {
+        let frame = lptr_secure::session::read_frame(stream)
+            .await
+            .expect("the dialer must send its message");
+        match session.mux_mut().process_frame(&frame) {
+            Ok(Some(lptr_secure::mux::MuxEvent::Data { data, .. })) => {
+                break wire::decode_msg(&data).expect("the message of the dialer must decode");
+            }
+            Ok(_) => continue,
+            Err(error) => panic!("the frame of the dialer must be valid: {error}"),
+        }
+    }
+}
+
+/// Answer one grant offer without a person and without a pick.
+///
+/// The peer runs its own software, so it can send any message. It
+/// sends `link_info`, then `verify_start`, then the message of the
+/// case. No person allowed the offer, and no card was picked.
+async fn hostile_grant_responder(
+    mut stream: PeerStream,
+    outcome: HandshakeOutcome,
+    answer: HostileAnswer,
+) {
+    let (session, stream_id) = start_the_offer(&mut stream, &outcome).await;
 
     let message = match answer {
         HostileAnswer::VerifyResultOk => lptr_trust::wire::LinkMsg::VerifyResult {
             ok: true,
             reason: None,
+            nonce: None,
         },
-        HostileAnswer::LinkAck => lptr_trust::wire::LinkMsg::LinkAck {},
+        HostileAnswer::LinkAck => lptr_trust::wire::LinkMsg::LinkAck { nonce: None },
     };
-    let frame = send(&session, &message);
-    lptr_secure::session::write_frame(&mut stream, &frame)
-        .await
-        .expect("the answer must reach the dialer");
+    send_to_the_dialer(&mut stream, &session, stream_id, &message).await;
 
     // The dialer ends the flow. The stream stays open until then.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -3904,4 +3955,179 @@ async fn the_expiry_of_the_peer_reaches_the_dialer() {
             "the dialer validates the pick, so its counter rises"
         );
     }
+}
+
+/// An early acknowledgement never crosses the pick of the dialer.
+///
+/// The peer sends `link_ack` before the person at the dialer picks a
+/// card. The bytes of that message wait in the buffer of the
+/// connection. The pick of the person arrives in the same poll of the
+/// flow. The dialer therefore holds the answer of the peer and the
+/// pick together. The select of the flow takes the pick.
+///
+/// The result of a correct pick carries a fresh value, and the
+/// acknowledgement must return it. The early message carries no such
+/// value, so the flow ends as a protocol violation. The dialer writes
+/// no grant, and the peer holds no marker.
+///
+/// The hand-over of the stream forces that order. The peer gives its
+/// stream to the pick callback. The write of the acknowledgement then
+/// runs inside the poll that answers the pick. No sleep takes part.
+///
+/// Falsification: accept every `link_ack` after the validation in
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The dialer then
+/// writes the grant and the store assertion goes RED.
+#[tokio::test]
+async fn an_early_acknowledgement_never_crosses_the_pick() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    // The peer hands its stream to the pick of the dialer. The
+    // holder keeps the stream open until the case ends.
+    let (hand_tx, hand_rx) = tokio::sync::oneshot::channel();
+    let holder: Arc<Mutex<Option<PeerStream>>> = Arc::new(Mutex::new(None));
+    let peer = tokio::spawn(async move {
+        let (session, stream_id) = start_the_offer(&mut stream_b, &listen_outcome).await;
+        let _ = hand_tx.send((stream_b, session, stream_id));
+    });
+
+    let keep = Arc::clone(&holder);
+    let decide = |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        let (mut stream, session, stream_id) =
+            hand_rx.await.expect("the peer must hand its stream");
+        // The write ends inside this poll. The acknowledgement of the
+        // peer therefore waits in the buffer when the pick leaves this
+        // callback. Both are ready in one poll of the flow.
+        send_to_the_dialer(
+            &mut stream,
+            &session,
+            stream_id,
+            &lptr_trust::wire::LinkMsg::LinkAck { nonce: None },
+        )
+        .await;
+        *keep.lock().expect("the holder must lock") = Some(stream);
+        Some(true_index)
+    };
+
+    let end = wire::run_initiator_with_pick(
+        &mut stream_a,
+        dial_outcome,
+        &id_b,
+        "Device A",
+        LinkKind::Grant,
+        &mgr_a,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+        decide,
+    )
+    .await;
+    peer.await.expect("the peer task must finish");
+
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("answers no result"),
+            "the end must name the answer of no result: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = ts_a.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the dialer must write no grant on an acknowledgement of an earlier moment"
+    );
+}
+
+/// An acknowledgement with another value gives no grant.
+///
+/// The person at the dialer picks the right card. The result of the
+/// dialer therefore admits the link and carries its fresh value. The
+/// peer answers with an acknowledgement of another value. That value
+/// holds the same length. Only the value of this result admits the
+/// grant. The flow ends as a protocol violation, and the dialer writes
+/// nothing.
+///
+/// Falsification: compare no value in the acknowledgement wait of
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The dialer then
+/// writes the grant and the store assertion goes RED.
+#[tokio::test]
+async fn an_acknowledgement_with_another_nonce_gives_no_grant() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let peer = tokio::spawn(async move {
+        let (mut session, stream_id) = start_the_offer(&mut stream_b, &listen_outcome).await;
+        // The result of the dialer carries the value of this flow.
+        // The `link_info` of that end comes first.
+        let nonce = loop {
+            match read_from_the_dialer(&mut stream_b, &mut session).await {
+                lptr_trust::wire::LinkMsg::VerifyResult {
+                    ok: true,
+                    nonce: Some(nonce),
+                    ..
+                } => break nonce,
+                lptr_trust::wire::LinkMsg::LinkInfo { .. } => continue,
+                other => panic!("the dialer must admit the link: {other:?}"),
+            }
+        };
+        // The peer answers with another value of the same length.
+        let mut wrong = nonce;
+        wrong[0] ^= 0x01;
+        send_to_the_dialer(
+            &mut stream_b,
+            &session,
+            stream_id,
+            &lptr_trust::wire::LinkMsg::LinkAck { nonce: Some(wrong) },
+        )
+        .await;
+        // The dialer ends the flow. The stream stays open until then.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    });
+
+    let end = wire::run_initiator_with_pick(
+        &mut stream_a,
+        dial_outcome,
+        &id_b,
+        "Device A",
+        LinkKind::Grant,
+        &mgr_a,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+        |_id, _cards, true_index| async move { Some(true_index) },
+    )
+    .await;
+    peer.abort();
+    let _ = peer.await;
+
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("answers no result"),
+            "the end must name the answer of no result: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = ts_a.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the dialer must write no grant on an acknowledgement of another value"
+    );
 }

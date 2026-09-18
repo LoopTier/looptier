@@ -171,6 +171,15 @@ pub enum LinkMsg {
         /// carries no reason.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The fresh value that the answer of the peer must carry.
+        ///
+        /// The dialer of a grant flow puts a new random value here
+        /// when it admits the link. The peer returns the value in
+        /// `link_ack`, so that message can only follow this one. The
+        /// field stays empty in every other message, and the control
+        /// kind never carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<[u8; LINK_NONCE_LEN]>,
     },
     /// The target denied the request.
     #[serde(rename = "link_deny")]
@@ -198,8 +207,22 @@ pub enum LinkMsg {
     /// `verify_result`. This message reports the write of the
     /// requester.
     #[serde(rename = "link_ack")]
-    LinkAck {},
+    LinkAck {
+        /// The value of the `verify_result` that this message answers.
+        ///
+        /// The responder of a grant flow returns the value of the
+        /// dialer here. The dialer compares it with the value it sent.
+        /// A message with another value, or with no value, never
+        /// follows that `verify_result`. The control kind never
+        /// carries the field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<[u8; LINK_NONCE_LEN]>,
+    },
 }
+
+/// The length of the value that ties a `link_ack` to its
+/// `verify_result`.
+pub const LINK_NONCE_LEN: usize = 16;
 
 /// The deny reason of a record that already holds the marker.
 ///
@@ -255,6 +278,37 @@ fn grant_expiry(kind: LinkKind) -> Option<TrustError> {
         LinkKind::Grant => Some(TrustError::VerificationTimeout),
         LinkKind::Control => None,
     }
+}
+
+/// Build a fresh value for the answer of the peer.
+///
+/// The value comes from the random source of the system. Each grant
+/// flow takes a new one, so a message of an earlier moment never
+/// answers this one.
+fn fresh_link_nonce() -> Result<[u8; LINK_NONCE_LEN], TrustError> {
+    let mut nonce = [0u8; LINK_NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|e| TrustError::Io {
+        context: "read the random source for the link nonce".to_string(),
+        source: std::io::Error::other(e),
+    })?;
+    Ok(nonce)
+}
+
+/// Report whether the answer of the peer carries the expected value.
+///
+/// The compare reads every byte of both values and takes no branch on
+/// their content. Its time therefore tells a peer nothing. A missing
+/// value never matches. The wire form holds a fixed length. A short
+/// value and a long value therefore fail the decode of the message.
+fn nonce_matches(expected: &[u8; LINK_NONCE_LEN], answer: Option<&[u8; LINK_NONCE_LEN]>) -> bool {
+    let Some(answer) = answer else {
+        return false;
+    };
+    let mut diff = 0u8;
+    for (left, right) in expected.iter().zip(answer.iter()) {
+        diff |= left ^ right;
+    }
+    diff == 0
 }
 
 /// Read the flow kind of a `link_info` message.
@@ -1040,6 +1094,10 @@ where
                     &LinkMsg::VerifyResult {
                         ok: true,
                         reason: None,
+                        // The control kind keeps the message of the
+                        // earlier feature. Its dialer answers with no
+                        // value, and this end reads none.
+                        nonce: None,
                     },
                 )
                 .await?;
@@ -1066,7 +1124,7 @@ where
                 match ack_read {
                     Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {
                         match decode_msg(&data) {
-                            Ok(LinkMsg::LinkAck {}) => {
+                            Ok(LinkMsg::LinkAck { .. }) => {
                                 // The requester wrote trust and acked.
                                 // Now write trust on the target side.
                                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
@@ -1127,6 +1185,7 @@ where
                     &LinkMsg::VerifyResult {
                         ok: false,
                         reason: None,
+                        nonce: None,
                     },
                 )
                 .await?;
@@ -1159,6 +1218,7 @@ where
                 &LinkMsg::VerifyResult {
                     ok: false,
                     reason: Some(REASON_TIMEOUT.to_string()),
+                    nonce: None,
                 },
             )
             .await?;
@@ -1183,8 +1243,10 @@ where
 /// The order of the end of the flow follows the write rule of the
 /// design. This end writes its control-link marker on
 /// `verify_result { ok: true }`. It then runs the hook of the caller
-/// and sends `link_ack`. The dialer writes its grant on that message,
-/// so a lost message leaves a record at this end alone.
+/// and sends `link_ack` with the value of that result. The dialer
+/// writes its grant on that message, so a lost message leaves a record
+/// at this end alone. A result that admits the link and carries no
+/// value ends the flow as a protocol violation.
 ///
 /// A wrong pick, an expiry, a cancel, and a closed stream all end the
 /// flow with no write. The failure counter of a grant flow lives at
@@ -1250,8 +1312,9 @@ where
     };
 
     // Wait for the result of the pick of the dialer. The window of
-    // this end bounds the wait.
-    loop {
+    // this end bounds the wait. The loop returns the value that the
+    // acknowledgement of this end must carry.
+    let nonce = loop {
         let event =
             match tokio::time::timeout(remaining, frame_reader.read_event(stream, session)).await {
                 // The window ran out. No person at the dialer picked a
@@ -1266,6 +1329,7 @@ where
                         &LinkMsg::VerifyResult {
                             ok: false,
                             reason: Some(REASON_TIMEOUT.to_string()),
+                            nonce: None,
                         },
                     )
                     .await;
@@ -1280,7 +1344,26 @@ where
 
         match event {
             Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data)? {
-                LinkMsg::VerifyResult { ok: true, .. } => break,
+                // The result of the dialer carries the value of this
+                // flow. The acknowledgement of this end returns it.
+                LinkMsg::VerifyResult {
+                    ok: true,
+                    nonce: Some(nonce),
+                    ..
+                } => break nonce,
+                // A result that admits the link and carries no value
+                // comes from no dialer of this protocol.
+                LinkMsg::VerifyResult {
+                    ok: true,
+                    nonce: None,
+                    ..
+                } => {
+                    cancel_request(&request_id);
+                    return Err(TrustError::Io {
+                        context: "the result of the dialer carries no nonce".to_string(),
+                        source: std::io::Error::other("protocol error"),
+                    });
+                }
                 LinkMsg::VerifyResult { ok: false, .. } => {
                     // The pick of the person at the dialer was wrong,
                     // or the window of that end ran out.
@@ -1320,7 +1403,7 @@ where
             // Another frame carries no work of this flow.
             Ok(Some(_)) => continue,
         }
-    }
+    };
 
     // The pick of the person at the dialer proved the identity behind
     // the key. The first hook runs before the write of this end.
@@ -1341,8 +1424,15 @@ where
     // marker of this end stands alone, and the dialer writes no grant.
     on_answer().await?;
 
-    // The message tells the dialer to write its grant.
-    send_link_msg(stream, session, link_stream_id, &LinkMsg::LinkAck {}).await?;
+    // The message tells the dialer to write its grant. It returns the
+    // value of the result, so it answers that result alone.
+    send_link_msg(
+        stream,
+        session,
+        link_stream_id,
+        &LinkMsg::LinkAck { nonce: Some(nonce) },
+    )
+    .await?;
 
     // The flow is committed at this end. The read below holds the
     // stream open until the dialer ends it, and no answer can undo the
@@ -1527,14 +1617,18 @@ const ACK_WAIT_FLOOR_SECS: u64 = 5;
 /// handshake. The person reads the three symbols from the screen of
 /// the peer and picks the card that carries them.
 ///
-/// A correct pick sends `verify_result { ok: true }`. The peer writes
-/// its control-link marker and answers with `link_ack`. This end
-/// writes its grant on that message, and on nothing else. A wrong pick
-/// sends `verify_result { ok: false }`, and no end writes.
+/// A correct pick sends `verify_result { ok: true }` with a fresh
+/// value. The peer writes its control-link marker and returns that
+/// value in `link_ack`. This end writes its grant on that message, and
+/// on nothing else. A wrong pick sends `verify_result { ok: false }`,
+/// and no end writes.
 ///
 /// The peer cannot move the check away from this end. A `verify_result`
 /// or a `link_ack` before the pick of this end ends the flow. That end
-/// is a protocol violation, and it writes nothing.
+/// is a protocol violation, and it writes nothing. The value of the
+/// result holds that rule at the boundary of the check. An
+/// acknowledgement of an earlier moment carries no value of this flow.
+/// It therefore never admits the grant.
 ///
 /// The failure counter of this end counts a wrong pick and an expiry,
 /// because this end validates the pick.
@@ -1595,7 +1689,9 @@ where
                         Ok(LinkMsg::LinkCancel {}) => break PickEnd::Cancelled,
                         // The window of the peer ran out first, or
                         // that end gave the flow up. No end writes.
-                        Ok(LinkMsg::VerifyResult { ok: false, reason }) => {
+                        Ok(LinkMsg::VerifyResult {
+                            ok: false, reason, ..
+                        }) => {
                             break PickEnd::PeerFailed(reason);
                         }
                         // A result that admits the link never stands
@@ -1694,6 +1790,7 @@ where
                 &LinkMsg::VerifyResult {
                     ok: false,
                     reason: Some(REASON_TIMEOUT.to_string()),
+                    nonce: None,
                 },
             )
             .await;
@@ -1719,6 +1816,7 @@ where
             &LinkMsg::VerifyResult {
                 ok: false,
                 reason: None,
+                nonce: None,
             },
         )
         .await?;
@@ -1734,6 +1832,14 @@ where
 
     // The pick was correct. The peer writes its marker on this
     // message, and it answers with the acknowledgement.
+    //
+    // The message carries a fresh value, and the acknowledgement must
+    // return it. An acknowledgement that the peer sent before this
+    // moment therefore stands for nothing: it carries no value of this
+    // message. The pick of the person and an early message of the peer
+    // can arrive in one poll. The write order of the ceremony holds
+    // there too.
+    let nonce = fresh_link_nonce()?;
     send_link_msg(
         stream,
         session,
@@ -1741,6 +1847,7 @@ where
         &LinkMsg::VerifyResult {
             ok: true,
             reason: None,
+            nonce: Some(nonce),
         },
     )
     .await?;
@@ -1777,9 +1884,22 @@ where
                 Ok(read) => read,
             };
         match event {
-            Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data)? {
-                LinkMsg::LinkAck {} => break,
-                LinkMsg::LinkCancel {} => {
+            // A message that no decode reads is a protocol error. A
+            // value of another length fails the decode here.
+            Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data) {
+                Ok(LinkMsg::LinkAck { nonce: answer }) => {
+                    if !nonce_matches(&nonce, answer.as_ref()) {
+                        cancel_request();
+                        return Err(TrustError::Io {
+                            context:
+                                "the acknowledgement of the peer answers no result of this end"
+                                    .to_string(),
+                            source: std::io::Error::other("protocol error"),
+                        });
+                    }
+                    break;
+                }
+                Ok(LinkMsg::LinkCancel {}) => {
                     cancel_request();
                     return Ok(InitiatorResult {
                         request_id,
@@ -2179,8 +2299,15 @@ where
                     // Once the ack is sent, a later cancel is not a
                     // cancel: the local state is linked and the user
                     // path is `point remove`.
-                    send_link_msg(stream, &mut session, link_stream_id, &LinkMsg::LinkAck {})
-                        .await?;
+                    // The dialer of a control flow writes no grant,
+                    // and its message carries no value.
+                    send_link_msg(
+                        stream,
+                        &mut session,
+                        link_stream_id,
+                        &LinkMsg::LinkAck { nonce: None },
+                    )
+                    .await?;
 
                     Ok(InitiatorResult {
                         request_id,
@@ -2191,7 +2318,9 @@ where
                         pick_correct: None,
                     })
                 }
-                LinkMsg::VerifyResult { ok: false, reason } => {
+                LinkMsg::VerifyResult {
+                    ok: false, reason, ..
+                } => {
                     {
                         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                             context: "lock link manager".to_string(),
