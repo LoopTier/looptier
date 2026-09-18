@@ -4504,4 +4504,56 @@ mod tests {
             "online count must be 0 after cache removal"
         );
     }
+
+    /// A record with both markers counts once in each direction.
+    ///
+    /// The peer holds the grant marker and the control marker. The
+    /// discovery cache holds the peer, so the peer is online. The
+    /// counts therefore hold one control link, one grant, and one
+    /// online Point.
+    ///
+    /// Falsification: make the grant count an `else if` of the
+    /// control count in `Daemon::link_counts` of
+    /// `crates/lptr-daemon/src/lib.rs`. The run then fails on "the
+    /// record counts one grant".
+    #[test]
+    fn both_markers_count_in_each_direction() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+
+        let peer_pk = lptr_identity::SpkiDer::from(vec![7u8; 91]);
+        let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
+        {
+            let mut ts = daemon.trust_store().lock().unwrap();
+            let record = lptr_trust::store::PeerRecord {
+                device_id: peer_id.clone(),
+                public_key_spki: peer_pk,
+                display_name: "both-peer".to_string(),
+                linked_at: 1,
+                last_seen: 1,
+                control_grant: Some(lptr_trust::store::ControlGrant {
+                    controller_id: peer_id.clone(),
+                    granted_at: 1,
+                    capabilities: Vec::new(),
+                }),
+                control_link: Some(lptr_trust::store::ControlLink { since: 1 }),
+            };
+            ts.insert(record).unwrap();
+        }
+        {
+            let mut cache = daemon.discovery_cache().lock().unwrap();
+            cache.insert(lptr_transport::DiscoveredPoint {
+                device_id: peer_id.clone(),
+                addrs: vec!["192.168.1.2".parse().unwrap()],
+                port: 47100,
+                target_capable: true,
+                seen_at: std::time::Instant::now(),
+            });
+        }
+
+        let counts = daemon.link_counts();
+        assert_eq!(counts.control, 1, "the record counts one control link");
+        assert_eq!(counts.grant, 1, "the record counts one grant");
+        assert_eq!(counts.online, 1, "the record counts one online Point");
+    }
 }
