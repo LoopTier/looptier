@@ -883,19 +883,18 @@ impl LinkManager {
     /// The counter rises at the end that validates the pick: the
     /// responder of a control flow, and the dialer of a grant flow. The
     /// cooldown then protects the end that a wrong pick attacks.
+    ///
+    /// The window of the request can run out at the same moment. The
+    /// lookup of the kind therefore reads the archive too, so a
+    /// failure at the end of the window still counts.
     pub fn record_failure(
         &mut self,
         request_id: &str,
         direction: Direction,
     ) -> Result<(), crate::TrustError> {
-        let req = match direction {
-            Direction::Inbound => self.find_inbound_mut(request_id)?,
-            Direction::Outbound => self.find_outbound_mut(request_id)?,
-        };
-        req.state = RequestState::Failed;
-        let counts = grants_control(direction, req.kind);
+        let kind = self.kind_of(request_id, direction)?;
 
-        if counts {
+        if grants_control(direction, kind) {
             let mut fc = self
                 .failure_counter
                 .lock()
@@ -906,12 +905,44 @@ impl LinkManager {
             let _ = fc.record_failure();
         }
 
+        // The slot of the direction still holds the request, unless a
+        // window that ran out moved it to the archive already.
+        let held = match direction {
+            Direction::Inbound => self.inbound.as_mut(),
+            Direction::Outbound => self.outbound.as_mut(),
+        };
+        let Some(req) = held.filter(|req| req.id_hex() == request_id) else {
+            return Ok(());
+        };
+        req.state = RequestState::Failed;
         let finished = match direction {
             Direction::Inbound => self.inbound.take(),
             Direction::Outbound => self.outbound.take(),
         };
         self.archive(finished);
         Ok(())
+    }
+
+    /// Return the kind of one request of this end.
+    ///
+    /// The lookup reads the slot of the direction and the archive of
+    /// the last terminal request. It expires nothing.
+    fn kind_of(
+        &self,
+        request_id: &str,
+        direction: Direction,
+    ) -> Result<LinkKind, crate::TrustError> {
+        let held = match direction {
+            Direction::Inbound => self.inbound.as_ref(),
+            Direction::Outbound => self.outbound.as_ref(),
+        };
+        held.into_iter()
+            .chain(self.last_terminal.as_ref())
+            .find(|req| req.id_hex() == request_id && req.direction == direction)
+            .map(|req| req.kind)
+            .ok_or_else(|| crate::TrustError::RequestNotFound {
+                id: request_id.to_string(),
+            })
     }
 
     /// Deny an inbound request.
@@ -1450,6 +1481,38 @@ mod tests {
         assert!(
             record.control_grant.is_none(),
             "the inbound side of a grant flow must write no grant"
+        );
+    }
+
+    /// A failure at the end of the window still counts.
+    ///
+    /// The window of the request and the wait of the flow run out at
+    /// the same second. The request then leaves its slot, and the
+    /// failure must still reach the counter of this end.
+    ///
+    /// Falsification: read the kind of the request through
+    /// `find_outbound_mut` again in `record_failure`. The lookup then
+    /// expires the request first, the counter stays at zero, and the
+    /// case goes RED.
+    #[test]
+    fn a_failure_at_the_end_of_the_window_still_counts() {
+        let (local_id, ts, fc, _tmp) = make_test_env();
+        let mut mgr = LinkManager::new(local_id, ts, fc);
+        // The window of the request ends at once.
+        mgr.set_verification_window(Duration::from_secs(0));
+
+        let (peer_id, outcome) = make_outcome(18);
+        let id = mgr
+            .create_outbound(&peer_id, outcome, LinkKind::Grant)
+            .unwrap();
+        mgr.start_grant_verification(&id).unwrap();
+
+        mgr.record_failure(&id, Direction::Outbound).unwrap();
+
+        let fc = mgr.failure_counter().lock().unwrap();
+        assert_eq!(
+            fc.consecutive, 1,
+            "the end that validates the pick must count the failure"
         );
     }
 

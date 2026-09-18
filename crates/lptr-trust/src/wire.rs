@@ -1115,15 +1115,9 @@ where
                     }
                 }
             } else {
-                // Wrong pick: record failure.
-                {
-                    let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock link manager".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    })?;
-                    let _ = mgr.record_failure(&request_id, Direction::Inbound);
-                }
-
+                // The check of the pick counted the failure and ended
+                // the request. A second record would count it twice.
+                //
                 // Send verify_result ok=false. The pick was wrong, so
                 // the message carries no reason.
                 send_link_msg(
