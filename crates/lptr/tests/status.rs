@@ -144,7 +144,10 @@ fn lan_overview_links_requests_sessions_processes() {
 
     // One ping opens one Session to the controlled Point.
     let ping = run_ok(mine, &["point", "ping", &ids[0][..8]]);
-    assert!(ping.contains("bytes"), "the ping must answer: {ping}");
+    assert!(
+        ping.contains("4 received"),
+        "the ping must answer every probe: {ping}"
+    );
 
     // The third Point asks for control and waits in its window.
     let mut request = spawn_control_request(dialer, &my_id[..8]);

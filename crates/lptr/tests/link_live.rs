@@ -277,13 +277,14 @@ fn two_service_live_link() {
         .expect("status B");
     let sb = String::from_utf8_lossy(&status_b.stdout);
 
+    // A asked for the link, so A controls B and B holds the grant.
     assert!(
-        sa.contains("\"linked\":1") || sa.contains("\"linked\": 1"),
-        "A must show linked 1; got: {sa}"
+        sa.contains("\"control\":1") || sa.contains("\"control\": 1"),
+        "A must show one control link; got: {sa}"
     );
     assert!(
-        sb.contains("\"linked\":1") || sb.contains("\"linked\": 1"),
-        "B must show linked 1; got: {sb}"
+        sb.contains("\"grant\":1") || sb.contains("\"grant\": 1"),
+        "B must show one grant; got: {sb}"
     );
 
     // Online = live session OR discovery-cache presence.
@@ -472,9 +473,10 @@ fn two_service_wrong_pick_no_trust() {
         .output()
         .expect("status A");
     let sa = String::from_utf8_lossy(&status_a.stdout);
+    // A wrote no marker, so no link of either direction exists.
     assert!(
-        sa.contains("\"linked\":0") || sa.contains("\"linked\": 0"),
-        "A must show linked 0 after wrong pick; got: {sa}"
+        sa.contains("\"control\":0") || sa.contains("\"control\": 0"),
+        "A must show no control link after the wrong pick; got: {sa}"
     );
 
     let status_b = Command::cargo_bin("lptr")
@@ -485,8 +487,8 @@ fn two_service_wrong_pick_no_trust() {
         .expect("status B");
     let sb = String::from_utf8_lossy(&status_b.stdout);
     assert!(
-        sb.contains("\"linked\":0") || sb.contains("\"linked\": 0"),
-        "B must show linked 0 after wrong pick; got: {sb}"
+        sb.contains("\"grant\":0") || sb.contains("\"grant\": 0"),
+        "B must show no grant after the wrong pick; got: {sb}"
     );
 }
 
