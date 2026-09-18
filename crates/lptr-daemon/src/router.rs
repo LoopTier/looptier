@@ -36,6 +36,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_PING => handle_ping(daemon, params).await,
         CMD_PATHS => handle_paths(daemon, params).await,
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
+        // CMD_TERMINAL_EXEC is handled inline in ipc_server (streaming reply).
         CMD_CONTROL_STATUS => handle_control_status(daemon, params),
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
         CMD_CONTROL_LIST => handle_control_list(daemon),
@@ -1063,7 +1064,7 @@ pub(crate) fn internal_ipc_error(detail: &str) -> IpcError {
 /// When a live session task exists for the peer, returns its command
 /// channel sender. Otherwise, dials the peer and returns the new
 /// channel.
-async fn get_or_dial(
+pub(crate) async fn get_or_dial(
     daemon: &Arc<Daemon>,
     peer_id: &DeviceId,
 ) -> Result<SessionRequest, DialError> {
@@ -1970,6 +1971,37 @@ pub fn resolve_grant_target(daemon: &Daemon, point: &str) -> Result<GrantTarget,
         }
     };
     Ok(candidates.swap_remove(index))
+}
+
+/// Resolve the Point of a capability command.
+///
+/// The sources are the records that this Point controls and the entries
+/// of the local discovery. A prefix that names one Point of that set
+/// resolves. Every other prefix answers with the missing link.
+///
+/// A Point of the discovery alone carries no record here. The dial then
+/// fails at the handshake, and the caller reports that failure.
+pub(crate) fn resolve_controlled_point(daemon: &Daemon, point: &str) -> Result<DeviceId, IpcError> {
+    if let Some(error) = validate_point_prefix(point) {
+        return Err(error);
+    }
+    let mut candidates: Vec<DeviceId> = Vec::new();
+    if let Ok(store) = daemon.trust_store().lock() {
+        for record in store.control_links() {
+            candidates.push(record.device_id.clone());
+        }
+    }
+    if let Ok(cache) = daemon.discovery_cache().lock() {
+        for entry in cache.all() {
+            if entry.target_capable && !candidates.contains(&entry.device_id) {
+                candidates.push(entry.device_id.clone());
+            }
+        }
+    }
+    match DeviceId::resolve_prefix(point, &candidates) {
+        Ok(index) => Ok(candidates.swap_remove(index)),
+        Err(_) => Err(IpcError::simple(ERR_NO_LINK, "error-no-link")),
+    }
 }
 
 /// Validate a point prefix argument and return an IPC error on failure.

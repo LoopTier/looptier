@@ -4,7 +4,10 @@
 //! connection, and routes to the handler. It enforces peer UID checks,
 //! connection caps, pre-request timeouts, and bounded writes.
 
-use crate::{Daemon, DaemonError, router};
+use crate::{
+    Daemon, DaemonError, SessionCmd, StreamEvent, StreamHandle, StreamMsg, decode_stream_msg,
+    router,
+};
 use lptr_ipc::*;
 use std::collections::BTreeMap;
 use std::fs;
@@ -251,6 +254,8 @@ async fn handle_one_request(
                 handle_control_request_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else if cmd == CMD_GRANT_ADD {
                 handle_grant_add_flow(daemon, &params, &mut reader, &mut writer).await?;
+            } else if cmd == CMD_TERMINAL_EXEC {
+                handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -264,6 +269,279 @@ async fn handle_one_request(
     }
 
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The exec relay
+// ---------------------------------------------------------------------------
+
+/// How long the Service waits for the answer of the gate of the Target.
+///
+/// The gate answers from its own state, so the answer comes at once.
+/// The bound covers a Target that stops under the request.
+const EXEC_ACK_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(10);
+
+/// What the client of an exec asks for.
+enum ExecClient {
+    /// The client asks the Target to end the command.
+    Stop,
+    /// The client is gone.
+    Gone,
+}
+
+/// Read the input messages of one exec client.
+///
+/// The task owns the read half of the connection, so no message of the
+/// client is lost between two turns of the relay. It ends at the first
+/// stop, at the end of the connection, and at a message that does not
+/// decode.
+async fn read_exec_client(
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    actions: tokio::sync::mpsc::Sender<ExecClient>,
+) {
+    loop {
+        let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
+        let action = match message {
+            Ok(ClientMsg::Input { body }) => match decode_body::<StopInput>(&body) {
+                Ok(input) if input.stop => ExecClient::Stop,
+                // Every other input body carries no ask of this flow.
+                _ => continue,
+            },
+            // A request in the middle of a flow, and every failed read,
+            // end the client of this flow.
+            Ok(ClientMsg::Request { .. }) | Err(_) => ExecClient::Gone,
+        };
+        let stop = matches!(action, ExecClient::Stop);
+        if actions.send(action).await.is_err() || stop {
+            return;
+        }
+    }
+}
+
+/// Map the answer of the gate of the Target to the error of the client.
+fn exec_refusal(code: &str) -> IpcError {
+    match code {
+        ERR_NO_GRANT => IpcError::simple(ERR_NO_GRANT, "error-no-grant"),
+        ERR_NO_PROVIDER => {
+            let mut args = BTreeMap::new();
+            args.insert(
+                "capability".to_string(),
+                crate::Capability::Terminal.as_wire().to_string(),
+            );
+            IpcError::with_args(ERR_NO_PROVIDER, "error-no-provider", args)
+        }
+        other => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), other.to_string());
+            IpcError::with_args("internal_error", "error-internal", args)
+        }
+    }
+}
+
+/// The error of a Session that ended under a running command.
+fn exec_session_lost() -> ServerMsg {
+    ServerMsg::err(IpcError::simple(ERR_SESSION_LOST, "error-session-lost"))
+}
+
+/// Handle the `terminal_exec` command with its streaming reply.
+///
+/// The flow resolves the Point, opens one terminal stream of its
+/// Session, and sends the command. It then carries every message of the
+/// Target to the client: one started update, one update per block of
+/// output, and one final with the exit status.
+///
+/// The client can send one stop input. The flow then asks the Target to
+/// end the command and closes the stream. The loss of the client does
+/// the same.
+///
+/// The Service gives the credit of one message back after that message
+/// reaches the client. A client that reads slowly therefore holds the
+/// output of the Target, and no buffer of this Service grows.
+async fn handle_terminal_exec_flow(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let ep: TerminalExecParams = match decode_body(params) {
+        Ok(value) => value,
+        Err(_) => {
+            let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+            return timed_write_msg(writer, &reply).await;
+        }
+    };
+    // The command of the client must carry one word. The command line
+    // checks it too, so this check covers another client.
+    let start = match lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
+        words: ep.words,
+        cwd: ep.cwd,
+    }) {
+        Ok(body) => body,
+        Err(_) => {
+            let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+            return timed_write_msg(writer, &reply).await;
+        }
+    };
+
+    let peer = match router::resolve_controlled_point(daemon, &ep.point) {
+        Ok(peer) => peer,
+        Err(error) => return timed_write_msg(writer, &ServerMsg::err(error)).await,
+    };
+    let session = match router::get_or_dial(daemon, &peer).await {
+        Ok(session) => session,
+        Err(error) => {
+            return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+        }
+    };
+
+    // One stream of that Session carries the command. The gate of the
+    // Target answers on it before the command starts.
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if session
+        .try_send(SessionCmd::OpenStream {
+            purpose: crate::Capability::Terminal.as_wire().to_string(),
+            reply: reply_tx,
+        })
+        .is_err()
+    {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+    let mut handle = match tokio::time::timeout(EXEC_ACK_BOUND, reply_rx).await {
+        Ok(Ok(Ok(handle))) => handle,
+        _ => return timed_write_msg(writer, &exec_session_lost()).await,
+    };
+
+    // The answer of the gate comes first. A refusal ends the command
+    // here, and the Target starts nothing.
+    match tokio::time::timeout(EXEC_ACK_BOUND, handle.recv()).await {
+        Ok(Some(StreamEvent::Data(body))) => match decode_stream_msg(&body) {
+            Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
+            Ok(StreamMsg::StreamAck { code, .. }) => {
+                let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
+                return timed_write_msg(writer, &ServerMsg::err(exec_refusal(&code))).await;
+            }
+            Err(_) => return timed_write_msg(writer, &exec_session_lost()).await,
+        },
+        _ => return timed_write_msg(writer, &exec_session_lost()).await,
+    }
+    if handle.send(start).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+
+    // The client sends its stop on its own task, so no message of it
+    // waits for a turn of the loop below.
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_exec_client(reader, actions_tx));
+    let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
+    client.abort();
+    result
+}
+
+/// Carry the messages of one exec between the Target and the client.
+///
+/// The call returns after the final message reaches the client, or
+/// after the client leaves.
+async fn relay_exec(
+    handle: &mut StreamHandle,
+    actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    peer: &lptr_identity::DeviceId,
+) -> Result<(), CodecError> {
+    loop {
+        let event = tokio::select! {
+            event = handle.recv() => event,
+            _ = actions.recv() => {
+                // The client asked for the end, or it is gone. The
+                // Target ends the process group of the command, and
+                // the client reads no answer after its stop.
+                if let Ok(body) =
+                    lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Stop {})
+                {
+                    let _ = handle.send(body).await;
+                }
+                handle.close().await;
+                return Ok(());
+            }
+        };
+        let body = match event {
+            Some(StreamEvent::Data(body)) => body,
+            // The credit of the Target carries no work of this flow.
+            Some(StreamEvent::Credit(_)) => continue,
+            // The stream closed before the exit status.
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let message = match lptr_cap_terminal::wire::decode(&body) {
+            Ok(message) => message,
+            Err(_) => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        match message {
+            lptr_cap_terminal::ExecMsg::Started { id } => {
+                let update = TerminalExecUpdate::Started {
+                    id,
+                    peer_short_id: peer.short(),
+                };
+                let body = encode_body(&update)?;
+                // The write carries no deadline. A client that reads
+                // slowly holds this update, and the credit below waits
+                // with it.
+                write_msg(writer, &ServerMsg::Update { body }).await?;
+                let _ = handle.grant_credit(taken).await;
+            }
+            lptr_cap_terminal::ExecMsg::Output { fd, data } => {
+                let update = TerminalExecUpdate::Output { fd, data };
+                let body = encode_body(&update)?;
+                write_msg(writer, &ServerMsg::Update { body }).await?;
+                // The bytes left this Service. The Target may send that
+                // much again.
+                let _ = handle.grant_credit(taken).await;
+            }
+            lptr_cap_terminal::ExecMsg::Error { code } => {
+                let reply = ServerMsg::err(exec_error(&code));
+                handle.close().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+            lptr_cap_terminal::ExecMsg::Exit { code, signal } => {
+                let result = TerminalExecResult {
+                    code,
+                    signal,
+                    signal_name: signal
+                        .and_then(lptr_cap_terminal::spawn::signal_name)
+                        .map(str::to_string),
+                };
+                let reply = match encode_body(&result) {
+                    Ok(body) => ServerMsg::ok_result(body),
+                    Err(error) => return Err(error),
+                };
+                handle.close().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+            // Every other message breaks the protocol of the stream.
+            _ => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        }
+    }
+}
+
+/// Map the refusal code of the Target to the error of the client.
+fn exec_error(code: &str) -> IpcError {
+    match code {
+        ERR_CWD_MISSING => IpcError::simple(ERR_CWD_MISSING, "error-cwd-missing"),
+        ERR_CWD_UNREADABLE => IpcError::simple(ERR_CWD_UNREADABLE, "error-cwd-unreadable"),
+        ERR_SPAWN_FAILED => IpcError::simple(ERR_SPAWN_FAILED, "error-spawn-failed"),
+        other => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), other.to_string());
+            IpcError::with_args("internal_error", "error-internal", args)
+        }
+    }
 }
 
 /// Handle the `grant_allow` command with the card/pick exchange.
