@@ -1143,6 +1143,135 @@ pub enum SessionCmd {
         /// The reply channel for the answer of the gate of the peer.
         reply: tokio::sync::oneshot::Sender<GrantStreamAnswer>,
     },
+    /// Open one stream of a purpose and hand its handle back.
+    ///
+    /// The session task owns the stream. It sends every message of the
+    /// handle as a DATA frame inside the credit, and it routes every
+    /// inbound frame of the stream to the handle. A session that ends
+    /// closes the handle.
+    OpenStream {
+        /// The purpose of the stream. The gate of the peer reads it.
+        purpose: String,
+        /// The reply channel for the handle, or the refusal.
+        reply: tokio::sync::oneshot::Sender<Result<StreamHandle, StreamError>>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Stream handles
+// ---------------------------------------------------------------------------
+
+/// How many messages one handle can hold for its session.
+///
+/// The session task takes one message per turn. A handle that fills the
+/// channel waits, so the work of the owner stops with the credit of the
+/// stream.
+pub const STREAM_OUTBOUND_DEPTH: usize = 8;
+
+/// How many inbound frames one handle can hold unread.
+///
+/// The credit bounds the bytes of the peer. This bound covers a peer
+/// that sends many small frames. A peer over both bounds closes its own
+/// session.
+pub const STREAM_INBOUND_DEPTH: usize = 1024;
+
+/// What the owner of a stream sends to its session task.
+#[derive(Debug)]
+pub enum StreamOut {
+    /// One message body. The session sends it as one DATA frame.
+    Data(Vec<u8>),
+    /// The owner handed this many inbound bytes to its consumer.
+    ///
+    /// The session gives the bytes back to the peer as credit.
+    Consumed(u32),
+    /// The flow ends. The session closes the stream.
+    Close,
+}
+
+/// What the session task reports to the owner of a stream.
+#[derive(Debug)]
+pub enum StreamEvent {
+    /// One message body of the peer.
+    Data(Vec<u8>),
+    /// The peer raised the send credit by this many bytes.
+    Credit(u32),
+    /// The stream is closed. No further event follows.
+    Closed,
+}
+
+/// Why a stream did not open, or why a message did not reach the peer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StreamError {
+    /// The Session ended before the call.
+    #[error("the session ended")]
+    SessionEnded,
+
+    /// The mux of the Session refused the stream.
+    #[error("the session refused the stream: {detail}")]
+    Refused {
+        /// What the mux reported.
+        detail: String,
+    },
+}
+
+/// One open stream of a Session.
+///
+/// The owner reads the inbound messages with [`StreamHandle::recv`] and
+/// writes outbound messages with [`StreamHandle::send`]. The session
+/// task carries every byte inside the credit of the stream. A send that
+/// waits therefore stops the work of the owner, and the process at the
+/// far end blocks on its pipe.
+///
+/// The handle closes its stream when it drops.
+#[derive(Debug)]
+pub struct StreamHandle {
+    /// The stream ID on the Session.
+    pub id: u32,
+    /// The outbound messages of this stream.
+    tx: tokio::sync::mpsc::Sender<StreamOut>,
+    /// The inbound events of this stream.
+    rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+}
+
+impl StreamHandle {
+    /// Send one message body as a DATA frame.
+    ///
+    /// The call waits while the credit of the stream is empty. It
+    /// returns an error when the Session ended.
+    pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
+        self.tx
+            .send(StreamOut::Data(body))
+            .await
+            .map_err(|_| StreamError::SessionEnded)
+    }
+
+    /// Report the inbound bytes that the consumer took.
+    ///
+    /// The session gives the bytes back to the peer as credit, so the
+    /// peer can send again. The owner calls this after the bytes leave
+    /// its own buffer.
+    pub async fn grant_credit(&self, bytes: u32) -> Result<(), StreamError> {
+        self.tx
+            .send(StreamOut::Consumed(bytes))
+            .await
+            .map_err(|_| StreamError::SessionEnded)
+    }
+
+    /// Close the stream.
+    ///
+    /// The session sends CLOSE_STREAM and drops its side. A Session
+    /// that already ended needs no close.
+    pub async fn close(&self) {
+        let _ = self.tx.send(StreamOut::Close).await;
+    }
+
+    /// Take the next inbound event of this stream.
+    ///
+    /// The call returns nothing after the stream closed and every
+    /// earlier event reached the owner.
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.rx.recv().await
+    }
 }
 
 /// What the peer answered on the reverse grant stream.
@@ -2993,6 +3122,70 @@ impl SessionTaskContext {
     }
 }
 
+// ---------------------------------------------------------------------------
+// The open streams of one session task
+// ---------------------------------------------------------------------------
+
+/// The session side of one handed-out stream.
+///
+/// The slot holds the two ends that the handle does not own. It also
+/// holds the one body that waits for credit and the credit that waits
+/// for room in the event channel. Both are bounded, so one slow owner
+/// holds one body and one number.
+#[derive(Debug)]
+struct StreamSlot {
+    /// The outbound messages of the handle.
+    outbound: tokio::sync::mpsc::Receiver<StreamOut>,
+    /// The inbound events of the handle.
+    events: tokio::sync::mpsc::Sender<StreamEvent>,
+    /// The body that waits for the credit of the peer.
+    pending: Option<Vec<u8>>,
+    /// The credit that waits for room in the event channel.
+    pending_credit: u32,
+}
+
+/// The open streams of one session task, keyed by stream ID.
+type OpenStreams = HashMap<u32, StreamSlot>;
+
+/// Wait for the next message of any open stream handle.
+///
+/// The call polls the streams that carry no waiting body. A stream that
+/// waits for credit therefore holds its own messages, and the other
+/// streams keep their turn.
+///
+/// The second value is nothing when the owner dropped its handle. The
+/// caller then closes the stream.
+async fn next_stream_message(open: &mut OpenStreams) -> (u32, Option<StreamOut>) {
+    std::future::poll_fn(|cx| {
+        for (id, slot) in open.iter_mut() {
+            if slot.pending.is_some() {
+                continue;
+            }
+            if let std::task::Poll::Ready(value) = slot.outbound.poll_recv(cx) {
+                return std::task::Poll::Ready((*id, value));
+            }
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
+/// Give every waiting credit to its owner.
+///
+/// The call never waits. A full event channel keeps the number for the
+/// next turn, so a credit flood of the peer grows nothing.
+fn deliver_stream_credit(open: &mut OpenStreams) {
+    for slot in open.values_mut() {
+        if slot.pending_credit == 0 {
+            continue;
+        }
+        let bytes = slot.pending_credit;
+        if slot.events.try_send(StreamEvent::Credit(bytes)).is_ok() {
+            slot.pending_credit = 0;
+        }
+    }
+}
+
 /// What the stream gate needs about one live session.
 ///
 /// The peer is the Device that the handshake authenticated. The gate
@@ -3144,6 +3337,168 @@ where
         return Err(SessionCloseReason::KeyUpdateFailed);
     }
     Ok(())
+}
+
+/// Run one call on the mux of a live session.
+///
+/// The call holds the table lock while it works on the mux. The work is
+/// one build or one counter change, and it never waits. The lock
+/// therefore never covers an await.
+///
+/// The call fails when the session left the table, or when another
+/// session took its place.
+fn with_mux<T>(
+    live: &GatedSession<'_>,
+    work: impl FnOnce(&mut lptr_secure::mux::Mux) -> T,
+) -> Result<T, SessionCloseReason> {
+    let mut table = live
+        .sessions
+        .lock()
+        .map_err(|_| SessionCloseReason::LockPoisoned)?;
+    let session = match table.get_mut(live.peer_id) {
+        Some(session) if Some(session.id()) == live.session_id => session,
+        Some(_) => return Err(SessionCloseReason::SessionReplaced),
+        None => return Err(SessionCloseReason::SessionRemoved),
+    };
+    Ok(work(session.mux_mut()))
+}
+
+/// Write one frame of the session and refresh the traffic keys.
+///
+/// The policy counts the bytes of the wire, so every frame of the
+/// session passes one call.
+async fn write_session_frame<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    frame: &[u8],
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    if key_update.write_frame(stream, frame).await.is_err() {
+        return Err(SessionCloseReason::WriteFailed);
+    }
+    if update_traffic_keys(key_update, stream).await.is_err() {
+        return Err(SessionCloseReason::KeyUpdateFailed);
+    }
+    Ok(())
+}
+
+/// Close one handed-out stream from this end.
+///
+/// The owner reads the close event, the mux drops the stream, and the
+/// peer reads CLOSE_STREAM. The slot leaves the table of open streams,
+/// so the count returns to the stream cap.
+async fn close_handed_stream<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+    stream_id: u32,
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let Some(slot) = open.remove(&stream_id) else {
+        return Ok(());
+    };
+    // The owner reads the close when it has room. A dropped sender
+    // ends its stream in every case.
+    let _ = slot.events.try_send(StreamEvent::Closed);
+    drop(slot);
+    let frame = with_mux(live, |mux| {
+        let frame = mux.build_close_stream(stream_id);
+        mux.close_stream(stream_id);
+        frame
+    })?
+    .map_err(|_| SessionCloseReason::ProtocolViolation)?;
+    write_session_frame(stream, key_update, &frame).await
+}
+
+/// Send the message bodies that wait for the credit of the peer.
+///
+/// One stream holds at most one waiting body. The call runs at the top
+/// of each turn of the session loop, so a CREDIT of the peer moves the
+/// body on the next turn.
+async fn flush_stream_bodies<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let waiting: Vec<u32> = open
+        .iter()
+        .filter(|(_, slot)| slot.pending.is_some())
+        .map(|(id, _)| *id)
+        .collect();
+    for stream_id in waiting {
+        let Some(body) = open
+            .get_mut(&stream_id)
+            .and_then(|slot| slot.pending.take())
+        else {
+            continue;
+        };
+        match send_stream_body(stream, key_update, live, open, stream_id, body).await? {
+            SendOutcome::Sent => {}
+            SendOutcome::Waiting => {}
+            SendOutcome::Closed => {
+                close_handed_stream(stream, key_update, live, open, stream_id).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What one body of a stream handle reached.
+enum SendOutcome {
+    /// The frame left this end.
+    Sent,
+    /// The body waits for the credit of the peer.
+    Waiting,
+    /// The body does not fit the protocol. The stream ends.
+    Closed,
+}
+
+/// Send one message body of a stream handle as a DATA frame.
+///
+/// A body over the credit of the stream goes back to the slot and waits
+/// there. A body that no frame can carry ends the stream: the session
+/// stays open, and the owner reads the close.
+async fn send_stream_body<S>(
+    stream: &mut S,
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    live: &GatedSession<'_>,
+    open: &mut OpenStreams,
+    stream_id: u32,
+    body: Vec<u8>,
+) -> Result<SendOutcome, SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    let built = with_mux(live, |mux| mux.build_data_frame(stream_id, &body))?;
+    match built {
+        Ok(frame) => {
+            write_session_frame(stream, key_update, &frame).await?;
+            Ok(SendOutcome::Sent)
+        }
+        Err(lptr_secure::SecureError::NoSendCredit { .. }) => {
+            if let Some(slot) = open.get_mut(&stream_id) {
+                slot.pending = Some(body);
+            }
+            Ok(SendOutcome::Waiting)
+        }
+        Err(error) => {
+            tracing::warn!(
+                peer = %live.peer_id.short(),
+                stream = stream_id,
+                "the stream carries a body that no frame holds: {error}"
+            );
+            Ok(SendOutcome::Closed)
+        }
+    }
 }
 
 /// Log one refusal of the stream gate.
@@ -3322,6 +3677,9 @@ where
     // The next wire token of this session. Each probe takes its own
     // token, so a second request never replaces the waiter of the first.
     let mut next_token: u64 = 1;
+    // The streams that this end handed to an owner. The mux cap bounds
+    // the table, and every exit path of a stream removes its entry.
+    let mut open_streams: OpenStreams = HashMap::new();
 
     // Admission captures the signal before publishing the session. This closes the race
     // where immediate replacement removes the table entry before the task can subscribe.
@@ -3364,6 +3722,28 @@ where
                     let key_update_at = key_update
                         .time_deadline()
                         .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
+                    // The streams of this session start each turn: a body
+                    // that waited for credit goes out, and a credit that
+                    // waited for room reaches its owner.
+                    {
+                        let live = GatedSession {
+                            sessions: sessions.as_ref(),
+                            peer_id: &peer_id,
+                            session_id,
+                            gate: gate.as_ref(),
+                        };
+                        if let Err(reason) = flush_stream_bodies(
+                            &mut stream,
+                            &mut key_update,
+                            &live,
+                            &mut open_streams,
+                        )
+                        .await
+                        {
+                            break reason;
+                        }
+                        deliver_stream_credit(&mut open_streams);
+                    }
                     tokio::select! {
                         read_result = reader.read_frame(&mut stream) => {
                             let frame = match read_result {
@@ -3507,10 +3887,78 @@ where
                                         let _ = reply.send(GrantStreamAnswer::NoAnswer);
                                     }
                                 }
+                                Ok(Some(lptr_secure::mux::MuxEvent::Data { stream_id, data }))
+                                    if open_streams.contains_key(&stream_id) =>
+                                {
+                                    // The body goes to the owner of the
+                                    // stream. The credit bounds the bytes
+                                    // that wait here, and the channel
+                                    // depth bounds the frames.
+                                    let Some(slot) = open_streams.get_mut(&stream_id) else {
+                                        break SessionCloseReason::ProtocolViolation;
+                                    };
+                                    match slot.events.try_send(StreamEvent::Data(data)) {
+                                        Ok(()) => {}
+                                        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                                            // The peer sent more frames
+                                            // than the bound of the
+                                            // stream. The session closes.
+                                            tracing::debug!(
+                                                peer = %peer_id.short(),
+                                                stream = stream_id,
+                                                "the stream holds too many unread frames"
+                                            );
+                                            break SessionCloseReason::ProtocolViolation;
+                                        }
+                                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                                            // The owner dropped its
+                                            // handle. The stream ends.
+                                            let live = GatedSession {
+                                                sessions: sessions.as_ref(),
+                                                peer_id: &peer_id,
+                                                session_id,
+                                                gate: gate.as_ref(),
+                                            };
+                                            if let Err(reason) = close_handed_stream(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &live,
+                                                &mut open_streams,
+                                                stream_id,
+                                            )
+                                            .await
+                                            {
+                                                break reason;
+                                            }
+                                        }
+                                    }
+                                }
+                                Ok(Some(lptr_secure::mux::MuxEvent::StreamClosed { stream_id }))
+                                    if open_streams.contains_key(&stream_id) =>
+                                {
+                                    // The peer closed the stream. The
+                                    // slot leaves, and the owner reads
+                                    // the close.
+                                    if let Some(slot) = open_streams.remove(&stream_id) {
+                                        let _ = slot.events.try_send(StreamEvent::Closed);
+                                    }
+                                }
+                                Ok(Some(lptr_secure::mux::MuxEvent::Credit {
+                                    stream_id,
+                                    bytes,
+                                })) => {
+                                    // The mux already raised the counter.
+                                    // The owner reads the number, and the
+                                    // waiting body goes out on the next
+                                    // turn.
+                                    if let Some(slot) = open_streams.get_mut(&stream_id) {
+                                        slot.pending_credit =
+                                            slot.pending_credit.saturating_add(bytes);
+                                    }
+                                }
                                 Ok(Some(_)) => {
-                                    // The other events (Data and
-                                    // StreamClosed) carry no work of this
-                                    // feature. Ignore them.
+                                    // The other events carry no work of
+                                    // this session. Ignore them.
                                 }
                                 Ok(None) => {} // No event from this frame.
                                 Err(_) => break SessionCloseReason::ProtocolViolation,
@@ -3628,7 +4076,163 @@ where
                                         break SessionCloseReason::KeyUpdateFailed;
                                     }
                                 }
+                                Some(SessionCmd::OpenStream { purpose, reply }) => {
+                                    let live = GatedSession {
+                                        sessions: sessions.as_ref(),
+                                        peer_id: &peer_id,
+                                        session_id,
+                                        gate: gate.as_ref(),
+                                    };
+                                    let opened = match with_mux(&live, |mux| {
+                                        mux.open_stream(&purpose).and_then(|stream_id| {
+                                            mux.build_open_stream(stream_id, &purpose)
+                                                .map(|frame| (stream_id, frame))
+                                        })
+                                    }) {
+                                        Ok(opened) => opened,
+                                        Err(reason) => {
+                                            let _ = reply.send(Err(StreamError::SessionEnded));
+                                            break reason;
+                                        }
+                                    };
+                                    // A mux that refuses the stream leaves
+                                    // the session open. The caller reads
+                                    // the refusal.
+                                    let (stream_id, frame) = match opened {
+                                        Ok(opened) => opened,
+                                        Err(error) => {
+                                            let _ = reply.send(Err(StreamError::Refused {
+                                                detail: error.to_string(),
+                                            }));
+                                            continue;
+                                        }
+                                    };
+                                    if let Err(reason) =
+                                        write_session_frame(&mut stream, &mut key_update, &frame)
+                                            .await
+                                    {
+                                        let _ = reply.send(Err(StreamError::SessionEnded));
+                                        break reason;
+                                    }
+                                    let (out_tx, out_rx) =
+                                        tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
+                                    let (event_tx, event_rx) =
+                                        tokio::sync::mpsc::channel(STREAM_INBOUND_DEPTH);
+                                    open_streams.insert(
+                                        stream_id,
+                                        StreamSlot {
+                                            outbound: out_rx,
+                                            events: event_tx,
+                                            pending: None,
+                                            pending_credit: 0,
+                                        },
+                                    );
+                                    let handle = StreamHandle {
+                                        id: stream_id,
+                                        tx: out_tx,
+                                        rx: event_rx,
+                                    };
+                                    if reply.send(Ok(handle)).is_err() {
+                                        // The caller left. The stream
+                                        // closes at once.
+                                        let live = GatedSession {
+                                            sessions: sessions.as_ref(),
+                                            peer_id: &peer_id,
+                                            session_id,
+                                            gate: gate.as_ref(),
+                                        };
+                                        if let Err(reason) = close_handed_stream(
+                                            &mut stream,
+                                            &mut key_update,
+                                            &live,
+                                            &mut open_streams,
+                                            stream_id,
+                                        )
+                                        .await
+                                        {
+                                            break reason;
+                                        }
+                                    }
+                                }
                                 None => break SessionCloseReason::CommandChannelClosed,
+                            }
+                        }
+                        (stream_id, message) = next_stream_message(&mut open_streams) => {
+                            let live = GatedSession {
+                                sessions: sessions.as_ref(),
+                                peer_id: &peer_id,
+                                session_id,
+                                gate: gate.as_ref(),
+                            };
+                            match message {
+                                Some(StreamOut::Data(body)) => {
+                                    let outcome = send_stream_body(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        &mut open_streams,
+                                        stream_id,
+                                        body,
+                                    )
+                                    .await;
+                                    match outcome {
+                                        Ok(SendOutcome::Sent | SendOutcome::Waiting) => {}
+                                        Ok(SendOutcome::Closed) => {
+                                            if let Err(reason) = close_handed_stream(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &live,
+                                                &mut open_streams,
+                                                stream_id,
+                                            )
+                                            .await
+                                            {
+                                                break reason;
+                                            }
+                                        }
+                                        Err(reason) => break reason,
+                                    }
+                                }
+                                Some(StreamOut::Consumed(bytes)) => {
+                                    // The owner handed the bytes on. The
+                                    // peer may send that many again.
+                                    let built = match with_mux(&live, |mux| {
+                                        mux.build_credit(stream_id, bytes)
+                                    }) {
+                                        Ok(built) => built,
+                                        Err(reason) => break reason,
+                                    };
+                                    match built {
+                                        Ok(Some(frame)) => {
+                                            if let Err(reason) = write_session_frame(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &frame,
+                                            )
+                                            .await
+                                            {
+                                                break reason;
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(_) => break SessionCloseReason::ProtocolViolation,
+                                    }
+                                }
+                                Some(StreamOut::Close) | None => {
+                                    // The owner closed the stream, or it
+                                    // dropped its handle.
+                                    if let Err(reason) = close_handed_stream(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        &mut open_streams,
+                                        stream_id,
+                                    )
+                                    .await
+                                    {
+                                        break reason;
+                                    }
+                                }
                             }
                         }
                     }
@@ -3705,6 +4309,10 @@ where
             SessionCmd::OpenGrantStream { reply } => {
                 // The Session is gone, so the peer reads no request.
                 let _ = reply.send(GrantStreamAnswer::SessionEnded);
+            }
+            SessionCmd::OpenStream { reply, .. } => {
+                // The Session is gone, so no stream can open.
+                let _ = reply.send(Err(StreamError::SessionEnded));
             }
         }
     }
