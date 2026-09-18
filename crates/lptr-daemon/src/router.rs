@@ -2429,9 +2429,9 @@ mod tests {
     /// link time. Each row holds the name, the link time, and the online
     /// state.
     ///
-    /// Falsification: read the grant marker in `controlled_points`. The
-    /// run then fails on "the list must hold the two links in the order
-    /// of the link time".
+    /// Falsification: read the grant marker in `controlled_points` of
+    /// `crates/lptr-daemon/src/router.rs`. The run then fails on "the
+    /// list must hold the two links in the order of the link time".
     #[tokio::test]
     async fn control_list_reads_the_links_only() {
         let (daemon, _tmp) = test_daemon();
