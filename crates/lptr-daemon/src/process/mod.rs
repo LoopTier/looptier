@@ -9,8 +9,10 @@
 //! the Service.
 
 pub mod registry;
+pub mod terminal;
 
 pub use registry::{
     EndSignal, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry, ProcessError,
     ProcessKind, ProcessRegistry, ProcessState,
 };
+pub use terminal::TerminalService;

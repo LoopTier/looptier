@@ -3208,6 +3208,7 @@ dependencies = [
  "lptr-proto",
  "serde",
  "serde_bytes",
+ "tempfile",
  "thiserror 2.0.20",
  "tokio",
 ]
@@ -3221,6 +3222,7 @@ dependencies = [
  "data-encoding",
  "getrandom 0.4.3",
  "libc",
+ "lptr-cap-terminal",
  "lptr-daemon",
  "lptr-identity",
  "lptr-ipc",

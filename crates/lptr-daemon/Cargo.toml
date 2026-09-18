@@ -20,6 +20,9 @@ workspace = true
 
 [dependencies]
 ciborium = "0.2.2"
+# The terminal capability: the exec messages, the spawn, and the end of
+# a process group.
+lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
 lptr-secure = { path = "../lptr-secure" }

@@ -452,9 +452,9 @@ async fn terminal_stream_without_grant_gets_no_grant() {
 
 /// A granted Point passes the grant check of the gate.
 ///
-/// With an empty registry the answer names the missing provider. With
-/// the terminal provider registered the answer admits the stream and
-/// the Target keeps it open.
+/// A capability without a provider answers the provider refusal. The
+/// terminal capability has its provider from the start of the Service,
+/// so its stream passes the gate and the Target keeps it open.
 ///
 /// Falsification: refuse every stream with `no_grant`. The second
 /// answer then holds no admission and the test goes RED.
@@ -463,12 +463,12 @@ async fn granted_terminal_stream_passes_grant_check() {
     let fixture = Fixture::start(Relation::Grant);
 
     let mut controller = fixture.linked_controller().await;
-    let stream_id = controller.open("terminal").await;
+    let stream_id = controller.open("screen").await;
     let answer = controller.answer(stream_id).await;
     assert_eq!(
         answer.code().as_deref(),
         Some(lptr_ipc::ERR_NO_PROVIDER),
-        "an empty registry answers the provider refusal: {answer:?}"
+        "a capability without a provider answers its refusal: {answer:?}"
     );
     assert!(answer.closed, "the Target must close the refused stream");
     assert_eq!(
@@ -476,13 +476,6 @@ async fn granted_terminal_stream_passes_grant_check() {
         0,
         "a refused stream starts no work"
     );
-
-    fixture
-        .daemon
-        .providers()
-        .lock()
-        .expect("the registry lock must hold")
-        .register(Arc::new(StubProvider(Capability::Terminal)));
 
     let stream_id = controller.open("terminal").await;
     let answer = controller.answer(stream_id).await;
@@ -504,9 +497,9 @@ async fn granted_terminal_stream_passes_grant_check() {
 
 /// Every capability without a provider names that capability.
 ///
-/// The peer holds a grant, and the registry is empty. Each of the six
-/// purposes gets the provider refusal, and the line of the CLI names
-/// that capability.
+/// The peer holds a grant. The Service serves the terminal capability
+/// alone, so every other purpose gets the provider refusal, and the
+/// line of the CLI names that capability.
 ///
 /// Falsification: answer every purpose with the terminal capability.
 /// The name of the refusal then stays `terminal` and the test goes RED.
@@ -516,6 +509,11 @@ async fn terminal_stream_with_grant_gets_no_provider() {
     let mut controller = fixture.linked_controller().await;
 
     for purpose in CAPABILITY_PURPOSES {
+        if purpose == Capability::Terminal.as_wire() {
+            // The Service serves this capability. Its own case covers
+            // the admission of that stream.
+            continue;
+        }
         let stream_id = controller.open(purpose).await;
         let answer = controller.answer(stream_id).await;
         assert_eq!(
@@ -577,7 +575,7 @@ async fn unknown_purpose_closes_stream() {
     );
 
     // The session stays open: the next stream gets its answer.
-    let stream_id = controller.open("terminal").await;
+    let stream_id = controller.open("screen").await;
     let answer = controller.answer(stream_id).await;
     assert_eq!(
         answer.code().as_deref(),
@@ -925,7 +923,7 @@ async fn authorize_under_one_millisecond() {
         let start = std::time::Instant::now();
         let answer = daemon.authorize(&peer.device_id(), Capability::Terminal);
         samples.push(start.elapsed());
-        assert!(answer.is_err(), "this feature registers no provider");
+        assert!(answer.is_ok(), "the peer holds a grant on this Service");
     }
     samples.sort_unstable();
     let p99 = samples[calls * 99 / 100];
@@ -2663,8 +2661,8 @@ async fn a_linked_peer_fills_no_admission_queue() {
     }
 
     // The open Session still serves the peer. The Target holds no
-    // provider, so the answer names the missing provider.
-    let stream_id = controller.open("terminal").await;
+    // provider for the screen, so the answer names that provider.
+    let stream_id = controller.open("screen").await;
     let answer = controller.answer(stream_id).await;
     assert_eq!(
         answer.code().as_deref(),

@@ -12,7 +12,7 @@ pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
-pub use process::{ProcessEntry, ProcessKind, ProcessRegistry, ProcessState};
+pub use process::{ProcessEntry, ProcessKind, ProcessRegistry, ProcessState, TerminalService};
 pub use session_lifecycle::{AdmissionError, SessionRequest};
 
 use lptr_identity::keystore::{
@@ -548,6 +548,11 @@ pub struct Daemon {
     providers: Arc<Mutex<ProviderRegistry>>,
     /// The processes that the Service runs for its peers.
     processes: Arc<ProcessRegistry>,
+    /// The terminal capability of the Service.
+    ///
+    /// The provider registry holds it under the terminal capability.
+    /// The session task gives every admitted terminal stream to it.
+    terminal: Arc<TerminalService>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
     /// The lock of one route record.
@@ -993,6 +998,8 @@ pub struct StreamGate {
     trust_store: Arc<Mutex<TrustStore>>,
     /// The providers of the Service.
     providers: Arc<Mutex<ProviderRegistry>>,
+    /// The terminal capability of the Service.
+    terminal: Arc<TerminalService>,
 }
 
 impl StreamGate {
@@ -1000,10 +1007,27 @@ impl StreamGate {
     pub fn new(
         trust_store: Arc<Mutex<TrustStore>>,
         providers: Arc<Mutex<ProviderRegistry>>,
+        terminal: Arc<TerminalService>,
     ) -> Self {
         Self {
             trust_store,
             providers,
+            terminal,
+        }
+    }
+
+    /// Give one admitted stream to the provider of its capability.
+    ///
+    /// The gate admits a stream only when a provider serves it. A
+    /// capability without a handler here closes its stream, and the
+    /// Session stays open.
+    fn serve(&self, capability: Capability, handle: StreamHandle, peer: &DeviceId) -> bool {
+        match capability {
+            Capability::Terminal => {
+                self.terminal.serve(handle, peer.clone());
+                true
+            }
+            _ => false,
         }
     }
 
@@ -1450,6 +1474,22 @@ impl Daemon {
 
         let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
 
+        // The Service serves the terminal capability from its start.
+        // The registry of the providers holds it, so the stream gate
+        // admits a terminal stream of a peer that holds a grant.
+        let processes = Arc::new(ProcessRegistry::new());
+        let terminal = Arc::new(TerminalService::new(Arc::clone(&processes)));
+        let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
+        match providers.lock() {
+            Ok(mut registry) => registry.register(Arc::clone(&terminal) as Arc<dyn Provider>),
+            Err(_) => {
+                return Err(DaemonError::Io {
+                    context: "register the terminal provider".to_string(),
+                    source: std::io::Error::other("the provider registry lock is poisoned"),
+                });
+            }
+        }
+
         Ok(Self {
             identity,
             trust_store,
@@ -1479,8 +1519,9 @@ impl Daemon {
             dial_walk_deadline_ms: std::sync::atomic::AtomicU64::new(
                 DIAL_WALK_DEADLINE.as_millis() as u64,
             ),
-            providers: Arc::new(Mutex::new(ProviderRegistry::new())),
-            processes: Arc::new(ProcessRegistry::new()),
+            providers,
+            processes,
+            terminal,
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-util"))]
@@ -1572,7 +1613,16 @@ impl Daemon {
     /// Every admitted linked Session carries one gate. The gate reads
     /// the trust store and the provider registry of this Service.
     pub fn stream_gate(&self) -> StreamGate {
-        StreamGate::new(Arc::clone(&self.trust_store), Arc::clone(&self.providers))
+        StreamGate::new(
+            Arc::clone(&self.trust_store),
+            Arc::clone(&self.providers),
+            Arc::clone(&self.terminal),
+        )
+    }
+
+    /// Return the terminal capability of this Service.
+    pub fn terminal(&self) -> &Arc<TerminalService> {
+        &self.terminal
     }
 
     /// Return the shared process registry.
@@ -3295,15 +3345,16 @@ struct GatedSession<'a> {
 /// the table closes the stream without an answer, and the session
 /// stays open.
 ///
-/// The return value is the reason that ends the session, or `Ok(())`
-/// when the session continues.
+/// The return value names the capability of an admitted stream. The
+/// caller then gives that stream to its provider. An error is the
+/// reason that ends the session.
 async fn answer_stream_open<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
     live: &GatedSession<'_>,
     stream_id: u32,
     purpose: &str,
-) -> Result<(), SessionCloseReason>
+) -> Result<Option<Capability>, SessionCloseReason>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
@@ -3416,7 +3467,10 @@ where
     if update_traffic_keys(key_update, stream).await.is_err() {
         return Err(SessionCloseReason::KeyUpdateFailed);
     }
-    Ok(())
+    Ok(match answer {
+        GateAnswer::Admit => Capability::from_wire(purpose),
+        _ => None,
+    })
 }
 
 /// Run one call on the mux of a live session.
@@ -3991,8 +4045,34 @@ where
                                         &purpose,
                                     )
                                     .await;
-                                    if let Err(reason) = gated {
-                                        break reason;
+                                    let admitted = match gated {
+                                        Ok(admitted) => admitted,
+                                        Err(reason) => break reason,
+                                    };
+                                    // The provider of the capability
+                                    // owns the stream from here. A
+                                    // capability without a handler
+                                    // closes its stream.
+                                    if let Some(capability) = admitted {
+                                        let handle =
+                                            hand_out_stream(&mut open_streams, stream_id);
+                                        let served = gate
+                                            .as_ref()
+                                            .is_some_and(|gate| {
+                                                gate.serve(capability, handle, &peer_id)
+                                            });
+                                        if !served
+                                            && let Err(reason) = close_handed_stream(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &live,
+                                                &mut open_streams,
+                                                stream_id,
+                                            )
+                                            .await
+                                        {
+                                            break reason;
+                                        }
                                     }
                                 }
                                 Ok(Some(lptr_secure::mux::MuxEvent::Data { stream_id, data }))
@@ -4994,12 +5074,14 @@ mod tests {
 
     /// The check reads the grant first and the provider second.
     ///
-    /// A peer without a grant gets `NoGrant`, even with an empty
-    /// registry. A peer with a grant gets `NoProvider`, and the error
-    /// names the capability. This feature registers no provider.
+    /// A peer without a grant gets `NoGrant`, even for the capability
+    /// that this Service serves. A peer with a grant passes the check
+    /// for the terminal capability, and it meets the provider refusal
+    /// for a capability that no provider serves. The error names that
+    /// capability.
     ///
     /// Falsification: read the provider before the grant in `authorize`.
-    /// The first assertion then reads `NoProvider` and goes RED.
+    /// The first assertion then reads a passed check and goes RED.
     #[test]
     fn authorize_checks_the_grant_before_the_provider() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5008,14 +5090,15 @@ mod tests {
         let peer_pk = lptr_identity::SpkiDer::from(vec![7u8; 91]);
         let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
 
-        assert!(
-            daemon.providers().lock().expect("registry lock").is_empty(),
-            "this feature registers no provider"
-        );
         assert_eq!(
             daemon.authorize(&peer_id, Capability::Terminal),
             Err(AuthzError::NoGrant),
             "a peer without a grant gets the grant refusal"
+        );
+        assert_eq!(
+            daemon.authorize(&peer_id, Capability::Screen),
+            Err(AuthzError::NoGrant),
+            "the grant check comes before the provider check"
         );
 
         {
@@ -5027,12 +5110,17 @@ mod tests {
 
         assert_eq!(
             daemon.authorize(&peer_id, Capability::Terminal),
-            Err(AuthzError::NoProvider(Capability::Terminal)),
-            "a granted peer meets the empty registry"
+            Ok(()),
+            "the Service serves the terminal capability from its start"
         );
-        let message = AuthzError::NoProvider(Capability::Terminal).to_string();
+        assert_eq!(
+            daemon.authorize(&peer_id, Capability::Screen),
+            Err(AuthzError::NoProvider(Capability::Screen)),
+            "a capability without a provider names itself"
+        );
+        let message = AuthzError::NoProvider(Capability::Screen).to_string();
         assert!(
-            message.contains("terminal"),
+            message.contains("screen"),
             "the refusal must name the capability: {message}"
         );
         assert_eq!(
@@ -5044,6 +5132,51 @@ mod tests {
             AuthzError::NoProvider(Capability::Terminal).code(),
             lptr_ipc::ERR_NO_PROVIDER,
             "the provider refusal carries the stable code"
+        );
+    }
+
+    /// The Service registers the terminal provider at its start.
+    ///
+    /// Every Service serves the terminal capability. A peer with a
+    /// grant therefore never meets the provider refusal for that
+    /// capability.
+    ///
+    /// Falsification: drop the `register` call of the terminal
+    /// capability in `Daemon::with_identity`. The registry then holds
+    /// no provider and every assertion goes RED.
+    #[test]
+    fn terminal_provider_registered_at_start() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+
+        {
+            let registry = daemon.providers().lock().expect("registry lock");
+            assert!(
+                registry.has(Capability::Terminal),
+                "the Service must serve the terminal capability"
+            );
+            assert_eq!(
+                registry
+                    .get(Capability::Terminal)
+                    .map(|provider| provider.capability()),
+                Some(Capability::Terminal),
+                "the provider serves the capability that it names"
+            );
+            assert_eq!(registry.len(), 1, "this feature registers one provider");
+        }
+
+        let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
+        let peer_id = DeviceId::from_spki(peer_pk.as_bytes());
+        {
+            let mut store = daemon.trust_store().lock().expect("trust store lock");
+            store
+                .add_grant(&peer_id, &peer_pk, "granted", 100)
+                .expect("the grant must save");
+        }
+        assert_eq!(
+            daemon.authorize(&peer_id, Capability::Terminal),
+            Ok(()),
+            "a granted peer never meets the provider refusal"
         );
     }
 

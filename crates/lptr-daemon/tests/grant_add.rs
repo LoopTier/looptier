@@ -393,19 +393,27 @@ async fn first_contact_writes_peer_then_target() {
 
     // A stream of the new Controller passes the grant check of the
     // dialer. The gate runs this check for every capability purpose.
-    // The dialer serves no terminal, so the answer names the missing
-    // provider and never the missing grant.
+    // The dialer serves the terminal capability, so that purpose
+    // passes the whole check. A purpose without a provider names the
+    // missing provider and never the missing grant.
+    assert_eq!(
+        dialer
+            .daemon
+            .authorize(&peer.device_id(), Capability::Terminal),
+        Ok(()),
+        "the terminal stream of the Controller must pass the check"
+    );
     match dialer
         .daemon
-        .authorize(&peer.device_id(), Capability::Terminal)
+        .authorize(&peer.device_id(), Capability::Screen)
     {
         Err(AuthzError::NoProvider(capability)) => assert_eq!(
             capability,
-            Capability::Terminal,
+            Capability::Screen,
             "the answer must name the asked capability"
         ),
         other => {
-            panic!("the terminal stream of the Controller must pass the grant check: {other:?}")
+            panic!("the screen stream of the Controller must pass the grant check: {other:?}")
         }
     }
 }
