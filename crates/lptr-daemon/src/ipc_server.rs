@@ -2463,4 +2463,57 @@ mod tests {
             "the outcome must report cancelled_by_requester"
         );
     }
+
+    /// The Session lookup of an overlay address stays inside one profile.
+    ///
+    /// Two profiles hold an open Session to the same address string.
+    /// Each Session names a different Point. The lookup of a profile
+    /// therefore answers the Point of that profile alone. The overlay
+    /// list and the overlay link ceremony both read this answer.
+    ///
+    /// Falsification: drop the profile clause from the Session filter
+    /// of `resolve_overlay_device` in
+    /// `crates/lptr-daemon/src/ipc_server.rs`. One Session then
+    /// answers both profiles. The run fails on "the lookup of the
+    /// second profile answers its own Point", or on the first one.
+    #[test]
+    fn overlay_session_lookup_keeps_the_profile() {
+        const ADDRESS: &str = "198.51.100.30";
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+
+        let first = lptr_identity::DeviceId::from_spki(&[0x31; 32]);
+        let second = lptr_identity::DeviceId::from_spki(&[0x32; 32]);
+        {
+            let mut table = daemon.sessions().lock().expect("the table must lock");
+            for (peer, profile) in [(&first, "profile-a"), (&second, "profile-b")] {
+                let mut session = lptr_secure::session::Session::new(
+                    peer.clone(),
+                    lptr_secure::SessionMode::Linked,
+                    true,
+                );
+                session.set_connected_via(
+                    profile.to_string(),
+                    ADDRESS.to_string(),
+                    lptr_transport::DEFAULT_PORT,
+                );
+                assert!(
+                    table.insert(session).is_none(),
+                    "each peer takes its own slot"
+                );
+            }
+        }
+
+        assert_eq!(
+            resolve_overlay_device(&daemon, "profile-a", ADDRESS),
+            Some(first),
+            "the lookup of the first profile answers its own Point"
+        );
+        assert_eq!(
+            resolve_overlay_device(&daemon, "profile-b", ADDRESS),
+            Some(second),
+            "the lookup of the second profile answers its own Point"
+        );
+    }
 }
