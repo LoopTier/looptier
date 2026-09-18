@@ -510,14 +510,19 @@ impl LinkManager {
         }
     }
 
-    /// Allow an inbound request: start the verification step.
+    /// Allow an inbound request of the control kind: start the
+    /// verification step.
     ///
     /// Returns the verification cards (3 triples) and the true index. The
     /// IPC reply carries the cards with NO true-card marker.
     ///
-    /// The step is the same for both kinds of flow. The person at this
-    /// end picks the card of the dialer. The kind then selects the
-    /// marker that [`LinkManager::complete_link`] writes.
+    /// The dialer of a control flow asks for control, so this end
+    /// writes the grant. The end that writes the grant validates the
+    /// pick, so the person at this end picks the card of the dialer.
+    ///
+    /// A request of the grant kind takes
+    /// [`LinkManager::allow_grant_offer`] instead. This call refuses
+    /// it, because the person at this end takes no pick in that flow.
     #[allow(clippy::type_complexity)]
     pub fn allow(
         &mut self,
@@ -532,6 +537,13 @@ impl LinkManager {
     > {
         let window = self.verification_window;
         let req = self.find_inbound_mut(request_id)?;
+        if req.kind != LinkKind::Control {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Control.to_string(),
+            });
+        }
         if req.state != RequestState::Pending {
             return Err(crate::TrustError::WrongState {
                 id: request_id.to_string(),
@@ -558,14 +570,29 @@ impl LinkManager {
         Ok((triple, cards, true_index))
     }
 
-    /// Start the verification on the requester side (after receiving
-    /// verify_start from the target).
-    pub fn start_verification(
+    /// Allow an inbound offer of the grant kind: show the symbols.
+    ///
+    /// The dialer of a grant flow offers control of itself, so the
+    /// dialer writes the grant. The end that writes the grant validates
+    /// the pick. This end therefore shows the three symbols and takes
+    /// no pick. The person at the dialer reads them from the screen of
+    /// this Point.
+    ///
+    /// The call starts the verification window of this end. It builds
+    /// no cards, so the true card never exists here.
+    pub fn allow_grant_offer(
         &mut self,
         request_id: &str,
     ) -> Result<[u8; verify::TRIPLE_LEN], crate::TrustError> {
         let window = self.verification_window;
-        let req = self.find_outbound_mut(request_id)?;
+        let req = self.find_inbound_mut(request_id)?;
+        if req.kind != LinkKind::Grant {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Grant.to_string(),
+            });
+        }
         if req.state != RequestState::Pending {
             return Err(crate::TrustError::WrongState {
                 id: request_id.to_string(),
@@ -590,7 +617,113 @@ impl LinkManager {
         Ok(triple)
     }
 
-    /// Validate the target's pick.
+    /// Start the verification on the requester side (after receiving
+    /// verify_start from the target).
+    ///
+    /// The person at this end reads the three symbols, and the person
+    /// at the target picks the card. A dialer of the grant kind takes
+    /// [`LinkManager::start_grant_verification`] instead, because the
+    /// pick runs at this end there.
+    pub fn start_verification(
+        &mut self,
+        request_id: &str,
+    ) -> Result<[u8; verify::TRIPLE_LEN], crate::TrustError> {
+        let window = self.verification_window;
+        let req = self.find_outbound_mut(request_id)?;
+        if req.kind != LinkKind::Control {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Control.to_string(),
+            });
+        }
+        if req.state != RequestState::Pending {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.state.to_string(),
+                expected: "pending".to_string(),
+            });
+        }
+
+        let material = req
+            .handshake
+            .as_ref()
+            .and_then(|outcome| outcome.sas_material())
+            .ok_or_else(|| crate::TrustError::RequestNotFound {
+                id: request_id.to_string(),
+            })?;
+
+        let triple = verify::triple_from_material(material);
+        req.state = RequestState::Verifying;
+        req.deadline = Instant::now() + window;
+        req.triple = Some(triple);
+
+        Ok(triple)
+    }
+
+    /// Start the verification of an outbound grant offer.
+    ///
+    /// The dialer of a grant flow writes the grant, so it validates the
+    /// pick. The call builds the cards of this end and keeps the true
+    /// index on the request. The reply to the client carries the cards
+    /// with NO true-card marker.
+    ///
+    /// A dialer of the control kind takes
+    /// [`LinkManager::start_verification`] instead.
+    #[allow(clippy::type_complexity)]
+    pub fn start_grant_verification(
+        &mut self,
+        request_id: &str,
+    ) -> Result<
+        (
+            [u8; verify::TRIPLE_LEN],
+            [[u8; verify::TRIPLE_LEN]; verify::CARD_COUNT],
+            usize,
+        ),
+        crate::TrustError,
+    > {
+        let window = self.verification_window;
+        let req = self.find_outbound_mut(request_id)?;
+        if req.kind != LinkKind::Grant {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: LinkKind::Grant.to_string(),
+            });
+        }
+        if req.state != RequestState::Pending {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.state.to_string(),
+                expected: "pending".to_string(),
+            });
+        }
+
+        let material = req
+            .handshake
+            .as_ref()
+            .and_then(|outcome| outcome.sas_material())
+            .ok_or_else(|| crate::TrustError::RequestNotFound {
+                id: request_id.to_string(),
+            })?;
+
+        let triple = verify::triple_from_material(material);
+        let (cards, true_index) = verify::build_cards(triple);
+
+        req.state = RequestState::Verifying;
+        req.deadline = Instant::now() + window;
+        req.triple = Some(triple);
+        req.cards = Some((cards, true_index));
+
+        Ok((triple, cards, true_index))
+    }
+
+    /// Validate the pick of the person at this end.
+    ///
+    /// `direction` names the request of this end. Only the end that
+    /// writes the grant validates a pick: the responder of a control
+    /// flow, and the dialer of a grant flow. The call refuses the other
+    /// end, so a peer can never move the check away from the grant.
     ///
     /// Returns `Ok(true)` on a correct pick. A wrong pick records the
     /// failure, transitions the request to [`RequestState::Failed`], and
@@ -600,8 +733,19 @@ impl LinkManager {
         &mut self,
         request_id: &str,
         pick: usize,
+        direction: Direction,
     ) -> Result<bool, crate::TrustError> {
-        let req = self.find_inbound_mut(request_id)?;
+        let req = match direction {
+            Direction::Inbound => self.find_inbound_mut(request_id)?,
+            Direction::Outbound => self.find_outbound_mut(request_id)?,
+        };
+        if !grants_control(direction, req.kind) {
+            return Err(crate::TrustError::WrongState {
+                id: request_id.to_string(),
+                state: req.kind.to_string(),
+                expected: "the end that writes the grant".to_string(),
+            });
+        }
         if req.state != RequestState::Verifying {
             return Err(crate::TrustError::WrongState {
                 id: request_id.to_string(),
@@ -630,7 +774,10 @@ impl LinkManager {
                 })?;
             let _ = fc.record_failure();
             drop(fc);
-            let finished = self.inbound.take();
+            let finished = match direction {
+                Direction::Inbound => self.inbound.take(),
+                Direction::Outbound => self.outbound.take(),
+            };
             self.archive(finished);
             Ok(false)
         }
@@ -732,6 +879,10 @@ impl LinkManager {
     }
 
     /// Record a verification failure (wrong pick or timeout).
+    ///
+    /// The counter rises at the end that validates the pick: the
+    /// responder of a control flow, and the dialer of a grant flow. The
+    /// cooldown then protects the end that a wrong pick attacks.
     pub fn record_failure(
         &mut self,
         request_id: &str,
@@ -742,8 +893,9 @@ impl LinkManager {
             Direction::Outbound => self.find_outbound_mut(request_id)?,
         };
         req.state = RequestState::Failed;
+        let counts = grants_control(direction, req.kind);
 
-        if direction == Direction::Inbound {
+        if counts {
             let mut fc = self
                 .failure_counter
                 .lock()
@@ -1181,7 +1333,9 @@ mod tests {
 
         // Pick the wrong card.
         let wrong_pick = (true_index + 1) % verify::CARD_COUNT;
-        let result = mgr.validate_pick(&id, wrong_pick).unwrap();
+        let result = mgr
+            .validate_pick(&id, wrong_pick, Direction::Inbound)
+            .unwrap();
         assert!(!result, "a wrong pick must return false");
 
         // The archived terminal request must have no verification material.
@@ -1222,7 +1376,9 @@ mod tests {
         let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
 
         // Pick the correct card.
-        let result = mgr.validate_pick(&id, true_index).unwrap();
+        let result = mgr
+            .validate_pick(&id, true_index, Direction::Inbound)
+            .unwrap();
         assert!(result, "a correct pick must return true");
 
         // Complete the link on the inbound (target) side.
@@ -1274,10 +1430,12 @@ mod tests {
             .create_inbound(&peer_id, outcome, "peer", LinkKind::Grant)
             .unwrap();
 
-        let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
+        // The inbound side of a grant flow shows the symbols alone.
+        // The dialer validates the pick, so this end builds no cards.
+        mgr.allow_grant_offer(&id).unwrap();
         assert!(
-            mgr.validate_pick(&id, true_index).unwrap(),
-            "the correct pick must pass"
+            mgr.allow(&id).is_err(),
+            "the inbound side of a grant flow must build no cards"
         );
         mgr.complete_link(&id, Direction::Inbound).unwrap();
 
@@ -1313,7 +1471,14 @@ mod tests {
         let id = mgr
             .create_outbound(&peer_id, outcome, LinkKind::Grant)
             .unwrap();
-        mgr.start_verification(&id).unwrap();
+        // The dialer of a grant flow writes the grant, so it builds
+        // the cards and validates the pick of its own person.
+        let (_triple, _cards, true_index) = mgr.start_grant_verification(&id).unwrap();
+        assert!(
+            mgr.validate_pick(&id, true_index, Direction::Outbound)
+                .unwrap(),
+            "the correct pick must pass at the dialer"
+        );
         mgr.complete_link(&id, Direction::Outbound).unwrap();
 
         let store = mgr.trust_store().lock().unwrap();
@@ -1356,11 +1521,7 @@ mod tests {
         let id = mgr
             .create_inbound(&peer_id, outcome, "peer", LinkKind::Grant)
             .unwrap();
-        let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
-        assert!(
-            mgr.validate_pick(&id, true_index).unwrap(),
-            "the correct pick must pass"
-        );
+        mgr.allow_grant_offer(&id).unwrap();
 
         assert_eq!(
             mgr.cancel_inbound_from(&other_id),
@@ -1445,7 +1606,9 @@ mod tests {
             .create_inbound(&peer_id, outcome, "peer", LinkKind::Control)
             .unwrap();
         let (_triple, _cards, true_index) = mgr.allow(&id).unwrap();
-        let result = mgr.validate_pick(&id, true_index).unwrap();
+        let result = mgr
+            .validate_pick(&id, true_index, Direction::Inbound)
+            .unwrap();
         assert!(result);
 
         // Re-trigger failures before complete_link so the reset

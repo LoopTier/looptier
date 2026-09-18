@@ -584,8 +584,9 @@ pub struct ResponderResult {
 /// it to register the decision and card/pick channels in the per-request
 /// rendezvous registry.
 ///
-/// This form runs no action at the verified pick. A caller that needs
-/// such an action uses [`run_responder_with_verify_hook`].
+/// This form runs no action at the verified pick, and it shows no
+/// symbols. A flow of the grant kind shows the three symbols at this
+/// end, so its caller uses [`run_responder_with_verify_hook`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder<S, Dec, Fut>(
     stream: &mut S,
@@ -609,26 +610,40 @@ where
         decision,
         decide,
         on_request_created,
+        |_id, _triple| {},
+        || async {},
         || async {},
     )
     .await
 }
 
-/// Run the responder side of the link flow with a hook at the pick.
+/// Run the responder side of the link flow with two more hooks.
 ///
-/// The flow is the one of [`run_responder`]. The difference is
-/// `on_verified`. The hook runs one time. It runs after the pick of
-/// the person proves the identity of the peer. It runs before the
-/// answer of this end leaves. The command of the peer therefore finds
-/// the work of the hook when it returns.
+/// The flow is the one of [`run_responder`]. The differences are
+/// `on_symbols` and `on_verified`.
+///
+/// `on_symbols` runs one time, in a flow of the grant kind alone. It
+/// runs after the person at this end allows the offer. It carries the
+/// three symbols of the handshake. The person at the dialer reads them
+/// from the screen of this Point and picks the matching card.
+///
+/// `on_verified` runs one time. It runs after the pick of the person
+/// proves the identity of the peer, and before the marker of this end
+/// commits.
+///
+/// `on_answer` runs one time, before the success message of this end
+/// leaves. The command of the peer therefore finds the work of the
+/// hook when it returns. In a flow of the grant kind the marker of
+/// this end stands at that point, so the hook follows a committed
+/// record.
 ///
 /// A denied, an expired, and a failed ceremony all end before that
-/// point. The hook of such a flow never runs.
+/// point. The hooks of such a flow never run.
 ///
-/// The hook is async. The caller can therefore write a file or take a
-/// lock with no block of a tokio worker.
+/// Both hooks are async. The caller can therefore write a file or take
+/// a lock with no block of a tokio worker.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut>(
+pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     stream: &mut S,
     outcome: HandshakeOutcome,
     local_display_name: &str,
@@ -636,7 +651,9 @@ pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut>(
     decision: Dec,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
     on_request_created: impl FnOnce(&str),
+    on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
+    on_answer: Answer,
 ) -> Result<ResponderResult, TrustError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -644,6 +661,8 @@ where
     Fut: std::future::Future<Output = Option<usize>>,
     Hook: FnOnce() -> HookFut,
     HookFut: std::future::Future<Output = ()>,
+    Answer: FnOnce() -> AnswerFut,
+    AnswerFut: std::future::Future<Output = ()>,
 {
     let peer_id = outcome.peer_device_id().clone();
 
@@ -845,6 +864,27 @@ where
         });
     }
 
+    // The allow of the person is the consent of this end. The rest of
+    // the flow follows the kind, because the end that writes the grant
+    // validates the pick.
+    //
+    // In a grant flow the dialer writes the grant. This end shows the
+    // three symbols and takes no pick.
+    if kind == LinkKind::Grant {
+        return run_grant_responder(
+            stream,
+            &mut session,
+            &mut frame_reader,
+            link_stream_id,
+            manager,
+            request_id,
+            on_symbols,
+            on_verified,
+            on_answer,
+        )
+        .await;
+    }
+
     // Allow: start verification.
     let (_triple, cards, true_index) = {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
@@ -928,7 +968,7 @@ where
                     context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
-                mgr.validate_pick(&request_id, pick)?
+                mgr.validate_pick(&request_id, pick, Direction::Inbound)?
             };
 
             if correct {
@@ -977,29 +1017,22 @@ where
                 }
 
                 // The pick of the person proved the identity of the
-                // peer. The hook of the caller runs here, before the
+                // peer. The hooks of the caller run here, before the
                 // answer of this end leaves. The command at the peer
-                // therefore finds the work of the hook when it ends.
+                // therefore finds their work when it ends.
+                //
+                // This end writes the grant of a control flow, and the
+                // write rule of the design puts that write last. The
+                // marker of this end therefore stands after the
+                // acknowledgement of the peer, and not here.
                 on_verified().await;
+                on_answer().await;
 
                 // The side that gains the grant writes last. A lost
                 // message therefore never leaves a grant without the
-                // record of the peer.
-                //
-                // In a control flow this end gains the grant. It waits
-                // for the LinkAck of the requester and writes after it.
-                //
-                // In a grant flow the requester gains the grant. This
-                // end writes its control-link marker first, and the
-                // message below tells the requester to write.
-                if kind == LinkKind::Grant {
-                    let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                        context: "lock link manager".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    })?;
-                    mgr.complete_link(&request_id, Direction::Inbound)?;
-                }
-
+                // record of the peer. This end gains the grant of a
+                // control flow. It waits for the LinkAck of the
+                // requester and writes after it.
                 send_link_msg(
                     stream,
                     &mut session,
@@ -1029,19 +1062,6 @@ where
                     frame_reader.read_event(stream, &mut session),
                 )
                 .await;
-
-                // A grant flow is committed at this end. The read above
-                // holds the stream open for the ack of the requester,
-                // and no answer can undo the record. A lost message
-                // leaves this record alone, and the next run of the
-                // command keeps it.
-                if kind == LinkKind::Grant {
-                    return Ok(ResponderResult {
-                        request_id,
-                        linked: true,
-                        cancelled_by_requester: false,
-                    });
-                }
 
                 match ack_read {
                     Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {
@@ -1158,6 +1178,191 @@ where
     }
 }
 
+/// Run the verification of an inbound offer of the grant kind.
+///
+/// The dialer of a grant flow writes the grant, so the dialer
+/// validates the pick. This end shows the three symbols of the
+/// handshake and waits for the result of that pick. An impostor cannot
+/// show these symbols on the screen that the person reads, so the
+/// ceremony holds.
+///
+/// The order of the end of the flow follows the write rule of the
+/// design. This end writes its control-link marker on
+/// `verify_result { ok: true }`. It then runs the hook of the caller
+/// and sends `link_ack`. The dialer writes its grant on that message,
+/// so a lost message leaves a record at this end alone.
+///
+/// A wrong pick, an expiry, a cancel, and a closed stream all end the
+/// flow with no write. The failure counter of a grant flow lives at
+/// the dialer, the end that validates the pick, so this end counts
+/// nothing.
+#[allow(clippy::too_many_arguments)]
+async fn run_grant_responder<S, Hook, HookFut, Answer, AnswerFut>(
+    stream: &mut S,
+    session: &mut Session,
+    frame_reader: &mut FrameReader,
+    link_stream_id: u32,
+    manager: &Arc<Mutex<LinkManager>>,
+    request_id: String,
+    on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
+    on_verified: Hook,
+    on_answer: Answer,
+) -> Result<ResponderResult, TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Hook: FnOnce() -> HookFut,
+    HookFut: std::future::Future<Output = ()>,
+    Answer: FnOnce() -> AnswerFut,
+    AnswerFut: std::future::Future<Output = ()>,
+{
+    // The allow starts the verification window of this end. The call
+    // builds no cards here, so the true card never exists at this end.
+    let triple = {
+        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        mgr.allow_grant_offer(&request_id)?
+    };
+
+    // The person at this end reads the symbols now. The person at the
+    // dialer compares them with the three cards of that screen.
+    on_symbols(&request_id, &triple);
+
+    // The message tells the dialer to show its cards.
+    send_link_msg(stream, session, link_stream_id, &LinkMsg::VerifyStart {}).await?;
+
+    let remaining = {
+        let mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        match mgr.find(&request_id) {
+            Some(req) => req.remaining(),
+            None => std::time::Duration::from_secs(0),
+        }
+    };
+
+    // End the request of this end and free its slot.
+    let end_request = |request_id: &str| {
+        let _ = manager.lock().map(|mut m| {
+            let _ = m.record_failure(request_id, Direction::Inbound);
+        });
+    };
+    let cancel_request = |request_id: &str| {
+        let _ = manager.lock().map(|mut m| {
+            let _ = m.cancel(request_id);
+        });
+    };
+
+    // Wait for the result of the pick of the dialer. The window of
+    // this end bounds the wait.
+    loop {
+        let event =
+            match tokio::time::timeout(remaining, frame_reader.read_event(stream, session)).await {
+                // The window ran out. No person at the dialer picked a
+                // card inside it.
+                Err(_) => {
+                    end_request(&request_id);
+                    return Ok(ResponderResult {
+                        request_id,
+                        linked: false,
+                        cancelled_by_requester: false,
+                    });
+                }
+                Ok(read) => read,
+            };
+
+        match event {
+            Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data)? {
+                LinkMsg::VerifyResult { ok: true, .. } => break,
+                LinkMsg::VerifyResult { ok: false, .. } => {
+                    // The pick of the person at the dialer was wrong,
+                    // or the window of that end ran out.
+                    end_request(&request_id);
+                    return Ok(ResponderResult {
+                        request_id,
+                        linked: false,
+                        cancelled_by_requester: false,
+                    });
+                }
+                LinkMsg::LinkCancel {} => {
+                    cancel_request(&request_id);
+                    return Ok(ResponderResult {
+                        request_id,
+                        linked: false,
+                        cancelled_by_requester: true,
+                    });
+                }
+                // Every other message is a protocol error.
+                _ => {
+                    cancel_request(&request_id);
+                    return Err(TrustError::Io {
+                        context: "unexpected message during the grant verification".to_string(),
+                        source: std::io::Error::other("protocol error"),
+                    });
+                }
+            },
+            // The dialer went away.
+            Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
+                cancel_request(&request_id);
+                return Ok(ResponderResult {
+                    request_id,
+                    linked: false,
+                    cancelled_by_requester: true,
+                });
+            }
+            // Another frame carries no work of this flow.
+            Ok(Some(_)) => continue,
+        }
+    }
+
+    // The pick of the person at the dialer proved the identity behind
+    // the key. The first hook runs before the write of this end.
+    on_verified().await;
+
+    // This end writes its control-link marker first.
+    {
+        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        mgr.complete_link(&request_id, Direction::Inbound)?;
+    }
+
+    // The second hook runs on the committed marker, before the answer
+    // of this end leaves. The command at the dialer therefore finds
+    // its work when it ends.
+    on_answer().await;
+
+    // The message tells the dialer to write its grant.
+    send_link_msg(stream, session, link_stream_id, &LinkMsg::LinkAck {}).await?;
+
+    // The flow is committed at this end. The read below holds the
+    // stream open until the dialer ends it, and no answer can undo the
+    // record. A revocation of this Point can therefore close the flow
+    // and count it. A lost message leaves this record alone, and the
+    // next run of the command keeps it.
+    let end_bound = {
+        let mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        let remaining = match mgr.find(&request_id) {
+            Some(req) => req.remaining(),
+            None => std::time::Duration::from_secs(0),
+        };
+        remaining.max(std::time::Duration::from_secs(ACK_WAIT_FLOOR_SECS))
+    };
+    let _ = tokio::time::timeout(end_bound, frame_reader.read_event(stream, session)).await;
+
+    Ok(ResponderResult {
+        request_id,
+        linked: true,
+        cancelled_by_requester: false,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Initiator (requester) side
 // ---------------------------------------------------------------------------
@@ -1177,6 +1382,12 @@ pub struct InitiatorResult {
     /// The value is [`DENY_REASON_LINK_EXISTS`] when the record of the
     /// target already holds the marker that the flow writes.
     pub deny_reason: Option<String>,
+    /// Whether the pick of the person at this end matched the cards.
+    ///
+    /// Only the dialer of a grant flow takes a pick, so every other
+    /// flow holds `None` here. A flow that ends before the pick holds
+    /// `None` as well.
+    pub pick_correct: Option<bool>,
 }
 
 /// Run the initiator (requester) side of the link flow.
@@ -1202,6 +1413,11 @@ pub struct InitiatorResult {
 /// The refusal of the listener has one window. It arrives before the
 /// first frame of the target. An alert after that frame closes a live
 /// link session, so the flow reports an ordinary failure.
+///
+/// This form takes no pick. A flow of the grant kind validates the
+/// pick at this end, so its caller uses [`run_initiator_with_pick`].
+/// A grant flow through this form answers no pick, and it therefore
+/// ends with no grant.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator<S>(
     stream: &mut S,
@@ -1217,6 +1433,55 @@ pub async fn run_initiator<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    run_initiator_with_pick(
+        stream,
+        outcome,
+        target,
+        local_display_name,
+        kind,
+        manager,
+        cancel_rx,
+        on_request_created,
+        on_verify,
+        |_id, _cards, _true_index| async { None },
+    )
+    .await
+}
+
+/// Run the initiator side of the link flow with a pick at this end.
+///
+/// The flow is the one of [`run_initiator`]. The difference is
+/// `decide`. The callback runs in a flow of the grant kind alone. It
+/// receives the request ID, the three cards of this end, and the true
+/// index. It returns `Some(pick)` with the choice of the person, or
+/// `None` when no pick arrives.
+///
+/// The dialer of a grant flow writes the grant, so it validates the
+/// pick itself. The person at this end reads the three symbols from
+/// the screen of the peer and picks the card that carries them. No
+/// message of the peer stands for that pick: a `verify_result` or a
+/// `link_ack` before the pick ends the flow as a protocol violation,
+/// with nothing written.
+///
+/// The callback is async, so the caller can wait for a person over a
+/// cross-process channel with no block of a tokio worker.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_initiator_with_pick<S, Fut>(
+    stream: &mut S,
+    outcome: HandshakeOutcome,
+    target: &DeviceId,
+    local_display_name: &str,
+    kind: LinkKind,
+    manager: &Arc<Mutex<LinkManager>>,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+    on_request_created: impl FnOnce(&str),
+    on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
+    decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
+) -> Result<InitiatorResult, TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Fut: std::future::Future<Output = Option<usize>>,
+{
     // Whether a frame of the target arrived on the link stream.
     let mut peer_frame_seen = false;
     let result = run_initiator_flow(
@@ -1230,6 +1495,7 @@ where
         cancel_rx,
         on_request_created,
         on_verify,
+        decide,
     )
     .await;
     match result {
@@ -1242,12 +1508,297 @@ where
     }
 }
 
+/// The lowest bound for the wait on the `link_ack` of the peer.
+///
+/// The window of the verification can be nearly over when the pick
+/// arrives. The answer of the peer still needs a moment to travel.
+const ACK_WAIT_FLOOR_SECS: u64 = 5;
+
+/// Run the verification of an outbound offer of the grant kind.
+///
+/// This end writes the grant, so this end validates the pick. The call
+/// builds the three cards from the exporter material of this
+/// handshake. The person reads the three symbols from the screen of
+/// the peer and picks the card that carries them.
+///
+/// A correct pick sends `verify_result { ok: true }`. The peer writes
+/// its control-link marker and answers with `link_ack`. This end
+/// writes its grant on that message, and on nothing else. A wrong pick
+/// sends `verify_result { ok: false }`, and no end writes.
+///
+/// The peer cannot move the check away from this end. A `verify_result`
+/// or a `link_ack` before the pick of this end ends the flow as a
+/// protocol violation, with nothing written.
+///
+/// The failure counter of this end counts a wrong pick and an expiry,
+/// because this end validates the pick.
+async fn run_grant_initiator<S, Fut>(
+    stream: &mut S,
+    session: &mut Session,
+    link_stream_id: u32,
+    manager: &Arc<Mutex<LinkManager>>,
+    request_id: String,
+    decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
+) -> Result<InitiatorResult, TrustError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Fut: std::future::Future<Output = Option<usize>>,
+{
+    // The cards come from the exporter material of this handshake. The
+    // true card carries the symbols that the peer shows.
+    let (triple, cards, true_index) = {
+        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        mgr.start_grant_verification(&request_id)?
+    };
+
+    // A cancel-safe reader carries this phase and the wait for the
+    // answer of the peer. A read that a select drops keeps its bytes.
+    let mut frame_reader = FrameReader::new();
+
+    /// How the wait for the pick of the person ended.
+    enum PickEnd {
+        /// The person answered, or the window of the caller ran out.
+        Answer(Option<usize>),
+        /// The peer sent a message that no honest peer sends now.
+        Violation,
+        /// The peer cancelled the flow.
+        Cancelled,
+        /// The stream of the peer ended.
+        Closed,
+    }
+
+    let window = std::time::Duration::from_secs(VERIFICATION_WINDOW_SECS);
+    let wait = async {
+        let decide_fut = decide(request_id.clone(), cards, true_index);
+        tokio::pin!(decide_fut);
+        loop {
+            let read = frame_reader.read_event(stream, session);
+            tokio::pin!(read);
+            tokio::select! {
+                pick = &mut decide_fut => break PickEnd::Answer(pick),
+                event = &mut read => match event {
+                    Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data) {
+                        Ok(LinkMsg::LinkCancel {}) => break PickEnd::Cancelled,
+                        _ => break PickEnd::Violation,
+                    },
+                    Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
+                        break PickEnd::Closed;
+                    }
+                    // Another frame carries no work of this flow.
+                    Ok(Some(_)) => continue,
+                },
+            }
+        }
+    };
+    // The window of this end bounds the wait, so a silent caller ends
+    // the flow.
+    let end = tokio::time::timeout(window, wait)
+        .await
+        .unwrap_or(PickEnd::Answer(None));
+
+    let cancel_request = || {
+        let _ = manager.lock().map(|mut mgr| {
+            let _ = mgr.cancel(&request_id);
+        });
+    };
+
+    let pick = match end {
+        PickEnd::Violation => {
+            cancel_request();
+            return Err(TrustError::Io {
+                context: "the peer answered before the pick of this end".to_string(),
+                source: std::io::Error::other("protocol error"),
+            });
+        }
+        PickEnd::Cancelled => {
+            cancel_request();
+            return Ok(InitiatorResult {
+                request_id,
+                linked: false,
+                cancelled: true,
+                triple: Some(triple),
+                deny_reason: None,
+                pick_correct: None,
+            });
+        }
+        // The peer went away before the pick. The flow failed, and no
+        // person cancelled it.
+        PickEnd::Closed => {
+            cancel_request();
+            return Ok(InitiatorResult {
+                request_id,
+                linked: false,
+                cancelled: false,
+                triple: Some(triple),
+                deny_reason: None,
+                pick_correct: None,
+            });
+        }
+        PickEnd::Answer(None) => {
+            // No pick inside the window. The counter of this end rises,
+            // because this end validates the pick.
+            {
+                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+                    context: "lock link manager".to_string(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let _ = mgr.record_failure(&request_id, Direction::Outbound);
+            }
+            let _ = send_link_msg(
+                stream,
+                session,
+                link_stream_id,
+                &LinkMsg::VerifyResult {
+                    ok: false,
+                    reason: Some(REASON_TIMEOUT.to_string()),
+                },
+            )
+            .await;
+            return Err(TrustError::VerificationTimeout);
+        }
+        PickEnd::Answer(Some(pick)) => pick,
+    };
+
+    // The check of the pick runs here, at the end that writes the
+    // grant. A wrong pick counts a failure and clears the slot.
+    let correct = {
+        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        mgr.validate_pick(&request_id, pick, Direction::Outbound)?
+    };
+    if !correct {
+        send_link_msg(
+            stream,
+            session,
+            link_stream_id,
+            &LinkMsg::VerifyResult {
+                ok: false,
+                reason: None,
+            },
+        )
+        .await?;
+        return Ok(InitiatorResult {
+            request_id,
+            linked: false,
+            cancelled: false,
+            triple: Some(triple),
+            deny_reason: None,
+            pick_correct: Some(false),
+        });
+    }
+
+    // The pick was correct. The peer writes its marker on this
+    // message, and it answers with the acknowledgement.
+    send_link_msg(
+        stream,
+        session,
+        link_stream_id,
+        &LinkMsg::VerifyResult {
+            ok: true,
+            reason: None,
+        },
+    )
+    .await?;
+
+    let ack_bound = {
+        let mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        let remaining = match mgr.find(&request_id) {
+            Some(req) => req.remaining(),
+            None => std::time::Duration::from_secs(0),
+        };
+        remaining.max(std::time::Duration::from_secs(ACK_WAIT_FLOOR_SECS))
+    };
+
+    loop {
+        let event =
+            match tokio::time::timeout(ack_bound, frame_reader.read_event(stream, session)).await {
+                // No answer of the peer. This end writes no grant, and the
+                // marker of the peer stands alone. The next run of the
+                // command completes the offer.
+                Err(_) => {
+                    cancel_request();
+                    return Ok(InitiatorResult {
+                        request_id,
+                        linked: false,
+                        cancelled: false,
+                        triple: Some(triple),
+                        deny_reason: None,
+                        pick_correct: Some(true),
+                    });
+                }
+                Ok(read) => read,
+            };
+        match event {
+            Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data)? {
+                LinkMsg::LinkAck {} => break,
+                LinkMsg::LinkCancel {} => {
+                    cancel_request();
+                    return Ok(InitiatorResult {
+                        request_id,
+                        linked: false,
+                        cancelled: true,
+                        triple: Some(triple),
+                        deny_reason: None,
+                        pick_correct: Some(true),
+                    });
+                }
+                _ => {
+                    cancel_request();
+                    return Err(TrustError::Io {
+                        context: "unexpected message after the pick".to_string(),
+                        source: std::io::Error::other("protocol error"),
+                    });
+                }
+            },
+            // The peer went away before its answer.
+            Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
+                cancel_request();
+                return Ok(InitiatorResult {
+                    request_id,
+                    linked: false,
+                    cancelled: false,
+                    triple: Some(triple),
+                    deny_reason: None,
+                    pick_correct: Some(true),
+                });
+            }
+            Ok(Some(_)) => continue,
+        }
+    }
+
+    // The peer holds its marker now. The grant of this end follows.
+    {
+        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+            context: "lock link manager".to_string(),
+            source: std::io::Error::other("poisoned"),
+        })?;
+        mgr.complete_link(&request_id, Direction::Outbound)?;
+    }
+
+    Ok(InitiatorResult {
+        request_id,
+        linked: true,
+        cancelled: false,
+        triple: Some(triple),
+        deny_reason: None,
+        pick_correct: Some(true),
+    })
+}
+
 /// Run the initiator flow and record the first frame of the target.
 ///
 /// The caller owns the `peer_frame_seen` flag. It reads the flag after
 /// the flow, so it can tell a handshake refusal from a session close.
 #[allow(clippy::too_many_arguments)]
-async fn run_initiator_flow<S>(
+async fn run_initiator_flow<S, Fut>(
     peer_frame_seen: &mut bool,
     stream: &mut S,
     outcome: HandshakeOutcome,
@@ -1258,9 +1809,11 @@ async fn run_initiator_flow<S>(
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     on_request_created: impl FnOnce(&str),
     on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
+    decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
 ) -> Result<InitiatorResult, TrustError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Fut: std::future::Future<Output = Option<usize>>,
 {
     let peer_id = outcome.peer_device_id().clone();
 
@@ -1322,6 +1875,7 @@ where
                     cancelled: false,
                     triple: None,
                     deny_reason: reason,
+                    pick_correct: None,
                 });
             }
             _ => {
@@ -1401,6 +1955,7 @@ where
                 cancelled: true,
                 triple: None,
                 deny_reason: None,
+                pick_correct: None,
             });
         }
         PendingOutcome::ReadError(e) => {
@@ -1437,6 +1992,23 @@ where
 
     match msg {
         LinkMsg::VerifyStart {} => {
+            // The person at the peer allowed the flow. The end that
+            // writes the grant now validates the pick.
+            //
+            // In a grant flow this end writes the grant. It shows the
+            // three cards and takes the pick of its own person.
+            if kind == LinkKind::Grant {
+                return run_grant_initiator(
+                    stream,
+                    &mut session,
+                    link_stream_id,
+                    manager,
+                    request_id,
+                    decide,
+                )
+                .await;
+            }
+
             // Start verification on the requester side.
             let triple = {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
@@ -1498,6 +2070,7 @@ where
                         cancelled: true,
                         triple: Some(triple),
                         deny_reason: None,
+                        pick_correct: None,
                     });
                 }
                 // A flow that ends without an answer frees its slot,
@@ -1549,6 +2122,7 @@ where
                             cancelled: true,
                             triple: Some(triple),
                             deny_reason: None,
+                            pick_correct: None,
                         });
                     }
 
@@ -1574,6 +2148,7 @@ where
                         cancelled: false,
                         triple: Some(triple),
                         deny_reason: None,
+                        pick_correct: None,
                     })
                 }
                 LinkMsg::VerifyResult { ok: false, reason } => {
@@ -1597,6 +2172,7 @@ where
                         cancelled: false,
                         triple: Some(triple),
                         deny_reason: None,
+                        pick_correct: None,
                     })
                 }
                 _ => Err(TrustError::Io {
@@ -1629,6 +2205,7 @@ where
                 cancelled: false,
                 triple: None,
                 deny_reason: reason,
+                pick_correct: None,
             })
         }
         LinkMsg::LinkCancel {} => {
@@ -1645,6 +2222,7 @@ where
                 cancelled: true,
                 triple: None,
                 deny_reason: None,
+                pick_correct: None,
             })
         }
         _ => Err(TrustError::Io {

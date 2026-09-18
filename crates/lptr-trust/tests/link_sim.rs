@@ -895,7 +895,13 @@ async fn run_tiebreak_case() {
     {
         let mut mgr = resp_mgr.lock().unwrap();
         let (_triple, _cards, true_index) = mgr.allow(&resp_id_hex).unwrap();
-        let correct = mgr.validate_pick(&resp_id_hex, true_index).unwrap();
+        let correct = mgr
+            .validate_pick(
+                &resp_id_hex,
+                true_index,
+                lptr_trust::link::Direction::Inbound,
+            )
+            .unwrap();
         assert!(correct);
         mgr.complete_link(&resp_id_hex, lptr_trust::link::Direction::Inbound)
             .unwrap();
@@ -1435,22 +1441,23 @@ async fn grant_offer_timeout_reports_the_expiry() {
     }
 }
 
-/// The pick window of a grant offer ends as a timeout on the wire.
+/// The pick window of a grant offer ends at the dialer.
 ///
 /// The dialer offers control of itself. The person at the peer allows
-/// the request and then picks no card. The window of the peer ends
-/// first, so its `verify_result` carries the timeout reason. The dialer
-/// reports the expiry from that reason alone. The elapsed time proves
-/// that its own read bound stayed open.
+/// the offer and reads the three symbols. The person at the dialer
+/// then picks no card. The dialer writes the grant, so the dialer
+/// validates the pick: its own window ends the flow, and its client
+/// reads the expiry. The counter of the dialer rises, and the counter
+/// of the peer stays.
 ///
-/// Falsification: drop the timeout reason from the `verify_result` of
-/// the empty pick in `run_responder`. The dialer then reads a failed
-/// verification and returns Ok, so the error assertion goes RED.
+/// Falsification: return `Ok` instead of the verification-timeout
+/// error on the empty pick in `run_grant_initiator`. The error
+/// assertion then goes RED.
 #[tokio::test(start_paused = true)]
-async fn grant_pick_timeout_reports_the_expiry() {
-    // The peer ends its pick window before the read bound of the
-    // dialer. The wire reason is then the only source of the expiry.
-    let peer_pick_bound =
+async fn grant_pick_timeout_at_the_dialer_reports_the_expiry() {
+    // The person at the dialer answers nothing. The callback ends
+    // inside the window, as the daemon ends its own pick wait.
+    let dialer_pick_bound =
         std::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS / 2);
 
     let device_a = make_device();
@@ -1468,8 +1475,9 @@ async fn grant_pick_timeout_reports_the_expiry() {
 
     let mgr_a2 = Arc::clone(&mgr_a);
     let id_b2 = id_b.clone();
+    // The pick callback of the dialer ends with no pick.
     let initiator = tokio::spawn(async move {
-        wire::run_initiator(
+        wire::run_initiator_with_pick(
             &mut stream_a,
             dial_outcome,
             &id_b2,
@@ -1479,12 +1487,15 @@ async fn grant_pick_timeout_reports_the_expiry() {
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
             |_, _| {},
+            move |_request_id, _cards, _true_index| async move {
+                tokio::time::sleep(dialer_pick_bound).await;
+                None::<usize>
+            },
         )
         .await
     });
 
-    // The pick callback ends with no pick after the bound of the peer.
-    // The daemon ends its pick wait the same way.
+    // The person at the peer allows the offer. That end takes no pick.
     let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder(
@@ -1493,10 +1504,7 @@ async fn grant_pick_timeout_reports_the_expiry() {
             "Device B",
             &mgr_b2,
             async { ResponderDecision::Allow },
-            move |_request_id, _cards, _true_index| async move {
-                tokio::time::sleep(peer_pick_bound).await;
-                None::<usize>
-            },
+            |_id, _cards, _true_index| async move { None::<usize> },
             |_| {},
         )
         .await
@@ -1517,7 +1525,7 @@ async fn grant_pick_timeout_reports_the_expiry() {
     assert!(
         start.elapsed()
             < std::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS),
-        "the read bound of the dialer must not end the flow"
+        "the empty pick must end the flow before the window of the peer"
     );
     assert!(!resp_result.linked, "the peer must not link on the timeout");
     {
@@ -1529,19 +1537,19 @@ async fn grant_pick_timeout_reports_the_expiry() {
         assert!(ts.is_empty(), "the peer must write nothing on the expiry");
     }
     {
-        let mgr = mgr_b.lock().unwrap();
-        let fc = mgr.failure_counter().lock().unwrap();
-        assert_eq!(
-            fc.consecutive, 1,
-            "the peer validates the pick, so its counter rises"
-        );
-    }
-    {
         let mgr = mgr_a.lock().unwrap();
         let fc = mgr.failure_counter().lock().unwrap();
         assert_eq!(
+            fc.consecutive, 1,
+            "the dialer validates the pick, so its counter rises"
+        );
+    }
+    {
+        let mgr = mgr_b.lock().unwrap();
+        let fc = mgr.failure_counter().lock().unwrap();
+        assert_eq!(
             fc.consecutive, 0,
-            "the dialer validates no pick, so its counter stays"
+            "the peer validates no pick, so its counter stays"
         );
     }
 }
@@ -3586,7 +3594,14 @@ async fn completion_adds_marker_keeps_record() {
     {
         let mut mgr = mgr_b.lock().unwrap();
         let (_triple, _cards, true_index) = mgr.allow(&request_id).unwrap();
-        assert!(mgr.validate_pick(&request_id, true_index).unwrap());
+        assert!(
+            mgr.validate_pick(
+                &request_id,
+                true_index,
+                lptr_trust::link::Direction::Inbound
+            )
+            .unwrap()
+        );
         mgr.complete_link(&request_id, lptr_trust::link::Direction::Inbound)
             .expect("the completion must write the marker");
     }
@@ -3619,5 +3634,180 @@ async fn completion_adds_marker_keeps_record() {
     assert!(
         record.control_grant.is_some(),
         "the completion must add the grant"
+    );
+}
+
+/// What the hostile responder answers with.
+#[derive(Clone, Copy, Debug)]
+enum HostileAnswer {
+    /// The result of a verification that no person ran.
+    VerifyResultOk,
+    /// The acknowledgement of a write that no person allowed.
+    LinkAck,
+}
+
+/// Answer one grant offer without a person and without a pick.
+///
+/// The peer runs its own software, so it can send any message. It
+/// sends `link_info`, then `verify_start`, then the message of the
+/// case. No person allowed the offer, and no card was picked.
+async fn hostile_grant_responder(
+    mut stream: server::TlsStream<tokio::io::DuplexStream>,
+    outcome: HandshakeOutcome,
+    answer: HostileAnswer,
+) {
+    let peer = outcome.peer_device_id().clone();
+    let mut session = lptr_secure::session::Session::new(peer, SessionMode::LinkOnly, false);
+
+    // Read frames until the dialer opens the link stream.
+    let stream_id = loop {
+        let frame = lptr_secure::session::read_frame(&mut stream)
+            .await
+            .expect("the dialer must open the link stream");
+        match session.mux_mut().process_frame(&frame) {
+            Ok(Some(lptr_secure::mux::MuxEvent::StreamOpened { stream_id, .. })) => {
+                break stream_id;
+            }
+            Ok(_) => continue,
+            Err(error) => panic!("the frame of the dialer must be valid: {error}"),
+        }
+    };
+
+    let send = |session: &lptr_secure::session::Session, msg: &lptr_trust::wire::LinkMsg| {
+        let body = wire::encode_msg(msg).expect("the message must encode");
+        session
+            .mux()
+            .build_data_frame(stream_id, &body)
+            .expect("the frame must build")
+    };
+
+    let info = send(
+        &session,
+        &lptr_trust::wire::LinkMsg::link_info("Impostor", LinkKind::Grant),
+    );
+    lptr_secure::session::write_frame(&mut stream, &info)
+        .await
+        .expect("the answer must reach the dialer");
+
+    // The message moves the dialer into its verification step.
+    let start = send(&session, &lptr_trust::wire::LinkMsg::VerifyStart {});
+    lptr_secure::session::write_frame(&mut stream, &start)
+        .await
+        .expect("the start must reach the dialer");
+
+    let message = match answer {
+        HostileAnswer::VerifyResultOk => lptr_trust::wire::LinkMsg::VerifyResult {
+            ok: true,
+            reason: None,
+        },
+        HostileAnswer::LinkAck => lptr_trust::wire::LinkMsg::LinkAck {},
+    };
+    let frame = send(&session, &message);
+    lptr_secure::session::write_frame(&mut stream, &frame)
+        .await
+        .expect("the answer must reach the dialer");
+
+    // The dialer ends the flow. The stream stays open until then.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+}
+
+/// Run one offer against a hostile responder and read the end.
+async fn offer_to_a_hostile_peer(
+    answer: HostileAnswer,
+) -> (
+    Result<wire::InitiatorResult, lptr_trust::TrustError>,
+    Arc<Mutex<TrustStore>>,
+) {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mut stream_a, stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let peer = tokio::spawn(hostile_grant_responder(stream_b, listen_outcome, answer));
+
+    let mgr_a2 = Arc::clone(&mgr_a);
+    let id_b2 = id_b.clone();
+    // The person at the dialer picks no card. Only the messages of the
+    // hostile peer can end this flow.
+    let end = wire::run_initiator_with_pick(
+        &mut stream_a,
+        dial_outcome,
+        &id_b2,
+        "Device A",
+        LinkKind::Grant,
+        &mgr_a2,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+        |_id, _cards, _true_index| async move { std::future::pending::<Option<usize>>().await },
+    )
+    .await;
+    peer.abort();
+    let _ = peer.await;
+    (end, ts_a)
+}
+
+/// A peer that confirms without a pick gets no grant.
+///
+/// The dialer offers control of itself. The peer answers the offer with
+/// `verify_result { ok: true }`. No person allowed the offer there, and
+/// no person picked a card at the dialer. The dialer writes the grant,
+/// so the dialer validates the pick: the message of the peer stands for
+/// nothing. The flow ends as a protocol violation, and the store of the
+/// dialer stays empty.
+///
+/// Falsification: write the grant on the `verify_result { ok: true }` of
+/// the peer in `run_grant_initiator` of
+/// `lptr-trust/src/wire.rs`. The store assertion then goes RED.
+#[tokio::test]
+async fn a_hostile_verify_result_gives_no_grant() {
+    let (end, store) = offer_to_a_hostile_peer(HostileAnswer::VerifyResultOk).await;
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("before the pick"),
+            "the end must name the answer before the pick: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = store.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the dialer must write no record for a peer that ran no ceremony"
+    );
+}
+
+/// A peer that acknowledges without a pick gets no grant.
+///
+/// The peer answers the offer with `link_ack`, the message that follows
+/// a correct pick. No person picked a card at the dialer, so the dialer
+/// ends the flow as a protocol violation and writes nothing.
+///
+/// Falsification: write the grant on the `link_ack` of the peer before
+/// the pick of this end in `run_grant_initiator` of
+/// `lptr-trust/src/wire.rs`. The store assertion then goes RED.
+#[tokio::test]
+async fn a_hostile_link_ack_gives_no_grant() {
+    let (end, store) = offer_to_a_hostile_peer(HostileAnswer::LinkAck).await;
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("before the pick"),
+            "the end must name the answer before the pick: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = store.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the dialer must write no record for a peer that ran no ceremony"
     );
 }
