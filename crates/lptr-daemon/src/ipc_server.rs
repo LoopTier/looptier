@@ -266,7 +266,7 @@ async fn handle_one_request(
     Ok(())
 }
 
-/// Handle the `access_allow` command with the card/pick exchange.
+/// Handle the `grant_allow` command with the card/pick exchange.
 ///
 /// The flow bridges the IPC client (the CLI) and the wire responder
 /// task through the inbound decision registry:

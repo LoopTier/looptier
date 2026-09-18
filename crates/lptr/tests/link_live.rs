@@ -494,7 +494,7 @@ fn two_service_wrong_pick_no_trust() {
 
 /// After link, `point ping` from A prints 4 round-trip lines and a
 /// summary. `point paths` prints one local row with the active marker.
-/// `point list` on both shows the peer online via the session. Then
+/// `status` on both shows the peer online via the session. Then
 /// `point remove` on B and `point ping` from A prints the recovery hint.
 ///
 /// Falsification: skip the dial (remove the outbound dial path) -> ping

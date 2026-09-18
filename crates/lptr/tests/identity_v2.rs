@@ -686,7 +686,7 @@ fn localized() {
 /// service log goes RED.
 ///
 /// Falsification of the poll capture: give the row of the request list the
-/// key of the service in `handle_access_requests`, and write that name to
+/// key of the service in `handle_grant_requests`, and write that name to
 /// the standard error alone in `print_grant_requests`. The scan of the
 /// poll then goes RED, and no other capture of the case holds the name.
 #[test]
