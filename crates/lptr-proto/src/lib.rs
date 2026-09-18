@@ -240,6 +240,25 @@ impl MessageType {
 /// The value bounds the memory of one stream at each end.
 pub const INITIAL_STREAM_CREDIT: u32 = 1_048_576;
 
+/// The smallest credit that one DATA frame of a gated stream takes.
+///
+/// The credit bounds the bytes of a stream. This charge also bounds the
+/// number of frames: one window holds at most
+/// `INITIAL_STREAM_CREDIT / MIN_DATA_CHARGE` frames. The receiver can
+/// therefore size its queue, and a peer that sends many small frames
+/// fills its window instead of that queue.
+///
+/// The receiver gives the same charge back for each frame that it hands
+/// to its consumer, so the two ends hold the same number.
+pub const MIN_DATA_CHARGE: u32 = 1024;
+
+/// The largest number of DATA frames of one window.
+///
+/// The value is the window divided by the charge of one frame. A
+/// receiver whose queue holds this many frames never meets a full queue
+/// from a peer that keeps its credit.
+pub const MAX_FRAMES_IN_WINDOW: usize = (INITIAL_STREAM_CREDIT / MIN_DATA_CHARGE) as usize;
+
 /// The exact body length of a CREDIT message, in bytes.
 pub const CREDIT_BODY_LEN: usize = 8;
 

@@ -8,7 +8,7 @@
 mod common;
 
 use common::{Party, accept_as, dial_as};
-use lptr_daemon::{SessionCmd, StreamEvent, StreamHandle, run_session};
+use lptr_daemon::{STREAM_INBOUND_DEPTH, SessionCmd, StreamEvent, StreamHandle, run_session};
 use lptr_identity::DeviceId;
 use lptr_proto::{INITIAL_STREAM_CREDIT, MAX_FRAME_PAYLOAD, MessageType, encode_inner_header};
 use lptr_secure::SessionMode;
@@ -149,6 +149,22 @@ impl Fixture {
         write_frame(&mut self.peer_stream, &frame)
             .await
             .expect("the frame must reach the Service");
+    }
+
+    /// Send one DATA frame of the peer inside its credit, or report
+    /// that the credit refused it.
+    async fn try_send_data(&mut self, stream_id: u32, body: &[u8]) -> bool {
+        let Ok(frame) = self
+            .peer_session
+            .mux_mut()
+            .build_data_frame(stream_id, body)
+        else {
+            return false;
+        };
+        write_frame(&mut self.peer_stream, &frame)
+            .await
+            .expect("the frame must reach the Service");
+        true
     }
 
     /// Send one DATA frame without the credit rule.
@@ -730,4 +746,87 @@ async fn close_passes_a_waiting_body() {
         MuxEvent::StreamOpened { stream_id: id, .. } => assert_eq!(id, next.id),
         other => panic!("expected the open of the second stream, got {other:?}"),
     }
+}
+
+/// Many small frames of an honest peer keep the Session.
+///
+/// The queue of the owner holds a bounded number of frames. The charge
+/// of one frame bounds the frames of one window at the same number. A
+/// peer that keeps its credit therefore never fills that queue, and the
+/// Session stays open. The flow moves again when the owner reports the
+/// messages that it took.
+///
+/// Falsification: let `data_charge` (`lptr-secure/src/mux.rs`) return
+/// the length alone. The peer then sends more frames than the queue
+/// holds, the frame count assertion goes RED, and the Session closes.
+#[tokio::test]
+async fn many_small_frames_keep_the_session() {
+    let mut fixture = Fixture::start().await;
+    let mut handle = fixture.open(PURPOSE).await;
+    let stream_id = handle.id;
+    assert!(matches!(
+        fixture.next_event().await,
+        MuxEvent::StreamOpened { .. }
+    ));
+
+    // The peer sends the smallest frames until its own credit refuses
+    // one. The bound of the loop is one frame over the queue of the
+    // owner, so a peer without the charge overruns that queue.
+    let mut sent = 0usize;
+    while sent <= STREAM_INBOUND_DEPTH {
+        if !fixture.try_send_data(stream_id, b"x").await {
+            break;
+        }
+        sent += 1;
+    }
+    assert_eq!(
+        sent, STREAM_INBOUND_DEPTH,
+        "the window must bound the frames at the depth of the queue"
+    );
+
+    // The owner takes every message and reports each one.
+    for index in 0..sent {
+        match handle_event(&mut handle).await {
+            Some(StreamEvent::Data(data)) => {
+                assert_eq!(data, b"x", "the message {index} must arrive unchanged");
+            }
+            other => panic!("expected the message {index} of the peer, got {other:?}"),
+        }
+        handle
+            .grant_credit(1)
+            .await
+            .expect("the report must reach the session");
+    }
+
+    // The credit of the peer grows again, so the flow moves.
+    while fixture
+        .peer_session
+        .mux()
+        .credit_for(stream_id, CreditDirection::Send)
+        .is_some_and(|left| left == 0)
+    {
+        match fixture.next_event().await {
+            MuxEvent::Credit { stream_id: id, .. } => assert_eq!(id, stream_id),
+            other => panic!("expected the credit of the Service, got {other:?}"),
+        }
+    }
+    assert!(
+        fixture.try_send_data(stream_id, b"y").await,
+        "the peer must send again after the reports"
+    );
+    match handle_event(&mut handle).await {
+        Some(StreamEvent::Data(data)) => assert_eq!(data, b"y"),
+        other => panic!("expected the next message of the peer, got {other:?}"),
+    }
+
+    // The Session never closed under the flood.
+    assert!(
+        fixture
+            .sessions
+            .lock()
+            .expect("the table lock must hold")
+            .get(&fixture.peer_id)
+            .is_some(),
+        "the Session must stay open"
+    );
 }

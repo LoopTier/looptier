@@ -35,6 +35,10 @@ pub use keyupdate::NoTrafficKeys;
 pub use keyupdate::{BYTES_TRIGGER, KeyUpdatePolicy, TIME_TRIGGER, TrafficKeys};
 /// The dial intent of the preamble. The listener selects its policy by it.
 pub use lptr_proto::DialKind;
+/// The window of one gated stream and the charge of one DATA frame.
+///
+/// A receiver sizes its queue with [`lptr_proto::MAX_FRAMES_IN_WINDOW`].
+pub use lptr_proto::{INITIAL_STREAM_CREDIT, MAX_FRAMES_IN_WINDOW, MIN_DATA_CHARGE};
 pub use provider::{crypto_provider, install_default_provider};
 pub use signer_key::{SIGNATURE_SCHEME, SignerKey, certified_key};
 pub use verifier::{

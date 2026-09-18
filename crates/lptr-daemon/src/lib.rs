@@ -1177,10 +1177,11 @@ pub const STREAM_CONTROL_DEPTH: usize = 8;
 
 /// How many inbound frames one handle can hold unread.
 ///
-/// The credit bounds the bytes of the peer. This bound covers a peer
-/// that sends many small frames. A peer over both bounds closes its own
-/// session.
-pub const STREAM_INBOUND_DEPTH: usize = 1024;
+/// The credit bounds the bytes of the peer, and the frame charge bounds
+/// the frames of one window. This depth holds a full window of the
+/// smallest frames, so a peer that keeps its credit never fills the
+/// channel. A peer over its credit closes its own session.
+pub const STREAM_INBOUND_DEPTH: usize = lptr_secure::MAX_FRAMES_IN_WINDOW;
 
 /// What the owner of a stream sends outside the order of its bodies.
 ///
@@ -4311,10 +4312,12 @@ where
                                     }
                                 }
                                 StreamWork::Control(StreamControl::Consumed(bytes)) => {
-                                    // The owner handed the bytes on. The
-                                    // peer may send that many again.
+                                    // The owner handed one message on.
+                                    // The peer may send that frame
+                                    // again, with the charge of a frame.
+                                    let granted = lptr_secure::mux::data_charge(bytes as usize);
                                     let built = match with_mux(&live, |mux| {
-                                        mux.build_credit(stream_id, bytes)
+                                        mux.build_credit(stream_id, granted)
                                     }) {
                                         Ok(built) => built,
                                         Err(reason) => break reason,

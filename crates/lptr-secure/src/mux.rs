@@ -7,7 +7,8 @@
 use crate::SecureError;
 use lptr_proto::{
     CONTROL_STREAM, CreditMsg, INITIAL_STREAM_CREDIT, INNER_HEADER_LEN, MAX_FRAME_PAYLOAD,
-    MessageType, decode_inner_header, encode_inner_header, first_data_stream, next_stream_id,
+    MIN_DATA_CHARGE, MessageType, decode_inner_header, encode_inner_header, first_data_stream,
+    next_stream_id,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -73,6 +74,19 @@ fn encode_cbor<T: Serialize>(value: &T) -> Result<Vec<u8>, SecureError> {
 /// one answer. Both are short and bounded by their own flows. Every
 /// other purpose runs under the credit rule.
 pub const CREDIT_EXEMPT_PURPOSES: [&str; 2] = ["link", "grant"];
+
+/// The credit that one DATA frame of a gated stream takes.
+///
+/// A frame takes its own length, and never less than
+/// [`MIN_DATA_CHARGE`]. The window therefore bounds the bytes and the
+/// number of frames of one stream. A receiver sizes its queue with
+/// [`lptr_proto::MAX_FRAMES_IN_WINDOW`].
+///
+/// A length that no `u32` holds falls back to the largest value. The
+/// caller then refuses the frame, because no window holds it.
+pub fn data_charge(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX).max(MIN_DATA_CHARGE)
+}
 
 /// One direction of the credit of a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -472,15 +486,15 @@ impl Mux {
         {
             // A length that no u32 holds falls back to the largest
             // value. The check below then refuses the frame.
-            let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
-            if len > credit.send {
+            let charge = data_charge(data.len());
+            if charge > credit.send {
                 return Err(SecureError::NoSendCredit {
                     stream_id,
                     len: data.len(),
                     credit: credit.send,
                 });
             }
-            credit.send -= len;
+            credit.send -= charge;
         }
         let header = encode_inner_header(MessageType::Data, stream_id);
         let mut frame = Vec::with_capacity(INNER_HEADER_LEN + data.len());
@@ -507,8 +521,8 @@ impl Mux {
     /// This is the main inbound dispatch. The caller reads the frame from the
     /// TLS stream and passes it here. A protocol violation closes the session.
     pub fn process_frame(&mut self, plaintext: &[u8]) -> Result<Option<MuxEvent>, SecureError> {
-        // An unknown type byte, the reserved 0x06 included, fails here. The
-        // session loop closes the session on every error.
+        // An unknown type byte fails here. The session loop closes the
+        // session on every error.
         let (msg_type, stream_id, payload) = decode_inner_header(plaintext)?;
 
         // Link-only mode restrictions: PING/PONG forbidden; at most one
@@ -623,17 +637,19 @@ impl Mux {
 
         // The credit bounds the bytes that the peer can hold in flight
         // on one stream. A frame over that credit closes the session.
+        // Every frame takes at least the frame charge, so the window
+        // also bounds the number of frames in flight.
         if let Some(credit) = stream.credit.as_mut() {
-            let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
-            if len > credit.receive {
+            let charge = data_charge(payload.len());
+            if charge > credit.receive {
                 return Err(SecureError::ProtocolViolation {
                     detail: format!(
-                        "stream {stream_id}: {len} bytes over a receive credit of {}",
+                        "stream {stream_id}: a charge of {charge} over a receive credit of {}",
                         credit.receive
                     ),
                 });
             }
-            credit.receive -= len;
+            credit.receive -= charge;
         }
 
         // Deliver through the event. The inbound data bound is
@@ -1124,8 +1140,14 @@ mod tests {
     /// receiver by the same number. A CREDIT message raises the send
     /// credit again.
     ///
+    /// One frame takes at least the frame charge. A small frame
+    /// therefore pays more than its bytes, and the window bounds the
+    /// number of frames as well as the bytes.
+    ///
     /// Falsification: let `credit_for` answer the send credit for both
-    /// directions. The receive assertions then go RED.
+    /// directions. The receive assertions then go RED. Let
+    /// `data_charge` return the length alone: the charge assertions go
+    /// RED.
     #[test]
     fn credit_counters() {
         let (mut sender, mut receiver, stream_id) = credited_pair("terminal");
@@ -1141,13 +1163,18 @@ mod tests {
         );
 
         let payload = vec![0x5au8; 1000];
+        let charge = data_charge(payload.len());
+        assert_eq!(
+            charge, MIN_DATA_CHARGE,
+            "a frame under the charge pays the charge"
+        );
         let data = sender
             .build_data_frame(stream_id, &payload)
             .expect("the data frame must build");
         assert_eq!(
             sender.credit_for(stream_id, CreditDirection::Send),
-            Some(INITIAL_STREAM_CREDIT - 1000),
-            "the frame takes its bytes from the send credit"
+            Some(INITIAL_STREAM_CREDIT - charge),
+            "the frame takes its charge from the send credit"
         );
         assert_eq!(
             sender.credit_for(stream_id, CreditDirection::Receive),
@@ -1161,8 +1188,8 @@ mod tests {
         assert!(matches!(event, Some(MuxEvent::Data { .. })));
         assert_eq!(
             receiver.credit_for(stream_id, CreditDirection::Receive),
-            Some(INITIAL_STREAM_CREDIT - 1000),
-            "the receiver counts the same bytes"
+            Some(INITIAL_STREAM_CREDIT - charge),
+            "the receiver counts the same charge"
         );
         assert_eq!(
             receiver.credit_for(stream_id, CreditDirection::Send),
@@ -1173,7 +1200,7 @@ mod tests {
         // The receiver hands the bytes to its consumer and gives the
         // credit back.
         let credit = receiver
-            .build_credit(stream_id, 1000)
+            .build_credit(stream_id, charge)
             .expect("the credit frame must build")
             .expect("the credit frame must carry bytes");
         assert_eq!(
@@ -1190,7 +1217,7 @@ mod tests {
                 bytes,
             }) => {
                 assert_eq!(id, stream_id);
-                assert_eq!(bytes, 1000);
+                assert_eq!(bytes, charge);
             }
             other => panic!("expected a credit event, got {other:?}"),
         }
@@ -1213,26 +1240,25 @@ mod tests {
     fn data_over_the_credit_is_a_violation() {
         let (mut sender, mut receiver, stream_id) = credited_pair("terminal");
 
-        // Fill the window of the receiver with frames that fit.
-        let chunk = vec![0u8; MAX_FRAME_PAYLOAD];
+        // Fill the window of the receiver with frames that fit. Each
+        // frame carries more than the charge of one frame, so the
+        // window empties on the byte count.
+        const CHUNK: usize = 4096;
+        let chunk = vec![0u8; CHUNK];
         let mut sent = 0usize;
-        while sent + MAX_FRAME_PAYLOAD <= INITIAL_STREAM_CREDIT as usize {
+        while sent + CHUNK <= INITIAL_STREAM_CREDIT as usize {
             let frame = sender
                 .build_data_frame(stream_id, &chunk)
                 .expect("the frame must build inside the credit");
             receiver
                 .process_frame(&frame)
                 .expect("a frame inside the credit must arrive");
-            sent += MAX_FRAME_PAYLOAD;
+            sent += CHUNK;
         }
-        let left = INITIAL_STREAM_CREDIT as usize - sent;
-        let tail = vec![0u8; left];
-        let frame = sender
-            .build_data_frame(stream_id, &tail)
-            .expect("the last frame must build");
-        receiver
-            .process_frame(&frame)
-            .expect("the last frame must arrive");
+        assert_eq!(
+            sent, INITIAL_STREAM_CREDIT as usize,
+            "the frames must fill the window exactly"
+        );
         assert_eq!(
             receiver.credit_for(stream_id, CreditDirection::Receive),
             Some(0),
