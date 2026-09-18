@@ -170,8 +170,10 @@ pub fn decode_inner_header(buf: &[u8]) -> Result<(MessageType, u32, &[u8]), Prot
 
 /// The message types carried inside a frame.
 ///
-/// The code `0x06` stays reserved. It carried the removed REKEY type. LoopTier
-/// never reassigns it. TLS 1.3 refreshes the traffic keys instead.
+/// The code `0x06` carries CREDIT. It held the removed REKEY type in an
+/// earlier draft. No release put REKEY on the wire, and this release
+/// raises the protocol version, so the code is free. TLS 1.3 refreshes
+/// the traffic keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageType {
     /// Open a new stream.
@@ -184,6 +186,8 @@ pub enum MessageType {
     Ping,
     /// Pong reply on the control stream.
     Pong,
+    /// Flow control credit for one stream, on the control stream.
+    Credit,
 }
 
 impl MessageType {
@@ -195,13 +199,14 @@ impl MessageType {
             Self::CloseStream => 0x03,
             Self::Ping => 0x04,
             Self::Pong => 0x05,
+            Self::Credit => 0x06,
         }
     }
 
     /// Parse a wire byte into a message type.
     ///
-    /// The reserved code `0x06` returns
-    /// [`ProtoError::UnknownMessageType`] like any other unknown byte.
+    /// Every byte outside the registry gives
+    /// [`ProtoError::UnknownMessageType`].
     pub fn from_u8(b: u8) -> Result<Self, ProtoError> {
         match b {
             0x01 => Ok(Self::OpenStream),
@@ -209,16 +214,73 @@ impl MessageType {
             0x03 => Ok(Self::CloseStream),
             0x04 => Ok(Self::Ping),
             0x05 => Ok(Self::Pong),
+            0x06 => Ok(Self::Credit),
             _ => Err(ProtoError::UnknownMessageType { code: b }),
         }
     }
 
-    /// Return true when this type carries a control message (CBOR-encoded).
+    /// Return true when this type carries a control message.
+    ///
+    /// A control message rides the control stream or carries a body
+    /// that the mux reads. DATA is the one type that belongs to the
+    /// application.
     pub fn is_control(self) -> bool {
-        matches!(
-            self,
-            Self::OpenStream | Self::CloseStream | Self::Ping | Self::Pong
-        )
+        !matches!(self, Self::Data)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Credit
+// ---------------------------------------------------------------------------
+
+/// The credit that one gated stream starts with, in each direction.
+///
+/// A sender may hold at most this many bytes in flight on one stream.
+/// The receiver gives the bytes back as it hands them to its consumer.
+/// The value bounds the memory of one stream at each end.
+pub const INITIAL_STREAM_CREDIT: u32 = 1_048_576;
+
+/// The exact body length of a CREDIT message, in bytes.
+pub const CREDIT_BODY_LEN: usize = 8;
+
+/// The body of a CREDIT message.
+///
+/// The message rides the control stream, so the body names the stream
+/// that gains the credit. The two fields are big-endian `u32` values.
+/// The body has one fixed length, so a peer cannot make the receiver
+/// read or allocate more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CreditMsg {
+    /// The stream that gains the credit. Never the control stream.
+    pub stream_id: u32,
+    /// The number of bytes that the sender may send in addition.
+    pub bytes: u32,
+}
+
+impl CreditMsg {
+    /// Encode the body of this CREDIT message.
+    pub fn encode(&self) -> [u8; CREDIT_BODY_LEN] {
+        let mut body = [0u8; CREDIT_BODY_LEN];
+        body[0..4].copy_from_slice(&self.stream_id.to_be_bytes());
+        body[4..8].copy_from_slice(&self.bytes.to_be_bytes());
+        body
+    }
+
+    /// Decode the body of a CREDIT message.
+    ///
+    /// The body must hold exactly [`CREDIT_BODY_LEN`] bytes. Every
+    /// other length gives [`ProtoError::BadCreditBody`], and the
+    /// session closes.
+    pub fn decode(body: &[u8]) -> Result<Self, ProtoError> {
+        let fixed: [u8; CREDIT_BODY_LEN] = body
+            .try_into()
+            .map_err(|_| ProtoError::BadCreditBody { len: body.len() })?;
+        // The pattern names every byte, so the read needs no index.
+        let [s0, s1, s2, s3, c0, c1, c2, c3] = fixed;
+        Ok(Self {
+            stream_id: u32::from_be_bytes([s0, s1, s2, s3]),
+            bytes: u32::from_be_bytes([c0, c1, c2, c3]),
+        })
     }
 }
 
@@ -298,6 +360,13 @@ pub enum ProtoError {
     UnknownMessageType {
         /// The received type byte.
         code: u8,
+    },
+
+    /// The body of a CREDIT message has the wrong length.
+    #[error("credit body of {len} bytes, expected {CREDIT_BODY_LEN}")]
+    BadCreditBody {
+        /// The received body length.
+        len: usize,
     },
 }
 
@@ -484,6 +553,7 @@ mod tests {
             MessageType::CloseStream,
             MessageType::Ping,
             MessageType::Pong,
+            MessageType::Credit,
         ] {
             let stream_id = 42u32;
             let header = encode_inner_header(msg_type, stream_id);
@@ -521,6 +591,7 @@ mod tests {
             (MessageType::CloseStream, 0x03),
             (MessageType::Ping, 0x04),
             (MessageType::Pong, 0x05),
+            (MessageType::Credit, 0x06),
         ];
         for (mt, code) in types {
             assert_eq!(mt.as_u8(), code);
@@ -545,27 +616,64 @@ mod tests {
         ));
     }
 
-    /// The reserved code 0x06 is an unknown message type.
+    /// The credit message carries the type byte 0x06 and a fixed body.
     ///
-    /// The REKEY type is gone. TLS 1.3 refreshes the traffic keys. A frame
-    /// with the type byte 0x06 fails to decode, and the session closes.
+    /// The body names the stream that gains the credit and the number
+    /// of bytes. The type byte held the removed REKEY type in an
+    /// earlier draft. This release gives it to CREDIT.
     ///
-    /// Falsification: add `0x06 => Ok(Self::Ping)` to `from_u8`. The match on
-    /// `UnknownMessageType` goes RED.
+    /// Falsification: return `0x05` from `MessageType::as_u8` for
+    /// `Credit`. The header assertion goes RED.
     #[test]
-    fn rekey_type_rejected() {
-        assert!(matches!(
-            MessageType::from_u8(0x06),
-            Err(ProtoError::UnknownMessageType { code: 0x06 })
-        ));
+    fn credit_message_round_trip() {
+        assert_eq!(MessageType::Credit.as_u8(), 0x06);
+        assert!(MessageType::Credit.is_control());
+        assert_eq!(INITIAL_STREAM_CREDIT, 1_048_576);
 
-        // The same byte inside an inner header fails the same way.
-        let mut frame = vec![0u8; INNER_HEADER_LEN];
-        frame[0] = 0x06;
-        assert!(matches!(
-            decode_inner_header(&frame),
-            Err(ProtoError::UnknownMessageType { code: 0x06 })
-        ));
+        for (stream_id, bytes) in [
+            (1u32, 0u32),
+            (3, 1),
+            (7, INITIAL_STREAM_CREDIT),
+            (9, u32::MAX),
+        ] {
+            let msg = CreditMsg { stream_id, bytes };
+            let body = msg.encode();
+            assert_eq!(body.len(), CREDIT_BODY_LEN);
+            let decoded = CreditMsg::decode(&body).expect("the credit body must decode");
+            assert_eq!(decoded, msg);
+
+            // The message rides the control stream. The body names the
+            // stream that gains the credit.
+            let header = encode_inner_header(MessageType::Credit, CONTROL_STREAM);
+            let mut frame = Vec::from(header);
+            frame.extend_from_slice(&body);
+            let (msg_type, frame_stream, payload) =
+                decode_inner_header(&frame).expect("the header must decode");
+            assert_eq!(msg_type, MessageType::Credit);
+            assert_eq!(frame_stream, CONTROL_STREAM);
+            assert_eq!(
+                CreditMsg::decode(payload).expect("the payload must decode"),
+                msg
+            );
+        }
+    }
+
+    /// A credit body of any other length is rejected.
+    ///
+    /// The length comes from the peer. The decode reads a fixed array,
+    /// so no other length reaches the fields.
+    ///
+    /// Falsification: pad a short body with zeros in `CreditMsg::decode`.
+    /// The short cases go RED.
+    #[test]
+    fn credit_body_wrong_length_rejected() {
+        for len in [0usize, 1, 7, 9, 64] {
+            let body = vec![0u8; len];
+            match CreditMsg::decode(&body) {
+                Err(ProtoError::BadCreditBody { len: got }) => assert_eq!(got, len),
+                other => panic!("expected BadCreditBody for {len} bytes, got {other:?}"),
+            }
+        }
     }
 
     /// Control message detection is correct.
@@ -575,6 +683,7 @@ mod tests {
         assert!(MessageType::CloseStream.is_control());
         assert!(MessageType::Ping.is_control());
         assert!(MessageType::Pong.is_control());
+        assert!(MessageType::Credit.is_control());
         assert!(!MessageType::Data.is_control());
     }
 
