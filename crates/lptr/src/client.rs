@@ -330,6 +330,21 @@ pub async fn send_input_and_read_final(
     }
 }
 
+/// Send one input message on an open connection.
+///
+/// The caller reads the answers of the stream itself. A command that
+/// waits for the final message alone takes
+/// [`send_input_and_read_final`].
+pub async fn send_input(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    input_body: Vec<u8>,
+) -> Result<(), ClientError> {
+    let input = ClientMsg::Input { body: input_body };
+    write_msg(writer, &input)
+        .await
+        .map_err(|e| ClientError::Protocol(e.to_string()))
+}
+
 /// Open a raw IPC connection for commands that need interactive exchange.
 ///
 /// Returns the split stream halves for manual message exchange.

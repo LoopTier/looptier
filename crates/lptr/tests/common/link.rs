@@ -3,9 +3,13 @@
 //! One side runs the dialer command: `lptr control request` asks for
 //! control of the peer, and `lptr grant add` offers control of the
 //! dialer. The other side runs `lptr grant requests` and then `lptr
-//! grant allow`. The driver reads the symbols of the dialer and the
-//! three cards of the peer. It picks one card and returns the output of
-//! every command.
+//! grant allow`.
+//!
+//! The end that writes the grant shows the three cards and takes the
+//! pick. The other end shows the three symbols. A control request
+//! therefore picks at the target, and a grant offer picks at the
+//! dialer. The driver reads both screens, picks one card, and returns
+//! the output of every command.
 //!
 //! The driver starts no service. The caller starts both services and gives
 //! the driver their data directories.
@@ -44,11 +48,11 @@ const PICK_BOUND: Duration = Duration::from_secs(20);
 /// adds 15 seconds of margin to the window.
 const NO_PICK_BOUND: Duration = Duration::from_secs(45);
 
-/// What the target does when the three cards appear.
+/// What the person does when the three cards appear.
 #[derive(Clone, Copy, Debug)]
 #[allow(dead_code)]
 pub enum Pick {
-    /// Pick the card that carries the symbols of the requester.
+    /// Pick the card that carries the symbols of the other end.
     True,
     /// Pick a card that carries other symbols.
     Wrong,
@@ -122,7 +126,7 @@ pub struct LinkRun {
     pub request: CommandEnd,
     /// The end of `lptr grant allow` on the target.
     pub allow: CommandEnd,
-    /// The symbol line that the dialer showed.
+    /// The symbol line of the flow.
     pub triple: String,
     /// The peer line that the dialer showed before its symbols.
     ///
@@ -130,7 +134,7 @@ pub struct LinkRun {
     /// handshake, and the command names it here. A local link already
     /// knows the identity and prints no such line.
     pub peer_line: String,
-    /// The three card lines that the target showed.
+    /// The three card lines of the flow.
     pub cards: Vec<String>,
     /// The number of the card that carries the requester symbols.
     ///
@@ -237,19 +241,32 @@ fn drive_flow(
     };
 
     let mut allow = spawn_access_allow(target, &request_id);
-    let cards = read_cards(&allow, CARD_BUDGET);
+
+    // The end that writes the grant shows the cards and picks one. A
+    // grant offer writes the grant at the dialer.
+    let dialer_picks = matches!(command, DialerCommand::GrantAdd);
+    let (cards, peer_line, triple) = if dialer_picks {
+        let cards = read_cards(&request, CARD_BUDGET);
+        let (peer_line, triple) = read_triple(&allow, TRIPLE_BUDGET);
+        (cards, peer_line, triple)
+    } else {
+        let cards = read_cards(&allow, CARD_BUDGET);
+        let (peer_line, triple) = read_triple(&request, TRIPLE_BUDGET);
+        (cards, peer_line, triple)
+    };
     assert_eq!(
         cards.len(),
         3,
-        "the target must show three cards, it showed: {:?}",
+        "the end that validates must show three cards, it showed: {:?} {:?}",
+        request.stdout_snapshot(),
         allow.stdout_snapshot()
     );
-    let (peer_line, triple) = read_triple(&request, TRIPLE_BUDGET);
     assert!(
         !triple.is_empty(),
-        "the dialer must show its symbols; stdout={:?} stderr={:?}",
+        "the other end must show the symbols; dialer stdout={:?} stderr={:?}; allow stdout={:?}",
         request.stdout_snapshot(),
-        request.stderr_snapshot()
+        request.stderr_snapshot(),
+        allow.stdout_snapshot()
     );
 
     let body = emoji_body(&triple);
@@ -265,23 +282,34 @@ fn drive_flow(
             )
         });
 
-    match pick {
-        Pick::True => allow.write_pick(true_pick),
-        Pick::Wrong => allow.write_pick(true_pick % 3 + 1),
-        Pick::None => {}
+    {
+        let picker = if dialer_picks {
+            &mut request
+        } else {
+            &mut allow
+        };
+        match pick {
+            Pick::True => picker.write_pick(true_pick),
+            Pick::Wrong => picker.write_pick(true_pick % 3 + 1),
+            Pick::None => {}
+        }
     }
 
     // Each outcome carries its own bound. A pick ends both commands at
-    // once. Without a pick the dialer waits out the window of the
-    // target. The target command then stays in its read of the standard
-    // input, so the driver ends it.
-    let (request_bound, allow_bound) = match pick {
-        Pick::None => (NO_PICK_BOUND, Duration::ZERO),
+    // once. Without a pick the end that shows the symbols waits out the
+    // window. The end that shows the cards stays in its read of the
+    // standard input, so the driver ends it.
+    let (request_bound, allow_bound) = match (pick, dialer_picks) {
+        (Pick::None, true) => (Duration::ZERO, NO_PICK_BOUND),
+        (Pick::None, false) => (NO_PICK_BOUND, Duration::ZERO),
         _ => (PICK_BOUND, PICK_BOUND),
     };
-    let request_status = request.wait(request_bound);
-    let allow_status = match pick {
-        Pick::None => None,
+    let request_status = match (pick, dialer_picks) {
+        (Pick::None, true) => None,
+        _ => request.wait(request_bound),
+    };
+    let allow_status = match (pick, dialer_picks) {
+        (Pick::None, false) => None,
         _ => allow.wait(allow_bound),
     };
 

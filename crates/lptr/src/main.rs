@@ -1126,9 +1126,11 @@ fn cmd_control_request_ipc(
 /// `lptr grant add <point>`: give a Point control of this Point.
 ///
 /// The command has two paths, and the service selects one. On first
-/// contact the service streams the three symbols of the ceremony. The
-/// person at the peer then picks the card that shows them. When this
-/// Point already controls the peer, the service needs no ceremony.
+/// contact the person at the peer allows the offer and reads three
+/// symbols. The service then shows the three cards of this Point, and
+/// the person here picks the card that carries those symbols. This
+/// Point gives the grant away, so this Point validates the pick. When
+/// this Point already controls the peer, the service needs no ceremony.
 ///
 /// An existing grant is no failure: the command reports it and exits
 /// with zero. A report of the peer that it already holds the link is a
@@ -1183,17 +1185,29 @@ fn cmd_grant_add(
 
             match msg {
                 ServerMsg::Update { body } => {
-                    if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
-                        && let Some(triple) = &update.triple
-                    {
+                    // The update carries the Point of an overlay peer,
+                    // the three cards of the ceremony, or the result of
+                    // the pick. Each body holds fields of its own, so
+                    // one of the three reads it.
+                    if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body) {
                         if let Some(ref peer_id) = update.peer_short_id {
                             println!("{}", cat.msg_overlay_peer_id(peer_id));
                         }
-                        let emoji_line = cat.format_requester_emoji(triple);
-                        println!(
-                            "{}",
-                            cat.msg_verification_emoji(&emoji_line, update.remaining_secs)
-                        );
+                    } else if let Ok(cards) = lptr_ipc::decode_body::<GrantAllowResult>(&body) {
+                        commands::grant::print_grant_allow(cat, &cards);
+                        let pick = read_card_pick(cat)?;
+                        let input_body = lptr_ipc::encode_body(&PickInput { pick })
+                            .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+                        client::send_input(&mut writer, input_body)
+                            .await
+                            .map_err(CliError::Client)?;
+                    } else if let Ok(pick_result) = lptr_ipc::decode_body::<GrantPickResult>(&body)
+                        && !pick_result.correct
+                    {
+                        // The card did not carry the symbols of the
+                        // peer. No end wrote a record.
+                        eprintln!("{}", cat.msg_wrong_pick());
+                        return Err(CliError::Reported);
                     }
                 }
                 ServerMsg::Final {
@@ -1233,8 +1247,76 @@ fn cmd_grant_add(
     })
 }
 
-/// `lptr grant allow <id>`: allow a link request with the card/pick
-/// exchange over IPC.
+/// Read the end of an offer that this Point allowed.
+///
+/// The command showed the three symbols. The person at the peer picks
+/// the matching card, and the peer validates that pick. The service
+/// then sends the result of the flow.
+async fn read_offer_result(
+    cat: &Catalog,
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+) -> Result<(), CliError> {
+    let msg = client::read_server_msg(reader)
+        .await
+        .map_err(CliError::Client)?;
+    match msg {
+        ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } => {
+            let result: ControlRequestResult = lptr_ipc::decode_body(&body)
+                .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
+            if result.linked {
+                println!("{}", cat.msg_link_complete(&result.peer_short_id));
+                return Ok(());
+            }
+            if result.state == "cancelled" {
+                println!("{}", cat.get("msg-link-cancelled-by-requester"));
+                return Ok(());
+            }
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.msg_link_failed(&cat.msg_link_denied_or_failed())
+            );
+            Err(CliError::Reported)
+        }
+        ServerMsg::Final {
+            ok: false,
+            error: Some(e),
+            ..
+        } => Err(CliError::Client(ClientError::IpcError(e))),
+        _ => Err(CliError::Client(ClientError::Protocol(
+            cat.error_unexpected_reply(),
+        ))),
+    }
+}
+
+/// Read the number of the card that the person picked.
+///
+/// The person answers with 1, 2, or 3. The value that goes to the
+/// service counts from zero.
+fn read_card_pick(cat: &Catalog) -> Result<usize, CliError> {
+    let mut input = String::new();
+    std::io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| CliError::Client(ClientError::Io(e)))?;
+    let pick: usize = input.trim().parse::<usize>().map_err(|_| {
+        CliError::Client(ClientError::Protocol(cat.get("error-invalid-pick-number")))
+    })?;
+    Ok(pick.saturating_sub(1))
+}
+
+/// `lptr grant allow <id>`: answer an inbound request of either kind.
+///
+/// A request of the control kind asks for control of this Point. This
+/// Point gives the grant away, so it shows the three cards and the
+/// person picks one.
+///
+/// A request of the grant kind offers control of the peer. The peer
+/// gives the grant away, so the peer validates the pick. This command
+/// then shows the three symbols and waits for the result.
 fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliError> {
     let rt = tokio::runtime::Runtime::new().map_err(|e| CliError::Client(ClientError::Io(e)))?;
 
@@ -1256,18 +1338,25 @@ fn cmd_grant_allow(cat: &Catalog, data_dir: &Path, id: &str) -> Result<(), CliEr
 
         match msg {
             ServerMsg::Update { body } => {
+                // An offer of the grant kind shows the symbols of this
+                // Point and takes no pick. The person at the peer reads
+                // them and picks the card there.
+                if let Ok(update) = lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
+                    && let Some(triple) = &update.triple
+                {
+                    let emoji_line = cat.format_requester_emoji(triple);
+                    println!(
+                        "{}",
+                        cat.msg_verification_emoji(&emoji_line, update.remaining_secs)
+                    );
+                    return read_offer_result(cat, &mut reader).await;
+                }
+
                 let cards: GrantAllowResult = lptr_ipc::decode_body(&body)
                     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;
                 commands::grant::print_grant_allow(cat, &cards);
 
-                let mut input = String::new();
-                std::io::stdin()
-                    .read_line(&mut input)
-                    .map_err(|e| CliError::Client(ClientError::Io(e)))?;
-                let pick: usize = input.trim().parse::<usize>().map_err(|_| {
-                    CliError::Client(ClientError::Protocol(cat.get("error-invalid-pick-number")))
-                })?;
-                let pick = pick.saturating_sub(1);
+                let pick = read_card_pick(cat)?;
 
                 let input_body = lptr_ipc::encode_body(&PickInput { pick })
                     .map_err(|e| CliError::Client(ClientError::Protocol(e.to_string())))?;

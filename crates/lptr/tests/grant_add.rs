@@ -608,22 +608,26 @@ fn lan_grant_add_key_mismatch_refused_before_app_byte() {
 
 /// An expired ceremony and a wrong card leave both ends unchanged.
 ///
-/// The first round allows the offer and picks no card. The window runs
-/// out, and the dialer names the expired window. The next rounds pick a
-/// card that carries other symbols. The peer validates every pick, so
-/// its failure counter counts every wrong card. No round writes a
-/// record. The cooldown of the peer then refuses its own next offer.
+/// The first round allows the offer at the peer and picks no card at
+/// the dialer. The window of the dialer runs out, and the peer reports
+/// the failed ceremony. The next rounds pick a card that carries other
+/// symbols. The dialer writes the grant, so the dialer validates every
+/// pick and its failure counter counts every round. No round writes a
+/// record. The cooldown of the dialer then refuses its own next offer.
 ///
 /// Falsification: give the verification wait of the dialer an hour in
-/// `lptr-trust/src/wire.rs`. The first round then runs past the bound
-/// of the driver and the case goes RED. Map the expired window of a
-/// grant flow back to the earlier error. The message assertion of the
-/// first round then goes RED.
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. The first round
+/// then runs past the bound of the driver and the case goes RED. Count
+/// the failure of a grant flow at the peer again in `record_failure` of
+/// `lptr-trust/src/link.rs`: the counter assertions then go RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_expiry_leaves_links_unchanged() {
-    /// How many wrong cards the cooldown of the peer needs.
-    const WRONG_ROUNDS: usize = 3;
+    /// How many wrong cards follow the expired round.
+    ///
+    /// The expired round counts one failure at the dialer, and the
+    /// cooldown of that end starts at three.
+    const WRONG_ROUNDS: usize = 2;
 
     let tmp_dialer = TempDir::new().expect("the data directory must exist");
     let tmp_peer = TempDir::new().expect("the data directory must exist");
@@ -634,20 +638,15 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
     let id_dialer = self_device_id(tmp_dialer.path());
     let id_peer = self_device_id(tmp_peer.path());
 
-    // The window of the ceremony runs out.
+    // The window of the ceremony runs out. The person at the dialer
+    // picks no card, so the command of the dialer holds its prompt and
+    // the driver ends it. The peer reads the failed ceremony.
     let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
     assert!(
-        run.request.exited_with_failure(),
-        "the dialer must abort without a pick: {}; stdout={}",
-        run.request.end_text(),
-        run.request.stdout_text()
-    );
-    assert!(
-        run.request
-            .stderr_text()
-            .contains("the verification window expired"),
-        "the dialer must name the expired window: {}",
-        run.request.stderr_text()
+        run.allow.exited_with_failure(),
+        "the peer must report the failed ceremony: {}; stdout={}",
+        run.allow.end_text(),
+        run.allow.stdout_text()
     );
     assert_eq!(
         record_count(tmp_dialer.path()),
@@ -659,6 +658,11 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
         0,
         "the expired window must leave the peer without a record"
     );
+    let state = link_state(tmp_dialer.path()).expect("the dialer must keep its link state");
+    assert_eq!(
+        state["consecutive_failures"], 1,
+        "the expired window must count at the dialer: {state}"
+    );
 
     // Every wrong card raises the counter of the end that validates it.
     for round in 1..=WRONG_ROUNDS {
@@ -667,6 +671,11 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
             run.request.exited_with_failure(),
             "round {round}: the wrong card must abort the offer: {}",
             run.request.end_text()
+        );
+        assert!(
+            run.request.stderr_text().contains("wrong card"),
+            "round {round}: the dialer must name the wrong card: {}",
+            run.request.stderr_text()
         );
         assert_eq!(
             record_count(tmp_dialer.path()),
@@ -678,24 +687,25 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
             0,
             "round {round}: the peer must hold no record"
         );
-        let state = link_state(tmp_peer.path()).expect("the peer must keep its link state");
+        let state = link_state(tmp_dialer.path()).expect("the dialer must keep its link state");
         assert_eq!(
-            state["consecutive_failures"], round,
+            state["consecutive_failures"],
+            round + 1,
             "round {round}: the end that validates the pick must count it: {state}"
         );
     }
 
-    // The dialer validates no pick, so it counts no failure.
+    // The peer validates no pick, so it counts no failure.
     assert_eq!(
-        link_state(tmp_dialer.path())
+        link_state(tmp_peer.path())
             .map(|state| state["consecutive_failures"].clone())
             .unwrap_or(serde_json::json!(0)),
         serde_json::json!(0),
-        "the dialer must count no failure"
+        "the peer must count no failure"
     );
 
-    // The cooldown of the peer refuses its own next offer.
-    let blocked = run_lptr(tmp_peer.path(), &["grant", "add", &id_dialer[..8]]);
+    // The cooldown of the dialer refuses its own next offer.
+    let blocked = run_lptr(tmp_dialer.path(), &["grant", "add", &id_peer[..8]]);
     let stderr = String::from_utf8_lossy(&blocked.stderr).into_owned();
     assert_eq!(
         blocked.status.code(),
@@ -706,6 +716,7 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
         stderr.contains("cooldown active"),
         "the refusal must name the cooldown: {stderr}"
     );
+    let _ = id_dialer;
 }
 
 /// Read the link state file of one service.
