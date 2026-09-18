@@ -453,7 +453,7 @@ where
 ///
 /// The initiator uses [`PENDING_WINDOW_SECS`](crate::link::PENDING_WINDOW_SECS)
 /// for the "waiting for target decision" read so the human has the
-/// full pending window to run `access allow`.
+/// full pending window to run `grant allow`.
 async fn recv_link_msg_timed<S>(
     stream: &mut S,
     session: &mut Session,

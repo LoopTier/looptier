@@ -922,7 +922,7 @@ impl LinkManager {
             .count()
     }
 
-    /// List all inbound pending requests (for `access requests`).
+    /// List all inbound pending requests (for `grant requests`).
     pub fn inbound_requests(&self) -> Vec<&LinkRequest> {
         let mut result = Vec::new();
         if let Some(ref req) = self.inbound

@@ -262,7 +262,7 @@ struct RendezvousEntry {
 }
 
 /// Per-request decision registry that bridges the wire responder task
-/// and the IPC `grant allow` / `access deny` handlers.
+/// and the IPC `grant allow` and `grant deny` handlers.
 ///
 /// The registry holds at most one entry per request ID. The entry is
 /// registered by the wire task (via `on_request_created`) and consumed
