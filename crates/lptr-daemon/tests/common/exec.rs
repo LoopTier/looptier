@@ -1,0 +1,444 @@
+//! A Target that serves one exec, with a Controller that drives it.
+//!
+//! The Target is a real Service: it holds the trust store, the stream
+//! gate, the provider registry, and the process registry. The
+//! Controller end of the Session is a raw peer that the case drives
+//! frame by frame.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use lptr_cap_terminal::ExecMsg;
+use lptr_daemon::{Daemon, StreamMsg, decode_stream_msg};
+use lptr_identity::DeviceId;
+use lptr_secure::SessionMode;
+use lptr_secure::mux::{CreditDirection, MuxEvent};
+use lptr_secure::session::{Session, read_frame, write_frame};
+use lptr_trust::store::{ControlGrant, PeerRecord};
+use tokio::io::duplex;
+use tokio_rustls::client;
+
+use super::{Party, seed_trust};
+
+/// The buffer size of the in-memory connection.
+pub const DUPLEX_SIZE: usize = 256 * 1024;
+
+/// The bound of one step of a case.
+pub const STEP: Duration = Duration::from_secs(20);
+
+/// The purpose of the exec stream.
+pub const TERMINAL: &str = "terminal";
+
+/// One Target with one Controller that holds a grant on it.
+pub struct ExecFixture {
+    /// The Service under test.
+    pub daemon: Arc<Daemon>,
+    /// The Device of the Controller.
+    pub peer: Party,
+    /// The stream of the Controller.
+    pub stream: client::TlsStream<tokio::io::DuplexStream>,
+    /// The session record of the Controller, with its mux.
+    pub session: Session,
+    /// The messages of a stream that the read of another stream took.
+    ///
+    /// Two commands of one Session interleave their messages on the
+    /// wire. The reader of one stream therefore keeps the messages of
+    /// the other stream.
+    pending: std::collections::HashMap<u32, std::collections::VecDeque<ExecMsg>>,
+    /// The streams that the Target closed.
+    closed: std::collections::HashSet<u32>,
+    /// Whether every read gives the credit of its message back.
+    ///
+    /// A case of the flow control turns this off, so the window of the
+    /// Target runs out.
+    pub auto_credit: bool,
+    /// The data directory of the Service.
+    _dir: tempfile::TempDir,
+}
+
+impl ExecFixture {
+    /// Start a Target and one linked Session of a granted Controller.
+    pub async fn start() -> Self {
+        Self::start_with_policy(None).await
+    }
+
+    /// Start a Target whose Session runs the given key update triggers.
+    pub async fn start_with_policy(policy: Option<(u64, Duration)>) -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon =
+            Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the service must start"));
+        let peer = Party::new();
+        seed_trust(
+            daemon.trust_store(),
+            PeerRecord {
+                device_id: peer.device_id(),
+                public_key_spki: peer.spki.clone(),
+                display_name: "controller".to_string(),
+                linked_at: 1000,
+                last_seen: 1000,
+                control_grant: Some(ControlGrant {
+                    controller_id: peer.device_id(),
+                    granted_at: 1000,
+                    capabilities: Vec::new(),
+                }),
+                control_link: None,
+            },
+        );
+        if let Some((bytes, time)) = policy {
+            daemon.set_key_update_triggers_for_test(bytes, time);
+        }
+
+        let configs = lptr_secure::ServerConfigs::new(
+            daemon.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                daemon.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                daemon.link_manager(),
+            ))),
+        )
+        .expect("the listener configurations must build");
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let config = lptr_secure::client_config(
+            peer.signer(),
+            lptr_secure::ClientPolicy::Target(daemon.identity().device_id().clone()),
+        )
+        .expect("the dialer configuration must build");
+        let (local, remote) = tokio::join!(
+            lptr_secure::accept(server_io, &configs),
+            lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+        );
+        let (stream, outcome) = local.expect("the listener must admit the peer");
+        let (peer_stream, _) = remote.expect("the dial must complete");
+        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .expect("the Service must admit the session");
+
+        // The Controller dialed, so it is the initiator of the mux.
+        let session = Session::new(
+            daemon.identity().device_id().clone(),
+            SessionMode::Linked,
+            true,
+        );
+        Self {
+            daemon,
+            peer,
+            stream: peer_stream,
+            session,
+            pending: std::collections::HashMap::new(),
+            closed: std::collections::HashSet::new(),
+            auto_credit: true,
+            _dir: dir,
+        }
+    }
+
+    /// The Device of the Controller.
+    pub fn peer_id(&self) -> DeviceId {
+        self.peer.device_id()
+    }
+
+    /// Open one stream with a purpose and return its identifier.
+    pub async fn open(&mut self, purpose: &str) -> u32 {
+        let stream_id = self
+            .session
+            .mux_mut()
+            .open_stream(purpose)
+            .expect("the stream must open");
+        let frame = self
+            .session
+            .mux()
+            .build_open_stream(stream_id, purpose)
+            .expect("the open frame must build");
+        write_frame(&mut self.stream, &frame)
+            .await
+            .expect("the open frame must reach the Target");
+        stream_id
+    }
+
+    /// Read the answer of the gate for one stream.
+    ///
+    /// The call returns the refusal code, or nothing when the gate
+    /// admits the stream.
+    pub async fn gate_answer(&mut self, stream_id: u32) -> Option<String> {
+        match self.next_event().await {
+            MuxEvent::Data {
+                stream_id: id,
+                data,
+            } if id == stream_id => {
+                match decode_stream_msg(&data).expect("the answer must decode") {
+                    StreamMsg::StreamAck { ok: true, .. } => None,
+                    StreamMsg::StreamAck { code, .. } => {
+                        Some(code.unwrap_or_else(|| "no code".to_string()))
+                    }
+                }
+            }
+            other => panic!("expected the answer of the gate, got {other:?}"),
+        }
+    }
+
+    /// Open one exec stream and read the answer of the gate.
+    pub async fn open_exec(&mut self) -> u32 {
+        let stream_id = self.open(TERMINAL).await;
+        let refusal = self.gate_answer(stream_id).await;
+        assert_eq!(refusal, None, "the gate must admit the exec stream");
+        stream_id
+    }
+
+    /// Send one exec message on a stream.
+    pub async fn send(&mut self, stream_id: u32, message: &ExecMsg) {
+        let body = lptr_cap_terminal::wire::encode(message).expect("the message must encode");
+        self.send_body(stream_id, &body).await;
+    }
+
+    /// Send one body on a stream, inside the credit of the Controller.
+    pub async fn send_body(&mut self, stream_id: u32, body: &[u8]) {
+        let frame = self
+            .session
+            .mux_mut()
+            .build_data_frame(stream_id, body)
+            .expect("the data frame must build");
+        write_frame(&mut self.stream, &frame)
+            .await
+            .expect("the frame must reach the Target");
+    }
+
+    /// Send one start message with one command text.
+    pub async fn start_command(&mut self, stream_id: u32, command: &str) {
+        self.send(
+            stream_id,
+            &ExecMsg::Start {
+                words: vec![command.to_string()],
+                cwd: None,
+            },
+        )
+        .await;
+    }
+
+    /// Give credit back to the Target for one message.
+    pub async fn grant_credit(&mut self, stream_id: u32, bytes: u32) {
+        let frame = self
+            .session
+            .mux_mut()
+            .build_credit(stream_id, bytes)
+            .expect("the credit frame must build");
+        if let Some(frame) = frame {
+            write_frame(&mut self.stream, &frame)
+                .await
+                .expect("the frame must reach the Target");
+        }
+    }
+
+    /// The credit that the Target may still spend on one stream.
+    pub fn target_credit(&self, stream_id: u32) -> Option<u32> {
+        self.session
+            .mux()
+            .credit_for(stream_id, CreditDirection::Receive)
+    }
+
+    /// Read one frame of the Target and take its event.
+    pub async fn next_event(&mut self) -> MuxEvent {
+        self.next_event_within(STEP).await
+    }
+
+    /// Read one frame of the Target inside a bound.
+    pub async fn next_event_within(&mut self, bound: Duration) -> MuxEvent {
+        loop {
+            let frame = tokio::time::timeout(bound, read_frame(&mut self.stream))
+                .await
+                .expect("a frame must arrive inside the bound")
+                .expect("the frame must read");
+            if let Some(event) = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Target must be valid")
+            {
+                return event;
+            }
+        }
+    }
+
+    /// Take the next exec message of one stream.
+    ///
+    /// The call returns nothing when the Target closes the stream. It
+    /// gives the credit of each message back, so a long output keeps
+    /// flowing.
+    pub async fn next_message(&mut self, stream_id: u32) -> Option<ExecMsg> {
+        loop {
+            if let Some(message) = self
+                .pending
+                .get_mut(&stream_id)
+                .and_then(std::collections::VecDeque::pop_front)
+            {
+                return Some(message);
+            }
+            if self.closed.contains(&stream_id) {
+                return None;
+            }
+            match self.next_event().await {
+                MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                } => {
+                    let message =
+                        lptr_cap_terminal::wire::decode(&data).expect("the message must decode");
+                    if self.auto_credit {
+                        // The charge of one frame returns, so the two
+                        // ends hold the same number.
+                        self.grant_credit(id, lptr_secure::mux::data_charge(data.len()))
+                            .await;
+                    }
+                    self.pending.entry(id).or_default().push_back(message);
+                }
+                MuxEvent::StreamClosed { stream_id: id } => {
+                    self.closed.insert(id);
+                }
+                MuxEvent::Credit { .. } => continue,
+                other => panic!("unexpected event on stream {stream_id}: {other:?}"),
+            }
+        }
+    }
+
+    /// Take the next message of one stream inside a bound.
+    ///
+    /// The call returns nothing at the bound and at the close of the
+    /// stream. A case of the flow control reads the stall with it.
+    pub async fn try_next_message(&mut self, stream_id: u32, bound: Duration) -> Option<ExecMsg> {
+        loop {
+            if let Some(message) = self
+                .pending
+                .get_mut(&stream_id)
+                .and_then(std::collections::VecDeque::pop_front)
+            {
+                return Some(message);
+            }
+            if self.closed.contains(&stream_id) {
+                return None;
+            }
+            let frame = match tokio::time::timeout(bound, read_frame(&mut self.stream)).await {
+                Ok(Ok(frame)) => frame,
+                // The bound passed, or the stream of the peer ended.
+                _ => return None,
+            };
+            let event = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Target must be valid");
+            match event {
+                Some(MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                }) => {
+                    let message =
+                        lptr_cap_terminal::wire::decode(&data).expect("the message must decode");
+                    if self.auto_credit {
+                        self.grant_credit(id, lptr_secure::mux::data_charge(data.len()))
+                            .await;
+                    }
+                    self.pending.entry(id).or_default().push_back(message);
+                }
+                Some(MuxEvent::StreamClosed { stream_id: id }) => {
+                    self.closed.insert(id);
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Read every message of one exec until its end.
+    ///
+    /// The call returns the output of both descriptors and the exit
+    /// message.
+    pub async fn read_exec(&mut self, stream_id: u32) -> ExecResult {
+        let mut result = ExecResult::default();
+        while let Some(message) = self.next_message(stream_id).await {
+            match message {
+                ExecMsg::Started { id } => result.id = Some(id),
+                ExecMsg::Output { fd, data } => {
+                    if fd == lptr_cap_terminal::wire::FD_STDERR {
+                        result.stderr.extend_from_slice(&data);
+                    } else {
+                        result.stdout.extend_from_slice(&data);
+                    }
+                }
+                ExecMsg::Error { code } => {
+                    result.error = Some(code);
+                    break;
+                }
+                ExecMsg::Exit { code, signal } => {
+                    result.code = code;
+                    result.signal = signal;
+                    break;
+                }
+                other => panic!("the Target must send no {}", other.kind()),
+            }
+        }
+        result
+    }
+
+    /// Wait until the Session of the Target is gone.
+    pub async fn session_ended(&self) -> bool {
+        let deadline = std::time::Instant::now() + STEP;
+        while std::time::Instant::now() < deadline {
+            let gone = self
+                .daemon
+                .sessions()
+                .lock()
+                .expect("the table lock must hold")
+                .get(&self.peer.device_id())
+                .is_none();
+            if gone {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    /// Wait until the registry of the Target holds no process.
+    pub async fn registry_empty_within(&self, bound: Duration) -> bool {
+        let deadline = std::time::Instant::now() + bound;
+        while std::time::Instant::now() < deadline {
+            if self.daemon.processes().is_empty() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        self.daemon.processes().is_empty()
+    }
+
+    /// Wait until the registry of the Target holds a number of entries.
+    pub async fn wait_for_processes(&self, count: usize) -> bool {
+        let deadline = std::time::Instant::now() + STEP;
+        while std::time::Instant::now() < deadline {
+            if self.daemon.processes().len() == count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+}
+
+/// What one exec carried back to the Controller.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    /// The registry identifier of the process.
+    pub id: Option<String>,
+    /// The standard output of the command.
+    pub stdout: Vec<u8>,
+    /// The error output of the command.
+    pub stderr: Vec<u8>,
+    /// The exit code of the command.
+    pub code: Option<i32>,
+    /// The signal that ended the command.
+    pub signal: Option<i32>,
+    /// The refusal code of the Target.
+    pub error: Option<String>,
+}

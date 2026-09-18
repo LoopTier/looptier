@@ -1,0 +1,460 @@
+//! Simulation tests of one command on a gated stream.
+//!
+//! The Target is a real Service with its stream gate, its provider
+//! registry, and its process registry. The Controller end is a raw peer
+//! that the case drives frame by frame. No real network takes part, and
+//! every command is a real child process of the test.
+
+mod common;
+
+use common::exec::{ExecFixture, STEP, TERMINAL};
+use lptr_cap_terminal::ExecMsg;
+use lptr_cap_terminal::wire::{FD_STDERR, FD_STDOUT};
+use lptr_secure::mux::MuxEvent;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tracing_subscriber::EnvFilter;
+
+/// A log sink that keeps every byte of the captured log.
+#[derive(Clone)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// Return an empty sink.
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// Return the whole captured log as one text.
+    fn text(&self) -> String {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .clone();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut out = self.0.lock().unwrap_or_else(|held| held.into_inner());
+        out.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// One command carries both outputs and its exit code.
+///
+/// The Controller reads the identifier of the process, the bytes of
+/// each descriptor in its own order, and the exit code of the command.
+/// The registry of the Target holds no entry after the exit.
+///
+/// Falsification: drop the standard error reader of `relay`
+/// (`lptr-cap-terminal/src/provider.rs`). The error output then stays
+/// empty and the case goes RED.
+#[tokio::test]
+async fn exec_streams_stdout_and_stderr_in_order() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(
+            stream_id,
+            "echo one; echo two; echo first 1>&2; echo second 1>&2; exit 3",
+        )
+        .await;
+
+    let result = fixture.read_exec(stream_id).await;
+    assert!(
+        result.id.is_some_and(|id| id.len() == 8),
+        "the Target names the process of the command"
+    );
+    assert_eq!(
+        result.stdout, b"one\ntwo\n",
+        "the standard output keeps its own order"
+    );
+    assert_eq!(
+        result.stderr, b"first\nsecond\n",
+        "the error output keeps its own order"
+    );
+    assert_eq!(result.code, Some(3), "the exit code of the command crosses");
+    assert_eq!(
+        result.signal, None,
+        "a command that ends alone has no signal"
+    );
+    assert!(
+        fixture.registry_empty_within(STEP).await,
+        "the entry must leave the registry after the status"
+    );
+}
+
+/// Two commands of one Controller run on two streams.
+///
+/// Each stream carries its own identifier, its own output, and its own
+/// exit code. The second command ends first, so its answers come first.
+///
+/// Falsification: let the session task give every admitted stream the
+/// same handle. The two answers then meet on one stream and the case
+/// goes RED.
+#[tokio::test]
+async fn two_execs_run_on_two_streams() {
+    let mut fixture = ExecFixture::start().await;
+    let slow = fixture.open_exec().await;
+    let quick = fixture.open_exec().await;
+    assert_ne!(slow, quick, "the two commands take two streams");
+
+    fixture.start_command(slow, "sleep 3; echo a; exit 1").await;
+    fixture
+        .start_command(quick, "sleep 1; echo b; exit 2")
+        .await;
+
+    assert!(
+        fixture.wait_for_processes(2).await,
+        "the registry must hold one entry per command"
+    );
+
+    let quick_result = fixture.read_exec(quick).await;
+    assert_eq!(
+        quick_result.stdout, b"b\n",
+        "the quick command answers first"
+    );
+    assert_eq!(quick_result.code, Some(2), "each command keeps its code");
+
+    let slow_result = fixture.read_exec(slow).await;
+    assert_eq!(
+        slow_result.stdout, b"a\n",
+        "the slow command keeps its own output"
+    );
+    assert_eq!(slow_result.code, Some(1), "each command keeps its code");
+    assert_ne!(
+        quick_result.id, slow_result.id,
+        "each command keeps its own registry identifier"
+    );
+    assert!(
+        fixture.registry_empty_within(STEP).await,
+        "both entries must leave the registry"
+    );
+}
+
+/// Every byte of a binary output crosses unchanged.
+///
+/// The command writes every byte value. The Controller compares the
+/// bytes with the reference.
+///
+/// Falsification: let the output field of `ExecMsg` drop its byte
+/// string helper (`lptr-cap-terminal/src/wire.rs`). The body then
+/// carries numbers, and the length of the message breaks the frame
+/// bound, so the case goes RED.
+#[tokio::test]
+async fn binary_bytes_unchanged() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    // The command writes 64 KiB of every byte value, in order.
+    fixture
+        .start_command(
+            stream_id,
+            "for i in $(seq 1 256); do printf '%b' \
+             \"$(printf '\\\\%03o' $(seq 0 255))\"; done",
+        )
+        .await;
+
+    let result = fixture.read_exec(stream_id).await;
+    assert_eq!(result.code, Some(0), "the command must end with zero");
+    let mut reference = Vec::new();
+    for _ in 0..256 {
+        reference.extend(0u8..=255);
+    }
+    assert_eq!(
+        result.stdout.len(),
+        reference.len(),
+        "the byte count must match"
+    );
+    assert_eq!(result.stdout, reference, "every byte must cross unchanged");
+}
+
+/// One exec crosses a key update of the channel.
+///
+/// The Session refreshes its traffic keys under the output of the
+/// command. Every byte still arrives, and the exit code follows.
+///
+/// Falsification: let `update_traffic_keys` (`src/lib.rs`) skip the
+/// refresh. The log assertion then finds no key update and the case
+/// goes RED.
+#[tokio::test]
+async fn exec_crosses_key_update() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    // The volume trigger of this Session is one block of output.
+    let mut fixture =
+        ExecFixture::start_with_policy(Some((32 * 1024, lptr_secure::TIME_TRIGGER))).await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(stream_id, "head -c 1048576 /dev/zero; exit 7")
+        .await;
+
+    let result = fixture.read_exec(stream_id).await;
+    assert_eq!(
+        result.stdout.len(),
+        1_048_576,
+        "every byte of the command must arrive"
+    );
+    assert!(
+        result.stdout.iter().all(|byte| *byte == 0),
+        "the bytes must cross unchanged"
+    );
+    assert_eq!(result.code, Some(7), "the exit code follows the output");
+
+    drop(guard);
+    let log = sink.text();
+    assert!(
+        log.contains("key update sent"),
+        "the Session must refresh its keys under the output: {log}"
+    );
+}
+
+/// A message before the start message closes the Session.
+///
+/// The Target answers nothing, starts no process, and closes the whole
+/// Session of that Controller.
+///
+/// Falsification: let the violation arm of `read_start`
+/// (`lptr-cap-terminal/src/provider.rs`) close the stream alone. The
+/// Session then stays open and the case goes RED.
+#[tokio::test]
+async fn exec_before_start_closes_session() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .send(
+            stream_id,
+            &ExecMsg::Output {
+                fd: FD_STDOUT,
+                data: b"from the controller".to_vec(),
+            },
+        )
+        .await;
+
+    assert!(
+        fixture.session_ended().await,
+        "a message before the start must close the Session"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        0,
+        "the Target must start no process"
+    );
+}
+
+/// A second start message closes the Session.
+///
+/// The process of the first command ends with that Session, and the
+/// registry keeps no entry.
+///
+/// Falsification: let the data arm of `inbound`
+/// (`lptr-cap-terminal/src/provider.rs`) ignore a second start. The
+/// Session then stays open and the case goes RED.
+#[tokio::test]
+async fn second_exec_start_closes_session() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, "sleep 30").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    fixture.start_command(stream_id, "id").await;
+    assert!(
+        fixture.session_ended().await,
+        "a second start must close the Session"
+    );
+    assert!(
+        fixture.registry_empty_within(STEP).await,
+        "the entry must leave the registry within the grace"
+    );
+}
+
+/// The log of one exec holds no command text and no output.
+///
+/// The Target writes one line at the start and one at the end. The
+/// start line names the peer, the process, the first word, and the
+/// length. No line holds the rest of the command, and no line holds one
+/// byte of the output.
+///
+/// Falsification: log the command of the entry in `RegistryPort::register`
+/// (`src/process/terminal.rs`). The text assertion then goes RED.
+#[tokio::test]
+async fn exec_log_lines_redacted() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    let command = "echo MARKER-7f3a";
+    fixture.start_command(stream_id, command).await;
+    let result = fixture.read_exec(stream_id).await;
+    assert_eq!(result.stdout, b"MARKER-7f3a\n", "the command must run");
+
+    drop(guard);
+    let log = sink.text();
+    assert!(
+        log.contains("exec start"),
+        "the Target must write the start line: {log}"
+    );
+    assert!(
+        log.contains("exec end"),
+        "the Target must write the end line: {log}"
+    );
+    assert_eq!(
+        log.matches("exec start").count(),
+        1,
+        "one command writes one start line"
+    );
+    assert_eq!(
+        log.matches("exec end").count(),
+        1,
+        "one command writes one end line"
+    );
+    assert!(
+        !log.contains("MARKER-7f3a"),
+        "no line holds the command text or the output: {log}"
+    );
+    assert!(
+        log.contains("first=echo"),
+        "the start line names the first word: {log}"
+    );
+    assert!(
+        log.contains(&format!("bytes={}", command.len())),
+        "the start line names the byte length: {log}"
+    );
+    assert!(
+        log.contains("status=code 0"),
+        "the end line names the exit status: {log}"
+    );
+}
+
+/// The stream close ends the process group of the command.
+///
+/// The Controller closes its stream. The Target signals the group,
+/// waits for the status, and drops the entry.
+///
+/// Falsification: let the closed arm of `inbound`
+/// (`lptr-cap-terminal/src/provider.rs`) keep the command. The registry
+/// then holds its entry and the case goes RED.
+#[tokio::test]
+async fn stream_close_ends_the_command() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, "sleep 30").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let frame = fixture
+        .session
+        .mux()
+        .build_close_stream(stream_id)
+        .expect("the close frame must build");
+    fixture.session.mux_mut().close_stream(stream_id);
+    lptr_secure::session::write_frame(&mut fixture.stream, &frame)
+        .await
+        .expect("the close must reach the Target");
+
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the entry must leave the registry within five seconds"
+    );
+}
+
+/// A stream of a peer without a grant starts no command.
+///
+/// The gate refuses the stream before the provider reads one message.
+/// The Target starts no process and keeps no entry.
+///
+/// Falsification: admit every stream in `StreamGate::answer`
+/// (`src/lib.rs`). The refusal assertion then goes RED.
+#[tokio::test]
+async fn no_grant_refused_within_five_seconds_no_entry() {
+    let mut fixture = ExecFixture::start().await;
+    // The Target takes the grant of the Controller back.
+    {
+        let mut store = fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        store
+            .remove_grant(&fixture.peer_id())
+            .expect("the grant must leave the store");
+    }
+
+    let stream_id = fixture.open(TERMINAL).await;
+    let refusal = tokio::time::timeout(Duration::from_secs(5), fixture.gate_answer(stream_id))
+        .await
+        .expect("the refusal must come inside five seconds");
+    assert_eq!(
+        refusal.as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "a Controller without a grant reads the grant refusal"
+    );
+
+    // The refused stream carries no command.
+    assert!(
+        matches!(
+            fixture.next_event().await,
+            MuxEvent::StreamClosed { stream_id: id } if id == stream_id
+        ),
+        "the Target must close the refused stream"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        0,
+        "the refusal starts no process"
+    );
+}
+
+/// A command that writes to the error output alone still ends.
+///
+/// The case covers the descriptor of the error output on its own, so a
+/// reader that ends early cannot hide the exit status.
+///
+/// Falsification: let `relay` (`lptr-cap-terminal/src/provider.rs`)
+/// wait for the standard output alone. The case then holds at the bound
+/// and goes RED.
+#[tokio::test]
+async fn stderr_only_command_ends() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(stream_id, "echo only 1>&2; exit 4")
+        .await;
+    let result = fixture.read_exec(stream_id).await;
+    assert!(result.stdout.is_empty(), "the command writes no output");
+    assert_eq!(result.stderr, b"only\n", "the error output crosses");
+    assert_eq!(result.code, Some(4), "the exit code crosses");
+    assert_eq!(
+        result.stderr.iter().filter(|byte| **byte == b'\n').count(),
+        1,
+        "the descriptor of the error output keeps its bytes"
+    );
+    let _ = FD_STDERR;
+}

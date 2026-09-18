@@ -7,6 +7,7 @@
 
 mod common;
 
+use common::exec::ExecFixture;
 use common::{Party, accept_as, dial_as};
 use lptr_daemon::{STREAM_INBOUND_DEPTH, SessionCmd, StreamEvent, StreamHandle, run_session};
 use lptr_identity::DeviceId;
@@ -960,4 +961,111 @@ async fn a_busy_stream_starves_no_other_stream() {
     for writer in writers {
         writer.abort();
     }
+}
+
+/// A Controller that reads no credit holds the Target at one window.
+///
+/// The command writes sixteen windows of output. The Controller reads
+/// every frame and gives no credit back. The Target therefore sends one
+/// window and stops, and the command blocks on its pipe.
+///
+/// Falsification: let `read_pipe`
+/// (`lptr-cap-terminal/src/spawn.rs`) read before it takes the credit.
+/// The Target then sends far more than one window and the case goes
+/// RED.
+#[tokio::test]
+async fn slow_consumer_holds_target_at_one_mib() {
+    let mut fixture = ExecFixture::start().await;
+    // The Controller reads the frames and grants nothing.
+    fixture.auto_credit = false;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(stream_id, "head -c 16777216 /dev/zero; echo done 1>&2")
+        .await;
+
+    let mut received = 0usize;
+    let mut started = false;
+    while let Some(message) = fixture
+        .try_next_message(stream_id, Duration::from_millis(500))
+        .await
+    {
+        match message {
+            lptr_cap_terminal::ExecMsg::Started { .. } => started = true,
+            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
+            other => panic!("the Target must send no {}", other.kind()),
+        }
+    }
+    assert!(started, "the Target must report the start of the command");
+    assert!(
+        received <= INITIAL_STREAM_CREDIT as usize,
+        "the Target must hold at most one window: {received} bytes"
+    );
+    assert!(
+        received + 64 * 1024 >= INITIAL_STREAM_CREDIT as usize,
+        "the Target must spend its whole window: {received} bytes"
+    );
+    // The command still stands: it waits on its pipe, and the registry
+    // holds its entry.
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        1,
+        "the command must wait on its pipe"
+    );
+}
+
+/// The credit of the Controller starts the output again.
+///
+/// The Controller holds the Target at one window, then gives the credit
+/// of the bytes that it took. Every byte of the command then arrives,
+/// and the exit status follows.
+///
+/// Falsification: drop the `give` call of the credit arm of `inbound`
+/// (`lptr-cap-terminal/src/provider.rs`). The output then stays at one
+/// window and the case goes RED at the bound.
+#[tokio::test]
+async fn credit_refill_resumes_output() {
+    /// The output of the command: sixteen windows.
+    const TOTAL: usize = 16 * 1024 * 1024;
+
+    let mut fixture = ExecFixture::start().await;
+    fixture.auto_credit = false;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(stream_id, &format!("head -c {TOTAL} /dev/zero; exit 5"))
+        .await;
+
+    let mut received = 0usize;
+    let mut code = None;
+    let mut stalled = 0usize;
+    loop {
+        let Some(message) = fixture
+            .try_next_message(stream_id, Duration::from_millis(500))
+            .await
+        else {
+            // The window of the Target is empty. The Controller takes
+            // the bytes and gives the credit back.
+            assert!(
+                received > stalled,
+                "the Target must send more after each refill"
+            );
+            stalled = received;
+            if received >= TOTAL {
+                break;
+            }
+            let taken = u32::try_from(received).unwrap_or(u32::MAX);
+            fixture.grant_credit(stream_id, taken).await;
+            continue;
+        };
+        match message {
+            lptr_cap_terminal::ExecMsg::Started { .. } => {}
+            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
+            lptr_cap_terminal::ExecMsg::Exit { code: end, .. } => {
+                code = end;
+                break;
+            }
+            other => panic!("the Target must send no {}", other.kind()),
+        }
+    }
+    assert_eq!(received, TOTAL, "every byte of the command must arrive");
+    assert_eq!(code, Some(5), "the exit code follows the output");
 }

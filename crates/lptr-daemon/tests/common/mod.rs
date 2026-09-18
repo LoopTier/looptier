@@ -4,6 +4,8 @@
 //! handshake of the current version over a byte stream. No real network
 //! takes part.
 
+pub mod exec;
+
 use std::sync::{Arc, Mutex};
 
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner, SpkiDer};

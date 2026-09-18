@@ -564,6 +564,12 @@ pub struct Daemon {
     /// The armed step pauses of the Service. Test use only.
     #[cfg(any(test, feature = "test-util"))]
     step_pauses: session_lifecycle::StepPauses,
+    /// The key update triggers of a new Session. Test use only.
+    ///
+    /// A simulation lowers the volume trigger, so a short flow crosses
+    /// a key update. Production keeps the triggers of the protocol.
+    #[cfg(any(test, feature = "test-util"))]
+    key_update_triggers: Mutex<Option<(u64, Duration)>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1526,6 +1532,8 @@ impl Daemon {
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
+            #[cfg(any(test, feature = "test-util"))]
+            key_update_triggers: Mutex::new(None),
         })
     }
 
@@ -1618,6 +1626,28 @@ impl Daemon {
             Arc::clone(&self.providers),
             Arc::clone(&self.terminal),
         )
+    }
+
+    /// Set the key update triggers of every new Session. Test use only.
+    ///
+    /// A simulation lowers the volume trigger, so a short flow crosses
+    /// a key update.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_key_update_triggers_for_test(&self, bytes: u64, time: Duration) {
+        if let Ok(mut triggers) = self.key_update_triggers.lock() {
+            *triggers = Some((bytes, time));
+        }
+    }
+
+    /// The key update policy of a new Session of this Service.
+    pub(crate) fn key_update_policy(&self) -> lptr_secure::KeyUpdatePolicy {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(triggers) = self.key_update_triggers.lock()
+            && let Some((bytes, time)) = *triggers
+        {
+            return lptr_secure::KeyUpdatePolicy::with_triggers(bytes, time);
+        }
+        lptr_secure::KeyUpdatePolicy::new()
     }
 
     /// Return the terminal capability of this Service.

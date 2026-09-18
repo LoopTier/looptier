@@ -1078,6 +1078,8 @@ impl Daemon {
             gate: Some(self.stream_gate()),
             cancel: Some(connection.cancel_signal()),
         };
+        // The Session of a simulation can carry its own triggers.
+        let policy = self.key_update_policy();
         let (activate, ready) = tokio::sync::oneshot::channel();
         let task_peer = peer.clone();
         let task_sessions = Arc::clone(&self.sessions);
@@ -1099,7 +1101,7 @@ impl Daemon {
                     task_sessions,
                     task_channels,
                     receiver,
-                    lptr_secure::KeyUpdatePolicy::new(),
+                    policy,
                 )
                 .await;
                 // The loop ends as a removed Session at the cancel
