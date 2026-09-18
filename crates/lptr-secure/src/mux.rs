@@ -311,11 +311,11 @@ impl Mux {
     ///
     /// The caller passes the bytes that it handed to its consumer. The
     /// call raises the receive credit of that stream by the same
-    /// number, never over [`INITIAL_STREAM_CREDIT`], and returns the
-    /// frame that carries it.
+    /// number. The credit never grows over [`INITIAL_STREAM_CREDIT`].
+    /// The call returns the frame that carries the number.
     ///
-    /// The call returns nothing when the stream is closed, when its
-    /// purpose carries no credit, or when the window is already full.
+    /// The call returns nothing in three cases. The stream is closed,
+    /// its purpose carries no credit, or the window is already full.
     /// The caller then sends no frame.
     pub fn build_credit(
         &mut self,
@@ -652,11 +652,11 @@ impl Mux {
     /// stream that gains the credit. The credit never grows over
     /// [`INITIAL_STREAM_CREDIT`].
     ///
-    /// A message for a stream that this end closed, and a message for a
-    /// stream outside the credit rule, change nothing and create no
-    /// entry. The peer can send the message before the close reaches
-    /// it, so the race is not a violation. A flood of such messages
-    /// therefore grows no table.
+    /// A message for a stream that this end closed changes nothing. A
+    /// message for a stream outside the credit rule changes nothing
+    /// either. Neither one creates an entry. The peer can send the
+    /// message before the close reaches it, so the race is not a
+    /// violation. A flood of such messages therefore grows no table.
     fn handle_credit(
         &mut self,
         stream_id: u32,
@@ -1120,8 +1120,9 @@ mod tests {
     /// The credit counters follow the data of each direction.
     ///
     /// Both ends start at the full window. A DATA frame lowers the send
-    /// credit of the sender and the receive credit of the receiver by
-    /// the same number. A CREDIT message raises the send credit again.
+    /// credit of the sender. It lowers the receive credit of the
+    /// receiver by the same number. A CREDIT message raises the send
+    /// credit again.
     ///
     /// Falsification: let `credit_for` answer the send credit for both
     /// directions. The receive assertions then go RED.
@@ -1203,8 +1204,8 @@ mod tests {
     /// Data over the receive credit closes the session.
     ///
     /// The receiver keeps a counter per stream. A frame that carries
-    /// more bytes than the counter is a protocol violation, and the
-    /// session loop closes the session on it.
+    /// more bytes than the counter is a protocol violation. The session
+    /// loop closes the session on it.
     ///
     /// Falsification: remove the credit check in `handle_data`. The
     /// last match then goes RED.

@@ -16,8 +16,8 @@ use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
 ///
-/// The value matches the stream cap of one Session, so one Controller
-/// with every stream open still meets a bound here.
+/// The value matches the stream cap of one Session. One Controller with
+/// every stream open therefore meets a bound here.
 pub const MAX_PROCESSES: usize = 256;
 
 /// The largest number of processes of one Controller.
@@ -76,8 +76,9 @@ impl ProcessState {
 /// The signal that ends one process.
 ///
 /// The owner of the process waits on this signal. The Service raises it
-/// at a revoke, at the end of a Session, at a stop of the Controller,
-/// and at its own stop. The signal rises once and stays up.
+/// at a revoke and at the end of a Session. It also raises it at a stop
+/// of the Controller and at its own stop. The signal rises once and
+/// stays up.
 #[derive(Debug, Default)]
 pub struct EndSignal {
     /// Whether the end was asked for.
@@ -104,8 +105,8 @@ impl EndSignal {
 
     /// Wait until the end is asked for.
     ///
-    /// The call registers the wake-up before it reads the flag, so a
-    /// signal that rises in between still reaches the waiter.
+    /// The call registers the wake-up before it reads the flag. A
+    /// signal that rises in between therefore reaches the waiter.
     pub async fn wait(&self) {
         loop {
             let waiting = self.notify.notified();

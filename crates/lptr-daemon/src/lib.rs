@@ -1146,7 +1146,7 @@ pub enum SessionCmd {
     /// Open one stream of a purpose and hand its handle back.
     ///
     /// The session task owns the stream. It sends every message of the
-    /// handle as a DATA frame inside the credit, and it routes every
+    /// handle as a DATA frame inside the credit. It routes every
     /// inbound frame of the stream to the handle. A session that ends
     /// closes the handle.
     OpenStream {
@@ -1219,8 +1219,8 @@ pub enum StreamError {
 /// The owner reads the inbound messages with [`StreamHandle::recv`] and
 /// writes outbound messages with [`StreamHandle::send`]. The session
 /// task carries every byte inside the credit of the stream. A send that
-/// waits therefore stops the work of the owner, and the process at the
-/// far end blocks on its pipe.
+/// waits therefore stops the work of the owner. The process at the far
+/// end then blocks on its pipe.
 ///
 /// The handle closes its stream when it drops.
 #[derive(Debug)]
@@ -3128,10 +3128,10 @@ impl SessionTaskContext {
 
 /// The session side of one handed-out stream.
 ///
-/// The slot holds the two ends that the handle does not own. It also
-/// holds the one body that waits for credit and the credit that waits
-/// for room in the event channel. Both are bounded, so one slow owner
-/// holds one body and one number.
+/// The slot holds the two ends that the handle does not own. It holds
+/// the one body that waits for credit. It also holds the credit that
+/// waits for room in the event channel. Both are bounded, so one slow
+/// owner holds one body and one number.
 #[derive(Debug)]
 struct StreamSlot {
     /// The outbound messages of the handle.
@@ -3418,8 +3418,8 @@ where
 /// Send the message bodies that wait for the credit of the peer.
 ///
 /// One stream holds at most one waiting body. The call runs at the top
-/// of each turn of the session loop, so a CREDIT of the peer moves the
-/// body on the next turn.
+/// of each turn of the session loop. A CREDIT of the peer therefore
+/// moves the body on the next turn.
 async fn flush_stream_bodies<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
@@ -3722,9 +3722,9 @@ where
                     let key_update_at = key_update
                         .time_deadline()
                         .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
-                    // The streams of this session start each turn: a body
-                    // that waited for credit goes out, and a credit that
-                    // waited for room reaches its owner.
+                    // The streams of this session start each turn. A
+                    // body that waited for credit goes out. A credit
+                    // that waited for room reaches its owner.
                     {
                         let live = GatedSession {
                             sessions: sessions.as_ref(),
