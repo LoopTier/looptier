@@ -2429,8 +2429,9 @@ mod tests {
     /// link time. Each row holds the name, the link time, and the online
     /// state.
     ///
-    /// Falsification: read the grants in `controlled_points`. The list
-    /// then holds another set of rows and the case goes RED.
+    /// Falsification: read the grant marker in `controlled_points`. The
+    /// run then fails on "the list must hold the two links in the order
+    /// of the link time".
     #[tokio::test]
     async fn control_list_reads_the_links_only() {
         let (daemon, _tmp) = test_daemon();

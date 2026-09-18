@@ -117,9 +117,9 @@ fn entries_of(json: &serde_json::Value, peer_id: &str) -> Vec<serde_json::Value>
 /// and the second row reads offline. The JSON form holds the same
 /// state. Neither end opens a Session for the list.
 ///
-/// Falsification: answer every Point as online in `handle_control_list`
-/// of `lptr-daemon/src/router.rs`. The second row then reads online and
-/// the case goes RED.
+/// Falsification: set `online` to true in `handle_control_list` of
+/// `lptr-daemon/src/router.rs`. The run then fails on "the stopped
+/// Point is offline".
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_control_list_two_rows_and_status() {
@@ -220,9 +220,9 @@ fn lan_control_list_two_rows_and_status() {
 /// exits with zero. The JSON form holds an empty list. The service
 /// writes no trust file.
 ///
-/// Falsification: return an error for an empty list in
-/// `handle_control_list` of `lptr-daemon/src/router.rs`. The command
-/// then exits with one and the case goes RED.
+/// Falsification: return the no-link error for an empty list in
+/// `handle_control_list` of `lptr-daemon/src/router.rs`. The run then
+/// fails on "an empty list must exit with zero".
 #[test]
 fn lan_control_list_empty_exits_zero() {
     let tmp = TempDir::new().expect("the data directory must exist");
@@ -261,9 +261,9 @@ fn lan_control_list_empty_exits_zero() {
 /// `control list` holds the second Point alone, in the table and in
 /// the JSON form. `grant list` holds the first Point alone.
 ///
-/// Falsification: read the records with a grant in `controlled_points`
-/// of `lptr-daemon/src/router.rs`. `control list` then holds the first
-/// Point and the case goes RED.
+/// Falsification: read the grant marker in `controlled_points` of
+/// `lptr-daemon/src/router.rs`. The run then fails on "the Point that
+/// controls mine must not be in control list".
 #[test]
 fn lan_grant_only_peer_not_in_control_list() {
     let dirs = points(3);
@@ -321,8 +321,8 @@ fn lan_grant_only_peer_not_in_control_list() {
 /// value is the link time, and its GRANTED value is the grant time.
 ///
 /// Falsification: read the grant time for SINCE in `controlled_points`
-/// of `lptr-daemon/src/router.rs`. The SINCE value then shows the grant
-/// time and the case goes RED.
+/// of `lptr-daemon/src/router.rs`. The run then fails on "SINCE must
+/// hold the link time".
 #[test]
 fn lan_both_directions_in_both_lists() {
     let dirs = points(4);
@@ -397,9 +397,9 @@ fn lan_both_directions_in_both_lists() {
 /// `stream_gate::revoked_point_terminal_stream_gets_no_grant` covers
 /// the terminal stream.
 ///
-/// Falsification: dial each listed Point in `handle_control_list` of
-/// `lptr-daemon/src/router.rs`. A Session then opens during the list
-/// and the case goes RED.
+/// Falsification: call `get_or_dial` for each row in
+/// `handle_control_list` of `lptr-daemon/src/router.rs`. The run then
+/// fails on "the list must open no Session at my Point".
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_stale_revoke_still_listed_no_connection() {
@@ -489,7 +489,8 @@ fn lan_stale_revoke_still_listed_no_connection() {
 /// same time.
 ///
 /// Falsification: drop the `since` key in `print_control_list_json` of
-/// `lptr/src/commands/control.rs`. The key assertion then goes RED.
+/// `lptr/src/commands/control.rs`. The run then fails on "each entry
+/// holds the four keys".
 #[test]
 fn lan_control_list_json_shape() {
     let dirs = points(4);
