@@ -18,8 +18,8 @@ use lptr_daemon::network::NetworkType;
 use lptr_daemon::{AuthzError, Capability, GrantStreamAnswer, SessionRequest};
 use lptr_identity::DeviceId;
 use lptr_ipc::{
-    CMD_GRANT_ADD, ClientMsg, ControlRequestUpdate, GrantAddParams, GrantAddResult,
-    PROTOCOL_VERSION, ServerMsg, encode_body, read_msg, write_msg,
+    CMD_GRANT_ADD, ClientMsg, GrantAddParams, GrantAddResult, GrantAllowResult, PROTOCOL_VERSION,
+    ServerMsg, encode_body, read_msg, write_msg,
 };
 use lptr_secure::{DialKind, HandshakeOutcome, SessionMode};
 use lptr_transport::stack::{
@@ -54,17 +54,21 @@ const MATERIAL: [u8; 32] = [7u8; 32];
 /// The number of frames that the responder sends before its answer.
 ///
 /// The responder answers `link_info`, then `verify_start`, then
-/// `verify_result`. A relay that keeps two frames drops the answer.
+/// `link_ack`. A relay that keeps two frames drops the answer.
 const FRAMES_BEFORE_THE_ANSWER: usize = 2;
 
 // ---------------------------------------------------------------------------
 // The first-contact harness
 // ---------------------------------------------------------------------------
 
-/// What the person at the peer picks.
+/// What the person at the dialer picks.
+///
+/// The dialer of a grant flow writes the grant, so the dialer
+/// validates the pick. The person there reads the symbols from the
+/// screen of the peer and picks the card that carries them.
 #[derive(Clone, Copy)]
 enum Pick {
-    /// The card that carries the symbols of the dialer.
+    /// The card that carries the symbols of the handshake.
     True,
     /// A card that carries other symbols.
     Wrong,
@@ -114,9 +118,9 @@ async fn relay_frames<R, W>(
     let _ = to.shutdown().await;
 }
 
-/// What the two stores held while the confirmation was on the wire.
+/// What the two stores held while the acknowledgement was on the wire.
 ///
-/// The peer writes its marker before it sends the confirmation. The
+/// The peer writes its marker before it sends the acknowledgement. The
 /// dialer writes its grant after it reads that message. A snapshot
 /// while the message travels therefore shows the order of the two
 /// writes.
@@ -142,10 +146,11 @@ struct OfferEnd {
 
 /// Run one first-contact `grant add` offer between two Services.
 ///
-/// The dialer offers control of itself with the grant kind. Both ends
-/// run the production link runners over a relay of frames. `keep` drops
-/// the frames of the peer above that count, so a case observes a lost
-/// message.
+/// The dialer offers control of itself with the grant kind. The person
+/// at the peer allows the offer, and the person at the dialer picks a
+/// card. Both ends run the production link runners over a relay of
+/// frames. `keep` drops the frames of the peer above that count, so a
+/// case observes a lost message.
 async fn offer_control(
     dialer: &Service,
     peer: &Service,
@@ -197,7 +202,7 @@ async fn offer_control(
     let dialer_manager = Arc::clone(dialer.daemon.link_manager());
     let dialer_name = dialer.display_name();
     let offer = tokio::spawn(async move {
-        wire::run_initiator(
+        wire::run_initiator_with_pick(
             &mut dialer_io,
             dialer_outcome,
             &peer_id,
@@ -207,6 +212,13 @@ async fn offer_control(
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
             |_, _| {},
+            // The person at the dialer picks a card of this end.
+            move |_id, _cards, true_index| async move {
+                Some(match pick {
+                    Pick::True => true_index,
+                    Pick::Wrong => (true_index + 1) % 3,
+                })
+            },
         )
         .await
     });
@@ -220,12 +232,9 @@ async fn offer_control(
             &peer_name,
             &peer_manager,
             async { ResponderDecision::Allow },
-            move |_id, _cards, true_index| async move {
-                Some(match pick {
-                    Pick::True => true_index,
-                    Pick::Wrong => (true_index + 1) % 3,
-                })
-            },
+            // The person at the peer allows the offer and takes no
+            // pick. The dialer validates.
+            |_id, _cards, _true_index| async move { None },
             |_| {},
         )
         .await
@@ -303,17 +312,20 @@ fn failures_on_disk(service: &Service) -> u32 {
 
 /// The ceremony writes the record of the peer before the grant.
 ///
-/// The dialer offers control of itself. The peer writes its
-/// control-link marker and confirms, and the dialer writes the grant on
-/// that message. The relay reads the two stores while the confirmation
-/// travels, so the case observes the order of the two writes. Each end
-/// holds one record with one marker, and the file of the dialer keeps
-/// the mode of the store. The new Controller then passes the grant
-/// check of the dialer.
+/// The dialer offers control of itself. The person at the peer allows
+/// the offer, and the person at the dialer picks the card. The dialer
+/// validates that pick and sends its result. The peer then writes its
+/// control-link marker and acknowledges, and the dialer writes the
+/// grant on that message. The relay reads the two stores while the
+/// acknowledgement travels, so the case observes the order of the two
+/// writes. Each end holds one record with one marker, and the file of
+/// the dialer keeps the mode of the store. The new Controller then
+/// passes the grant check of the dialer.
 ///
-/// Falsification: write the grant of the dialer before the confirmation
-/// of the peer, in the verification branch of `run_initiator`. The
-/// order assertion of this case then goes RED.
+/// Falsification: write the grant of the dialer before the
+/// acknowledgement of the peer, in `run_grant_initiator` of
+/// `lptr-trust/src/wire.rs`. The order assertion of this case then
+/// goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn first_contact_writes_peer_then_target() {
     let dialer = Service::software();
@@ -322,7 +334,7 @@ async fn first_contact_writes_peer_then_target() {
     let end = offer_control(&dialer, &peer, Pick::True, None).await;
     let order = end
         .order
-        .expect("the confirmation of the peer must reach the relay");
+        .expect("the acknowledgement of the peer must reach the relay");
     let dialer_end = end.dialer.expect("the dialer must finish the offer");
     let peer_end = end.peer.expect("the peer must finish the offer");
     assert!(dialer_end.linked, "the dialer must report the grant");
@@ -333,11 +345,11 @@ async fn first_contact_writes_peer_then_target() {
     // dialer does not.
     assert!(
         order.peer_holds_link,
-        "the peer must write its marker before it confirms"
+        "the peer must write its marker before it acknowledges"
     );
     assert!(
         !order.dialer_holds_grant,
-        "the dialer must write its grant after the confirmation"
+        "the dialer must write its grant after the acknowledgement"
     );
 
     let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold the record");
@@ -398,25 +410,26 @@ async fn first_contact_writes_peer_then_target() {
     }
 }
 
-/// A lost confirmation leaves the record of the peer alone.
+/// A lost acknowledgement leaves the record of the peer alone.
 ///
-/// The relay drops the `verify_result` frame. The peer wrote its marker
+/// The relay drops the `link_ack` frame. The peer wrote its marker
 /// before that frame, so its record stays. The dialer never reads the
 /// message, so it holds no grant. The next run of the command completes,
 /// and the peer keeps its one record.
 ///
-/// Falsification: write the grant of the dialer before the confirmation
-/// arrives. The dialer then holds a grant after the drop, and the case
-/// goes RED.
+/// Falsification: write the grant of the dialer before the
+/// acknowledgement arrives, in `run_grant_initiator` of
+/// `lptr-trust/src/wire.rs`. The dialer then holds a grant after the
+/// drop, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lost_verify_result_leaves_peer_record_only() {
+async fn lost_link_ack_leaves_peer_record_only() {
     let dialer = Service::software();
     let peer = Service::software();
 
     let end = offer_control(&dialer, &peer, Pick::True, Some(FRAMES_BEFORE_THE_ANSWER)).await;
     assert!(
         end.dialer.is_err() || !end.dialer.as_ref().is_ok_and(|result| result.linked),
-        "the dialer must not report a grant without the confirmation"
+        "the dialer must not report a grant without the acknowledgement"
     );
 
     let at_peer = record_of(&peer, &dialer.device_id()).expect("the peer must hold the record");
@@ -462,12 +475,13 @@ async fn lost_verify_result_leaves_peer_record_only() {
 
 /// A wrong pick writes nothing and counts a failure.
 ///
-/// The person at the peer picks a card that carries other symbols. No
-/// end writes a record. The failure counter of the peer rises, because
-/// the peer validates the pick.
+/// The person at the dialer picks a card that carries other symbols.
+/// No end writes a record. The failure counter of the dialer rises,
+/// because the dialer writes the grant and validates the pick.
 ///
-/// Falsification: return true from `validate_pick` for every pick. The
-/// stores then hold records and the case goes RED.
+/// Falsification: return `Ok(true)` from `validate_pick` of
+/// `lptr-trust/src/link.rs` for every pick. The stores then hold
+/// records and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wrong_pick_writes_nothing_and_counts_failure() {
     let dialer = Service::software();
@@ -482,9 +496,14 @@ async fn wrong_pick_writes_nothing_and_counts_failure() {
     assert_eq!(record_count(&dialer), 0, "the dialer must hold no record");
     assert_eq!(record_count(&peer), 0, "the peer must hold no record");
     assert_eq!(
-        failures_on_disk(&peer),
+        failures_on_disk(&dialer),
         1,
         "the end that validates the pick must count the failure"
+    );
+    assert_eq!(
+        failures_on_disk(&peer),
+        0,
+        "the end that takes no pick must count no failure"
     );
 }
 
@@ -1124,6 +1143,78 @@ impl IpcClient {
             .expect("the message must arrive in time")
             .expect("the message must decode")
     }
+
+    /// Read the three cards of the ceremony.
+    ///
+    /// The command streams the Point of the peer first. The cards
+    /// follow it.
+    async fn read_cards(&mut self) -> Vec<Vec<u8>> {
+        loop {
+            match self.read(STEP).await {
+                ServerMsg::Update { body } => {
+                    if let Ok(cards) = lptr_ipc::decode_body::<GrantAllowResult>(&body) {
+                        return cards.cards;
+                    }
+                }
+                other => panic!("the command must show the cards: {other:?}"),
+            }
+        }
+    }
+
+    /// Send the pick of the person to the service.
+    async fn send_pick(&mut self, pick: usize) {
+        let body = encode_body(&lptr_ipc::PickInput { pick }).expect("the pick must encode");
+        write_msg(&mut self.stream, &ClientMsg::Input { body })
+            .await
+            .expect("the pick must go out");
+    }
+
+    /// Read the messages of one command until its final answer.
+    async fn final_answer(&mut self) -> ServerMsg {
+        loop {
+            match self.read(STEP).await {
+                ServerMsg::Update { .. } => continue,
+                other => return other,
+            }
+        }
+    }
+}
+
+/// Run the ceremony of one offer through the two Services.
+///
+/// The person at the peer allows the offer, and the Service of the
+/// peer shows the three symbols. The person at the dialer then picks a
+/// card of its own screen. `pick` selects the card that carries the
+/// symbols, or another one.
+///
+/// The call returns after the pick reaches the Service of the dialer.
+async fn run_the_ceremony(peer: &Service, dialer: &mut IpcClient, pick: Pick) {
+    let request_id = wait_for_inbound(peer).await;
+    let mut handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let view = tokio::time::timeout(STEP, handles.view_rx.recv())
+        .await
+        .expect("the view of the peer must arrive")
+        .expect("the wire responder must send the view");
+    let triple = match view {
+        lptr_daemon::AllowView::Symbols(symbols) => symbols.triple,
+        lptr_daemon::AllowView::Cards(_) => {
+            panic!("the peer of a grant offer must show the symbols")
+        }
+    };
+    let cards = dialer.read_cards().await;
+    let true_index = cards
+        .iter()
+        .position(|card| *card == triple)
+        .expect("one card of the dialer must carry the symbols");
+    let chosen = match pick {
+        Pick::True => true_index,
+        Pick::Wrong => (true_index + 1) % cards.len(),
+    };
+    dialer.send_pick(chosen).await;
 }
 
 /// Two `grant add` commands for one Point share one flow.
@@ -1172,37 +1263,12 @@ async fn two_grant_add_share_one_flow() {
     server.handle_connection(accepted).await;
     second.send_grant_add(&point).await;
 
-    // The person at the peer answers the one offer.
-    let request_id = wait_for_inbound(&peer).await;
-    let handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
-    let cards = tokio::time::timeout(STEP, handles.cards_rx)
-        .await
-        .expect("the cards must arrive")
-        .expect("the wire responder must send the cards");
-    let update = first.read(STEP).await;
-    let triple = match update {
-        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
-            .expect("the update must decode")
-            .triple
-            .expect("the update must carry the symbols"),
-        other => panic!("the first command must stream the symbols: {other:?}"),
-    };
-    let pick = cards
-        .cards
-        .iter()
-        .position(|card| *card == triple)
-        .expect("one card must carry the symbols of the dialer");
-    handles
-        .pick_tx
-        .send(pick)
-        .expect("the pick must reach the wire");
+    // The person at the peer allows the one offer, and the person at
+    // the dialer picks the card.
+    run_the_ceremony(&peer, &mut first, Pick::True).await;
 
-    let first_result = final_result(first.read(STEP).await);
-    let second_result = final_result(second.read(STEP).await);
+    let first_result = final_result(first.final_answer().await);
+    let second_result = final_result(second.final_answer().await);
     assert_eq!(
         first_result.state, "granted",
         "the first command must grant"
@@ -1609,48 +1675,20 @@ async fn send_overlay_offer(dialer: &Service) -> IpcClient {
     client
 }
 
-/// Run one overlay offer and let the person at the peer answer.
+/// Run one overlay offer and let both persons answer.
 ///
-/// `answer` says what the person at the peer does. `None` denies the
-/// request. `Some(Pick::True)` picks the card of the dialer.
+/// `None` denies the offer at the peer. `Some(Pick::True)` allows it
+/// there and picks the card of the symbols at the dialer.
 /// `Some(Pick::Wrong)` picks a card that carries other symbols.
 async fn offer_over_overlay(dialer: &Service, peer: &Service, answer: Option<Pick>) -> ServerMsg {
     let mut client = send_overlay_offer(dialer).await;
-    let request_id = wait_for_inbound(peer).await;
     let Some(answer) = answer else {
+        let request_id = wait_for_inbound(peer).await;
         peer.daemon.decision_registry().resolve_deny(&request_id);
         return client.read(STEP).await;
     };
-    let handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
-    let cards = tokio::time::timeout(STEP, handles.cards_rx)
-        .await
-        .expect("the cards must arrive")
-        .expect("the wire responder must send the cards");
-    let triple = match client.read(STEP).await {
-        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
-            .expect("the update must decode")
-            .triple
-            .expect("the update must carry the symbols"),
-        other => panic!("the command must stream the symbols: {other:?}"),
-    };
-    let true_index = cards
-        .cards
-        .iter()
-        .position(|card| *card == triple)
-        .expect("one card must carry the symbols of the dialer");
-    let pick = match answer {
-        Pick::True => true_index,
-        Pick::Wrong => (true_index + 1) % cards.cards.len(),
-    };
-    handles
-        .pick_tx
-        .send(pick)
-        .expect("the pick must reach the wire");
-    client.read(STEP).await
+    run_the_ceremony(peer, &mut client, answer).await;
+    client.final_answer().await
 }
 
 // ---------------------------------------------------------------------------
@@ -1741,11 +1779,12 @@ async fn denied_overlay_ceremony_records_no_route() {
 
 /// A wrong pick over the overlay records no route.
 ///
-/// The person at the peer allows the request, and then picks a card
-/// that carries other symbols. The ceremony therefore verifies no
-/// identity behind the address. Neither end records a route of the
-/// other one, and neither end writes a record. The failure counter of
-/// the peer rises, because the peer validates the pick.
+/// The person at the peer allows the offer, and the person at the
+/// dialer then picks a card that carries other symbols. The ceremony
+/// therefore verifies no identity behind the address. Neither end
+/// records a route of the other one, and neither end writes a record.
+/// The failure counter of the dialer rises, because the dialer writes
+/// the grant and validates the pick.
 ///
 /// Falsification: move the verify hook of
 /// `run_responder_with_verify_hook` in `lptr-trust/src/wire.rs` out of
@@ -1779,9 +1818,14 @@ async fn wrong_pick_over_the_overlay_records_no_route() {
     assert_eq!(record_count(&peer), 0, "the peer must write no record");
     assert_eq!(record_count(&dialer), 0, "the dialer must write no record");
     assert_eq!(
-        failures_on_disk(&peer),
+        failures_on_disk(&dialer),
         1,
         "the end that validates the pick must count the failure"
+    );
+    assert_eq!(
+        failures_on_disk(&peer),
+        0,
+        "the end that takes no pick must count no failure"
     );
     accepts.abort();
 }
@@ -2097,14 +2141,13 @@ async fn route_before_the_answer(dialer: &Service, peer: &Service) -> Option<boo
             .await
     });
 
-    // The dialer reports its symbols through the verify callback. The
-    // person at the peer then picks the card of the dialer.
-    let (triple_tx, triple_rx) = tokio::sync::oneshot::channel();
+    // The person at the dialer picks the card that carries the symbols
+    // of the peer. The dialer validates that pick.
     let peer_id = peer.device_id();
     let dialer_manager = Arc::clone(dialer.daemon.link_manager());
     let dialer_name = dialer.display_name();
     let offer = tokio::spawn(async move {
-        wire::run_initiator(
+        wire::run_initiator_with_pick(
             &mut dialer_io,
             dialer_outcome,
             &peer_id,
@@ -2113,37 +2156,28 @@ async fn route_before_the_answer(dialer: &Service, peer: &Service) -> Option<boo
             &dialer_manager,
             tokio::sync::oneshot::channel::<()>().1,
             |_| {},
-            move |_id, triple| {
-                let _ = triple_tx.send(*triple);
-            },
+            |_, _| {},
+            |_id, _cards, true_index| async move { Some(true_index) },
         )
         .await
     });
 
-    // The person at the peer allows the request and picks the card.
+    // The person at the peer allows the offer. That end shows the
+    // symbols and takes no pick.
     let request_id = wait_for_inbound(peer).await;
-    let handles = peer
+    let mut handles = peer
         .daemon
         .decision_registry()
         .resolve_allow(&request_id)
         .expect("the request must take the allow");
-    let cards = tokio::time::timeout(STEP, handles.cards_rx)
+    let view = tokio::time::timeout(STEP, handles.view_rx.recv())
         .await
-        .expect("the cards must arrive")
-        .expect("the wire responder must send the cards");
-    let triple = tokio::time::timeout(STEP, triple_rx)
-        .await
-        .expect("the symbols must arrive")
-        .expect("the dialer must report its symbols");
-    let pick = cards
-        .cards
-        .iter()
-        .position(|card| card[..] == triple[..])
-        .expect("one card must carry the symbols of the dialer");
-    handles
-        .pick_tx
-        .send(pick)
-        .expect("the pick must reach the wire");
+        .expect("the view of the peer must arrive")
+        .expect("the wire responder must send the view");
+    assert!(
+        matches!(view, lptr_daemon::AllowView::Symbols(_)),
+        "the peer of a grant offer must show the symbols"
+    );
 
     let dialer_end = tokio::time::timeout(STEP, offer)
         .await
@@ -2406,36 +2440,12 @@ async fn two_overlay_commands_of_one_candidate_share_one_flow() {
         .send_grant_add_network(OVERLAY_NET, PEER_ADDRESS)
         .await;
 
-    // The person at the peer answers the one offer.
-    let request_id = wait_for_inbound(&peer).await;
-    let handles = peer
-        .daemon
-        .decision_registry()
-        .resolve_allow(&request_id)
-        .expect("the request must take the allow");
-    let cards = tokio::time::timeout(STEP, handles.cards_rx)
-        .await
-        .expect("the cards must arrive")
-        .expect("the wire responder must send the cards");
-    let triple = match first.read(STEP).await {
-        ServerMsg::Update { body } => lptr_ipc::decode_body::<ControlRequestUpdate>(&body)
-            .expect("the update must decode")
-            .triple
-            .expect("the update must carry the symbols"),
-        other => panic!("the first command must stream the symbols: {other:?}"),
-    };
-    let pick = cards
-        .cards
-        .iter()
-        .position(|card| *card == triple)
-        .expect("one card must carry the symbols of the dialer");
-    handles
-        .pick_tx
-        .send(pick)
-        .expect("the pick must reach the wire");
+    // The person at the peer allows the one offer, and the person at
+    // the dialer picks the card.
+    run_the_ceremony(&peer, &mut first, Pick::True).await;
 
-    let first_result = final_result(first.read(STEP).await);
-    let second_result = final_result(second.read(STEP).await);
+    let first_result = final_result(first.final_answer().await);
+    let second_result = final_result(second.final_answer().await);
     assert_eq!(
         first_result.state, "granted",
         "the first command must grant"

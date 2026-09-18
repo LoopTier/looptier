@@ -341,14 +341,14 @@ async fn handle_grant_allow_flow(
         }
     };
 
-    // Wait for the cards from the wire responder. The wire responder
-    // derives the cards via mgr.allow() and sends them here.
-    let cards_timeout =
-        tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
-    let payload = match tokio::time::timeout(cards_timeout, handles.cards_rx).await {
-        Ok(Ok(p)) => p,
-        Ok(Err(_)) => {
-            // The wire task exited before sending cards. Check why:
+    // Wait for the view of this end. A request of the control kind
+    // sends the cards. An offer of the grant kind sends the symbols.
+    let view_timeout = tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
+    let mut view_rx = handles.view_rx;
+    let view = match tokio::time::timeout(view_timeout, view_rx.recv()).await {
+        Ok(Some(view)) => view,
+        Ok(None) => {
+            // The wire task exited before the view. Check why:
             // a LinkCancel from the requester is not an error.
             if let Ok(outcome) = handles.result_rx.await
                 && outcome.cancelled_by_requester
@@ -369,6 +369,24 @@ async fn handle_grant_allow_flow(
             ));
             timed_write_msg(writer, &reply).await?;
             return Ok(());
+        }
+    };
+
+    let payload = match view {
+        crate::AllowView::Cards(payload) => payload,
+        // The offer of the grant kind takes no pick at this end. The
+        // handler shows the symbols and reports the result of the
+        // pick of the dialer.
+        crate::AllowView::Symbols(symbols) => {
+            drop(handles.pick_tx);
+            return send_offer_symbols_and_result(
+                daemon,
+                writer,
+                &ip.id,
+                symbols,
+                handles.result_rx,
+            )
+            .await;
         }
     };
 
@@ -491,6 +509,94 @@ async fn handle_grant_allow_flow(
         }
     }
 
+    Ok(())
+}
+
+/// Show the symbols of a grant offer and report the result.
+///
+/// The dialer of a grant flow writes the grant, so the dialer
+/// validates the pick. This end shows the three symbols and waits. The
+/// person at the dialer reads them from this screen and picks the
+/// card that carries them.
+///
+/// The stream carries one update with the symbols, and then the final
+/// result of the flow. The client of this end sends no input.
+async fn send_offer_symbols_and_result<W>(
+    daemon: &Daemon,
+    writer: &mut W,
+    request_id: &str,
+    symbols: crate::SymbolsPayload,
+    result_rx: tokio::sync::oneshot::Receiver<crate::ResponderOutcome>,
+) -> Result<(), CodecError>
+where
+    W: tokio::io::AsyncWriteExt + Unpin,
+{
+    let peer_short_id = daemon
+        .link_manager()
+        .lock()
+        .ok()
+        .and_then(|mgr| mgr.find(request_id).map(|req| req.peer.short()));
+
+    let update = ControlRequestUpdate {
+        id: symbols.request_id.clone(),
+        phase: "verifying".to_string(),
+        triple: Some(symbols.triple),
+        remaining_secs: symbols.remaining_secs,
+        peer_short_id: peer_short_id.clone(),
+    };
+    match encode_body(&update) {
+        Ok(body) => timed_write_msg(writer, &ServerMsg::Update { body }).await?,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            let reply = ServerMsg::err(IpcError::with_args(
+                "internal_error",
+                "error-internal",
+                args,
+            ));
+            timed_write_msg(writer, &reply).await?;
+            return Ok(());
+        }
+    }
+
+    // The window of the pick bounds the wait. A wire task that ends
+    // without a result gives the failed state.
+    let result_timeout =
+        tokio::time::Duration::from_secs(lptr_trust::link::VERIFICATION_WINDOW_SECS);
+    let outcome = match tokio::time::timeout(result_timeout, result_rx).await {
+        Ok(Ok(outcome)) => outcome,
+        _ => crate::ResponderOutcome {
+            linked: false,
+            cancelled_by_requester: false,
+        },
+    };
+
+    let state = if outcome.linked {
+        "linked"
+    } else if outcome.cancelled_by_requester {
+        "cancelled"
+    } else {
+        "failed"
+    };
+    let result = ControlRequestResult {
+        id: request_id.to_string(),
+        peer_short_id: peer_short_id.unwrap_or_else(|| request_id.to_string()),
+        linked: outcome.linked,
+        state: state.to_string(),
+    };
+    match encode_body(&result) {
+        Ok(body) => timed_write_msg(writer, &ServerMsg::ok_result(body)).await?,
+        Err(e) => {
+            let mut args = BTreeMap::new();
+            args.insert("detail".to_string(), e.to_string());
+            let reply = ServerMsg::err(IpcError::with_args(
+                "internal_error",
+                "error-internal",
+                args,
+            ));
+            timed_write_msg(writer, &reply).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1708,14 +1814,35 @@ fn transport_ipc_error(detail: &str) -> IpcError {
     IpcError::with_args("transport_error", "error-transport", args)
 }
 
+/// The cards of a grant offer and the channel of the pick.
+///
+/// The dialer of a grant flow validates the pick, so its client shows
+/// the cards and answers with the choice of the person.
+struct PickPrompt {
+    /// The request ID of the flow.
+    id: String,
+    /// The three cards in display order. No true-card marker is here.
+    cards: Vec<Vec<u8>>,
+    /// Seconds left in the verification window.
+    remaining_secs: u64,
+    /// The channel of the pick back to the link flow.
+    pick_tx: tokio::sync::oneshot::Sender<usize>,
+}
+
 /// Drive an outbound link flow and stream its updates to the client.
 ///
-/// The loop has three arms. One arm takes the symbols of the
-/// verification. One arm takes the end of the flow. One arm takes the
-/// end of the client connection. The symbols reach the client while the
-/// flow runs, so the person compares them with the cards of the peer. A
-/// client that vanishes cancels the request of this flow, and no other
-/// request.
+/// The loop has four arms. One arm takes the symbols of a control
+/// request. One arm takes the cards of a grant offer. One arm takes the
+/// end of the flow. One arm takes the next message of the client.
+///
+/// A control request shows the symbols of this end, and the person at
+/// the peer picks the card. A grant offer shows the three cards of this
+/// end, because this end writes the grant and validates the pick. The
+/// person reads the symbols from the screen of the peer and answers
+/// with the number of the card.
+///
+/// A client that vanishes cancels the request of this flow, and no
+/// other request.
 ///
 /// The flow of `grant add` carries no cancel channel, because the
 /// command has no cancel. The link request keeps its own loop, because
@@ -1737,6 +1864,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (triple_tx, mut triple_rx) = tokio::sync::mpsc::channel::<(String, [u8; 3])>(1);
+    let (prompt_tx, mut prompt_rx) = tokio::sync::mpsc::channel::<PickPrompt>(1);
 
     // The request ID of this flow. The callback fires at the creation of
     // the request, so a client that vanishes cancels that slot alone.
@@ -1747,7 +1875,23 @@ where
     // whole flow, so the receiver never fires.
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
 
-    let flow_fut = lptr_trust::wire::run_initiator(
+    // The pick of the person at this end. The callback runs in a grant
+    // flow alone. The true index never leaves the link flow.
+    let decide = move |id: String, cards: [[u8; 3]; 3], _true_index: usize| async move {
+        let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
+        let prompt = PickPrompt {
+            id,
+            cards: cards.iter().map(|card| card.to_vec()).collect(),
+            remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
+            pick_tx,
+        };
+        if prompt_tx.send(prompt).await.is_err() {
+            return None;
+        }
+        pick_rx.await.ok()
+    };
+
+    let flow_fut = lptr_trust::wire::run_initiator_with_pick(
         stream,
         outcome,
         target,
@@ -1763,11 +1907,15 @@ where
         |id, triple| {
             let _ = triple_tx.try_send((id.to_string(), *triple));
         },
+        decide,
     );
     tokio::pin!(flow_fut);
 
     let mut eof_buf = [0u8; 1];
     let mut triple_closed = false;
+    let mut prompt_closed = false;
+    // The channel of the pick of the person, while one is open.
+    let mut pending_pick: Option<tokio::sync::oneshot::Sender<usize>> = None;
 
     let result = loop {
         tokio::select! {
@@ -1789,15 +1937,50 @@ where
                     None => triple_closed = true,
                 }
             }
-            result = &mut flow_fut => break Some(result),
-            read_result = tokio::io::AsyncReadExt::read(reader, &mut eof_buf) => {
-                match read_result {
-                    Ok(0) | Err(_) => {
-                        tracing::warn!("IPC client disconnected during the outbound link flow");
-                        break None;
+            prompt = prompt_rx.recv(), if pending_pick.is_none() && !prompt_closed => {
+                let Some(prompt) = prompt else {
+                    // The flow takes no further pick. A closed channel
+                    // must not hold this arm ready.
+                    prompt_closed = true;
+                    continue;
+                };
+                {
+                    // The peer of an overlay flow carries no name in
+                    // the command, so the update names the Point first.
+                    let peer = ControlRequestUpdate {
+                        id: prompt.id.clone(),
+                        phase: "verifying".to_string(),
+                        triple: None,
+                        remaining_secs: prompt.remaining_secs,
+                        peer_short_id: Some(target.short()),
+                    };
+                    if let Ok(body) = encode_body(&peer) {
+                        let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
                     }
-                    Ok(_) => {
-                        tracing::warn!("unexpected data from the IPC client during the outbound link flow");
+                    let cards = GrantAllowResult {
+                        id: prompt.id,
+                        cards: prompt.cards,
+                        remaining_secs: prompt.remaining_secs,
+                    };
+                    if let Ok(body) = encode_body(&cards) {
+                        let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
+                    }
+                    pending_pick = Some(prompt.pick_tx);
+                }
+            }
+            result = &mut flow_fut => break Some(result),
+            // The arm reads one whole message while a pick is open. It
+            // probes the end of the connection otherwise. Only the end
+            // of the flow cancels the read, and the loop then stops.
+            action = read_client_action(reader, &mut eof_buf, pending_pick.is_some()) => {
+                match action {
+                    ClientAction::Pick(pick) => {
+                        if let Some(pick_tx) = pending_pick.take() {
+                            let _ = pick_tx.send(pick);
+                        }
+                    }
+                    ClientAction::Ended => {
+                        tracing::warn!("the IPC client ended the outbound link flow");
                         break None;
                     }
                 }
@@ -1809,7 +1992,55 @@ where
         let id = request_id.lock().ok().and_then(|holder| holder.clone());
         cancel_on_disconnect(mgr, id.as_deref());
     }
+
+    // The client of a grant flow reads the result of its pick before
+    // the final answer.
+    if let Some(Ok(flow)) = &result
+        && let Some(correct) = flow.pick_correct
+    {
+        let pick_result = GrantPickResult {
+            correct,
+            id: target.short(),
+            state: None,
+        };
+        if let Ok(body) = encode_body(&pick_result) {
+            let _ = timed_write_msg(writer, &ServerMsg::Update { body }).await;
+        }
+    }
     result
+}
+
+/// What the client of an outbound flow did.
+enum ClientAction {
+    /// The person picked a card.
+    Pick(usize),
+    /// The client sent no answer that this flow takes.
+    Ended,
+}
+
+/// Read the next action of the client of an outbound flow.
+///
+/// With `expect_pick` the call reads one whole IPC message and takes
+/// the pick out of it. Without it the call probes for the end of the
+/// connection: the client of this phase sends nothing.
+async fn read_client_action(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    eof_buf: &mut [u8; 1],
+    expect_pick: bool,
+) -> ClientAction {
+    if !expect_pick {
+        // The client of this phase sends nothing. A byte and the end of
+        // the connection both end the flow.
+        let _ = tokio::io::AsyncReadExt::read(reader, eof_buf).await;
+        return ClientAction::Ended;
+    }
+    match read_msg(reader).await {
+        Ok(ClientMsg::Input { body }) => match decode_body::<PickInput>(&body) {
+            Ok(input) => ClientAction::Pick(input.pick),
+            Err(_) => ClientAction::Ended,
+        },
+        _ => ClientAction::Ended,
+    }
 }
 
 /// Build the outcome of a first-contact `grant add` flow.
@@ -2225,7 +2456,7 @@ mod tests {
         // Create the channel ends. The decision receiver is unused because
         // resolve_allow consumes the sender internally.
         let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
-        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (cards_tx, cards_rx) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
@@ -2244,10 +2475,17 @@ mod tests {
             cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
             remaining_secs: 30,
         };
-        cards_tx.send(payload).expect("cards send must succeed");
+        cards_tx
+            .send(crate::AllowView::Cards(payload))
+            .await
+            .expect("cards send must succeed");
 
         // The IPC handler receives cards.
-        let received = handles.cards_rx.await.expect("cards recv must succeed");
+        let mut view_rx = handles.view_rx;
+        let received = match view_rx.recv().await.expect("cards recv must succeed") {
+            crate::AllowView::Cards(payload) => payload,
+            crate::AllowView::Symbols(_) => panic!("a control request must show the cards"),
+        };
 
         // Verify the payload has NO true-index field. CardsPayload has
         // only request_id, cards, and remaining_secs. The CBOR body
@@ -2314,7 +2552,7 @@ mod tests {
         // A second resolve_allow for the same ID must fail. Keep all
         // receivers alive so the send inside resolve_allow succeeds.
         let (dtx2, _drx2) = tokio::sync::oneshot::channel();
-        let (_ctx2, crx2) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (_ctx2, crx2) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (ptx2, _prx2) = tokio::sync::oneshot::channel::<usize>();
         let (_rtx2, rrx2) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
         registry.register("ccdd3344", dtx2, crx2, ptx2, rrx2);
@@ -2336,7 +2574,7 @@ mod tests {
 
         let registry = InboundDecisionRegistry::new();
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
-        let (_, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (_cards_tx, cards_rx) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (pick_tx, _) = tokio::sync::oneshot::channel::<usize>();
         let (_, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
@@ -2423,7 +2661,7 @@ mod tests {
         let registry = InboundDecisionRegistry::new();
 
         let (decision_tx, _decision_rx) = tokio::sync::oneshot::channel::<ResponderDecision>();
-        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel::<crate::CardsPayload>();
+        let (cards_tx, cards_rx) = tokio::sync::mpsc::channel::<crate::AllowView>(1);
         let (pick_tx, pick_rx) = tokio::sync::oneshot::channel::<usize>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<crate::ResponderOutcome>();
 
@@ -2439,7 +2677,10 @@ mod tests {
             cards: vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
             remaining_secs: 30,
         };
-        cards_tx.send(payload).expect("cards send must succeed");
+        cards_tx
+            .send(crate::AllowView::Cards(payload))
+            .await
+            .expect("cards send must succeed");
 
         // Simulate the wire task exiting: drop pick_rx, send result.
         drop(pick_rx);
@@ -2450,7 +2691,11 @@ mod tests {
         result_tx.send(outcome).expect("result send must succeed");
 
         // The IPC handler receives cards.
-        let received = handles.cards_rx.await.expect("cards recv must succeed");
+        let mut view_rx = handles.view_rx;
+        let received = match view_rx.recv().await.expect("cards recv must succeed") {
+            crate::AllowView::Cards(payload) => payload,
+            crate::AllowView::Symbols(_) => panic!("a control request must show the cards"),
+        };
         assert_eq!(received.cards.len(), 3);
 
         // The IPC handler tries to send the pick. The send fails

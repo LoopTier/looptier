@@ -223,6 +223,33 @@ pub struct CardsPayload {
     pub remaining_secs: u64,
 }
 
+/// The symbols that the wire responder sends to the IPC handler after
+/// the person allows an offer of the grant kind.
+///
+/// The person at this end reads the symbols. The person at the dialer
+/// picks the matching card, and the dialer validates that pick.
+#[derive(Debug)]
+pub struct SymbolsPayload {
+    /// The request ID (8 lowercase hex characters).
+    pub request_id: String,
+    /// The three symbols of the handshake (3 bytes).
+    pub triple: Vec<u8>,
+    /// Seconds left in the verification window.
+    pub remaining_secs: u64,
+}
+
+/// What the person at this end sees after the allow.
+///
+/// The kind of the flow selects the value. The end that writes the
+/// grant picks a card. The other end reads the symbols.
+#[derive(Debug)]
+pub enum AllowView {
+    /// The three cards of a request of the control kind.
+    Cards(CardsPayload),
+    /// The three symbols of an offer of the grant kind.
+    Symbols(SymbolsPayload),
+}
+
 /// The outcome of the wire responder task, sent through the result
 /// channel to the IPC allow flow.
 #[derive(Debug, Clone, Copy)]
@@ -236,9 +263,16 @@ pub struct ResponderOutcome {
 /// The channel handles that the IPC `grant allow` handler uses after
 /// it sends `Allow` on the decision channel.
 pub struct AllowHandles {
-    /// Receive the cards from the wire responder.
-    pub cards_rx: tokio::sync::oneshot::Receiver<CardsPayload>,
+    /// Receive the view of this end from the wire responder.
+    ///
+    /// The channel carries one value. The wire responder holds its
+    /// sender for the cards and for the symbols, and one of the two
+    /// runs in one flow.
+    pub view_rx: tokio::sync::mpsc::Receiver<AllowView>,
     /// Send the human's card pick to the wire responder.
+    ///
+    /// An offer of the grant kind takes no pick at this end. The
+    /// handler then drops the sender.
     pub pick_tx: tokio::sync::oneshot::Sender<usize>,
     /// Receive the final result from the wire task.
     pub result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
@@ -253,8 +287,8 @@ struct RendezvousEntry {
     /// Sender for the allow/deny decision. Consumed by `resolve_allow`
     /// or `resolve_deny`.
     decision_tx: Option<tokio::sync::oneshot::Sender<ResponderDecision>>,
-    /// Receiver for the cards. Consumed by `resolve_allow`.
-    cards_rx: Option<tokio::sync::oneshot::Receiver<CardsPayload>>,
+    /// Receiver for the view of this end. Consumed by `resolve_allow`.
+    view_rx: Option<tokio::sync::mpsc::Receiver<AllowView>>,
     /// Sender for the pick. Consumed by `resolve_allow`.
     pick_tx: Option<tokio::sync::oneshot::Sender<usize>>,
     /// Receiver for the final result. Consumed by `resolve_allow`.
@@ -293,7 +327,7 @@ impl InboundDecisionRegistry {
         &self,
         request_id: &str,
         decision_tx: tokio::sync::oneshot::Sender<ResponderDecision>,
-        cards_rx: tokio::sync::oneshot::Receiver<CardsPayload>,
+        view_rx: tokio::sync::mpsc::Receiver<AllowView>,
         pick_tx: tokio::sync::oneshot::Sender<usize>,
         result_rx: tokio::sync::oneshot::Receiver<ResponderOutcome>,
     ) {
@@ -302,7 +336,7 @@ impl InboundDecisionRegistry {
                 request_id.to_string(),
                 RendezvousEntry {
                     decision_tx: Some(decision_tx),
-                    cards_rx: Some(cards_rx),
+                    view_rx: Some(view_rx),
                     pick_tx: Some(pick_tx),
                     result_rx: Some(result_rx),
                 },
@@ -329,8 +363,8 @@ impl InboundDecisionRegistry {
             .ok_or_else(|| RegistryError::AlreadyInProgress {
                 id: request_id.to_string(),
             })?;
-        let cards_rx = entry
-            .cards_rx
+        let view_rx = entry
+            .view_rx
             .take()
             .ok_or_else(|| RegistryError::AlreadyInProgress {
                 id: request_id.to_string(),
@@ -352,7 +386,7 @@ impl InboundDecisionRegistry {
                 id: request_id.to_string(),
             })?;
         Ok(AllowHandles {
-            cards_rx,
+            view_rx,
             pick_tx,
             result_rx,
         })
@@ -1579,7 +1613,10 @@ impl Daemon {
         let peer_id = outcome.peer_device_id().clone();
 
         let (decision_tx, decision_rx) = tokio::sync::oneshot::channel();
-        let (cards_tx, cards_rx) = tokio::sync::oneshot::channel();
+        // One flow sends one view: the cards of a control request, or
+        // the symbols of a grant offer.
+        let (view_tx, view_rx) = tokio::sync::mpsc::channel::<AllowView>(1);
+        let symbols_tx = view_tx.clone();
         let (pick_tx, pick_rx) = tokio::sync::oneshot::channel();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel();
 
@@ -1591,7 +1628,7 @@ impl Daemon {
             if let Ok(mut holder) = holder_for_callback.lock() {
                 *holder = Some(request_id.to_string());
             }
-            registry_for_callback.register(request_id, decision_tx, cards_rx, pick_tx, result_rx);
+            registry_for_callback.register(request_id, decision_tx, view_rx, pick_tx, result_rx);
         };
 
         let decision_fut = async move {
@@ -1606,10 +1643,23 @@ impl Daemon {
                 cards: cards.iter().map(|card| card.to_vec()).collect(),
                 remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
             };
-            if cards_tx.send(payload).is_err() {
+            if view_tx.send(AllowView::Cards(payload)).await.is_err() {
                 return None;
             }
             pick_rx.await.ok()
+        };
+
+        // The symbols of a grant offer. The person at this end reads
+        // them, and the person at the dialer picks the card.
+        let on_symbols = move |id: &str, triple: &[u8; 3]| {
+            let payload = SymbolsPayload {
+                request_id: id.to_string(),
+                triple: triple.to_vec(),
+                remaining_secs: lptr_trust::link::VERIFICATION_WINDOW_SECS,
+            };
+            // The channel holds one value, and the handler waits for
+            // it. A closed channel means the command already ended.
+            let _ = symbols_tx.try_send(AllowView::Symbols(payload));
         };
 
         // The safety bound covers the pending window, the verification
@@ -1619,18 +1669,21 @@ impl Daemon {
             lptr_trust::link::PENDING_WINDOW_SECS + lptr_trust::link::VERIFICATION_WINDOW_SECS + 30,
         );
 
-        // The hook of the ceremony. It writes the route of the peer
-        // inside the flow, so the answer of this end follows the
-        // record.
+        // The first hook of the ceremony. A test can stop the flow
+        // here, after the right pick and before the write of this end.
+        let at_the_pick = move || async move {
+            #[cfg(any(test, feature = "test-util"))]
+            self.pause_verified_link_for_test();
+        };
+
+        // The second hook writes the route of the peer inside the
+        // flow, so the answer of this end follows the record. In a
+        // grant flow the marker of this end stands at this point.
         let record_route = move || async move {
             if let Some(route) = route {
                 self.record_overlay_peer(&route.profile_id, &peer_id, &route.address, route.port)
                     .await;
             }
-            // A test can stop the flow here, after the right pick. In a
-            // grant flow the commit follows with no wait.
-            #[cfg(any(test, feature = "test-util"))]
-            self.pause_verified_link_for_test();
         };
 
         // `None` marks a flow that the cancel signal ended.
@@ -1647,6 +1700,8 @@ impl Daemon {
                     decision_fut,
                     decide_fn,
                     on_created,
+                    on_symbols,
+                    at_the_pick,
                     record_route,
                 ),
             ) => Some(responded),

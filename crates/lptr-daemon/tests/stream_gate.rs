@@ -1328,8 +1328,13 @@ fn holds_grant(fixture: &Fixture) -> bool {
 struct Offer {
     /// The task of the peer. It ends with the link result of the peer.
     task: JoinHandle<Result<bool, lptr_trust::TrustError>>,
-    /// The symbols that the peer shows at the verification.
+    /// The symbols that the peer shows in a flow of the control kind.
     symbols: oneshot::Receiver<[u8; 3]>,
+    /// The cards of the peer in a flow of the grant kind, with the
+    /// index of the card that carries the symbols.
+    cards: tokio::sync::mpsc::Receiver<(Vec<[u8; 3]>, usize)>,
+    /// The pick of the person at the peer, in a flow of the grant kind.
+    pick: Option<oneshot::Sender<usize>>,
     /// The link manager of the peer.
     manager: Arc<Mutex<lptr_trust::link::LinkManager>>,
     /// The cancel sender of the peer. A dropped sender cancels the flow.
@@ -1339,11 +1344,36 @@ struct Offer {
 }
 
 impl Offer {
-    /// Allow the pending request at the Service and find the card of
-    /// the peer.
+    /// Wait for the cards of the peer and return its true index.
     ///
-    /// The call returns the pick sender of the flow at the Service. It
-    /// also returns the index of the card with the symbols of the peer.
+    /// The peer builds its cards from the material of its own
+    /// handshake, so it knows which card carries the symbols. A case
+    /// that needs no comparison takes this value.
+    async fn true_pick(&mut self) -> usize {
+        let (_cards, true_index) = tokio::time::timeout(ANSWER_DEADLINE, self.cards.recv())
+            .await
+            .expect("the cards of the peer must arrive inside the deadline")
+            .expect("the peer must show its cards");
+        true_index
+    }
+
+    /// Send the pick of the person at the peer.
+    fn send_pick(&mut self, pick: usize) {
+        self.pick
+            .take()
+            .expect("the peer must wait for one pick")
+            .send(pick)
+            .expect("the pick must reach the peer");
+    }
+
+    /// Allow the pending request at the Service and find the card of
+    /// the ceremony.
+    ///
+    /// The call returns the pick sender of the end that validates the
+    /// pick, and the index of the card that carries the symbols. A
+    /// request of the control kind validates at the Service. An offer
+    /// of the grant kind validates at the peer, the end that writes the
+    /// grant.
     async fn allow(&mut self, daemon: &Daemon) -> (oneshot::Sender<usize>, usize) {
         let request_id = daemon
             .link_manager()
@@ -1368,20 +1398,40 @@ impl Offer {
                 }
             }
         };
-        let cards = tokio::time::timeout(ANSWER_DEADLINE, handles.cards_rx)
+        let mut view_rx = handles.view_rx;
+        let view = tokio::time::timeout(ANSWER_DEADLINE, view_rx.recv())
             .await
-            .expect("the cards must arrive inside the deadline")
-            .expect("the flow must send the cards");
-        let symbols = tokio::time::timeout(ANSWER_DEADLINE, &mut self.symbols)
-            .await
-            .expect("the symbols of the peer must arrive inside the deadline")
-            .expect("the peer must show its symbols");
-        let pick = cards
-            .cards
-            .iter()
-            .position(|card| card.as_slice() == symbols.as_slice())
-            .expect("one card must show the symbols of the peer");
-        (handles.pick_tx, pick)
+            .expect("the view must arrive inside the deadline")
+            .expect("the flow must send its view");
+        match view {
+            // The Service validates the pick of a control request.
+            lptr_daemon::AllowView::Cards(cards) => {
+                let symbols = tokio::time::timeout(ANSWER_DEADLINE, &mut self.symbols)
+                    .await
+                    .expect("the symbols of the peer must arrive inside the deadline")
+                    .expect("the peer must show its symbols");
+                let pick = cards
+                    .cards
+                    .iter()
+                    .position(|card| card.as_slice() == symbols.as_slice())
+                    .expect("one card must show the symbols of the peer");
+                (handles.pick_tx, pick)
+            }
+            // The peer validates the pick of a grant offer. Its cards
+            // carry the symbols that the Service shows.
+            lptr_daemon::AllowView::Symbols(symbols) => {
+                let (cards, _true_index) = tokio::time::timeout(ANSWER_DEADLINE, self.cards.recv())
+                    .await
+                    .expect("the cards of the peer must arrive inside the deadline")
+                    .expect("the peer must show its cards");
+                let pick = cards
+                    .iter()
+                    .position(|card| card.as_slice() == symbols.triple.as_slice())
+                    .expect("one card of the peer must show the symbols");
+                let sender = self.pick.take().expect("the peer must wait for one pick");
+                (sender, pick)
+            }
+        }
     }
 }
 
@@ -1417,9 +1467,11 @@ impl Fixture {
         let target = self.daemon.identity().device_id().clone();
         let (cancel, cancel_rx) = oneshot::channel::<()>();
         let (symbols_tx, symbols) = oneshot::channel();
+        let (cards_tx, cards) = tokio::sync::mpsc::channel::<(Vec<[u8; 3]>, usize)>(1);
+        let (pick_tx, pick_rx) = oneshot::channel::<usize>();
         let peer_manager = Arc::clone(&manager);
         let task = tokio::spawn(async move {
-            lptr_trust::wire::run_initiator(
+            lptr_trust::wire::run_initiator_with_pick(
                 &mut stream,
                 outcome,
                 &target,
@@ -1431,6 +1483,14 @@ impl Fixture {
                 move |_, triple| {
                     let _ = symbols_tx.send(*triple);
                 },
+                // The peer of a grant offer shows the cards and takes
+                // the pick of its person.
+                move |_id, cards, true_index| async move {
+                    if cards_tx.send((cards.to_vec(), true_index)).await.is_err() {
+                        return None;
+                    }
+                    pick_rx.await.ok()
+                },
             )
             .await
             .map(|result| result.linked)
@@ -1438,6 +1498,8 @@ impl Fixture {
         Offer {
             task,
             symbols,
+            cards,
+            pick: Some(pick_tx),
             manager,
             _cancel: cancel,
             _dir: dir,
@@ -1673,13 +1735,13 @@ async fn revoke_waits_for_a_link_commit_that_holds_the_link_manager() {
 /// The peer holds a grant and nothing else. It offers control of itself.
 /// The responder of the Target runs outside the connection table, so no
 /// cancel signal reaches it. A flow of the Service that reaches its
-/// commit with no wait meets the same request state. The person allows
-/// the offer, and the responder waits for the pick. `grant revoke` then
-/// removes the grant and the record.
+/// commit with no wait meets the same request state. The person at the
+/// Target allows the offer, and the responder waits for the result of
+/// the pick. `grant revoke` then removes the grant and the record.
 ///
-/// The right pick after the revoke must link nothing. The revoke
-/// cancelled the request, so the pick meets no request. No record of
-/// the peer comes back.
+/// The right pick at the peer after the revoke must link nothing. The
+/// revoke cancelled the request, so the result meets no request. No
+/// record of the peer comes back.
 ///
 /// Falsification: drop the request cancel from `cancel_captured` of
 /// `lptr-daemon/src/session_lifecycle.rs`. The pick then commits the
@@ -1693,8 +1755,6 @@ async fn revoke_cancels_the_link_request_of_the_point() {
         .await;
     let manager = Arc::clone(fixture.daemon.link_manager());
     let (decision_tx, decision_rx) = oneshot::channel();
-    let (cards_tx, cards_rx) = oneshot::channel::<usize>();
-    let (pick_tx, pick_rx) = oneshot::channel::<usize>();
     let responder = tokio::spawn(async move {
         lptr_trust::wire::run_responder(
             &mut stream,
@@ -1706,18 +1766,14 @@ async fn revoke_cancels_the_link_request_of_the_point() {
                     .await
                     .unwrap_or(lptr_trust::wire::ResponderDecision::Deny)
             },
-            move |_, _, true_index| async move {
-                if cards_tx.send(true_index).is_err() {
-                    return None;
-                }
-                pick_rx.await.ok()
-            },
+            // The offer of the grant kind takes no pick at this end.
+            |_, _, _| async move { None },
             |_| {},
         )
         .await
         .map(|result| result.linked)
     });
-    let offer = fixture.start_offer(peer_stream, peer_outcome, LinkKind::Grant);
+    let mut offer = fixture.start_offer(peer_stream, peer_outcome, LinkKind::Grant);
     assert!(
         wait_until(STATE_WAIT, || pending_requests(&fixture.daemon) == 1).await,
         "the offer of the peer must wait in its pending window"
@@ -1725,16 +1781,12 @@ async fn revoke_cancels_the_link_request_of_the_point() {
     decision_tx
         .send(lptr_trust::wire::ResponderDecision::Allow)
         .expect("the allow must reach the responder");
-    let pick = tokio::time::timeout(ANSWER_DEADLINE, cards_rx)
-        .await
-        .expect("the cards must arrive inside the deadline")
-        .expect("the responder must send the cards");
+    // The peer shows its cards after the allow of the Target.
+    let pick = offer.true_pick().await;
 
     let revoked = revoke(&fixture).await;
     let removed = !holds_grant(&fixture);
-    pick_tx
-        .send(pick)
-        .expect("the pick must reach the responder");
+    offer.send_pick(pick);
     let linked = tokio::time::timeout(ANSWER_DEADLINE, responder)
         .await
         .expect("the responder must end inside the deadline")
@@ -2420,11 +2472,11 @@ const SAFETY_WAIT: Duration = Duration::from_secs(
 
 /// A link-only flow at its safety bound leaves the connection table.
 ///
-/// The peer opens the link stream and offers control of itself. The
-/// person at the Target allows the offer, and the flow sends the cards.
-/// The peer then stays silent, and no pick comes. Only the safety bound
-/// of the flow ends that wait. The case runs on a paused clock, so the
-/// bound passes at once.
+/// The peer opens the link stream and asks for control of the Target.
+/// The person at the Target allows the request, and the flow sends the
+/// cards. No person picks a card there, so the wait of the flow has no
+/// bound of its own. Only the safety bound of the flow ends it. The
+/// case runs on a paused clock, so the bound passes at once.
 ///
 /// The flow holds one row of the connection table while it waits. It
 /// ends with the timed-out state, and its row goes with it.
@@ -2434,7 +2486,7 @@ const SAFETY_WAIT: Duration = Duration::from_secs(
 /// and the case goes RED.
 #[tokio::test(start_paused = true)]
 async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
-    let fixture = Fixture::start(Relation::Grant);
+    let fixture = Fixture::start(Relation::ControlLink);
     let peer = fixture.peer.device_id();
     let rows = |daemon: &Daemon| daemon.connection_count_for_test(&peer).ok();
     let (stream, outcome, mut peer_stream) = fixture.handshake(lptr_secure::DialKind::Link).await;
@@ -2460,22 +2512,22 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
         .expect("the open frame must reach the Target");
     let info = lptr_trust::wire::encode_msg(&lptr_trust::wire::LinkMsg::link_info(
         "controller",
-        LinkKind::Grant,
+        LinkKind::Control,
     ))
-    .expect("the offer must encode");
+    .expect("the request must encode");
     let data = peer_session
         .mux()
         .build_data_frame(stream_id, &info)
         .expect("the data frame must build");
     write_frame(&mut peer_stream, &data)
         .await
-        .expect("the offer must reach the Target");
+        .expect("the request must reach the Target");
     assert!(
         wait_until(STATE_WAIT, || pending_requests(&fixture.daemon) == 1).await,
-        "the offer of the peer must wait in its pending window"
+        "the request of the peer must wait in its pending window"
     );
 
-    // The person allows the offer. The flow then waits for the pick.
+    // The person allows the request. The flow then waits for the pick.
     let request_id = fixture
         .daemon
         .link_manager()
@@ -2486,7 +2538,7 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
         .map(|request| request.id_hex())
         .expect("the request of the peer must wait");
     let deadline = tokio::time::Instant::now() + STATE_WAIT;
-    let mut handles = loop {
+    let handles = loop {
         match fixture
             .daemon
             .decision_registry()
@@ -2502,10 +2554,15 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
             }
         }
     };
-    tokio::time::timeout(ANSWER_DEADLINE, &mut handles.cards_rx)
+    let mut view_rx = handles.view_rx;
+    let view = tokio::time::timeout(ANSWER_DEADLINE, view_rx.recv())
         .await
         .expect("the cards must arrive inside the deadline")
         .expect("the flow must send the cards");
+    assert!(
+        matches!(view, lptr_daemon::AllowView::Cards(_)),
+        "the Target of a control request must show the cards"
+    );
     let row_while_waiting = rows(&fixture.daemon);
 
     let end = tokio::time::timeout(SAFETY_WAIT, flow)
@@ -2513,7 +2570,7 @@ async fn a_link_only_flow_at_its_safety_bound_leaves_the_connection_table() {
         .expect("the safety bound must end the flow")
         .expect("the flow task must not panic");
     let rows_after_end = rows(&fixture.daemon);
-    drop((handles, peer_stream));
+    drop((handles.pick_tx, handles.result_rx, view_rx, peer_stream));
 
     assert_eq!(
         row_while_waiting,
