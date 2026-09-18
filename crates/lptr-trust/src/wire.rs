@@ -685,14 +685,17 @@ where
 /// proves the identity of the peer. It runs before the marker of this
 /// end commits.
 ///
-/// `on_answer` runs one time, before the success message of this end
-/// leaves. The command of the peer therefore finds the work of the
-/// hook when it returns. In a flow of the grant kind the marker of
-/// this end stands at that point. The hook then follows a committed
-/// record.
+/// `on_answer` runs one time, after the marker of the peer exists and
+/// before the last write of the flow. In a flow of the grant kind it
+/// runs on the committed marker of this end, before the
+/// acknowledgement leaves. In a flow of the control kind it runs on
+/// the acknowledgement of the peer. It runs there before the grant of
+/// this end. A failed hook ends the flow at that point, so no work of
+/// the hook stands alone.
 ///
 /// A denied, an expired, and a failed ceremony all end before that
-/// point. The hooks of such a flow never run.
+/// point. The hooks of such a flow never run. A lost success of a
+/// control flow ends it there too.
 ///
 /// Both hooks are async. The caller can therefore write a file or take
 /// a lock with no block of a tokio worker.
@@ -1071,16 +1074,15 @@ where
                 }
 
                 // The pick of the person proved the identity of the
-                // peer. The hooks of the caller run here, before the
-                // answer of this end leaves. The command at the peer
-                // therefore finds their work when it ends.
+                // peer. The first hook of the caller runs here, before
+                // the answer of this end leaves.
                 //
                 // This end writes the grant of a control flow, and the
                 // write rule of the design puts that write last. The
                 // marker of this end therefore stands after the
-                // acknowledgement of the peer, and not here.
+                // acknowledgement of the peer, and not here. The second
+                // hook stands there too.
                 on_verified().await;
-                on_answer().await?;
 
                 // The side that gains the grant writes last. A lost
                 // message therefore never leaves a grant without the
@@ -1125,8 +1127,17 @@ where
                     Ok(Ok(Some(MuxEvent::Data { data, .. }))) => {
                         match decode_msg(&data) {
                             Ok(LinkMsg::LinkAck { .. }) => {
-                                // The requester wrote trust and acked.
-                                // Now write trust on the target side.
+                                // The requester wrote its marker and
+                                // acknowledged it. The second hook of
+                                // the caller runs on that marker, and
+                                // the grant of this end follows it.
+                                //
+                                // A failed hook ends the flow before
+                                // that grant. No record of the hook
+                                // therefore stands without the marker
+                                // of the peer. The answer of the
+                                // command names that end.
+                                on_answer().await?;
                                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                                     context: "lock link manager".to_string(),
                                     source: std::io::Error::other("poisoned"),

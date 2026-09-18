@@ -1685,12 +1685,15 @@ impl Daemon {
         };
 
         // The second hook writes the route of the peer inside the
-        // flow. The answer of this end follows that record. In a grant
-        // flow the marker of this end stands at this point.
+        // flow. It runs after the marker of the peer exists. In a
+        // grant flow the marker of this end stands at that point too.
+        // The answer of this end then follows the record. In a control
+        // flow the acknowledgement of the peer comes first. The grant
+        // of this end then follows the record.
         //
-        // A failed record ends the ceremony at this end. The answer of
-        // this end never leaves, so the peer writes nothing on a hint
-        // that no file holds.
+        // A failed record ends the ceremony at this end. No hint of a
+        // failed ceremony stays, and no hint stands without the marker
+        // of the peer.
         let record_route = move || async move {
             let Some(route) = route else {
                 return Ok(());

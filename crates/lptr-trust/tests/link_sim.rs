@@ -4131,3 +4131,263 @@ async fn an_acknowledgement_with_another_nonce_gives_no_grant() {
         "the dialer must write no grant on an acknowledgement of another value"
     );
 }
+
+/// A control flow runs the record hook on the marker of the peer.
+///
+/// The requester asks for control of this end. The person here picks
+/// the right card, and the requester writes its control-link marker
+/// and acknowledges it. The hook of the caller writes the route of a
+/// ceremony, so it runs on that acknowledgement. The store of the
+/// requester therefore holds its record when the hook runs.
+///
+/// Falsification: run the hook before the success message of the
+/// control branch in `run_responder_with_verify_hook` of
+/// `lptr-trust/src/wire.rs`. The store of the requester is then empty
+/// when the hook runs and the case goes RED.
+#[tokio::test]
+async fn a_control_flow_records_its_route_on_the_marker_of_the_peer() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b,
+            "Device A",
+            LinkKind::Control,
+            &mgr_a,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    // The hook reads the store of the requester. The record of that
+    // end stands only after its acknowledgement.
+    let peer_store = Arc::clone(&ts_a);
+    let hook_saw_the_record = Arc::new(Mutex::new(None::<bool>));
+    let record_flag = Arc::clone(&hook_saw_the_record);
+    let responder = tokio::spawn(async move {
+        wire::run_responder_with_verify_hook(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b,
+            async { ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+            |_id, _triple| {},
+            || async {},
+            || async move {
+                let seen = !peer_store.lock().expect("the store must lock").is_empty();
+                *record_flag.lock().expect("the flag must lock") = Some(seen);
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    let init_result = initiator
+        .await
+        .expect("the requester task must finish")
+        .expect("the requester must link");
+    let resp_result = responder
+        .await
+        .expect("the responder task must finish")
+        .expect("the responder must link");
+
+    assert!(init_result.linked, "the requester must report a link");
+    assert!(resp_result.linked, "the responder must report a link");
+    assert_eq!(
+        *hook_saw_the_record.lock().unwrap(),
+        Some(true),
+        "the hook must find the record of the requester"
+    );
+    assert!(
+        !ts_b.lock().unwrap().is_empty(),
+        "the responder must hold the grant of the flow"
+    );
+}
+
+/// A lost success of a control flow runs no record hook.
+///
+/// The responder sends `verify_result { ok: true }`, and the message
+/// never reaches the requester. That end therefore writes no marker and
+/// sends no acknowledgement. The hook of the caller writes the route of
+/// a ceremony. It never runs here, so no route of a flow without a
+/// marker stays. The responder writes no grant.
+///
+/// Falsification: run the hook before the success message of the
+/// control branch in `run_responder_with_verify_hook` of
+/// `lptr-trust/src/wire.rs`. The hook then runs and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_lost_success_of_a_control_flow_records_no_route() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    let (mut stream_a, stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    // The responder sends link_info, then verify_start, then the
+    // success. Each message takes two writes: the length and the body.
+    // Four writes therefore carry the first two messages, and the
+    // success never leaves this end.
+    let mut drop_stream = DropWritesAfter::new(stream_b, 4);
+
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b,
+            "Device A",
+            LinkKind::Control,
+            &mgr_a,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    let hook_ran = Arc::new(Mutex::new(false));
+    let ran_flag = Arc::clone(&hook_ran);
+    let responder = tokio::spawn(async move {
+        wire::run_responder_with_verify_hook(
+            &mut drop_stream,
+            listen_outcome,
+            "Device B",
+            &mgr_b,
+            async { ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+            |_id, _triple| {},
+            || async {},
+            || async move {
+                *ran_flag.lock().expect("the flag must lock") = true;
+                Ok(())
+            },
+        )
+        .await
+    });
+
+    let init_result = initiator.await.expect("the requester task must finish");
+    let resp_result = responder.await.expect("the responder task must finish");
+
+    assert!(
+        !*hook_ran.lock().unwrap(),
+        "no record hook may run without the marker of the peer"
+    );
+    if let Ok(result) = resp_result {
+        assert!(!result.linked, "the responder must report no link");
+    }
+    if let Ok(result) = init_result {
+        assert!(!result.linked, "the requester must report no link");
+    }
+    assert!(
+        ts_a.lock().unwrap().is_empty(),
+        "the requester must write no record without the success"
+    );
+    assert!(
+        ts_b.lock().unwrap().is_empty(),
+        "the responder must write no grant without the acknowledgement"
+    );
+}
+
+/// A failed record of a control flow leaves no grant.
+///
+/// The person here picks the right card, and the requester
+/// acknowledges its own marker. The hook of the caller then fails: no
+/// file holds the route of this ceremony. The flow ends before the
+/// grant of this end, so the store here stays empty. The marker of the
+/// requester stands alone, as it does after a lost message.
+///
+/// Falsification: ignore the answer of the hook in the control branch
+/// of `run_responder_with_verify_hook` of `lptr-trust/src/wire.rs`.
+/// This end then writes the grant and the case goes RED.
+#[tokio::test]
+async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let initiator = tokio::spawn(async move {
+        wire::run_initiator(
+            &mut stream_a,
+            dial_outcome,
+            &id_b,
+            "Device A",
+            LinkKind::Control,
+            &mgr_a,
+            tokio::sync::oneshot::channel::<()>().1,
+            |_| {},
+            |_, _| {},
+        )
+        .await
+    });
+
+    let responder = tokio::spawn(async move {
+        wire::run_responder_with_verify_hook(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b,
+            async { ResponderDecision::Allow },
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+            |_id, _triple| {},
+            || async {},
+            || async {
+                Err(lptr_trust::TrustError::Io {
+                    context: "record the route of the peer".to_string(),
+                    source: std::io::Error::other("no file holds the route"),
+                })
+            },
+        )
+        .await
+    });
+
+    let init_result = initiator
+        .await
+        .expect("the requester task must finish")
+        .expect("the requester must link");
+    let resp_result = responder.await.expect("the responder task must finish");
+
+    assert!(init_result.linked, "the requester must hold its marker");
+    match resp_result {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("record the route"),
+            "the end must name the failed record: {context}"
+        ),
+        other => panic!(
+            "the failed record must end the flow: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    assert!(
+        !ts_a.lock().unwrap().is_empty(),
+        "the marker of the requester must stand alone"
+    );
+    assert!(
+        ts_b.lock().unwrap().is_empty(),
+        "no grant may follow a failed record"
+    );
+}
