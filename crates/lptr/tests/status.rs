@@ -1,9 +1,89 @@
 //! CLI tests for `lptr status`, `lptr status --json`, and `lptr service status`.
+//!
+//! A case that starts a service carries the `lan_` prefix. A case that
+//! needs a peer on the local network carries the `ignore` mark of the
+//! other live cases. It needs a DNS-SD daemon.
 
 mod common;
 
-use common::{ServiceProcess, lptr_cmd};
+use common::seeded::{Markers, debug_service, keys_of, run_json, run_lptr, texts, write_trust};
+use common::{ServiceProcess, lptr_cmd, write_identity};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
+
+/// The marker time of every seeded record (Unix seconds).
+const SEEDED_AT: u64 = 1_789_000_000;
+
+/// A record that this Point controls.
+const LINK: Markers = Markers {
+    grant: None,
+    link: Some(SEEDED_AT),
+};
+
+/// A record that controls this Point.
+const GRANT: Markers = Markers {
+    grant: Some(SEEDED_AT),
+    link: None,
+};
+
+/// How long a case waits for the inbound request of the dialer.
+const REQUEST_BUDGET: Duration = Duration::from_secs(90);
+
+/// Make the named count of data directories, each with an identity.
+///
+/// The call starts no service.
+fn points(count: usize) -> Vec<TempDir> {
+    (0..count)
+        .map(|_| {
+            let dir = TempDir::new().expect("the data directory must exist");
+            write_identity(dir.path());
+            dir
+        })
+        .collect()
+}
+
+/// Run one command that must succeed and return its stdout.
+fn run_ok(data_dir: &Path, args: &[&str]) -> String {
+    let output = run_lptr(data_dir, args);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?} must succeed: {stdout} {stderr}"
+    );
+    stdout
+}
+
+/// Start `lptr control request` and leave it in its pending window.
+///
+/// The command holds the request open until the person at the peer
+/// answers. The caller kills the child at the end of the case.
+fn spawn_control_request(data_dir: &Path, peer: &str) -> Child {
+    Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", data_dir)
+        .env("LC_ALL", "C")
+        .args(["control", "request", peer])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("the request command must start")
+}
+
+/// Wait until `grant requests` on one Point holds a row.
+fn wait_for_request(data_dir: &Path) -> bool {
+    let deadline = Instant::now() + REQUEST_BUDGET;
+    while Instant::now() < deadline {
+        let listed = run_ok(data_dir, &["grant", "requests"]);
+        if listed.lines().count() > 1 {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    false
+}
 
 /// `lptr status` shows the Point, service, link, and discovery fields.
 #[test]
@@ -28,22 +108,109 @@ fn overview_fields() {
     );
 }
 
-/// `lptr status --json` prints valid JSON with the stable key set.
+/// `lptr status` counts the links, the requests, the Sessions, and the
+/// processes.
+///
+/// My Point controls one Point and holds the grant of another one. The
+/// controlled Point runs a service and grants my Point control, so one
+/// ping opens one Session. A third Point asks my Point for control and
+/// waits, so one request is open. The overview holds one control link,
+/// one grant, one online Point, one open request, one Session, and no
+/// process.
+///
+/// Falsification: count the grant marker for the control direction in
+/// `Daemon::link_counts` of `crates/lptr-daemon/src/lib.rs`. The run
+/// then fails on "the overview must count the links per direction".
 #[test]
-fn json_shape() {
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_overview_links_requests_sessions_processes() {
+    let dirs = points(4);
+    let (mine, controlled, controller, dialer) = (
+        dirs[0].path(),
+        dirs[1].path(),
+        dirs[2].path(),
+        dirs[3].path(),
+    );
+    let ids = write_trust(mine, &[(controlled, LINK), (controller, GRANT)]);
+    // The controlled Point grants my Point control, so my dial passes.
+    write_trust(controlled, &[(mine, GRANT)]);
+    let my_id = common::seeded::identity_id(mine).0;
+
+    let my_service = debug_service(mine);
+    let _controlled_service = ServiceProcess::start(controlled);
+    let dialer_service = ServiceProcess::start(dialer);
+    common::seeded::wait_for_discovery(&my_service, &ids[0]);
+    common::seeded::wait_for_discovery(&dialer_service, &my_id);
+
+    // One ping opens one Session to the controlled Point.
+    let ping = run_ok(mine, &["point", "ping", &ids[0][..8]]);
+    assert!(ping.contains("bytes"), "the ping must answer: {ping}");
+
+    // The third Point asks for control and waits in its window.
+    let mut request = spawn_control_request(dialer, &my_id[..8]);
+    assert!(
+        wait_for_request(mine),
+        "the request of the dialer must reach my Point"
+    );
+
+    let stdout = run_ok(mine, &["status"]);
+    assert!(
+        stdout.contains("links: 1 control, 1 grant, 1 online"),
+        "the overview must count the links per direction: {stdout}"
+    );
+    assert!(
+        stdout.contains("requests: 1 pending"),
+        "the overview must count the open request: {stdout}"
+    );
+    assert!(
+        stdout.contains("sessions: 1"),
+        "the overview must count the open Session: {stdout}"
+    );
+    assert!(
+        stdout.contains("processes: 0"),
+        "the overview must count no process: {stdout}"
+    );
+
+    let json = run_json(mine, &["status", "--json"]);
+    assert_eq!(json["links"]["control"], 1, "one control link: {json}");
+    assert_eq!(json["links"]["grant"], 1, "one grant: {json}");
+    assert_eq!(json["links"]["online"], 1, "one online Point: {json}");
+    assert_eq!(json["requests"]["pending"], 1, "one open request: {json}");
+    assert_eq!(json["sessions"], 1, "one open Session: {json}");
+    assert_eq!(json["processes"], 0, "no process: {json}");
+
+    let _ = request.kill();
+    let _ = request.wait();
+}
+
+/// `lptr status --json` prints valid JSON with the stable key set.
+///
+/// The keys are `point`, `service`, `links`, `requests`, `sessions`,
+/// `processes`, and `discovery`. The retired peer block is gone.
+///
+/// Falsification: print the peer block beside the link block in
+/// `print_status_json` of `crates/lptr/src/commands/status.rs`. The run
+/// then fails on "the top level holds the seven keys".
+#[test]
+fn lan_json_shape() {
     let tmp = TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 
-    let output = lptr_cmd(tmp.path())
-        .args(["status", "--json"])
-        .timeout(std::time::Duration::from_secs(10))
-        .assert()
-        .success();
+    let json = run_json(tmp.path(), &["status", "--json"]);
 
-    let stdout = String::from_utf8_lossy(&output.get_output().stdout);
-    let json: serde_json::Value = serde_json::from_str(&stdout).expect("output must be valid JSON");
-
-    // Verify the stable key set.
+    assert_eq!(
+        keys_of(&json),
+        [
+            "discovery",
+            "links",
+            "point",
+            "processes",
+            "requests",
+            "service",
+            "sessions"
+        ],
+        "the top level holds the seven keys: {json}"
+    );
     assert!(json["point"]["id"].is_string(), "point.id must exist");
     assert!(
         json["point"]["short_id"].is_string(),
@@ -70,14 +237,18 @@ fn json_shape() {
         json["service"]["uptime_seconds"].is_number(),
         "service.uptime_seconds must exist"
     );
-    assert!(
-        json["peers"]["linked"].is_number(),
-        "peers.linked must exist"
+    assert_eq!(
+        keys_of(&json["links"]),
+        ["control", "grant", "online"],
+        "the link block holds the three counts: {json}"
     );
-    assert!(
-        json["peers"]["online"].is_number(),
-        "peers.online must exist"
+    assert_eq!(
+        keys_of(&json["requests"]),
+        ["pending"],
+        "the request block holds the pending count: {json}"
     );
+    assert!(json["sessions"].is_number(), "sessions must exist");
+    assert!(json["processes"].is_number(), "processes must exist");
     assert!(
         json["discovery"]["advertising"].is_boolean(),
         "discovery.advertising must exist"
