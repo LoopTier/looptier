@@ -7,7 +7,7 @@
 use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
-use lptr_cap_terminal::spawn::{ExecEnd, FALLBACK_SHELL, LoginShell, group_lives};
+use lptr_cap_terminal::spawn::{END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives};
 use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
 use std::collections::HashMap;
@@ -59,8 +59,15 @@ struct StreamLog {
     holding_output: AtomicBool,
     /// How many output sends met the hold.
     held: AtomicU32,
+    /// Whether the exit message of the provider waits.
+    ///
+    /// A Controller that grants no credit holds the last message of a
+    /// command this way.
+    holding_exit: AtomicBool,
     /// The wake-up of a send that waits.
     release: Notify,
+    /// A flag that never stands. Every other message passes at once.
+    never_holds: AtomicBool,
 }
 
 impl StreamLog {
@@ -69,9 +76,15 @@ impl StreamLog {
         self.holding_output.store(true, Ordering::SeqCst);
     }
 
+    /// Hold the exit message of the provider.
+    fn hold_exit(&self) {
+        self.holding_exit.store(true, Ordering::SeqCst);
+    }
+
     /// Let every held message of the provider pass.
     fn release(&self) {
         self.holding_output.store(false, Ordering::SeqCst);
+        self.holding_exit.store(false, Ordering::SeqCst);
         self.release.notify_waiters();
     }
 
@@ -153,15 +166,18 @@ impl ExecStream for FakeStream {
             let message = decode(&body).expect("the provider must send a valid body");
             // A Controller without credit holds the output here. The
             // call is cancel safe: a dropped call writes nothing.
-            if matches!(message, ExecMsg::Output { .. }) {
-                loop {
-                    let waiting = log.release.notified();
-                    if !log.holding_output.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    log.held.fetch_add(1, Ordering::SeqCst);
-                    waiting.await;
+            let holds = match message {
+                ExecMsg::Output { .. } => &log.holding_output,
+                ExecMsg::Exit { .. } => &log.holding_exit,
+                _ => &log.never_holds,
+            };
+            loop {
+                let waiting = log.release.notified();
+                if !holds.load(Ordering::SeqCst) {
+                    break;
                 }
+                log.held.fetch_add(1, Ordering::SeqCst);
+                waiting.await;
             }
             if log.closed.load(Ordering::SeqCst) {
                 return Err(StreamGone);
@@ -858,5 +874,46 @@ async fn a_stalled_send_takes_the_end_ask_of_the_service() {
         }),
         "the Controller reads the signal of the end"
     );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// A Controller that holds the exit message keeps no entry.
+///
+/// The last message of a command needs credit of the peer. A peer that
+/// grants none would hold the entry of the registry. The send carries
+/// its own bound, so the entry leaves after that bound.
+///
+/// Falsification: drop the `timeout` around the send of the exit
+/// message in `TerminalProvider::handle` (`src/provider.rs`). The entry
+/// then stays and the case goes RED at its bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_exit_message_still_drops_the_entry() {
+    let fixture = Fixture::start();
+    // The exit message of the Target waits from the start.
+    fixture.log.hold_exit();
+    fixture.start_command("sleep 0.2").await;
+    fixture.wait_for_group().await;
+
+    let registry = Arc::clone(&fixture.registry);
+    let started = std::time::Instant::now();
+    // The bound covers the send of the exit message and the close of
+    // the stream. This case holds the events of the stream open, so
+    // each of them runs to its own bound.
+    let deadline = started + END_GRACE + END_GRACE + Duration::from_secs(6);
+    while registry.len() > 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the entry must leave the registry after the bound of the send"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let took = started.elapsed();
+    assert!(
+        took >= END_GRACE,
+        "the send of the exit message must hold its whole bound: {took:?}"
+    );
+
+    fixture.log.release();
+    fixture.finish().await;
     assert_eq!(registry.len(), 0, "the entry must leave the registry");
 }
