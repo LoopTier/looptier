@@ -356,18 +356,31 @@ async fn exec_log_lines_redacted() {
 /// The Controller closes its stream. The Target signals the group,
 /// waits for the status, and drops the entry.
 ///
+/// The case reads the process of the operating system, not the entry
+/// alone. The registry holds an entry, and the group holds a process.
+///
 /// Falsification: let the closed arm of `inbound`
 /// (`lptr-cap-terminal/src/provider.rs`) keep the command. The registry
 /// then holds its entry and the case goes RED.
-#[tokio::test]
-async fn stream_close_ends_the_command() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_close_ends_group_within_five_seconds() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
     let mut fixture = ExecFixture::start().await;
     let stream_id = fixture.open_exec().await;
-    fixture.start_command(stream_id, "sleep 30").await;
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
     assert!(
         fixture.wait_for_processes(1).await,
         "the command must start"
     );
+    assert!(process_lives(leader), "the command must run");
 
     let frame = fixture
         .session
@@ -379,9 +392,279 @@ async fn stream_close_ends_the_command() {
         .await
         .expect("the close must reach the Target");
 
+    let gone = process_gone_within(leader, Duration::from_secs(5)).await;
+    let entry_gone = fixture.registry_empty_within(Duration::from_secs(5)).await;
+    end_process(leader);
+    assert!(gone, "the group must end within five seconds");
+    assert!(
+        entry_gone,
+        "the entry must leave the registry within five seconds"
+    );
+}
+
+/// The drop of the Session ends the group of every command.
+///
+/// The Session of the Controller goes. The Target ends the process
+/// group of each command of that Controller, and the Controller reads
+/// the end of its connection.
+///
+/// Falsification: drop the `end_for` call after the loop of
+/// `run_session_with_policy_inner` (`src/lib.rs`) and the
+/// `end_peer_processes` call of its ending path. The group then runs
+/// on and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_drop_ends_group_and_reports_loss() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    // The Session of the Controller goes from the table of the Target.
+    {
+        let mut table = fixture
+            .daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold");
+        *table =
+            lptr_secure::session::SessionTable::new(fixture.daemon.identity().device_id().clone());
+    }
+
+    let gone = process_gone_within(leader, Duration::from_secs(5)).await;
+    let entry_gone = fixture.registry_empty_within(Duration::from_secs(5)).await;
+    end_process(leader);
+    assert!(gone, "the group must end within five seconds");
+    assert!(entry_gone, "the entry must leave the registry");
+    assert!(
+        fixture.session_ended().await,
+        "the Session of the Controller must be gone"
+    );
+    // The Controller reads the end of its connection. The last frames
+    // of the command can still stand before that end.
+    let deadline = std::time::Instant::now() + STEP;
+    let mut lost = false;
+    while std::time::Instant::now() < deadline {
+        let read =
+            tokio::time::timeout(STEP, lptr_secure::session::read_frame(&mut fixture.stream)).await;
+        if !matches!(read, Ok(Ok(_))) {
+            lost = true;
+            break;
+        }
+    }
+    assert!(lost, "the Controller must read the lost connection");
+}
+
+/// A revoke ends the process before it closes the Session.
+///
+/// The Controller reads the exit message of its command, and the
+/// Session closes after that message. The registry keeps no entry.
+///
+/// Falsification: move the `end_processes` call of
+/// `revoke_grant_by_prefix` (`src/session_lifecycle.rs`) back behind
+/// the wait for the ends of the connections. The Controller then reads
+/// no exit message and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_ends_process_then_closes_session() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    match fixture.next_message(stream_id).await {
+        Some(ExecMsg::Started { .. }) => {}
+        other => panic!("the Target must report the start, got {other:?}"),
+    }
+
+    // The Session closes after the exit message, so this end writes
+    // no credit for that message.
+    fixture.auto_credit = false;
+
+    // The Target takes the grant of the Controller back.
+    let peer = fixture.peer_id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
+        .expect("the parameters must encode");
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+
+    // The exit message of the command comes before the close.
+    let exit = tokio::time::timeout(Duration::from_secs(10), fixture.next_message(stream_id))
+        .await
+        .expect("the exit message must arrive inside the bound");
+    let gone = process_gone_within(leader, Duration::from_secs(5)).await;
+    let entry_gone = fixture.registry_empty_within(Duration::from_secs(5)).await;
+    let reply = tokio::time::timeout(Duration::from_secs(20), revoke)
+        .await
+        .expect("the revoke must end inside the bound")
+        .expect("the revoke task must not panic");
+    end_process(leader);
+
+    assert_eq!(
+        exit,
+        Some(ExecMsg::Exit {
+            code: None,
+            signal: Some(15),
+        }),
+        "the Controller reads the signal of the end before the close"
+    );
+    assert!(gone, "the group must end within five seconds");
+    assert!(entry_gone, "the entry must leave the registry");
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
+    );
+    assert!(
+        fixture.session_ended().await,
+        "the Session closes after the exit message"
+    );
+}
+
+/// The stop of the Service ends every process first.
+///
+/// The Service asks every process to end and waits for the ends. No
+/// command of any Controller survives the stop.
+///
+/// Falsification: drop the `wait_empty` call of
+/// `Daemon::end_all_processes` (`src/lib.rs`). The call then returns
+/// while the group still runs and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_stop_ends_every_process() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let first_file = dir.path().join("first.pid");
+    let second_file = dir.path().join("second.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    let first = fixture.open_exec().await;
+    fixture
+        .start_command(
+            first,
+            &format!("echo $$ > {}; exec sleep 600", first_file.display()),
+        )
+        .await;
+    let second = fixture.open_exec().await;
+    fixture
+        .start_command(
+            second,
+            &format!("echo $$ > {}; exec sleep 600", second_file.display()),
+        )
+        .await;
+    let first_pid = wait_for_pid(&first_file).await;
+    let second_pid = wait_for_pid(&second_file).await;
+    assert!(
+        fixture.wait_for_processes(2).await,
+        "both commands must start"
+    );
+
+    let asked = fixture.daemon.end_all_processes().await;
+    let first_gone = !process_lives(first_pid);
+    let second_gone = !process_lives(second_pid);
+    let empty = fixture.daemon.processes().is_empty();
+    end_process(first_pid);
+    end_process(second_pid);
+
+    assert_eq!(asked, 2, "the stop asks every process of the Service");
+    assert!(first_gone, "the first command must not survive the stop");
+    assert!(second_gone, "the second command must not survive the stop");
+    assert!(empty, "the registry must be empty when the stop returns");
+}
+
+/// Every end path drops the entry within five seconds.
+///
+/// The stop message, the close of the stream, and the drop of the
+/// Session all end the command. The registry holds no entry after each
+/// of them.
+///
+/// Falsification: drop the `remove` call at the end of
+/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`).
+/// The first step then holds its entry and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn entry_gone_within_five_seconds_on_each_end() {
+    let mut fixture = ExecFixture::start().await;
+
+    // 1. The stop message of the Controller.
+    let first = fixture.open_exec().await;
+    fixture.start_command(first, "sleep 600").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the first command must start"
+    );
+    fixture.send(first, &ExecMsg::Stop {}).await;
     assert!(
         fixture.registry_empty_within(Duration::from_secs(5)).await,
-        "the entry must leave the registry within five seconds"
+        "the stop must drop the entry within five seconds"
+    );
+    while fixture.next_message(first).await.is_some() {}
+
+    // 2. The close of the stream.
+    let second = fixture.open_exec().await;
+    fixture.start_command(second, "sleep 600").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the second command must start"
+    );
+    let frame = fixture
+        .session
+        .mux()
+        .build_close_stream(second)
+        .expect("the close frame must build");
+    // The close reaches the Target. This end keeps the stream open, so
+    // the last message of the command still reads here.
+    lptr_secure::session::write_frame(&mut fixture.stream, &frame)
+        .await
+        .expect("the close must reach the Target");
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the close must drop the entry within five seconds"
+    );
+    while fixture
+        .try_next_message(second, Duration::from_millis(500))
+        .await
+        .is_some()
+    {}
+
+    // 3. The drop of the Session.
+    let third = fixture.open_exec().await;
+    fixture.start_command(third, "sleep 600").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the third command must start"
+    );
+    {
+        let mut table = fixture
+            .daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold");
+        *table =
+            lptr_secure::session::SessionTable::new(fixture.daemon.identity().device_id().clone());
+    }
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the drop of the Session must drop the entry within five seconds"
     );
 }
 

@@ -223,9 +223,23 @@ fn cancel_captured(
     peer: &DeviceId,
     connections: &[Arc<TrackedConnection>],
 ) {
+    cancel_connections(connections);
+    cancel_link_request(manager, peer);
+}
+
+/// Cancel every captured connection of one peer.
+fn cancel_connections(connections: &[Arc<TrackedConnection>]) {
     for connection in connections {
         connection.cancel.send_replace(true);
     }
+}
+
+/// Cancel the link request of one peer.
+///
+/// The caller holds the link manager and the trust store, and its trust
+/// change is done. A link flow that reaches its commit with no wait
+/// therefore writes no marker.
+fn cancel_link_request(manager: &mut LinkManager, peer: &DeviceId) {
     if manager.cancel_inbound_from(peer).is_some() {
         tracing::debug!(peer = %peer.short(), "link request of the peer cancelled");
     }
@@ -1272,14 +1286,31 @@ impl Daemon {
             // Both locks still stand, and the grant is gone. A failed
             // removal above therefore cancels nothing.
             //
-            // The processes of the peer end before the cancel. Each
-            // Session task then waits for those ends, so the last
-            // message of every command reaches the Controller before
-            // the Session closes.
+            // The link request of the peer goes now: a link flow that
+            // reaches its commit with no wait writes no marker. The
+            // connections stay open until the processes of the peer
+            // end, so the last message of every command reaches the
+            // Controller.
             let processes_ended = self.end_processes(&peer);
-            cancel_captured(&mut manager, &peer, &connections);
+            cancel_link_request(&mut manager, &peer);
             (peer, name, connections, row, processes_ended)
         };
+
+        // The gate of every Session already refuses the peer, so the
+        // wait opens no new capability. A process that keeps every
+        // signal holds the revoke no longer than the bound.
+        if processes_ended > 0
+            && !self
+                .processes
+                .wait_gone_for(&peer, PROCESS_END_DEADLINE)
+                .await
+        {
+            tracing::warn!(
+                peer = %peer.short(),
+                "a process of the peer stayed past the end bound of the revoke"
+            );
+        }
+        cancel_connections(&connections);
 
         for connection in &connections {
             if let Some(request) = connection.request.get() {

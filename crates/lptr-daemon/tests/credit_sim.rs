@@ -1350,14 +1350,19 @@ impl ControllerFixture {
 
     /// Read one exec message of the Service.
     async fn next_exec_message(&mut self, stream_id: u32) -> lptr_cap_terminal::ExecMsg {
-        match self.next_event().await {
-            MuxEvent::Data {
-                stream_id: id,
-                data,
-            } if id == stream_id => {
-                lptr_cap_terminal::wire::decode(&data).expect("the message must decode")
+        loop {
+            match self.next_event().await {
+                MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                } if id == stream_id => {
+                    return lptr_cap_terminal::wire::decode(&data)
+                        .expect("the message must decode");
+                }
+                // The credit of the Service carries no message.
+                MuxEvent::Credit { .. } => continue,
+                other => panic!("expected a message of the Service, got {other:?}"),
             }
-            other => panic!("expected a message of the Service, got {other:?}"),
         }
     }
 

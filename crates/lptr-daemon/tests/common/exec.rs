@@ -165,19 +165,24 @@ impl ExecFixture {
     /// The call returns the refusal code, or nothing when the gate
     /// admits the stream.
     pub async fn gate_answer(&mut self, stream_id: u32) -> Option<String> {
-        match self.next_event().await {
-            MuxEvent::Data {
-                stream_id: id,
-                data,
-            } if id == stream_id => {
-                match decode_stream_msg(&data).expect("the answer must decode") {
-                    StreamMsg::StreamAck { ok: true, .. } => None,
-                    StreamMsg::StreamAck { code, .. } => {
-                        Some(code.unwrap_or_else(|| "no code".to_string()))
-                    }
+        loop {
+            match self.next_event().await {
+                MuxEvent::Data {
+                    stream_id: id,
+                    data,
+                } if id == stream_id => {
+                    return match decode_stream_msg(&data).expect("the answer must decode") {
+                        StreamMsg::StreamAck { ok: true, .. } => None,
+                        StreamMsg::StreamAck { code, .. } => {
+                            Some(code.unwrap_or_else(|| "no code".to_string()))
+                        }
+                    };
                 }
+                // The credit and the close of an earlier stream can
+                // still stand in the connection.
+                MuxEvent::Credit { .. } | MuxEvent::StreamClosed { .. } => continue,
+                other => panic!("expected the answer of the gate, got {other:?}"),
             }
-            other => panic!("expected the answer of the gate, got {other:?}"),
         }
     }
 

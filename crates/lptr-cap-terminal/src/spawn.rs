@@ -701,6 +701,18 @@ impl CreditWindow {
         }
     }
 
+    /// Build an empty window with a ceiling.
+    ///
+    /// The readers take nothing until the peer grants credit. The
+    /// window then never passes the ceiling.
+    pub fn empty(ceiling: u32) -> Self {
+        Self {
+            left: Mutex::new(0),
+            ceiling,
+            wake: Notify::new(),
+        }
+    }
+
     /// The first size of the window.
     pub fn ceiling(&self) -> u32 {
         self.ceiling

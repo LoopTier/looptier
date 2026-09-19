@@ -556,7 +556,7 @@ async fn pipe_reader_waits_for_credit() {
     )
     .expect("the request must build");
     let mut spawned = spawn(&request).expect("the command must start");
-    let credit = Arc::new(CreditWindow::new(0));
+    let credit = Arc::new(CreditWindow::empty(64));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<OutputBlock>(4);
     let reader = tokio::spawn(read_pipe(1, spawned.stdout, Arc::clone(&credit), tx));
 

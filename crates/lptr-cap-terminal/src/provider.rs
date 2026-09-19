@@ -149,6 +149,15 @@ impl TerminalProvider {
             let _ = tokio::time::timeout(EXIT_SEND_BOUND, stream.send(body)).await;
         }
         stream.close().await;
+        // The Service sends the last message and closes the stream.
+        // The events of the stream end with that close. The entry
+        // therefore leaves the registry after the Controller can read
+        // the end of its command. A Session that is already gone ends
+        // this wait at once.
+        let _ = tokio::time::timeout(EXIT_SEND_BOUND, async {
+            while events.recv().await.is_some() {}
+        })
+        .await;
         registry.remove(&id, Some(end));
     }
 }
