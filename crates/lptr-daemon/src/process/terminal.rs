@@ -47,6 +47,11 @@ impl TerminalService {
         }
     }
 
+    /// The process registry that this capability writes.
+    pub fn processes(&self) -> &Arc<ProcessRegistry> {
+        &self.processes
+    }
+
     /// Serve one gated stream of a peer.
     ///
     /// The Service runs its authorization gate before this call. The

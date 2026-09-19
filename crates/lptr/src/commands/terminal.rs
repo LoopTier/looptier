@@ -40,7 +40,26 @@ pub async fn run_exec(
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
-    let end = client::call_stream(data_dir, CMD_TERMINAL_EXEC, &params, print_update, None).await;
+    // The person ends the command with Ctrl-C. The task below turns
+    // that signal into the stop input of the flow. The Service then
+    // asks the Target to end the process group.
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let interrupt = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            let _ = stop_tx.send(());
+        }
+    });
+    let end = client::call_stream(
+        data_dir,
+        CMD_TERMINAL_EXEC,
+        &params,
+        print_update,
+        Some(stop_rx),
+    )
+    .await;
+    // The command ended on its own. The signal task needs no further
+    // turn.
+    interrupt.abort();
     match end {
         Ok(StreamEnd::Final(Some(body))) => final_code(cat, &body),
         Ok(StreamEnd::Final(None)) => report(

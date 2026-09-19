@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
@@ -175,6 +176,8 @@ pub enum ProcessError {
 pub struct ProcessRegistry {
     /// The entries, keyed by the registry ID.
     entries: Mutex<HashMap<String, ProcessEntry>>,
+    /// The wake-up of a caller that waits for an entry to leave.
+    left: Notify,
 }
 
 impl ProcessRegistry {
@@ -277,7 +280,44 @@ impl ProcessRegistry {
         if let Some(entry) = &entry {
             entry.end.ask();
         }
+        // A caller that waits for the end of a process reads the table
+        // again. The wake-up comes after the entry left it.
+        self.left.notify_waiters();
         entry
+    }
+
+    /// Wait until no process of one Controller stands.
+    ///
+    /// The call returns true when the table holds no entry of that
+    /// Controller. It returns false at the bound. The caller asks for
+    /// the end first; this call only waits.
+    pub async fn wait_gone_for(&self, controller: &DeviceId, bound: Duration) -> bool {
+        self.wait_while(bound, || self.count_for(controller) > 0).await
+    }
+
+    /// Wait until no process of the Service stands.
+    ///
+    /// The call returns true when the table is empty, and false at the
+    /// bound.
+    pub async fn wait_empty(&self, bound: Duration) -> bool {
+        self.wait_while(bound, || !self.is_empty()).await
+    }
+
+    /// Wait while a condition of the table holds.
+    ///
+    /// The call registers the wake-up before it reads the table. An
+    /// entry that leaves in between therefore reaches the waiter.
+    async fn wait_while(&self, bound: Duration, holds: impl Fn() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let waiting = self.left.notified();
+            if !holds() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, waiting).await.is_err() {
+                return !holds();
+            }
+        }
     }
 
     /// Return one entry.

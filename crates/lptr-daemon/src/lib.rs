@@ -1051,6 +1051,14 @@ impl StreamGate {
         authorize_from_state(&self.trust_store, &self.providers, peer, capability)
     }
 
+    /// The process registry of the Service.
+    ///
+    /// The session task reads it. A Session that ends asks the
+    /// processes of its peer to end.
+    fn processes(&self) -> &Arc<ProcessRegistry> {
+        self.terminal.processes()
+    }
+
     /// Count one stream that this gate gave to a provider.
     ///
     /// The count is the start probe of the Service. A poisoned lock
@@ -1708,6 +1716,31 @@ impl Daemon {
             );
         }
         ended
+    }
+
+    /// End every process of the Service and wait for the ends.
+    ///
+    /// The stop of the Service runs this first. Nothing that the
+    /// Service started survives it. The call asks every process to
+    /// end and waits until the registry is empty. The wait stops at
+    /// [`crate::process::PROCESS_END_DEADLINE`] in every case, so a
+    /// process that keeps every signal holds the stop no longer.
+    ///
+    /// The call returns the number of processes that it asked.
+    pub async fn end_all_processes(&self) -> usize {
+        let asked = self.processes.end_all();
+        if asked == 0 {
+            return 0;
+        }
+        tracing::debug!(processes = asked, "the service asked every process to end");
+        if !self
+            .processes
+            .wait_empty(crate::process::PROCESS_END_DEADLINE)
+            .await
+        {
+            tracing::warn!("a process stayed past the end bound of the stop");
+        }
+        asked
     }
 
     /// Return the shared failure counter.
@@ -3976,6 +4009,10 @@ where
     // other arms of the select below win from time to time, and each one
     // drops that future.
     let mut reader = FrameReader::new();
+    // The process registry of the Service that admitted this Session.
+    // A Session without a gate serves no capability, so it starts no
+    // process.
+    let processes = gate.as_ref().map(|gate| Arc::clone(gate.processes()));
 
     let reason = match state {
         Err(reason) => reason,
@@ -4532,19 +4569,40 @@ where
                     None => std::future::pending().await,
                 }
             };
+            // The end of this Session ends every command of the peer.
+            // The processes end before the reason reaches the caller,
+            // and the loop above carries their last message out. A
+            // revoke therefore closes the Session after that message.
+            let ending_peer = peer_id.clone();
+            let ending_processes = processes.clone();
+            let ending = async move {
+                let reason = tokio::select! {
+                    biased;
+                    _ = invalidated.changed() => {
+                        match *invalidated.borrow() {
+                            Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
+                            _ => SessionCloseReason::SessionRemoved,
+                        }
+                    }
+                    () = cancelled => SessionCloseReason::SessionRemoved,
+                };
+                if let Some(registry) = ending_processes {
+                    session_lifecycle::end_peer_processes(&registry, &ending_peer).await;
+                }
+                reason
+            };
             tokio::select! {
                 biased;
-                _ = invalidated.changed() => {
-                    match *invalidated.borrow() {
-                        Some(lptr_secure::session::SessionInvalidation::Replaced) => SessionCloseReason::SessionReplaced,
-                        _ => SessionCloseReason::SessionRemoved,
-                    }
-                }
-                () = cancelled => SessionCloseReason::SessionRemoved,
+                reason = ending => reason,
                 reason = session_loop => reason,
             }
         }
     };
+    // The Session of this peer is gone. Every command that the peer
+    // started ends with it. A lost connection reaches this call too.
+    if let Some(registry) = &processes {
+        registry.end_for(&peer_id);
+    }
 
     // A published managed request cannot stay active after its task selects a terminal reason.
     if let Some(terminal) = &terminal {

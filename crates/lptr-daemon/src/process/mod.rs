@@ -11,6 +11,14 @@
 pub mod registry;
 pub mod terminal;
 
+/// How long the Service waits for the ends of its processes.
+///
+/// The owner of a process signals its group and waits the grace of
+/// five seconds. It then sends the last signal, reads the exit status,
+/// and writes the last message of the command. This bound covers that
+/// work.
+pub const PROCESS_END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(6);
+
 pub use registry::{
     EndSignal, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry, ProcessError,
     ProcessKind, ProcessRegistry, ProcessState,

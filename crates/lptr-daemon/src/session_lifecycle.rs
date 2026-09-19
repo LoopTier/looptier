@@ -14,6 +14,7 @@ use lptr_trust::store::{TrustStore, TrustVersion};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
 use tokio::task::JoinHandle;
 
+use crate::process::{PROCESS_END_DEADLINE, ProcessRegistry};
 use crate::{Daemon, ProbeFailure, SessionCmd, SessionTaskContext};
 
 /// Errors from local session admission. None of these values contains TLS or frame data.
@@ -236,6 +237,24 @@ fn cancel_captured(
 pub(crate) async fn wait_for_cancel(mut signal: watch::Receiver<bool>) {
     if signal.wait_for(|cancelled| *cancelled).await.is_err() {
         std::future::pending::<()>().await;
+    }
+}
+
+/// End every process of one peer and wait for the ends.
+///
+/// The Session of the peer ends. Every command that the peer started
+/// ends with it. The call waits, so the owner of each process writes
+/// the last message of its command while the Session still stands. A
+/// peer without a process returns at once.
+pub(crate) async fn end_peer_processes(processes: &ProcessRegistry, peer: &DeviceId) {
+    if processes.end_for(peer) == 0 {
+        return;
+    }
+    if !processes.wait_gone_for(peer, PROCESS_END_DEADLINE).await {
+        tracing::warn!(
+            peer = %peer.short(),
+            "a process of the peer stayed past the end bound"
+        );
     }
 }
 
@@ -1201,12 +1220,18 @@ impl Daemon {
     /// The store change comes first. The stream gate therefore refuses
     /// the next capability stream of the peer at once. The same trust
     /// lock captures every connection of the peer: each linked Session,
-    /// each waiting candidate, and each link-only flow. The call cancels
-    /// all of them and waits for their ends together under one deadline.
-    /// It counts a Session as closed only after its owner released the
-    /// transport and acknowledged the cancel.
-    /// The process hook then ends the processes of the peer. A later
-    /// connection of the peer stays open.
+    /// each waiting candidate, and each link-only flow.
+    ///
+    /// The process hook then ends the processes of the peer, still
+    /// under both locks. The call cancels every connection after that
+    /// ask. Each Session task waits for the ends of those processes,
+    /// so the last message of every command reaches the Controller
+    /// before the Session closes.
+    ///
+    /// The call waits for the ends of the connections together under
+    /// one deadline. It counts a Session as closed only after its
+    /// owner released the transport and acknowledged the cancel. A
+    /// later connection of the peer stays open.
     ///
     /// A link commit writes the store while it holds the link manager.
     /// The call takes the link manager before the trust store, in the
@@ -1217,7 +1242,7 @@ impl Daemon {
         &self,
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
-        let (peer, name, connections, row) = {
+        let (peer, name, connections, row, processes_ended) = {
             // A test can stop the revoke at the end of this scope. The
             // guard drops after both lock guards below.
             #[cfg(any(test, feature = "test-util"))]
@@ -1246,8 +1271,14 @@ impl Daemon {
             }
             // Both locks still stand, and the grant is gone. A failed
             // removal above therefore cancels nothing.
+            //
+            // The processes of the peer end before the cancel. Each
+            // Session task then waits for those ends, so the last
+            // message of every command reaches the Controller before
+            // the Session closes.
+            let processes_ended = self.end_processes(&peer);
             cancel_captured(&mut manager, &peer, &connections);
-            (peer, name, connections, row)
+            (peer, name, connections, row, processes_ended)
         };
 
         for connection in &connections {
@@ -1278,7 +1309,6 @@ impl Daemon {
         }
         // The drop of the set ends the waits that passed the deadline.
         drop(ends);
-        let processes_ended = self.end_processes(&peer);
         Ok(Some(GrantRevoked {
             peer,
             name,
