@@ -119,7 +119,7 @@ impl Service {
                 tokio::spawn(async move {
                     let (stream, outcome) =
                         match lptr_secure::accept(stream, configs.as_ref()).await {
-                            Ok(pair) => pair,
+                            Ok(admitted) => admitted,
                             Err(error) => {
                                 lptr_daemon::log_handshake_refusal(&error);
                                 return;
@@ -204,15 +204,15 @@ impl Drop for Service {
     }
 }
 
-/// One Controller and one Target that it controls.
-struct Pair {
+/// One Controller and the Target that it controls.
+struct Linked {
     /// The Point that runs the command line.
     controller: Service,
     /// The Point that runs the command.
     target: Service,
 }
 
-impl Pair {
+impl Linked {
     /// Start both services and link them in one direction.
     async fn start() -> Self {
         let mut controller = Service::start();
@@ -338,8 +338,8 @@ async fn wait_for_output(mut child: Guard) -> Output {
 /// case then holds no line of the command and it goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stdout_stderr_and_exit_code() {
-    let pair = Pair::start().await;
-    let output = pair
+    let linked = Linked::start().await;
+    let output = linked
         .exec(&[
             "--",
             "echo one; echo first 1>&2; echo two; echo second 1>&2; exit 3",
@@ -366,8 +366,8 @@ async fn lan_stdout_stderr_and_exit_code() {
 /// one and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_missing_command_exits_127() {
-    let pair = Pair::start().await;
-    let output = pair.exec(&["--", "no-such-command-xyz"]).await;
+    let linked = Linked::start().await;
+    let output = linked.exec(&["--", "no-such-command-xyz"]).await;
 
     assert_eq!(output.code, 127, "the code of the shell passes through");
     assert!(
@@ -388,10 +388,10 @@ async fn lan_missing_command_exits_127() {
 /// code and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_signal_exits_143_with_message() {
-    let pair = Pair::start().await;
+    let linked = Linked::start().await;
     let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
 
-    let output = pair.exec(&["--", "kill -TERM $$"]).await;
+    let output = linked.exec(&["--", "kill -TERM $$"]).await;
     assert_eq!(output.code, 143, "the code is 128 plus the number");
     assert!(
         output
@@ -401,7 +401,7 @@ async fn lan_signal_exits_143_with_message() {
         output.stderr
     );
 
-    let output = pair.exec(&["--", "kill -KILL $$"]).await;
+    let output = linked.exec(&["--", "kill -KILL $$"]).await;
     assert_eq!(output.code, 137, "the code is 128 plus the number");
     assert!(
         output
@@ -419,8 +419,8 @@ async fn lan_signal_exits_143_with_message() {
 /// then runs in the home of the user and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_cwd_runs_there() {
-    let pair = Pair::start().await;
-    let output = pair.exec(&["--cwd", "/tmp", "--", "pwd"]).await;
+    let linked = Linked::start().await;
+    let output = linked.exec(&["--cwd", "/tmp", "--", "pwd"]).await;
 
     assert_eq!(output.code, 0, "the command must end with zero");
     assert_eq!(
@@ -440,9 +440,9 @@ async fn lan_cwd_runs_there() {
 /// holds. The command then starts and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_cwd_missing_exits_one() {
-    let pair = Pair::start().await;
+    let linked = Linked::start().await;
     let cat = Catalog::load(&["en".parse().expect("a valid language tag")]);
-    let output = pair
+    let output = linked
         .exec(&["--cwd", "/no-such-directory-of-a-case", "--", "pwd"])
         .await;
 
@@ -458,7 +458,7 @@ async fn lan_cwd_missing_exits_one() {
         output.stdout_text()
     );
     assert_eq!(
-        pair.target.daemon.processes().len(),
+        linked.target.daemon.processes().len(),
         0,
         "the Target keeps no entry of a refused command"
     );
@@ -522,10 +522,10 @@ async fn empty_command_usage_exit_two() {
 /// (`src/commands/terminal.rs`). The byte comparison then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_binary_output_unchanged() {
-    let pair = Pair::start().await;
+    let linked = Linked::start().await;
     let reference = tempfile::NamedTempFile::new().expect("the reference file must exist");
     let path = reference.path().to_string_lossy().into_owned();
-    let output = pair
+    let output = linked
         .exec_in_locale(
             "zh_CN.UTF-8",
             &["--", &format!("head -c 1048576 /dev/urandom | tee {path}")],
@@ -554,12 +554,12 @@ async fn lan_binary_output_unchanged() {
 async fn lan_first_byte_within_200ms_on_lan() {
     use std::io::Read;
 
-    let pair = Pair::start().await;
-    let mut command = pair.command("C");
+    let linked = Linked::start().await;
+    let mut command = linked.command("C");
     command
         .arg("terminal")
         .arg("exec")
-        .arg(pair.target_prefix())
+        .arg(linked.target_prefix())
         .arg("--")
         .arg("echo first; sleep 5");
     let mut child = Guard::new(command.spawn().expect("the lptr binary must start"));
@@ -574,7 +574,7 @@ async fn lan_first_byte_within_200ms_on_lan() {
     // The entry of the registry stands just before the spawn of the
     // command.
     let deadline = Instant::now() + Duration::from_secs(20);
-    while pair.target.daemon.processes().is_empty() {
+    while linked.target.daemon.processes().is_empty() {
         assert!(Instant::now() < deadline, "the command must start");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
@@ -610,15 +610,15 @@ async fn lan_first_byte_within_200ms_on_lan() {
 /// two commands then meet on one stream and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_two_execs_at_once() {
-    let pair = Pair::start().await;
-    let slow = pair.exec(&["--", "sleep 3; echo a; exit 1"]);
-    let quick = pair.exec(&["--", "sleep 1; echo b; exit 2"]);
+    let linked = Linked::start().await;
+    let slow = linked.exec(&["--", "sleep 3; echo a; exit 1"]);
+    let quick = linked.exec(&["--", "sleep 1; echo b; exit 2"]);
     let counted = async {
         // Both entries stand while the two commands run.
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
         while Instant::now() < deadline {
-            seen = seen.max(pair.target.daemon.processes().len());
+            seen = seen.max(linked.target.daemon.processes().len());
             if seen >= 2 {
                 break;
             }
@@ -634,7 +634,7 @@ async fn lan_two_execs_at_once() {
     assert_eq!(slow.stdout_text(), "a\n", "each command keeps its output");
     assert_eq!(slow.code, 1, "each command keeps its code");
     assert_eq!(
-        pair.target.daemon.processes().len(),
+        linked.target.daemon.processes().len(),
         0,
         "both entries leave the registry"
     );
@@ -650,10 +650,10 @@ async fn lan_two_execs_at_once() {
 /// catalog and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_localized_lines_command_output_untouched() {
-    let pair = Pair::start().await;
+    let linked = Linked::start().await;
     let german = Catalog::load(&["de".parse().expect("a valid language tag")]);
 
-    let output = pair
+    let output = linked
         .exec_in_locale("de_DE.UTF-8", &["--", "echo hello"])
         .await;
     assert_eq!(
@@ -663,7 +663,7 @@ async fn lan_localized_lines_command_output_untouched() {
     );
     assert_eq!(output.code, 0, "the command must end with zero");
 
-    let output = pair
+    let output = linked
         .exec_in_locale("de_DE.UTF-8", &["--", "kill -TERM $$"])
         .await;
     assert_eq!(output.code, 143, "the code is 128 plus the number");
@@ -675,7 +675,7 @@ async fn lan_localized_lines_command_output_untouched() {
         output.stderr
     );
 
-    let output = pair
+    let output = linked
         .exec_in_locale("de_DE.UTF-8", &["--cwd", "/no-such-directory", "--", "pwd"])
         .await;
     assert_eq!(output.code, 1, "a refused command exits with one");
