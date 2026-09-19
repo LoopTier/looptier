@@ -281,6 +281,7 @@ header-controller = CONTROLLER
 header-started = STARTED
 header-command = COMMAND
 msg-no-processes = no processes
+error-process-not-found = no process of this service holds that ID
 state-starting = starting
 state-running = running
 state-ending = ending

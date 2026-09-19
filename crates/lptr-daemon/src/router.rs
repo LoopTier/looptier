@@ -51,6 +51,8 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_LOCAL => handle_network_local(daemon).await,
         CMD_NETWORK_SHOW => handle_network_show(daemon, params).await,
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
+        CMD_PROCESS_LIST => handle_process_list(daemon, params),
+        CMD_PROCESS_SHOW => handle_process_show(daemon, params),
         _ => unknown_command(cmd),
     }
 }
@@ -987,6 +989,73 @@ async fn last_known_address(daemon: &Daemon, peer: &DeviceId) -> (String, String
 /// Build the reply for a Point that holds no grant on this Point.
 fn no_grant() -> ServerMsg {
     ServerMsg::err(IpcError::simple(ERR_NO_GRANT, "error-no-grant"))
+}
+
+/// Build the reply for a process ID that no entry holds.
+fn process_not_found() -> ServerMsg {
+    ServerMsg::err(IpcError::simple(
+        ERR_PROCESS_NOT_FOUND,
+        "error-process-not-found",
+    ))
+}
+
+/// Handle the `process_list` command.
+///
+/// The list holds the entries of the registry in start order. A kind
+/// word keeps the entries of that kind alone. A word that no entry
+/// carries gives the empty list. The reserved agent word is such a
+/// word in this release.
+///
+/// The handler reads the local registry of this Service. It opens no
+/// connection, and no message of the wire reaches it.
+fn handle_process_list(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let lp: ProcessListParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let processes = match lp.kind.as_deref() {
+        None => process_infos(daemon, None),
+        Some(word) => match crate::ProcessKind::from_word(word) {
+            Some(kind) => process_infos(daemon, Some(kind)),
+            None => Vec::new(),
+        },
+    };
+    match encode_result(&ProcessListResult { processes }) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `process_show` command.
+///
+/// The argument is the full process ID. An ID that no entry holds
+/// gives the not-found error, and an entry that already left gives the
+/// same error.
+fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let ip: IdParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let Some(entry) = daemon.processes().get(&ip.id) else {
+        return process_not_found();
+    };
+    match encode_result(&daemon.process_info(&entry)) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Read the entries of one kind as reply values.
+///
+/// Each value carries the display name of the Controller from the
+/// trust record.
+fn process_infos(daemon: &Daemon, kind: Option<crate::ProcessKind>) -> Vec<ProcessInfo> {
+    daemon
+        .processes()
+        .list(kind)
+        .iter()
+        .map(|entry| daemon.process_info(entry))
+        .collect()
 }
 
 /// Convert a count of the Service to the width of the IPC body.
