@@ -298,9 +298,9 @@ enum ExecClient {
 /// Read the input messages of one exec client.
 ///
 /// The task owns the read half of the connection. No message of the
-/// client is lost between two turns. The task ends at the first stop,
-/// at the end of the connection, and at a message that does not
-/// decode.
+/// client is lost between two turns. The task ends at the first stop.
+/// It also ends at the end of the connection, and at a message that
+/// does not decode.
 async fn read_exec_client(
     mut reader: tokio::net::unix::OwnedReadHalf,
     actions: tokio::sync::mpsc::Sender<ExecClient>,
