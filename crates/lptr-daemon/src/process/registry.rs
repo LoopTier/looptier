@@ -99,7 +99,7 @@ impl EndSignal {
     /// The call returns true when it raised the signal, and false when
     /// the signal already stood. The first ask keeps the deadline. The
     /// call never blocks.
-    pub fn ask_by(&self, deadline: tokio::time::Instant) -> bool {
+    pub(crate) fn ask_by(&self, deadline: tokio::time::Instant) -> bool {
         let first = !self.asked.swap(true, Ordering::SeqCst);
         {
             let mut due = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
@@ -121,7 +121,7 @@ impl EndSignal {
     /// When the end of this process is due.
     ///
     /// The answer is nothing while no caller asked for the end.
-    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn deadline(&self) -> Option<tokio::time::Instant> {
         *self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
     }
 

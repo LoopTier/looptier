@@ -990,7 +990,7 @@ fn leader_ended(pid: u32) -> bool {
 /// The wait reads the state of the leader after each child signal of
 /// the operating system. A system that gives no such stream gets a
 /// poll.
-pub async fn wait_leader_end(pid: u32) {
+pub(crate) async fn wait_leader_end(pid: u32) {
     if let Ok(mut children) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
     {
         loop {
@@ -1195,7 +1195,7 @@ impl CreditWindow {
     /// The stream of the command is gone, so no grant of the peer
     /// follows. The readers then drain the pipes of the command while
     /// the group ends.
-    pub fn open(&self) {
+    pub(crate) fn open(&self) {
         self.give(self.ceiling);
     }
 
