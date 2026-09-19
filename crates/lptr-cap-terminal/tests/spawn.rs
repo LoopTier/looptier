@@ -657,3 +657,68 @@ async fn child_inherits_no_descriptor_of_the_service() {
         "the child must hold the standard descriptors alone: {held:?}"
     );
 }
+
+/// The soft bound of the open descriptors of this process.
+fn descriptor_soft_bound() -> i32 {
+    // SAFETY: `libc::rlimit` holds two plain numbers, and a zeroed
+    // value of that shape is valid.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `limit` is a live local value of the shape that
+    // `getrlimit` writes.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    if read != 0 {
+        return 256;
+    }
+    i32::try_from(limit.rlim_cur).unwrap_or(i32::MAX)
+}
+
+/// A descriptor with a high number does not reach the child.
+///
+/// The Service can hold a descriptor far above the standard three. The
+/// rule of the child covers the whole range, not a short list, so that
+/// descriptor goes with every other one.
+///
+/// Falsification: let `range_cloexec` (`src/spawn.rs`) answer nothing
+/// and let `sweep_cloexec` return at once. The child then lists the
+/// high number and the case goes RED.
+#[tokio::test]
+async fn a_high_descriptor_does_not_reach_the_child() {
+    use std::os::fd::AsRawFd;
+
+    let file = tempfile::NamedTempFile::new().expect("the file must exist");
+    // The number sits near the bound of this process, well above the
+    // descriptors that the test itself holds.
+    let high = (descriptor_soft_bound() - 8).clamp(64, 4096);
+    // SAFETY: `dup2` takes two numbers and touches no memory of this
+    // process. The target number is free: no part of this case holds
+    // it.
+    let copied = unsafe { libc::dup2(file.as_raw_fd(), high) };
+    assert_eq!(copied, high, "the duplicate must take the high number");
+
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request =
+        SpawnRequest::prepare(sh_user(home.path()), &[LIST_DESCRIPTORS.to_string()], None)
+            .expect("the request must build");
+    let (stdout, stderr, end) = run(&request).await;
+    // SAFETY: the descriptor comes from the `dup2` above. No other part
+    // of this case holds it.
+    unsafe { libc::close(high) };
+
+    assert_eq!(end, ExecEnd::Code(0), "the listing must pass: {stderr}");
+    let held: Vec<i32> = stdout
+        .split_whitespace()
+        .filter_map(|word| word.parse::<i32>().ok())
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "the child must list its descriptors: {stdout}"
+    );
+    assert!(
+        !held.contains(&high),
+        "the child must inherit no high descriptor of the service: {held:?}"
+    );
+    assert!(
+        held.iter().all(|fd| *fd <= HIGHEST_CHILD_DESCRIPTOR),
+        "the child must hold the standard descriptors alone: {held:?}"
+    );
+}

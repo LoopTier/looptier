@@ -42,23 +42,28 @@ pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The time between the SIGTERM and the SIGKILL of a process group.
 pub const END_GRACE: Duration = Duration::from_secs(5);
 
-/// The directory that lists the open descriptors of this process.
+/// The lowest descriptor that the child never inherits.
 ///
-/// Linux holds the list under the process directory. The other systems
-/// of this project hold it under the device directory.
-#[cfg(target_os = "linux")]
-const DESCRIPTOR_DIR: &str = "/proc/self/fd";
+/// The child keeps the standard input and the two standard outputs.
+/// Every number above them belongs to the Service.
+const FIRST_SERVICE_DESCRIPTOR: i32 = 3;
 
-/// The directory that lists the open descriptors of this process.
-#[cfg(not(target_os = "linux"))]
-const DESCRIPTOR_DIR: &str = "/dev/fd";
-
-/// The highest descriptor that the fallback sweep covers.
-///
-/// The sweep runs when the descriptor directory does not read. It
-/// stops at this number. One spawn therefore holds a bounded amount of
-/// work.
+/// The bound of the sweep when the system reports no other one.
 const DESCRIPTOR_SWEEP_LIMIT: i32 = 65_536;
+
+/// The highest bound that the sweep of one spawn covers.
+///
+/// The sweep runs between the fork and the exec of the child, so its
+/// work holds the child. The ceiling keeps that work bounded on a
+/// system with a very high descriptor bound.
+const DESCRIPTOR_SWEEP_CEILING: i64 = 1_048_576;
+
+/// The flag of `close_range` that marks a descriptor close-on-exec.
+///
+/// The kernel header names the value. The crate holds its own copy, so
+/// the build needs no recent system header.
+#[cfg(target_os = "linux")]
+const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
 
 /// The first buffer of the passwd lookup, in bytes.
 const PASSWD_BUFFER: usize = 1024;
@@ -347,33 +352,131 @@ pub struct Spawned {
     pub pgid: i32,
 }
 
-/// The open descriptors of this process above the standard three.
+/// The bound of the descriptor sweep of one child.
 ///
-/// The Service holds descriptors of its own: the lock file, the local
-/// socket, every live connection. A command of a Controller must
-/// inherit none of them. The list comes from the descriptor directory
-/// of the system.
+/// The value is the hard bound of the open descriptors of this
+/// process. A system that reports no number for it gives the soft
+/// bound, and a system that reports neither gives
+/// [`DESCRIPTOR_SWEEP_LIMIT`]. The answer never passes
+/// [`DESCRIPTOR_SWEEP_CEILING`].
 ///
-/// The call reads the directory, so it allocates. The caller therefore
-/// runs it before the fork. A system without that directory gives the
-/// bounded sweep instead. The child then still loses every descriptor
-/// of the Service.
-fn open_descriptors() -> Vec<i32> {
-    let Ok(entries) = std::fs::read_dir(DESCRIPTOR_DIR) else {
-        return (3..DESCRIPTOR_SWEEP_LIMIT).collect();
-    };
-    let mut open = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(text) = name.to_str() else { continue };
-        let Ok(descriptor) = text.parse::<i32>() else {
-            continue;
-        };
-        if descriptor > 2 {
-            open.push(descriptor);
+/// The call reads the bound of the process, so the caller runs it
+/// before the fork. The child then needs no lookup of its own.
+fn descriptor_sweep_bound() -> i32 {
+    // SAFETY: `libc::rlimit` holds two plain numbers. A zeroed value of
+    // that shape is valid, and `getrlimit` writes both fields.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `limit` is a live local value of the shape that
+    // `getrlimit` writes. The call touches no other memory.
+    let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
+    let mut bound: i64 = -1;
+    if read == 0 {
+        if limit.rlim_max != libc::RLIM_INFINITY {
+            bound = i64::try_from(limit.rlim_max).unwrap_or(DESCRIPTOR_SWEEP_CEILING);
+        } else if limit.rlim_cur != libc::RLIM_INFINITY {
+            bound = i64::try_from(limit.rlim_cur).unwrap_or(DESCRIPTOR_SWEEP_CEILING);
         }
     }
-    open
+    if bound < 0 {
+        // SAFETY: `sysconf` takes one number and touches no memory of
+        // this process.
+        let answer = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
+        if answer > 0 {
+            bound = i64::from(answer as i32).max(answer.min(DESCRIPTOR_SWEEP_CEILING));
+        }
+    }
+    if bound < i64::from(FIRST_SERVICE_DESCRIPTOR) {
+        bound = i64::from(DESCRIPTOR_SWEEP_LIMIT);
+    }
+    i32::try_from(bound.min(DESCRIPTOR_SWEEP_CEILING)).unwrap_or(DESCRIPTOR_SWEEP_LIMIT)
+}
+
+/// Mark every descriptor of the Service close-on-exec, as a range.
+///
+/// The kernel of Linux holds one call for the whole range. It needs no
+/// list and no bound, so a descriptor that another thread opened after
+/// the bound was read still goes.
+///
+/// The answer is nothing when the kernel does not hold the call. The
+/// caller then sweeps.
+///
+/// # Safety
+///
+/// The caller runs this between the fork and the exec of a child. The
+/// call is one system call: it allocates nothing and takes no lock.
+#[cfg(target_os = "linux")]
+unsafe fn range_cloexec() -> Option<io::Result<()>> {
+    loop {
+        // SAFETY: the call takes three plain numbers. It touches no
+        // memory of this process.
+        let answer = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                FIRST_SERVICE_DESCRIPTOR as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if answer == 0 {
+            return Some(Ok(()));
+        }
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            // Another signal reached the child. The call runs again.
+            Some(libc::EINTR) => continue,
+            // The kernel holds no such call, or no such flag. The
+            // caller sweeps instead.
+            Some(libc::ENOSYS) | Some(libc::EINVAL) => None,
+            _ => Some(Err(error)),
+        };
+    }
+}
+
+/// Mark every descriptor of the Service close-on-exec, as a range.
+///
+/// This system holds no such call, so the caller sweeps.
+///
+/// # Safety
+///
+/// The call does nothing. It carries the shape of the Linux call.
+#[cfg(not(target_os = "linux"))]
+unsafe fn range_cloexec() -> Option<io::Result<()>> {
+    None
+}
+
+/// Mark each descriptor of one range close-on-exec, one at a time.
+///
+/// A descriptor that is not open answers `EBADF`, and the sweep passes
+/// over it. Every other error fails the spawn, so no child ever keeps
+/// a descriptor of the Service.
+///
+/// # Safety
+///
+/// The caller runs this between the fork and the exec of a child. The
+/// loop calls `fcntl` alone, which POSIX names async-signal-safe. It
+/// allocates nothing and takes no lock.
+unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
+    let mut descriptor = FIRST_SERVICE_DESCRIPTOR;
+    while descriptor < bound {
+        loop {
+            // SAFETY: the call takes three plain numbers. It touches no
+            // memory of this process.
+            let answer = unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) };
+            if answer != -1 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                // Another signal reached the child. The call runs again.
+                Some(libc::EINTR) => continue,
+                // The number is not open. The next number follows.
+                Some(libc::EBADF) => break,
+                _ => return Err(error),
+            }
+        }
+        descriptor += 1;
+    }
+    Ok(())
 }
 
 /// Start one command.
@@ -392,7 +495,9 @@ fn open_descriptors() -> Vec<i32> {
 /// three. Such a descriptor would give the command the lock file, the
 /// local socket, or a live connection.
 pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
-    let inherited = open_descriptors();
+    // The bound of the sweep comes from the parent. The child then
+    // reads no bound of its own between the fork and the exec.
+    let bound = descriptor_sweep_bound();
     let mut command = Command::new(&request.user.shell);
     command
         .arg("-l")
@@ -411,18 +516,18 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
         .process_group(0)
         .kill_on_drop(true);
     // SAFETY: the closure runs in the child, between the fork and the
-    // exec. It calls `fcntl` alone, which POSIX names
-    // async-signal-safe. It allocates nothing: the list comes from the
-    // parent before the fork. The standard input and the two outputs of
-    // the child carry the numbers 0, 1, and 2 at this point. The list
-    // holds no such number. A descriptor that is already closed answers
-    // with an error, and the closure passes over it.
+    // exec. It calls one range operation of the kernel, or `fcntl` in a
+    // loop. POSIX names `fcntl` async-signal-safe, and the range
+    // operation is one system call. The closure allocates nothing, it
+    // takes no lock, and it reads one number of the parent. The
+    // standard input and the two outputs of the child carry the numbers
+    // 0, 1, and 2 at this point, and the work starts above them.
     unsafe {
         command.pre_exec(move || {
-            for descriptor in &inherited {
-                libc::fcntl(*descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+            if let Some(answer) = range_cloexec() {
+                return answer;
             }
-            Ok(())
+            sweep_cloexec(bound)
         });
     }
     let mut child = command
