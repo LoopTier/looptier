@@ -378,6 +378,11 @@ pub const ERR_CWD_UNREADABLE: &str = "cwd_unreadable";
 pub const ERR_SPAWN_FAILED: &str = "spawn_failed";
 /// Error code: the Session to the Target ended during the command.
 pub const ERR_SESSION_LOST: &str = "session_lost";
+/// Error code: no entry of the process registry holds that identifier.
+///
+/// An identifier that no entry holds, and an entry that already left
+/// the registry, both give this code.
+pub const ERR_PROCESS_NOT_FOUND: &str = "process_not_found";
 
 // ---------------------------------------------------------------------------
 // Well-known command names
@@ -433,6 +438,14 @@ pub const CMD_NETWORK_ADD: &str = "network_add";
 ///
 /// The reply is a stream: zero or more updates and one final.
 pub const CMD_TERMINAL_EXEC: &str = "terminal_exec";
+/// Command name: list the processes that the Service runs.
+pub const CMD_PROCESS_LIST: &str = "process_list";
+/// Command name: show one process that the Service runs.
+pub const CMD_PROCESS_SHOW: &str = "process_show";
+/// Command name: stop one process that the Service runs.
+///
+/// The kind joins [`REQUEST_KINDS`] with its handler.
+pub const CMD_PROCESS_STOP: &str = "process_stop";
 
 /// Every request kind of the IPC surface.
 ///
@@ -465,6 +478,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_PEERS,
     CMD_NETWORK_ADD,
     CMD_TERMINAL_EXEC,
+    CMD_PROCESS_LIST,
+    CMD_PROCESS_SHOW,
 ];
 
 // ---------------------------------------------------------------------------
@@ -558,10 +573,14 @@ pub struct ControlStatusParams {
     pub id: Option<String>,
 }
 
-/// Parameters for the `control_cancel` command.
+/// Parameters for a command that names one identifier.
+///
+/// `control_cancel`, `grant_deny`, `process_show`, and `process_stop`
+/// take this body. The value is a request ID or a process ID, and both
+/// hold 8 hex characters.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdParams {
-    /// The request ID (8 hex characters).
+    /// The request ID or the process ID (8 hex characters).
     pub id: String,
 }
 
@@ -1358,6 +1377,67 @@ pub struct StopInput {
 }
 
 // ---------------------------------------------------------------------------
+// Process registry types
+// ---------------------------------------------------------------------------
+
+/// Parameters for the `process_list` command.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProcessListParams {
+    /// The kind of the entries to keep, or `None` for every entry.
+    ///
+    /// The value is a stable word, such as `terminal`. A word that no
+    /// entry carries gives the empty list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+/// One entry of the process registry.
+///
+/// The Service builds the value from the entry and from the record of
+/// the Controller. No field holds localized text. The client renders
+/// `kind` and `state` through its message catalog.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    /// The process ID (8 hex characters).
+    pub id: String,
+    /// The kind of the process, such as `terminal`.
+    pub kind: String,
+    /// The short (12-character) Device ID of the Controller.
+    pub controller_short_id: String,
+    /// The display name that the record of the Controller holds.
+    ///
+    /// The value is empty when no record names the Controller.
+    pub controller_name: String,
+    /// The start time, in the time form of the point discover table.
+    pub started: String,
+    /// The state word: `starting`, `running`, or `ending`.
+    pub state: String,
+    /// The command text, as the Target joined it.
+    pub command: String,
+    /// The working directory of the process.
+    pub cwd: String,
+    /// The process ID of the operating system, after the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+}
+
+/// The result of the `process_list` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessListResult {
+    /// The entries of the registry, in start order.
+    pub processes: Vec<ProcessInfo>,
+}
+
+/// The result of the `process_stop` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessStopResult {
+    /// The process ID of the entry that the command ended.
+    pub id: String,
+    /// The number of the signal that ended the process.
+    pub signal: i32,
+}
+
+// ---------------------------------------------------------------------------
 // Transport error types
 // ---------------------------------------------------------------------------
 
@@ -2087,5 +2167,70 @@ mod tests {
         assert_eq!(ERR_CWD_UNREADABLE, "cwd_unreadable");
         assert_eq!(ERR_SPAWN_FAILED, "spawn_failed");
         assert_eq!(ERR_SESSION_LOST, "session_lost");
+    }
+
+    /// The registry bodies round-trip through the embedded CBOR codec.
+    ///
+    /// The two read kinds stand on the surface list, so the router of
+    /// the Service reads both requests. The command text crosses as
+    /// data of the reply, with every byte of the Target.
+    ///
+    /// Falsification: drop the `command` field from [`ProcessInfo`].
+    /// The decode then loses the text, and the case goes RED.
+    #[test]
+    fn process_bodies_round_trip() {
+        assert_eq!(CMD_PROCESS_LIST, "process_list");
+        assert_eq!(CMD_PROCESS_SHOW, "process_show");
+        assert_eq!(CMD_PROCESS_STOP, "process_stop");
+        assert_eq!(ERR_PROCESS_NOT_FOUND, "process_not_found");
+        for kind in [CMD_PROCESS_LIST, CMD_PROCESS_SHOW] {
+            assert!(
+                REQUEST_KINDS.contains(&kind),
+                "the IPC surface must serve {kind}"
+            );
+        }
+
+        let params = ProcessListParams {
+            kind: Some("terminal".to_string()),
+        };
+        let body = encode_body(&params).expect("the params must encode");
+        let back: ProcessListResult = decode_body(
+            &encode_body(&ProcessListResult {
+                processes: vec![ProcessInfo {
+                    id: "0a1b2c3d".to_string(),
+                    kind: "terminal".to_string(),
+                    controller_short_id: "abcdefghijkl".to_string(),
+                    controller_name: "laptop".to_string(),
+                    started: "2026-09-15 10:00 UTC".to_string(),
+                    state: "running".to_string(),
+                    command: "echo \"a\nb\"".to_string(),
+                    cwd: "/tmp".to_string(),
+                    pid: Some(4242),
+                }],
+            })
+            .expect("the result must encode"),
+        )
+        .expect("the result must decode");
+        let kind: ProcessListParams = decode_body(&body).expect("the params must decode");
+        assert_eq!(kind.kind.as_deref(), Some("terminal"));
+
+        let entry = back.processes.first().expect("the result holds one entry");
+        assert_eq!(entry.id, "0a1b2c3d");
+        assert_eq!(entry.controller_name, "laptop");
+        assert_eq!(
+            entry.command, "echo \"a\nb\"",
+            "the command text crosses unchanged"
+        );
+        assert_eq!(entry.cwd, "/tmp");
+        assert_eq!(entry.pid, Some(4242));
+
+        let stopped = ProcessStopResult {
+            id: "0a1b2c3d".to_string(),
+            signal: 15,
+        };
+        let body = encode_body(&stopped).expect("the result must encode");
+        let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(back.id, "0a1b2c3d");
+        assert_eq!(back.signal, 15);
     }
 }
