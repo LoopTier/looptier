@@ -680,17 +680,30 @@ impl ExecEnd {
 pub struct CreditWindow {
     /// The bytes that the readers may still take.
     left: Mutex<u32>,
+    /// The first size of the window.
+    ///
+    /// The window never holds more than this number, so the bytes that
+    /// the readers hold in flight never pass it.
+    ceiling: u32,
     /// The wake-up of the readers that wait for bytes.
     wake: Notify,
 }
 
 impl CreditWindow {
     /// Build a window with a start credit.
+    ///
+    /// The start credit is also the ceiling of the window.
     pub fn new(bytes: u32) -> Self {
         Self {
             left: Mutex::new(bytes),
+            ceiling: bytes,
             wake: Notify::new(),
         }
+    }
+
+    /// The first size of the window.
+    pub fn ceiling(&self) -> u32 {
+        self.ceiling
     }
 
     /// Take the lock of the window.
@@ -725,12 +738,18 @@ impl CreditWindow {
 
     /// Give bytes to the window.
     ///
-    /// The peer sends credit for the bytes that it took. The window
-    /// never grows over its start size.
+    /// The peer sends credit for the bytes that it took. It counts the
+    /// bytes of the wire, and a reader of this end counts the bytes of
+    /// a pipe. One message of the wire carries more bytes than the pipe
+    /// read, so the two numbers differ.
+    ///
+    /// The ceiling holds them together: a grant never raises the window
+    /// over its first size. It therefore never returns more than the
+    /// readers hold in flight.
     pub fn give(&self, bytes: u32) {
         {
             let mut left = self.left();
-            *left = left.saturating_add(bytes);
+            *left = left.saturating_add(bytes).min(self.ceiling);
         }
         self.wake.notify_waiters();
     }

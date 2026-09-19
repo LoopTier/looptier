@@ -722,3 +722,43 @@ async fn a_high_descriptor_does_not_reach_the_child() {
         "the child must hold the standard descriptors alone: {held:?}"
     );
 }
+
+/// The window never grows over its first size.
+///
+/// The peer counts the bytes of the wire, and a reader of this end
+/// counts the bytes of a pipe. One message of the wire carries more
+/// bytes than the pipe read. The grant therefore returns more than the
+/// reader took, and the ceiling holds the window at its first size.
+///
+/// Falsification: drop the `min(self.ceiling)` of `give`
+/// (`src/spawn.rs`). The window then holds more than its first size
+/// and the case goes RED.
+#[tokio::test]
+async fn the_credit_window_never_passes_its_first_size() {
+    let window = CreditWindow::new(1000);
+    assert_eq!(window.ceiling(), 1000, "the first size is the ceiling");
+
+    // Many small reads, and one grant of the wire for each of them.
+    // Every grant carries more bytes than its read.
+    for _ in 0..50 {
+        let took = window.take(10).await;
+        assert_eq!(took, 10, "the reader takes what it asked for");
+        window.give(512);
+    }
+    assert_eq!(
+        window.left_bytes(),
+        1000,
+        "the window stands at its first size"
+    );
+
+    // The reader empties the window, and one grant refills it.
+    let took = window.take(1000).await;
+    assert_eq!(took, 1000, "the reader takes the whole window");
+    assert_eq!(window.left_bytes(), 0, "the window is empty");
+    window.give(u32::MAX);
+    assert_eq!(
+        window.left_bytes(),
+        1000,
+        "one grant of every byte still stops at the ceiling"
+    );
+}

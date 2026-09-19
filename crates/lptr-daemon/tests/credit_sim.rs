@@ -1069,6 +1069,115 @@ async fn credit_refill_resumes_output() {
     assert_eq!(code, Some(5), "the exit code follows the output");
 }
 
+/// Small frames refill the window, and the stall still holds one window.
+///
+/// Every small frame of the Target costs the charge of a frame on the
+/// wire, and that charge is larger than the pipe read behind it. The
+/// grant of the Controller therefore returns more bytes than the
+/// reader of the Target took. The window of the Target stops at its
+/// first size, so the stall that follows holds one window and no more.
+///
+/// Falsification: drop the `min(self.ceiling)` of `CreditWindow::give`
+/// (`lptr-cap-terminal/src/spawn.rs`) and the window of the Target
+/// grows past its first size. The exact byte count of the stall then
+/// passes the window. The mux of the Session bounds the wire in the
+/// same run, so this case reads the flow, and
+/// `lptr-cap-terminal::spawn::the_credit_window_never_passes_its_first_size`
+/// reads the window.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn small_frames_refill_then_stall_holds_one_window() {
+    /// How many small frames the Controller refills.
+    const SMALL_FRAMES: usize = 40;
+    /// The largest block that counts as a small frame.
+    const SMALL_BYTES: usize = 64;
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    // The command writes small lines, then a long block of bytes.
+    fixture
+        .start_command(
+            stream_id,
+            &format!(
+                "i=0; while [ $i -lt {SMALL_FRAMES} ]; do echo x; sleep 0.02; i=$((i+1)); done; \
+                 head -c 16777216 /dev/zero"
+            ),
+        )
+        .await;
+
+    // The Controller gives the credit of every small frame back.
+    let mut small = 0usize;
+    while small < SMALL_FRAMES {
+        let Some(message) = fixture
+            .try_next_message(stream_id, Duration::from_secs(10))
+            .await
+        else {
+            break;
+        };
+        match message {
+            lptr_cap_terminal::ExecMsg::Started { .. } => {}
+            lptr_cap_terminal::ExecMsg::Output { data, .. } if data.len() <= SMALL_BYTES => {
+                small += 1;
+            }
+            lptr_cap_terminal::ExecMsg::Output { .. } => break,
+            other => panic!("the Target must send no {}", other.kind()),
+        }
+    }
+    assert!(
+        small >= SMALL_FRAMES / 2,
+        "the command must write its small frames: {small}"
+    );
+
+    // The Controller stops the credit. The Target holds one window.
+    fixture.auto_credit = false;
+    let mut received = 0usize;
+    while let Some(message) = fixture
+        .try_next_message(stream_id, Duration::from_millis(500))
+        .await
+    {
+        match message {
+            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
+            other => panic!("the Target must send no {}", other.kind()),
+        }
+    }
+    assert!(
+        received <= INITIAL_STREAM_CREDIT as usize,
+        "the stall must hold one window: {received} bytes"
+    );
+    assert!(received > 0, "the Target must spend the window that it has");
+
+    // The command still stands, and the flow moves at the next credit.
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        1,
+        "the command must wait on its pipe"
+    );
+    fixture
+        .grant_credit(stream_id, u32::try_from(received).unwrap_or(u32::MAX))
+        .await;
+    let more = fixture
+        .try_next_message(stream_id, Duration::from_secs(10))
+        .await;
+    assert!(
+        matches!(more, Some(lptr_cap_terminal::ExecMsg::Output { .. })),
+        "the credit must start the output again: {more:?}"
+    );
+
+    // The case ends its command before it returns.
+    let frame = fixture
+        .session
+        .mux()
+        .build_close_stream(stream_id)
+        .expect("the close frame must build");
+    fixture.session.mux_mut().close_stream(stream_id);
+    lptr_secure::session::write_frame(&mut fixture.stream, &frame)
+        .await
+        .expect("the close must reach the Target");
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(10)).await,
+        "the entry must leave the registry"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The Controller end: a slow client of the local socket
 // ---------------------------------------------------------------------------
