@@ -500,9 +500,9 @@ impl ProcessRegistry {
         // process writes the exit signal into it.
         let end = Arc::clone(&entry.end);
         self.finish(id);
-        let deadline = end.deadline().unwrap_or_else(|| {
-            tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE
-        });
+        let deadline = end
+            .deadline()
+            .unwrap_or_else(|| tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE);
         self.wait_while(deadline, || self.table().contains_key(id))
             .await;
         Ok(end.ended_with().unwrap_or(FIRST_END_SIGNAL))
