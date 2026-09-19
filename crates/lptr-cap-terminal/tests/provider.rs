@@ -497,6 +497,21 @@ impl Fixture {
             .expect("the provider task must not panic");
     }
 
+    /// Wait until the provider sent the exit message of its command.
+    ///
+    /// The call returns the time that the wait took. It panics at the
+    /// bound, so no case waits without an end.
+    async fn wait_for_exit(&self, bound: Duration) -> Duration {
+        let started = std::time::Instant::now();
+        while started.elapsed() < bound {
+            if self.log.exit().is_some() {
+                return started.elapsed();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the command must report its end inside {bound:?}");
+    }
+
     /// Wait for the entry of the registry to carry a process group.
     async fn wait_for_group(&self) -> i32 {
         let deadline = std::time::Instant::now() + STEP;
@@ -1024,6 +1039,177 @@ async fn the_end_follows_the_deadline_of_the_registry() {
     assert!(group_ended(pgid).await, "the command must end");
 }
 
+/// A member that closed the pipes of the command meets the end.
+///
+/// The shell can start a member that writes nowhere. The pipes of the
+/// command then end with the shell. The end of the pipes is therefore
+/// no report about the process group: the relay reads the group of the
+/// operating system instead.
+///
+/// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
+/// false for every group. The member then survives the command and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_with_closed_pipes_meets_the_end() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The member writes its number and holds no pipe of the command.
+    // The shell then exits with the code 0.
+    fixture
+        .start_command(&format!(
+            "sh -c 'echo $$ > {}; sleep 30' >/dev/null 2>&1 & exit 0",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    let took = fixture.wait_for_exit(END_BOUND).await;
+    let gone = process_gone_within(member, END_GRACE).await;
+    end_process(member);
+    fixture.finish().await;
+
+    assert!(gone, "the member of the group must meet the end sequence");
+    assert!(
+        took < END_GRACE,
+        "the member takes the first signal, so the command ends inside the grace: {took:?}"
+    );
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: Some(0),
+            signal: None,
+        }),
+        "the command carries the status of its shell"
+    );
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// A member that keeps the first signal meets the second one.
+///
+/// The member holds no pipe of the command and it ignores SIGTERM.
+/// The relay therefore reads the process group until the last step of
+/// the deadline. The second signal ends the member there.
+///
+/// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
+/// false for every group. The relay then ends with the pipes, the
+/// member keeps its own life, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The member keeps the first signal and holds no pipe.
+    fixture
+        .start_command(&format!(
+            "sh -c 'trap \"\" TERM; echo $$ > {}; sleep 30' >/dev/null 2>&1 & exit 0",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+
+    let registry = Arc::clone(&fixture.registry);
+    let took = fixture.wait_for_exit(END_BOUND + MARGIN).await;
+    let gone = process_gone_within(member, END_LAST_STEP).await;
+    end_process(member);
+    fixture.finish().await;
+
+    assert!(gone, "the second signal must end the member");
+    assert!(
+        took >= END_GRACE,
+        "the second signal comes at the last step of the deadline: {took:?}"
+    );
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// A command without a member ends with no wait.
+///
+/// The shell of this command starts no other process. The read of the
+/// process group answers at the exit of the shell, and the command
+/// ends there. The end sequence of a group never runs.
+///
+/// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
+/// true for every group. The relay then runs its end sequence to the
+/// deadline and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_without_a_member_ends_at_once() {
+    /// The bound of the end of a command that leaves no member.
+    const AT_ONCE: Duration = Duration::from_millis(500);
+
+    let fixture = Fixture::start();
+    fixture.start_command("echo done").await;
+    let pgid = fixture.wait_for_group().await;
+
+    let log = Arc::clone(&fixture.log);
+    let took = fixture.wait_for_exit(END_BOUND).await;
+    fixture.finish().await;
+
+    assert!(
+        took < AT_ONCE,
+        "a command without a member ends with no wait: {took:?}"
+    );
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: Some(0),
+            signal: None,
+        }),
+        "the command carries the status of its shell"
+    );
+    assert_eq!(log.output(FD_STDOUT), b"done\n", "the output must arrive");
+    assert!(group_ended(pgid).await, "the command must end");
+}
+
+/// Wait until one process of the operating system is gone.
+async fn process_gone_within(pid: i32, bound: Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        // SAFETY: `kill` takes two numbers and touches no memory of
+        // this process. The signal number 0 sends nothing.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// End one process of a case.
+///
+/// A case calls this before its assertions. A failed assertion
+/// therefore leaves no process of this case on the host.
+fn end_process(pid: i32) {
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+}
+
+/// Read the process number that a member of a group wrote.
+async fn member_pid(path: &Path) -> i32 {
+    let deadline = std::time::Instant::now() + STEP;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the member of the group must write its process number");
+}
+
 /// Report whether one process still stands.
 ///
 /// A process that ended and waits for its owner still stands. The
@@ -1104,13 +1290,12 @@ async fn a_member_that_outlives_the_shell_meets_the_end() {
 
     let log = Arc::clone(&fixture.log);
     let registry = Arc::clone(&fixture.registry);
-    let started = std::time::Instant::now();
+    let took = fixture.wait_for_exit(END_BOUND).await;
     fixture.finish().await;
-    let took = started.elapsed();
 
     assert!(
-        took < END_GRACE + END_GRACE + Duration::from_secs(2),
-        "the command must end inside the grace and the bound of its last message: {took:?}"
+        took < END_GRACE,
+        "the member takes the first signal, so the command ends inside the grace: {took:?}"
     );
     assert_eq!(
         log.exit(),

@@ -624,6 +624,134 @@ pub fn group_lives(pgid: i32) -> bool {
     signal_group(pgid, 0).is_ok()
 }
 
+/// Report whether one process group holds a live member.
+///
+/// The leader of the group is the shell of the command. The owner
+/// leaves that shell unreaped while it ends the group, so the process
+/// table still holds it. The call therefore drops the leader from its
+/// answer.
+///
+/// A process that ended and waits for its parent is no member. It runs
+/// nothing, and it holds nothing of the command.
+///
+/// The owner calls this once at the exit of the shell, and then at a
+/// short interval while the end of the command runs. A command whose
+/// group is empty therefore ends with no wait.
+///
+/// The call reads the process table of the operating system. On Linux
+/// it reads the table directory. On macOS it asks the process library
+/// for the members of the group. A system with neither answers true,
+/// so the end sequence of the command runs to its bound.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        // This system holds no readable process table. The owner can
+        // find no member, so the command ends here.
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == leader {
+            continue;
+        }
+        // A process that ends during this read is no member. Its file
+        // is gone, and the read reports that.
+        let Ok(line) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if live_member(&line, pgid) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read one line of the process table for a live member of a group.
+///
+/// The line holds the name of the command in brackets. That name can
+/// hold a space and a bracket, so the read starts after the last
+/// bracket. The three fields there are the state, the parent, and the
+/// process group.
+///
+/// A process in the state `Z` ended and waits for its parent. Such a
+/// process is no member of a running command.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn live_member(line: &str, pgid: i32) -> bool {
+    let Some((_, rest)) = line.rsplit_once(')') else {
+        return false;
+    };
+    let mut fields = rest.split_whitespace();
+    let Some(state) = fields.next() else {
+        return false;
+    };
+    if state == "Z" {
+        return false;
+    }
+    // The parent stands between the state and the process group.
+    let _parent = fields.next();
+    fields
+        .next()
+        .and_then(|group| group.parse::<i32>().ok())
+        .is_some_and(|group| group == pgid)
+}
+
+/// Report whether one process group holds a live member.
+///
+/// The process library of this system lists the members of a group.
+/// The answer drops the leader of the group, which the owner holds
+/// unreaped.
+#[cfg(target_os = "macos")]
+pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
+    /// How many process numbers one read of a group holds.
+    const GROUP_ROOM: usize = 256;
+
+    /// The largest list that one read of a group builds.
+    const GROUP_LIMIT: usize = 16 * GROUP_ROOM;
+
+    let leader = libc::pid_t::try_from(leader).unwrap_or(-1);
+    let mut pids = vec![0 as libc::pid_t; GROUP_ROOM];
+    loop {
+        let room = std::mem::size_of_val(&pids[..]);
+        let Ok(bytes) = libc::c_int::try_from(room) else {
+            return false;
+        };
+        // SAFETY: the buffer is live and holds `bytes` writable bytes.
+        // The call writes at most that many bytes of process numbers.
+        // It reads no other memory of this process.
+        let written = unsafe {
+            libc::proc_listpgrppids(pgid, pids.as_mut_ptr().cast::<libc::c_void>(), bytes)
+        };
+        if written < 0 {
+            // The system gave no answer. The group of a command that
+            // this owner started is gone, or the call is refused.
+            return false;
+        }
+        let count = (written as usize) / std::mem::size_of::<libc::pid_t>();
+        if count >= pids.len() && pids.len() < GROUP_LIMIT {
+            // The answer filled the buffer. A larger one holds every
+            // member of the group.
+            pids.resize(pids.len() * 2, 0);
+            continue;
+        }
+        return pids[..count.min(pids.len())]
+            .iter()
+            .any(|&pid| pid > 0 && pid != leader);
+    }
+}
+
+/// Report whether one process group holds a live member.
+///
+/// This system holds no list of the members of a group. The answer is
+/// therefore true, and the end sequence of a command runs to its
+/// bound.
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+pub(crate) fn group_member_lives(_pgid: i32, _leader: u32) -> bool {
+    true
+}
+
 /// End one process group.
 ///
 /// The call sends SIGTERM, waits the grace, and then sends SIGKILL to
