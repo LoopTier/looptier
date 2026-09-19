@@ -165,8 +165,12 @@ impl ProcessPort for RegistryPort {
         self.processes.mark_running(id, pid, pgid);
     }
 
-    fn finish(&self, id: &str) {
-        self.processes.finish(id);
+    fn finish(&self, id: &str) -> tokio::time::Instant {
+        // An entry that left the table carries no deadline. The end of
+        // its command then keeps the standard bound.
+        self.processes
+            .finish(id)
+            .unwrap_or_else(|| tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE)
     }
 
     fn remove(&self, id: &str, end: Option<ExecEnd>) {
@@ -180,14 +184,20 @@ impl ProcessPort for RegistryPort {
         );
     }
 
-    fn wait_for_end(&self, id: &str) -> impl Future<Output = ()> + Send {
+    fn wait_for_end(&self, id: &str) -> impl Future<Output = tokio::time::Instant> + Send {
         // The entry of a process that no table holds needs no wait. Its
         // end is already asked.
         let entry = self.processes.get(id);
         async move {
-            if let Some(entry) = entry {
-                entry.end.wait().await;
-            }
+            let Some(entry) = entry else {
+                return tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
+            };
+            entry.end.wait().await;
+            // The ask records the deadline before it raises the
+            // signal. The wait therefore always reads a deadline here.
+            entry.end.deadline().unwrap_or_else(|| {
+                tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE
+            })
         }
     }
 }

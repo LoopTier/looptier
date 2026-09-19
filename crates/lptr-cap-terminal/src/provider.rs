@@ -12,7 +12,6 @@
 //! path leaves a process or a registry entry.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use lptr_proto::INITIAL_STREAM_CREDIT;
 use tokio::sync::mpsc;
@@ -22,7 +21,7 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_BOUND, END_GRACE, login_shell, read_pipe, reap_leader, service_uid, signal_group,
+    END_GRACE, END_LAST_STEP, login_shell, read_pipe, reap_leader, service_uid, signal_group,
     wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
@@ -35,14 +34,6 @@ pub const CODE_SPAWN_FAILED: &str = "spawn_failed";
 /// The credit window bounds the bytes of the readers. This depth bounds
 /// the blocks that stand between a reader and the stream.
 const OUTPUT_DEPTH: usize = 2;
-
-/// How long the end of a command waits for the credit of the peer.
-///
-/// The registry entry leaves after the last message. A peer that
-/// withholds its credit therefore holds the entry for this time and no
-/// longer. A command that a Service, a Controller, or a trust change
-/// ends carries the deadline of that end instead.
-const EXIT_SEND_BOUND: Duration = END_GRACE;
 
 /// The terminal provider of one Service.
 ///
@@ -135,11 +126,10 @@ impl TerminalProvider {
         }
 
         let RelayEnd { end, deadline } = relay(&stream, &mut events, &registry, &id, spawned).await;
-        registry.finish(&id);
-        // One deadline covers the last message and the close. A
-        // Service or a Controller can ask for the end. That ask carries
-        // its own deadline, and the whole end then keeps one bound.
-        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXIT_SEND_BOUND);
+        // One deadline covers the last message, the close, and the
+        // entry. An end sequence took that deadline from the registry.
+        // A command that ended on its own takes it here.
+        let deadline = deadline.unwrap_or_else(|| registry.finish(&id));
         let exit = ExecMsg::Exit {
             code: end.code(),
             signal: end.signal(),
@@ -150,7 +140,7 @@ impl TerminalProvider {
             // never grants it.
             let _ = tokio::time::timeout_at(deadline, stream.send(body)).await;
         }
-        stream.close().await;
+        let _ = tokio::time::timeout_at(deadline, stream.close()).await;
         // The Service sends the last message and closes the stream.
         // The events of the stream end with that close. The entry
         // therefore leaves the registry after the Controller can read
@@ -316,12 +306,13 @@ where
                     // A process still holds the output of the command.
                     // A command is its process group, so that process
                     // meets the end sequence of the command.
-                    begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
+                    let due = registry.finish(id);
+                    begin_end(pgid, due, &mut ending, &mut kill_at, &mut end_at);
                     drain_at = drain_at.or(kill_at);
                 }
             }
-            () = &mut end_ask, if !ending => {
-                begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
+            due = &mut end_ask, if !ending => {
+                begin_end(pgid, due, &mut ending, &mut kill_at, &mut end_at);
                 drain_at = kill_at;
             }
             () = tokio::time::sleep_until(drain_deadline), if drain_at.is_some() => {
@@ -345,7 +336,8 @@ where
                 match inbound(stream, event, &credit).await {
                     Inbound::Continue => {}
                     Inbound::End => {
-                        begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
+                        let due = registry.finish(id);
+                        begin_end(pgid, due, &mut ending, &mut kill_at, &mut end_at);
                         drain_at = kill_at;
                     }
                 }
@@ -359,7 +351,8 @@ where
                     // readers drain the pipes.
                     stream_gone = true;
                     credit.open();
-                    begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
+                    let due = registry.finish(id);
+                    begin_end(pgid, due, &mut ending, &mut kill_at, &mut end_at);
                     drain_at = kill_at;
                 }
             }
@@ -460,10 +453,12 @@ fn second_signal(pgid: i32, kill_at: &mut Option<tokio::time::Instant>) {
 
 /// Ask the process group to end.
 ///
-/// The first signal asks. The caller sends the second signal after the
-/// grace, when the group still holds the output of the command.
+/// The first signal asks. The deadline comes from the registry of the
+/// Service, so every stage of one end keeps one bound. The caller
+/// sends the second signal one last step before that deadline.
 fn begin_end(
     pgid: i32,
+    deadline: tokio::time::Instant,
     ending: &mut bool,
     kill_at: &mut Option<tokio::time::Instant>,
     end_at: &mut Option<tokio::time::Instant>,
@@ -473,9 +468,8 @@ fn begin_end(
     }
     *ending = true;
     let _ = signal_group(pgid, libc::SIGTERM);
-    let now = tokio::time::Instant::now();
-    *kill_at = Some(now + END_GRACE);
-    *end_at = Some(now + END_BOUND);
+    *kill_at = Some(deadline.checked_sub(END_LAST_STEP).unwrap_or(deadline));
+    *end_at = Some(deadline);
 }
 
 /// The largest output block, for the readers of this crate.

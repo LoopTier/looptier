@@ -284,17 +284,16 @@ impl ProcessRegistry {
     /// Record the start of the end of one process.
     ///
     /// The entry moves to [`ProcessState::Ending`] and its end signal
-    /// rises. The call returns false when the entry is gone.
-    pub fn finish(&self, id: &str) -> bool {
+    /// rises. The call returns the deadline of that end. The first ask
+    /// records the deadline, so two asks never add their bounds.
+    ///
+    /// The answer is nothing when the entry is gone.
+    pub fn finish(&self, id: &str) -> Option<tokio::time::Instant> {
         let mut table = self.table();
-        match table.get_mut(id) {
-            Some(entry) => {
-                entry.state = ProcessState::Ending;
-                entry.end.ask();
-                true
-            }
-            None => false,
-        }
+        let entry = table.get_mut(id)?;
+        entry.state = ProcessState::Ending;
+        entry.end.ask();
+        entry.end.deadline()
     }
 
     /// Drop one entry after the exit status is known.
@@ -570,7 +569,7 @@ mod tests {
         assert_eq!(running.pid, Some(4242));
         assert_eq!(running.pgid, Some(-4242));
 
-        assert!(registry.finish(&entry.id));
+        assert!(registry.finish(&entry.id).is_some());
         let ending = registry.get(&entry.id).expect("the entry must stand");
         assert_eq!(ending.state, ProcessState::Ending);
         assert!(ending.end.asked(), "the end signal must stand");
@@ -580,7 +579,7 @@ mod tests {
         assert!(registry.get(&entry.id).is_none(), "the entry must leave");
         assert!(registry.is_empty(), "the table must be empty");
         assert!(!registry.mark_running(&entry.id, 1, -1), "no entry is left");
-        assert!(!registry.finish(&entry.id), "no entry is left");
+        assert!(registry.finish(&entry.id).is_none(), "no entry is left");
     }
 
     /// The counts follow the Controller of each entry.

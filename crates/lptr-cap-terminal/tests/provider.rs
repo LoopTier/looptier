@@ -8,7 +8,7 @@ use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
 use lptr_cap_terminal::spawn::{
-    END_BOUND, END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives,
+    END_BOUND, END_GRACE, END_LAST_STEP, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives,
 };
 use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
@@ -22,6 +22,12 @@ use tokio::sync::{Notify, mpsc};
 
 /// The bound of one step of a case.
 const STEP: Duration = Duration::from_secs(15);
+
+/// The room that a case gives the scheduler of the host.
+///
+/// A bound of this feature is a bound of the Target. The case reads it
+/// from the outside, so it adds this room and no more.
+const MARGIN: Duration = Duration::from_millis(300);
 
 /// Wait until no process of a group stands.
 ///
@@ -259,6 +265,8 @@ struct RegistryState {
     removed: Mutex<Vec<(String, Option<ExecEnd>)>>,
     /// Whether the Service asked the processes to end.
     asked: AtomicBool,
+    /// When the end of the process is due, after the first ask.
+    deadline: Mutex<Option<tokio::time::Instant>>,
     /// The wake-up of the provider that waits for that ask.
     wake: Notify,
     /// Whether the registry refuses every entry.
@@ -294,9 +302,28 @@ impl RegistryState {
     }
 
     /// Ask every process of this registry to end.
+    ///
+    /// The ask takes the standard bound of one end.
     fn ask_end(&self) {
+        self.ask_end_by(tokio::time::Instant::now() + END_BOUND);
+    }
+
+    /// Ask every process of this registry to end before one deadline.
+    ///
+    /// The Service records one deadline per end. The provider reads it
+    /// and builds every step of the end from it.
+    fn ask_end_by(&self, deadline: tokio::time::Instant) {
+        self.record(deadline);
         self.asked.store(true, Ordering::SeqCst);
         self.wake.notify_waiters();
+    }
+
+    /// Record the deadline of the end, when no caller recorded one.
+    ///
+    /// The call returns the deadline that stands after it.
+    fn record(&self, deadline: tokio::time::Instant) -> tokio::time::Instant {
+        let mut due = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
+        *due.get_or_insert(deadline)
     }
 }
 
@@ -345,7 +372,7 @@ impl ProcessPort for FakeRegistry {
         }
     }
 
-    fn finish(&self, id: &str) {
+    fn finish(&self, id: &str) -> tokio::time::Instant {
         if let Some(entry) = self
             .state
             .entries
@@ -355,6 +382,7 @@ impl ProcessPort for FakeRegistry {
         {
             entry.ending = true;
         }
+        self.state.record(tokio::time::Instant::now() + END_BOUND)
     }
 
     fn remove(&self, id: &str, end: Option<ExecEnd>) {
@@ -370,13 +398,13 @@ impl ProcessPort for FakeRegistry {
             .push((id.to_string(), end));
     }
 
-    fn wait_for_end(&self, _id: &str) -> impl Future<Output = ()> + Send {
+    fn wait_for_end(&self, _id: &str) -> impl Future<Output = tokio::time::Instant> + Send {
         let state = Arc::clone(&self.state);
         async move {
             loop {
                 let waiting = state.wake.notified();
                 if state.asked.load(Ordering::SeqCst) {
-                    return;
+                    return state.record(tokio::time::Instant::now() + END_BOUND);
                 }
                 waiting.await;
             }
@@ -922,10 +950,10 @@ async fn a_held_exit_message_still_drops_the_entry() {
 
     let registry = Arc::clone(&fixture.registry);
     let started = std::time::Instant::now();
-    // The bound covers the send of the exit message and the close of
-    // the stream. This case holds the events of the stream open, so
-    // each of them runs to its own bound.
-    let deadline = started + END_GRACE + END_GRACE + Duration::from_secs(6);
+    // One deadline covers the send of the exit message, the close of
+    // the stream, and the entry. The registry records it when the
+    // command ends.
+    let deadline = started + END_BOUND + MARGIN;
     while registry.len() > 0 {
         assert!(
             std::time::Instant::now() < deadline,
@@ -942,6 +970,58 @@ async fn a_held_exit_message_still_drops_the_entry() {
     fixture.log.release();
     fixture.finish().await;
     assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// The end of a command follows the deadline of the registry.
+///
+/// The Service records one deadline for one end. The provider reads
+/// that deadline through its port. The second signal comes one last
+/// step before it. A shorter deadline therefore gives a shorter end,
+/// and no stage of the provider adds a bound of its own.
+///
+/// Falsification: build the deadline of `begin_end` from
+/// `tokio::time::Instant::now() + END_BOUND` in `src/provider.rs`. The
+/// second signal then comes five seconds after the ask, and the case
+/// goes RED at the deadline of this end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_follows_the_deadline_of_the_registry() {
+    /// The whole end of this case, from the ask.
+    const SHORT_END: Duration = Duration::from_secs(2);
+
+    let fixture = Fixture::start();
+    // The command keeps the first signal. The second signal ends it.
+    fixture.start_command("trap '' TERM; sleep 30").await;
+    let pgid = fixture.wait_for_group().await;
+
+    let registry = Arc::clone(&fixture.registry);
+    let asked = std::time::Instant::now();
+    fixture
+        .registry
+        .ask_end_by(tokio::time::Instant::now() + SHORT_END);
+    while registry.len() > 0 {
+        assert!(
+            asked.elapsed() < SHORT_END + MARGIN,
+            "the entry must leave inside the deadline of this end"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let took = asked.elapsed();
+
+    assert!(
+        took >= SHORT_END - END_LAST_STEP,
+        "the second signal waits for its step of the deadline: {took:?}"
+    );
+    assert_eq!(
+        fixture.log.exit(),
+        Some(ExecMsg::Exit {
+            code: None,
+            signal: Some(libc::SIGKILL),
+        }),
+        "the Controller reads the signal of the second step"
+    );
+
+    fixture.finish().await;
+    assert!(group_ended(pgid).await, "the command must end");
 }
 
 /// Report whether one process still stands.

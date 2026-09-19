@@ -102,7 +102,12 @@ pub trait ProcessPort: Send + Sync {
     fn mark_running(&self, id: &str, pid: u32, pgid: i32);
 
     /// Record that the end of the process runs.
-    fn finish(&self, id: &str);
+    ///
+    /// The call returns the deadline of the whole end. The first
+    /// caller records that deadline, and every later caller reads the
+    /// same value. The two signals of the group, the last message of
+    /// the command, and the entry of the registry keep it.
+    fn finish(&self, id: &str) -> tokio::time::Instant;
 
     /// Drop the entry after the exit status is known.
     ///
@@ -114,5 +119,9 @@ pub trait ProcessPort: Send + Sync {
     /// A revoke, the end of a Session, and the stop of the Service all
     /// raise that ask. The call returns at once when the entry is gone,
     /// so the provider calls it only while its entry stands.
-    fn wait_for_end(&self, id: &str) -> impl Future<Output = ()> + Send;
+    ///
+    /// The answer is the deadline of that end. The ask records it, so
+    /// the caller of the ask and the owner of the process hold one
+    /// bound.
+    fn wait_for_end(&self, id: &str) -> impl Future<Output = tokio::time::Instant> + Send;
 }

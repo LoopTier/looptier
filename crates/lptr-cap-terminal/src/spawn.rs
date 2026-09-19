@@ -51,6 +51,17 @@ pub const END_GRACE: Duration = Duration::from_secs(5);
 /// entry follow inside this bound.
 pub const END_BOUND: Duration = Duration::from_secs(6);
 
+/// The last step of the end of one command.
+///
+/// The owner sends the second signal this far before the deadline of
+/// the end. The status of the command, its last message, and the
+/// registry entry keep this step.
+pub const END_LAST_STEP: Duration = Duration::from_secs(1);
+
+// The three times of the end hold one relation. The grace and the last
+// step fill the whole bound.
+const _: () = assert!(END_BOUND.as_secs() == END_GRACE.as_secs() + END_LAST_STEP.as_secs());
+
 /// How often the wait for the leader reads its state.
 ///
 /// The wait listens for the child signal of the operating system. A
