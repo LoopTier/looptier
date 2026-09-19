@@ -136,9 +136,9 @@ impl TerminalProvider {
 
         let RelayEnd { end, deadline } = relay(&stream, &mut events, &registry, &id, spawned).await;
         registry.finish(&id);
-        // One deadline covers the last message and the close. An end
-        // that a Service or a Controller asked for carries the deadline
-        // of that ask, so the whole end keeps one bound.
+        // One deadline covers the last message and the close. A
+        // Service or a Controller can ask for the end. That ask carries
+        // its own deadline, and the whole end then keeps one bound.
         let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXIT_SEND_BOUND);
         let exit = ExecMsg::Exit {
             code: end.code(),
@@ -218,8 +218,9 @@ where
 /// message, the close of the stream, and the ask of the Service.
 ///
 /// The shell leads the process group of the command. The relay watches
-/// the end of that shell and leaves it unreaped, so the operating
-/// system holds the process group ID. The relay reaps the shell after
+/// the end of that shell. It leaves the shell unreaped, so the
+/// operating system holds the process group ID. The relay reaps the
+/// shell after
 /// its last signal to the group. No signal of this crate therefore
 /// reaches a group of another owner, and no child stays a zombie.
 async fn relay<S, E, P>(
@@ -295,7 +296,7 @@ where
 
     // The loop runs while the end of the shell or the output of the
     // command is open. The output of the command is the output of its
-    // process group: a member that outlives the shell holds the two
+    // process group. A member that outlives the shell holds the two
     // pipes. The end of the pipes therefore reports the end of the
     // group, and the drain deadline bounds that wait.
     while !leader_gone || !blocks_done {

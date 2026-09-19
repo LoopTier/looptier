@@ -373,8 +373,8 @@ pub struct Spawned {
 /// to this number covers every one of them.
 ///
 /// A hard bound without a number gives the largest number of open
-/// descriptors of the platform (`_SC_OPEN_MAX`), and the soft bound
-/// when that one is higher. A system that reports neither gives
+/// descriptors of the platform (`_SC_OPEN_MAX`). A soft bound above
+/// that number takes its place. A system that reports neither gives
 /// [`DESCRIPTOR_SWEEP_LIMIT`].
 ///
 /// The call reads the bound of the process, so the caller runs it
@@ -893,11 +893,12 @@ impl CreditWindow {
     ///
     /// The peer sends credit for each frame that it took, in the charge
     /// of that frame. The reader of this end took the same charge for
-    /// the same frame, so the grant returns what the frame holds.
+    /// the same frame. The grant therefore returns what the frame
+    /// holds.
     ///
-    /// The ceiling bounds the window: the Target also sends a start
-    /// message and a last message, and the grant of the peer for those
-    /// two frames belongs to no reader.
+    /// The ceiling bounds the window. The Target also sends a start
+    /// message and a last message. The grant of the peer for those two
+    /// frames belongs to no reader.
     pub fn give(&self, bytes: u32) {
         {
             let mut left = self.left();
@@ -944,10 +945,10 @@ pub struct OutputBlock {
 /// Read one pipe of the child and send its blocks.
 ///
 /// The reader takes the credit of a whole frame before every read. It
-/// then reads no more bytes than that credit carries, builds the
-/// message, and gives back the part that the message does not cost. A
-/// window under the charge of one frame therefore stops the reader, and
-/// the process blocks on its pipe.
+/// reads no more bytes than that credit carries. It then builds the
+/// message and gives back the rest of that credit. A window under the
+/// charge of one frame therefore stops the reader, and the process
+/// blocks on its pipe.
 ///
 /// The reader ends at the end of the pipe, at a read failure, and when
 /// the owner drops the receiver.

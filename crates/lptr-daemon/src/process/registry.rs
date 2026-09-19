@@ -399,10 +399,10 @@ impl ProcessRegistry {
 
     /// Ask every process of one Controller to end before one deadline.
     ///
-    /// The deadline covers the whole end of each process: the two
-    /// signals, the last message of the command, and the entry. A
-    /// process that a first caller already asked to end keeps the
-    /// deadline of that ask.
+    /// The deadline covers the whole end of each process. It covers
+    /// the two signals, the last message, and the entry. A process
+    /// that a first caller already asked to end keeps the deadline of
+    /// that ask.
     pub(crate) fn end_for_by(
         &self,
         controller: &DeviceId,
@@ -504,8 +504,8 @@ mod tests {
     /// The stop of the Service reaches a command before its spawn.
     ///
     /// The Target registers the entry before it starts the process. A
-    /// stop in that moment must reach the entry too: the owner reads
-    /// the ask and ends the command as soon as it holds a group.
+    /// stop in that moment must reach the entry too. The owner reads
+    /// the ask and ends the command with its group.
     ///
     /// Falsification: let `end_all_by` pass over an entry in
     /// `ProcessState::Starting`. The count and the signal then go RED.

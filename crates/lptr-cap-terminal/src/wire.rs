@@ -23,9 +23,8 @@ pub const MAX_OUTPUT_BYTES: usize = 32_768;
 /// The bytes that one output message adds to its block.
 ///
 /// The message carries the name of the type, the descriptor, and the
-/// shape of the CBOR body. The value is the largest such envelope, so
-/// the length of one output message is never more than the block plus
-/// this number.
+/// shape of the CBOR body. The value is the largest such envelope. One
+/// output message is never longer than its block plus this number.
 ///
 /// The reader of a pipe takes the credit of a whole frame before it
 /// reads. This number is the part of that credit that the block itself

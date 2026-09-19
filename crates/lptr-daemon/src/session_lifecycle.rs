@@ -1254,10 +1254,10 @@ impl Daemon {
         &self,
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
-        // One deadline covers the whole revoke: the ends of the
-        // processes, the last message of each command, and the ends of
-        // the connections. A peer that holds its credit therefore never
-        // adds the bounds of two stages.
+        // One deadline covers the whole revoke. It covers the ends of
+        // the processes, the last message of each command, and the
+        // ends of the connections. A peer that holds its credit
+        // therefore never adds the bounds of two stages.
         let deadline = tokio::time::Instant::now() + PROCESS_END_DEADLINE;
         let (peer, name, connections, row, processes_ended) = {
             // A test can stop the revoke at the end of this scope. The

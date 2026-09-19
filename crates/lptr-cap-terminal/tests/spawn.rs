@@ -852,8 +852,8 @@ async fn read_pid(path: &Path) -> i32 {
 ///
 /// The peer returns the charge of each frame that it read, and the
 /// smallest frame costs `MIN_DATA_CHARGE`. The reader of this end takes
-/// that same unit, so the window of the Target and the window of the
-/// peer hold one number. A window of two charges therefore carries two
+/// that same unit. The window of the Target and the window of the peer
+/// then hold one number. A window of two charges therefore carries two
 /// blocks of any size, and the Target holds no more than that.
 ///
 /// Falsification: let `read_pipe` (`src/spawn.rs`) give back every byte

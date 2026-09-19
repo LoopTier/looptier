@@ -1035,8 +1035,8 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
         "the command must start"
     );
     // The Controller reads nothing and grants nothing. The output of
-    // the command fills every buffer of the Target, so the last
-    // message of the command waits for room.
+    // the command fills every buffer of the Target. The last message
+    // of the command then waits for room.
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let peer = fixture.peer_id();
@@ -1079,7 +1079,7 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
 /// A revoke carries the last message of a slow end.
 ///
 /// The revoke asks the processes to end and waits for them before it
-/// closes the Sessions. The end of a command can take seconds: the
+/// closes the Sessions. The end of a command can take seconds. The
 /// shell of the command answers the first signal with work of its own.
 /// The Controller still reads the exit status of that command, and the
 /// Session closes after it.

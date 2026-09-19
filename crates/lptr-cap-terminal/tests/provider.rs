@@ -1014,7 +1014,7 @@ async fn the_shell_stays_a_process_until_the_last_signal() {
 ///
 /// Falsification: drop the `begin_end` call of the shell branch in the
 /// relay of `src/provider.rs`. The member then holds the pipes of the
-/// command, the relay never ends, and the case goes RED at its bound.
+/// command. The relay never ends, and the case goes RED at its bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_member_that_outlives_the_shell_meets_the_end() {
     let fixture = Fixture::start();

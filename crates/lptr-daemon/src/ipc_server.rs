@@ -3236,9 +3236,9 @@ mod tests {
     /// A Session that carries a refusal keeps the line of that refusal.
     ///
     /// The task of a Session releases the streams of a command before
-    /// it records the reason of its end. A command that loses its
-    /// stream in that moment must still read the refusal of the peer,
-    /// not the line of a lost connection.
+    /// it records the reason of its end. A command can lose its stream
+    /// in that moment. It must still read the refusal of the peer, not
+    /// the line of a lost connection.
     ///
     /// Falsification: read the Session once in `session_end_msg`
     /// (`crates/lptr-daemon/src/ipc_server.rs`), without the bound of
