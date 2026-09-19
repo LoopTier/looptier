@@ -4679,8 +4679,8 @@ async fn a_result_with_a_short_nonce_gives_no_marker() {
 /// stays empty.
 ///
 /// Falsification: drop the bound on the element count in
-/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs` and cut a long value
-/// to the full length. The store assertion then goes RED.
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs`. Then cut a long
+/// value to the full length. The store assertion then goes RED.
 #[tokio::test]
 async fn a_result_with_a_long_nonce_gives_no_marker() {
     let (end, store) = offer_with_a_raw_result(17).await;
@@ -4710,8 +4710,8 @@ async fn an_acknowledgement_with_a_short_nonce_gives_no_grant() {
 /// bytes, so it refuses the message and writes no grant.
 ///
 /// Falsification: drop the bound on the element count in
-/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs` and cut a long value
-/// to the full length. The dialer then writes the grant and the store
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs`. Then cut a long
+/// value to the full length. The dialer then writes the grant and the store
 /// assertion goes RED.
 #[tokio::test]
 async fn an_acknowledgement_with_a_long_nonce_gives_no_grant() {
