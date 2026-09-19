@@ -69,14 +69,13 @@ async fn run(request: &SpawnRequest) -> (String, String, ExecEnd) {
     }
     out.await.expect("the output reader must finish");
     err.await.expect("the error reader must finish");
-    let status = tokio::time::timeout(STEP, spawned.child.wait())
+    let end = tokio::time::timeout(STEP, spawned.guard.reap())
         .await
-        .expect("the command must end inside the bound")
-        .expect("the status must arrive");
+        .expect("the command must end inside the bound");
     (
         String::from_utf8_lossy(&stdout).into_owned(),
         String::from_utf8_lossy(&stderr).into_owned(),
-        ExecEnd::from_status(status),
+        end,
     )
 }
 
@@ -340,12 +339,11 @@ async fn new_process_group_per_exec() {
     );
 
     end_group(pgid, Duration::from_millis(50)).await;
-    let status = tokio::time::timeout(STEP, spawned.child.wait())
+    let end = tokio::time::timeout(STEP, spawned.guard.reap())
         .await
-        .expect("the command must end inside the bound")
-        .expect("the status must arrive");
+        .expect("the command must end inside the bound");
     assert_eq!(
-        ExecEnd::from_status(status),
+        end,
         ExecEnd::Signal(libc::SIGTERM),
         "the first signal ends a command that takes it"
     );
@@ -580,14 +578,13 @@ async fn end_group_sigkill_after_five_seconds() {
 
     let start = Instant::now();
     end_group(pgid, END_GRACE).await;
-    let status = tokio::time::timeout(Duration::from_secs(3), spawned.child.wait())
+    let end = tokio::time::timeout(Duration::from_secs(3), spawned.guard.reap())
         .await
-        .expect("the command must end after the second signal")
-        .expect("the status must arrive");
+        .expect("the command must end after the second signal");
     let waited = start.elapsed();
 
     assert_eq!(
-        ExecEnd::from_status(status),
+        end,
         ExecEnd::Signal(libc::SIGKILL),
         "the second signal ends a command that keeps the first"
     );
@@ -650,7 +647,7 @@ async fn pipe_reader_waits_for_credit() {
 
     drop(rx);
     let _ = tokio::time::timeout(STEP, reader).await;
-    let _ = spawned.child.wait().await;
+    let _ = spawned.guard.reap().await;
     let _ = spawned.stderr;
 }
 

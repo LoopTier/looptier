@@ -361,12 +361,13 @@ impl SpawnRequest {
 
 /// One started command.
 ///
-/// The value owns the child and both of its pipes. The child ends when
-/// this value drops, so no exit path of the owner leaves a process.
+/// The value owns the guard of the command and both of its pipes. The
+/// whole process group ends when this value drops, so no exit path of
+/// the owner leaves a process.
 #[derive(Debug)]
 pub struct Spawned {
-    /// The child process: the login shell.
-    pub child: Child,
+    /// The shell of the command and its process group.
+    pub guard: GroupGuard,
     /// The standard output pipe of the child.
     pub stdout: ChildStdout,
     /// The standard error pipe of the child.
@@ -375,6 +376,70 @@ pub struct Spawned {
     pub pid: u32,
     /// The process group of the command. The shell leads it.
     pub pgid: i32,
+}
+
+/// The guard of one command and its process group.
+///
+/// The value holds the shell of the command while the owner ends the
+/// group. The shell stays unreaped, so the operating system holds the
+/// process group ID and no signal reaches a group of another owner.
+///
+/// A drop of the owner is an end of the command. The drop therefore
+/// sends SIGKILL to the whole group, and the child handle ends the
+/// shell. No path of the Service leaves a process behind.
+///
+/// SIGKILL is the only signal of a drop. A drop runs no await, so it
+/// cannot wait for a grace. An owner that ends a command in order
+/// sends SIGTERM first and reads the status with [`GroupGuard::reap`].
+#[derive(Debug)]
+pub struct GroupGuard {
+    /// The shell of the command, while no owner read its status.
+    child: Option<Child>,
+    /// The process group of the command. The shell leads it.
+    pgid: i32,
+}
+
+impl GroupGuard {
+    /// Hold one started command.
+    fn new(child: Child, pgid: i32) -> Self {
+        Self {
+            child: Some(child),
+            pgid,
+        }
+    }
+
+    /// Read the status of the shell and reap it.
+    ///
+    /// The owner sends its last signal to the group before this call.
+    /// The operating system frees the process group ID after it, and
+    /// this guard signals nothing more.
+    ///
+    /// The shell already ended, so the call returns at once. A guard
+    /// without a child, and a failed read, both give the failure code
+    /// 1. Every command therefore carries one status.
+    pub async fn reap(&mut self) -> ExecEnd {
+        let Some(mut child) = self.child.take() else {
+            return ExecEnd::Code(1);
+        };
+        match child.wait().await {
+            Ok(status) => ExecEnd::from_status(status),
+            Err(_) => ExecEnd::Code(1),
+        }
+    }
+}
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        if self.child.is_none() {
+            return;
+        }
+        // The owner of this command is gone. The shell still stands,
+        // so the operating system still holds the group ID. Every
+        // process of the group therefore meets this signal, and no
+        // group of another owner reads it.
+        let _ = signal_group(self.pgid, libc::SIGKILL);
+        // The child handle drops here. It ends the shell and reaps it.
+    }
 }
 
 /// The bound of the descriptor sweep of one child.
@@ -582,7 +647,7 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
         part: "a process number that fits",
     })?;
     Ok(Spawned {
-        child,
+        guard: GroupGuard::new(child, pgid),
         stdout,
         stderr,
         pid,
@@ -835,7 +900,7 @@ fn leader_ended(pid: u32) -> bool {
 ///
 /// The call leaves the leader unreaped, so the operating system holds
 /// the process group ID of the command. The caller reaps the leader
-/// with [`reap_leader`] after its last signal to the group.
+/// with [`GroupGuard::reap`] after its last signal to the group.
 ///
 /// The wait reads the state of the leader after each child signal of
 /// the operating system. A system that gives no such stream gets a
@@ -854,20 +919,6 @@ pub async fn wait_leader_end(pid: u32) {
     }
     while !leader_ended(pid) {
         tokio::time::sleep(LEADER_PROBE).await;
-    }
-}
-
-/// Read the status of the leader and reap it.
-///
-/// The caller sent its last signal to the process group. The operating
-/// system frees the process group ID after this call.
-///
-/// The leader already ended, so the call returns at once. A failed read
-/// gives the failure code 1, so the command always carries one status.
-pub async fn reap_leader(child: &mut Child) -> ExecEnd {
-    match child.wait().await {
-        Ok(status) => ExecEnd::from_status(status),
-        Err(_) => ExecEnd::Code(1),
     }
 }
 

@@ -489,6 +489,16 @@ impl Fixture {
         .await;
     }
 
+    /// End the task of the provider where it stands.
+    ///
+    /// The Service drops that task when the Session of the command
+    /// ends. The call returns after the drop is complete.
+    async fn abort(self) {
+        let task = self.task;
+        task.abort();
+        let _ = task.await;
+    }
+
     /// Wait until the provider ends its work.
     async fn finish(self) {
         tokio::time::timeout(STEP, self.task)
@@ -1170,6 +1180,44 @@ async fn a_command_without_a_member_ends_at_once() {
     );
     assert_eq!(log.output(FD_STDOUT), b"done\n", "the output must arrive");
     assert!(group_ended(pgid).await, "the command must end");
+}
+
+/// A dropped provider leaves no process and no entry.
+///
+/// The task of a provider can go at any time. The Session of the
+/// command ends, or the Service drops the task. The guard of the
+/// command then signals the whole group, and the entry leaves the
+/// registry.
+///
+/// Falsification: return at the start of `Drop for GroupGuard`
+/// (`src/spawn.rs`). The child handle then ends the shell alone, the
+/// member of the group survives, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_provider_leaves_no_process() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The command holds one member of its group and waits.
+    fixture
+        .start_command(&format!(
+            "sh -c 'echo $$ > {}; sleep 30' & sleep 30",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+    let registry = Arc::clone(&fixture.registry);
+
+    fixture.abort().await;
+    let gone = process_gone_within(member, END_GRACE).await;
+    end_process(member);
+
+    assert!(gone, "the guard of the command must end its group");
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the task of the provider"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
 }
 
 /// Wait until one process of the operating system is gone.

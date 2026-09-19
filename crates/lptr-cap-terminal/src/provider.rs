@@ -22,8 +22,8 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_BOUND, END_GRACE, END_LAST_STEP, group_member_lives, login_shell, read_pipe, reap_leader,
-    service_uid, signal_group, wait_leader_end,
+    END_BOUND, END_GRACE, END_LAST_STEP, group_member_lives, login_shell, read_pipe, service_uid,
+    signal_group, wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
@@ -108,40 +108,44 @@ impl TerminalProvider {
             refuse(&stream, CODE_SPAWN_FAILED).await;
             return;
         };
+        // The entry leaves the registry on every path from here, and
+        // also when the task of this provider drops.
+        let mut entry = EntryGuard::new(&registry, id);
         let spawned = match crate::spawn::spawn(&request) {
             Ok(spawned) => spawned,
             Err(_) => {
-                registry.remove(&id, None);
+                entry.release(None);
                 refuse(&stream, CODE_SPAWN_FAILED).await;
                 return;
             }
         };
-        registry.mark_running(&id, spawned.pid, spawned.pgid);
+        registry.mark_running(entry.id(), spawned.pid, spawned.pgid);
 
-        let started = match encode(&ExecMsg::Started { id: id.clone() }) {
+        let started = match encode(&ExecMsg::Started {
+            id: entry.id().to_string(),
+        }) {
             Ok(body) => stream.send(body).await.is_ok(),
             Err(_) => false,
         };
         if !started {
             // The Controller is gone. The process ends with its group,
             // and the entry leaves the registry.
-            let pgid = spawned.pgid;
-            let mut spawned = spawned;
-            registry.finish(&id);
+            let Spawned {
+                mut guard, pgid, ..
+            } = spawned;
+            let _ = registry.finish(entry.id());
             crate::spawn::end_group(pgid, END_GRACE).await;
-            let end = match spawned.child.wait().await {
-                Ok(status) => ExecEnd::from_status(status),
-                Err(_) => ExecEnd::Code(1),
-            };
-            registry.remove(&id, Some(end));
+            let end = guard.reap().await;
+            entry.release(Some(end));
             return;
         }
 
-        let RelayEnd { end, deadline } = relay(&stream, &mut events, &registry, &id, spawned).await;
+        let RelayEnd { end, deadline } =
+            relay(&stream, &mut events, &registry, entry.id(), spawned).await;
         // One deadline covers the last message, the close, and the
         // entry. An end sequence took that deadline from the registry.
         // A command that ended on its own takes it here.
-        let deadline = deadline.unwrap_or_else(|| registry.finish(&id));
+        let deadline = deadline.unwrap_or_else(|| registry.finish(entry.id()));
         let exit = ExecMsg::Exit {
             code: end.code(),
             signal: end.signal(),
@@ -160,7 +164,54 @@ impl TerminalProvider {
         // this wait at once.
         let _ = tokio::time::timeout_at(deadline, async { while events.recv().await.is_some() {} })
             .await;
-        registry.remove(&id, Some(end));
+        entry.release(Some(end));
+    }
+}
+
+/// The guard of one entry of the process registry.
+///
+/// The Service registers an entry before it spawns a command. That
+/// entry must leave the registry when the command ends. It must also
+/// leave when the task of the provider drops, because no owner of the
+/// command stands after that drop.
+struct EntryGuard<'a, P: ProcessPort> {
+    /// The registry of the Service, while the entry stands.
+    registry: Option<&'a P>,
+    /// The registry identifier of the entry.
+    id: String,
+}
+
+impl<'a, P: ProcessPort> EntryGuard<'a, P> {
+    /// Hold one entry of the registry.
+    fn new(registry: &'a P, id: String) -> Self {
+        Self {
+            registry: Some(registry),
+            id,
+        }
+    }
+
+    /// The registry identifier of the entry.
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Drop the entry after the status of the command is known.
+    ///
+    /// The call runs once. A later call, and the drop of the guard,
+    /// touch no registry.
+    fn release(&mut self, end: Option<ExecEnd>) {
+        if let Some(registry) = self.registry.take() {
+            registry.remove(&self.id, end);
+        }
+    }
+}
+
+impl<P: ProcessPort> Drop for EntryGuard<'_, P> {
+    fn drop(&mut self) {
+        // The task of the provider is gone. The entry leaves the
+        // registry with no status, so the table holds no command
+        // without an owner.
+        self.release(None);
     }
 }
 
@@ -259,7 +310,7 @@ where
     P: ProcessPort,
 {
     let Spawned {
-        mut child,
+        mut guard,
         pid,
         pgid,
         ..
@@ -444,10 +495,10 @@ where
     let status = match end.at {
         // A group that kept both signals can hold the shell past the
         // deadline. Such a command carries the failure code.
-        Some(deadline) => tokio::time::timeout_at(deadline, reap_leader(&mut child))
+        Some(deadline) => tokio::time::timeout_at(deadline, guard.reap())
             .await
             .unwrap_or(ExecEnd::Code(1)),
-        None => reap_leader(&mut child).await,
+        None => guard.reap().await,
     };
     RelayEnd {
         end: status,
