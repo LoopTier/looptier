@@ -52,6 +52,13 @@ enum Command {
         #[command(subcommand)]
         action: NetworkAction,
     },
+    /// The processes that this Point runs for Controllers.
+    ///
+    /// Example: `lptr process list --type terminal`.
+    Process {
+        #[command(subcommand)]
+        action: ProcessAction,
+    },
     /// Show the status overview.
     Status {
         /// Print the output as JSON.
@@ -101,6 +108,55 @@ const RETIRED_CONTROL_GROUP: &str = concat!("pa", "ir");
 ///
 /// The two parts keep the retired command word out of the source text.
 const RETIRED_GRANT_GROUP: &str = concat!("acc", "ess");
+
+#[derive(Subcommand)]
+enum ProcessAction {
+    /// List the processes that this Point runs for Controllers.
+    ///
+    /// Example: `lptr process list --json`.
+    List {
+        /// Keep the processes of one kind.
+        #[arg(long = "type", value_name = "KIND")]
+        kind: Option<ProcessKindArg>,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one process in full.
+    ///
+    /// Example: `lptr process show 0a1b2c3d`.
+    Show {
+        /// The process ID (8 hex characters).
+        id: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// The kinds that the `--type` option of `process list` takes.
+///
+/// A value outside the two is a usage error of the command line. The
+/// agent kind is reserved, and no process carries it yet.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ProcessKindArg {
+    /// One command of the terminal capability.
+    Terminal,
+    /// One process of the agent capability.
+    Agent,
+}
+
+impl ProcessKindArg {
+    /// The stable word of this kind.
+    ///
+    /// The service reads the word, and no catalog renders it.
+    fn as_word(self) -> &'static str {
+        match self {
+            ProcessKindArg::Terminal => "terminal",
+            ProcessKindArg::Agent => "agent",
+        }
+    }
+}
 
 #[derive(Subcommand)]
 enum TerminalAction {
@@ -373,6 +429,47 @@ fn main() {
                 }
                 let code = cmd_terminal_exec(&cat, &data_dir, point, cwd, words);
                 process::exit(code);
+            }
+        },
+        Command::Process { action } => match action {
+            ProcessAction::List { kind, json } => {
+                let params = encode_body(&ProcessListParams {
+                    kind: kind.map(|kind| kind.as_word().to_string()),
+                })
+                .ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_PROCESS_LIST,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: ProcessListResult = decode_body(body)?;
+                        if json {
+                            commands::process::print_process_list_json(&result);
+                        } else {
+                            commands::process::print_process_list(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            ProcessAction::Show { id, json } => {
+                let params = encode_body(&IdParams { id }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_PROCESS_SHOW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let process: ProcessInfo = decode_body(body)?;
+                        if json {
+                            commands::process::print_process_show_json(&process);
+                        } else {
+                            commands::process::print_process_show(&cat, &process);
+                        }
+                        Ok(())
+                    },
+                )
             }
         },
         Command::Status { json } => cmd_status(&cat, &data_dir, json),
