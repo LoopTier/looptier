@@ -8,7 +8,7 @@
 mod common;
 
 use common::exec::{ExecFixture, STEP};
-use lptr_cap_terminal::spawn::END_BOUND;
+use lptr_cap_terminal::spawn::{END_BOUND, group_lives};
 use lptr_daemon::ProcessEntry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -51,14 +51,6 @@ const SIGKILL_NUMBER: i32 = 9;
 
 /// The grace between the two signals of one end.
 const END_GRACE: Duration = Duration::from_secs(5);
-
-/// Report whether one process group still holds a process.
-fn group_lives(pgid: i32) -> bool {
-    // SAFETY: `kill` takes two numbers and touches no memory of this
-    // process. Signal zero reaches no process, and a negative first
-    // argument names the process group.
-    unsafe { libc::kill(-pgid, 0) == 0 }
-}
 
 /// Wait until one process group of the operating system is gone.
 async fn group_gone_within(pgid: i32, bound: Duration) -> bool {
