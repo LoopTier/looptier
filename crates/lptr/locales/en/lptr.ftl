@@ -279,3 +279,21 @@ error-exec-no-words = no command follows `--`
 error-service-stopped-mid-stream = the service stopped while the command ran
 msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
 msg-exec-stopped = the command stopped
+
+# -- The process table --
+header-id = ID
+header-controller = CONTROLLER
+header-started = STARTED
+header-command = COMMAND
+msg-no-processes = no processes
+state-starting = starting
+state-running = running
+state-ending = ending
+kind-terminal = terminal
+kind-agent = agent
+label-process-id = Process ID
+label-controller = Controller
+label-started = Started
+label-command = Command
+label-directory = Directory
+label-pid = PID

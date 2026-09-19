@@ -675,6 +675,75 @@ impl Catalog {
     pub fn label_processes(&self) -> String {
         self.get("label-processes")
     }
+    /// Header for the ID column of `process list`.
+    pub fn header_id(&self) -> String {
+        self.get("header-id")
+    }
+    /// Header for the CONTROLLER column of `process list`.
+    pub fn header_controller(&self) -> String {
+        self.get("header-controller")
+    }
+    /// Header for the STARTED column of `process list`.
+    pub fn header_started(&self) -> String {
+        self.get("header-started")
+    }
+    /// Header for the COMMAND column of `process list`.
+    pub fn header_command(&self) -> String {
+        self.get("header-command")
+    }
+    /// Message when `process list` finds no process.
+    pub fn msg_no_processes(&self) -> String {
+        self.get("msg-no-processes")
+    }
+    /// The user-visible word of one process kind.
+    ///
+    /// `kind` is the stable word of the service. A word outside the
+    /// table reaches the user unchanged, so a newer service still
+    /// shows its kind.
+    pub fn process_kind_word(&self, kind: &str) -> String {
+        match kind {
+            "terminal" => self.get("kind-terminal"),
+            "agent" => self.get("kind-agent"),
+            other => other.to_string(),
+        }
+    }
+    /// The user-visible word of one process state.
+    ///
+    /// `state` is the stable word of the service. A word outside the
+    /// table reaches the user unchanged, so a newer service still
+    /// shows its state.
+    pub fn process_state_word(&self, state: &str) -> String {
+        match state {
+            "starting" => self.get("state-starting"),
+            "running" => self.get("state-running"),
+            "ending" => self.get("state-ending"),
+            other => other.to_string(),
+        }
+    }
+    /// Label for the process ID of `process show`.
+    pub fn label_process_id(&self) -> String {
+        self.get("label-process-id")
+    }
+    /// Label for the Controller of `process show`.
+    pub fn label_controller(&self) -> String {
+        self.get("label-controller")
+    }
+    /// Label for the start time of `process show`.
+    pub fn label_started(&self) -> String {
+        self.get("label-started")
+    }
+    /// Label for the command text of `process show`.
+    pub fn label_command(&self) -> String {
+        self.get("label-command")
+    }
+    /// Label for the working directory of `process show`.
+    pub fn label_directory(&self) -> String {
+        self.get("label-directory")
+    }
+    /// Label for the process number of `process show`.
+    pub fn label_pid(&self) -> String {
+        self.get("label-pid")
+    }
     /// Hint for a removed command that `control` replaces.
     pub fn usage_removed_use_control(&self) -> String {
         self.get("usage-removed-use-control")

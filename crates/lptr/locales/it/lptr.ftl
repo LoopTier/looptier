@@ -280,3 +280,23 @@ error-exec-no-words = nessun comando segue `--`
 error-service-stopped-mid-stream = il servizio si è arrestato mentre il comando era in esecuzione
 msg-exec-ended-by-signal = il comando è terminato con il segnale { $number } ({ $name })
 msg-exec-stopped = il comando si è arrestato
+
+# -- The process table --
+# The lines below hold the English text. The translation pass of
+# this feature replaces them.
+header-id = ID
+header-controller = CONTROLLER
+header-started = STARTED
+header-command = COMMAND
+msg-no-processes = no processes
+state-starting = starting
+state-running = running
+state-ending = ending
+kind-terminal = terminal
+kind-agent = agent
+label-process-id = Process ID
+label-controller = Controller
+label-started = Started
+label-command = Command
+label-directory = Directory
+label-pid = PID

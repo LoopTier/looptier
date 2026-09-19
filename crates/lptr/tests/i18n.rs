@@ -213,10 +213,10 @@ fn en_catalog_keys() -> std::collections::BTreeSet<String> {
 
 /// Collect all message key string literals from the Rust source files
 /// in the crates directory. A key literal is a double-quoted string that
-/// matches the `error-*` / `msg-*` / `label-*` / `status-*` / `warn-*` /
-/// `header-*` / `bool-*` / `service-*` / `emoji-*` / `capabilities-*` /
-/// `residency-*` / `link-*` / `kind-*` / `usage-*` pattern used by the
-/// project's Fluent catalog.
+/// matches the `error-*` / `msg-*` / `label-*` / `status-*` / `state-*` /
+/// `warn-*` / `header-*` / `bool-*` / `service-*` / `emoji-*` /
+/// `capabilities-*` / `residency-*` / `link-*` / `kind-*` / `usage-*`
+/// pattern used by the project's Fluent catalog.
 fn source_key_references() -> std::collections::HashSet<String> {
     use std::collections::HashSet;
 
@@ -229,6 +229,7 @@ fn source_key_references() -> std::collections::HashSet<String> {
         "msg-",
         "label-",
         "status-",
+        "state-",
         "warn-",
         "header-",
         "bool-",

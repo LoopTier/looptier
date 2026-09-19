@@ -272,3 +272,23 @@ error-exec-no-words = tidak ada perintah setelah `--`
 error-service-stopped-mid-stream = layanan berhenti saat perintah berjalan
 msg-exec-ended-by-signal = perintah berakhir dengan sinyal { $number } ({ $name })
 msg-exec-stopped = perintah berhenti
+
+# -- The process table --
+# The lines below hold the English text. The translation pass of
+# this feature replaces them.
+header-id = ID
+header-controller = CONTROLLER
+header-started = STARTED
+header-command = COMMAND
+msg-no-processes = no processes
+state-starting = starting
+state-running = running
+state-ending = ending
+kind-terminal = terminal
+kind-agent = agent
+label-process-id = Process ID
+label-controller = Controller
+label-started = Started
+label-command = Command
+label-directory = Directory
+label-pid = PID

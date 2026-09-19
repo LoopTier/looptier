@@ -273,3 +273,23 @@ error-exec-no-words = `--` sonrasında komut yok
 error-service-stopped-mid-stream = komut çalışırken hizmet durdu
 msg-exec-ended-by-signal = komut, { $number } ({ $name }) sinyaliyle sona erdi
 msg-exec-stopped = komut durdu
+
+# -- The process table --
+# The lines below hold the English text. The translation pass of
+# this feature replaces them.
+header-id = ID
+header-controller = CONTROLLER
+header-started = STARTED
+header-command = COMMAND
+msg-no-processes = no processes
+state-starting = starting
+state-running = running
+state-ending = ending
+kind-terminal = terminal
+kind-agent = agent
+label-process-id = Process ID
+label-controller = Controller
+label-started = Started
+label-command = Command
+label-directory = Directory
+label-pid = PID
