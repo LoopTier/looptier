@@ -8,12 +8,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use lptr_cap_terminal::TerminalProvider;
-use lptr_cap_terminal::port::{ExecEvent, ExecStream, ProcessPort, ProcessRefused, StreamGone};
+use lptr_cap_terminal::port::{
+    ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
+};
 use lptr_cap_terminal::spawn::ExecEnd;
 use lptr_identity::DeviceId;
 
 use crate::process::registry::{ProcessKind, ProcessRegistry};
-use crate::{Capability, Provider, StreamEvent, StreamHandle};
+use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
 
 /// The longest part of a command that a log line holds.
 ///
@@ -63,9 +65,13 @@ impl TerminalService {
                 processes: Arc::clone(&service.processes),
                 peer,
             };
+            // The two halves of the stream come apart here. The relay
+            // of the provider then waits for a send and reads the
+            // stream at the same time.
+            let (sender, receiver) = handle.split();
             service
                 .provider
-                .handle(HandleStream { handle }, registry)
+                .handle(HandleSink { sender }, HandleEvents { receiver }, registry)
                 .await;
         });
     }
@@ -77,38 +83,46 @@ impl Provider for TerminalService {
     }
 }
 
-/// The stream port over one handed-out stream of a Session.
-struct HandleStream {
-    /// The stream that the session task handed out.
-    handle: StreamHandle,
+/// The event port over one handed-out stream of a Session.
+struct HandleEvents {
+    /// The receiving half that the session task handed out.
+    receiver: StreamReceiver,
 }
 
-impl ExecStream for HandleStream {
+impl ExecEvents for HandleEvents {
     async fn recv(&mut self) -> Option<ExecEvent> {
-        self.handle.recv().await.map(|event| match event {
+        self.receiver.recv().await.map(|event| match event {
             StreamEvent::Data(body) => ExecEvent::Data(body),
             StreamEvent::Credit(bytes) => ExecEvent::Credit(bytes),
             StreamEvent::Closed => ExecEvent::Closed,
         })
     }
+}
 
+/// The stream port over one handed-out stream of a Session.
+struct HandleSink {
+    /// The sending half that the session task handed out.
+    sender: StreamSender,
+}
+
+impl ExecStream for HandleSink {
     async fn send(&self, body: Vec<u8>) -> Result<(), StreamGone> {
-        self.handle.send(body).await.map_err(|_| StreamGone)
+        self.sender.send(body).await.map_err(|_| StreamGone)
     }
 
     async fn consumed(&self, bytes: u32) -> Result<(), StreamGone> {
-        self.handle
+        self.sender
             .grant_credit(bytes)
             .await
             .map_err(|_| StreamGone)
     }
 
     fn close(&self) -> impl Future<Output = ()> + Send {
-        self.handle.close()
+        self.sender.close()
     }
 
     fn violation(&self) -> impl Future<Output = ()> + Send {
-        self.handle.report_violation()
+        self.sender.report_violation()
     }
 }
 

@@ -31,22 +31,30 @@ pub enum ExecEvent {
 #[error("the stream of the command is gone")]
 pub struct StreamGone;
 
-/// The gated stream that carries the messages of one exec.
+/// The events of the gated stream that carries one exec.
 ///
-/// The Service opens the stream, runs its authorization gate, and then
-/// hands the stream to the provider. The provider reads the messages of
-/// the Controller and writes the answers of the Target.
-pub trait ExecStream: Send {
+/// The half is separate from [`ExecStream`], so the provider can wait
+/// for a send and read the stream in one `select!`. A stalled send
+/// therefore never hides the stop of the Controller.
+pub trait ExecEvents: Send {
     /// Take the next event of the stream.
     ///
     /// The call returns nothing after the stream closed and every
     /// earlier event reached the provider.
     fn recv(&mut self) -> impl Future<Output = Option<ExecEvent>> + Send;
+}
 
+/// The sending half of the gated stream that carries one exec.
+///
+/// The Service opens the stream, runs its authorization gate, and then
+/// hands the stream to the provider. The provider reads the messages of
+/// the Controller and writes the answers of the Target.
+pub trait ExecStream: Send + Sync {
     /// Send one message body to the peer.
     ///
     /// The call waits while the credit of the stream is empty. It fails
-    /// when the stream is gone.
+    /// when the stream is gone. The call must be cancel safe: a dropped
+    /// call sends nothing, and the provider sends that body again.
     fn send(&self, body: Vec<u8>) -> impl Future<Output = Result<(), StreamGone>> + Send;
 
     /// Report the bytes of one message that the provider took.

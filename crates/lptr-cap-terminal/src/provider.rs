@@ -16,7 +16,7 @@ use std::time::Duration;
 use lptr_proto::INITIAL_STREAM_CREDIT;
 use tokio::sync::mpsc;
 
-use crate::port::{ExecEvent, ExecStream, ProcessPort};
+use crate::port::{ExecEvent, ExecEvents, ExecStream, ProcessPort};
 use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
@@ -31,6 +31,13 @@ pub const CODE_SPAWN_FAILED: &str = "spawn_failed";
 /// The credit window bounds the bytes of the readers. This depth bounds
 /// the blocks that stand between a reader and the stream.
 const OUTPUT_DEPTH: usize = 2;
+
+/// How often the relay reads the state of its process group.
+///
+/// The relay waits for the group after the shell ended. The probe
+/// tells it that the last member left, so the exit of the command
+/// needs no wait for the second signal.
+const GROUP_PROBE: Duration = Duration::from_millis(20);
 
 /// How long the last message of an exec waits for the credit of the
 /// peer.
@@ -70,14 +77,18 @@ impl TerminalProvider {
 
     /// Serve one exec on one gated stream.
     ///
+    /// The two halves of the stream come apart, so the relay can wait
+    /// for a send and read the stream at the same time.
+    ///
     /// The call returns after the command ended and the stream closed.
     /// The Service runs it as one task per stream.
-    pub async fn handle<S, P>(&self, mut stream: S, registry: P)
+    pub async fn handle<S, E, P>(&self, stream: S, mut events: E, registry: P)
     where
         S: ExecStream,
+        E: ExecEvents,
         P: ProcessPort,
     {
-        let Some(start) = read_start(&mut stream).await else {
+        let Some(start) = read_start(&stream, &mut events).await else {
             return;
         };
         let (words, cwd) = start;
@@ -125,7 +136,7 @@ impl TerminalProvider {
             return;
         }
 
-        let end = relay(&mut stream, &registry, &id, spawned).await;
+        let end = relay(&stream, &mut events, &registry, &id, spawned).await;
         registry.finish(&id);
         let exit = ExecMsg::Exit {
             code: end.code(),
@@ -149,12 +160,13 @@ impl TerminalProvider {
 /// violation: the Service closes the Session.
 ///
 /// The call returns nothing when the stream closes first.
-async fn read_start<S>(stream: &mut S) -> Option<(Vec<String>, Option<String>)>
+async fn read_start<S, E>(stream: &S, events: &mut E) -> Option<(Vec<String>, Option<String>)>
 where
     S: ExecStream,
+    E: ExecEvents,
 {
     loop {
-        match stream.recv().await {
+        match events.recv().await {
             Some(ExecEvent::Data(body)) => {
                 let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
                 let message = crate::wire::decode(&body);
@@ -197,9 +209,16 @@ where
 /// message, the close of the stream, and the ask of the Service.
 /// It waits for the exit status in every case, so no child stays a
 /// zombie.
-async fn relay<S, P>(stream: &mut S, registry: &P, id: &str, spawned: Spawned) -> ExecEnd
+async fn relay<S, E, P>(
+    stream: &S,
+    events: &mut E,
+    registry: &P,
+    id: &str,
+    spawned: Spawned,
+) -> ExecEnd
 where
     S: ExecStream,
+    E: ExecEvents,
     P: ProcessPort,
 {
     let Spawned {
@@ -231,6 +250,10 @@ where
     // Whether both pipes reached their end.
     let mut blocks_done = false;
     let mut status: Option<ExecEnd> = None;
+    // The body that waits for the credit of the peer. The select below
+    // polls it, so a stalled send never hides the stop of the
+    // Controller or the end ask of the Service.
+    let mut pending: Option<Vec<u8>> = None;
 
     // The loop runs while one of three things is open: the exit status
     // of the shell, the output of a command that still runs, or the end
@@ -240,7 +263,10 @@ where
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =
             kill_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
-        let mut send_now: Option<Vec<u8>> = None;
+        // The select builds the send of the waiting body on every turn.
+        // The call is cancel safe, so a turn that another arm wins
+        // sends nothing and keeps the body here.
+        let waiting = pending.clone().unwrap_or_default();
         tokio::select! {
             result = child.wait(), if status.is_none() => {
                 status = Some(match result {
@@ -256,22 +282,36 @@ where
             () = &mut end_ask, if !ending => {
                 begin_end(pgid, &mut ending, &mut kill_at);
             }
+            () = tokio::time::sleep(GROUP_PROBE), if kill_at.is_some() && status.is_some() => {
+                // The shell ended and the timer of the second signal
+                // stands. The group has a member, or the wait is over.
+                if !group_lives(pgid) {
+                    kill_at = None;
+                }
+            }
             () = tokio::time::sleep_until(kill_deadline), if kill_at.is_some() => {
                 // The group kept the first signal. The second one ends
                 // every process of it.
                 let _ = signal_group(pgid, libc::SIGKILL);
                 kill_at = None;
             }
-            event = stream.recv() => {
+            event = events.recv() => {
                 match inbound(stream, event, &credit).await {
                     Inbound::Continue => {}
                     Inbound::End => begin_end(pgid, &mut ending, &mut kill_at),
                 }
             }
-            block = blocks_rx.recv(), if !blocks_done && !ending => {
+            sent = stream.send(waiting), if pending.is_some() => {
+                pending = None;
+                if sent.is_err() {
+                    // The Controller is gone. The process ends with it.
+                    begin_end(pgid, &mut ending, &mut kill_at);
+                }
+            }
+            block = blocks_rx.recv(), if !blocks_done && !ending && pending.is_none() => {
                 match block {
                     Some(block) => {
-                        send_now = encode(&ExecMsg::Output {
+                        pending = encode(&ExecMsg::Output {
                             fd: block.fd,
                             data: block.data,
                         })
@@ -281,11 +321,10 @@ where
                 }
             }
         }
-        if let Some(body) = send_now
-            && stream.send(body).await.is_err()
-        {
-            // The Controller is gone. The process ends with it.
-            begin_end(pgid, &mut ending, &mut kill_at);
+        if ending {
+            // The command ends. A body that still waits for credit
+            // holds the end no longer.
+            pending = None;
         }
     }
 

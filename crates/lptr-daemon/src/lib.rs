@@ -1277,32 +1277,31 @@ pub enum StreamError {
     },
 }
 
-/// One open stream of a Session.
+/// The sending half of one open stream.
 ///
-/// The owner reads the inbound messages with [`StreamHandle::recv`] and
-/// writes outbound messages with [`StreamHandle::send`]. The session
-/// task carries every byte inside the credit of the stream. A send that
-/// waits therefore stops the work of the owner. The process at the far
-/// end then blocks on its pipe.
+/// The owner writes outbound messages with [`StreamSender::send`]. The
+/// session task carries every byte inside the credit of the stream. A
+/// send that waits therefore stops the work of the owner. The process
+/// at the far end then blocks on its pipe.
 ///
-/// The handle closes its stream when it drops.
-#[derive(Debug)]
-pub struct StreamHandle {
+/// The half shares no state with [`StreamReceiver`]. An owner can
+/// therefore wait for a send and read the stream at the same time.
+#[derive(Debug, Clone)]
+pub struct StreamSender {
     /// The stream ID on the Session.
     pub id: u32,
     /// The message bodies of this stream.
     data: tokio::sync::mpsc::Sender<Vec<u8>>,
     /// The control messages of this stream.
     control: tokio::sync::mpsc::Sender<StreamControl>,
-    /// The inbound events of this stream.
-    rx: tokio::sync::mpsc::Receiver<StreamEvent>,
 }
 
-impl StreamHandle {
+impl StreamSender {
     /// Send one message body as a DATA frame.
     ///
     /// The call waits while the credit of the stream is empty. It
-    /// returns an error when the Session ended.
+    /// returns an error when the Session ended. The call is cancel
+    /// safe: a dropped call sends nothing.
     pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
         self.data
             .send(body)
@@ -1338,13 +1337,85 @@ impl StreamHandle {
     pub async fn report_violation(&self) {
         let _ = self.control.send(StreamControl::Violation).await;
     }
+}
 
+/// The receiving half of one open stream.
+#[derive(Debug)]
+pub struct StreamReceiver {
+    /// The stream ID on the Session.
+    pub id: u32,
+    /// The inbound events of this stream.
+    rx: tokio::sync::mpsc::Receiver<StreamEvent>,
+}
+
+impl StreamReceiver {
     /// Take the next inbound event of this stream.
     ///
     /// The call returns nothing after the stream closed and every
     /// earlier event reached the owner.
     pub async fn recv(&mut self) -> Option<StreamEvent> {
         self.rx.recv().await
+    }
+}
+
+/// One open stream of a Session.
+///
+/// The owner reads the inbound messages with [`StreamHandle::recv`] and
+/// writes outbound messages with [`StreamHandle::send`].
+///
+/// An owner that waits for a send and reads the stream at the same time
+/// takes the two halves with [`StreamHandle::split`].
+///
+/// The handle closes its stream when it drops.
+#[derive(Debug)]
+pub struct StreamHandle {
+    /// The stream ID on the Session.
+    pub id: u32,
+    /// The sending half of the stream.
+    sender: StreamSender,
+    /// The receiving half of the stream.
+    receiver: StreamReceiver,
+}
+
+impl StreamHandle {
+    /// Take the two halves of this stream.
+    pub fn split(self) -> (StreamSender, StreamReceiver) {
+        (self.sender, self.receiver)
+    }
+
+    /// Send one message body as a DATA frame.
+    ///
+    /// See [`StreamSender::send`].
+    pub async fn send(&self, body: Vec<u8>) -> Result<(), StreamError> {
+        self.sender.send(body).await
+    }
+
+    /// Report the inbound bytes of one message that the consumer took.
+    ///
+    /// See [`StreamSender::grant_credit`].
+    pub async fn grant_credit(&self, bytes: u32) -> Result<(), StreamError> {
+        self.sender.grant_credit(bytes).await
+    }
+
+    /// Close the stream.
+    ///
+    /// See [`StreamSender::close`].
+    pub async fn close(&self) {
+        self.sender.close().await;
+    }
+
+    /// Report that the peer broke the protocol of this stream.
+    ///
+    /// See [`StreamSender::report_violation`].
+    pub async fn report_violation(&self) {
+        self.sender.report_violation().await;
+    }
+
+    /// Take the next inbound event of this stream.
+    ///
+    /// See [`StreamReceiver::recv`].
+    pub async fn recv(&mut self) -> Option<StreamEvent> {
+        self.receiver.recv().await
     }
 }
 
@@ -3661,9 +3732,15 @@ fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
     );
     StreamHandle {
         id: stream_id,
-        data: data_tx,
-        control: control_tx,
-        rx: event_rx,
+        sender: StreamSender {
+            id: stream_id,
+            data: data_tx,
+            control: control_tx,
+        },
+        receiver: StreamReceiver {
+            id: stream_id,
+            rx: event_rx,
+        },
     }
 }
 

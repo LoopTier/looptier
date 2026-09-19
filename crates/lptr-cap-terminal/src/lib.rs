@@ -14,7 +14,7 @@ pub mod provider;
 pub mod spawn;
 pub mod wire;
 
-pub use port::{ExecEvent, ExecStream, ProcessPort, ProcessRefused, StreamGone};
+pub use port::{ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone};
 pub use provider::{CODE_SPAWN_FAILED, TerminalProvider};
 pub use spawn::{ExecEnd, LoginShell, end_group, login_shell, service_uid};
 pub use wire::{

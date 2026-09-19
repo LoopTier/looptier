@@ -4,7 +4,9 @@
 //! the Service. Each case drives the provider through them, so the case
 //! reads exactly what a Controller would read.
 
-use lptr_cap_terminal::port::{ExecEvent, ExecStream, ProcessPort, ProcessRefused, StreamGone};
+use lptr_cap_terminal::port::{
+    ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
+};
 use lptr_cap_terminal::spawn::{ExecEnd, FALLBACK_SHELL, LoginShell, group_lives};
 use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
@@ -49,6 +51,41 @@ struct StreamLog {
     closed: AtomicBool,
     /// Whether the provider reported a protocol violation.
     violation: AtomicBool,
+    /// Whether every output message of the provider waits.
+    ///
+    /// A Controller that grants no credit holds the output of the
+    /// Target this way. The other messages still pass, so a case
+    /// reads the start and the end of the command.
+    holding_output: AtomicBool,
+    /// How many output sends met the hold.
+    held: AtomicU32,
+    /// The wake-up of a send that waits.
+    release: Notify,
+}
+
+impl StreamLog {
+    /// Hold every output message of the provider.
+    fn hold_output(&self) {
+        self.holding_output.store(true, Ordering::SeqCst);
+    }
+
+    /// Let every held message of the provider pass.
+    fn release(&self) {
+        self.holding_output.store(false, Ordering::SeqCst);
+        self.release.notify_waiters();
+    }
+
+    /// Wait until one output send met the hold.
+    async fn wait_for_a_held_send(&self) {
+        let deadline = std::time::Instant::now() + STEP;
+        while std::time::Instant::now() < deadline {
+            if self.held.load(Ordering::SeqCst) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("one output of the command must meet the hold");
+    }
 }
 
 impl StreamLog {
@@ -91,26 +128,44 @@ impl StreamLog {
     }
 }
 
-/// A stream that a case drives.
-struct FakeStream {
+/// The events that a case sends to the provider.
+struct FakeEvents {
     /// The events that the case sends to the provider.
     inbound: mpsc::Receiver<ExecEvent>,
+}
+
+impl ExecEvents for FakeEvents {
+    fn recv(&mut self) -> impl Future<Output = Option<ExecEvent>> + Send {
+        self.inbound.recv()
+    }
+}
+
+/// A stream that a case drives.
+struct FakeStream {
     /// What the provider wrote.
     log: Arc<StreamLog>,
 }
 
 impl ExecStream for FakeStream {
-    fn recv(&mut self) -> impl Future<Output = Option<ExecEvent>> + Send {
-        self.inbound.recv()
-    }
-
     fn send(&self, body: Vec<u8>) -> impl Future<Output = Result<(), StreamGone>> + Send {
         let log = Arc::clone(&self.log);
         async move {
+            let message = decode(&body).expect("the provider must send a valid body");
+            // A Controller without credit holds the output here. The
+            // call is cancel safe: a dropped call writes nothing.
+            if matches!(message, ExecMsg::Output { .. }) {
+                loop {
+                    let waiting = log.release.notified();
+                    if !log.holding_output.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    log.held.fetch_add(1, Ordering::SeqCst);
+                    waiting.await;
+                }
+            }
             if log.closed.load(Ordering::SeqCst) {
                 return Err(StreamGone);
             }
-            let message = decode(&body).expect("the provider must send a valid body");
             log.sent
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -326,14 +381,16 @@ impl Fixture {
         let log = Arc::new(StreamLog::default());
         let registry = Arc::new(RegistryState::default());
         let stream = FakeStream {
-            inbound,
             log: Arc::clone(&log),
         };
+        let source = FakeEvents { inbound };
         let port = FakeRegistry {
             state: Arc::clone(&registry),
         };
         let task = tokio::spawn(async move {
-            TerminalProvider::new(user).handle(stream, port).await;
+            TerminalProvider::new(user)
+                .handle(stream, source, port)
+                .await;
         });
         Self {
             events,
@@ -725,4 +782,81 @@ async fn every_inbound_message_returns_its_credit() {
         start_len,
         "the provider reports the bytes of the start message"
     );
+}
+
+/// A stalled send still takes the stop of the Controller.
+///
+/// The Controller grants no credit, so the output of the command waits.
+/// It then asks for the end. The provider reads that message while the
+/// send waits, and it ends the process group.
+///
+/// Falsification: send the waiting body outside the `select!` of
+/// `relay` (`src/provider.rs`), the shape before this fix. The stop
+/// then waits for the credit, the group runs on, and the case goes RED
+/// at the end of the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_send_takes_the_stop_of_the_controller() {
+    let fixture = Fixture::start();
+    // The output of the Target waits from the first byte.
+    fixture.log.hold_output();
+    fixture.start_command("echo hold; sleep 600").await;
+    let pgid = fixture.wait_for_group().await;
+    fixture.log.wait_for_a_held_send().await;
+
+    fixture.send(&ExecMsg::Stop {}).await;
+
+    let ended = group_ended(pgid).await;
+    // The last message of the command needs the stream again.
+    fixture.log.release();
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    fixture.finish().await;
+
+    assert!(ended, "the stop must end the group while a send waits");
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: None,
+            signal: Some(15),
+        }),
+        "the Controller reads the signal of the end"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// A stalled send still takes the end ask of the Service.
+///
+/// A revoke and the stop of the Service raise the end ask. The
+/// Controller grants no credit at that moment, so the output of the
+/// command waits. The provider reads the ask and ends the group.
+///
+/// Falsification: send the waiting body outside the `select!` of
+/// `relay` (`src/provider.rs`). The ask then waits for the credit and
+/// the case goes RED at the end of the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_send_takes_the_end_ask_of_the_service() {
+    let fixture = Fixture::start();
+    fixture.log.hold_output();
+    fixture.start_command("echo hold; sleep 600").await;
+    let pgid = fixture.wait_for_group().await;
+    fixture.log.wait_for_a_held_send().await;
+
+    fixture.registry.ask_end();
+
+    let ended = group_ended(pgid).await;
+    fixture.log.release();
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    fixture.finish().await;
+
+    assert!(ended, "the ask must end the group while a send waits");
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: None,
+            signal: Some(15),
+        }),
+        "the Controller reads the signal of the end"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
 }
