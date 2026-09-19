@@ -16,6 +16,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 
+/// The room that a case gives the scheduler of the host.
+///
+/// A bound of this feature is a bound of the Service. A case reads it
+/// from the outside, so it adds this room and no more.
+const MARGIN: Duration = Duration::from_millis(300);
+
+/// The bound of a command that ends on the first signal.
+///
+/// The revoke ends such a command, reads its last message, and closes
+/// the Session inside this bound.
+const FIRST_SIGNAL_BOUND: Duration = Duration::from_secs(5);
+
+/// The bound of a command that needs the second signal.
+///
+/// The second signal comes at the end of the grace. The last message
+/// of the command and the close of the Session follow inside this
+/// bound.
+const SECOND_SIGNAL_BOUND: Duration = Duration::from_secs(6);
+
 /// A log sink that keeps every byte of the captured log.
 #[derive(Clone)]
 struct LogSink(Arc<Mutex<Vec<u8>>>);
@@ -1048,7 +1067,9 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
         lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
     });
 
-    let entry_gone = fixture.registry_empty_within(Duration::from_secs(7)).await;
+    let entry_gone = fixture
+        .registry_empty_within(SECOND_SIGNAL_BOUND + MARGIN)
+        .await;
     let entry_took = started.elapsed();
     let reply = tokio::time::timeout(Duration::from_secs(20), revoke)
         .await
@@ -1059,11 +1080,11 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
 
     assert!(entry_gone, "the entry must leave inside the deadline");
     assert!(
-        entry_took < Duration::from_secs(7),
+        entry_took < SECOND_SIGNAL_BOUND + MARGIN,
         "the entry of a command without credit leaves at the deadline: {entry_took:?}"
     );
     assert!(
-        took < Duration::from_secs(8),
+        took < SECOND_SIGNAL_BOUND + MARGIN,
         "the revoke keeps the one deadline of its start: {took:?}"
     );
     assert!(
@@ -1073,6 +1094,82 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
     assert!(
         process_gone_within(leader, Duration::from_secs(2)).await,
         "the second signal must end the group"
+    );
+}
+
+/// A revoke of a command that ends on the first signal holds five
+/// seconds.
+///
+/// The Controller grants no credit after the start of its command.
+/// The command ends on the first signal, so its whole end holds the
+/// first bound of the revoke. The entry leaves the registry, the
+/// Session closes, and the revoke answers inside that bound. The case
+/// measures every clause from one ask time and adds the room of the
+/// scheduler.
+///
+/// Falsification: build the deadline of the end in `begin_end`
+/// (`lptr-cap-terminal/src/provider.rs`) from the clock of the
+/// provider. The relay then holds its own bound and the case goes RED
+/// at the entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_on_the_first_signal_holds_five_seconds() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    // The Controller grants no credit from here. The command writes
+    // nothing, so the window of its start carries the last message.
+    fixture.auto_credit = false;
+    let stream_id = fixture.open_exec().await;
+    // The command takes the first signal and ends with it.
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let peer = fixture.peer_id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
+        .expect("the parameters must encode");
+    let started = std::time::Instant::now();
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+
+    let entry_gone = fixture
+        .registry_empty_within(FIRST_SIGNAL_BOUND + MARGIN)
+        .await;
+    let entry_took = started.elapsed();
+    let reply = tokio::time::timeout(STEP, revoke)
+        .await
+        .expect("the revoke must end inside the bound")
+        .expect("the revoke task must not panic");
+    let took = started.elapsed();
+    let closed = fixture.session_ended().await;
+    let gone = process_gone_within(leader, MARGIN).await;
+    end_process(leader);
+
+    assert!(entry_gone, "the entry must leave inside the bound");
+    assert!(
+        entry_took < FIRST_SIGNAL_BOUND + MARGIN,
+        "the entry of a command that takes the first signal leaves inside five seconds: {entry_took:?}"
+    );
+    assert!(
+        took < FIRST_SIGNAL_BOUND + MARGIN,
+        "the whole revoke holds five seconds: {took:?}"
+    );
+    assert!(closed, "the Session of the Controller closes");
+    assert!(gone, "the first signal ends the group");
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
     );
 }
 

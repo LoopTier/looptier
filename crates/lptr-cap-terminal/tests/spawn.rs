@@ -465,16 +465,41 @@ fn cwd_missing_before_spawn() {
 /// without the read right answers with its own code.
 ///
 /// The user of a test can be the first user of the system. That user
-/// reads every directory, so the case then drives the same check with
-/// the refusal of the operating system.
+/// reads every directory, so the mode of a directory refuses it
+/// nothing. A path under a regular file refuses every user, and the
+/// first part of the case reads that path.
 ///
 /// Falsification: answer `CwdError::Missing` for every failure in
-/// `classify_cwd` (`src/spawn.rs`). The code assertion then goes RED.
+/// `classify_cwd` (`src/spawn.rs`). The code assertions then go RED,
+/// for every user of the host.
 #[test]
 fn cwd_unreadable_before_spawn() {
     use std::os::unix::fs::PermissionsExt;
 
     let home = tempfile::TempDir::new().expect("the home must exist");
+
+    // A path under a regular file is the working directory of no
+    // user. Every user of the host therefore reads this refusal.
+    let file = home.path().join("file");
+    std::fs::write(&file, b"x").expect("the file must exist");
+    let under = file.join("inside").to_string_lossy().into_owned();
+    assert_eq!(
+        check_cwd(&under),
+        Err(CwdError::Unreadable),
+        "a path under a file is no directory that a user reads"
+    );
+    assert_eq!(
+        CwdError::Unreadable.code(),
+        "cwd_unreadable",
+        "the refusal keeps its code"
+    );
+    let error = SpawnRequest::prepare(sh_user(home.path()), &["pwd".to_string()], Some(&under))
+        .expect_err("the request must refuse the path");
+    assert!(
+        matches!(error, SpawnError::Cwd(CwdError::Unreadable)),
+        "the request carries the refusal: {error}"
+    );
+
     let closed = home.path().join("closed");
     std::fs::create_dir(&closed).expect("the directory must exist");
     let mut mode = std::fs::metadata(&closed)
@@ -486,27 +511,16 @@ fn cwd_unreadable_before_spawn() {
     let answer = check_cwd(&closed.to_string_lossy());
     if service_uid() == 0 {
         // The first user of the system reads every directory. The
-        // check then passes, and the refusal comes from a path that no
-        // user reads.
+        // mode of this one therefore refuses nothing.
         assert!(
             answer.is_ok(),
             "the first user of the system reads every directory: {answer:?}"
-        );
-        let refused = check_cwd("/proc/1/root/proc/1/root/looptier-no-such-path");
-        assert!(
-            refused.is_err(),
-            "a path that no user reads must be refused"
         );
     } else {
         assert_eq!(
             answer,
             Err(CwdError::Unreadable),
             "a directory without the read right is unreadable"
-        );
-        assert_eq!(
-            CwdError::Unreadable.code(),
-            "cwd_unreadable",
-            "the refusal keeps its code"
         );
         let error = SpawnRequest::prepare(
             sh_user(home.path()),

@@ -506,6 +506,42 @@ async fn target_holds_no_process(target: &Service, bound: Duration) -> bool {
     target.daemon.processes().is_empty()
 }
 
+/// The room that a case gives the scheduler of the host.
+///
+/// A bound of this feature is a bound of the Target. A case reads it
+/// from the outside, so it adds this room and no more.
+const MARGIN: Duration = Duration::from_millis(300);
+
+/// The bound of one command line that this case starts.
+///
+/// A revoke waits for the processes of the Controller. This bound
+/// covers that work on a slow host, and it ends a command line that
+/// answers nothing.
+const COMMAND_BOUND: Duration = Duration::from_secs(30);
+
+/// Run one command line and take its output, inside a bound.
+///
+/// The call polls the child to a deadline. It ends a child that
+/// passes that deadline, so no case waits without an end.
+async fn run_bounded(command: &mut std::process::Command, bound: Duration) -> std::process::Output {
+    let mut child = command
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("the command line must start");
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().expect("the output must read"),
+            Ok(None) => tokio::time::sleep(Duration::from_millis(20)).await,
+            Err(error) => panic!("the command line must answer: {error}"),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the command line must end inside {bound:?}");
+}
+
 /// Wait for one command to end and take its output.
 async fn wait_for_output(mut child: Guard, bound: Duration) -> Output {
     let collected =
@@ -1592,13 +1628,13 @@ async fn lan_revoke_with_a_trapped_command_exits_137() {
 
     let controller_prefix = linked.controller.device_id().full()[..12].to_string();
     let asked = Instant::now();
-    let revoke = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
         .env("LPTR_DATA_DIR", linked.target.dir())
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .args(["grant", "revoke", &controller_prefix])
-        .output()
-        .expect("the revoke command must run");
+        .args(["grant", "revoke", &controller_prefix]);
+    let revoke = run_bounded(&mut command, COMMAND_BOUND).await;
     let revoke_took = asked.elapsed();
     assert!(
         revoke.status.success(),
@@ -1624,8 +1660,8 @@ async fn lan_revoke_with_a_trapped_command_exits_137() {
         "the second signal comes after the grace: {revoke_took:?}"
     );
     assert!(
-        revoke_took < Duration::from_secs(8),
-        "the revoke keeps its own bound: {revoke_took:?}"
+        revoke_took < Duration::from_secs(6) + MARGIN,
+        "the revoke keeps the bound of the second signal: {revoke_took:?}"
     );
     assert!(gone, "the remote command must end with the second signal");
     assert!(empty, "the Target holds no entry after the bound");
@@ -1655,13 +1691,13 @@ async fn lan_revoke_while_running_exits_143_with_message() {
     let remote = wait_for_pid(&pid_file).await;
 
     let controller_prefix = linked.controller.device_id().full()[..12].to_string();
-    let revoke = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
         .env("LPTR_DATA_DIR", linked.target.dir())
         .env("LC_ALL", "C")
         .env("LANG", "C")
-        .args(["grant", "revoke", &controller_prefix])
-        .output()
-        .expect("the revoke command must run");
+        .args(["grant", "revoke", &controller_prefix]);
+    let revoke = run_bounded(&mut command, COMMAND_BOUND).await;
     assert!(
         revoke.status.success(),
         "the revoke must succeed: {}",
