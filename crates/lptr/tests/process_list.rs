@@ -1043,8 +1043,8 @@ async fn lan_localized_lines() {
 /// The catalog keys of the process group.
 ///
 /// Every catalog of the sixteen locales holds each one of them. The
-/// two words of the type column and of the state column come from the
-/// network table, so they stand outside this list.
+/// word of the type column and the word of the state column come from
+/// the network table. They stand outside this list.
 const PROCESS_KEYS: &[&str] = &[
     "header-id",
     "header-controller",
