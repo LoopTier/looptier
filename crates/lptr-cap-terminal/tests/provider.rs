@@ -144,14 +144,30 @@ impl StreamLog {
 }
 
 /// The events that a case sends to the provider.
+///
+/// The port follows the rule of the Service: no event follows a close.
 struct FakeEvents {
     /// The events that the case sends to the provider.
     inbound: mpsc::Receiver<ExecEvent>,
+    /// Whether the stream closed.
+    closed: bool,
+    /// How many times the provider read this port.
+    reads: Arc<AtomicU32>,
 }
 
 impl ExecEvents for FakeEvents {
     fn recv(&mut self) -> impl Future<Output = Option<ExecEvent>> + Send {
-        self.inbound.recv()
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if self.closed {
+                return None;
+            }
+            let event = self.inbound.recv().await;
+            if matches!(event, None | Some(ExecEvent::Closed)) {
+                self.closed = true;
+            }
+            event
+        }
     }
 }
 
@@ -380,6 +396,8 @@ struct Fixture {
     log: Arc<StreamLog>,
     /// The table of the registry.
     registry: Arc<RegistryState>,
+    /// How many times the provider read the events of the stream.
+    reads: Arc<AtomicU32>,
     /// The task of the provider.
     task: tokio::task::JoinHandle<()>,
     /// The home of the commands of this case.
@@ -401,7 +419,12 @@ impl Fixture {
         let stream = FakeStream {
             log: Arc::clone(&log),
         };
-        let source = FakeEvents { inbound };
+        let reads = Arc::new(AtomicU32::new(0));
+        let source = FakeEvents {
+            inbound,
+            closed: false,
+            reads: Arc::clone(&reads),
+        };
         let port = FakeRegistry {
             state: Arc::clone(&registry),
         };
@@ -414,6 +437,7 @@ impl Fixture {
             events,
             log,
             registry,
+            reads,
             task,
             _home: home,
         }
@@ -1059,6 +1083,41 @@ async fn the_end_ask_bounds_the_last_message_of_the_command() {
     );
 
     fixture.log.release();
+    fixture.finish().await;
+    assert!(group_ended(pgid).await, "the command must end");
+}
+
+/// A closed stream makes no busy loop in the relay.
+///
+/// The stream of a command reports one close and nothing after it. The
+/// relay reads that close once and then leaves the branch. It waits
+/// for the end of the group without work of its own.
+///
+/// Falsification: drop the `if !events_done` guard of the event branch
+/// in the relay of `src/provider.rs`. The relay then reads the closed
+/// stream in a loop and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_stream_makes_no_busy_loop() {
+    let fixture = Fixture::start();
+    // The command keeps the first signal, so the relay waits the whole
+    // grace after the close.
+    fixture.start_command("trap '' TERM; sleep 30").await;
+    let pgid = fixture.wait_for_group().await;
+
+    let before = fixture.reads.load(Ordering::SeqCst);
+    fixture
+        .events
+        .send(ExecEvent::Closed)
+        .await
+        .expect("the provider must read the close");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let after = fixture.reads.load(Ordering::SeqCst);
+    assert!(
+        after - before <= 4,
+        "the relay must read the closed stream once: {} reads",
+        after - before
+    );
+
     fixture.finish().await;
     assert!(group_ended(pgid).await, "the command must end");
 }

@@ -278,6 +278,9 @@ where
     // Whether the stream of the Controller is gone. The relay then
     // drops the output of the command instead of waiting for credit.
     let mut stream_gone = false;
+    // Whether the events of the stream ended. A closed stream reports
+    // nothing more, so the relay stops that read.
+    let mut events_done = false;
     // When the relay stops waiting for the ends of the pipes.
     //
     // The end of a command can write a last line. The relay carries it
@@ -334,7 +337,10 @@ where
                 // every process of it.
                 second_signal(pgid, &mut kill_at);
             }
-            event = events.recv() => {
+            event = events.recv(), if !events_done => {
+                if matches!(event, None | Some(ExecEvent::Closed)) {
+                    events_done = true;
+                }
                 match inbound(stream, event, &credit).await {
                     Inbound::Continue => {}
                     Inbound::End => {
