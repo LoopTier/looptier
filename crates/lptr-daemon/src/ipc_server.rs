@@ -401,12 +401,21 @@ async fn handle_terminal_exec_flow(
     // command waits at the gate and then opens its own stream on the
     // Session of the first.
     let gate = daemon.dial_gate(&peer);
-    let hold = tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await.ok();
-    let opened = match daemon.session_request(&peer) {
-        Ok(Some(session)) => Ok(session),
-        _ => router::get_or_dial(daemon, &peer).await,
+    let opened = match tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await {
+        Ok(hold) => {
+            let opened = match daemon.session_request(&peer) {
+                Ok(Some(session)) => Ok(session),
+                _ => router::get_or_dial(daemon, &peer).await,
+            };
+            drop(hold);
+            opened
+        }
+        // The dial of another command held the gate past the bound.
+        // This command takes the Session of that dial. It never dials
+        // beside the gate: two dials of one Point fight for the one
+        // admission place of that Point.
+        Err(_) => session_or_busy(daemon.session_request(&peer).ok().flatten()),
     };
-    drop(hold);
     let session = match opened {
         Ok(session) => session,
         // Another command of this Point dials the same peer. The
@@ -464,6 +473,18 @@ async fn handle_terminal_exec_flow(
     let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
     client.abort();
     result
+}
+
+/// Answer one command that did not take the dial gate.
+///
+/// The command takes the Session that the other dial opened. Without
+/// such a Session the command reports the busy admission, because a
+/// dial beside the gate would fight for the one admission place of the
+/// Point.
+fn session_or_busy(
+    open: Option<crate::session_lifecycle::SessionRequest>,
+) -> Result<crate::session_lifecycle::SessionRequest, crate::DialError> {
+    open.ok_or(crate::DialError::AdmissionBusy)
 }
 
 /// Wait for the Session that another command of this Point opens.
@@ -3097,5 +3118,23 @@ mod tests {
             Some(second),
             "the lookup of the second profile answers its own Point"
         );
+    }
+
+    /// A command without the dial gate never dials beside it.
+    ///
+    /// The dial of another command can hold the gate past the bound.
+    /// The waiting command then takes the Session of that dial. With no
+    /// such Session it reports the busy admission, so two dials of one
+    /// Point never fight for its one admission place.
+    ///
+    /// Falsification: let `session_or_busy` answer the dial of this
+    /// command instead of the busy admission. The match below then goes
+    /// RED.
+    #[test]
+    fn a_command_without_the_dial_gate_reports_the_busy_admission() {
+        match session_or_busy(None) {
+            Err(crate::DialError::AdmissionBusy) => {}
+            other => panic!("expected the busy admission, got {other:?}"),
+        }
     }
 }
