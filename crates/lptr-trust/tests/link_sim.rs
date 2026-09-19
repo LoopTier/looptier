@@ -4743,3 +4743,117 @@ async fn an_acknowledgement_with_a_long_nonce_gives_no_grant() {
     let (end, store) = offer_with_a_raw_acknowledgement(17).await;
     assert_no_grant_on_a_raw_acknowledgement(end, &store);
 }
+
+/// What the person at the dialer answers in a grant offer.
+#[derive(Clone, Copy, Debug)]
+enum DialerPick {
+    /// The person answers nothing inside the window.
+    Nothing,
+    /// The person picks a card that is not the true one.
+    Wrong,
+}
+
+/// Read the negative result of one grant offer at the peer.
+///
+/// The peer runs by hand, so it reads the message of the dialer as it
+/// comes. It allows the offer and shows the three symbols. The person
+/// at the dialer then answers with `pick`. The return value holds the
+/// result of that dialer.
+async fn negative_result_of_a_grant_offer(pick: DialerPick) -> lptr_trust::wire::LinkMsg {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let peer = tokio::spawn(async move {
+        let (mut session, _stream_id) = start_the_offer(&mut stream_b, &listen_outcome).await;
+        // The `link_info` of the dialer waits in the buffer. The
+        // result of the pick comes after it.
+        loop {
+            match read_link_message(&mut stream_b, &mut session).await {
+                lptr_trust::wire::LinkMsg::LinkInfo { .. } => continue,
+                other => break other,
+            }
+        }
+    });
+
+    let _end = wire::run_initiator_with_pick(
+        &mut stream_a,
+        dial_outcome,
+        &id_b,
+        "Device A",
+        LinkKind::Grant,
+        &mgr_a,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+        move |_id, _cards, true_index| async move {
+            match pick {
+                DialerPick::Nothing => None,
+                DialerPick::Wrong => Some((true_index + 1) % 3),
+            }
+        },
+    )
+    .await;
+
+    peer.await.expect("the peer task must finish")
+}
+
+/// The result of an empty pick carries no nonce.
+///
+/// The person at the dialer answers nothing inside the window. The
+/// result of that dialer therefore names the expiry and admits no
+/// link. Only a result that admits the link carries the value, so
+/// this message carries none. A peer that holds no value can answer
+/// no result of this end.
+///
+/// Falsification: build the value before the pick in
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. Then send it in
+/// the result of the expiry. The nonce assertion goes RED.
+#[tokio::test]
+async fn the_expiry_result_of_a_grant_dialer_carries_no_nonce() {
+    let result = negative_result_of_a_grant_offer(DialerPick::Nothing).await;
+    match result {
+        lptr_trust::wire::LinkMsg::VerifyResult { ok, reason, nonce } => {
+            assert!(!ok, "the expiry must admit no link");
+            assert_eq!(
+                reason.as_deref(),
+                Some(lptr_trust::wire::REASON_TIMEOUT),
+                "the result must name the expiry"
+            );
+            assert!(nonce.is_none(), "the result of an expiry carries no value");
+        }
+        other => panic!("the dialer must answer with its result: {other:?}"),
+    }
+}
+
+/// The result of a wrong pick carries no nonce.
+///
+/// The person at the dialer picks a card that is not the true one.
+/// The result of that dialer therefore admits no link and names no
+/// reason. Only a result that admits the link carries the value, so
+/// this message carries none. A peer that holds no value can answer
+/// no result of this end.
+///
+/// Falsification: build the value before the pick in
+/// `run_grant_initiator` of `lptr-trust/src/wire.rs`. Then send it in
+/// the result of the wrong pick. The nonce assertion goes RED.
+#[tokio::test]
+async fn the_wrong_pick_result_of_a_grant_dialer_carries_no_nonce() {
+    let result = negative_result_of_a_grant_offer(DialerPick::Wrong).await;
+    match result {
+        lptr_trust::wire::LinkMsg::VerifyResult { ok, reason, nonce } => {
+            assert!(!ok, "the wrong pick must admit no link");
+            assert!(reason.is_none(), "the wrong pick names no reason");
+            assert!(
+                nonce.is_none(),
+                "the result of a wrong pick carries no value"
+            );
+        }
+        other => panic!("the dialer must answer with its result: {other:?}"),
+    }
+}
