@@ -179,7 +179,7 @@ pub enum LinkMsg {
         /// field stays empty in every other message, and the control
         /// kind never carries it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        nonce: Option<[u8; LINK_NONCE_LEN]>,
+        nonce: Option<LinkNonce>,
     },
     /// The target denied the request.
     #[serde(rename = "link_deny")]
@@ -216,13 +216,99 @@ pub enum LinkMsg {
         /// follows that `verify_result`. The control kind never
         /// carries the field.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        nonce: Option<[u8; LINK_NONCE_LEN]>,
+        nonce: Option<LinkNonce>,
     },
 }
 
 /// The length of the value that ties a `link_ack` to its
 /// `verify_result`.
 pub const LINK_NONCE_LEN: usize = 16;
+
+/// The value that ties a `link_ack` to its `verify_result`.
+///
+/// The value holds [`LINK_NONCE_LEN`] bytes. The wire form is a
+/// sequence of that many numbers, one per byte. The decode takes that
+/// length alone. A shorter value and a longer value are protocol
+/// violations, and the flow writes nothing.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkNonce([u8; LINK_NONCE_LEN]);
+
+impl LinkNonce {
+    /// Build the value from its bytes.
+    pub fn from_bytes(bytes: [u8; LINK_NONCE_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Return the bytes of the value.
+    pub fn as_bytes(&self) -> &[u8; LINK_NONCE_LEN] {
+        &self.0
+    }
+
+    /// Build the value from a slice of the exact length.
+    ///
+    /// Every other length gives `None`.
+    fn of_slice(bytes: &[u8]) -> Option<Self> {
+        <[u8; LINK_NONCE_LEN]>::try_from(bytes).ok().map(Self)
+    }
+}
+
+impl Serialize for LinkNonce {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        // The array keeps the wire form of the earlier build. Both
+        // ends of protocol version 3 read the same bytes.
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for LinkNonce {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_seq(LinkNonceVisitor)
+    }
+}
+
+/// Read one link nonce and count its bytes.
+///
+/// The count runs in this crate and not in the codec. A codec that
+/// takes the first bytes of a longer value therefore admits nothing.
+struct LinkNonceVisitor;
+
+impl<'de> serde::de::Visitor<'de> for LinkNonceVisitor {
+    type Value = LinkNonce;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "a value of {LINK_NONCE_LEN} bytes")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut bytes = Vec::with_capacity(LINK_NONCE_LEN);
+        while let Some(byte) = seq.next_element::<u8>()? {
+            // The bound stops a long value before it fills memory.
+            if bytes.len() == LINK_NONCE_LEN {
+                return Err(serde::de::Error::invalid_length(bytes.len() + 1, &self));
+            }
+            bytes.push(byte);
+        }
+        LinkNonce::of_slice(&bytes)
+            .ok_or_else(|| serde::de::Error::invalid_length(bytes.len(), &self))
+    }
+
+    fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        LinkNonce::of_slice(bytes)
+            .ok_or_else(|| serde::de::Error::invalid_length(bytes.len(), &self))
+    }
+}
 
 /// The deny reason of a record that already holds the marker.
 ///
@@ -285,13 +371,13 @@ fn grant_expiry(kind: LinkKind) -> Option<TrustError> {
 /// The value comes from the random source of the system. Each grant
 /// flow takes a new one, so a message of an earlier moment never
 /// answers this one.
-fn fresh_link_nonce() -> Result<[u8; LINK_NONCE_LEN], TrustError> {
+fn fresh_link_nonce() -> Result<LinkNonce, TrustError> {
     let mut nonce = [0u8; LINK_NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|e| TrustError::Io {
         context: "read the random source for the link nonce".to_string(),
         source: std::io::Error::other(e),
     })?;
-    Ok(nonce)
+    Ok(LinkNonce::from_bytes(nonce))
 }
 
 /// Report whether the answer of the peer carries the expected value.
@@ -300,12 +386,12 @@ fn fresh_link_nonce() -> Result<[u8; LINK_NONCE_LEN], TrustError> {
 /// their content. Its time therefore tells a peer nothing. A missing
 /// value never matches. The wire form holds a fixed length. A short
 /// value and a long value therefore fail the decode of the message.
-fn nonce_matches(expected: &[u8; LINK_NONCE_LEN], answer: Option<&[u8; LINK_NONCE_LEN]>) -> bool {
+fn nonce_matches(expected: &LinkNonce, answer: Option<&LinkNonce>) -> bool {
     let Some(answer) = answer else {
         return false;
     };
     let mut diff = 0u8;
-    for (left, right) in expected.iter().zip(answer.iter()) {
+    for (left, right) in expected.as_bytes().iter().zip(answer.as_bytes().iter()) {
         diff |= left ^ right;
     }
     diff == 0

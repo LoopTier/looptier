@@ -3676,7 +3676,7 @@ async fn start_the_offer(
         }
     };
 
-    send_to_the_dialer(
+    send_link_message(
         stream,
         &session,
         stream_id,
@@ -3684,7 +3684,7 @@ async fn start_the_offer(
     )
     .await;
     // The message moves the dialer into its verification step.
-    send_to_the_dialer(
+    send_link_message(
         stream,
         &session,
         stream_id,
@@ -3694,44 +3694,64 @@ async fn start_the_offer(
     (session, stream_id)
 }
 
-/// Send one link message of the peer to the dialer.
+/// Send one link message on the link stream.
 ///
 /// The write of an in-memory connection ends inside the poll of the
-/// caller. The bytes therefore wait in the buffer of the dialer when
+/// caller. The bytes therefore wait in the buffer of the peer when
 /// this call returns.
-async fn send_to_the_dialer(
-    stream: &mut PeerStream,
+async fn send_link_message<S>(
+    stream: &mut S,
     session: &lptr_secure::session::Session,
     stream_id: u32,
     msg: &lptr_trust::wire::LinkMsg,
-) {
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let body = wire::encode_msg(msg).expect("the message must encode");
+    send_raw_message(stream, session, stream_id, &body).await;
+}
+
+/// Send one raw body on the link stream.
+///
+/// The bytes go on the wire without the encoder of the crate. A case
+/// can therefore send a message that the encoder never writes.
+async fn send_raw_message<S>(
+    stream: &mut S,
+    session: &lptr_secure::session::Session,
+    stream_id: u32,
+    body: &[u8],
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let frame = session
         .mux()
-        .build_data_frame(stream_id, &body)
+        .build_data_frame(stream_id, body)
         .expect("the frame must build");
     lptr_secure::session::write_frame(stream, &frame)
         .await
-        .expect("the message must reach the dialer");
+        .expect("the message must reach the peer");
 }
 
-/// Read one link message of the dialer at the peer.
+/// Read one link message of the peer on the link stream.
 ///
 /// The call reads frames until one carries a link message.
-async fn read_from_the_dialer(
-    stream: &mut PeerStream,
+async fn read_link_message<S>(
+    stream: &mut S,
     session: &mut lptr_secure::session::Session,
-) -> lptr_trust::wire::LinkMsg {
+) -> lptr_trust::wire::LinkMsg
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
     loop {
         let frame = lptr_secure::session::read_frame(stream)
             .await
-            .expect("the dialer must send its message");
+            .expect("the peer must send its message");
         match session.mux_mut().process_frame(&frame) {
             Ok(Some(lptr_secure::mux::MuxEvent::Data { data, .. })) => {
-                break wire::decode_msg(&data).expect("the message of the dialer must decode");
+                break wire::decode_msg(&data).expect("the message of the peer must decode");
             }
             Ok(_) => continue,
-            Err(error) => panic!("the frame of the dialer must be valid: {error}"),
+            Err(error) => panic!("the frame of the peer must be valid: {error}"),
         }
     }
 }
@@ -3756,7 +3776,7 @@ async fn hostile_grant_responder(
         },
         HostileAnswer::LinkAck => lptr_trust::wire::LinkMsg::LinkAck { nonce: None },
     };
-    send_to_the_dialer(&mut stream, &session, stream_id, &message).await;
+    send_link_message(&mut stream, &session, stream_id, &message).await;
 
     // The dialer ends the flow. The stream stays open until then.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
@@ -4004,7 +4024,7 @@ async fn an_early_acknowledgement_never_crosses_the_pick() {
         // The write ends inside this poll. The acknowledgement of the
         // peer therefore waits in the buffer when the pick leaves this
         // callback. Both are ready in one poll of the flow.
-        send_to_the_dialer(
+        send_link_message(
             &mut stream,
             &session,
             stream_id,
@@ -4075,7 +4095,7 @@ async fn an_acknowledgement_with_another_nonce_gives_no_grant() {
         // The result of the dialer carries the value of this flow.
         // The `link_info` of that end comes first.
         let nonce = loop {
-            match read_from_the_dialer(&mut stream_b, &mut session).await {
+            match read_link_message(&mut stream_b, &mut session).await {
                 lptr_trust::wire::LinkMsg::VerifyResult {
                     ok: true,
                     nonce: Some(nonce),
@@ -4086,13 +4106,15 @@ async fn an_acknowledgement_with_another_nonce_gives_no_grant() {
             }
         };
         // The peer answers with another value of the same length.
-        let mut wrong = nonce;
+        let mut wrong = *nonce.as_bytes();
         wrong[0] ^= 0x01;
-        send_to_the_dialer(
+        send_link_message(
             &mut stream_b,
             &session,
             stream_id,
-            &lptr_trust::wire::LinkMsg::LinkAck { nonce: Some(wrong) },
+            &lptr_trust::wire::LinkMsg::LinkAck {
+                nonce: Some(lptr_trust::wire::LinkNonce::from_bytes(wrong)),
+            },
         )
         .await;
         // The dialer ends the flow. The stream stays open until then.
@@ -4390,4 +4412,309 @@ async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
         ts_b.lock().unwrap().is_empty(),
         "no grant may follow a failed record"
     );
+}
+
+// ---------------------------------------------------------------------------
+// A nonce of another length
+// ---------------------------------------------------------------------------
+
+/// The stream of a dialer that runs a grant offer by hand.
+type DialerStream = client::TlsStream<tokio::io::DuplexStream>;
+
+/// Write one short text string of CBOR.
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    assert!(text.len() < 24, "the helper writes a short text alone");
+    out.push(0x60 | text.len() as u8);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// Write one nonce in the wire form of the crate.
+///
+/// The form is a CBOR array of unsigned numbers, one per byte. The
+/// helper takes any length, so a case can send a wrong one.
+fn put_nonce(out: &mut Vec<u8>, bytes: &[u8]) {
+    assert!(bytes.len() < 24, "the helper writes a short array alone");
+    out.push(0x80 | bytes.len() as u8);
+    for byte in bytes {
+        if *byte < 24 {
+            out.push(*byte);
+        } else {
+            out.push(0x18);
+            out.push(*byte);
+        }
+    }
+}
+
+/// Build `verify_result { ok: true }` with a nonce of any length.
+fn raw_verify_result_with_nonce(nonce: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xA3];
+    put_text(&mut out, "type");
+    put_text(&mut out, "verify_result");
+    put_text(&mut out, "ok");
+    out.push(0xF5);
+    put_text(&mut out, "nonce");
+    put_nonce(&mut out, nonce);
+    out
+}
+
+/// Build `link_ack` with a nonce of any length.
+fn raw_link_ack_with_nonce(nonce: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xA2];
+    put_text(&mut out, "type");
+    put_text(&mut out, "link_ack");
+    put_text(&mut out, "nonce");
+    put_nonce(&mut out, nonce);
+    out
+}
+
+/// Open one grant offer at a dialer that runs by hand.
+///
+/// The dialer opens the link stream and names the grant kind. It then
+/// reads the messages of the peer until the verification starts. The
+/// return value holds the session of this end and the link stream.
+async fn open_the_offer_by_hand(
+    stream: &mut DialerStream,
+    outcome: &HandshakeOutcome,
+) -> (lptr_secure::session::Session, u32) {
+    let peer = outcome.peer_device_id().clone();
+    let mut session = lptr_secure::session::Session::new(peer, SessionMode::LinkOnly, true);
+    let stream_id = session
+        .mux_mut()
+        .open_stream()
+        .expect("the link stream must open");
+    let open_frame = session
+        .mux()
+        .build_open_stream(stream_id, "link")
+        .expect("the frame must build");
+    lptr_secure::session::write_frame(stream, &open_frame)
+        .await
+        .expect("the peer must read the open frame");
+    send_link_message(
+        stream,
+        &session,
+        stream_id,
+        &lptr_trust::wire::LinkMsg::link_info("Impostor", LinkKind::Grant),
+    )
+    .await;
+    // The peer answers with its own name. It then starts the
+    // verification, because the person there allowed the offer.
+    loop {
+        match read_link_message(stream, &mut session).await {
+            lptr_trust::wire::LinkMsg::VerifyStart {} => break,
+            lptr_trust::wire::LinkMsg::LinkInfo { .. } => continue,
+            other => panic!("the peer must start the verification: {other:?}"),
+        }
+    }
+    (session, stream_id)
+}
+
+/// Run one grant offer whose result carries a nonce of `length` bytes.
+///
+/// The dialer runs by hand, so it can send any value. The person at
+/// the peer allows the offer and reads the three symbols. The result
+/// of the dialer then admits the link and carries a wrong value.
+async fn offer_with_a_raw_result(
+    length: usize,
+) -> (
+    Result<wire::ResponderResult, lptr_trust::TrustError>,
+    Arc<Mutex<TrustStore>>,
+) {
+    let device_a = make_device();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_b, ts_b, _tmp_b) = make_manager(&id_b);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let dialer = tokio::spawn(async move {
+        let (session, stream_id) = open_the_offer_by_hand(&mut stream_a, &dial_outcome).await;
+        let body = raw_verify_result_with_nonce(&vec![0xAA; length]);
+        send_raw_message(&mut stream_a, &session, stream_id, &body).await;
+        // The peer ends the flow. The stream stays open until then.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    });
+
+    let end = wire::run_responder(
+        &mut stream_b,
+        listen_outcome,
+        "Device B",
+        &mgr_b,
+        async { ResponderDecision::Allow },
+        |_id, _cards, true_index| async move { Some(true_index) },
+        |_| {},
+    )
+    .await;
+    dialer.abort();
+    let _ = dialer.await;
+    (end, ts_b)
+}
+
+/// Run one grant offer whose acknowledgement holds `length` bytes.
+///
+/// The peer runs by hand. It reads the value of the dialer and cuts
+/// it, or adds one byte to it. A short answer therefore holds the
+/// first bytes of the value. A long answer holds every byte of the
+/// value and one more. Only the exact value may admit the grant.
+async fn offer_with_a_raw_acknowledgement(
+    length: usize,
+) -> (
+    Result<wire::InitiatorResult, lptr_trust::TrustError>,
+    Arc<Mutex<TrustStore>>,
+) {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (mgr_a, ts_a, _tmp_a) = make_manager(&id_a);
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let peer = tokio::spawn(async move {
+        let (mut session, stream_id) = start_the_offer(&mut stream_b, &listen_outcome).await;
+        let nonce = loop {
+            match read_link_message(&mut stream_b, &mut session).await {
+                lptr_trust::wire::LinkMsg::VerifyResult {
+                    ok: true,
+                    nonce: Some(nonce),
+                    ..
+                } => break nonce,
+                lptr_trust::wire::LinkMsg::LinkInfo { .. } => continue,
+                other => panic!("the dialer must admit the link: {other:?}"),
+            }
+        };
+        let mut answer = nonce.as_bytes().to_vec();
+        answer.resize(length, 0x00);
+        let body = raw_link_ack_with_nonce(&answer);
+        send_raw_message(&mut stream_b, &session, stream_id, &body).await;
+        // The dialer ends the flow. The stream stays open until then.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    });
+
+    let end = wire::run_initiator_with_pick(
+        &mut stream_a,
+        dial_outcome,
+        &id_b,
+        "Device A",
+        LinkKind::Grant,
+        &mgr_a,
+        tokio::sync::oneshot::channel::<()>().1,
+        |_| {},
+        |_, _| {},
+        |_id, _cards, true_index| async move { Some(true_index) },
+    )
+    .await;
+    peer.abort();
+    let _ = peer.await;
+    (end, ts_a)
+}
+
+/// Check the end of an offer whose result carried a wrong value.
+fn assert_no_marker_on_a_raw_result(
+    end: Result<wire::ResponderResult, lptr_trust::TrustError>,
+    store: &Arc<Mutex<TrustStore>>,
+) {
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("decode link message"),
+            "the end must name the failed decode: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = store.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the peer must write no marker on a value of another length"
+    );
+}
+
+/// Check the end of an offer whose acknowledgement held a wrong value.
+fn assert_no_grant_on_a_raw_acknowledgement(
+    end: Result<wire::InitiatorResult, lptr_trust::TrustError>,
+    store: &Arc<Mutex<TrustStore>>,
+) {
+    match end {
+        Err(lptr_trust::TrustError::Io { context, .. }) => assert!(
+            context.contains("unexpected message after the pick"),
+            "the end must name the message that no decode reads: {context}"
+        ),
+        other => panic!(
+            "the flow must end as a protocol violation: {:?}",
+            other.map(|result| result.linked)
+        ),
+    }
+    let ts = store.lock().unwrap();
+    assert!(
+        ts.is_empty(),
+        "the dialer must write no grant on a value of another length"
+    );
+}
+
+/// A result with fifteen bytes gives no marker.
+///
+/// The dialer runs by hand and sends a value of fifteen bytes. The
+/// wire form of the value holds sixteen bytes. The decode of the peer
+/// therefore refuses the message. The flow ends as a protocol
+/// violation, and the store of the peer stays empty.
+///
+/// Falsification: pad a short value to the full length in
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs`. The error
+/// assertion then goes RED.
+#[tokio::test]
+async fn a_result_with_a_short_nonce_gives_no_marker() {
+    let (end, store) = offer_with_a_raw_result(15).await;
+    assert_no_marker_on_a_raw_result(end, &store);
+}
+
+/// A result with seventeen bytes gives no marker.
+///
+/// The dialer runs by hand and sends a value of seventeen bytes. A
+/// decode that reads the first sixteen bytes would admit the value.
+/// The decode of the peer counts the bytes, so it refuses the message.
+/// The flow ends as a protocol violation, and the store of the peer
+/// stays empty.
+///
+/// Falsification: drop the bound on the element count in
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs` and cut a long value
+/// to the full length. The store assertion then goes RED.
+#[tokio::test]
+async fn a_result_with_a_long_nonce_gives_no_marker() {
+    let (end, store) = offer_with_a_raw_result(17).await;
+    assert_no_marker_on_a_raw_result(end, &store);
+}
+
+/// An acknowledgement with fifteen bytes gives no grant.
+///
+/// The peer reads the value of the dialer and cuts the last byte. The
+/// answer therefore holds the first fifteen bytes of that value. The
+/// decode of the dialer refuses it, and the dialer writes no grant.
+///
+/// Falsification: pad a short value to the full length in
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs`. The error
+/// assertion then goes RED.
+#[tokio::test]
+async fn an_acknowledgement_with_a_short_nonce_gives_no_grant() {
+    let (end, store) = offer_with_a_raw_acknowledgement(15).await;
+    assert_no_grant_on_a_raw_acknowledgement(end, &store);
+}
+
+/// An acknowledgement with seventeen bytes gives no grant.
+///
+/// The peer reads the value of the dialer and adds one byte to it. A
+/// decode that reads the first sixteen bytes would match that answer
+/// with the value of the dialer. The decode of the dialer counts the
+/// bytes, so it refuses the message and writes no grant.
+///
+/// Falsification: drop the bound on the element count in
+/// `LinkNonceVisitor` of `lptr-trust/src/wire.rs` and cut a long value
+/// to the full length. The dialer then writes the grant and the store
+/// assertion goes RED.
+#[tokio::test]
+async fn an_acknowledgement_with_a_long_nonce_gives_no_grant() {
+    let (end, store) = offer_with_a_raw_acknowledgement(17).await;
+    assert_no_grant_on_a_raw_acknowledgement(end, &store);
 }
