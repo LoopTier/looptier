@@ -7,8 +7,9 @@
 //!
 //! The provider owns the process from the spawn to the exit status. It
 //! ends the process group on every path: the stop of the Controller,
-//! the close of the stream, the end of the Session, and the ask of the
-//! Service. No path leaves a process or a registry entry.
+//! the close of the stream, the end of the Session, the ask of the
+//! Service, and the exit of the shell while its group has a member. No
+//! path leaves a process or a registry entry.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,8 +22,7 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_GRACE, group_lives, login_shell, read_pipe, reap_leader, service_uid, signal_group,
-    wait_leader_end,
+    END_GRACE, login_shell, read_pipe, reap_leader, service_uid, signal_group, wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
@@ -34,13 +34,6 @@ pub const CODE_SPAWN_FAILED: &str = "spawn_failed";
 /// The credit window bounds the bytes of the readers. This depth bounds
 /// the blocks that stand between a reader and the stream.
 const OUTPUT_DEPTH: usize = 2;
-
-/// How often the relay reads the state of its process group.
-///
-/// The relay waits for the group after the shell ended. The probe
-/// tells it that the last member left. The exit of the command then
-/// needs no wait for the second signal.
-const GROUP_PROBE: Duration = Duration::from_millis(20);
 
 /// How long the last message of an exec waits for the credit of the
 /// peer.
@@ -288,12 +281,12 @@ where
     // this deadline bounds the wait.
     let mut drain_at: Option<tokio::time::Instant> = None;
 
-    // The loop runs while one of three things is open. The first is
-    // the end of the shell. The second is the output of a command. The
-    // third is the end of the process group. The last one holds a group
-    // whose members outlive the shell. Every member then meets the
-    // second signal.
-    while !leader_gone || !blocks_done || kill_at.is_some() {
+    // The loop runs while the end of the shell or the output of the
+    // command is open. The output of the command is the output of its
+    // process group: a member that outlives the shell holds the two
+    // pipes. The end of the pipes therefore reports the end of the
+    // group, and the drain deadline bounds that wait.
+    while !leader_gone || !blocks_done {
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =
             kill_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
@@ -306,10 +299,12 @@ where
         tokio::select! {
             () = &mut leader, if !leader_gone => {
                 leader_gone = true;
-                // The shell ended. A member of its group can still run,
-                // and that member keeps the timer of the second signal.
-                if !group_lives(pgid) {
-                    kill_at = None;
+                if !blocks_done {
+                    // A process still holds the output of the command.
+                    // A command is its process group, so that process
+                    // meets the end sequence of the command.
+                    begin_end(pgid, &mut ending, &mut kill_at);
+                    drain_at = drain_at.or(kill_at);
                 }
             }
             () = &mut end_ask, if !ending => {
@@ -317,24 +312,18 @@ where
                 drain_at = kill_at;
             }
             () = tokio::time::sleep_until(drain_deadline), if drain_at.is_some() => {
-                // The pipes did not end inside the grace. A process
-                // that the group left behind holds them, and the
-                // command ends without its output.
+                // The pipes did not end inside the grace. A member of
+                // the group still holds them, so it meets the second
+                // signal here. The command then ends without the rest
+                // of its output.
+                second_signal(pgid, &mut kill_at);
                 blocks_done = true;
                 drain_at = None;
-            }
-            () = tokio::time::sleep(GROUP_PROBE), if kill_at.is_some() && leader_gone => {
-                // The shell ended and the timer of the second signal
-                // stands. The group has a member, or the wait is over.
-                if !group_lives(pgid) {
-                    kill_at = None;
-                }
             }
             () = tokio::time::sleep_until(kill_deadline), if kill_at.is_some() => {
                 // The group kept the first signal. The second one ends
                 // every process of it.
-                let _ = signal_group(pgid, libc::SIGKILL);
-                kill_at = None;
+                second_signal(pgid, &mut kill_at);
             }
             event = events.recv() => {
                 match inbound(stream, event, &credit).await {
@@ -428,10 +417,20 @@ where
     }
 }
 
+/// Send the second signal to the process group.
+///
+/// The call runs at the end of the grace. It sends nothing when no
+/// second signal is due.
+fn second_signal(pgid: i32, kill_at: &mut Option<tokio::time::Instant>) {
+    if kill_at.take().is_some() {
+        let _ = signal_group(pgid, libc::SIGKILL);
+    }
+}
+
 /// Ask the process group to end.
 ///
 /// The first signal asks. The caller sends the second signal after the
-/// grace, when the group still runs.
+/// grace, when the group still holds the output of the command.
 fn begin_end(pgid: i32, ending: &mut bool, kill_at: &mut Option<tokio::time::Instant>) {
     if *ending {
         return;

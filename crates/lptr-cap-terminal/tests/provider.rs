@@ -978,3 +978,45 @@ async fn the_shell_stays_a_process_until_the_last_signal() {
     );
     assert!(group_ended(pgid).await, "the command must end");
 }
+
+/// A member that outlives the shell meets the end of the command.
+///
+/// A command is its process group. The shell can start a member and
+/// exit. The relay then runs the end sequence on the group, and it
+/// reports the status of the shell. No member of the group outlives
+/// the command, and the entry of the registry leaves with it.
+///
+/// Falsification: drop the `begin_end` call of the shell branch in the
+/// relay of `src/provider.rs`. The member then holds the pipes of the
+/// command, the relay never ends, and the case goes RED at its bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_outlives_the_shell_meets_the_end() {
+    let fixture = Fixture::start();
+    // The shell starts one member and exits with the code 0.
+    fixture.start_command("sleep 30 & exit 0").await;
+    let pgid = fixture.wait_for_group().await;
+
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    let started = std::time::Instant::now();
+    fixture.finish().await;
+    let took = started.elapsed();
+
+    assert!(
+        took < END_GRACE + END_GRACE + Duration::from_secs(2),
+        "the command must end inside the grace and the bound of its last message: {took:?}"
+    );
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: Some(0),
+            signal: None,
+        }),
+        "the command carries the status of its shell"
+    );
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}

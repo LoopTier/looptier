@@ -593,6 +593,11 @@ pub fn signal_group(pgid: i32, signal: i32) -> io::Result<()> {
 ///
 /// The probe signal reaches no process. It reports the state of the
 /// group only.
+///
+/// A leader that ended and waits for its owner still holds its group.
+/// The answer is therefore true until the owner reads that end. A
+/// caller that must know about the other members of the group reads
+/// the pipes of the command instead.
 pub fn group_lives(pgid: i32) -> bool {
     signal_group(pgid, 0).is_ok()
 }
@@ -605,8 +610,8 @@ pub fn group_lives(pgid: i32) -> bool {
 /// no SIGKILL.
 ///
 /// The process group keeps its number while the caller holds the child.
-/// The leader of the group stays a process until the owner reaps it.
-/// The SIGKILL of this call therefore reaches no other group.
+/// The leader of the group stays a process until the owner reads its
+/// end. The SIGKILL of this call therefore reaches no other group.
 pub async fn end_group(pgid: i32, grace: Duration) {
     let _ = signal_group(pgid, libc::SIGTERM);
     tokio::time::sleep(grace).await;
