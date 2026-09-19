@@ -86,9 +86,12 @@ pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
             Some(room) => cut_to(command, room),
             None => command.clone(),
         };
-        println!(
+        // A row without room for the command ends at the state. The
+        // trim keeps the space of that gap out of the line.
+        let row = format!(
             "{id:<w_id$}  {kind:<w_kind$}  {controller:<w_controller$}  {started:<w_started$}  {state:<w_state$}  {command}"
         );
+        println!("{}", row.trim_end());
     }
 }
 

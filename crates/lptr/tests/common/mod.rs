@@ -3,6 +3,7 @@
 pub mod headscale;
 pub mod link;
 pub mod seeded;
+pub mod services;
 
 use assert_cmd::Command;
 use data_encoding::{BASE32_NOPAD, BASE64};

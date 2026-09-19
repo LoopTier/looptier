@@ -1,0 +1,423 @@
+//! Services inside the test process, for the command-line cases.
+//!
+//! One case starts one Target and one or more Controllers. Each
+//! service runs inside the test process and carries its own data
+//! directory. The Target listens on the loopback address, and every
+//! service binds its own IPC socket. The real `lptr` binary then talks
+//! to the service of one data directory.
+//!
+//! The trust store and the discovery cache of each service hold seeded
+//! values. No DNS-SD daemon takes part, so these cases run in the
+//! normal suite.
+
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lptr_daemon::{Daemon, TrustLinkGate, TrustPeerLookup, ipc_server};
+use lptr_identity::{DeviceId, SpkiDer};
+use lptr_secure::session::Session;
+use lptr_secure::{LinkGate, ServerConfigs, SessionMode, TrustLookup};
+use lptr_transport::DiscoveredPoint;
+use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
+use tokio::net::TcpListener;
+
+/// The bound on one command-line call of these cases.
+#[allow(dead_code)]
+pub const CLI_BOUND: Duration = Duration::from_secs(60);
+
+/// The bound on one wait of these cases.
+#[allow(dead_code)]
+pub const WAIT_BOUND: Duration = Duration::from_secs(30);
+
+/// One running service with its data directory.
+#[allow(dead_code)]
+pub struct Service {
+    /// The daemon state of the service.
+    daemon: Arc<Daemon>,
+    /// The loopback port of the channel listener, when it listens.
+    port: u16,
+    /// The accept task of the channel listener.
+    accept: Option<tokio::task::JoinHandle<()>>,
+    /// The accept task of the IPC socket.
+    ipc: Option<tokio::task::JoinHandle<()>>,
+    /// The data directory. The service ends when it drops.
+    dir: tempfile::TempDir,
+}
+
+#[allow(dead_code)]
+impl Service {
+    /// Start a service with a fresh identity in a fresh directory.
+    pub fn start() -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        ipc_server::ensure_dir_permissions(dir.path())
+            .expect("the data directory permissions must apply");
+        let daemon =
+            Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the service must start"));
+        Self {
+            daemon,
+            port: 0,
+            accept: None,
+            ipc: None,
+            dir,
+        }
+    }
+
+    /// The data directory of the service.
+    pub fn dir(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The daemon state of the service.
+    pub fn daemon(&self) -> &Arc<Daemon> {
+        &self.daemon
+    }
+
+    /// The Device of the service.
+    pub fn device_id(&self) -> DeviceId {
+        self.daemon.identity().device_id().clone()
+    }
+
+    /// The short Device ID of the service.
+    pub fn short_id(&self) -> String {
+        self.daemon.identity().device_id().short()
+    }
+
+    /// The public key of the service.
+    fn spki(&self) -> SpkiDer {
+        self.daemon.identity().public_key().clone()
+    }
+
+    /// The listener configurations of the service.
+    fn configs(&self) -> Arc<ServerConfigs> {
+        let gate: Arc<dyn LinkGate> =
+            Arc::new(TrustLinkGate::new(Arc::clone(self.daemon.link_manager())));
+        let trust: Arc<dyn TrustLookup> =
+            Arc::new(TrustPeerLookup::new(Arc::clone(self.daemon.trust_store())));
+        Arc::new(
+            ServerConfigs::new(self.daemon.identity().signer(), trust, gate)
+                .expect("the listener configurations must build"),
+        )
+    }
+
+    /// Start the channel listener of the Target.
+    pub async fn listen(&mut self) {
+        let listener = TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("the loopback listener must bind");
+        self.port = listener
+            .local_addr()
+            .expect("the listener must report its address")
+            .port();
+        let configs = self.configs();
+        self.daemon
+            .set_handshake_materials(self.port, Arc::clone(&configs));
+        let daemon = Arc::clone(&self.daemon);
+        self.accept = Some(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = stream.set_nodelay(true);
+                let configs = Arc::clone(&configs);
+                let daemon = Arc::clone(&daemon);
+                tokio::spawn(async move {
+                    let (stream, outcome) =
+                        match lptr_secure::accept(stream, configs.as_ref()).await {
+                            Ok(admitted) => admitted,
+                            Err(error) => {
+                                lptr_daemon::log_handshake_refusal(&error);
+                                return;
+                            }
+                        };
+                    if outcome.mode() != SessionMode::Linked {
+                        return;
+                    }
+                    let session =
+                        Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+                    let _ = daemon.admit_session(stream, outcome, session).await;
+                });
+            }
+        }));
+    }
+
+    /// Start the IPC socket of the service.
+    pub fn serve_ipc(&mut self) {
+        let listener = ipc_server::bind_ipc_socket(self.dir()).expect("the IPC socket must bind");
+        // SAFETY: `getuid` reads the real user of this process. It takes
+        // no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = ipc_server::IpcServer::new(Arc::clone(&self.daemon), uid);
+        self.ipc = Some(tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                server.handle_connection(stream).await;
+            }
+        }));
+    }
+
+    /// Write one record of a peer into the trust store.
+    ///
+    /// `grant` says that the peer controls this service. `link` says
+    /// that this service controls the peer. `name` is the display name
+    /// of the record.
+    pub fn seed_record(&self, peer: &Service, grant: bool, link: bool, name: &str) {
+        let record = PeerRecord {
+            device_id: peer.device_id(),
+            public_key_spki: peer.spki(),
+            display_name: name.to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: grant.then(|| ControlGrant {
+                controller_id: peer.device_id(),
+                granted_at: 1000,
+                capabilities: Vec::new(),
+            }),
+            control_link: link.then_some(ControlLink { since: 1000 }),
+        };
+        self.daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold")
+            .insert(record)
+            .expect("the record must be written");
+    }
+
+    /// Write the loopback address of a peer into the discovery cache.
+    pub fn seed_discovery(&self, peer: &Service) {
+        self.daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock must hold")
+            .insert(DiscoveredPoint {
+                device_id: peer.device_id(),
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port: peer.port,
+                target_capable: true,
+                seen_at: Instant::now(),
+            });
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        if let Some(task) = self.accept.take() {
+            task.abort();
+        }
+        if let Some(task) = self.ipc.take() {
+            task.abort();
+        }
+        ipc_server::remove_socket(self.dir.path());
+    }
+}
+
+/// One Target and the Controllers that control it.
+#[allow(dead_code)]
+pub struct Fixture {
+    /// The Point that runs the commands and holds the registry.
+    pub target: Service,
+    /// The Points that ask for the commands.
+    pub controllers: Vec<Service>,
+}
+
+#[allow(dead_code)]
+impl Fixture {
+    /// Start one Target and a number of Controllers.
+    ///
+    /// Every Controller controls the Target, and the Target holds the
+    /// grant of each Controller. The record of each Controller carries
+    /// its own display name.
+    pub async fn start(controllers: usize) -> Self {
+        let mut target = Service::start();
+        target.listen().await;
+        target.serve_ipc();
+        let mut points = Vec::with_capacity(controllers);
+        for index in 0..controllers {
+            let mut controller = Service::start();
+            controller.seed_record(&target, false, true, "target");
+            target.seed_record(&controller, true, false, &controller_name(index));
+            controller.seed_discovery(&target);
+            controller.serve_ipc();
+            points.push(controller);
+        }
+        Self {
+            target,
+            controllers: points,
+        }
+    }
+
+    /// The prefix of the Target for the command line.
+    pub fn target_prefix(&self) -> String {
+        self.target.device_id().full()[..12].to_string()
+    }
+
+    /// Build one `lptr` command against a data directory.
+    pub fn command(dir: &Path, locale: &str) -> std::process::Command {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        command
+            .env("LPTR_DATA_DIR", dir)
+            .env("LC_ALL", locale)
+            .env("LANG", locale)
+            .env_remove("COLUMNS")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        command
+    }
+
+    /// Start one command of a Controller on the Target.
+    ///
+    /// The command keeps running under the guard. The guard ends the
+    /// client, and the Target then ends the process group.
+    pub fn start_exec(&self, controller: usize, arguments: &[&str]) -> Guard {
+        let mut command = Self::command(self.controllers[controller].dir(), "C");
+        command
+            .arg("terminal")
+            .arg("exec")
+            .arg(self.target_prefix());
+        command.args(arguments);
+        Guard::new(command.spawn().expect("the lptr binary must start"))
+    }
+
+    /// Run one `lptr` command against the Target and collect the output.
+    pub async fn target_run(&self, arguments: &[&str]) -> Output {
+        self.target_run_in_locale("C", arguments).await
+    }
+
+    /// Run one `lptr` command against the Target under one locale.
+    pub async fn target_run_in_locale(&self, locale: &str, arguments: &[&str]) -> Output {
+        let mut command = Self::command(self.target.dir(), locale);
+        command.args(arguments);
+        wait_for_output(Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+        .await
+    }
+
+    /// Run one `lptr` command against one Controller.
+    pub async fn controller_run(&self, controller: usize, arguments: &[&str]) -> Output {
+        let mut command = Self::command(self.controllers[controller].dir(), "C");
+        command.args(arguments);
+        wait_for_output(Guard::new(
+            command.spawn().expect("the lptr binary must start"),
+        ))
+        .await
+    }
+
+    /// Wait until the registry of the Target holds a number of entries.
+    pub async fn wait_entries(&self, count: usize) {
+        let deadline = Instant::now() + WAIT_BOUND;
+        while self.target.daemon().processes().len() != count {
+            assert!(
+                Instant::now() < deadline,
+                "the registry must hold {count} entries, it holds {}",
+                self.target.daemon().processes().len()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+/// The display name of the record of one Controller.
+#[allow(dead_code)]
+pub fn controller_name(index: usize) -> String {
+    format!("controller-{index}")
+}
+
+/// The output of one finished command.
+#[allow(dead_code)]
+pub struct Output {
+    /// The exit code of the command line.
+    pub code: i32,
+    /// Every byte of the standard output.
+    pub stdout: Vec<u8>,
+    /// The error output as text.
+    pub stderr: String,
+}
+
+#[allow(dead_code)]
+impl Output {
+    /// The standard output as text.
+    pub fn stdout_text(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+
+    /// The lines of the standard output.
+    pub fn lines(&self) -> Vec<String> {
+        self.stdout_text()
+            .lines()
+            .map(|line| line.to_string())
+            .collect()
+    }
+}
+
+/// A command process that ends when the guard drops.
+#[allow(dead_code)]
+pub struct Guard(Option<std::process::Child>);
+
+#[allow(dead_code)]
+impl Guard {
+    /// Take a spawned command under the guard.
+    pub fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// End the command of this guard and read its exit code.
+    pub fn end(&mut self) -> Option<i32> {
+        let mut child = self.0.take()?;
+        let _ = child.kill();
+        child.wait().ok().and_then(|status| status.code())
+    }
+
+    /// Read the exit code of the command, when it ended.
+    ///
+    /// The call never blocks. A command that still runs answers
+    /// nothing.
+    pub fn try_code(&mut self) -> Option<i32> {
+        let child = self.0.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                self.0 = None;
+                Some(status.code().unwrap_or(-1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Collect the output of the finished command.
+    fn output(&mut self) -> std::process::Output {
+        self.0
+            .take()
+            .expect("the command must still stand under the guard")
+            .wait_with_output()
+            .expect("the output of the command must arrive")
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Wait for one command to end and take its output.
+#[allow(dead_code)]
+pub async fn wait_for_output(mut child: Guard) -> Output {
+    let collected = tokio::time::timeout(
+        CLI_BOUND,
+        tokio::task::spawn_blocking(move || child.output()),
+    )
+    .await
+    .expect("the command must end inside the bound")
+    .expect("the reader task must not panic");
+    Output {
+        code: collected.status.code().unwrap_or(-1),
+        stdout: collected.stdout,
+        stderr: String::from_utf8_lossy(&collected.stderr).into_owned(),
+    }
+}
