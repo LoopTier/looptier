@@ -6,7 +6,7 @@
 //! and the error output goes to the error output. Every line of the CLI
 //! itself comes from the message catalog and goes to the error output.
 
-use lptr::client::{self, ClientError};
+use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
 use lptr_ipc::*;
 use std::io::Write;
@@ -17,6 +17,12 @@ use std::path::Path;
 /// The Controller reports this number plus the signal number, the rule
 /// of a shell.
 pub const SIGNAL_EXIT_BASE: i32 = 128;
+
+/// The number of the interrupt signal.
+///
+/// The person ends a command with Ctrl-C. The Controller then reports
+/// the code of that signal, the rule of a shell.
+const INTERRUPT_SIGNAL: i32 = 2;
 
 /// Run one command on a Point and return the exit code of the CLI.
 ///
@@ -34,87 +40,35 @@ pub async fn run_exec(
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
-    let (mut reader, mut writer) = match client::open_connection(data_dir).await {
-        Ok(halves) => halves,
-        Err(error) => return report(cat, &error),
-    };
-    if let Err(error) = client::send_request(&mut writer, CMD_TERMINAL_EXEC, &params).await {
-        return report(cat, &error);
+    let end = client::call_stream(data_dir, CMD_TERMINAL_EXEC, &params, print_update, None).await;
+    match end {
+        Ok(StreamEnd::Final(Some(body))) => final_code(cat, &body),
+        Ok(StreamEnd::Final(None)) => report(
+            cat,
+            &ClientError::Protocol("a reply without a result".to_string()),
+        ),
+        // The person ended the command. The Controller prints no line
+        // of its own and reports the code of the interrupt.
+        Ok(StreamEnd::Stopped) => {
+            flush_output();
+            SIGNAL_EXIT_BASE.saturating_add(INTERRUPT_SIGNAL)
+        }
+        Err(error) => report(cat, &error),
     }
-    exchange(cat, &mut reader).await
 }
 
-/// Read the reply stream of one exec and print what it carries.
+/// Print one update of the reply stream.
 ///
-/// The first message of the Service carries the deadline of a simple
-/// command. After that message no deadline applies, because a silent
-/// command can run for any time.
-async fn exchange(cat: &Catalog, reader: &mut tokio::net::unix::OwnedReadHalf) -> i32 {
-    let mut started = false;
-    loop {
-        let message: Result<ServerMsg, CodecError> = if started {
-            read_msg(reader).await
-        } else {
-            let bound = tokio::time::Duration::from_secs(client::CLIENT_REPLY_TIMEOUT_SECS);
-            match tokio::time::timeout(bound, read_msg(reader)).await {
-                Ok(message) => message,
-                Err(_) => {
-                    return report(
-                        cat,
-                        &ClientError::NoReply(client::CLIENT_REPLY_TIMEOUT_SECS),
-                    );
-                }
-            }
-        };
-        let message = match message {
-            Ok(message) => message,
-            // The Service stopped in the middle of the stream. The
-            // code of a stopped Service covers this end.
-            Err(_) => {
-                eprintln!(
-                    "{}: {}",
-                    cat.error_prefix(),
-                    cat.error_service_stopped_mid_stream()
-                );
-                return EXIT_CODE_STOPPED;
-            }
-        };
-        match message {
-            ServerMsg::Update { body } => {
-                started = true;
-                match decode_body::<TerminalExecUpdate>(&body) {
-                    Ok(TerminalExecUpdate::Started { .. }) => {}
-                    Ok(TerminalExecUpdate::Output { fd, data }) => write_output(fd, &data),
-                    Err(error) => {
-                        return report(cat, &ClientError::Protocol(error.to_string()));
-                    }
-                }
-            }
-            ServerMsg::Final {
-                ok: true,
-                result: Some(body),
-                ..
-            } => return final_code(cat, &body),
-            ServerMsg::Final {
-                ok: true,
-                result: None,
-                ..
-            } => {
-                return report(
-                    cat,
-                    &ClientError::Protocol("a reply without a result".to_string()),
-                );
-            }
-            ServerMsg::Final {
-                error: Some(error), ..
-            } => return report(cat, &ClientError::IpcError(error)),
-            ServerMsg::Final { error: None, .. } => {
-                return report(
-                    cat,
-                    &ClientError::Protocol("an error reply without an error".to_string()),
-                );
-            }
+/// A started update carries the identifier of the process alone. An
+/// output update carries the bytes of one descriptor.
+fn print_update(body: &[u8]) -> Result<(), ClientError> {
+    match decode_body::<TerminalExecUpdate>(body) {
+        Ok(TerminalExecUpdate::Started { .. }) => Ok(()),
+        Ok(TerminalExecUpdate::Output { fd, data }) => {
+            write_output(fd, &data);
+            Ok(())
         }
+        Err(error) => Err(ClientError::Protocol(error.to_string())),
     }
 }
 
@@ -162,8 +116,14 @@ fn flush_output() {
 }
 
 /// Print one failure of this command and return its exit code.
+///
+/// A Service that stops under the stream carries its own code. Every
+/// other failure of this command line carries the error code.
 fn report(cat: &Catalog, error: &ClientError) -> i32 {
     flush_output();
     eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(error));
-    EXIT_CODE_ERROR
+    match error {
+        ClientError::ServiceStopped => EXIT_CODE_STOPPED,
+        _ => EXIT_CODE_ERROR,
+    }
 }

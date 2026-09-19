@@ -146,6 +146,14 @@ pub enum ClientError {
     #[error("the service did not answer within {0} seconds. Restart it with: lptr service run")]
     NoReply(u64),
 
+    /// The service closed a reply stream before the final message.
+    ///
+    /// A long command reads a stream of updates. The service can stop
+    /// under that stream. The client then reports the stopped service
+    /// and exits with [`lptr_ipc::EXIT_CODE_STOPPED`].
+    #[error("the service stopped. Start one with: lptr service run")]
+    ServiceStopped,
+
     /// The service returned a protocol or codec error.
     #[error("protocol error: {0}")]
     Protocol(String),
@@ -258,6 +266,131 @@ async fn exchange(
                 ));
             }
         }
+    }
+}
+
+/// How one reply stream ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// The service sent its final message.
+    ///
+    /// The value holds the result body of that message.
+    Final(Option<Vec<u8>>),
+    /// The caller asked for the end of the command.
+    ///
+    /// The client sent the stop input and returned at once. It read no
+    /// answer after that input.
+    Stopped,
+}
+
+/// Send a command and read its stream of updates and its final.
+///
+/// A long command answers with zero or more updates and one final
+/// message. `on_update` reads the body of each update. The call
+/// returns the result body of the final message.
+///
+/// The deadline of a simple call covers the first server message
+/// alone. That message reports the start of the command, or it
+/// refuses it. After it no deadline applies, because a silent command
+/// can run for any time.
+///
+/// The service can stop under the stream. The connection then closes
+/// with no final message, and the call returns
+/// [`ClientError::ServiceStopped`].
+///
+/// `stop` carries the ask of the person to end the command. The call
+/// then sends the stop input and returns [`StreamEnd::Stopped`] at
+/// once.
+pub async fn call_stream<F>(
+    data_dir: &Path,
+    cmd: &str,
+    params: &[u8],
+    mut on_update: F,
+    mut stop: Option<tokio::sync::oneshot::Receiver<()>>,
+) -> Result<StreamEnd, ClientError>
+where
+    F: FnMut(&[u8]) -> Result<(), ClientError>,
+{
+    let stream = connect(data_dir).await?;
+    let (mut reader, mut writer) = stream.into_split();
+    send_request(&mut writer, cmd, params).await?;
+
+    let mut first = true;
+    loop {
+        let message = match stop.as_mut() {
+            Some(asked) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut *asked => {
+                        send_stop_input(&mut writer).await?;
+                        return Ok(StreamEnd::Stopped);
+                    }
+                    message = read_reply(&mut reader, first) => message?,
+                }
+            }
+            None => read_reply(&mut reader, first).await?,
+        };
+        first = false;
+        match message {
+            ServerMsg::Update { body } => on_update(&body)?,
+            ServerMsg::Final {
+                ok: true, result, ..
+            } => return Ok(StreamEnd::Final(result)),
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => return Err(ClientError::IpcError(error)),
+            ServerMsg::Final { error: None, .. } => {
+                return Err(ClientError::Protocol(
+                    "error final without error body".to_string(),
+                ));
+            }
+        }
+    }
+}
+
+/// Ask the service to end the command of this stream.
+async fn send_stop_input(writer: &mut tokio::net::unix::OwnedWriteHalf) -> Result<(), ClientError> {
+    let body =
+        encode_body(&StopInput { stop: true }).map_err(|e| ClientError::Protocol(e.to_string()))?;
+    send_input(writer, body).await
+}
+
+/// Read one message of a reply stream.
+///
+/// The first message carries the deadline of a simple call. Every
+/// later message carries none.
+async fn read_reply(
+    reader: &mut tokio::net::unix::OwnedReadHalf,
+    first: bool,
+) -> Result<ServerMsg, ClientError> {
+    if !first {
+        return read_msg(reader).await.map_err(stream_read_error);
+    }
+    let bound = Duration::from_secs(CLIENT_REPLY_TIMEOUT_SECS);
+    match tokio::time::timeout(bound, read_msg(reader)).await {
+        Ok(result) => result.map_err(stream_read_error),
+        Err(_) => Err(ClientError::NoReply(CLIENT_REPLY_TIMEOUT_SECS)),
+    }
+}
+
+/// Map one failed read of a reply stream to a client error.
+///
+/// A connection that ends carries the stopped service. Every other
+/// failure keeps the protocol error.
+fn stream_read_error(error: CodecError) -> ClientError {
+    match error {
+        CodecError::ConnectionClosed => ClientError::ServiceStopped,
+        CodecError::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+            ) =>
+        {
+            ClientError::ServiceStopped
+        }
+        other => ClientError::Protocol(other.to_string()),
     }
 }
 
@@ -463,6 +596,120 @@ async fn read_bounded(
 mod tests {
     use super::*;
     use crate::i18n::Catalog;
+    use tokio::net::UnixListener;
+
+    /// One service that answers a reply stream on the client socket.
+    ///
+    /// The call binds the socket of the data directory and waits for
+    /// one client. It sends one update, runs `after`, and returns.
+    fn serve_stream<F, T>(dir: &Path, after: F) -> tokio::task::JoinHandle<()>
+    where
+        F: FnOnce(tokio::net::UnixStream) -> T + Send + 'static,
+        T: std::future::Future<Output = ()> + Send,
+    {
+        let listener = UnixListener::bind(dir.join("lptr.sock")).expect("the socket must bind");
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("the client must connect");
+            let request: ClientMsg = read_msg(&mut stream).await.expect("the request must read");
+            assert!(
+                matches!(request, ClientMsg::Request { .. }),
+                "the client must send a request first"
+            );
+            let body = encode_body(&"started").expect("the update must encode");
+            write_msg(&mut stream, &ServerMsg::Update { body })
+                .await
+                .expect("the update must go out");
+            after(stream).await;
+        })
+    }
+
+    /// A stream that ends with no final reports the stopped service.
+    ///
+    /// The service sends one update and closes the connection. The
+    /// client reads the update, meets the end, and names the stopped
+    /// service. That error carries the exit code of a stopped service.
+    ///
+    /// Falsification: map the end of the connection to
+    /// `ClientError::LostConnection` in `stream_read_error`. The error
+    /// assertion then goes RED.
+    #[tokio::test]
+    async fn stream_reply_without_a_final_reports_the_stopped_service() {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let service = serve_stream(dir.path(), |stream| async move {
+            drop(stream);
+        });
+
+        let mut updates = 0usize;
+        let end = call_stream(
+            dir.path(),
+            "terminal_exec",
+            &[],
+            |_| {
+                updates += 1;
+                Ok(())
+            },
+            None,
+        )
+        .await;
+
+        assert_eq!(updates, 1, "the client reads the update of the service");
+        assert!(
+            matches!(end, Err(ClientError::ServiceStopped)),
+            "the end of the connection names the stopped service: {end:?}"
+        );
+        assert_eq!(
+            lptr_ipc::EXIT_CODE_STOPPED,
+            3,
+            "a stopped service exits with code 3"
+        );
+        service.await.expect("the service task must finish");
+    }
+
+    /// The ask of the person sends the stop input and returns.
+    ///
+    /// The service sends one update and then stays silent. The caller
+    /// asks for the end. The client sends the stop input and returns
+    /// at once, with no answer of the service.
+    ///
+    /// Falsification: drop the `send_stop_input` call of `call_stream`.
+    /// The read of the input then goes RED.
+    #[tokio::test]
+    async fn stream_reply_sends_the_stop_input_of_the_caller() {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let service = serve_stream(dir.path(), |mut stream| async move {
+            let input: ClientMsg = read_msg(&mut stream).await.expect("the input must read");
+            let ClientMsg::Input { body } = input else {
+                panic!("the client must send an input message");
+            };
+            let stop: StopInput = decode_body(&body).expect("the input must decode");
+            let _ = seen_tx.send(stop.stop);
+            // The service holds the connection open. The client must
+            // return without an answer.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        let asked = tokio::spawn(async move {
+            // The first update reaches the caller before the ask.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = stop_tx.send(());
+        });
+        let end = call_stream(dir.path(), "terminal_exec", &[], |_| Ok(()), Some(stop_rx)).await;
+
+        assert_eq!(
+            end.expect("the call must end"),
+            StreamEnd::Stopped,
+            "the ask of the person ends the call"
+        );
+        let stop = tokio::time::timeout(Duration::from_secs(5), seen_rx)
+            .await
+            .expect("the input must reach the service")
+            .expect("the service must report the input");
+        assert!(stop, "the input asks the service to end the command");
+        asked.await.expect("the ask task must finish");
+        service.abort();
+    }
 
     /// The two refusal codes reach their catalog lines.
     ///

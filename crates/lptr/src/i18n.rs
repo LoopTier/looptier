@@ -237,6 +237,7 @@ impl Catalog {
             ClientError::NoReply(secs) => {
                 self.getn1("error-service-no-reply", "secs", *secs as i64)
             }
+            ClientError::ServiceStopped => self.get("error-service-stopped-mid-stream"),
             ClientError::Protocol(detail) => self.get1("error-protocol", "detail", detail),
             ClientError::IpcError(e) => self.render_ipc_error(e),
             ClientError::Io(e) => e.to_string(),
