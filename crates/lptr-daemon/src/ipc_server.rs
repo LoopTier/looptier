@@ -285,6 +285,20 @@ async fn handle_one_request(
 /// The bound covers a Target that stops under the request.
 const EXEC_ACK_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 
+/// How long the Service waits for the reason of an ended Session.
+///
+/// The task of a Session releases its streams before it records the
+/// reason of its end. A command that loses its stream therefore reads
+/// the Session again inside this bound.
+const EXEC_END_REASON_BOUND: tokio::time::Duration = tokio::time::Duration::from_millis(500);
+
+/// How long one read of the reason of a Session waits.
+///
+/// A Session that ended answers from its own record, without its task.
+/// A Session that still runs answers its probe on the wire. This bound
+/// keeps one read short, so the lookup can read again.
+const EXEC_END_REASON_STEP: tokio::time::Duration = tokio::time::Duration::from_millis(25);
+
 /// How long a command waits for the Session of another command.
 ///
 /// The dial of the first command runs the handshake and the admission.
@@ -375,21 +389,64 @@ async fn stream_error_msg(
     }
 }
 
+/// What one Session reports about its own end.
+enum SessionReason {
+    /// The Session ended with this failure.
+    Failure(crate::ProbeFailure),
+    /// The Session still answers its probe.
+    Alive,
+    /// The Session carries no answer yet.
+    Unknown,
+}
+
+/// Read the reason of the end of one Session.
+///
+/// The call waits [`EXEC_END_REASON_STEP`] for the answer, and no
+/// longer. A Session that ended answers from its own record.
+async fn session_reason(session: &crate::session_lifecycle::SessionRequest) -> SessionReason {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if session
+        .try_send(SessionCmd::PingProbe { reply: reply_tx })
+        .is_err()
+    {
+        return SessionReason::Unknown;
+    }
+    match tokio::time::timeout(EXEC_END_REASON_STEP, reply_rx).await {
+        Ok(Ok(Err(failure))) => SessionReason::Failure(failure),
+        Ok(Ok(Ok(_))) => SessionReason::Alive,
+        // The task of the Session dropped the answer, or it did not
+        // answer inside the bound.
+        _ => SessionReason::Unknown,
+    }
+}
+
 /// The error of a Session that ended before the command started.
 ///
 /// The Session holds the reason of its end. A peer that refused this
 /// Point after the handshake carries the line of the ping command. A
 /// Session that ended for another reason carries the lost connection.
+///
+/// The task of the Session records that reason after it releases the
+/// streams of the Session. The call therefore reads the Session again
+/// inside [`EXEC_END_REASON_BOUND`]. It never waits longer than that
+/// bound.
 async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> ServerMsg {
-    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-    if session
-        .try_send(SessionCmd::PingProbe { reply: reply_tx })
-        .is_ok()
-        && let Ok(Err(failure)) = reply_rx.await
-    {
-        return router::probe_failure_to_msg(failure);
+    let deadline = tokio::time::Instant::now() + EXEC_END_REASON_BOUND;
+    loop {
+        match session_reason(session).await {
+            SessionReason::Failure(failure) => return router::probe_failure_to_msg(failure),
+            // A Session that answers carries no reason of an end.
+            SessionReason::Alive => return exec_session_lost(),
+            SessionReason::Unknown => {}
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return exec_session_lost();
+        }
+        // A Session that took the probe and answered nothing gets the
+        // time of this step. The loop therefore never runs without a
+        // wait.
+        tokio::time::sleep(EXEC_END_REASON_STEP).await;
     }
-    exec_session_lost()
 }
 
 /// Handle the `terminal_exec` command with its streaming reply.
@@ -3171,6 +3228,73 @@ mod tests {
             resolve_overlay_device(&daemon, "profile-b", ADDRESS),
             Some(second),
             "the lookup of the second profile answers its own Point"
+        );
+    }
+
+    /// A Session that carries a refusal keeps the line of that refusal.
+    ///
+    /// The task of a Session releases the streams of a command before
+    /// it records the reason of its end. A command that loses its
+    /// stream in that moment must still read the refusal of the peer,
+    /// not the line of a lost connection.
+    ///
+    /// Falsification: read the Session once in `session_end_msg`
+    /// (`crates/lptr-daemon/src/ipc_server.rs`), without the bound of
+    /// the retry. The answer then carries the lost connection and the
+    /// case goes RED.
+    #[tokio::test]
+    async fn a_late_refusal_of_the_session_keeps_its_line() {
+        let tmp = tempfile::TempDir::new().expect("the directory must exist");
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("the daemon must start");
+        let peer = lptr_identity::DeviceId::from_spki(&[0x44; 32]);
+        // The table row and the channel stand for a Session that the
+        // command opened its stream on.
+        let (sender, _receiver) = tokio::sync::mpsc::channel::<SessionCmd>(4);
+        {
+            let mut table = daemon.sessions().lock().expect("the table must lock");
+            table.insert(lptr_secure::session::Session::new(
+                peer.clone(),
+                lptr_secure::SessionMode::Linked,
+                true,
+            ));
+        }
+        daemon
+            .session_channels()
+            .lock()
+            .expect("the channel table must lock")
+            .insert(peer.clone(), sender);
+        let session = daemon
+            .session_request(&peer)
+            .expect("the lookup must answer")
+            .expect("the Session must stand");
+
+        // The task of the Session records the refusal of the peer
+        // after the command lost its stream.
+        let late = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+            late.retire_for_test(Some(crate::ProbeFailure::PeerRejected));
+        });
+
+        let msg = tokio::time::timeout(
+            tokio::time::Duration::from_secs(5),
+            session_end_msg(&session),
+        )
+        .await
+        .expect("the lookup must answer inside its bound");
+        let key = match &msg {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => error.key.clone(),
+            other => panic!("the lookup must answer with an error: {other:?}"),
+        };
+        assert_ne!(
+            key, "error-session-lost",
+            "a refused Point must not read the lost connection"
+        );
+        assert_eq!(
+            key, "error-peer-rejected",
+            "the line is the handshake refusal of the ping command"
         );
     }
 
