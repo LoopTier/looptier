@@ -238,8 +238,8 @@ async fn stdin_is_closed() {
 /// Every command leads a new process group.
 ///
 /// The children of the shell join that group. The group is not the
-/// group of the Service, so the end of one command reaches no other
-/// process of the Service.
+/// group of the Service. The end of one command therefore reaches no
+/// other process.
 ///
 /// Falsification: drop the `process_group(0)` call in `spawn`
 /// (`src/spawn.rs`). The child then joins the group of the test

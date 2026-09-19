@@ -193,8 +193,8 @@ where
 
 /// Relay the output of one command until it ends.
 ///
-/// The call ends the process group on every ask: the stop message of
-/// the Controller, the close of the stream, and the ask of the Service.
+/// The call ends the process group on every ask. The asks are the stop
+/// message, the close of the stream, and the ask of the Service.
 /// It waits for the exit status in every case, so no child stays a
 /// zombie.
 async fn relay<S, P>(stream: &mut S, registry: &P, id: &str, spawned: Spawned) -> ExecEnd

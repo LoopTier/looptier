@@ -112,7 +112,7 @@ fn passwd_entry(uid: u32) -> Option<LoginShell> {
         let mut found: *mut libc::passwd = std::ptr::null_mut();
         // SAFETY: `entry` and `found` are live local values. The buffer
         // is live and holds `size` writable bytes. The call writes the
-        // strings of the entry into that buffer and sets `found` to
+        // strings of the entry into that buffer. It sets `found` to
         // `&mut entry` when it finds the user.
         let code = unsafe {
             libc::getpwuid_r(
@@ -416,12 +416,12 @@ pub fn group_lives(pgid: i32) -> bool {
 ///
 /// The call sends SIGTERM, waits the grace, and then sends SIGKILL to
 /// the group that still lives. The caller drops this future as soon as
-/// its child ends, so a group that ends inside the grace reads no
-/// SIGKILL.
+/// its child ends. A group that ends inside the grace therefore reads
+/// no SIGKILL.
 ///
 /// The process group keeps its number while the caller holds the child.
-/// The leader of the group stays a process until the owner reaps it, so
-/// the SIGKILL of this call never reaches another group.
+/// The leader of the group stays a process until the owner reaps it.
+/// The SIGKILL of this call therefore reaches no other group.
 pub async fn end_group(pgid: i32, grace: Duration) {
     let _ = signal_group(pgid, libc::SIGTERM);
     tokio::time::sleep(grace).await;
@@ -502,8 +502,8 @@ impl ExecEnd {
 ///
 /// The pipe readers take from this window before they read. The window
 /// grows again when the peer gives credit back. A window at zero stops
-/// every reader, so the process blocks on its pipe and the Target holds
-/// no more than one window of output.
+/// every reader. The process then blocks on its pipe, and the Target
+/// holds one window of output.
 #[derive(Debug)]
 pub struct CreditWindow {
     /// The bytes that the readers may still take.

@@ -1141,8 +1141,8 @@ mod tests {
     /// credit again.
     ///
     /// One frame takes at least the frame charge. A small frame
-    /// therefore pays more than its bytes, and the window bounds the
-    /// number of frames as well as the bytes.
+    /// therefore pays more than its bytes. The window bounds the frames
+    /// and the bytes.
     ///
     /// Falsification: let `credit_for` answer the send credit for both
     /// directions. The receive assertions then go RED. Let

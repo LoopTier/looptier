@@ -1216,7 +1216,7 @@ pub const STREAM_CONTROL_DEPTH: usize = 8;
 ///
 /// The credit bounds the bytes of the peer, and the frame charge bounds
 /// the frames of one window. This depth holds a full window of the
-/// smallest frames, so a peer that keeps its credit never fills the
+/// smallest frames. A peer that keeps its credit never fills the
 /// channel. A peer over its credit closes its own session.
 pub const STREAM_INBOUND_DEPTH: usize = lptr_secure::MAX_FRAMES_IN_WINDOW;
 
@@ -1488,7 +1488,7 @@ impl Daemon {
         let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
 
         // The Service serves the terminal capability from its start.
-        // The registry of the providers holds it, so the stream gate
+        // The registry of the providers holds it. The stream gate then
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
         let terminal = Arc::new(TerminalService::new(Arc::clone(&processes)));
@@ -3301,8 +3301,8 @@ enum StreamWork {
 ///
 /// The call reads the control channel of every stream on every turn.
 /// The credit report and the close therefore never wait behind a body.
-/// It reads the body channel of a stream that carries no waiting body,
-/// so a stream without credit holds its own bodies only.
+/// It reads the body channel of a stream that carries no waiting body.
+/// A stream without credit holds its own bodies only.
 /// The cursor moves after each message. The next call therefore starts
 /// at the next stream, and one busy stream starves no other stream.
 async fn next_stream_message(open: &mut OpenStreams, cursor: &mut usize) -> (u32, StreamWork) {
@@ -3610,8 +3610,8 @@ where
 /// Build the slot of one stream and return its handle.
 ///
 /// The session task owns the slot. The owner of the handle sends its
-/// bodies and its control messages through the two channels, and it
-/// reads the inbound events of the stream.
+/// bodies and its control messages through the two channels. It reads
+/// the inbound events of the stream.
 fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
     let (data_tx, data_rx) = tokio::sync::mpsc::channel(STREAM_OUTBOUND_DEPTH);
     let (control_tx, control_rx) = tokio::sync::mpsc::channel(STREAM_CONTROL_DEPTH);
@@ -3637,8 +3637,7 @@ fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
 /// Send what the credit allows, then close one handed-out stream.
 ///
 /// The owner asked for the close, or it dropped its handle. The call
-/// sends the waiting body and the bodies that still stand in the
-/// channel, while the credit of the peer holds them. The first body
+/// sends the waiting body and the bodies of the channel. The first body
 /// that the credit refuses ends the flush, and the stream closes.
 ///
 /// A peer that withholds credit therefore loses the rest of the flow,
@@ -5143,9 +5142,8 @@ mod tests {
     ///
     /// A peer without a grant gets `NoGrant`, even for the capability
     /// that this Service serves. A peer with a grant passes the check
-    /// for the terminal capability, and it meets the provider refusal
-    /// for a capability that no provider serves. The error names that
-    /// capability.
+    /// for the terminal capability. It meets the provider refusal for
+    /// every other capability, and the error names that capability.
     ///
     /// Falsification: read the provider before the grant in `authorize`.
     /// The first assertion then reads a passed check and goes RED.

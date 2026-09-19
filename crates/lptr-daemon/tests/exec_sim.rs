@@ -51,9 +51,9 @@ impl Write for LogSink {
 
 /// One command carries both outputs and its exit code.
 ///
-/// The Controller reads the identifier of the process, the bytes of
-/// each descriptor in its own order, and the exit code of the command.
-/// The registry of the Target holds no entry after the exit.
+/// The Controller reads the identifier of the process. It reads the
+/// bytes of each descriptor in order. It reads the exit code of the
+/// command. The registry of the Target holds no entry after the exit.
 ///
 /// Falsification: drop the standard error reader of `relay`
 /// (`lptr-cap-terminal/src/provider.rs`). The error output then stays
@@ -434,7 +434,7 @@ async fn no_grant_refused_within_five_seconds_no_entry() {
 
 /// A command that writes to the error output alone still ends.
 ///
-/// The case covers the descriptor of the error output on its own, so a
+/// The case covers the descriptor of the error output on its own. A
 /// reader that ends early cannot hide the exit status.
 ///
 /// Falsification: let `relay` (`lptr-cap-terminal/src/provider.rs`)

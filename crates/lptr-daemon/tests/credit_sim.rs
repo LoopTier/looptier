@@ -604,9 +604,8 @@ fn link_stream_has_no_credit() {
 /// Fill the send window of one handle and leave one body waiting.
 ///
 /// The writer runs on its own task, because the session writes into a
-/// buffer of a fixed size. The call reads every frame of the window and
-/// returns the handle with one body still waiting for the credit of the
-/// peer.
+/// buffer of a fixed size. The call reads every frame of the window. It
+/// returns the handle with one body that waits for the credit.
 async fn stall_the_send_window(fixture: &mut Fixture, handle: StreamHandle) -> StreamHandle {
     let block = MAX_FRAME_PAYLOAD;
     let frames = INITIAL_STREAM_CREDIT as usize / block;
@@ -772,7 +771,7 @@ async fn many_small_frames_keep_the_session() {
 
     // The peer sends the smallest frames until its own credit refuses
     // one. The bound of the loop is one frame over the queue of the
-    // owner, so a peer without the charge overruns that queue.
+    // owner. A peer without the charge therefore overruns that queue.
     let mut sent = 0usize;
     while sent <= STREAM_INBOUND_DEPTH {
         if !fixture.try_send_data(stream_id, b"x").await {

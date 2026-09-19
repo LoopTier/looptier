@@ -642,8 +642,8 @@ fn cmd_ipc_with_params(
 
 /// Run one command on a Point and return the exit code of the CLI.
 ///
-/// The exit code is the code of the command, 128 plus the number of the
-/// signal that ended it, or the code of a failure of this command line.
+/// The exit code is the code of the command. A signal gives 128 plus
+/// its number. A failure of this command line gives its own code.
 fn cmd_terminal_exec(
     cat: &Catalog,
     data_dir: &Path,

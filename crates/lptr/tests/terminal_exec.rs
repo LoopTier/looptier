@@ -543,9 +543,9 @@ async fn lan_binary_output_unchanged() {
 
 /// The first byte of a command arrives at once.
 ///
-/// The case reads the entry of the process registry of the Target, and
-/// then the first byte of the command line. The time between the two
-/// covers the spawn, the pipe, the wire, and the local socket.
+/// The case reads the entry of the process registry of the Target. It
+/// then reads the first byte of the command line. The time between the
+/// two covers the spawn, the pipe, the wire, and the local socket.
 ///
 /// Falsification: hold every block until the exit in `relay`
 /// (`lptr-cap-terminal/src/provider.rs`). The first byte then arrives

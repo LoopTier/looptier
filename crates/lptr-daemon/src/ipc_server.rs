@@ -297,9 +297,9 @@ enum ExecClient {
 
 /// Read the input messages of one exec client.
 ///
-/// The task owns the read half of the connection, so no message of the
-/// client is lost between two turns of the relay. It ends at the first
-/// stop, at the end of the connection, and at a message that does not
+/// The task owns the read half of the connection. No message of the
+/// client is lost between two turns. The task ends at the first stop,
+/// at the end of the connection, and at a message that does not
 /// decode.
 async fn read_exec_client(
     mut reader: tokio::net::unix::OwnedReadHalf,
@@ -353,8 +353,8 @@ fn exec_session_lost() -> ServerMsg {
 ///
 /// The flow resolves the Point, opens one terminal stream of its
 /// Session, and sends the command. It then carries every message of the
-/// Target to the client: one started update, one update per block of
-/// output, and one final with the exit status.
+/// Target to the client. The client reads one started update, one
+/// update per block of output, and one final.
 ///
 /// The client can send one stop input. The flow then asks the Target to
 /// end the command and closes the stream. The loss of the client does
@@ -453,8 +453,8 @@ async fn handle_terminal_exec_flow(
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
 
-    // The client sends its stop on its own task, so no message of it
-    // waits for a turn of the loop below.
+    // The client sends its stop on its own task. No message of it waits
+    // for a turn of the loop below.
     let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
     let client = tokio::spawn(read_exec_client(reader, actions_tx));
     let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
@@ -465,8 +465,8 @@ async fn handle_terminal_exec_flow(
 /// Wait for the Session that another command of this Point opens.
 ///
 /// One candidate of a peer runs its admission at a time. A second
-/// command of the same Point therefore waits here, and then it opens
-/// its own stream on that one Session.
+/// command of the same Point waits here. It then opens its own stream
+/// on that one Session.
 async fn wait_for_session(
     daemon: &Arc<Daemon>,
     peer: &lptr_identity::DeviceId,

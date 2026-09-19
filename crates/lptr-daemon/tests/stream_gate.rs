@@ -453,8 +453,8 @@ async fn terminal_stream_without_grant_gets_no_grant() {
 /// A granted Point passes the grant check of the gate.
 ///
 /// A capability without a provider answers the provider refusal. The
-/// terminal capability has its provider from the start of the Service,
-/// so its stream passes the gate and the Target keeps it open.
+/// terminal capability has its provider from the start of the Service.
+/// Its stream passes the gate, and the Target keeps it open.
 ///
 /// Falsification: refuse every stream with `no_grant`. The second
 /// answer then holds no admission and the test goes RED.
@@ -498,8 +498,8 @@ async fn granted_terminal_stream_passes_grant_check() {
 /// Every capability without a provider names that capability.
 ///
 /// The peer holds a grant. The Service serves the terminal capability
-/// alone, so every other purpose gets the provider refusal, and the
-/// line of the CLI names that capability.
+/// alone. Every other purpose gets the provider refusal. The line of
+/// the CLI names that capability.
 ///
 /// Falsification: answer every purpose with the terminal capability.
 /// The name of the refusal then stays `terminal` and the test goes RED.

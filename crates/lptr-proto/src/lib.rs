@@ -245,11 +245,11 @@ pub const INITIAL_STREAM_CREDIT: u32 = 1_048_576;
 /// The credit bounds the bytes of a stream. This charge also bounds the
 /// number of frames: one window holds at most
 /// `INITIAL_STREAM_CREDIT / MIN_DATA_CHARGE` frames. The receiver can
-/// therefore size its queue, and a peer that sends many small frames
-/// fills its window instead of that queue.
+/// therefore size its queue. A peer that sends many small frames fills
+/// its window, not that queue.
 ///
-/// The receiver gives the same charge back for each frame that it hands
-/// to its consumer, so the two ends hold the same number.
+/// The receiver gives the same charge back for each frame of its
+/// consumer. The two ends therefore hold the same number.
 pub const MIN_DATA_CHARGE: u32 = 1024;
 
 /// The largest number of DATA frames of one window.
