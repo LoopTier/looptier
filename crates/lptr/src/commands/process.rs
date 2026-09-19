@@ -29,8 +29,8 @@ const UNKNOWN_VALUE: &str = "-";
 ///
 /// The COMMAND column holds one line: a line break of the text becomes
 /// a space. On a terminal the column ends at the width that the other
-/// columns leave, and the cut mark is then the last character. On a
-/// pipe the full one-line text follows.
+/// columns leave. The cut mark is then the last character. On a pipe
+/// the full one-line text follows.
 pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
     if result.processes.is_empty() {
         println!("{}", cat.msg_no_processes());

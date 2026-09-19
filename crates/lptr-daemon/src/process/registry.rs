@@ -243,7 +243,7 @@ pub enum ProcessError {
 ///
 /// The rank rises with every registration. The list of the registry
 /// follows it, so the rows come in start order. The start time of the
-/// entry holds whole seconds only, and two processes of one second
+/// entry holds whole seconds only. Two processes of one second
 /// therefore keep their order here.
 #[derive(Debug, Clone)]
 struct Ranked {

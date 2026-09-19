@@ -27,8 +27,8 @@ fn catalog(language: &str) -> Catalog {
 /// The cells of one table row or of one table header.
 ///
 /// The table separates two columns with two spaces, and it pads every
-/// column but the last. A cell therefore ends at the first pair of
-/// spaces.
+/// column but the last. A cell therefore ends at the first group of
+/// two spaces.
 fn cells(line: &str) -> Vec<String> {
     line.trim_end_matches('\r')
         .split("  ")
@@ -220,15 +220,10 @@ async fn lan_two_controllers_two_rows() {
         "the rows come in start order"
     );
     assert_eq!(
-        row_time(&table[0][3]),
+        table[0][3],
         lptr_daemon::format_unix_time(entries[0].started_at),
         "the start time of the row is the start time of the entry"
     );
-}
-
-/// The start time text of one row, for a comparison.
-fn row_time(cell: &str) -> String {
-    cell.to_string()
 }
 
 /// A Target without a command prints the catalog message.
@@ -601,7 +596,7 @@ async fn lan_show_json_shape() {
 /// The entry stands from before the spawn until the exit status.
 ///
 /// The case polls the table while one command runs for two seconds.
-/// The row stands before the command wrote one byte, it stands until
+/// The row stands before the command wrote one byte. It stands until
 /// the exit, and it leaves inside one second after it.
 ///
 /// Falsification: register the entry after the spawn in
@@ -969,12 +964,15 @@ async fn lan_localized_lines() {
         missing.stderr
     );
 
-    // The empty table of the Controller carries the same locale.
+    // The empty table of the Target carries the Japanese message.
     let empty = fixture
-        .controller_run(0, &["process", "list"])
-        .await
-        .stdout_text();
-    assert!(!empty.is_empty(), "the empty table prints one line");
+        .target_run_in_locale("ja_JP.UTF-8", &["process", "list", "--type", "agent"])
+        .await;
+    assert_eq!(
+        empty.stdout_text().trim_end(),
+        japanese.msg_no_processes(),
+        "the empty message comes from the Japanese catalog"
+    );
 }
 
 // ---------------------------------------------------------------------------
