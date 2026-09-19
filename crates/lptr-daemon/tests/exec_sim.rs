@@ -926,3 +926,41 @@ async fn sigterm_ignored_gets_sigkill() {
     assert!(gone, "the second signal must end the member of the group");
     assert!(entry_gone, "the entry must leave the registry");
 }
+
+/// The last line of a command that traps the signal still arrives.
+///
+/// The command holds the signal, writes one line, and ends with zero.
+/// The Controller therefore reads that line and the exit code, not the
+/// exit alone.
+///
+/// Falsification: put the `!ending` guard back on the block arm of
+/// `relay` (`lptr-cap-terminal/src/provider.rs`). The relay then stops
+/// reading the pipes at the stop, the line never arrives, and the case
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn output_after_the_stop_reaches_the_controller() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(stream_id, "trap 'echo goodbye; exit 0' TERM; sleep 5")
+        .await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    // The command reaches its `sleep` before the stop.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    fixture.send(stream_id, &ExecMsg::Stop {}).await;
+
+    let result = fixture.read_exec(stream_id).await;
+    assert_eq!(
+        result.stdout, b"goodbye\n",
+        "the last line of the command must reach the Controller"
+    );
+    assert_eq!(result.code, Some(0), "the command ends with its own code");
+    assert_eq!(result.signal, None, "the command ends on its own");
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the entry must leave the registry"
+    );
+}

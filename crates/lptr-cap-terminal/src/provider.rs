@@ -263,15 +263,26 @@ where
     // polls it, so a stalled send never hides the stop of the
     // Controller or the end ask of the Service.
     let mut pending: Option<Vec<u8>> = None;
+    // Whether the stream of the Controller is gone. The relay then
+    // drops the output of the command instead of waiting for credit.
+    let mut stream_gone = false;
+    // When the relay stops waiting for the ends of the pipes.
+    //
+    // The end of a command can write a last line. The relay carries it
+    // out. A process that the group left behind can hold the pipes, so
+    // this deadline bounds the wait.
+    let mut drain_at: Option<tokio::time::Instant> = None;
 
     // The loop runs while one of three things is open: the exit status
     // of the shell, the output of a command that still runs, or the end
     // of the process group. The last one holds a group whose members
     // outlive the shell, so every member meets the second signal.
-    while status.is_none() || !(blocks_done || ending) || kill_at.is_some() {
+    while status.is_none() || !blocks_done || kill_at.is_some() {
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =
             kill_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
+        let drain_deadline =
+            drain_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
         // The select builds the send of the waiting body on every turn.
         // The call is cancel safe, so a turn that another arm wins
         // sends nothing and keeps the body here.
@@ -290,6 +301,14 @@ where
             }
             () = &mut end_ask, if !ending => {
                 begin_end(pgid, &mut ending, &mut kill_at);
+                drain_at = kill_at;
+            }
+            () = tokio::time::sleep_until(drain_deadline), if drain_at.is_some() => {
+                // The pipes did not end inside the grace. A process
+                // that the group left behind holds them, and the
+                // command ends without its output.
+                blocks_done = true;
+                drain_at = None;
             }
             () = tokio::time::sleep(GROUP_PROBE), if kill_at.is_some() && status.is_some() => {
                 // The shell ended and the timer of the second signal
@@ -307,33 +326,41 @@ where
             event = events.recv() => {
                 match inbound(stream, event, &credit).await {
                     Inbound::Continue => {}
-                    Inbound::End => begin_end(pgid, &mut ending, &mut kill_at),
+                    Inbound::End => {
+                        begin_end(pgid, &mut ending, &mut kill_at);
+                        drain_at = kill_at;
+                    }
                 }
             }
             sent = stream.send(waiting), if pending.is_some() => {
                 pending = None;
                 if sent.is_err() {
-                    // The Controller is gone. The process ends with it.
+                    // The Controller is gone. The process ends with it,
+                    // and the rest of its output goes nowhere.
+                    stream_gone = true;
                     begin_end(pgid, &mut ending, &mut kill_at);
+                    drain_at = kill_at;
                 }
             }
-            block = blocks_rx.recv(), if !blocks_done && !ending && pending.is_none() => {
+            block = blocks_rx.recv(), if !blocks_done && pending.is_none() => {
                 match block {
-                    Some(block) => {
+                    // A command that ends can write a last line. The
+                    // relay carries it out, inside the credit rule.
+                    Some(block) if !stream_gone => {
                         pending = encode(&ExecMsg::Output {
                             fd: block.fd,
                             data: block.data,
                         })
                         .ok();
                     }
-                    None => blocks_done = true,
+                    // The stream is gone, so the block goes nowhere.
+                    Some(_) => {}
+                    None => {
+                        blocks_done = true;
+                        drain_at = None;
+                    }
                 }
             }
-        }
-        if ending {
-            // The command ends. A body that still waits for credit
-            // holds the end no longer.
-            pending = None;
         }
     }
 
