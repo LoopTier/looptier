@@ -77,6 +77,14 @@ const FIRST_SERVICE_DESCRIPTOR: i32 = 3;
 /// The bound of the sweep when the system reports no other one.
 const DESCRIPTOR_SWEEP_LIMIT: i32 = 65_536;
 
+/// The largest descriptor sweep that a spawn runs.
+///
+/// The sweep marks one descriptor per call. A bound far above this
+/// number would hold the child of a command for seconds between the
+/// fork and the exec. A spawn that needs such a sweep fails instead,
+/// and the error names the bound and this limit.
+const MAX_SWEEP_BOUND: i32 = 1_048_576;
+
 /// The flag of `close_range` that marks a descriptor close-on-exec.
 ///
 /// The kernel header names the value. The crate holds its own copy, so
@@ -294,6 +302,19 @@ pub enum SpawnError {
     NoHandle {
         /// The part that the child did not carry.
         part: &'static str,
+    },
+
+    /// The descriptor bound of the Service is too large for a sweep.
+    ///
+    /// The kernel of this host holds no range operation, so each
+    /// child marks the descriptors of the Service one at a time. The
+    /// Service refuses a command instead of a sweep that stalls.
+    #[error("the open descriptor bound {bound} passes the sweep limit {limit}")]
+    DescriptorBound {
+        /// The bound of the open descriptors of this process.
+        bound: i32,
+        /// The largest sweep that a spawn runs.
+        limit: i32,
     },
 }
 
@@ -542,6 +563,62 @@ unsafe fn range_cloexec() -> Option<io::Result<()>> {
     None
 }
 
+/// Report whether this kernel holds the range operation.
+///
+/// The Service asks the kernel once and keeps the answer. The probe
+/// marks a range that holds no open descriptor, so it changes nothing
+/// of this process. A kernel without the call, and one without the
+/// flag, both answer false.
+#[cfg(target_os = "linux")]
+fn range_cloexec_works() -> bool {
+    static WORKS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WORKS.get_or_init(|| {
+        // SAFETY: the call takes three plain numbers and touches no
+        // memory of this process. The range holds the largest
+        // descriptor number alone, and no part of this process opens
+        // that number.
+        let answer = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                libc::c_uint::MAX,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        answer == 0
+    })
+}
+
+/// Report whether this kernel holds the range operation.
+///
+/// This system holds no such call, so every spawn sweeps.
+#[cfg(not(target_os = "linux"))]
+fn range_cloexec_works() -> bool {
+    false
+}
+
+/// Plan the descriptor work of one child.
+///
+/// The answer is nothing when the kernel marks the whole range with
+/// one call. The child then needs no sweep and no bound.
+///
+/// The answer is the bound of the sweep when the kernel holds no such
+/// call. A bound above [`MAX_SWEEP_BOUND`] fails the spawn: a sweep of
+/// that size holds the child for seconds, and a stalled spawn serves
+/// nobody. macOS holds a finite and small bound, so its sweep stands.
+fn sweep_plan(bound: i32, range_works: bool) -> Result<Option<i32>, SpawnError> {
+    if range_works {
+        return Ok(None);
+    }
+    if bound > MAX_SWEEP_BOUND {
+        return Err(SpawnError::DescriptorBound {
+            bound,
+            limit: MAX_SWEEP_BOUND,
+        });
+    }
+    Ok(Some(bound))
+}
+
 /// Mark each descriptor of one range close-on-exec, one at a time.
 ///
 /// A descriptor that is not open answers `EBADF`, and the sweep passes
@@ -594,10 +671,18 @@ unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
 /// local socket, or a live connection. The kernel of Linux marks the
 /// whole range with one call. Every other system sweeps to
 /// [`descriptor_sweep_bound`].
+///
+/// A host without the range operation and with a bound above the
+/// practical limit starts no command. The error of that spawn names
+/// the bound and the limit.
 pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
     // The bound of the sweep comes from the parent. The child then
     // reads no bound of its own between the fork and the exec.
     let bound = descriptor_sweep_bound();
+    // A kernel with the range operation needs no sweep. The child
+    // still carries a bound for the case where that one call fails.
+    // The practical limit covers every sweep that a child can run.
+    let sweep = sweep_plan(bound, range_cloexec_works())?.unwrap_or(bound.min(MAX_SWEEP_BOUND));
     let mut command = Command::new(&request.user.shell);
     command
         .arg("-l")
@@ -627,7 +712,7 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
             if let Some(answer) = range_cloexec() {
                 return answer;
             }
-            sweep_cloexec(bound)
+            sweep_cloexec(sweep)
         });
     }
     let mut child = command
@@ -1195,5 +1280,85 @@ pub async fn read_pipe<R>(
             credit.give_back(charge);
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A kernel with the range operation needs no sweep.
+    ///
+    /// The one call of the kernel covers every descriptor. The bound
+    /// of the process then decides nothing.
+    ///
+    /// Falsification: drop the `range_works` branch of `sweep_plan`.
+    /// The plan then answers a sweep and the case goes RED.
+    #[test]
+    fn a_range_operation_needs_no_sweep() {
+        let plan = sweep_plan(i32::MAX, true).expect("the plan must stand");
+        assert_eq!(plan, None, "the kernel marks the whole range");
+    }
+
+    /// A practical bound sweeps.
+    ///
+    /// The child marks every descriptor of the Service, one at a
+    /// time, to this bound.
+    #[test]
+    fn a_practical_bound_sweeps() {
+        let plan = sweep_plan(MAX_SWEEP_BOUND, false).expect("the plan must stand");
+        assert_eq!(plan, Some(MAX_SWEEP_BOUND), "the child sweeps the range");
+    }
+
+    /// An impractical bound refuses the spawn before the fork.
+    ///
+    /// A sweep of that size holds the child of the command for
+    /// seconds. The Service starts no command instead, and the error
+    /// names the bound and the limit.
+    ///
+    /// Falsification: drop the limit check of `sweep_plan`. The plan
+    /// then answers a sweep of two million numbers and the case goes
+    /// RED.
+    #[test]
+    fn an_impractical_bound_refuses_the_spawn() {
+        let error = sweep_plan(2_000_000, false).expect_err("the plan must refuse the bound");
+        assert!(
+            matches!(
+                error,
+                SpawnError::DescriptorBound {
+                    bound: 2_000_000,
+                    limit: MAX_SWEEP_BOUND,
+                }
+            ),
+            "the refusal carries the two numbers: {error}"
+        );
+        let line = error.to_string();
+        assert!(
+            line.contains("2000000") && line.contains("1048576"),
+            "the line names the bound and the limit: {line}"
+        );
+    }
+
+    /// A member of a process group reads from the process table.
+    ///
+    /// The name of a command can hold a space and a bracket. The read
+    /// therefore starts after the last bracket of the line.
+    ///
+    /// Falsification: split the line at the first bracket in
+    /// `live_member`. The name with a bracket then hides the group and
+    /// the case goes RED.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn the_process_table_names_the_group_of_a_member() {
+        let plain = "421 (sleep) S 7 99 99 0 -1 4194304";
+        assert!(live_member(plain, 99), "the line names the group");
+        assert!(!live_member(plain, 98), "another group is no member");
+        let tricky = "421 (a b) c) S 7 99 99 0 -1 4194304";
+        assert!(live_member(tricky, 99), "the name holds a bracket");
+        let ended = "421 (sleep) Z 7 99 99 0 -1 4194304";
+        assert!(
+            !live_member(ended, 99),
+            "a process that waits for its parent is no member"
+        );
     }
 }
