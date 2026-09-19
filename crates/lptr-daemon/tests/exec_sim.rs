@@ -1062,3 +1062,92 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
         "the second signal must end the group"
     );
 }
+
+/// A revoke carries the last message of a slow end.
+///
+/// The revoke asks the processes to end and waits for them before it
+/// closes the Sessions. The end of a command can take seconds: the
+/// shell of the command answers the first signal with work of its own.
+/// The Controller still reads the exit status of that command, and the
+/// Session closes after it.
+///
+/// Falsification: let the process wait of `revoke_grant_by_prefix`
+/// (`crates/lptr-daemon/src/session_lifecycle.rs`) end at once. The
+/// Session then closes before the exit message and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    // The shell answers the first signal with two seconds of work and
+    // then ends with its own code.
+    fixture
+        .start_command(
+            stream_id,
+            &format!(
+                "trap 'sleep 2; exit 7' TERM; echo $$ > {}; while true; do sleep 1; done",
+                pid_file.display()
+            ),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    match fixture.next_message(stream_id).await {
+        Some(ExecMsg::Started { .. }) => {}
+        other => panic!("the Target must report the start, got {other:?}"),
+    }
+
+    let peer = fixture.peer_id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
+        .expect("the parameters must encode");
+    let started = std::time::Instant::now();
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+
+    // The shell reports the signal of its child on its error output.
+    // The exit message follows that line.
+    let exit = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match fixture.next_message(stream_id).await {
+                Some(ExecMsg::Output { .. }) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .expect("the exit message must arrive inside the bound");
+    let took = started.elapsed();
+    let reply = tokio::time::timeout(Duration::from_secs(20), revoke)
+        .await
+        .expect("the revoke must end inside the bound")
+        .expect("the revoke task must not panic");
+    end_process(leader);
+
+    assert_eq!(
+        exit,
+        Some(ExecMsg::Exit {
+            code: Some(7),
+            signal: None,
+        }),
+        "the Controller reads the status of the slow end"
+    );
+    assert!(
+        took >= Duration::from_secs(1),
+        "the end of this command takes its own time: {took:?}"
+    );
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
+    );
+    assert!(
+        fixture.session_ended().await,
+        "the Session closes after the exit message"
+    );
+}
