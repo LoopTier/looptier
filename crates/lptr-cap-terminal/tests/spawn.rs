@@ -6,8 +6,8 @@
 
 use lptr_cap_terminal::spawn::{
     CreditWindow, CwdError, END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, OutputBlock,
-    SpawnError, SpawnRequest, check_cwd, end_group, group_lives, join_words, login_shell,
-    read_pipe, service_uid, spawn,
+    SpawnError, SpawnRequest, check_cwd, descriptor_sweep_bound, end_group, group_lives,
+    join_words, login_shell, read_pipe, service_uid, spawn,
 };
 use lptr_cap_terminal::wire::{ExecMsg, decode};
 use lptr_proto::MIN_DATA_CHARGE;
@@ -888,4 +888,96 @@ async fn the_reader_charges_the_frame_of_each_block() {
 
     drop(rx);
     let _ = tokio::time::timeout(STEP, reader).await;
+}
+
+/// Raise the soft bound of the descriptors of this process.
+///
+/// The call returns the new bound. It returns the old one when the
+/// hard bound of the process forbids the change.
+fn raise_soft_bound(want: u64) -> u64 {
+    // SAFETY: `libc::rlimit` holds two plain numbers, and a zeroed
+    // value of that shape is valid.
+    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `limit` is a live local value of the shape that
+    // `getrlimit` writes.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return 0;
+    }
+    if limit.rlim_cur >= want as libc::rlim_t {
+        return limit.rlim_cur as u64;
+    }
+    if limit.rlim_max != libc::RLIM_INFINITY && limit.rlim_max < want as libc::rlim_t {
+        return limit.rlim_cur as u64;
+    }
+    let raised = libc::rlimit {
+        rlim_cur: want as libc::rlim_t,
+        rlim_max: limit.rlim_max,
+    };
+    // SAFETY: `raised` is a live local value of the shape that
+    // `setrlimit` reads. The new soft bound stays under the hard one.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } != 0 {
+        return limit.rlim_cur as u64;
+    }
+    want
+}
+
+/// A descriptor above four thousand does not reach the child.
+///
+/// The sweep covers the whole hard bound of the descriptors of the
+/// Service, not a short range. A descriptor with a high number
+/// therefore meets it like every other one.
+///
+/// Falsification: bound the answer of `descriptor_sweep_bound`
+/// (`src/spawn.rs`) at 4096 and let `range_cloexec` answer nothing.
+/// The child then lists the high number and the case goes RED.
+#[tokio::test]
+async fn a_descriptor_above_four_thousand_does_not_reach_the_child() {
+    use std::os::fd::AsRawFd;
+
+    let high: i32 = 5000;
+    let soft = raise_soft_bound(high as u64 + 64);
+    let bound = descriptor_sweep_bound();
+    if soft <= high as u64 {
+        // The hard bound of this host forbids such a descriptor. The
+        // computed bound still covers every descriptor that the host
+        // allows.
+        assert!(
+            i64::from(bound) >= soft as i64,
+            "the sweep must cover the whole bound of the process: {bound} for {soft}"
+        );
+        return;
+    }
+    let file = tempfile::NamedTempFile::new().expect("the file must exist");
+    // SAFETY: `dup2` takes two numbers and touches no memory of this
+    // process. The target number is free: no part of this case holds
+    // it.
+    let copied = unsafe { libc::dup2(file.as_raw_fd(), high) };
+    assert_eq!(copied, high, "the duplicate must take the high number");
+
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request =
+        SpawnRequest::prepare(sh_user(home.path()), &[LIST_DESCRIPTORS.to_string()], None)
+            .expect("the request must build");
+    let (stdout, stderr, end) = run(&request).await;
+    // SAFETY: the descriptor comes from the `dup2` above. No other part
+    // of this case holds it.
+    unsafe { libc::close(high) };
+
+    assert_eq!(end, ExecEnd::Code(0), "the listing must pass: {stderr}");
+    let held: Vec<i32> = stdout
+        .split_whitespace()
+        .filter_map(|word| word.parse::<i32>().ok())
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "the child must list its descriptors: {stdout}"
+    );
+    assert!(
+        !held.contains(&high),
+        "the child must inherit no descriptor above four thousand: {held:?}"
+    );
+    assert!(
+        bound > high,
+        "the sweep must cover the high descriptor: {bound}"
+    );
 }

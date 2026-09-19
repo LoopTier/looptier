@@ -66,13 +66,6 @@ const FIRST_SERVICE_DESCRIPTOR: i32 = 3;
 /// The bound of the sweep when the system reports no other one.
 const DESCRIPTOR_SWEEP_LIMIT: i32 = 65_536;
 
-/// The highest bound that the sweep of one spawn covers.
-///
-/// The sweep runs between the fork and the exec of the child, so its
-/// work holds the child. The ceiling keeps that work bounded on a
-/// system with a very high descriptor bound.
-const DESCRIPTOR_SWEEP_CEILING: i64 = 1_048_576;
-
 /// The flag of `close_range` that marks a descriptor close-on-exec.
 ///
 /// The kernel header names the value. The crate holds its own copy, so
@@ -375,15 +368,18 @@ pub struct Spawned {
 
 /// The bound of the descriptor sweep of one child.
 ///
-/// The value is the hard bound of the open descriptors of this
-/// process. A system that reports no number for it gives the soft
-/// bound, and a system that reports neither gives
-/// [`DESCRIPTOR_SWEEP_LIMIT`]. The answer never passes
-/// [`DESCRIPTOR_SWEEP_CEILING`].
+/// The value is the whole hard bound of the open descriptors of this
+/// process. No descriptor of the Service stands above it, so a sweep
+/// to this number covers every one of them.
+///
+/// A hard bound without a number gives the largest number of open
+/// descriptors of the platform (`_SC_OPEN_MAX`), and the soft bound
+/// when that one is higher. A system that reports neither gives
+/// [`DESCRIPTOR_SWEEP_LIMIT`].
 ///
 /// The call reads the bound of the process, so the caller runs it
 /// before the fork. The child then needs no lookup of its own.
-fn descriptor_sweep_bound() -> i32 {
+pub fn descriptor_sweep_bound() -> i32 {
     // SAFETY: `libc::rlimit` holds two plain numbers. A zeroed value of
     // that shape is valid, and `getrlimit` writes both fields.
     let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
@@ -391,25 +387,30 @@ fn descriptor_sweep_bound() -> i32 {
     // `getrlimit` writes. The call touches no other memory.
     let read = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) };
     let mut bound: i64 = -1;
-    if read == 0 {
-        if limit.rlim_max != libc::RLIM_INFINITY {
-            bound = i64::try_from(limit.rlim_max).unwrap_or(DESCRIPTOR_SWEEP_CEILING);
-        } else if limit.rlim_cur != libc::RLIM_INFINITY {
-            bound = i64::try_from(limit.rlim_cur).unwrap_or(DESCRIPTOR_SWEEP_CEILING);
-        }
+    if read == 0 && limit.rlim_max != libc::RLIM_INFINITY {
+        bound = i64::try_from(limit.rlim_max).unwrap_or(i64::from(i32::MAX));
     }
     if bound < 0 {
+        // The hard bound carries no number. The platform holds its own
+        // largest number of open descriptors, and no descriptor of
+        // this process stands above it.
         // SAFETY: `sysconf` takes one number and touches no memory of
         // this process.
         let answer = unsafe { libc::sysconf(libc::_SC_OPEN_MAX) };
         if answer > 0 {
-            bound = i64::from(answer as i32).max(answer.min(DESCRIPTOR_SWEEP_CEILING));
+            // The answer is a `long` of the platform. Every such
+            // number fits this one.
+            bound = answer as i64;
+        }
+        if read == 0 && limit.rlim_cur != libc::RLIM_INFINITY {
+            let soft = i64::try_from(limit.rlim_cur).unwrap_or(i64::from(i32::MAX));
+            bound = bound.max(soft);
         }
     }
     if bound < i64::from(FIRST_SERVICE_DESCRIPTOR) {
         bound = i64::from(DESCRIPTOR_SWEEP_LIMIT);
     }
-    i32::try_from(bound.min(DESCRIPTOR_SWEEP_CEILING)).unwrap_or(DESCRIPTOR_SWEEP_LIMIT)
+    i32::try_from(bound).unwrap_or(i32::MAX)
 }
 
 /// Mark every descriptor of the Service close-on-exec, as a range.
@@ -514,7 +515,9 @@ unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
 ///
 /// The child inherits no descriptor of the Service above the standard
 /// three. Such a descriptor would give the command the lock file, the
-/// local socket, or a live connection.
+/// local socket, or a live connection. The kernel of Linux marks the
+/// whole range with one call. Every other system sweeps to
+/// [`descriptor_sweep_bound`].
 pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
     // The bound of the sweep comes from the parent. The child then
     // reads no bound of its own between the fork and the exec.
