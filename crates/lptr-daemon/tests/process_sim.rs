@@ -23,6 +23,26 @@ const RUNNING_COMMAND: &str = "sleep 600";
 /// signal ends the group.
 const TRAPPED_COMMAND: &str = "trap '' TERM; while true; do sleep 600; done";
 
+/// The command of a case whose shell ends before its group.
+///
+/// The shell starts one member in the background. It then ends with
+/// the code 0. The member ignores SIGTERM and holds the output of the
+/// command. Only the second signal ends the group.
+const DETACHED_COMMAND: &str = "(trap '' TERM; while true; do sleep 600; done) & exit 0";
+
+/// How long a case waits for the shell of a command to end.
+///
+/// The shell starts its member and ends at once. The bound covers
+/// that work on a busy host.
+const SHELL_EXIT_WAIT: Duration = Duration::from_secs(2);
+
+/// How long a case waits for the end of one process group.
+///
+/// The entry of the command leaves the table after the group released
+/// the output of the command. The last process of that group leaves
+/// the process table of the system a moment later.
+const GROUP_REAP: Duration = Duration::from_secs(2);
+
 /// The number of the signal that asks a process to end.
 const SIGTERM_NUMBER: i32 = 15;
 
@@ -154,7 +174,7 @@ async fn stop_delivers_signal_to_controller_exec() {
         "the entry leaves the table before the answer"
     );
     assert!(
-        group_gone_within(group, STEP).await,
+        group_gone_within(group, GROUP_REAP).await,
         "no process of the group survives the stop"
     );
 }
@@ -216,8 +236,78 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
         "the entry leaves the table before the answer"
     );
     assert!(
-        group_gone_within(group, STEP).await,
+        group_gone_within(group, GROUP_REAP).await,
         "no process of the group survives the second signal"
+    );
+}
+
+/// The stop ends the group of a command whose shell already ended.
+///
+/// The shell of the command starts one member and ends with the code
+/// 0. The member ignores SIGTERM and holds the output of the command.
+/// A command is its process group, so the entry stands until that
+/// member is gone.
+///
+/// The stop of that entry answers after the second signal ended the
+/// group. The Controller reads the code of the shell.
+///
+/// Falsification: answer `Err(ProcessNotFound)` for an end without a
+/// signal in `ProcessRegistry::stop` (`src/process/registry.rs`). The
+/// answer of the stop then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_ends_the_group_of_an_ended_shell() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, DETACHED_COMMAND).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    let entry = only_entry(&fixture).await;
+    let group = group_of(&entry);
+
+    // The shell ends inside this wait. Its member keeps the process
+    // group and the output of the command.
+    tokio::time::sleep(SHELL_EXIT_WAIT).await;
+    assert!(group_lives(group), "a member of the group runs");
+    assert!(
+        fixture.daemon.processes().get(&entry.id).is_some(),
+        "the entry stands while the group holds the output"
+    );
+
+    let daemon = Arc::clone(&fixture.daemon);
+    let id = entry.id.clone();
+    let started = Instant::now();
+    let stop = tokio::spawn(async move { daemon.stop_process(&id).await });
+
+    let answer = tokio::time::timeout(STEP, stop)
+        .await
+        .expect("the stop must answer inside the bound")
+        .expect("the stop task must not panic");
+    let took = started.elapsed();
+    // The read below runs after the answer of the stop. The entry is
+    // therefore gone when the stop answers.
+    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let result = fixture.read_exec(stream_id).await;
+
+    assert_eq!(
+        answer,
+        Ok(SIGTERM_NUMBER),
+        "the shell ended with its own code, so the stop names the first signal"
+    );
+    assert!(
+        took < END_BOUND,
+        "the whole end of the command keeps one bound: {took:?}"
+    );
+    assert_eq!(result.code, Some(0), "the shell ended with its own code");
+    assert_eq!(result.signal, None, "no signal ended the shell");
+    assert!(
+        !entry_stands,
+        "the entry leaves the table before the answer"
+    );
+    assert!(
+        group_gone_within(group, GROUP_REAP).await,
+        "no member of the group survives the stop"
     );
 }
 
@@ -264,7 +354,7 @@ async fn stop_unknown_id_not_found() {
         .await
         .expect("the stop of the running entry must pass");
     assert!(
-        group_gone_within(group, STEP).await,
+        group_gone_within(group, GROUP_REAP).await,
         "no process of the case survives it"
     );
 }
@@ -317,7 +407,7 @@ async fn service_stop_ends_every_entry() {
     );
     for group in groups {
         assert!(
-            group_gone_within(group, STEP).await,
+            group_gone_within(group, GROUP_REAP).await,
             "no process of the group survives the stop of the Service"
         );
     }
