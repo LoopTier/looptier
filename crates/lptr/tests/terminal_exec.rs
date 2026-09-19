@@ -23,6 +23,8 @@ use lptr_transport::DiscoveredPoint;
 use lptr_trust::store::{ControlGrant, ControlLink, PeerRecord};
 use tokio::net::TcpListener;
 
+mod common;
+
 /// The bound on one command-line call of these cases.
 const CLI_BOUND: Duration = Duration::from_secs(60);
 
@@ -451,6 +453,16 @@ impl Guard {
     /// Take a spawned command under the guard.
     fn new(child: std::process::Child) -> Self {
         Self(Some(child))
+    }
+
+    /// The process number of the command line.
+    fn pid(&self) -> i32 {
+        let id = self
+            .0
+            .as_ref()
+            .expect("the command must still stand under the guard")
+            .id();
+        i32::try_from(id).unwrap_or(-1)
     }
 
     /// Collect the output of the finished command.
@@ -1333,5 +1345,324 @@ async fn lan_refusal_lines_localized() {
         linked.target.daemon.processes().len(),
         0,
         "the refusal starts no process on the Target"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The end of the remote command
+// ---------------------------------------------------------------------------
+
+/// Whether the operating system still holds one process.
+///
+/// The probe signal reaches no process. It reports the state of the
+/// process only.
+fn process_lives(pid: i32) -> bool {
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. Signal zero reaches no process.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Send one signal to one process.
+///
+/// SAFETY: the same rule as `process_lives` covers this call.
+fn signal_process(pid: i32, signal: i32) {
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+/// Wait until one process of the operating system is gone.
+async fn process_gone_within(pid: i32, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if !process_lives(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    !process_lives(pid)
+}
+
+/// Read the number that one command wrote into a file.
+async fn wait_for_pid(path: &Path) -> i32 {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the command must write its process number to {path:?}");
+}
+
+/// The command text that writes its own number and then waits.
+fn long_command(pid_file: &Path) -> String {
+    format!("echo $$ > {}; exec sleep 600", pid_file.display())
+}
+
+/// Ctrl-C ends the command line and the remote command.
+///
+/// The person ends the command with Ctrl-C. The command line sends the
+/// stop input, prints no line of its own, and exits with 130. The
+/// Target ends the process group within five seconds.
+///
+/// Falsification: pass `None` as the stop of `call_stream` in
+/// `run_exec` (`lptr/src/commands/terminal.rs`). The command line then
+/// keeps running and the case goes RED at its bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_ctrl_c_exits_130_and_ends_remote_sleep() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("remote.pid");
+    let linked = Linked::start().await;
+
+    let child = linked.spawn_exec("C", &["--", &long_command(&pid_file)]);
+    let remote = wait_for_pid(&pid_file).await;
+    let cli = child.pid();
+    assert!(process_lives(remote), "the remote command must run");
+
+    // SIGINT stands for Ctrl-C on the command line.
+    signal_process(cli, libc::SIGINT);
+    let output = wait_for_output(child, Duration::from_secs(20)).await;
+
+    let gone = process_gone_within(remote, Duration::from_secs(5)).await;
+    let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
+    signal_process(remote, libc::SIGKILL);
+
+    assert_eq!(output.code, 130, "Ctrl-C exits with 130");
+    assert!(
+        output.stderr.is_empty(),
+        "the command line prints no line of its own: {}",
+        output.stderr
+    );
+    assert!(gone, "the remote command must end within five seconds");
+    assert!(empty, "the Target holds no entry within five seconds");
+}
+
+/// A lost connection ends the command and names the loss.
+///
+/// The Session of the Controller goes. The command line prints the
+/// lost-connection line and exits with one. The Target ends the process
+/// group within five seconds.
+///
+/// Falsification: drop the `end_for` call after the loop of
+/// `run_session_with_policy_inner` (`lptr-daemon/src/lib.rs`) and the
+/// closed arm of `inbound` (`lptr-cap-terminal/src/provider.rs`). The
+/// remote command then runs on and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_network_cut_reports_lost_connection_and_ends_process() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("remote.pid");
+    let linked = Linked::start().await;
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    let child = linked.spawn_exec("C", &["--", &long_command(&pid_file)]);
+    let remote = wait_for_pid(&pid_file).await;
+
+    // The connection between the two Points goes. The Session table of
+    // the Controller drops its row, and the transport closes with it.
+    {
+        let mut table = linked
+            .controller
+            .daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold");
+        *table = lptr_secure::session::SessionTable::new(
+            linked.controller.daemon.identity().device_id().clone(),
+        );
+    }
+
+    let output = wait_for_output(child, Duration::from_secs(20)).await;
+    let gone = process_gone_within(remote, Duration::from_secs(5)).await;
+    let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
+    signal_process(remote, libc::SIGKILL);
+
+    assert_eq!(output.code, 1, "a lost connection exits with one");
+    assert!(
+        output.stderr.contains(&english.get("error-session-lost")),
+        "the line names the lost connection: {}",
+        output.stderr
+    );
+    assert!(gone, "the remote command must end within five seconds");
+    assert!(empty, "the Target holds no entry within five seconds");
+}
+
+/// A revoke ends the running command with its signal.
+///
+/// The Target takes the grant of the Controller back while the command
+/// runs. The Target ends the process group, the exit message reaches
+/// the Controller, and the command line exits with 143.
+///
+/// Falsification: move the `end_processes` call of
+/// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`)
+/// behind the cancel of the connections. The command line then reports
+/// a lost connection and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_revoke_while_running_exits_143_with_message() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("remote.pid");
+    let mut linked = Linked::start().await;
+    // The revoke runs on the Target, so that Point serves its own
+    // local socket.
+    linked.target.serve_ipc();
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    let child = linked.spawn_exec("C", &["--", &long_command(&pid_file)]);
+    let remote = wait_for_pid(&pid_file).await;
+
+    let controller_prefix = linked.controller.device_id().full()[..12].to_string();
+    let revoke = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", linked.target.dir())
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["grant", "revoke", &controller_prefix])
+        .output()
+        .expect("the revoke command must run");
+    assert!(
+        revoke.status.success(),
+        "the revoke must succeed: {}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+
+    let output = wait_for_output(child, Duration::from_secs(20)).await;
+    let gone = process_gone_within(remote, Duration::from_secs(5)).await;
+    let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
+    signal_process(remote, libc::SIGKILL);
+
+    assert_eq!(output.code, 143, "the code is 128 plus the number");
+    assert!(
+        output
+            .stderr
+            .contains(&english.msg_exec_ended_by_signal(15, "SIGTERM")),
+        "the line names the signal of the end: {}",
+        output.stderr
+    );
+    assert!(gone, "the remote command must end within five seconds");
+    assert!(empty, "the Target holds no entry within five seconds");
+}
+
+/// The stop of the Target ends every command of that Point.
+///
+/// The Target of this case is a real service process. The person stops
+/// it with SIGTERM while two commands run. Nothing that the service
+/// started survives its exit, and the service exits with zero.
+///
+/// Falsification: drop the `end_all_processes` call of the shutdown
+/// order in `lptr/src/main.rs`. The two commands then survive the
+/// service and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_service_stop_on_target_ends_process() {
+    use common::seeded::{Markers, identity_id};
+
+    let files = tempfile::TempDir::new().expect("the directory must exist");
+    let target_dir = tempfile::TempDir::new().expect("the target directory must exist");
+    let mut controller = Service::start();
+
+    // The Target writes its own identity on its first start.
+    {
+        let _first = common::ServiceProcess::start(target_dir.path());
+    }
+    let (target_id, target_key) = identity_id(target_dir.path());
+    common::seeded::write_trust(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+        )],
+    );
+    let mut target = common::ServiceProcess::start(target_dir.path());
+
+    // The Controller reaches the Target on the loopback address.
+    let spki = SpkiDer::from(
+        data_encoding::BASE64
+            .decode(target_key.as_bytes())
+            .expect("the public key must be base64"),
+    );
+    let device = DeviceId::parse(&target_id).expect("the Device ID must parse");
+    controller
+        .daemon
+        .trust_store()
+        .lock()
+        .expect("the trust store lock must hold")
+        .insert(PeerRecord {
+            device_id: device.clone(),
+            public_key_spki: spki,
+            display_name: "peer".to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        })
+        .expect("the record must be written");
+    controller
+        .daemon
+        .discovery_cache()
+        .lock()
+        .expect("the discovery cache lock must hold")
+        .insert(DiscoveredPoint {
+            device_id: device.clone(),
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            port: target.port,
+            target_capable: true,
+            seen_at: Instant::now(),
+        });
+    controller.serve_ipc();
+
+    // Two commands of the same Controller run on the Target.
+    let first_file = files.path().join("first.pid");
+    let second_file = files.path().join("second.pid");
+    let prefix = target_id[..12].to_string();
+    let spawn = |command: String| {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+        cmd.env("LPTR_DATA_DIR", controller.dir())
+            .env("LC_ALL", "C")
+            .env("LANG", "C")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .args(["terminal", "exec", &prefix, "--", &command]);
+        Guard::new(cmd.spawn().expect("the lptr binary must start"))
+    };
+    let first = spawn(long_command(&first_file));
+    let second = spawn(long_command(&second_file));
+    let first_pid = wait_for_pid(&first_file).await;
+    let second_pid = wait_for_pid(&second_file).await;
+
+    // The person stops the service of the Target.
+    let started = Instant::now();
+    let capture = tokio::task::spawn_blocking(move || target.stop_and_collect())
+        .await
+        .expect("the stop task must not panic");
+    let stop_took = started.elapsed();
+
+    let first_gone = process_gone_within(first_pid, Duration::from_secs(5)).await;
+    let second_gone = process_gone_within(second_pid, Duration::from_secs(5)).await;
+    signal_process(first_pid, libc::SIGKILL);
+    signal_process(second_pid, libc::SIGKILL);
+    let first_out = wait_for_output(first, Duration::from_secs(20)).await;
+    let second_out = wait_for_output(second, Duration::from_secs(20)).await;
+
+    assert_eq!(
+        capture.status.code(),
+        Some(0),
+        "the service exits with zero"
+    );
+    assert!(
+        stop_took < Duration::from_secs(6),
+        "the service must exit inside six seconds: {stop_took:?}"
+    );
+    assert!(first_gone, "the first command must not survive the service");
+    assert!(
+        second_gone,
+        "the second command must not survive the service"
+    );
+    assert_ne!(first_out.code, 0, "the first command line reports the end");
+    assert_ne!(
+        second_out.code, 0,
+        "the second command line reports the end"
     );
 }
