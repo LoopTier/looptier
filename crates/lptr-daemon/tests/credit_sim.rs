@@ -1347,8 +1347,8 @@ impl ControllerFixture {
 /// Falsification: write the updates of `relay_exec`
 /// (`src/ipc_server.rs`) with `timed_write_msg`. The Service then
 /// closes the stream of the slow client at its write bound, and the
-/// case goes RED. Drop the `grant_credit` call of the output arm: the
-/// output never starts again, and the case goes RED at the last step.
+/// case goes RED. Drop the `grant_credit` call of the output arm. The
+/// output then never starts again, and the last step goes RED.
 #[tokio::test]
 async fn slow_ipc_client_withholds_credit() {
     /// The rounds that a stalled credit needs to stop.

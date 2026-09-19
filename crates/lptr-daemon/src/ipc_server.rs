@@ -198,8 +198,8 @@ impl IpcServer {
 /// Other connections are unaffected.
 ///
 /// The bound covers a one-reply command. A streaming reply carries no
-/// such bound: a client that reads slowly holds the credit of the
-/// Target instead, and the connection stays open.
+/// such bound. A client that reads slowly holds the credit of the
+/// Target instead. The connection then stays open.
 pub const WRITE_STALL_TIMEOUT_SECS: u64 = 10;
 
 /// Write one length-prefixed message to a writer with a per-write stall
