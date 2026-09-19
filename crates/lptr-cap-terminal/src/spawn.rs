@@ -854,6 +854,15 @@ fn live_member(line: &str, pgid: i32) -> bool {
 /// The process library of this system lists the members of a group.
 /// The answer drops the leader of the group, which the owner holds
 /// unreaped.
+///
+/// The call writes the members into a buffer of zeros. It answers with
+/// the number of members on this platform, and the manual page names
+/// bytes. The read therefore takes the whole buffer and drops every
+/// place that stays zero. It grows the buffer while the answer reaches
+/// its length under either rule.
+///
+/// A member that ended and waits for its parent can stand in the list.
+/// The end sequence of such a command runs one short step more.
 #[cfg(target_os = "macos")]
 pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
     /// How many process numbers one read of a group holds.
@@ -865,6 +874,9 @@ pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
     let leader = libc::pid_t::try_from(leader).unwrap_or(-1);
     let mut pids = vec![0 as libc::pid_t; GROUP_ROOM];
     loop {
+        // Every place of the buffer starts empty. The call writes the
+        // members of the group, and every other place keeps the zero.
+        pids.fill(0);
         let room = std::mem::size_of_val(&pids[..]);
         let Ok(bytes) = libc::c_int::try_from(room) else {
             return false;
@@ -880,16 +892,13 @@ pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
             // this owner started is gone, or the call is refused.
             return false;
         }
-        let count = (written as usize) / std::mem::size_of::<libc::pid_t>();
-        if count >= pids.len() && pids.len() < GROUP_LIMIT {
-            // The answer filled the buffer. A larger one holds every
-            // member of the group.
+        if written as usize >= pids.len() && pids.len() < GROUP_LIMIT {
+            // The answer reaches the length of the buffer. A larger
+            // buffer holds every member of the group.
             pids.resize(pids.len() * 2, 0);
             continue;
         }
-        return pids[..count.min(pids.len())]
-            .iter()
-            .any(|&pid| pid > 0 && pid != leader);
+        return pids.iter().any(|&pid| pid > 0 && pid != leader);
     }
 }
 
