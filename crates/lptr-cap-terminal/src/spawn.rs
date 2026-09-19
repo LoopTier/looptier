@@ -20,7 +20,9 @@ use std::time::Duration;
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::Notify;
 
-use crate::wire::MAX_OUTPUT_BYTES;
+use lptr_proto::{MIN_DATA_CHARGE, data_charge};
+
+use crate::wire::{MAX_OUTPUT_BYTES, OUTPUT_ENVELOPE};
 
 /// The shell of a user without a passwd entry.
 pub const FALLBACK_SHELL: &str = "/bin/sh";
@@ -77,6 +79,12 @@ const DESCRIPTOR_SWEEP_CEILING: i64 = 1_048_576;
 /// the build needs no recent system header.
 #[cfg(target_os = "linux")]
 const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+
+/// The credit that one full output block takes.
+///
+/// The block crosses the wire as one message. The charge of that
+/// message covers the bytes of the block and its envelope.
+const FULL_BLOCK_CHARGE: u32 = MAX_OUTPUT_BYTES as u32 + OUTPUT_ENVELOPE as u32;
 
 /// The first buffer of the passwd lookup, in bytes.
 const PASSWD_BUFFER: usize = 1024;
@@ -789,15 +797,20 @@ impl ExecEnd {
     }
 }
 
-/// The send credit of one exec stream, in bytes.
+/// The send credit of one exec stream, in frame charges.
 ///
 /// The pipe readers take from this window before they read. The window
 /// grows again when the peer gives credit back. A window at zero stops
 /// every reader. The process then blocks on its pipe, and the Target
 /// holds one window of output.
+///
+/// The window counts the charge of a frame, the unit of the credit of
+/// the wire. The reader takes the charge of the message that it builds,
+/// and the peer returns that same charge. Both ends of the stream
+/// therefore hold one number.
 #[derive(Debug)]
 pub struct CreditWindow {
-    /// The bytes that the readers may still take.
+    /// The charge that the readers may still take.
     left: Mutex<u32>,
     /// The first size of the window.
     ///
@@ -845,11 +858,17 @@ impl CreditWindow {
         self.left.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Take at most `most` bytes of the window.
+    /// Take at most `most` charge of the window.
     ///
-    /// The call waits while the window is empty. It returns the number
-    /// that it took. The reader gives back what it did not use.
-    pub async fn take(&self, most: usize) -> usize {
+    /// The call waits while the window holds less than `least`. It
+    /// returns the charge that it took. The reader gives back the part
+    /// that its frame does not cost.
+    ///
+    /// The smallest frame of a stream costs [`MIN_DATA_CHARGE`], so a
+    /// reader asks for that much before it reads. A window whose
+    /// ceiling is under that number gives its whole ceiling instead.
+    pub async fn take(&self, least: u32, most: u32) -> u32 {
+        let least = least.min(self.ceiling).max(1);
         loop {
             // The wake-up registers before the read of the window. A
             // credit that arrives in between therefore reaches this
@@ -857,9 +876,9 @@ impl CreditWindow {
             let waiting = self.wake.notified();
             {
                 let mut left = self.left();
-                if *left > 0 {
-                    let take = most.min(*left as usize);
-                    *left -= u32::try_from(take).unwrap_or(*left);
+                if *left >= least {
+                    let take = most.min(*left);
+                    *left -= take;
                     return take;
                 }
             }
@@ -867,16 +886,15 @@ impl CreditWindow {
         }
     }
 
-    /// Give bytes to the window.
+    /// Give charge to the window.
     ///
-    /// The peer sends credit for the bytes that it took. It counts the
-    /// bytes of the wire, and a reader of this end counts the bytes of
-    /// a pipe. One message of the wire carries more bytes than the pipe
-    /// read, so the two numbers differ.
+    /// The peer sends credit for each frame that it took, in the charge
+    /// of that frame. The reader of this end took the same charge for
+    /// the same frame, so the grant returns what the frame holds.
     ///
-    /// The ceiling holds them together: a grant never raises the window
-    /// over its first size. It therefore never returns more than the
-    /// readers hold in flight.
+    /// The ceiling bounds the window: the Target also sends a start
+    /// message and a last message, and the grant of the peer for those
+    /// two frames belongs to no reader.
     pub fn give(&self, bytes: u32) {
         {
             let mut left = self.left();
@@ -885,33 +903,48 @@ impl CreditWindow {
         self.wake.notify_waiters();
     }
 
-    /// Give back bytes that a reader took and did not use.
-    pub fn give_back(&self, bytes: usize) {
+    /// Give back charge that a reader took and its frame did not cost.
+    pub fn give_back(&self, bytes: u32) {
         if bytes == 0 {
             return;
         }
-        self.give(u32::try_from(bytes).unwrap_or(u32::MAX));
+        self.give(bytes);
     }
 
-    /// The bytes that the window still holds.
+    /// Open the window to its whole ceiling.
+    ///
+    /// The stream of the command is gone, so no grant of the peer
+    /// follows. The readers then drain the pipes of the command while
+    /// the group ends.
+    pub fn open(&self) {
+        self.give(self.ceiling);
+    }
+
+    /// The charge that the window still holds.
     pub fn left_bytes(&self) -> u32 {
         *self.left()
     }
 }
 
-/// One block of output of a command.
+/// One block of output of a command, as one message.
+///
+/// The reader of a pipe builds the message and pays its charge. The
+/// relay sends the body and needs no charge of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutputBlock {
-    /// The file descriptor that wrote the block: 1 or 2.
-    pub fd: u8,
-    /// The bytes, unchanged.
-    pub data: Vec<u8>,
+    /// The body of one output message, ready for the wire.
+    pub body: Vec<u8>,
+    /// The credit that the frame of this body takes.
+    pub charge: u32,
 }
 
 /// Read one pipe of the child and send its blocks.
 ///
-/// The reader takes credit before every read. A window at zero
-/// therefore stops the reader, and the process blocks on its pipe.
+/// The reader takes the credit of a whole frame before every read. It
+/// then reads no more bytes than that credit carries, builds the
+/// message, and gives back the part that the message does not cost. A
+/// window under the charge of one frame therefore stops the reader, and
+/// the process blocks on its pipe.
 ///
 /// The reader ends at the end of the pipe, at a read failure, and when
 /// the owner drops the receiver.
@@ -927,32 +960,45 @@ pub async fn read_pipe<R>(
 
     let mut buffer = vec![0u8; MAX_OUTPUT_BYTES];
     loop {
-        let budget = tokio::select! {
-            budget = credit.take(MAX_OUTPUT_BYTES) => budget,
+        let reserved = tokio::select! {
+            reserved = credit.take(MIN_DATA_CHARGE, FULL_BLOCK_CHARGE) => reserved,
             () = blocks.closed() => return,
         };
-        if budget == 0 {
+        // The message carries the block and its envelope. The read
+        // therefore stops under the credit that the reader holds.
+        let room = usize::try_from(reserved.saturating_sub(OUTPUT_ENVELOPE as u32))
+            .unwrap_or(0)
+            .min(MAX_OUTPUT_BYTES);
+        if room == 0 {
+            // The window of this stream carries no message.
+            credit.give_back(reserved);
             return;
         }
-        let read = match pipe.read(&mut buffer[..budget]).await {
+        let read = match pipe.read(&mut buffer[..room]).await {
             Ok(read) => read,
             Err(_) => {
-                credit.give_back(budget);
+                credit.give_back(reserved);
                 return;
             }
         };
-        credit.give_back(budget - read);
         if read == 0 {
+            credit.give_back(reserved);
             return;
         }
-        if blocks
-            .send(OutputBlock {
-                fd,
-                data: buffer[..read].to_vec(),
-            })
-            .await
-            .is_err()
-        {
+        let body = match crate::wire::encode(&crate::wire::ExecMsg::Output {
+            fd,
+            data: buffer[..read].to_vec(),
+        }) {
+            Ok(body) => body,
+            Err(_) => {
+                credit.give_back(reserved);
+                return;
+            }
+        };
+        let charge = data_charge(body.len());
+        credit.give_back(reserved.saturating_sub(charge));
+        if blocks.send(OutputBlock { body, charge }).await.is_err() {
+            credit.give_back(charge);
             return;
         }
     }

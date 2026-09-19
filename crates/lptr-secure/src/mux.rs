@@ -7,8 +7,7 @@
 use crate::SecureError;
 use lptr_proto::{
     CONTROL_STREAM, CreditMsg, INITIAL_STREAM_CREDIT, INNER_HEADER_LEN, MAX_FRAME_PAYLOAD,
-    MIN_DATA_CHARGE, MessageType, decode_inner_header, encode_inner_header, first_data_stream,
-    next_stream_id,
+    MessageType, decode_inner_header, encode_inner_header, first_data_stream, next_stream_id,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -77,16 +76,9 @@ pub const CREDIT_EXEMPT_PURPOSES: [&str; 2] = ["link", "grant"];
 
 /// The credit that one DATA frame of a gated stream takes.
 ///
-/// A frame takes its own length, and never less than
-/// [`MIN_DATA_CHARGE`]. The window therefore bounds the bytes and the
-/// number of frames of one stream. A receiver sizes its queue with
-/// [`lptr_proto::MAX_FRAMES_IN_WINDOW`].
-///
-/// A length that no `u32` holds falls back to the largest value. The
-/// caller then refuses the frame, because no window holds it.
-pub fn data_charge(len: usize) -> u32 {
-    u32::try_from(len).unwrap_or(u32::MAX).max(MIN_DATA_CHARGE)
-}
+/// The protocol crate holds the rule. Every end of a stream counts in
+/// this one unit.
+pub use lptr_proto::data_charge;
 
 /// One direction of the credit of a stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -813,6 +805,7 @@ impl std::fmt::Debug for Mux {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lptr_proto::MIN_DATA_CHARGE;
 
     /// PING/PONG round-trip on a linked mux.
     #[test]

@@ -5,7 +5,7 @@
 
 use lptr_cap_terminal::wire::{
     ExecMsg, FD_STDERR, FD_STDOUT, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, MAX_PATH_BYTES, MAX_WORDS,
-    WireError, decode, encode,
+    OUTPUT_ENVELOPE, WireError, decode, encode,
 };
 
 /// Every message round-trips as one CBOR body.
@@ -261,4 +261,39 @@ fn hostile_exit_body() -> Vec<u8> {
     let mut body = Vec::new();
     ciborium::into_writer(&Body { kind: "exec_exit" }, &mut body).expect("the body must encode");
     body
+}
+
+/// One output message never passes its block and the envelope.
+///
+/// The reader of a pipe takes the credit of a whole frame before it
+/// reads. It reads the bytes that the credit carries, without the
+/// envelope of the message. The envelope must therefore cover every
+/// block size of this crate.
+///
+/// Falsification: lower `OUTPUT_ENVELOPE` (`src/wire.rs`) by one byte.
+/// The largest block then passes the bound and the case goes RED.
+#[test]
+fn the_envelope_covers_every_output_message() {
+    for len in [
+        0,
+        1,
+        23,
+        24,
+        255,
+        256,
+        1024,
+        65535_usize.min(MAX_OUTPUT_BYTES),
+    ] {
+        let len = len.min(MAX_OUTPUT_BYTES);
+        let body = encode(&ExecMsg::Output {
+            fd: FD_STDOUT,
+            data: vec![7u8; len],
+        })
+        .expect("the message must encode");
+        assert!(
+            body.len() <= len + OUTPUT_ENVELOPE,
+            "the message of {len} bytes takes {} bytes",
+            body.len()
+        );
+    }
 }

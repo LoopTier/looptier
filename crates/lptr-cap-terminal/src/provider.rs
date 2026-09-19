@@ -347,8 +347,11 @@ where
                 pending = None;
                 if sent.is_err() {
                     // The Controller is gone. The process ends with it,
-                    // and the rest of its output goes nowhere.
+                    // and the rest of its output goes nowhere. No grant
+                    // of the peer follows, so the window opens and the
+                    // readers drain the pipes.
                     stream_gone = true;
+                    credit.open();
                     begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
                     drain_at = kill_at;
                 }
@@ -358,14 +361,12 @@ where
                     // A command that ends can write a last line. The
                     // relay carries it out, inside the credit rule.
                     Some(block) if !stream_gone => {
-                        pending = encode(&ExecMsg::Output {
-                            fd: block.fd,
-                            data: block.data,
-                        })
-                        .ok();
+                        pending = Some(block.body);
                     }
                     // The stream is gone, so the block goes nowhere.
-                    Some(_) => {}
+                    // Its charge returns, and the readers drain the
+                    // pipes while the group ends.
+                    Some(block) => credit.give_back(block.charge),
                     None => {
                         blocks_done = true;
                         drain_at = None;

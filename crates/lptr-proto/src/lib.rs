@@ -252,6 +252,22 @@ pub const INITIAL_STREAM_CREDIT: u32 = 1_048_576;
 /// consumer. The two ends therefore hold the same number.
 pub const MIN_DATA_CHARGE: u32 = 1024;
 
+/// The credit that one DATA frame of a gated stream takes.
+///
+/// A frame takes its own length, and never less than
+/// [`MIN_DATA_CHARGE`]. The window therefore bounds the bytes and the
+/// number of frames of one stream. A receiver sizes its queue with
+/// [`MAX_FRAMES_IN_WINDOW`].
+///
+/// Both ends of a stream count in this unit. The sender charges the
+/// frame that it builds, and the receiver returns the same number.
+///
+/// A length that no `u32` holds falls back to the largest value. The
+/// caller then refuses the frame, because no window holds it.
+pub fn data_charge(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX).max(MIN_DATA_CHARGE)
+}
+
 /// The largest number of DATA frames of one window.
 ///
 /// The value is the window divided by the charge of one frame. A

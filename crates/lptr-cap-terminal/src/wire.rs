@@ -20,6 +20,18 @@ use serde::{Deserialize, Serialize};
 /// never reaches the wire, and a larger block from a peer is refused.
 pub const MAX_OUTPUT_BYTES: usize = 32_768;
 
+/// The bytes that one output message adds to its block.
+///
+/// The message carries the name of the type, the descriptor, and the
+/// shape of the CBOR body. The value is the largest such envelope, so
+/// the length of one output message is never more than the block plus
+/// this number.
+///
+/// The reader of a pipe takes the credit of a whole frame before it
+/// reads. This number is the part of that credit that the block itself
+/// does not carry.
+pub const OUTPUT_ENVELOPE: usize = 32;
+
 /// The largest number of words of one command.
 pub const MAX_WORDS: usize = 1024;
 

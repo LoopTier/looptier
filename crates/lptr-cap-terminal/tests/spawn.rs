@@ -9,12 +9,28 @@ use lptr_cap_terminal::spawn::{
     SpawnError, SpawnRequest, check_cwd, end_group, group_lives, join_words, login_shell,
     read_pipe, service_uid, spawn,
 };
+use lptr_cap_terminal::wire::{ExecMsg, decode};
+use lptr_proto::MIN_DATA_CHARGE;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The bound of one step of a case.
 const STEP: Duration = Duration::from_secs(10);
+
+/// Read the descriptor and the bytes of one block.
+///
+/// The reader of a pipe builds the message of the wire. The case reads
+/// what the Controller would read.
+fn output_of(block: &OutputBlock) -> (u8, Vec<u8>) {
+    match decode(&block.body).expect("the block must carry one output message") {
+        ExecMsg::Output { fd, data } => (fd, data),
+        other => panic!(
+            "the block must carry an output message, got {}",
+            other.kind()
+        ),
+    }
+}
 
 /// Build a login shell entry that runs the standard shell.
 fn sh_user(home: &Path) -> LoginShell {
@@ -45,10 +61,10 @@ async fn run(request: &SpawnRequest) -> (String, String, ExecEnd) {
         .await
         .expect("the output must arrive inside the bound")
     {
-        match block.fd {
-            1 => stdout.extend_from_slice(&block.data),
-            2 => stderr.extend_from_slice(&block.data),
-            other => panic!("the block names the descriptor {other}"),
+        match output_of(&block) {
+            (1, data) => stdout.extend_from_slice(&data),
+            (2, data) => stderr.extend_from_slice(&data),
+            (other, _) => panic!("the block names the descriptor {other}"),
         }
     }
     out.await.expect("the output reader must finish");
@@ -578,7 +594,7 @@ async fn pipe_reader_waits_for_credit() {
     )
     .expect("the request must build");
     let mut spawned = spawn(&request).expect("the command must start");
-    let credit = Arc::new(CreditWindow::empty(64));
+    let credit = Arc::new(CreditWindow::empty(4 * MIN_DATA_CHARGE));
     let (tx, mut rx) = tokio::sync::mpsc::channel::<OutputBlock>(4);
     let reader = tokio::spawn(read_pipe(1, spawned.stdout, Arc::clone(&credit), tx));
 
@@ -586,17 +602,25 @@ async fn pipe_reader_waits_for_credit() {
     assert!(quiet.is_err(), "a window at zero holds every byte");
     assert_eq!(credit.left_bytes(), 0, "the window stays empty");
 
-    credit.give(64);
+    credit.give(4 * MIN_DATA_CHARGE);
     let block = tokio::time::timeout(STEP, rx.recv())
         .await
         .expect("the block must arrive after the credit")
         .expect("the reader must send the block");
-    assert_eq!(block.fd, 1, "the block names the output");
-    assert_eq!(block.data, b"ready\n", "the block carries every byte");
+    assert_eq!(output_of(&block).0, 1, "the block names the output");
+    assert_eq!(
+        output_of(&block).1,
+        b"ready\n",
+        "the block carries every byte"
+    );
+    assert_eq!(
+        block.charge, MIN_DATA_CHARGE,
+        "a short block takes the charge of the smallest frame"
+    );
     assert_eq!(
         credit.left_bytes(),
-        64 - 6,
-        "the reader gives back what it did not use"
+        4 * MIN_DATA_CHARGE - MIN_DATA_CHARGE,
+        "the reader gives back the charge that its frame does not cost"
     );
 
     drop(rx);
@@ -747,10 +771,10 @@ async fn a_high_descriptor_does_not_reach_the_child() {
 
 /// The window never grows over its first size.
 ///
-/// The peer counts the bytes of the wire, and a reader of this end
-/// counts the bytes of a pipe. One message of the wire carries more
-/// bytes than the pipe read. The grant therefore returns more than the
-/// reader took, and the ceiling holds the window at its first size.
+/// The Target sends a start message and a last message beside the
+/// output of the command. The peer grants the charge of those two
+/// frames too, and no reader of this end took it. The ceiling holds
+/// the window at its first size.
 ///
 /// Falsification: drop the `min(self.ceiling)` of `give`
 /// (`src/spawn.rs`). The window then holds more than its first size
@@ -760,10 +784,10 @@ async fn the_credit_window_never_passes_its_first_size() {
     let window = CreditWindow::new(1000);
     assert_eq!(window.ceiling(), 1000, "the first size is the ceiling");
 
-    // Many small reads, and one grant of the wire for each of them.
-    // Every grant carries more bytes than its read.
+    // Many small takes, and one grant of the wire for each of them.
+    // Every grant carries more charge than its take.
     for _ in 0..50 {
-        let took = window.take(10).await;
+        let took = window.take(10, 10).await;
         assert_eq!(took, 10, "the reader takes what it asked for");
         window.give(512);
     }
@@ -774,7 +798,7 @@ async fn the_credit_window_never_passes_its_first_size() {
     );
 
     // The reader empties the window, and one grant refills it.
-    let took = window.take(1000).await;
+    let took = window.take(1000, 1000).await;
     assert_eq!(took, 1000, "the reader takes the whole window");
     assert_eq!(window.left_bytes(), 0, "the window is empty");
     window.give(u32::MAX);
@@ -797,4 +821,71 @@ async fn read_pid(path: &Path) -> i32 {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the command must write its process number to {path:?}");
+}
+
+/// The reader charges the frame of a block, not the pipe bytes.
+///
+/// The peer returns the charge of each frame that it read, and the
+/// smallest frame costs `MIN_DATA_CHARGE`. The reader of this end takes
+/// that same unit, so the window of the Target and the window of the
+/// peer hold one number. A window of two charges therefore carries two
+/// blocks of any size, and the Target holds no more than that.
+///
+/// Falsification: let `read_pipe` (`src/spawn.rs`) give back every byte
+/// that the read did not take. The window then carries the third block
+/// and the case goes RED.
+#[tokio::test]
+async fn the_reader_charges_the_frame_of_each_block() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, pipe) = tokio::io::duplex(4096);
+    let credit = Arc::new(CreditWindow::new(2 * MIN_DATA_CHARGE));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<OutputBlock>(4);
+    let reader = tokio::spawn(read_pipe(1, pipe, Arc::clone(&credit), tx));
+
+    let mut held = 0usize;
+    for line in [&b"a\n"[..], &b"b\n"[..]] {
+        writer
+            .write_all(line)
+            .await
+            .expect("the line must be written");
+        let block = tokio::time::timeout(STEP, rx.recv())
+            .await
+            .expect("the block must arrive inside the bound")
+            .expect("the reader must send the block");
+        assert_eq!(
+            block.charge, MIN_DATA_CHARGE,
+            "a short block takes the charge of the smallest frame"
+        );
+        held += output_of(&block).1.len();
+    }
+    assert_eq!(held, 4, "the Target holds the bytes of both blocks");
+    assert_eq!(
+        credit.left_bytes(),
+        0,
+        "two blocks spend a window of two charges"
+    );
+
+    // The third line waits in the pipe: the window carries no frame.
+    writer
+        .write_all(b"c\n")
+        .await
+        .expect("the line must be written");
+    let quiet = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await;
+    assert!(quiet.is_err(), "a window under one charge holds every byte");
+
+    // The peer returns the charge of one frame.
+    credit.give(MIN_DATA_CHARGE);
+    let block = tokio::time::timeout(STEP, rx.recv())
+        .await
+        .expect("the block must arrive after the credit")
+        .expect("the reader must send the block");
+    assert_eq!(
+        output_of(&block).1,
+        b"c\n",
+        "the third block follows the grant of the peer"
+    );
+
+    drop(rx);
+    let _ = tokio::time::timeout(STEP, reader).await;
 }
