@@ -1443,6 +1443,54 @@ impl ControllerFixture {
     }
 }
 
+/// The answer of the gate gives its credit back to the Target.
+///
+/// The Target spends credit on the answer of its own gate. The
+/// Controller reads that answer and returns the credit at once, so the
+/// command starts with the whole window.
+///
+/// Falsification: drop the `grant_credit` call after the decode of the
+/// answer in `handle_terminal_exec_flow` (`src/ipc_server.rs`). The
+/// window of the Target then stays one charge short and the case goes
+/// RED.
+#[tokio::test]
+async fn the_gate_answer_gives_its_credit_back() {
+    let mut fixture = ControllerFixture::start().await;
+    fixture.send_request("true").await;
+
+    let stream_id = fixture.admit_exec_stream().await;
+    let spent = INITIAL_STREAM_CREDIT - fixture.send_credit(stream_id);
+    assert!(spent > 0, "the answer of the gate spends credit");
+
+    // The Controller returns that credit, and it then sends the start
+    // message of the command.
+    let mut returned = 0u32;
+    loop {
+        match fixture.next_event().await {
+            MuxEvent::Credit {
+                stream_id: id,
+                bytes,
+            } if id == stream_id => returned += bytes,
+            MuxEvent::Data {
+                stream_id: id,
+                data,
+            } if id == stream_id => {
+                match lptr_cap_terminal::wire::decode(&data).expect("the message must decode") {
+                    lptr_cap_terminal::ExecMsg::Start { .. } => break,
+                    other => panic!("the Service must send the start, got {}", other.kind()),
+                }
+            }
+            other => panic!("unexpected event of the Service: {other:?}"),
+        }
+    }
+    assert_eq!(returned, spent, "the credit of the answer comes back whole");
+    assert_eq!(
+        fixture.send_credit(stream_id),
+        INITIAL_STREAM_CREDIT,
+        "the command starts with the whole window"
+    );
+}
+
 /// A client that reads nothing holds the credit of the Target.
 ///
 /// The client of the local socket sends the request and then reads

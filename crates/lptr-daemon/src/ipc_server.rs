@@ -451,16 +451,26 @@ async fn handle_terminal_exec_flow(
 
     // The answer of the gate comes first. A refusal ends the command
     // here, and the Target starts nothing.
-    match tokio::time::timeout(EXEC_ACK_BOUND, handle.recv()).await {
-        Ok(Some(StreamEvent::Data(body))) => match decode_stream_msg(&body) {
-            Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
-            Ok(StreamMsg::StreamAck { code, .. }) => {
-                let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
-                return timed_write_msg(writer, &ServerMsg::err(exec_refusal(&code))).await;
-            }
-            Err(_) => return timed_write_msg(writer, &exec_session_lost()).await,
-        },
+    let answer = match tokio::time::timeout(EXEC_ACK_BOUND, handle.recv()).await {
+        Ok(Some(StreamEvent::Data(body))) => {
+            let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+            let answer = decode_stream_msg(&body);
+            // The answer of the gate spent credit of the Target. The
+            // credit returns here, so the command starts with the whole
+            // window. A closed stream takes no credit, and the call
+            // then changes nothing.
+            let _ = handle.grant_credit(taken).await;
+            answer
+        }
         _ => return timed_write_msg(writer, &exec_session_lost()).await,
+    };
+    match answer {
+        Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
+        Ok(StreamMsg::StreamAck { code, .. }) => {
+            let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
+            return timed_write_msg(writer, &ServerMsg::err(exec_refusal(&code))).await;
+        }
+        Err(_) => return timed_write_msg(writer, &exec_session_lost()).await,
     }
     if handle.send(start).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
