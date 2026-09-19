@@ -273,9 +273,10 @@ where
     // this deadline bounds the wait.
     let mut drain_at: Option<tokio::time::Instant> = None;
 
-    // The loop runs while one of three things is open. The three are
-    // the exit status of the shell, the output of a command, and the
-    // end of the process group. The last one holds a group whose
+    // The loop runs while one of three things is open. The first is
+    // the exit status of the shell. The second is the output of a
+    // command. The third is the end of the process group. The last one
+    // holds a group whose
     // members outlive the shell. Every member then meets the second
     // signal.
     while status.is_none() || !blocks_done || kill_at.is_some() {
