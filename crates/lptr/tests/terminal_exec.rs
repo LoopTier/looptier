@@ -597,6 +597,12 @@ async fn lan_signal_exits_143_with_message() {
         "the line names the number and the name: {}",
         output.stderr
     );
+    assert_eq!(
+        stderr_lines(&output.stderr),
+        1,
+        "the run writes one line of the catalog: {}",
+        output.stderr
+    );
 
     let output = linked.exec(&["--", "kill -KILL $$"]).await;
     assert_eq!(output.code, 137, "the code is 128 plus the number");
@@ -607,6 +613,17 @@ async fn lan_signal_exits_143_with_message() {
         "the line names the number and the name: {}",
         output.stderr
     );
+    assert_eq!(
+        stderr_lines(&output.stderr),
+        1,
+        "the run writes one line of the catalog: {}",
+        output.stderr
+    );
+}
+
+/// The number of lines of one error output.
+fn stderr_lines(text: &str) -> usize {
+    text.lines().filter(|line| !line.trim().is_empty()).count()
 }
 
 /// A named working directory carries the command.
@@ -1275,7 +1292,9 @@ const REFUSAL_BOUND: Duration = Duration::from_secs(5);
 /// exit code turns to zero, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_reverse_link_exec_exits_one_names_authorization() {
-    let linked = Linked::start_with(TargetTrust::LinkOnly).await;
+    let mut linked = Linked::start_with(TargetTrust::LinkOnly).await;
+    // The count of the Target comes from its own status screen.
+    linked.target.serve_ipc();
     let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
 
     let start = Instant::now();
@@ -1305,6 +1324,18 @@ async fn lan_reverse_link_exec_exits_one_names_authorization() {
     assert!(
         target_holds_no_process(&linked.target, REFUSAL_BOUND).await,
         "the Target holds no entry after the refusal"
+    );
+    let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", linked.target.dir())
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .arg("status")
+        .output()
+        .expect("the status command must run");
+    let screen = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        screen.contains(&english.status_processes_line(0)),
+        "the status screen of the Target names no process: {screen}"
     );
 }
 
@@ -1451,14 +1482,20 @@ async fn lan_ctrl_c_exits_130_and_ends_remote_sleep() {
     assert!(process_lives(remote), "the remote command must run");
 
     // SIGINT stands for Ctrl-C on the command line.
+    let asked = Instant::now();
     signal_process(cli, libc::SIGINT);
     let output = wait_for_output(child, Duration::from_secs(20)).await;
+    let exit_took = asked.elapsed();
 
     let gone = process_gone_within(remote, Duration::from_secs(5)).await;
     let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
     signal_process(remote, libc::SIGKILL);
 
     assert_eq!(output.code, 130, "Ctrl-C exits with 130");
+    assert!(
+        exit_took < Duration::from_secs(2),
+        "the command line exits at once: {exit_took:?}"
+    );
     assert!(
         output.stderr.is_empty(),
         "the command line prints no line of its own: {}",
@@ -1501,13 +1538,19 @@ async fn lan_network_cut_reports_lost_connection_and_ends_process() {
             linked.controller.daemon.identity().device_id().clone(),
         );
     }
+    let cut = Instant::now();
 
     let output = wait_for_output(child, Duration::from_secs(20)).await;
+    let exit_took = cut.elapsed();
     let gone = process_gone_within(remote, Duration::from_secs(5)).await;
     let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
     signal_process(remote, libc::SIGKILL);
 
     assert_eq!(output.code, 1, "a lost connection exits with one");
+    assert!(
+        exit_took < Duration::from_secs(5),
+        "the command line reports the loss at once: {exit_took:?}"
+    );
     assert!(
         output.stderr.contains(&english.get("error-session-lost")),
         "the line names the lost connection: {}",
@@ -1515,6 +1558,77 @@ async fn lan_network_cut_reports_lost_connection_and_ends_process() {
     );
     assert!(gone, "the remote command must end within five seconds");
     assert!(empty, "the Target holds no entry within five seconds");
+}
+
+/// A command that keeps the first signal exits with 137.
+///
+/// The revoke ends the process group. A command that ignores the first
+/// signal meets the second one after the grace of five seconds. The
+/// command line then reads the signal of that end and exits with 137.
+/// The whole revoke keeps the bound of six seconds.
+///
+/// Falsification: drop the second signal of the relay
+/// (`lptr-cap-terminal/src/provider.rs`, the drain branch and the kill
+/// branch). The command then runs on and the case goes RED at its
+/// bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_revoke_with_a_trapped_command_exits_137() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("remote.pid");
+    let mut linked = Linked::start().await;
+    // The revoke runs on the Target, so that Point serves its own
+    // local socket.
+    linked.target.serve_ipc();
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    // The command keeps the first signal. The shell hands its image to
+    // the sleep, and the sleep keeps that rule.
+    let command = format!(
+        "trap '' TERM; echo $$ > {}; exec sleep 600",
+        pid_file.display()
+    );
+    let child = linked.spawn_exec("C", &["--", &command]);
+    let remote = wait_for_pid(&pid_file).await;
+
+    let controller_prefix = linked.controller.device_id().full()[..12].to_string();
+    let asked = Instant::now();
+    let revoke = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", linked.target.dir())
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .args(["grant", "revoke", &controller_prefix])
+        .output()
+        .expect("the revoke command must run");
+    let revoke_took = asked.elapsed();
+    assert!(
+        revoke.status.success(),
+        "the revoke must succeed: {}",
+        String::from_utf8_lossy(&revoke.stderr)
+    );
+
+    let output = wait_for_output(child, Duration::from_secs(30)).await;
+    let gone = process_gone_within(remote, Duration::from_secs(5)).await;
+    let empty = target_holds_no_process(&linked.target, Duration::from_secs(5)).await;
+    signal_process(remote, libc::SIGKILL);
+
+    assert_eq!(output.code, 137, "the code is 128 plus the second signal");
+    assert!(
+        output
+            .stderr
+            .contains(&english.msg_exec_ended_by_signal(9, "SIGKILL")),
+        "the line names the signal of the end: {}",
+        output.stderr
+    );
+    assert!(
+        revoke_took >= Duration::from_secs(5),
+        "the second signal comes after the grace: {revoke_took:?}"
+    );
+    assert!(
+        revoke_took < Duration::from_secs(8),
+        "the revoke keeps its own bound: {revoke_took:?}"
+    );
+    assert!(gone, "the remote command must end with the second signal");
+    assert!(empty, "the Target holds no entry after the bound");
 }
 
 /// A revoke ends the running command with its signal.
@@ -1712,7 +1826,12 @@ async fn lan_cwd_unreadable_exits_one() {
     // process.
     if unsafe { libc::geteuid() } == 0 {
         // The first user of the system reads every directory. The
-        // refusal of this case needs another user.
+        // refusal of this case needs another user, and the unit case
+        // of the capability crate covers this user.
+        eprintln!(
+            "skipped: the first user of the system reads every directory, \
+             so no directory refuses it"
+        );
         return;
     }
     let dir = tempfile::TempDir::new().expect("the directory must exist");

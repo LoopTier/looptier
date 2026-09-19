@@ -602,9 +602,22 @@ async fn service_stop_ends_every_process() {
     let first_gone = !process_lives(first_pid);
     let second_gone = !process_lives(second_pid);
     let empty = fixture.daemon.processes().is_empty();
+    // The Session of the peer still stands here. Both groups therefore
+    // met their signal before the Sessions close.
+    let session_open = fixture
+        .daemon
+        .sessions()
+        .lock()
+        .expect("the table lock must hold")
+        .get(&fixture.peer_id())
+        .is_some();
     end_process(first_pid);
     end_process(second_pid);
 
+    assert!(
+        session_open,
+        "the stop ends both groups before it closes the Sessions"
+    );
     assert_eq!(asked, 2, "the stop asks every process of the Service");
     assert!(first_gone, "the first command must not survive the stop");
     assert!(second_gone, "the second command must not survive the stop");

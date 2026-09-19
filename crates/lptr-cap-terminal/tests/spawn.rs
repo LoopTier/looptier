@@ -238,6 +238,31 @@ async fn login_shell_reads_the_profile() {
     );
 }
 
+/// A command without a named directory runs in the home.
+///
+/// The passwd entry of the Service user names the home. A command
+/// without a named working directory therefore starts there.
+///
+/// Falsification: let `SpawnRequest::prepare` (`src/spawn.rs`) take
+/// the root directory for a command without a named one. The case then
+/// reads another path and goes RED.
+#[tokio::test]
+async fn the_default_directory_is_the_home_of_the_user() {
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request = SpawnRequest::prepare(sh_user(home.path()), &["pwd".to_string()], None)
+        .expect("the request must build");
+    assert_eq!(
+        request.cwd(),
+        home.path(),
+        "the request holds the home of the user"
+    );
+    let (stdout, _, end) = run(&request).await;
+    assert_eq!(end, ExecEnd::Code(0), "the command must end with zero");
+    let reported = std::fs::canonicalize(stdout.trim_end()).expect("the answer must be a path");
+    let named = std::fs::canonicalize(home.path()).expect("the home must exist");
+    assert_eq!(reported, named, "the command runs in the home of the user");
+}
+
 /// The child reads no standard input.
 ///
 /// A command that reads its input meets the end of the file at once.
