@@ -281,6 +281,12 @@ async fn handle_one_request(
 /// The bound covers a Target that stops under the request.
 const EXEC_ACK_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(10);
 
+/// How long a command waits for the Session of another command.
+///
+/// The dial of the first command runs the handshake and the admission.
+/// The bound covers that work on a slow host.
+const EXEC_DIAL_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(30);
+
 /// What the client of an exec asks for.
 enum ExecClient {
     /// The client asks the Target to end the command.
@@ -387,8 +393,27 @@ async fn handle_terminal_exec_flow(
         Ok(peer) => peer,
         Err(error) => return timed_write_msg(writer, &ServerMsg::err(error)).await,
     };
-    let session = match router::get_or_dial(daemon, &peer).await {
+    // One command of this Point dials a peer at a time. A second
+    // command waits at the gate and then opens its own stream on the
+    // Session of the first.
+    let gate = daemon.dial_gate(&peer);
+    let hold = tokio::time::timeout(EXEC_DIAL_WAIT, gate.lock()).await.ok();
+    let opened = match daemon.session_request(&peer) {
+        Ok(Some(session)) => Ok(session),
+        _ => router::get_or_dial(daemon, &peer).await,
+    };
+    drop(hold);
+    let session = match opened {
         Ok(session) => session,
+        // Another command of this Point dials the same peer. The
+        // Session of that dial carries this command too.
+        Err(crate::DialError::AdmissionBusy) => match wait_for_session(daemon, &peer).await {
+            Some(session) => session,
+            None => {
+                let error = crate::DialError::AdmissionBusy;
+                return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+            }
+        },
         Err(error) => {
             return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
         }
@@ -435,6 +460,25 @@ async fn handle_terminal_exec_flow(
     let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
     client.abort();
     result
+}
+
+/// Wait for the Session that another command of this Point opens.
+///
+/// One candidate of a peer runs its admission at a time. A second
+/// command of the same Point therefore waits here, and then it opens
+/// its own stream on that one Session.
+async fn wait_for_session(
+    daemon: &Arc<Daemon>,
+    peer: &lptr_identity::DeviceId,
+) -> Option<crate::session_lifecycle::SessionRequest> {
+    let deadline = tokio::time::Instant::now() + EXEC_DIAL_WAIT;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(session)) = daemon.session_request(peer) {
+            return Some(session);
+        }
+        tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
+    }
+    None
 }
 
 /// Carry the messages of one exec between the Target and the client.

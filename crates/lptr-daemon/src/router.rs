@@ -1100,6 +1100,14 @@ pub fn dial_error_to_msg(err: DialError) -> ServerMsg {
 pub fn dial_error_to_ipc(err: DialError) -> IpcError {
     match err {
         DialError::NoLink => IpcError::simple(ERR_NO_LINK, "error-no-link"),
+        DialError::AdmissionBusy => {
+            let mut args = BTreeMap::new();
+            args.insert(
+                "detail".to_string(),
+                crate::session_lifecycle::AdmissionError::NoAdmissionPlace.to_string(),
+            );
+            IpcError::with_args(ERR_DIAL_FAILED, "error-dial-failed", args)
+        }
         DialError::PeerRejected => IpcError::simple(ERR_PEER_REJECTED, "error-peer-rejected"),
         DialError::PeerBindingMismatch => {
             IpcError::simple(ERR_PEER_BINDING_MISMATCH, "error-peer-binding-mismatch")

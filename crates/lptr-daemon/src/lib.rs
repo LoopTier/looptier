@@ -555,6 +555,13 @@ pub struct Daemon {
     terminal: Arc<TerminalService>,
     /// The running `grant add` flows, keyed by the Device ID of the peer.
     in_flight_grants: InFlightGrants,
+    /// The dial gate of each peer.
+    ///
+    /// One command of this Point dials a peer at a time. A second
+    /// command waits at the gate and then finds the Session of the
+    /// first. Two dials of one peer would give two Sessions, and the
+    /// second would replace the first.
+    dial_gates: Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
     /// The lock of one route record.
     ///
     /// A record loads the hint file, changes one entry, and saves the
@@ -1529,6 +1536,7 @@ impl Daemon {
             processes,
             terminal,
             in_flight_grants: Arc::new(Mutex::new(HashMap::new())),
+            dial_gates: Mutex::new(HashMap::new()),
             route_write: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-util"))]
             step_pauses: session_lifecycle::StepPauses::default(),
@@ -1648,6 +1656,26 @@ impl Daemon {
             return lptr_secure::KeyUpdatePolicy::with_triggers(bytes, time);
         }
         lptr_secure::KeyUpdatePolicy::new()
+    }
+
+    /// Return the dial gate of one peer.
+    ///
+    /// The caller holds the gate while it opens a Session of that peer.
+    /// A second caller then finds the Session of the first. A poisoned
+    /// map gives a gate of its own, which is the answer of a Service
+    /// without the map.
+    pub fn dial_gate(&self, peer: &DeviceId) -> Arc<tokio::sync::Mutex<()>> {
+        let Ok(mut gates) = self.dial_gates.lock() else {
+            return Arc::new(tokio::sync::Mutex::new(()));
+        };
+        // A gate that no caller holds leaves the map, so the table
+        // follows the peers that work now.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
+        Arc::clone(
+            gates
+                .entry(peer.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
     }
 
     /// Return the terminal capability of this Service.
@@ -4596,6 +4624,11 @@ where
 /// Errors from the outbound dial.
 #[derive(Debug)]
 pub enum DialError {
+    /// Another request of this Point holds the admission of the peer.
+    ///
+    /// One candidate of a peer runs its admission at a time. A second
+    /// request of the same Point waits for the Session of the first.
+    AdmissionBusy,
     /// The peer is not in the trust store.
     NoLink,
     /// No address is available for the peer.
@@ -4623,6 +4656,9 @@ pub enum DialError {
 impl std::fmt::Display for DialError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::AdmissionBusy => {
+                write!(f, "{}", session_lifecycle::AdmissionError::NoAdmissionPlace)
+            }
             Self::NoLink => write!(f, "the peer is not linked"),
             Self::NoAddress => write!(f, "no address available for the peer"),
             Self::ConnectFailed(d) => write!(f, "connect failed: {d}"),
@@ -4894,6 +4930,7 @@ pub async fn dial_session_by_id(
 pub(crate) fn admission_error_to_dial(error: AdmissionError) -> DialError {
     match error {
         AdmissionError::TrustChanged => DialError::NoLink,
+        AdmissionError::NoAdmissionPlace => DialError::AdmissionBusy,
         AdmissionError::PeerMismatch => DialError::PeerBindingMismatch,
         AdmissionError::LockPoisoned => DialError::LockPoisoned,
         other => DialError::ConnectFailed(other.to_string()),
