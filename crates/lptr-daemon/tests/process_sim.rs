@@ -1,0 +1,297 @@
+//! Simulation tests of the stop of one process of the Service.
+//!
+//! The Target is a real Service with its process registry and its
+//! terminal capability. The Controller end is a raw peer that the case
+//! drives frame by frame. No real network takes part, and every
+//! command is a real child process of the test.
+
+mod common;
+
+use common::exec::{ExecFixture, STEP};
+use lptr_daemon::ProcessEntry;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The command of a case that runs until the Target ends it.
+const RUNNING_COMMAND: &str = "sleep 600";
+
+/// The command of a case that keeps the first signal.
+///
+/// The shell ignores SIGTERM. Its loop starts a new command after
+/// every signal, so the process group stays alive. Only the second
+/// signal ends the group.
+const TRAPPED_COMMAND: &str = "trap '' TERM; while true; do sleep 600; done";
+
+/// The number of the signal that asks a process to end.
+const SIGTERM_NUMBER: i32 = 15;
+
+/// The number of the signal that ends a process.
+const SIGKILL_NUMBER: i32 = 9;
+
+/// The grace between the two signals of one end.
+const END_GRACE: Duration = Duration::from_secs(5);
+
+/// Report whether one process group still holds a process.
+fn group_lives(pgid: i32) -> bool {
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. Signal zero reaches no process, and a negative first
+    // argument names the process group.
+    unsafe { libc::kill(-pgid, 0) == 0 }
+}
+
+/// Wait until one process group of the operating system is gone.
+async fn group_gone_within(pgid: i32, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if !group_lives(pgid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    !group_lives(pgid)
+}
+
+/// The one entry that the registry of the Target holds.
+fn only_entry(fixture: &ExecFixture) -> ProcessEntry {
+    let entries = fixture.daemon.processes().list(None);
+    assert_eq!(entries.len(), 1, "the registry must hold one entry");
+    entries.into_iter().next().expect("the entry must stand")
+}
+
+/// The process group of one running entry.
+///
+/// The entry carries the group after the spawn. The case reads it
+/// before the end, so it can watch the group in the operating system.
+fn group_of(entry: &ProcessEntry) -> i32 {
+    entry.pgid.expect("the running entry must carry its group")
+}
+
+// ---------------------------------------------------------------------------
+// Cases
+// ---------------------------------------------------------------------------
+
+/// The stop ends the process and the Controller reads the signal.
+///
+/// The Controller runs one command. The owner of the Target stops it
+/// by its registry identifier. The stop answers the number of the
+/// first signal, the exec of the Controller reads the same number, and
+/// the process group of the command is gone.
+///
+/// Falsification: drop the `self.finish(id)` call of
+/// `ProcessRegistry::stop` (`src/process/registry.rs`). The Target
+/// then signals nothing, the stop waits to its bound, and the case
+/// goes RED at the exit message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_delivers_signal_to_controller_exec() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, RUNNING_COMMAND).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    let entry = only_entry(&fixture);
+    let group = group_of(&entry);
+    assert!(group_lives(group), "the process group of the command runs");
+
+    // The stop runs beside the Controller. The Controller reads the
+    // messages of its command while the Target ends the process.
+    let daemon = Arc::clone(&fixture.daemon);
+    let id = entry.id.clone();
+    let started = Instant::now();
+    let stop = tokio::spawn(async move { daemon.stop_process(&id).await });
+
+    let result = fixture.read_exec(stream_id).await;
+    let answer = tokio::time::timeout(STEP, stop)
+        .await
+        .expect("the stop must answer inside the bound")
+        .expect("the stop task must not panic");
+    let took = started.elapsed();
+
+    assert_eq!(
+        answer,
+        Ok(SIGTERM_NUMBER),
+        "the stop answers the signal that ended the process"
+    );
+    assert!(
+        took < END_GRACE,
+        "a command that ends on the first signal needs no second one: {took:?}"
+    );
+    assert_eq!(
+        result.signal,
+        Some(SIGTERM_NUMBER),
+        "the exec of the Controller carries the same signal"
+    );
+    assert_eq!(result.code, None, "a signal ended the command");
+    assert!(
+        fixture.daemon.processes().get(&entry.id).is_none(),
+        "the entry must leave the registry"
+    );
+    assert!(
+        group_gone_within(group, STEP).await,
+        "no process of the group survives the stop"
+    );
+}
+
+/// A process that keeps the first signal meets the second one.
+///
+/// The command ignores SIGTERM. The Target sends the second signal
+/// five seconds later. The stop answers that number, and the Controller
+/// reads it too.
+///
+/// Falsification: pass `Some(15)` to `remove_ended` in
+/// `RegistryPort::remove` (`src/process/terminal.rs`). The stop then
+/// answers the first signal and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_trapped_process_sigkill_after_five_seconds() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, TRAPPED_COMMAND).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    // The shell installs its trap before the case asks for the end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let entry = only_entry(&fixture);
+    let group = group_of(&entry);
+
+    let daemon = Arc::clone(&fixture.daemon);
+    let id = entry.id.clone();
+    let started = Instant::now();
+    let stop = tokio::spawn(async move { daemon.stop_process(&id).await });
+
+    let result = fixture.read_exec(stream_id).await;
+    let answer = tokio::time::timeout(STEP, stop)
+        .await
+        .expect("the stop must answer inside the bound")
+        .expect("the stop task must not panic");
+    let took = started.elapsed();
+
+    assert_eq!(
+        answer,
+        Ok(SIGKILL_NUMBER),
+        "the stop answers the second signal"
+    );
+    assert!(
+        took >= END_GRACE,
+        "the second signal comes after the grace: {took:?}"
+    );
+    assert_eq!(
+        result.signal,
+        Some(SIGKILL_NUMBER),
+        "the exec of the Controller carries the second signal"
+    );
+    assert!(
+        fixture.daemon.processes().get(&entry.id).is_none(),
+        "the entry must leave the registry"
+    );
+    assert!(
+        group_gone_within(group, STEP).await,
+        "no process of the group survives the second signal"
+    );
+}
+
+/// The stop of an unknown identifier changes nothing.
+///
+/// The Target holds one running command. A stop of another identifier
+/// answers the error, sends no signal, and leaves the entry in the
+/// registry.
+///
+/// Falsification: answer `Ok(15)` for a missing entry in
+/// `ProcessRegistry::stop` (`src/process/registry.rs`). The first
+/// assertion then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_unknown_id_not_found() {
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, RUNNING_COMMAND).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    let entry = only_entry(&fixture);
+    let group = group_of(&entry);
+
+    let answer = fixture.daemon.stop_process("00000000").await;
+    assert!(answer.is_err(), "no entry holds that identifier");
+
+    // The running command keeps its entry and its process group.
+    assert!(
+        fixture.daemon.processes().get(&entry.id).is_some(),
+        "the running entry must stand"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        1,
+        "the registry holds the one entry"
+    );
+    assert!(group_lives(group), "the stop must send no signal");
+
+    // The case ends its command and leaves no process behind.
+    fixture
+        .daemon
+        .stop_process(&entry.id)
+        .await
+        .expect("the stop of the running entry must pass");
+    assert!(
+        group_gone_within(group, STEP).await,
+        "no process of the case survives it"
+    );
+}
+
+/// The stop of the Service ends every entry of the registry.
+///
+/// Two commands of one Controller run, and one of them keeps the first
+/// signal. The stop of the Service ends both groups inside its bound,
+/// and the registry is empty after it.
+///
+/// Falsification: return zero before the wait in
+/// `Daemon::end_all_processes` (`src/lib.rs`). The call then answers
+/// before the ends and the case goes RED at the group of the trapped
+/// command.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn service_stop_ends_every_entry() {
+    let mut fixture = ExecFixture::start().await;
+    // The two streams open before the first command. The answer of
+    // the gate then carries no message of a running command.
+    let first_stream = fixture.open_exec().await;
+    let second_stream = fixture.open_exec().await;
+    fixture.start_command(first_stream, RUNNING_COMMAND).await;
+    fixture.start_command(second_stream, TRAPPED_COMMAND).await;
+    assert!(
+        fixture.wait_for_processes(2).await,
+        "the two commands must start"
+    );
+    // The shell installs its trap before the case asks for the end.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let groups: Vec<i32> = fixture
+        .daemon
+        .processes()
+        .list(None)
+        .iter()
+        .map(group_of)
+        .collect();
+    assert_eq!(groups.len(), 2, "the registry holds two entries");
+
+    let started = Instant::now();
+    let asked = fixture.daemon.end_all_processes().await;
+    let took = started.elapsed();
+
+    assert_eq!(asked, 2, "the stop asks every process to end");
+    assert!(
+        took < lptr_daemon::process::PROCESS_END_DEADLINE,
+        "the stop of the Service ends inside its bound: {took:?}"
+    );
+    assert!(
+        fixture.daemon.processes().is_empty(),
+        "the registry must hold no entry"
+    );
+    for group in groups {
+        assert!(
+            group_gone_within(group, STEP).await,
+            "no process of the group survives the stop of the Service"
+        );
+    }
+}
