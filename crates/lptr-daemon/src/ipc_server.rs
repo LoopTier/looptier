@@ -353,6 +353,45 @@ fn exec_session_lost() -> ServerMsg {
     ServerMsg::err(IpcError::simple(ERR_SESSION_LOST, "error-session-lost"))
 }
 
+/// Map a failed stream of a Session to the error of the client.
+///
+/// A peer that holds no record of this Point refuses it after the
+/// handshake. That refusal carries the line of the ping command, and
+/// never the line of a lost connection.
+async fn stream_error_msg(
+    error: crate::StreamError,
+    session: &crate::session_lifecycle::SessionRequest,
+) -> ServerMsg {
+    match error {
+        crate::StreamError::PeerRejected => {
+            router::dial_error_to_msg(crate::DialError::PeerRejected)
+        }
+        crate::StreamError::DialFailed { detail } => {
+            router::dial_error_to_msg(crate::DialError::ConnectFailed(detail))
+        }
+        crate::StreamError::SessionEnded | crate::StreamError::Refused { .. } => {
+            session_end_msg(session).await
+        }
+    }
+}
+
+/// The error of a Session that ended before the command started.
+///
+/// The Session holds the reason of its end. A peer that refused this
+/// Point after the handshake carries the line of the ping command. A
+/// Session that ended for another reason carries the lost connection.
+async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> ServerMsg {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    if session
+        .try_send(SessionCmd::PingProbe { reply: reply_tx })
+        .is_ok()
+        && let Ok(Err(failure)) = reply_rx.await
+    {
+        return router::probe_failure_to_msg(failure);
+    }
+    exec_session_lost()
+}
+
 /// Handle the `terminal_exec` command with its streaming reply.
 ///
 /// The flow resolves the Point, opens one terminal stream of its
@@ -442,11 +481,16 @@ async fn handle_terminal_exec_flow(
         })
         .is_err()
     {
-        return timed_write_msg(writer, &exec_session_lost()).await;
+        return timed_write_msg(writer, &session_end_msg(&session).await).await;
     }
     let mut handle = match tokio::time::timeout(EXEC_ACK_BOUND, reply_rx).await {
         Ok(Ok(Ok(handle))) => handle,
-        _ => return timed_write_msg(writer, &exec_session_lost()).await,
+        // The Session ended under the command. A peer that refused
+        // this Point at the handshake carries its own line.
+        Ok(Ok(Err(error))) => {
+            return timed_write_msg(writer, &stream_error_msg(error, &session).await).await;
+        }
+        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
     };
 
     // The answer of the gate comes first. A refusal ends the command

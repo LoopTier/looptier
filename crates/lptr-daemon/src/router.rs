@@ -1144,7 +1144,7 @@ pub fn dial_error_to_ipc(err: DialError) -> IpcError {
 /// The refusal names the peer. A close and a reset name a failed dial.
 /// Both answers come from the shared dial mapping, so the probe commands
 /// report them the way the dial does.
-fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
+pub(crate) fn probe_failure_to_msg(failure: crate::ProbeFailure) -> ServerMsg {
     match failure {
         crate::ProbeFailure::PeerRejected => dial_error_to_msg(DialError::PeerRejected),
         crate::ProbeFailure::DialFailed { detail } => {

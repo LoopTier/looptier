@@ -1269,6 +1269,21 @@ pub enum StreamError {
     #[error("the stream is gone")]
     SessionEnded,
 
+    /// The listener refused this device after the handshake.
+    ///
+    /// The peer holds no record of this Point. It closes the Session
+    /// on the first frame, so the stream never opens. The caller
+    /// reports the handshake refusal and not a lost connection.
+    #[error("the peer rejected the connection")]
+    PeerRejected,
+
+    /// The connection ended before the first frame of the peer.
+    #[error("the dial failed: {detail}")]
+    DialFailed {
+        /// What the stream reported.
+        detail: String,
+    },
+
     /// The mux of the Session refused the stream.
     #[error("the session refused the stream: {detail}")]
     Refused {
@@ -1474,6 +1489,20 @@ pub enum ProbeFailure {
         /// What the stream reported.
         detail: String,
     },
+}
+
+/// The stream error of a Session that ended.
+///
+/// A Session without a recorded failure ended for another reason. The
+/// caller then reports the lost stream.
+fn stream_error_of(failure: Option<&ProbeFailure>) -> StreamError {
+    match failure {
+        Some(ProbeFailure::PeerRejected) => StreamError::PeerRejected,
+        Some(ProbeFailure::DialFailed { detail }) => StreamError::DialFailed {
+            detail: detail.clone(),
+        },
+        None => StreamError::SessionEnded,
+    }
 }
 
 /// Classify a stream failure before the first frame of the peer.
@@ -4513,11 +4542,42 @@ where
                                             continue;
                                         }
                                     };
-                                    if let Err(reason) =
+                                    if let Err(mut reason) =
                                         write_session_frame(&mut stream, &mut key_update, &frame)
                                             .await
                                     {
-                                        let _ = reply.send(Err(StreamError::SessionEnded));
+                                        // The listener checks the key of
+                                        // the dialer after the handshake
+                                        // of the dialer. Its refusal
+                                        // therefore waits in the stream,
+                                        // and one read brings it out.
+                                        let mut failed = StreamError::SessionEnded;
+                                        if is_dialer && !peer_frame_seen {
+                                            let alert =
+                                                lptr_secure::session::refusal_after_write_failure(
+                                                    &mut stream,
+                                                    lptr_secure::SecureError::Io {
+                                                        context: "write the stream open".to_string(),
+                                                        source: std::io::Error::from(
+                                                            std::io::ErrorKind::BrokenPipe,
+                                                        ),
+                                                    },
+                                                )
+                                                .await;
+                                            if matches!(
+                                                alert,
+                                                lptr_secure::SecureError::PeerRejected
+                                            ) {
+                                                reason = SessionCloseReason::PeerRejected;
+                                                failed = StreamError::PeerRejected;
+                                            }
+                                            let probe = probe_failure_before_first_frame(alert);
+                                            if matches!(failed, StreamError::SessionEnded) {
+                                                failed = stream_error_of(Some(&probe));
+                                            }
+                                            dial_failure = Some(probe);
+                                        }
+                                        let _ = reply.send(Err(failed));
                                         break reason;
                                     }
                                     let handle = hand_out_stream(&mut open_streams, stream_id);
@@ -4733,8 +4793,10 @@ where
                 let _ = reply.send(GrantStreamAnswer::SessionEnded);
             }
             SessionCmd::OpenStream { reply, .. } => {
-                // The Session is gone, so no stream can open.
-                let _ = reply.send(Err(StreamError::SessionEnded));
+                // The Session is gone, so no stream can open. The
+                // reason of the end follows, so the caller tells a
+                // refusal of the peer from a lost connection.
+                let _ = reply.send(Err(stream_error_of(dial_failure.as_ref())));
             }
         }
     }
