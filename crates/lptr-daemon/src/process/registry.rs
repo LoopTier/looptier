@@ -501,6 +501,38 @@ mod tests {
             .expect("the registration must pass")
     }
 
+    /// The stop of the Service reaches a command before its spawn.
+    ///
+    /// The Target registers the entry before it starts the process. A
+    /// stop in that moment must reach the entry too: the owner reads
+    /// the ask and ends the command as soon as it holds a group.
+    ///
+    /// Falsification: let `end_all_by` pass over an entry in
+    /// `ProcessState::Starting`. The count and the signal then go RED.
+    #[tokio::test]
+    async fn the_stop_reaches_a_command_before_its_spawn() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(9);
+
+        let entry = register(&registry, &controller);
+        assert_eq!(
+            registry.get(&entry.id).expect("the entry must stand").state,
+            ProcessState::Starting,
+            "the entry stands before the spawn"
+        );
+
+        assert_eq!(registry.end_all(), 1, "the stop asks every entry");
+        assert!(
+            entry.end.asked(),
+            "the owner of the command must read the ask"
+        );
+        assert_eq!(
+            registry.get(&entry.id).expect("the entry must stand").state,
+            ProcessState::Ending,
+            "the entry of the command ends"
+        );
+    }
+
     /// The entry stands before the spawn and leaves after the status.
     ///
     /// The Target registers the entry first, so a revoke or a Service
