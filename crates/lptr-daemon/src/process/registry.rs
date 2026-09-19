@@ -617,6 +617,34 @@ mod tests {
         assert_eq!(signal.wait().await, due, "every waiter reads one bound");
     }
 
+    /// Register one entry with its kind, command, and start time.
+    fn register_one(
+        registry: &ProcessRegistry,
+        controller: &DeviceId,
+        kind: ProcessKind,
+        command: &str,
+        started_at: u64,
+    ) -> ProcessEntry {
+        registry
+            .register(
+                kind,
+                controller,
+                PathBuf::from("/tmp"),
+                command.to_string(),
+                started_at,
+            )
+            .expect("the registration must pass")
+    }
+
+    /// The identifiers of one list, in the order of the list.
+    fn listed_ids(registry: &ProcessRegistry, kind: Option<ProcessKind>) -> Vec<String> {
+        registry
+            .list(kind)
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
     /// The stop of the Service reaches a command before its spawn.
     ///
     /// The Target registers the entry before it starts the process. A
@@ -816,6 +844,290 @@ mod tests {
             other => panic!("expected the service bound, got {other:?}"),
         }
         assert_eq!(registry.len(), MAX_PROCESSES);
+    }
+
+    /// The list answers the entries in start order.
+    ///
+    /// Two Controllers run one command each, and one Controller runs a
+    /// second command. The row of the first registration comes first.
+    /// The start time holds whole seconds, so two entries of one
+    /// second keep the order of their registrations.
+    ///
+    /// An entry that leaves the table leaves the list with it.
+    ///
+    /// Falsification: sort the list by the reverse rank in `list`. The
+    /// first order assertion then goes RED.
+    #[test]
+    fn list_in_start_order() {
+        let registry = ProcessRegistry::new();
+        let first = test_id(51);
+        let second = test_id(52);
+
+        let a = register_one(
+            &registry,
+            &first,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+        let b = register_one(
+            &registry,
+            &second,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+        let c = register_one(
+            &registry,
+            &first,
+            ProcessKind::Terminal,
+            "echo three",
+            1_700_000_001,
+        );
+
+        assert_eq!(
+            listed_ids(&registry, None),
+            vec![a.id.clone(), b.id.clone(), c.id.clone()],
+            "the rows follow the registrations"
+        );
+
+        let rows = registry.list(None);
+        assert_eq!(
+            rows[0].controller, first,
+            "the first row keeps its Controller"
+        );
+        assert_eq!(
+            rows[1].controller, second,
+            "the second row keeps its Controller"
+        );
+        assert_eq!(
+            rows[0].command, "sleep 600",
+            "the row keeps the command text"
+        );
+        assert_eq!(
+            rows[2].started_at, 1_700_000_001,
+            "the row keeps the start time"
+        );
+
+        registry.remove(&b.id);
+        assert_eq!(
+            listed_ids(&registry, None),
+            vec![a.id, c.id],
+            "an entry that leaves the table leaves the list"
+        );
+    }
+
+    /// The list of one kind holds the entries of that kind alone.
+    ///
+    /// Falsification: drop the kind filter of `list`. The count of the
+    /// terminal list then goes RED.
+    #[test]
+    fn list_filters_by_kind() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(61);
+
+        let command = register_one(
+            &registry,
+            &controller,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+        let agent = register_one(
+            &registry,
+            &controller,
+            ProcessKind::Agent,
+            "agent run",
+            1_700_000_001,
+        );
+
+        assert_eq!(
+            listed_ids(&registry, Some(ProcessKind::Terminal)),
+            vec![command.id.clone()],
+            "the terminal list holds the command alone"
+        );
+        assert_eq!(
+            listed_ids(&registry, Some(ProcessKind::Agent)),
+            vec![agent.id.clone()],
+            "the agent list holds the agent entry alone"
+        );
+        assert_eq!(
+            listed_ids(&registry, None),
+            vec![command.id, agent.id],
+            "the list of every kind holds both entries"
+        );
+        assert_eq!(
+            ProcessKind::from_word("terminal"),
+            Some(ProcessKind::Terminal)
+        );
+        assert_eq!(ProcessKind::from_word("agent"), Some(ProcessKind::Agent));
+        assert_eq!(
+            ProcessKind::from_word("shell"),
+            None,
+            "no kind holds that word"
+        );
+    }
+
+    /// The agent list of this release is empty.
+    ///
+    /// No capability registers an agent process yet. The filter
+    /// therefore answers the empty list, and the terminal commands
+    /// stay in the table.
+    ///
+    /// Falsification: let `list` answer every entry for the agent
+    /// kind. The empty assertion then goes RED.
+    #[test]
+    fn list_agent_is_empty() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(71);
+        register_one(
+            &registry,
+            &controller,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+        register_one(
+            &registry,
+            &controller,
+            ProcessKind::Terminal,
+            "sleep 300",
+            1_700_000_001,
+        );
+
+        assert!(
+            registry.list(Some(ProcessKind::Agent)).is_empty(),
+            "no entry carries the agent kind"
+        );
+        assert_eq!(
+            registry.list(Some(ProcessKind::Terminal)).len(),
+            2,
+            "the two commands stay in the table"
+        );
+        assert_eq!(registry.list(None).len(), 2, "the table holds two entries");
+    }
+
+    /// The lookup of an ended entry answers nothing.
+    ///
+    /// The entry stands while the process runs. It leaves after the
+    /// exit status, and the lookup of its identifier then answers
+    /// nothing. An identifier that no entry ever held answers nothing
+    /// too.
+    ///
+    /// Falsification: keep the entry in the table in `remove`. The
+    /// assertion after the end then goes RED.
+    #[test]
+    fn get_of_ended_id_is_none() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(81);
+        let entry = register_one(
+            &registry,
+            &controller,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+
+        assert!(registry.mark_running(&entry.id, 4242, -4242));
+        let running = registry.get(&entry.id).expect("the entry must stand");
+        assert_eq!(running.state, ProcessState::Running);
+        assert_eq!(running.pid, Some(4242));
+
+        assert!(registry.finish(&entry.id).is_some());
+        registry.remove(&entry.id);
+        assert!(
+            registry.get(&entry.id).is_none(),
+            "the ended entry answers nothing"
+        );
+        assert!(
+            registry.get("00000000").is_none(),
+            "an unknown identifier answers nothing"
+        );
+        assert!(registry.list(None).is_empty(), "the table holds no entry");
+    }
+
+    /// The reply form names the Controller of the process.
+    ///
+    /// The display name comes from the record of the Controller. A
+    /// Controller without a record takes the empty name, and the short
+    /// Device ID still names it.
+    ///
+    /// Falsification: answer the empty name in `Daemon::process_info`
+    /// (`src/lib.rs`). The name assertion then goes RED.
+    #[test]
+    fn info_carries_controller_name() {
+        let directory = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon = crate::Daemon::start(directory.path().to_path_buf())
+            .expect("the service state must build");
+
+        let key = lptr_identity::SpkiDer::from(vec![42u8; 91]);
+        let controller = DeviceId::from_spki(key.as_bytes());
+        {
+            let mut store = daemon
+                .trust_store()
+                .lock()
+                .expect("the trust store lock must hold");
+            store
+                .insert(lptr_trust::store::PeerRecord {
+                    device_id: controller.clone(),
+                    public_key_spki: key,
+                    display_name: "desk".to_string(),
+                    linked_at: 1,
+                    last_seen: 1,
+                    control_grant: Some(lptr_trust::store::ControlGrant {
+                        controller_id: controller.clone(),
+                        granted_at: 1,
+                        capabilities: Vec::new(),
+                    }),
+                    control_link: None,
+                })
+                .expect("the record must be written");
+        }
+
+        let entry = register_one(
+            daemon.processes(),
+            &controller,
+            ProcessKind::Terminal,
+            "sleep 600",
+            1_700_000_000,
+        );
+        daemon.processes().mark_running(&entry.id, 4242, -4242);
+        let entry = daemon
+            .processes()
+            .get(&entry.id)
+            .expect("the entry must stand");
+        let info = daemon.process_info(&entry);
+
+        assert_eq!(
+            info.controller_name, "desk",
+            "the name comes from the record"
+        );
+        assert_eq!(info.controller_short_id, controller.short());
+        assert_eq!(info.id, entry.id);
+        assert_eq!(info.kind, "terminal");
+        assert_eq!(info.state, "running");
+        assert_eq!(info.command, "sleep 600");
+        assert_eq!(info.cwd, "/tmp");
+        assert_eq!(info.pid, Some(4242));
+        assert_eq!(
+            info.started, "2023-11-14 22:13 UTC",
+            "the start time carries the time form of the point table"
+        );
+
+        // A Controller without a record takes the empty name.
+        let stranger = DeviceId::from_spki(&[7u8; 91]);
+        let other = register_one(
+            daemon.processes(),
+            &stranger,
+            ProcessKind::Terminal,
+            "sleep 300",
+            1_700_000_001,
+        );
+        let other = daemon.process_info(&other);
+        assert_eq!(other.controller_name, "", "no record names the Controller");
+        assert_eq!(other.controller_short_id, stranger.short());
+        assert_eq!(other.pid, None, "no process number before the spawn");
+        assert_eq!(other.state, "starting");
     }
 
     /// The owner of a process wakes up at the end signal.
