@@ -813,29 +813,57 @@ async fn lan_first_byte_within_200ms_on_lan() {
 /// two commands then meet on one stream and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_two_execs_at_once() {
-    let linked = Linked::start().await;
-    let slow = linked.exec(&["--", "sleep 3; echo a; exit 1"]);
-    let quick = linked.exec(&["--", "sleep 1; echo b; exit 2"]);
+    let mut linked = Linked::start().await;
+    // The count of the Target comes from its own status screen.
+    linked.target.serve_ipc();
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+    let start = Instant::now();
+    let slow = async {
+        let output = linked.exec(&["--", "sleep 3; echo a; exit 1"]).await;
+        (output, start.elapsed())
+    };
+    let quick = async {
+        let output = linked.exec(&["--", "sleep 1; echo b; exit 2"]).await;
+        (output, start.elapsed())
+    };
     let counted = async {
         // Both entries stand while the two commands run.
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut seen = 0;
+        let mut screen = String::new();
         while Instant::now() < deadline {
             seen = seen.max(linked.target.daemon.processes().len());
             if seen >= 2 {
+                // The status screen of the Target names the same count.
+                let status = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+                    .env("LPTR_DATA_DIR", linked.target.dir())
+                    .env("LC_ALL", "C")
+                    .env("LANG", "C")
+                    .arg("status")
+                    .output()
+                    .expect("the status command must run");
+                screen = String::from_utf8_lossy(&status.stdout).into_owned();
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        seen
+        (seen, screen)
     };
-    let (slow, quick, seen) = tokio::join!(slow, quick, counted);
+    let ((slow, slow_at), (quick, quick_at), (seen, screen)) = tokio::join!(slow, quick, counted);
 
     assert_eq!(seen, 2, "the registry holds one entry per command");
+    assert!(
+        screen.contains(&english.status_processes_line(2)),
+        "the status screen of the Target names two processes: {screen}"
+    );
     assert_eq!(quick.stdout_text(), "b\n", "each command keeps its output");
     assert_eq!(quick.code, 2, "each command keeps its code");
     assert_eq!(slow.stdout_text(), "a\n", "each command keeps its output");
     assert_eq!(slow.code, 1, "each command keeps its code");
+    assert!(
+        quick_at < slow_at,
+        "the quick command ends first: {quick_at:?} and {slow_at:?}"
+    );
     assert_eq!(
         linked.target.daemon.processes().len(),
         0,
@@ -1664,5 +1692,58 @@ async fn lan_service_stop_on_target_ends_process() {
     assert_ne!(
         second_out.code, 0,
         "the second command line reports the end"
+    );
+}
+
+/// A working directory that the Target cannot read refuses the command.
+///
+/// The Target checks the directory before it starts anything. The
+/// command line prints the catalog line of that refusal and exits with
+/// one.
+///
+/// Falsification: drop the read check of `check_cwd`
+/// (`lptr-cap-terminal/src/spawn.rs`). The Target then starts the
+/// command and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_cwd_unreadable_exits_one() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: `geteuid` takes no argument and reads no memory of this
+    // process.
+    if unsafe { libc::geteuid() } == 0 {
+        // The first user of the system reads every directory. The
+        // refusal of this case needs another user.
+        return;
+    }
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let closed = dir.path().join("closed");
+    std::fs::create_dir(&closed).expect("the directory must exist");
+    let mut mode = std::fs::metadata(&closed)
+        .expect("the directory must exist")
+        .permissions();
+    mode.set_mode(0o000);
+    std::fs::set_permissions(&closed, mode).expect("the mode must apply");
+
+    let linked = Linked::start().await;
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+    let output = linked
+        .exec(&["--cwd", &closed.to_string_lossy(), "--", "pwd"])
+        .await;
+
+    assert_eq!(output.code, 1, "a refused command exits with one");
+    assert!(
+        output.stderr.contains(&english.get("error-cwd-unreadable")),
+        "the line names the unreadable directory: {}",
+        output.stderr
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refused command writes no output: {:?}",
+        output.stdout
+    );
+    assert_eq!(
+        linked.target.daemon.processes().len(),
+        0,
+        "the refusal starts no process on the Target"
     );
 }

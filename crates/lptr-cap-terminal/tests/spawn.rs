@@ -254,12 +254,16 @@ async fn stdin_is_closed() {
 #[tokio::test]
 async fn new_process_group_per_exec() {
     let home = tempfile::TempDir::new().expect("the home must exist");
-    let request = SpawnRequest::prepare(
-        sh_user(home.path()),
-        &["sleep".to_string(), "30".to_string()],
-        None,
-    )
-    .expect("the request must build");
+    let first_file = home.path().join("first.pid");
+    let second_file = home.path().join("second.pid");
+    // Two children of one command share the group of that command.
+    let command = format!(
+        "sleep 30 & echo $! > {}; sleep 30 & echo $! > {}; wait",
+        first_file.display(),
+        second_file.display()
+    );
+    let request = SpawnRequest::prepare(sh_user(home.path()), &[command], None)
+        .expect("the request must build");
     let mut spawned = spawn(&request).expect("the command must start");
     let pgid = spawned.pgid;
     assert_eq!(
@@ -275,6 +279,24 @@ async fn new_process_group_per_exec() {
     let child_group = unsafe { libc::getpgid(pgid) };
     assert_eq!(child_group, pgid, "the child sits in its own group");
     assert!(group_lives(pgid), "the group of the command runs");
+
+    // Both children of the command sit in the group of the command.
+    let first = read_pid(&first_file).await;
+    let second = read_pid(&second_file).await;
+    assert_ne!(first, second, "the command starts two children");
+    // SAFETY: `getpgid` reads the group of one process. It takes one
+    // number and touches no memory of this process.
+    assert_eq!(
+        unsafe { libc::getpgid(first) },
+        pgid,
+        "the first child sits in the group of the command"
+    );
+    // SAFETY: the same call for the second child.
+    assert_eq!(
+        unsafe { libc::getpgid(second) },
+        pgid,
+        "the second child sits in the group of the command"
+    );
 
     end_group(pgid, Duration::from_millis(50)).await;
     let status = tokio::time::timeout(STEP, spawned.child.wait())
@@ -761,4 +783,18 @@ async fn the_credit_window_never_passes_its_first_size() {
         1000,
         "one grant of every byte still stops at the ceiling"
     );
+}
+
+/// Read the number that one command wrote into a file.
+async fn read_pid(path: &Path) -> i32 {
+    let deadline = std::time::Instant::now() + STEP;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the command must write its process number to {path:?}");
 }

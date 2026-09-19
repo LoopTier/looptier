@@ -307,11 +307,16 @@ async fn exec_log_lines_redacted() {
     let guard = tracing::subscriber::set_default(subscriber);
 
     let mut fixture = ExecFixture::start().await;
+    let peer_short = fixture.peer_id().short();
     let stream_id = fixture.open_exec().await;
     let command = "echo MARKER-7f3a";
     fixture.start_command(stream_id, command).await;
     let result = fixture.read_exec(stream_id).await;
     assert_eq!(result.stdout, b"MARKER-7f3a\n", "the command must run");
+    let process = result
+        .id
+        .clone()
+        .expect("the Controller must read the registry identifier");
 
     drop(guard);
     let log = sink.text();
@@ -349,6 +354,20 @@ async fn exec_log_lines_redacted() {
         log.contains("status=code 0"),
         "the end line names the exit status: {log}"
     );
+    for word in ["exec start", "exec end"] {
+        let line = log
+            .lines()
+            .find(|line| line.contains(word))
+            .unwrap_or_else(|| panic!("the Target must write the {word} line: {log}"));
+        assert!(
+            line.contains(&format!("peer={peer_short}")),
+            "the {word} line names the short identifier of the peer: {line}"
+        );
+        assert!(
+            line.contains(&format!("process={process}")),
+            "the {word} line names the registry identifier: {line}"
+        );
+    }
 }
 
 /// The stream close ends the process group of the command.

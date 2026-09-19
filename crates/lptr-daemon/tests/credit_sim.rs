@@ -1448,6 +1448,78 @@ impl ControllerFixture {
     }
 }
 
+/// The log of the Controller holds no command text and no output.
+///
+/// The Controller relays the command and its output. No line of its
+/// debug log carries one byte of either.
+///
+/// Falsification: write the command text of `handle_terminal_exec_flow`
+/// (`src/ipc_server.rs`) into a `tracing::debug!` line. The scan then
+/// finds the marker and the case goes RED.
+#[tokio::test]
+async fn the_controller_log_holds_no_command_text() {
+    /// The marker that stands for the command and its output.
+    const MARKER: &str = "MARKER-7f3a";
+
+    let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer = Arc::clone(&sink);
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+        .with_writer(move || LogWriter(Arc::clone(&writer)))
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    let mut fixture = ControllerFixture::start().await;
+    fixture.send_request(&format!("echo {MARKER}")).await;
+    let stream_id = fixture.admit_exec_stream().await;
+    match fixture.next_exec_message(stream_id).await {
+        lptr_cap_terminal::ExecMsg::Start { words, .. } => {
+            assert_eq!(
+                words,
+                vec![format!("echo {MARKER}")],
+                "the command reaches the Target"
+            );
+        }
+        other => panic!("the Service must send the start, got {}", other.kind()),
+    }
+    fixture
+        .send_exec_message(
+            stream_id,
+            &lptr_cap_terminal::ExecMsg::Output {
+                fd: 1,
+                data: format!("{MARKER}\n").into_bytes(),
+            },
+        )
+        .await;
+    fixture.drain_for(Duration::from_millis(200)).await;
+
+    drop(guard);
+    let log =
+        String::from_utf8_lossy(&sink.lock().unwrap_or_else(|held| held.into_inner())).into_owned();
+    assert!(
+        !log.contains(MARKER),
+        "no line of the Controller holds the command or its output: {log}"
+    );
+}
+
+/// A writer that keeps every byte of the captured log.
+struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|held| held.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// The answer of the gate gives its credit back to the Target.
 ///
 /// The Target spends credit on the answer of its own gate. The
