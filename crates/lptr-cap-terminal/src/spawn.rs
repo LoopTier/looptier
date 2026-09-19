@@ -42,6 +42,24 @@ pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The time between the SIGTERM and the SIGKILL of a process group.
 pub const END_GRACE: Duration = Duration::from_secs(5);
 
+/// The directory that lists the open descriptors of this process.
+///
+/// Linux holds the list under the process directory. The other systems
+/// of this project hold it under the device directory.
+#[cfg(target_os = "linux")]
+const DESCRIPTOR_DIR: &str = "/proc/self/fd";
+
+/// The directory that lists the open descriptors of this process.
+#[cfg(not(target_os = "linux"))]
+const DESCRIPTOR_DIR: &str = "/dev/fd";
+
+/// The highest descriptor that the fallback sweep covers.
+///
+/// The sweep runs when the descriptor directory does not read. It
+/// stops at this number. One spawn therefore holds a bounded amount of
+/// work.
+const DESCRIPTOR_SWEEP_LIMIT: i32 = 65_536;
+
 /// The first buffer of the passwd lookup, in bytes.
 const PASSWD_BUFFER: usize = 1024;
 
@@ -329,6 +347,35 @@ pub struct Spawned {
     pub pgid: i32,
 }
 
+/// The open descriptors of this process above the standard three.
+///
+/// The Service holds descriptors of its own: the lock file, the local
+/// socket, every live connection. A command of a Controller must
+/// inherit none of them. The list comes from the descriptor directory
+/// of the system.
+///
+/// The call reads the directory, so it allocates. The caller therefore
+/// runs it before the fork. A system without that directory gives the
+/// bounded sweep instead. The child then still loses every descriptor
+/// of the Service.
+fn open_descriptors() -> Vec<i32> {
+    let Ok(entries) = std::fs::read_dir(DESCRIPTOR_DIR) else {
+        return (3..DESCRIPTOR_SWEEP_LIMIT).collect();
+    };
+    let mut open = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(text) = name.to_str() else { continue };
+        let Ok(descriptor) = text.parse::<i32>() else {
+            continue;
+        };
+        if descriptor > 2 {
+            open.push(descriptor);
+        }
+    }
+    open
+}
+
 /// Start one command.
 ///
 /// The child reads nothing: its standard input is the null device. It
@@ -340,7 +387,12 @@ pub struct Spawned {
 /// rest from the profile of the system and of the user. No variable of
 /// the Service reaches the child, so no secret of the Service leaks
 /// through the environment.
+///
+/// The child inherits no descriptor of the Service above the standard
+/// three. Such a descriptor would give the command the lock file, the
+/// local socket, or a live connection.
 pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
+    let inherited = open_descriptors();
     let mut command = Command::new(&request.user.shell);
     command
         .arg("-l")
@@ -358,6 +410,21 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
         .env("PATH", DEFAULT_PATH)
         .process_group(0)
         .kill_on_drop(true);
+    // SAFETY: the closure runs in the child, between the fork and the
+    // exec. It calls `fcntl` alone, which POSIX names
+    // async-signal-safe. It allocates nothing: the list comes from the
+    // parent before the fork. The standard input and the two outputs of
+    // the child carry the numbers 0, 1, and 2 at this point. The list
+    // holds no such number. A descriptor that is already closed answers
+    // with an error, and the closure passes over it.
+    unsafe {
+        command.pre_exec(move || {
+            for descriptor in &inherited {
+                libc::fcntl(*descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            Ok(())
+        });
+    }
     let mut child = command
         .spawn()
         .map_err(|source| SpawnError::Start { source })?;

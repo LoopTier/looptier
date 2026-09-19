@@ -575,3 +575,70 @@ async fn pipe_reader_waits_for_credit() {
     let _ = spawned.child.wait().await;
     let _ = spawned.stderr;
 }
+
+/// The command that lists the descriptors of the child.
+#[cfg(target_os = "linux")]
+const LIST_DESCRIPTORS: &str = "ls /proc/self/fd";
+
+/// The command that lists the descriptors of the child.
+#[cfg(not(target_os = "linux"))]
+const LIST_DESCRIPTORS: &str = "ls /dev/fd";
+
+/// The highest descriptor that a child may hold.
+///
+/// The child keeps the standard input, the two outputs, and the
+/// directory that its own listing opens.
+const HIGHEST_CHILD_DESCRIPTOR: i32 = 3;
+
+/// The child inherits no descriptor of the Service.
+///
+/// The Service holds descriptors of its own: the lock file, the local
+/// socket, every live connection. A test descriptor without the
+/// close-on-exec mark stands for them. The child lists its own
+/// descriptors, and that number is absent.
+///
+/// Falsification: drop the `pre_exec` block of `spawn`
+/// (`src/spawn.rs`). The listing then holds the test descriptor and
+/// the case goes RED.
+#[tokio::test]
+async fn child_inherits_no_descriptor_of_the_service() {
+    use std::os::fd::AsRawFd;
+
+    let file = tempfile::NamedTempFile::new().expect("the file must exist");
+    // The duplicate carries no close-on-exec mark, so a child of this
+    // process would inherit it.
+    // SAFETY: `dup` takes one live descriptor and touches no memory of
+    // this process. The call returns a new descriptor, or -1.
+    let leaked = unsafe { libc::dup(file.as_raw_fd()) };
+    assert!(
+        leaked > 2,
+        "the duplicate must stand above the standard three"
+    );
+
+    let home = tempfile::TempDir::new().expect("the home must exist");
+    let request =
+        SpawnRequest::prepare(sh_user(home.path()), &[LIST_DESCRIPTORS.to_string()], None)
+            .expect("the request must build");
+    let (stdout, stderr, end) = run(&request).await;
+    // SAFETY: the descriptor comes from the `dup` above. No other part
+    // of this case holds it.
+    unsafe { libc::close(leaked) };
+
+    assert_eq!(end, ExecEnd::Code(0), "the listing must pass: {stderr}");
+    let held: Vec<i32> = stdout
+        .split_whitespace()
+        .filter_map(|word| word.parse::<i32>().ok())
+        .collect();
+    assert!(
+        !held.is_empty(),
+        "the child must list its descriptors: {stdout}"
+    );
+    assert!(
+        !held.contains(&leaked),
+        "the child must inherit no descriptor of the service: {held:?}"
+    );
+    assert!(
+        held.iter().all(|fd| *fd <= HIGHEST_CHILD_DESCRIPTOR),
+        "the child must hold the standard descriptors alone: {held:?}"
+    );
+}
