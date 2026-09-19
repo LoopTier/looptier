@@ -101,12 +101,16 @@ async fn stop_delivers_signal_to_controller_exec() {
     let started = Instant::now();
     let stop = tokio::spawn(async move { daemon.stop_process(&id).await });
 
-    let result = fixture.read_exec(stream_id).await;
     let answer = tokio::time::timeout(STEP, stop)
         .await
         .expect("the stop must answer inside the bound")
         .expect("the stop task must not panic");
     let took = started.elapsed();
+    // The reads below run after the answer of the stop. The process
+    // and its entry are therefore gone when the stop answers.
+    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let group_stands = group_lives(group);
+    let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
         answer,
@@ -124,12 +128,12 @@ async fn stop_delivers_signal_to_controller_exec() {
     );
     assert_eq!(result.code, None, "a signal ended the command");
     assert!(
-        fixture.daemon.processes().get(&entry.id).is_none(),
-        "the entry must leave the registry"
+        !entry_stands,
+        "the entry leaves the table before the answer"
     );
     assert!(
-        group_gone_within(group, STEP).await,
-        "no process of the group survives the stop"
+        !group_stands,
+        "no process of the group stands when the stop answers"
     );
 }
 
@@ -161,12 +165,16 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
     let started = Instant::now();
     let stop = tokio::spawn(async move { daemon.stop_process(&id).await });
 
-    let result = fixture.read_exec(stream_id).await;
     let answer = tokio::time::timeout(STEP, stop)
         .await
         .expect("the stop must answer inside the bound")
         .expect("the stop task must not panic");
     let took = started.elapsed();
+    // The reads below run after the answer of the stop. The group is
+    // therefore gone when the stop answers.
+    let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
+    let group_stands = group_lives(group);
+    let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
         answer,
@@ -183,12 +191,12 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
         "the exec of the Controller carries the second signal"
     );
     assert!(
-        fixture.daemon.processes().get(&entry.id).is_none(),
-        "the entry must leave the registry"
+        !entry_stands,
+        "the entry leaves the table before the answer"
     );
     assert!(
-        group_gone_within(group, STEP).await,
-        "no process of the group survives the second signal"
+        !group_stands,
+        "no process of the group stands when the stop answers"
     );
 }
 
