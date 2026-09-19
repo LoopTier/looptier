@@ -471,8 +471,8 @@ impl ProcessRegistry {
     ///
     /// The call raises the end signal of the entry. The owner of the
     /// process then ends the process group: SIGTERM first, SIGKILL
-    /// after the grace. This is the end path of a revoke and of the
-    /// Service stop, and this call adds none of its own.
+    /// after the grace. A revoke and the Service stop run the same
+    /// path. This call adds no path of its own.
     ///
     /// The answer is the number of the signal that ended the process.
     /// A process that ended with its own exit code after the first

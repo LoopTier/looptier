@@ -96,8 +96,8 @@ fn group_of(entry: &ProcessEntry) -> i32 {
 ///
 /// The Controller runs one command. The owner of the Target stops it
 /// by its registry identifier. The stop answers the number of the
-/// first signal, the exec of the Controller reads the same number, and
-/// the process group of the command is gone.
+/// first signal. The exec of the Controller reads the same number,
+/// and the process group of the command is gone.
 ///
 /// Falsification: drop the `self.finish(id)` call of
 /// `ProcessRegistry::stop` (`src/process/registry.rs`). The Target

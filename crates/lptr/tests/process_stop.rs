@@ -191,9 +191,9 @@ async fn first_group(fixture: &Fixture) -> i32 {
 ///
 /// The owner of the Target reads the table and stops the row of the
 /// command. The stop answers inside one second, and its line names the
-/// process and the first signal. The entry leaves the table, the
-/// process group is gone, and the Controller reports 128 plus the
-/// number of the signal.
+/// process and the first signal. The entry leaves the table and the
+/// process group is gone. The Controller reports 128 plus the number
+/// of the signal.
 ///
 /// Falsification: answer before the wait in `ProcessRegistry::stop`
 /// (`lptr-daemon/src/process/registry.rs`). The stop then returns
@@ -589,9 +589,9 @@ async fn lan_stop_lines_localized() {
 ///
 /// The Target of this case is a real service process. Two commands run
 /// on it, and one of them keeps the first signal. The person stops the
-/// service with SIGTERM. The first command ends inside the grace, the
-/// second one meets the second signal, and the service exits with zero
-/// inside its bound.
+/// service with SIGTERM. The first command ends inside the grace, and
+/// the second one meets the second signal. The service then exits with
+/// zero inside its bound.
 ///
 /// Falsification: drop the `end_all_processes` call of the shutdown
 /// order in `lptr/src/main.rs`. The two commands then survive the
