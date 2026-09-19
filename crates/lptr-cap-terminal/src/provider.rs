@@ -369,10 +369,10 @@ where
     let mut drain_at: Option<tokio::time::Instant> = None;
 
     // The loop runs while the shell, its process group, or the output
-    // of the command is open. The relay leaves it at three conditions
-    // together: the shell ended, no member of the group lives, and
-    // both pipes gave their last block. The deadline of the end ends
-    // the loop in every other case.
+    // of the command is open. Three conditions together end it. The
+    // shell ended, no member of the group lives, and both pipes gave
+    // their last block. The deadline of the end ends the loop in every
+    // other case.
     while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
         // A deadline that never fires stands for a step that is not
         // due.
