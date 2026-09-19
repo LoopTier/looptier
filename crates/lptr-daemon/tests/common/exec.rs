@@ -64,6 +64,75 @@ impl ExecFixture {
         Self::start_with_policy(None).await
     }
 
+    /// Start a Target whose record of the Controller holds a control
+    /// link as well.
+    ///
+    /// A revoke keeps such a record, because the link of the other
+    /// direction stands. The Controller is then a known Point without
+    /// a grant.
+    pub async fn start_with_control_link() -> Self {
+        let fixture = Self::start().await;
+        {
+            let mut store = fixture
+                .daemon
+                .trust_store()
+                .lock()
+                .expect("the trust store lock must hold");
+            let mut record = store
+                .get(&fixture.peer.device_id())
+                .expect("the record must stand")
+                .clone();
+            record.control_link = Some(lptr_trust::store::ControlLink { since: 1000 });
+            store.insert(record).expect("the record must be written");
+        }
+        fixture
+    }
+
+    /// Dial the Target again with the identity of the Controller.
+    ///
+    /// The call runs a whole handshake and admits the Session. It
+    /// fails when the Target refuses the peer, the answer that a
+    /// stranger reads.
+    pub async fn redial(&mut self) -> Result<(), String> {
+        let configs = lptr_secure::ServerConfigs::new(
+            self.daemon.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                self.daemon.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                self.daemon.link_manager(),
+            ))),
+        )
+        .map_err(|error| error.to_string())?;
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let config = lptr_secure::client_config(
+            self.peer.signer(),
+            lptr_secure::ClientPolicy::Target(self.daemon.identity().device_id().clone()),
+        )
+        .map_err(|error| error.to_string())?;
+        let (local, remote) = tokio::join!(
+            lptr_secure::accept(server_io, &configs),
+            lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+        );
+        let (stream, outcome) = local.map_err(|error| error.to_string())?;
+        let (peer_stream, _) = remote.map_err(|error| error.to_string())?;
+        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        self.daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .map_err(|error| error.to_string())?;
+        self.stream = peer_stream;
+        // The Controller dialed, so it is the initiator of the mux.
+        self.session = Session::new(
+            self.daemon.identity().device_id().clone(),
+            SessionMode::Linked,
+            true,
+        );
+        self.pending.clear();
+        self.closed.clear();
+        Ok(())
+    }
+
     /// Start a Target whose Session runs the given key update triggers.
     pub async fn start_with_policy(policy: Option<(u64, Duration)>) -> Self {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");

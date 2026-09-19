@@ -1719,6 +1719,21 @@ async fn lan_revoke_while_running_exits_143_with_message() {
     );
     assert!(gone, "the remote command must end within five seconds");
     assert!(empty, "the Target holds no entry within five seconds");
+
+    // The record of this Controller held the grant alone, so the
+    // revoke dropped it. A second command therefore meets the
+    // handshake of the Target as a stranger.
+    let again = linked.exec(&["--", "echo second"]).await;
+    assert_eq!(again.code, 1, "a refused command exits with one");
+    assert!(
+        again.stderr.contains(&english.get("error-peer-rejected")),
+        "the line names the refusal of the peer: {}",
+        again.stderr
+    );
+    assert!(
+        target_holds_no_process(&linked.target, REFUSAL_BOUND).await,
+        "the refused command starts no process"
+    );
 }
 
 /// The stop of the Target ends every command of that Point.

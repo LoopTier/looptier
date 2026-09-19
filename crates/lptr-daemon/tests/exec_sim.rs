@@ -771,19 +771,20 @@ async fn no_grant_refused_within_five_seconds_no_entry() {
     );
 }
 
-/// A Controller whose grant went reads the same refusal.
+/// A Controller whose grant went reads the grant refusal.
 ///
-/// The Controller holds a grant and runs one command with it. The
-/// Target then takes the grant back, the state that a revoke leaves.
-/// The next stream of that Controller meets the gate, and the Target
-/// starts nothing.
+/// The Controller holds a grant and a control link, and it runs one
+/// command. The Target then runs its own revoke. The record of that
+/// Controller stays, because the link of the other direction stands.
+/// The next Session of that Controller therefore passes the handshake,
+/// and its stream meets the gate.
 ///
 /// Falsification: read the grant once at the start of the Session in
 /// `StreamGate::answer` (`src/lib.rs`). The second stream then passes
 /// the gate and the case goes RED.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoked_grant_refused_no_entry() {
-    let mut fixture = ExecFixture::start().await;
+    let mut fixture = ExecFixture::start_with_control_link().await;
     let first = fixture.open_exec().await;
     fixture.start_command(first, "echo ok").await;
     let result = fixture.read_exec(first).await;
@@ -799,17 +800,14 @@ async fn revoked_grant_refused_no_entry() {
         "the Target closes the stream of the command"
     );
 
-    // The Target takes the grant of the Controller back.
-    {
-        let mut store = fixture
-            .daemon
-            .trust_store()
-            .lock()
-            .expect("the trust store lock must hold");
-        store
-            .remove_grant(&fixture.peer_id())
-            .expect("the grant must leave the store");
-    }
+    // The Target runs its own revoke, the path of the command line.
+    revoke_the_grant(&fixture).await;
+    // The record of the Controller stands, so its next Session comes
+    // up. The Session of the revoke is gone.
+    fixture
+        .redial()
+        .await
+        .expect("the handshake must admit a Point with a record");
 
     let second = fixture.open(TERMINAL).await;
     let refusal = tokio::time::timeout(Duration::from_secs(5), fixture.gate_answer(second))
@@ -835,6 +833,75 @@ async fn revoked_grant_refused_no_entry() {
         fixture.admitted_streams(),
         1,
         "the refused stream never reaches the provider"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        0,
+        "the refusal starts no process"
+    );
+}
+
+/// A revoke of a first contact grant leaves a stranger.
+///
+/// The record of that Controller holds the grant alone. The revoke
+/// drops the record with it, so the Point is a stranger of the Target.
+/// The next Session of that Controller meets the handshake, and no
+/// stream and no process follow.
+///
+/// Falsification: keep the record of the peer in `remove_grant`
+/// (`lptr-trust/src/store.rs`). The handshake then admits the peer and
+/// the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoked_first_contact_grant_refuses_the_handshake() {
+    let mut fixture = ExecFixture::start().await;
+    let first = fixture.open_exec().await;
+    fixture.start_command(first, "echo ok").await;
+    let result = fixture.read_exec(first).await;
+    assert_eq!(result.code, Some(0), "the grant carries the command");
+
+    // The Target runs its own revoke, the path of the command line.
+    revoke_the_grant(&fixture).await;
+
+    let answer = fixture.redial().await;
+    assert!(
+        answer.is_err(),
+        "the handshake must refuse a Point without a record: {answer:?}"
+    );
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the refusal leaves no entry"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        0,
+        "the refusal starts no process"
+    );
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "no stream of the stranger reaches a provider"
+    );
+}
+
+/// Take the grant of the Controller back, through the Service.
+///
+/// The call drives the command of the Service, not the store. The
+/// revoke therefore ends the processes, drops the marker, and closes
+/// the Sessions of that Controller.
+async fn revoke_the_grant(fixture: &ExecFixture) {
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams {
+        point: fixture.peer_id().full(),
+    })
+    .expect("the parameters must encode");
+    let reply = tokio::time::timeout(
+        STEP,
+        lptr_daemon::router::route(&fixture.daemon, lptr_ipc::CMD_GRANT_REVOKE, &params),
+    )
+    .await
+    .expect("the revoke must end inside the bound");
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
     );
 }
 
