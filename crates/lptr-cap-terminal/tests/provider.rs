@@ -1077,11 +1077,12 @@ async fn a_member_with_closed_pipes_meets_the_end() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
     let pid_file = dir.path().join("member.pid");
     let fixture = Fixture::start();
-    // The member writes its number and holds no pipe of the command.
-    // The shell then exits with the code 0.
+    // The member holds no pipe of the command. The shell writes the
+    // number of that member and exits with the code 0. That order
+    // holds on every host: the number stands before the end starts.
     fixture
-        .start_command(&format!(
-            "sh -c 'echo $$ > {}; sleep 30' >/dev/null 2>&1 & exit 0",
+        .start_one_word(&format!(
+            "sh -c 'sleep 30' >/dev/null 2>&1 & echo $! > {}; exit 0",
             pid_file.display()
         ))
         .await;
