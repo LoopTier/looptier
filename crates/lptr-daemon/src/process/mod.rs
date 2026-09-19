@@ -20,7 +20,7 @@ pub mod terminal;
 ///
 /// The capability crate holds the number. The Service and the owner of
 /// a process therefore keep one bound.
-pub const PROCESS_END_DEADLINE: std::time::Duration = lptr_cap_terminal::spawn::END_BOUND;
+pub(crate) const PROCESS_END_DEADLINE: std::time::Duration = lptr_cap_terminal::spawn::END_BOUND;
 
 pub use registry::{
     EndSignal, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry, ProcessError,

@@ -1302,9 +1302,7 @@ pub enum StreamError {
 /// The half shares no state with [`StreamReceiver`]. An owner can
 /// therefore wait for a send and read the stream at the same time.
 #[derive(Debug, Clone)]
-pub struct StreamSender {
-    /// The stream ID on the Session.
-    pub id: u32,
+pub(crate) struct StreamSender {
     /// The message bodies of this stream.
     data: tokio::sync::mpsc::Sender<Vec<u8>>,
     /// The control messages of this stream.
@@ -1356,9 +1354,7 @@ impl StreamSender {
 
 /// The receiving half of one open stream.
 #[derive(Debug)]
-pub struct StreamReceiver {
-    /// The stream ID on the Session.
-    pub id: u32,
+pub(crate) struct StreamReceiver {
     /// The inbound events of this stream.
     rx: tokio::sync::mpsc::Receiver<StreamEvent>,
 }
@@ -1394,7 +1390,7 @@ pub struct StreamHandle {
 
 impl StreamHandle {
     /// Take the two halves of this stream.
-    pub fn split(self) -> (StreamSender, StreamReceiver) {
+    pub(crate) fn split(self) -> (StreamSender, StreamReceiver) {
         (self.sender, self.receiver)
     }
 
@@ -1818,7 +1814,11 @@ impl Daemon {
     /// The deadline covers the whole end of each process. Every caller
     /// that waits for this end reads the same deadline, so the end
     /// keeps one bound.
-    pub fn end_processes_by(&self, peer: &DeviceId, deadline: tokio::time::Instant) -> usize {
+    pub(crate) fn end_processes_by(
+        &self,
+        peer: &DeviceId,
+        deadline: tokio::time::Instant,
+    ) -> usize {
         let ended = self.processes.end_for_by(peer, deadline);
         if ended > 0 {
             tracing::debug!(
@@ -1835,7 +1835,7 @@ impl Daemon {
     /// The stop of the Service runs this first. Nothing that the
     /// Service started survives it. The call asks every process to
     /// end and waits until the registry is empty. The wait stops at
-    /// [`crate::process::PROCESS_END_DEADLINE`] in every case, so a
+    /// the process end deadline in every case, so a
     /// process that keeps every signal holds the stop no longer.
     ///
     /// The call returns the number of processes that it asked.
@@ -3772,14 +3772,10 @@ fn hand_out_stream(open: &mut OpenStreams, stream_id: u32) -> StreamHandle {
     StreamHandle {
         id: stream_id,
         sender: StreamSender {
-            id: stream_id,
             data: data_tx,
             control: control_tx,
         },
-        receiver: StreamReceiver {
-            id: stream_id,
-            rx: event_rx,
-        },
+        receiver: StreamReceiver { rx: event_rx },
     }
 }
 

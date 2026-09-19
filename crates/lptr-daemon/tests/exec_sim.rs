@@ -567,7 +567,7 @@ async fn revoke_ends_process_then_closes_session() {
 /// The Service asks every process to end and waits for the ends. No
 /// command of any Controller survives the stop.
 ///
-/// Falsification: drop the `wait_empty` call of
+/// Falsification: drop the `wait_empty_until` call of
 /// `Daemon::end_all_processes` (`src/lib.rs`). The call then returns
 /// while the group still runs and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

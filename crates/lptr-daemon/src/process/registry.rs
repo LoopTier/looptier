@@ -12,7 +12,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
@@ -313,21 +312,15 @@ impl ProcessRegistry {
         entry
     }
 
-    /// Wait until no process of one Controller stands.
+    /// Wait until no process of one Controller stands, to a deadline.
     ///
     /// The call returns true when the table holds no entry of that
-    /// Controller. It returns false at the bound. The caller asks for
-    /// the end first; this call only waits.
-    pub async fn wait_gone_for(&self, controller: &DeviceId, bound: Duration) -> bool {
-        self.wait_gone_until(controller, tokio::time::Instant::now() + bound)
-            .await
-    }
-
-    /// Wait until no process of one Controller stands, to a deadline.
+    /// Controller, and false at the deadline. The caller asks for the
+    /// end first; this call only waits.
     ///
     /// The deadline is the deadline of the end ask. Two callers that
     /// wait for one end therefore share one bound.
-    pub async fn wait_gone_until(
+    pub(crate) async fn wait_gone_until(
         &self,
         controller: &DeviceId,
         deadline: tokio::time::Instant,
@@ -336,17 +329,11 @@ impl ProcessRegistry {
             .await
     }
 
-    /// Wait until no process of the Service stands.
+    /// Wait until no process of the Service stands, to a deadline.
     ///
     /// The call returns true when the table is empty, and false at the
-    /// bound.
-    pub async fn wait_empty(&self, bound: Duration) -> bool {
-        self.wait_empty_until(tokio::time::Instant::now() + bound)
-            .await
-    }
-
-    /// Wait until no process of the Service stands, to a deadline.
-    pub async fn wait_empty_until(&self, deadline: tokio::time::Instant) -> bool {
+    /// deadline.
+    pub(crate) async fn wait_empty_until(&self, deadline: tokio::time::Instant) -> bool {
         self.wait_while(deadline, || !self.is_empty()).await
     }
 
@@ -416,7 +403,11 @@ impl ProcessRegistry {
     /// signals, the last message of the command, and the entry. A
     /// process that a first caller already asked to end keeps the
     /// deadline of that ask.
-    pub fn end_for_by(&self, controller: &DeviceId, deadline: tokio::time::Instant) -> usize {
+    pub(crate) fn end_for_by(
+        &self,
+        controller: &DeviceId,
+        deadline: tokio::time::Instant,
+    ) -> usize {
         let mut table = self.table();
         let mut asked = 0;
         for entry in table.values_mut() {
@@ -434,7 +425,7 @@ impl ProcessRegistry {
     /// The answer is the last deadline of the entries of that
     /// Controller. It is nothing when no entry stands, and nothing
     /// while no caller asked for an end.
-    pub fn end_deadline_for(&self, controller: &DeviceId) -> Option<tokio::time::Instant> {
+    pub(crate) fn end_deadline_for(&self, controller: &DeviceId) -> Option<tokio::time::Instant> {
         self.table()
             .values()
             .filter(|entry| &entry.controller == controller)
@@ -450,7 +441,7 @@ impl ProcessRegistry {
     }
 
     /// Ask every process of the Service to end before one deadline.
-    pub fn end_all_by(&self, deadline: tokio::time::Instant) -> usize {
+    pub(crate) fn end_all_by(&self, deadline: tokio::time::Instant) -> usize {
         let mut table = self.table();
         for entry in table.values_mut() {
             entry.state = ProcessState::Ending;
