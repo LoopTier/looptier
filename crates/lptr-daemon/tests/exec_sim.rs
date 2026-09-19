@@ -1115,6 +1115,10 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
         other => panic!("the Target must report the start, got {other:?}"),
     }
 
+    // The Session closes after the exit message, so this end writes no
+    // credit for the last messages of the command.
+    fixture.auto_credit = false;
+
     let peer = fixture.peer_id();
     let daemon = Arc::clone(&fixture.daemon);
     let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
