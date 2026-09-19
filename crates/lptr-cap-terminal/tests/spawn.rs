@@ -109,17 +109,24 @@ async fn login_shell_from_passwd() {
     );
 }
 
+/// The user number that no passwd entry can carry.
+///
+/// The system uses this number as the mark of an absent user. A
+/// nearby number is a real user on some systems: macOS holds the
+/// unprivileged user at the number below this one.
+const NO_SUCH_USER: u32 = u32::MAX;
+
 /// A user without a passwd entry runs the standard shell.
 ///
-/// No system holds an entry for the largest user number. The lookup
-/// then answers the fallback shell and the root directory.
+/// No system holds an entry for [`NO_SUCH_USER`]. The lookup then
+/// answers the fallback shell and the root directory.
 ///
 /// Falsification: let `passwd_entry` (`src/spawn.rs`) return the
 /// fallback only when the call fails, and keep an empty shell. The
 /// shell assertion then reads an empty path and the case goes RED.
 #[test]
 fn login_shell_falls_back_to_sh() {
-    let user = login_shell(u32::MAX - 1);
+    let user = login_shell(NO_SUCH_USER);
     assert_eq!(
         user.shell,
         PathBuf::from(FALLBACK_SHELL),
@@ -588,7 +595,15 @@ const LIST_DESCRIPTORS: &str = "ls /dev/fd";
 ///
 /// The child keeps the standard input, the two outputs, and the
 /// directory that its own listing opens.
+#[cfg(target_os = "linux")]
 const HIGHEST_CHILD_DESCRIPTOR: i32 = 3;
+
+/// The highest descriptor that a child may hold.
+///
+/// The listing tool of this system opens one descriptor more than the
+/// tool of Linux. It keeps the directory of the working directory.
+#[cfg(not(target_os = "linux"))]
+const HIGHEST_CHILD_DESCRIPTOR: i32 = 4;
 
 /// The child inherits no descriptor of the Service.
 ///
