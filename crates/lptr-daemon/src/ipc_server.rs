@@ -428,25 +428,27 @@ async fn session_reason(session: &crate::session_lifecycle::SessionRequest) -> S
 ///
 /// The task of the Session records that reason after it releases the
 /// streams of the Session. The call therefore reads the Session again
-/// inside [`EXEC_END_REASON_BOUND`]. It never waits longer than that
-/// bound.
+/// inside [`EXEC_END_REASON_BOUND`]. The deadline holds the whole
+/// lookup, so no step of it passes that bound.
 async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> ServerMsg {
     let deadline = tokio::time::Instant::now() + EXEC_END_REASON_BOUND;
-    loop {
-        match session_reason(session).await {
-            SessionReason::Failure(failure) => return router::probe_failure_to_msg(failure),
-            // A Session that answers carries no reason of an end.
-            SessionReason::Alive => return exec_session_lost(),
-            SessionReason::Unknown => {}
+    let lookup = async {
+        loop {
+            match session_reason(session).await {
+                SessionReason::Failure(failure) => return router::probe_failure_to_msg(failure),
+                // A Session that answers carries no reason of an end.
+                SessionReason::Alive => return exec_session_lost(),
+                SessionReason::Unknown => {}
+            }
+            // A Session that took the probe and answered nothing gets
+            // the time of this step. The loop therefore never runs
+            // without a wait.
+            tokio::time::sleep(EXEC_END_REASON_STEP).await;
         }
-        if tokio::time::Instant::now() >= deadline {
-            return exec_session_lost();
-        }
-        // A Session that took the probe and answered nothing gets the
-        // time of this step. The loop therefore never runs without a
-        // wait.
-        tokio::time::sleep(EXEC_END_REASON_STEP).await;
-    }
+    };
+    tokio::time::timeout_at(deadline, lookup)
+        .await
+        .unwrap_or_else(|_| exec_session_lost())
 }
 
 /// Handle the `terminal_exec` command with its streaming reply.
