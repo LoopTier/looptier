@@ -1807,7 +1807,19 @@ impl Daemon {
     /// process then ends its process group and drops the entry. A
     /// revoke and the end of a Session both reach this call.
     pub fn end_processes(&self, peer: &DeviceId) -> usize {
-        let ended = self.processes.end_for(peer);
+        self.end_processes_by(
+            peer,
+            tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE,
+        )
+    }
+
+    /// End every process of a peer before one deadline.
+    ///
+    /// The deadline covers the whole end of each process. Every caller
+    /// that waits for this end reads the same deadline, so the end
+    /// keeps one bound.
+    pub fn end_processes_by(&self, peer: &DeviceId, deadline: tokio::time::Instant) -> usize {
+        let ended = self.processes.end_for_by(peer, deadline);
         if ended > 0 {
             tracing::debug!(
                 peer = %peer.short(),
@@ -1828,16 +1840,14 @@ impl Daemon {
     ///
     /// The call returns the number of processes that it asked.
     pub async fn end_all_processes(&self) -> usize {
-        let asked = self.processes.end_all();
+        // One deadline covers the ask and the wait of the stop.
+        let deadline = tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
+        let asked = self.processes.end_all_by(deadline);
         if asked == 0 {
             return 0;
         }
         tracing::debug!(processes = asked, "the service asked every process to end");
-        if !self
-            .processes
-            .wait_empty(crate::process::PROCESS_END_DEADLINE)
-            .await
-        {
+        if !self.processes.wait_empty_until(deadline).await {
             tracing::warn!("a process stayed past the end bound of the stop");
         }
         asked

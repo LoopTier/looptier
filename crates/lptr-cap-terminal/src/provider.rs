@@ -22,7 +22,8 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_GRACE, login_shell, read_pipe, reap_leader, service_uid, signal_group, wait_leader_end,
+    END_BOUND, END_GRACE, login_shell, read_pipe, reap_leader, service_uid, signal_group,
+    wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
@@ -35,11 +36,12 @@ pub const CODE_SPAWN_FAILED: &str = "spawn_failed";
 /// the blocks that stand between a reader and the stream.
 const OUTPUT_DEPTH: usize = 2;
 
-/// How long the last message of an exec waits for the credit of the
-/// peer.
+/// How long the end of a command waits for the credit of the peer.
 ///
-/// The registry entry leaves after this message. A peer that withholds
-/// its credit therefore holds the entry for this time and no longer.
+/// The registry entry leaves after the last message. A peer that
+/// withholds its credit therefore holds the entry for this time and no
+/// longer. A command that a Service, a Controller, or a trust change
+/// ends carries the deadline of that end instead.
 const EXIT_SEND_BOUND: Duration = END_GRACE;
 
 /// The terminal provider of one Service.
@@ -132,17 +134,21 @@ impl TerminalProvider {
             return;
         }
 
-        let end = relay(&stream, &mut events, &registry, &id, spawned).await;
+        let RelayEnd { end, deadline } = relay(&stream, &mut events, &registry, &id, spawned).await;
         registry.finish(&id);
+        // One deadline covers the last message and the close. An end
+        // that a Service or a Controller asked for carries the deadline
+        // of that ask, so the whole end keeps one bound.
+        let deadline = deadline.unwrap_or_else(|| tokio::time::Instant::now() + EXIT_SEND_BOUND);
         let exit = ExecMsg::Exit {
             code: end.code(),
             signal: end.signal(),
         };
         if let Ok(body) = encode(&exit) {
-            // The peer holds the credit of this last message. The bound
-            // keeps the entry of the registry from a peer that never
-            // grants it.
-            let _ = tokio::time::timeout(EXIT_SEND_BOUND, stream.send(body)).await;
+            // The peer holds the credit of this last message. The
+            // deadline keeps the entry of the registry from a peer that
+            // never grants it.
+            let _ = tokio::time::timeout_at(deadline, stream.send(body)).await;
         }
         stream.close().await;
         // The Service sends the last message and closes the stream.
@@ -150,10 +156,8 @@ impl TerminalProvider {
         // therefore leaves the registry after the Controller can read
         // the end of its command. A Session that is already gone ends
         // this wait at once.
-        let _ = tokio::time::timeout(EXIT_SEND_BOUND, async {
-            while events.recv().await.is_some() {}
-        })
-        .await;
+        let _ = tokio::time::timeout_at(deadline, async { while events.recv().await.is_some() {} })
+            .await;
         registry.remove(&id, Some(end));
     }
 }
@@ -224,7 +228,7 @@ async fn relay<S, E, P>(
     registry: &P,
     id: &str,
     spawned: Spawned,
-) -> ExecEnd
+) -> RelayEnd
 where
     S: ExecStream,
     E: ExecEvents,
@@ -280,6 +284,11 @@ where
     // out. A process that the group left behind can hold the pipes, so
     // this deadline bounds the wait.
     let mut drain_at: Option<tokio::time::Instant> = None;
+    // When the whole end of this command is due.
+    //
+    // The end sequence takes this deadline. The last message of the
+    // command and the entry of the registry keep it.
+    let mut end_at: Option<tokio::time::Instant> = None;
 
     // The loop runs while the end of the shell or the output of the
     // command is open. The output of the command is the output of its
@@ -303,12 +312,12 @@ where
                     // A process still holds the output of the command.
                     // A command is its process group, so that process
                     // meets the end sequence of the command.
-                    begin_end(pgid, &mut ending, &mut kill_at);
+                    begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
                     drain_at = drain_at.or(kill_at);
                 }
             }
             () = &mut end_ask, if !ending => {
-                begin_end(pgid, &mut ending, &mut kill_at);
+                begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
                 drain_at = kill_at;
             }
             () = tokio::time::sleep_until(drain_deadline), if drain_at.is_some() => {
@@ -329,7 +338,7 @@ where
                 match inbound(stream, event, &credit).await {
                     Inbound::Continue => {}
                     Inbound::End => {
-                        begin_end(pgid, &mut ending, &mut kill_at);
+                        begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
                         drain_at = kill_at;
                     }
                 }
@@ -340,7 +349,7 @@ where
                     // The Controller is gone. The process ends with it,
                     // and the rest of its output goes nowhere.
                     stream_gone = true;
-                    begin_end(pgid, &mut ending, &mut kill_at);
+                    begin_end(pgid, &mut ending, &mut kill_at, &mut end_at);
                     drain_at = kill_at;
                 }
             }
@@ -374,7 +383,21 @@ where
     // Every signal of this command left. The leader can leave the
     // process table now, and no later call of this crate signals the
     // group.
-    reap_leader(&mut child).await
+    RelayEnd {
+        end: reap_leader(&mut child).await,
+        deadline: end_at,
+    }
+}
+
+/// How the relay of one command ended.
+struct RelayEnd {
+    /// The status of the shell of the command.
+    end: ExecEnd,
+    /// The deadline of the whole end, when an end sequence ran.
+    ///
+    /// The last message of the command and the entry of the registry
+    /// stay inside this deadline.
+    deadline: Option<tokio::time::Instant>,
 }
 
 /// What one inbound event asks of the relay.
@@ -431,13 +454,20 @@ fn second_signal(pgid: i32, kill_at: &mut Option<tokio::time::Instant>) {
 ///
 /// The first signal asks. The caller sends the second signal after the
 /// grace, when the group still holds the output of the command.
-fn begin_end(pgid: i32, ending: &mut bool, kill_at: &mut Option<tokio::time::Instant>) {
+fn begin_end(
+    pgid: i32,
+    ending: &mut bool,
+    kill_at: &mut Option<tokio::time::Instant>,
+    end_at: &mut Option<tokio::time::Instant>,
+) {
     if *ending {
         return;
     }
     *ending = true;
     let _ = signal_group(pgid, libc::SIGTERM);
-    *kill_at = Some(tokio::time::Instant::now() + END_GRACE);
+    let now = tokio::time::Instant::now();
+    *kill_at = Some(now + END_GRACE);
+    *end_at = Some(now + END_BOUND);
 }
 
 /// The largest output block, for the readers of this crate.

@@ -94,13 +94,6 @@ impl Drop for AdmissionPlace {
     }
 }
 
-/// How long a grant revocation waits for the ends of the connections.
-///
-/// The revocation cancels every connection of the Point first. It then
-/// waits for all ends together inside this bound. It counts each end
-/// that the owner acknowledged as an end at the cancel signal.
-const REVOKE_CLOSE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(5);
-
 /// The authenticated connections of the Service, keyed by Point.
 ///
 /// A linked candidate, a linked Session task, and a link-only flow each
@@ -264,7 +257,12 @@ pub(crate) async fn end_peer_processes(processes: &ProcessRegistry, peer: &Devic
     if processes.end_for(peer) == 0 {
         return;
     }
-    if !processes.wait_gone_for(peer, PROCESS_END_DEADLINE).await {
+    // The first ask of this end recorded its deadline. A revoke that
+    // already waited therefore adds no second bound here.
+    let deadline = processes
+        .end_deadline_for(peer)
+        .unwrap_or_else(|| tokio::time::Instant::now() + PROCESS_END_DEADLINE);
+    if !processes.wait_gone_until(peer, deadline).await {
         tracing::warn!(
             peer = %peer.short(),
             "a process of the peer stayed past the end bound"
@@ -1256,6 +1254,11 @@ impl Daemon {
         &self,
         prefix: &str,
     ) -> Result<Option<GrantRevoked>, PeerRemovalError> {
+        // One deadline covers the whole revoke: the ends of the
+        // processes, the last message of each command, and the ends of
+        // the connections. A peer that holds its credit therefore never
+        // adds the bounds of two stages.
+        let deadline = tokio::time::Instant::now() + PROCESS_END_DEADLINE;
         let (peer, name, connections, row, processes_ended) = {
             // A test can stop the revoke at the end of this scope. The
             // guard drops after both lock guards below.
@@ -1291,7 +1294,7 @@ impl Daemon {
             // connections stay open until the processes of the peer
             // end. The last message of every command then reaches the
             // Controller.
-            let processes_ended = self.end_processes(&peer);
+            let processes_ended = self.end_processes_by(&peer, deadline);
             cancel_link_request(&mut manager, &peer);
             (peer, name, connections, row, processes_ended)
         };
@@ -1299,12 +1302,7 @@ impl Daemon {
         // The gate of every Session already refuses the peer, so the
         // wait opens no new capability. A process that keeps every
         // signal holds the revoke no longer than the bound.
-        if processes_ended > 0
-            && !self
-                .processes
-                .wait_gone_for(&peer, PROCESS_END_DEADLINE)
-                .await
-        {
+        if processes_ended > 0 && !self.processes.wait_gone_until(&peer, deadline).await {
             tracing::warn!(
                 peer = %peer.short(),
                 "a process of the peer stayed past the end bound of the revoke"
@@ -1321,9 +1319,9 @@ impl Daemon {
         // A row that no Service task owns closes through the table.
         self.close_row(&peer, row)?;
 
-        // The waits run together under the one deadline. A slow end
-        // therefore takes no time from the wait of another connection.
-        let deadline = tokio::time::Instant::now() + REVOKE_CLOSE_DEADLINE;
+        // The waits run together under the one deadline of the revoke.
+        // A slow end therefore takes no time from the wait of another
+        // connection, and the whole revoke keeps its bound.
         let mut ends = tokio::task::JoinSet::new();
         for connection in connections {
             ends.spawn(async move {

@@ -80,23 +80,50 @@ impl ProcessState {
 /// at a revoke and at the end of a Session. It also raises it at a stop
 /// of the Controller and at its own stop. The signal rises once and
 /// stays up.
+///
+/// The first ask records the deadline of the end. Every caller that
+/// waits for the same end reads that one deadline, so two waits never
+/// add their bounds.
 #[derive(Debug, Default)]
 pub struct EndSignal {
     /// Whether the end was asked for.
     asked: AtomicBool,
+    /// When the end of the process is due.
+    deadline: Mutex<Option<tokio::time::Instant>>,
     /// The wake-up of the waiting owner.
     notify: Notify,
 }
 
 impl EndSignal {
-    /// Ask for the end of the process.
+    /// Ask for the end of the process before one deadline.
     ///
     /// The call returns true when it raised the signal, and false when
-    /// the signal already stood. The call never blocks.
-    pub fn ask(&self) -> bool {
+    /// the signal already stood. The first ask keeps the deadline. The
+    /// call never blocks.
+    pub fn ask_by(&self, deadline: tokio::time::Instant) -> bool {
         let first = !self.asked.swap(true, Ordering::SeqCst);
+        {
+            let mut due = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
+            if due.is_none() {
+                *due = Some(deadline);
+            }
+        }
         self.notify.notify_waiters();
         first
+    }
+
+    /// Ask for the end of the process.
+    ///
+    /// The end takes the deadline of [`crate::process::PROCESS_END_DEADLINE`].
+    pub fn ask(&self) -> bool {
+        self.ask_by(tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE)
+    }
+
+    /// When the end of this process is due.
+    ///
+    /// The answer is nothing while no caller asked for the end.
+    pub fn deadline(&self) -> Option<tokio::time::Instant> {
+        *self.deadline.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Whether the end was asked for.
@@ -292,7 +319,20 @@ impl ProcessRegistry {
     /// Controller. It returns false at the bound. The caller asks for
     /// the end first; this call only waits.
     pub async fn wait_gone_for(&self, controller: &DeviceId, bound: Duration) -> bool {
-        self.wait_while(bound, || self.count_for(controller) > 0)
+        self.wait_gone_until(controller, tokio::time::Instant::now() + bound)
+            .await
+    }
+
+    /// Wait until no process of one Controller stands, to a deadline.
+    ///
+    /// The deadline is the deadline of the end ask. Two callers that
+    /// wait for one end therefore share one bound.
+    pub async fn wait_gone_until(
+        &self,
+        controller: &DeviceId,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        self.wait_while(deadline, || self.count_for(controller) > 0)
             .await
     }
 
@@ -301,15 +341,20 @@ impl ProcessRegistry {
     /// The call returns true when the table is empty, and false at the
     /// bound.
     pub async fn wait_empty(&self, bound: Duration) -> bool {
-        self.wait_while(bound, || !self.is_empty()).await
+        self.wait_empty_until(tokio::time::Instant::now() + bound)
+            .await
+    }
+
+    /// Wait until no process of the Service stands, to a deadline.
+    pub async fn wait_empty_until(&self, deadline: tokio::time::Instant) -> bool {
+        self.wait_while(deadline, || !self.is_empty()).await
     }
 
     /// Wait while a condition of the table holds.
     ///
     /// The call registers the wake-up before it reads the table. An
     /// entry that leaves in between therefore reaches the waiter.
-    async fn wait_while(&self, bound: Duration, holds: impl Fn() -> bool) -> bool {
-        let deadline = tokio::time::Instant::now() + bound;
+    async fn wait_while(&self, deadline: tokio::time::Instant, holds: impl Fn() -> bool) -> bool {
         loop {
             let waiting = self.left.notified();
             if !holds() {
@@ -359,26 +404,57 @@ impl ProcessRegistry {
     /// process group and drops the entry. The call returns the number
     /// of entries that it asked.
     pub fn end_for(&self, controller: &DeviceId) -> usize {
+        self.end_for_by(
+            controller,
+            tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE,
+        )
+    }
+
+    /// Ask every process of one Controller to end before one deadline.
+    ///
+    /// The deadline covers the whole end of each process: the two
+    /// signals, the last message of the command, and the entry. A
+    /// process that a first caller already asked to end keeps the
+    /// deadline of that ask.
+    pub fn end_for_by(&self, controller: &DeviceId, deadline: tokio::time::Instant) -> usize {
         let mut table = self.table();
         let mut asked = 0;
         for entry in table.values_mut() {
             if &entry.controller == controller {
                 entry.state = ProcessState::Ending;
-                entry.end.ask();
+                entry.end.ask_by(deadline);
                 asked += 1;
             }
         }
         asked
     }
 
+    /// When the end of the processes of one Controller is due.
+    ///
+    /// The answer is the last deadline of the entries of that
+    /// Controller. It is nothing when no entry stands, and nothing
+    /// while no caller asked for an end.
+    pub fn end_deadline_for(&self, controller: &DeviceId) -> Option<tokio::time::Instant> {
+        self.table()
+            .values()
+            .filter(|entry| &entry.controller == controller)
+            .filter_map(|entry| entry.end.deadline())
+            .max()
+    }
+
     /// Ask every process of the Service to end.
     ///
     /// The Service stop calls this first, so no process survives it.
     pub fn end_all(&self) -> usize {
+        self.end_all_by(tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE)
+    }
+
+    /// Ask every process of the Service to end before one deadline.
+    pub fn end_all_by(&self, deadline: tokio::time::Instant) -> usize {
         let mut table = self.table();
         for entry in table.values_mut() {
             entry.state = ProcessState::Ending;
-            entry.end.ask();
+            entry.end.ask_by(deadline);
         }
         table.len()
     }

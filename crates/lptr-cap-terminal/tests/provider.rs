@@ -7,7 +7,9 @@
 use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
-use lptr_cap_terminal::spawn::{END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives};
+use lptr_cap_terminal::spawn::{
+    END_BOUND, END_GRACE, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives,
+};
 use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
 use std::collections::HashMap;
@@ -1019,4 +1021,44 @@ async fn a_member_that_outlives_the_shell_meets_the_end() {
         "no member of the group outlives the command"
     );
     assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// The end ask of the Service bounds the last message of a command.
+///
+/// One deadline covers the whole end: the two signals, the last
+/// message, and the entry of the registry. A Controller that grants no
+/// credit therefore holds the entry to that one deadline and no
+/// longer.
+///
+/// Falsification: give the send of the exit message and the wait for
+/// the events their own bounds in `TerminalProvider::handle`
+/// (`src/provider.rs`). The entry then leaves after two bounds and the
+/// case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_end_ask_bounds_the_last_message_of_the_command() {
+    let fixture = Fixture::start();
+    // The Controller holds the last message of the command.
+    fixture.log.hold_exit();
+    fixture.start_command("sleep 600").await;
+    let pgid = fixture.wait_for_group().await;
+
+    let registry = Arc::clone(&fixture.registry);
+    let asked = std::time::Instant::now();
+    fixture.registry.ask_end();
+    while registry.len() > 0 {
+        assert!(
+            asked.elapsed() < END_BOUND + Duration::from_millis(500),
+            "the entry must leave inside the deadline of the end ask"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let took = asked.elapsed();
+    assert!(
+        took >= END_GRACE,
+        "the last message must hold its part of the deadline: {took:?}"
+    );
+
+    fixture.log.release();
+    fixture.finish().await;
+    assert!(group_ended(pgid).await, "the command must end");
 }

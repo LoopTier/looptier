@@ -983,3 +983,82 @@ async fn output_after_the_stop_reaches_the_controller() {
         "the entry must leave the registry"
     );
 }
+
+/// A revoke keeps one bound when the Controller holds its credit.
+///
+/// The revoke takes one deadline at its start. The end of the process,
+/// the last message of the command, and the ends of the connections
+/// share that deadline. A Controller that grants no credit therefore
+/// holds the revoke for one bound, and no stage adds a second one.
+///
+/// Falsification: give the last message and the drain of
+/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`)
+/// their own bounds again. The entry then stays past the deadline of
+/// the revoke and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start().await;
+    // The Controller grants no credit and reads no frame. The window
+    // of the Target runs out, so its last message waits.
+    fixture.auto_credit = false;
+    let stream_id = fixture.open_exec().await;
+    // The command keeps the first signal, so the group meets the
+    // second one after the grace.
+    fixture
+        .start_command(
+            stream_id,
+            &format!(
+                "trap '' TERM; echo $$ > {}; head -c 2000000 /dev/zero; sleep 600",
+                pid_file.display()
+            ),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+    // The Controller reads nothing and grants nothing. The output of
+    // the command fills every buffer of the Target, so the last
+    // message of the command waits for room.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let peer = fixture.peer_id();
+    let daemon = Arc::clone(&fixture.daemon);
+    let params = lptr_ipc::encode_body(&lptr_ipc::PointParams { point: peer.full() })
+        .expect("the parameters must encode");
+    let started = std::time::Instant::now();
+    let revoke = tokio::spawn(async move {
+        lptr_daemon::router::route(&daemon, lptr_ipc::CMD_GRANT_REVOKE, &params).await
+    });
+
+    let entry_gone = fixture.registry_empty_within(Duration::from_secs(7)).await;
+    let entry_took = started.elapsed();
+    let reply = tokio::time::timeout(Duration::from_secs(20), revoke)
+        .await
+        .expect("the revoke must end inside the bound")
+        .expect("the revoke task must not panic");
+    let took = started.elapsed();
+    end_process(leader);
+
+    assert!(entry_gone, "the entry must leave inside the deadline");
+    assert!(
+        entry_took < Duration::from_secs(7),
+        "the entry of a command without credit leaves at the deadline: {entry_took:?}"
+    );
+    assert!(
+        took < Duration::from_secs(8),
+        "the revoke keeps the one deadline of its start: {took:?}"
+    );
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the revoke must answer with its result: {reply:?}"
+    );
+    assert!(
+        process_gone_within(leader, Duration::from_secs(2)).await,
+        "the second signal must end the group"
+    );
+}
