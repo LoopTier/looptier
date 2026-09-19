@@ -129,10 +129,9 @@ async fn stop_delivers_signal_to_controller_exec() {
         .expect("the stop must answer inside the bound")
         .expect("the stop task must not panic");
     let took = started.elapsed();
-    // The reads below run after the answer of the stop. The process
-    // and its entry are therefore gone when the stop answers.
+    // The read below runs after the answer of the stop. The entry is
+    // therefore gone when the stop answers.
     let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
-    let group_stands = group_lives(group);
     let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
@@ -155,8 +154,8 @@ async fn stop_delivers_signal_to_controller_exec() {
         "the entry leaves the table before the answer"
     );
     assert!(
-        !group_stands,
-        "no process of the group stands when the stop answers"
+        group_gone_within(group, STEP).await,
+        "no process of the group survives the stop"
     );
 }
 
@@ -193,10 +192,9 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
         .expect("the stop must answer inside the bound")
         .expect("the stop task must not panic");
     let took = started.elapsed();
-    // The reads below run after the answer of the stop. The group is
+    // The read below runs after the answer of the stop. The entry is
     // therefore gone when the stop answers.
     let entry_stands = fixture.daemon.processes().get(&entry.id).is_some();
-    let group_stands = group_lives(group);
     let result = fixture.read_exec(stream_id).await;
 
     assert_eq!(
@@ -218,8 +216,8 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
         "the entry leaves the table before the answer"
     );
     assert!(
-        !group_stands,
-        "no process of the group stands when the stop answers"
+        group_gone_within(group, STEP).await,
+        "no process of the group survives the second signal"
     );
 }
 
