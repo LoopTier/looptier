@@ -306,6 +306,22 @@ impl Fixture {
         .await
     }
 
+    /// End every running command of this fixture.
+    ///
+    /// The guard ends the client of one command. The Target sees the
+    /// stream close, ends the process group, and drops the entry. The
+    /// wait therefore proves that no process of the case survives it.
+    ///
+    /// Every case that starts a long command ends it this way. A case
+    /// that returns with a running command leaves an orphan process on
+    /// the host.
+    pub async fn end_commands(&self, guards: Vec<Guard>) {
+        for mut guard in guards {
+            guard.end();
+        }
+        self.wait_entries(0).await;
+    }
+
     /// Wait until the registry of the Target holds a number of entries.
     pub async fn wait_entries(&self, count: usize) {
         let deadline = Instant::now() + WAIT_BOUND;

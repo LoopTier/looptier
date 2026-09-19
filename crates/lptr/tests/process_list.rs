@@ -158,9 +158,9 @@ async fn lan_two_controllers_two_rows() {
     let fixture = Fixture::start(2).await;
     let cat = catalog("en");
 
-    let _first = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let first = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
-    let _second = fixture.start_exec(1, &["--", RUNNING_COMMAND]);
+    let second = fixture.start_exec(1, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(2).await;
 
     let output = fixture.target_run(&["process", "list"]).await;
@@ -224,6 +224,10 @@ async fn lan_two_controllers_two_rows() {
         lptr_daemon::format_unix_time(entries[0].started_at),
         "the start time of the row is the start time of the entry"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![first, second]).await;
 }
 
 /// A Target without a command prints the catalog message.
@@ -261,7 +265,7 @@ async fn lan_local_only_no_wire_kind() {
     let fixture = Fixture::start(1).await;
     let cat = catalog("en");
 
-    let _running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
 
     let target = fixture.target_run(&["process", "list"]).await;
@@ -299,6 +303,10 @@ async fn lan_local_only_no_wire_kind() {
         lptr_daemon::Capability::from_wire(lptr_ipc::CMD_PROCESS_STOP).is_none(),
         "the stop kind opens no stream"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// The show command prints every field of one process.
@@ -316,7 +324,7 @@ async fn lan_show_full_fields() {
     let cat = catalog("en");
     let command = long_command();
 
-    let _running = fixture.start_exec(0, &["--cwd", "/tmp", "--", &command]);
+    let running = fixture.start_exec(0, &["--cwd", "/tmp", "--", &command]);
     fixture.wait_entries(1).await;
 
     let listed = fixture.target_run(&["process", "list"]).await;
@@ -361,6 +369,10 @@ async fn lan_show_full_fields() {
         "the command text holds 300 characters"
     );
     assert!(pid > 1, "the process number names a running process");
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// An identifier that no entry holds gives the not-found error.
@@ -376,7 +388,7 @@ async fn lan_show_unknown_id_exits_one() {
     let fixture = Fixture::start(1).await;
     let cat = catalog("en");
 
-    let _running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
 
     let output = fixture.target_run(&["process", "show", "00000000"]).await;
@@ -396,6 +408,10 @@ async fn lan_show_unknown_id_exits_one() {
         1,
         "the running entry stays"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// The terminal filter keeps the commands of the Target.
@@ -407,7 +423,7 @@ async fn lan_show_unknown_id_exits_one() {
 async fn lan_type_terminal_filter() {
     let fixture = Fixture::start(1).await;
 
-    let _running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
 
     let output = fixture
@@ -418,6 +434,10 @@ async fn lan_type_terminal_filter() {
     assert_eq!(table.len(), 1, "the terminal filter keeps the command");
     assert_eq!(table[0][1], "terminal", "the row carries the kind");
     assert_eq!(table[0][5], RUNNING_COMMAND, "the row holds the command");
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// The agent filter gives the empty list and the zero code.
@@ -433,7 +453,7 @@ async fn lan_type_agent_empty_exit_zero() {
     let fixture = Fixture::start(1).await;
     let cat = catalog("en");
 
-    let _running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
 
     let output = fixture
@@ -450,6 +470,10 @@ async fn lan_type_agent_empty_exit_zero() {
         1,
         "the command stays in the table"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// A kind outside the two is a usage error.
@@ -502,7 +526,7 @@ async fn lan_list_json_shape() {
     let fixture = Fixture::start(1).await;
     let command = quoted_command();
 
-    let _running = fixture.start_exec(0, &["--", &command]);
+    let running = fixture.start_exec(0, &["--", &command]);
     fixture.wait_entries(1).await;
 
     let output = fixture
@@ -557,6 +581,10 @@ async fn lan_list_json_shape() {
         entry["pid"].as_u64().unwrap_or_default() > 1,
         "the entry names the process number"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// The JSON show holds one object with the stable keys.
@@ -569,7 +597,7 @@ async fn lan_show_json_shape() {
     let fixture = Fixture::start(1).await;
     let command = quoted_command();
 
-    let _running = fixture.start_exec(0, &["--cwd", "/tmp", "--", &command]);
+    let running = fixture.start_exec(0, &["--cwd", "/tmp", "--", &command]);
     fixture.wait_entries(1).await;
 
     let id = first_id(&fixture.target_run(&["process", "list"]).await);
@@ -591,6 +619,10 @@ async fn lan_show_json_shape() {
     assert_eq!(entry["controller_name"], "controller-0");
     assert!(entry["pid"].as_u64().unwrap_or_default() > 1);
     assert!(is_point_time(entry["started"].as_str().unwrap_or_default()));
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// The entry stands from before the spawn until the exit status.
@@ -734,7 +766,7 @@ async fn lan_status_count_matches_rows() {
     let fixture = Fixture::start(2).await;
     let cat = catalog("en");
 
-    let _first = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let first = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
     let mut second = fixture.start_exec(1, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(2).await;
@@ -776,6 +808,10 @@ async fn lan_status_count_matches_rows() {
         1,
         "the table holds one row"
     );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![first]).await;
 }
 
 /// The process count of one JSON status.
@@ -803,7 +839,7 @@ async fn lan_command_cut_on_terminal_full_on_pipe() {
     let command = long_command();
     let one_line = command.replace('\n', " ");
 
-    let _running = fixture.start_exec(0, &["--", &command]);
+    let running = fixture.start_exec(0, &["--", &command]);
     fixture.wait_entries(1).await;
 
     // A terminal of one hundred columns.
@@ -874,6 +910,10 @@ async fn lan_command_cut_on_terminal_full_on_pipe() {
         table[0][5]
     );
     assert_eq!(piped.lines().len(), 2, "the row is one line");
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
 
 /// Every line of the group comes from the catalog.
@@ -890,7 +930,7 @@ async fn lan_localized_lines() {
     let fixture = Fixture::start(1).await;
     let japanese = catalog("ja");
 
-    let _running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
+    let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
 
     let listed = fixture
@@ -973,7 +1013,57 @@ async fn lan_localized_lines() {
         japanese.msg_no_processes(),
         "the empty message comes from the Japanese catalog"
     );
+
+    // Every catalog of the sixteen locales holds the new keys.
+    let locales = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let mut counted = 0;
+    for folder in std::fs::read_dir(&locales).expect("the locale folder must read") {
+        let path = folder
+            .expect("the locale entry must read")
+            .path()
+            .join("lptr.ftl");
+        let content = std::fs::read_to_string(&path).expect("the catalog must read");
+        let keys = lptr::i18n::catalog_keys(&content);
+        for key in PROCESS_KEYS {
+            assert!(
+                keys.contains(*key),
+                "{} must hold the key {key}",
+                path.display()
+            );
+        }
+        counted += 1;
+    }
+    assert_eq!(counted, 16, "the command line holds sixteen catalogs");
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
 }
+
+/// The catalog keys of the process group.
+///
+/// Every catalog of the sixteen locales holds each one of them. The
+/// two words of the type column and of the state column come from the
+/// network table, so they stand outside this list.
+const PROCESS_KEYS: &[&str] = &[
+    "header-id",
+    "header-controller",
+    "header-started",
+    "header-command",
+    "msg-no-processes",
+    "error-process-not-found",
+    "state-starting",
+    "state-running",
+    "state-ending",
+    "kind-terminal",
+    "kind-agent",
+    "label-process-id",
+    "label-controller",
+    "label-started",
+    "label-command",
+    "label-directory",
+    "label-pid",
+];
 
 // ---------------------------------------------------------------------------
 // Command texts
