@@ -4336,9 +4336,14 @@ async fn a_lost_success_of_a_control_flow_records_no_route() {
 /// grant of this end, so the store here stays empty. The marker of the
 /// requester stands alone, as it does after a lost message.
 ///
+/// The request of this end ends with the flow. No open request
+/// therefore stays behind, and the next inbound flow of that peer
+/// starts at once.
+///
 /// Falsification: ignore the answer of the hook in the control branch
 /// of `run_responder_with_verify_hook` of `lptr-trust/src/wire.rs`.
-/// This end then writes the grant and the case goes RED.
+/// This end then writes the grant and the case goes RED. Drop the
+/// cancel of that branch, and the slot assertion goes RED.
 #[tokio::test]
 async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
     let device_a = make_device();
@@ -4366,12 +4371,13 @@ async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
         .await
     });
 
+    let mgr_b2 = Arc::clone(&mgr_b);
     let responder = tokio::spawn(async move {
         wire::run_responder_with_verify_hook(
             &mut stream_b,
             listen_outcome,
             "Device B",
-            &mgr_b,
+            &mgr_b2,
             async { ResponderDecision::Allow },
             |_id, _cards, true_index| async move { Some(true_index) },
             |_| {},
@@ -4411,6 +4417,25 @@ async fn a_failed_record_of_a_control_flow_leaves_no_grant() {
     assert!(
         ts_b.lock().unwrap().is_empty(),
         "no grant may follow a failed record"
+    );
+    assert_eq!(
+        mgr_b.lock().unwrap().open_requests(),
+        0,
+        "the failed record must leave no open request"
+    );
+
+    // The peer offers control again. The slot of this end is free, so
+    // the new request starts inside the same window.
+    let (_stream_c, _stream_d, _second_dial, second_listen) =
+        link_pair_of_stores(&device_a, &device_b).await;
+    let second =
+        mgr_b
+            .lock()
+            .unwrap()
+            .create_inbound(&id_a, second_listen, "Device A", LinkKind::Control);
+    assert!(
+        second.is_ok(),
+        "the next inbound flow of the peer must start: {second:?}"
     );
 }
 

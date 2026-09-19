@@ -1223,7 +1223,17 @@ where
                                 // therefore stands without the marker
                                 // of the peer. The answer of the
                                 // command names that end.
-                                on_answer().await?;
+                                //
+                                // The request ends with the flow and
+                                // frees its slot. The next inbound
+                                // flow of that peer therefore starts
+                                // at once, and waits for no expiry.
+                                if let Err(failure) = on_answer().await {
+                                    let _ = manager.lock().map(|mut m| {
+                                        let _ = m.cancel(&request_id);
+                                    });
+                                    return Err(failure);
+                                }
                                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                                     context: "lock link manager".to_string(),
                                     source: std::io::Error::other("poisoned"),
