@@ -1077,6 +1077,11 @@ async fn credit_refill_resumes_output() {
 /// reader of the Target took. The window of the Target stops at its
 /// first size. The stall that follows holds one window and no more.
 ///
+/// The case runs in three phases. The Controller refills every small
+/// frame. It then reads to the stall, so the Target holds no credit
+/// and no grant is on the wire. It grants one window there and counts
+/// the bytes of the stall that follows.
+///
 /// Falsification: drop the `min(self.ceiling)` of `CreditWindow::give`
 /// (`lptr-cap-terminal/src/spawn.rs`) and the window of the Target
 /// grows past its first size. The exact byte count of the stall then
@@ -1127,8 +1132,25 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         "the command must write its small frames: {small}"
     );
 
-    // The Controller stops the credit. The Target holds one window.
+    // The Controller stops the credit and reads to the stall. Every
+    // grant of the first phase arrives and the Target spends it. The
+    // window of the Target is empty after this loop, and no grant of
+    // the Controller stands on the wire.
     fixture.auto_credit = false;
+    while let Some(message) = fixture
+        .try_next_message(stream_id, Duration::from_millis(500))
+        .await
+    {
+        match message {
+            lptr_cap_terminal::ExecMsg::Output { .. } => continue,
+            other => panic!("the Target must send no {}", other.kind()),
+        }
+    }
+
+    // The Controller grants one window and counts the bytes of the
+    // stall that follows. The Target held nothing before the grant, so
+    // this count reads that one window alone.
+    fixture.grant_credit(stream_id, INITIAL_STREAM_CREDIT).await;
     let mut received = 0usize;
     while let Some(message) = fixture
         .try_next_message(stream_id, Duration::from_millis(500))
@@ -1143,7 +1165,10 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         received <= INITIAL_STREAM_CREDIT as usize,
         "the stall must hold one window: {received} bytes"
     );
-    assert!(received > 0, "the Target must spend the window that it has");
+    assert!(
+        received + 64 * 1024 >= INITIAL_STREAM_CREDIT as usize,
+        "the Target must spend the whole window of the refill: {received} bytes"
+    );
 
     // The command still stands, and the flow moves at the next credit.
     assert_eq!(
@@ -1161,6 +1186,15 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         matches!(more, Some(lptr_cap_terminal::ExecMsg::Output { .. })),
         "the credit must start the output again: {more:?}"
     );
+
+    // The Controller reads to the next stall. The Target then holds
+    // no credit, and its Session writes nothing. The close below
+    // therefore reaches the Target at once.
+    while fixture
+        .try_next_message(stream_id, Duration::from_millis(500))
+        .await
+        .is_some()
+    {}
 
     // The case ends its command before it returns.
     let frame = fixture
