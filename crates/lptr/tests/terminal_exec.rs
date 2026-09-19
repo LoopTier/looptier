@@ -449,6 +449,28 @@ impl Drop for Guard {
     }
 }
 
+/// The bound on the end of one command of a case.
+///
+/// The Target signals the group and waits the grace of five seconds
+/// before it sends the last signal. The bound covers that work.
+const END_BOUND: Duration = Duration::from_secs(10);
+
+/// Wait until the Target holds no process.
+///
+/// Every case that starts a long command ends that command before it
+/// returns. A command that stays would run on this host after the
+/// case.
+async fn target_holds_no_process(target: &Service, bound: Duration) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if target.daemon.processes().is_empty() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    target.daemon.processes().is_empty()
+}
+
 /// Wait for one command to end and take its output.
 async fn wait_for_output(mut child: Guard, bound: Duration) -> Output {
     let collected =
@@ -736,7 +758,13 @@ async fn lan_first_byte_within_200ms_on_lan() {
         waited < FIRST_BYTE_BOUND,
         "the first byte must arrive inside the bound: {waited:?}"
     );
+
+    // The command line ends here, so the Target ends the command.
     drop(child);
+    assert!(
+        target_holds_no_process(&linked.target, END_BOUND).await,
+        "the end of the command line must end the command"
+    );
 }
 
 /// Two commands of one Controller run at the same time.
@@ -1027,6 +1055,12 @@ async fn lan_service_stop_mid_stream_exits_three() {
     assert!(
         waited < Duration::from_secs(20),
         "the command line ends at the stop, not at the end of the command: {waited:?}"
+    );
+    // The Session of the Controller ended with its Service, so the
+    // Target ends the command of that Session.
+    assert!(
+        target_holds_no_process(&linked.target, END_BOUND).await,
+        "the stop of the Service must end the command"
     );
 }
 
