@@ -20,7 +20,10 @@ use crate::port::{ExecEvent, ExecEvents, ExecStream, ProcessPort};
 use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
-use crate::spawn::{END_GRACE, group_lives, login_shell, read_pipe, service_uid, signal_group};
+use crate::spawn::{
+    END_GRACE, group_lives, login_shell, read_pipe, reap_leader, service_uid, signal_group,
+    wait_leader_end,
+};
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
 /// The code of a command that did not start.
@@ -216,8 +219,12 @@ where
 ///
 /// The call ends the process group on every ask. The asks are the stop
 /// message, the close of the stream, and the ask of the Service.
-/// It waits for the exit status in every case, so no child stays a
-/// zombie.
+///
+/// The shell leads the process group of the command. The relay watches
+/// the end of that shell and leaves it unreaped, so the operating
+/// system holds the process group ID. The relay reaps the shell after
+/// its last signal to the group. No signal of this crate therefore
+/// reaches a group of another owner, and no child stays a zombie.
 async fn relay<S, E, P>(
     stream: &S,
     events: &mut E,
@@ -231,7 +238,10 @@ where
     P: ProcessPort,
 {
     let Spawned {
-        mut child, pgid, ..
+        mut child,
+        pid,
+        pgid,
+        ..
     } = spawned;
     let credit = Arc::new(CreditWindow::new(INITIAL_STREAM_CREDIT));
     let (blocks_tx, mut blocks_rx) = mpsc::channel::<OutputBlock>(OUTPUT_DEPTH);
@@ -252,13 +262,18 @@ where
 
     let end_ask = registry.wait_for_end(id);
     tokio::pin!(end_ask);
+    // The end of the shell. The wait leaves the shell unreaped, so the
+    // operating system holds the process group ID of the command.
+    let leader = wait_leader_end(pid);
+    tokio::pin!(leader);
+    // Whether the shell ended.
+    let mut leader_gone = false;
     // Whether the end of the process group runs.
     let mut ending = false;
     // When the SIGKILL of the group is due.
     let mut kill_at: Option<tokio::time::Instant> = None;
     // Whether both pipes reached their end.
     let mut blocks_done = false;
-    let mut status: Option<ExecEnd> = None;
     // The body that waits for the credit of the peer. The select below
     // polls it. A stalled send therefore never hides the stop of the
     // Controller or the end ask of the Service.
@@ -274,12 +289,11 @@ where
     let mut drain_at: Option<tokio::time::Instant> = None;
 
     // The loop runs while one of three things is open. The first is
-    // the exit status of the shell. The second is the output of a
-    // command. The third is the end of the process group. The last one
-    // holds a group whose
-    // members outlive the shell. Every member then meets the second
-    // signal.
-    while status.is_none() || !blocks_done || kill_at.is_some() {
+    // the end of the shell. The second is the output of a command. The
+    // third is the end of the process group. The last one holds a group
+    // whose members outlive the shell. Every member then meets the
+    // second signal.
+    while !leader_gone || !blocks_done || kill_at.is_some() {
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =
             kill_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
@@ -290,11 +304,8 @@ where
         // sends nothing and keeps the body here.
         let waiting = pending.clone().unwrap_or_default();
         tokio::select! {
-            result = child.wait(), if status.is_none() => {
-                status = Some(match result {
-                    Ok(code) => ExecEnd::from_status(code),
-                    Err(_) => ExecEnd::Code(1),
-                });
+            () = &mut leader, if !leader_gone => {
+                leader_gone = true;
                 // The shell ended. A member of its group can still run,
                 // and that member keeps the timer of the second signal.
                 if !group_lives(pgid) {
@@ -312,7 +323,7 @@ where
                 blocks_done = true;
                 drain_at = None;
             }
-            () = tokio::time::sleep(GROUP_PROBE), if kill_at.is_some() && status.is_some() => {
+            () = tokio::time::sleep(GROUP_PROBE), if kill_at.is_some() && leader_gone => {
                 // The shell ended and the timer of the second signal
                 // stands. The group has a member, or the wait is over.
                 if !group_lives(pgid) {
@@ -371,12 +382,10 @@ where
     for reader in readers {
         reader.abort();
     }
-    match status {
-        Some(end) => end,
-        // The loop leaves only with a status. This answer keeps one
-        // status on every path.
-        None => ExecEnd::Code(1),
-    }
+    // Every signal of this command left. The leader can leave the
+    // process table now, and no later call of this crate signals the
+    // group.
+    reap_leader(&mut child).await
 }
 
 /// What one inbound event asks of the relay.

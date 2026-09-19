@@ -917,3 +917,64 @@ async fn a_held_exit_message_still_drops_the_entry() {
     fixture.finish().await;
     assert_eq!(registry.len(), 0, "the entry must leave the registry");
 }
+
+/// Report whether one process still stands.
+///
+/// A process that ended and waits for its owner still stands. The
+/// probe signal reaches no process.
+fn process_lives(pid: u32) -> bool {
+    let Ok(id) = i32::try_from(pid) else {
+        return false;
+    };
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. The signal number 0 sends nothing.
+    unsafe { libc::kill(id, 0) == 0 }
+}
+
+/// The shell of a command stays a process until the last signal.
+///
+/// The shell leads the process group. The operating system frees the
+/// group number after the owner reads the end of the shell. The relay
+/// therefore leaves the shell for later, and it reads the end after
+/// the last signal of the group. No signal of the command can reach a
+/// group of another owner.
+///
+/// Falsification: read the end of the shell with `child.wait()` in the
+/// relay of `src/provider.rs`. The shell then leaves the process table
+/// at once and the first assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_shell_stays_a_process_until_the_last_signal() {
+    let fixture = Fixture::start();
+    // The shell exits at once. Its member keeps the first signal and
+    // holds the pipes of the command.
+    fixture
+        .start_command("trap '' TERM; sleep 30 & exit 0")
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let pid = fixture
+        .registry
+        .entry()
+        .and_then(|entry| entry.pid)
+        .expect("the entry must hold the process number");
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        process_lives(pid),
+        "the shell must stand while the group can meet a signal"
+    );
+    // The stop starts the end of the group on every branch of this
+    // feature.
+    fixture.send(&ExecMsg::Stop {}).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        process_lives(pid),
+        "the shell must stand while the second signal waits"
+    );
+
+    fixture.finish().await;
+    assert!(
+        !process_lives(pid),
+        "the relay must read the end of the shell after the last signal"
+    );
+    assert!(group_ended(pgid).await, "the command must end");
+}

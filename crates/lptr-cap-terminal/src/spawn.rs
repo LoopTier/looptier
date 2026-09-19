@@ -42,6 +42,19 @@ pub const DEFAULT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 /// The time between the SIGTERM and the SIGKILL of a process group.
 pub const END_GRACE: Duration = Duration::from_secs(5);
 
+/// The whole bound of the end of one command.
+///
+/// The first signal starts the end. The second signal follows after
+/// [`END_GRACE`]. The last message of the command and its registry
+/// entry follow inside this bound.
+pub const END_BOUND: Duration = Duration::from_secs(6);
+
+/// How often the wait for the leader reads its state.
+///
+/// The wait listens for the child signal of the operating system. A
+/// system that gives no such stream leaves this poll.
+const LEADER_PROBE: Duration = Duration::from_millis(20);
+
 /// The lowest descriptor that the child never inherits.
 ///
 /// The child keeps the standard input and the two standard outputs.
@@ -599,6 +612,107 @@ pub async fn end_group(pgid: i32, grace: Duration) {
     tokio::time::sleep(grace).await;
     if group_lives(pgid) {
         let _ = signal_group(pgid, libc::SIGKILL);
+    }
+}
+
+/// The process number that one `waitid` answer reports.
+///
+/// The answer is zero when no child of the identifier ended.
+#[cfg(target_os = "linux")]
+fn reported_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    // SAFETY: the value holds the child fields after a `waitid` call
+    // with `WEXITED`. The read takes one plain number of it.
+    unsafe { info.si_pid() }
+}
+
+/// The process number that one `waitid` answer reports.
+///
+/// The answer is zero when no child of the identifier ended.
+#[cfg(not(target_os = "linux"))]
+fn reported_pid(info: &libc::siginfo_t) -> libc::pid_t {
+    info.si_pid
+}
+
+/// Report whether the leader of one command ended.
+///
+/// The call reads the state of the leader and leaves it unreaped. The
+/// leader of a group stays a process of that group while it waits for
+/// its owner. The operating system therefore holds the process group
+/// ID, and a later signal of the owner reaches no other group.
+///
+/// The answer is true when the leader ended, and true when the
+/// operating system holds no such child.
+fn leader_ended(pid: u32) -> bool {
+    let Ok(id) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    loop {
+        // SAFETY: `libc::siginfo_t` holds plain numbers. A zeroed value
+        // of that shape is valid, and the call writes the fields that
+        // it reports. A call that reports nothing leaves the zero.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a live local value of the shape that
+        // `waitid` writes. The call touches no other memory of this
+        // process. `WNOWAIT` leaves the child for a later reader.
+        let answer = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                id as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+            )
+        };
+        if answer == -1 {
+            let error = io::Error::last_os_error();
+            // Another signal reached this process. The call runs again.
+            if error.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            // No such child stands. The owner holds no process, so
+            // nothing waits for a signal.
+            return true;
+        }
+        return reported_pid(&info) != 0;
+    }
+}
+
+/// Wait until the leader of one command ends.
+///
+/// The call leaves the leader unreaped, so the operating system holds
+/// the process group ID of the command. The caller reaps the leader
+/// with [`reap_leader`] after its last signal to the group.
+///
+/// The wait reads the state of the leader after each child signal of
+/// the operating system. A system that gives no such stream gets a
+/// poll.
+pub async fn wait_leader_end(pid: u32) {
+    if let Ok(mut children) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+    {
+        loop {
+            if leader_ended(pid) {
+                return;
+            }
+            if children.recv().await.is_none() {
+                break;
+            }
+        }
+    }
+    while !leader_ended(pid) {
+        tokio::time::sleep(LEADER_PROBE).await;
+    }
+}
+
+/// Read the status of the leader and reap it.
+///
+/// The caller sent its last signal to the process group. The operating
+/// system frees the process group ID after this call.
+///
+/// The leader already ended, so the call returns at once. A failed read
+/// gives the failure code 1, so the command always carries one status.
+pub async fn reap_leader(child: &mut Child) -> ExecEnd {
+    match child.wait().await {
+        Ok(status) => ExecEnd::from_status(status),
+        Err(_) => ExecEnd::Code(1),
     }
 }
 
