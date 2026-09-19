@@ -458,3 +458,116 @@ async fn stderr_only_command_ends() {
     );
     let _ = FD_STDERR;
 }
+
+/// Whether the operating system still holds one process.
+///
+/// The probe signal reaches no process. It reports the state of the
+/// process only.
+fn process_lives(pid: i32) -> bool {
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. Signal zero reaches no process.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// End one process of the operating system.
+///
+/// A case calls this after its assertions, so a failed case leaves no
+/// process on the host.
+fn end_process(pid: i32) {
+    // SAFETY: the same rule as `process_lives` covers this call.
+    unsafe {
+        libc::kill(pid, libc::SIGKILL);
+    }
+}
+
+/// Wait until one process of the operating system is gone.
+async fn process_gone_within(pid: i32, bound: Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if !process_lives(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    !process_lives(pid)
+}
+
+/// Read the number that one command wrote into a file.
+async fn wait_for_pid(path: &std::path::Path) -> i32 {
+    let deadline = std::time::Instant::now() + STEP;
+    while std::time::Instant::now() < deadline {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+        {
+            return pid;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the command must write its process number to {path:?}");
+}
+
+/// A group member that keeps SIGTERM meets SIGKILL.
+///
+/// The command starts a second shell that ignores SIGTERM. The first
+/// shell then ends at once on the first signal, and the second one
+/// runs on. The Target holds the timer of the second signal until the
+/// group is gone, so no member of the group survives the command.
+///
+/// Falsification: drop the `kill_at.is_some()` term of the loop
+/// condition in `relay` (`lptr-cap-terminal/src/provider.rs`). The
+/// relay then leaves at the exit of the first shell, the second shell
+/// keeps running, and the case goes RED at the end of the group.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sigterm_ignored_gets_sigkill() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let script = dir.path().join("keep.sh");
+    let pid_file = dir.path().join("member.pid");
+    std::fs::write(
+        &script,
+        format!(
+            "trap '' TERM\necho $$ > {}\nwhile true; do sleep 1; done\n",
+            pid_file.display()
+        ),
+    )
+    .expect("the script must be written");
+
+    let mut fixture = ExecFixture::start().await;
+    let stream_id = fixture.open_exec().await;
+    fixture
+        .start_command(
+            stream_id,
+            &format!("sh {} & exec sleep 600", script.display()),
+        )
+        .await;
+    let member = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    // The Controller closes its stream. The Target signals the group.
+    let frame = fixture
+        .session
+        .mux()
+        .build_close_stream(stream_id)
+        .expect("the close frame must build");
+    fixture.session.mux_mut().close_stream(stream_id);
+    lptr_secure::session::write_frame(&mut fixture.stream, &frame)
+        .await
+        .expect("the close must reach the Target");
+
+    // The member keeps the first signal, so it still runs.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let alive_after_sigterm = process_lives(member);
+    // The second signal is due five seconds after the first one.
+    let gone = process_gone_within(member, Duration::from_secs(12)).await;
+    let entry_gone = fixture.registry_empty_within(Duration::from_secs(5)).await;
+    end_process(member);
+
+    assert!(
+        alive_after_sigterm,
+        "the member of the group must keep the first signal"
+    );
+    assert!(gone, "the second signal must end the member of the group");
+    assert!(entry_gone, "the entry must leave the registry");
+}

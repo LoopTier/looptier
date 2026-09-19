@@ -292,7 +292,8 @@ impl ProcessRegistry {
     /// Controller. It returns false at the bound. The caller asks for
     /// the end first; this call only waits.
     pub async fn wait_gone_for(&self, controller: &DeviceId, bound: Duration) -> bool {
-        self.wait_while(bound, || self.count_for(controller) > 0).await
+        self.wait_while(bound, || self.count_for(controller) > 0)
+            .await
     }
 
     /// Wait until no process of the Service stands.

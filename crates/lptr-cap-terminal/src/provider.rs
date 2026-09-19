@@ -20,7 +20,7 @@ use crate::port::{ExecEvent, ExecStream, ProcessPort};
 use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
-use crate::spawn::{END_GRACE, login_shell, read_pipe, service_uid, signal_group};
+use crate::spawn::{END_GRACE, group_lives, login_shell, read_pipe, service_uid, signal_group};
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
 /// The code of a command that did not start.
@@ -232,7 +232,11 @@ where
     let mut blocks_done = false;
     let mut status: Option<ExecEnd> = None;
 
-    while status.is_none() || !(blocks_done || ending) {
+    // The loop runs while one of three things is open: the exit status
+    // of the shell, the output of a command that still runs, or the end
+    // of the process group. The last one holds a group whose members
+    // outlive the shell, so every member meets the second signal.
+    while status.is_none() || !(blocks_done || ending) || kill_at.is_some() {
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =
             kill_at.unwrap_or_else(|| tokio::time::Instant::now() + END_GRACE + END_GRACE);
@@ -243,7 +247,11 @@ where
                     Ok(code) => ExecEnd::from_status(code),
                     Err(_) => ExecEnd::Code(1),
                 });
-                kill_at = None;
+                // The shell ended. A member of its group can still run,
+                // and that member keeps the timer of the second signal.
+                if !group_lives(pgid) {
+                    kill_at = None;
+                }
             }
             () = &mut end_ask, if !ending => {
                 begin_end(pgid, &mut ending, &mut kill_at);
