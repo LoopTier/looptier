@@ -443,8 +443,6 @@ pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
 pub const CMD_PROCESS_SHOW: &str = "process_show";
 /// Command name: stop one process that the Service runs.
-///
-/// The kind joins [`REQUEST_KINDS`] with its handler.
 pub const CMD_PROCESS_STOP: &str = "process_stop";
 
 /// Every request kind of the IPC surface.
@@ -480,6 +478,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_TERMINAL_EXEC,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
+    CMD_PROCESS_STOP,
 ];
 
 // ---------------------------------------------------------------------------
@@ -2171,8 +2170,8 @@ mod tests {
 
     /// The registry bodies round-trip through the embedded CBOR codec.
     ///
-    /// The two read kinds stand on the surface list, so the router of
-    /// the Service reads both requests. The command text crosses as
+    /// The three kinds stand on the surface list, so the router of
+    /// the Service reads each request. The command text crosses as
     /// data of the reply, with every byte of the Target.
     ///
     /// Falsification: drop the `command` field from [`ProcessInfo`].
@@ -2183,7 +2182,7 @@ mod tests {
         assert_eq!(CMD_PROCESS_SHOW, "process_show");
         assert_eq!(CMD_PROCESS_STOP, "process_stop");
         assert_eq!(ERR_PROCESS_NOT_FOUND, "process_not_found");
-        for kind in [CMD_PROCESS_LIST, CMD_PROCESS_SHOW] {
+        for kind in [CMD_PROCESS_LIST, CMD_PROCESS_SHOW, CMD_PROCESS_STOP] {
             assert!(
                 REQUEST_KINDS.contains(&kind),
                 "the IPC surface must serve {kind}"

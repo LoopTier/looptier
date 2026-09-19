@@ -113,7 +113,7 @@ fn final_code(cat: &Catalog, body: &[u8]) -> i32 {
 }
 
 /// The name of a signal that the table of the Target does not hold.
-const UNKNOWN_SIGNAL: &str = "unknown";
+pub const UNKNOWN_SIGNAL: &str = "unknown";
 
 /// Write one block of output to its own descriptor.
 ///

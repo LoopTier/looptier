@@ -24,6 +24,6 @@ pub(crate) const PROCESS_END_DEADLINE: std::time::Duration = lptr_cap_terminal::
 
 pub use registry::{
     EndSignal, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry, ProcessError,
-    ProcessKind, ProcessRegistry, ProcessState,
+    ProcessKind, ProcessNotFound, ProcessRegistry, ProcessState,
 };
 pub use terminal::TerminalService;

@@ -12,7 +12,9 @@ pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
-pub use process::{ProcessEntry, ProcessKind, ProcessRegistry, ProcessState, TerminalService};
+pub use process::{
+    ProcessEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessState, TerminalService,
+};
 pub use session_lifecycle::{AdmissionError, SessionRequest};
 
 use lptr_identity::keystore::{
@@ -41,6 +43,9 @@ pub use lptr_transport::TransportError as TransportErr;
 
 // Re-export the trust policy types so the CLI wires them.
 pub use lptr_trust::{TrustLinkGate, TrustPeerLookup};
+
+// Re-export the signal table so the CLI names a signal number.
+pub use lptr_cap_terminal::spawn::signal_name;
 
 /// The time bound for one embedded stack join.
 ///
@@ -1904,6 +1909,29 @@ impl Daemon {
             tracing::warn!("a process stayed past the end bound of the stop");
         }
         asked
+    }
+
+    /// End one process of the registry and wait for its exit.
+    ///
+    /// The identifier names one entry. The call runs the end path of
+    /// this feature: SIGTERM, then SIGKILL after the grace. It returns
+    /// the number of the signal that ended the process.
+    ///
+    /// An identifier that no entry holds gives the error, and nothing
+    /// changes. The wait stops at
+    /// [`crate::process::PROCESS_END_DEADLINE`], so a process that
+    /// keeps every signal holds the caller no longer.
+    pub async fn stop_process(&self, id: &str) -> Result<i32, ProcessNotFound> {
+        let signal = self
+            .processes
+            .stop(id, crate::process::PROCESS_END_DEADLINE)
+            .await?;
+        if self.processes.get(id).is_some() {
+            tracing::warn!(process = %id, "a process stayed past the end bound of the stop");
+        } else {
+            tracing::debug!(process = %id, signal, "the service ended a process");
+        }
+        Ok(signal)
     }
 
     /// Return the shared failure counter.

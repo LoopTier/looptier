@@ -302,3 +302,4 @@ label-started = Started
 label-command = Command
 label-directory = Directory
 label-pid = PID
+msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })

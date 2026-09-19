@@ -174,7 +174,10 @@ impl ProcessPort for RegistryPort {
     }
 
     fn remove(&self, id: &str, end: Option<ExecEnd>) {
-        self.processes.remove(id);
+        // The entry carries the signal of its end out of the table. A
+        // caller that stopped this process reads that number.
+        self.processes
+            .remove_ended(id, end.and_then(ExecEnd::signal));
         // The log line of the end. It holds the exit status alone.
         tracing::debug!(
             peer = %self.peer.short(),

@@ -744,6 +744,17 @@ impl Catalog {
     pub fn label_pid(&self) -> String {
         self.get("label-pid")
     }
+    /// Message that names the process and the signal of its end.
+    ///
+    /// `id` is the process ID. `number` is the signal number, and
+    /// `name` is the name of that signal.
+    pub fn msg_process_stopped(&self, id: &str, number: i64, name: &str) -> String {
+        let mut args: HashMap<&str, FluentValue<'_>> = HashMap::new();
+        args.insert("id", FluentValue::from(id));
+        args.insert("number", FluentValue::from(number));
+        args.insert("name", FluentValue::from(name));
+        strip_bidi(&self.loader.get_args_concrete("msg-process-stopped", args))
+    }
     /// Hint for a removed command that `control` replaces.
     pub fn usage_removed_use_control(&self) -> String {
         self.get("usage-removed-use-control")

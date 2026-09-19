@@ -20,6 +20,8 @@ workspace = true
 
 [dependencies]
 ciborium = "0.2.2"
+# The signal numbers of the system. The end of a process reads them.
+libc = "0.2"
 # The terminal capability: the exec messages, the spawn, and the end of
 # a process group.
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
@@ -44,7 +46,6 @@ aws-lc-rs = { workspace = true }
 # The leak scan compares a secret with its written forms. The encoder
 # gives the base64 and the base32 form of a byte string.
 data-encoding = "2.11.1"
-libc = "0.2"
 lptr-daemon = { path = ".", default-features = false, features = ["test-util"] }
 lptr-secure = { path = "../lptr-secure", features = ["test-util"] }
 tempfile = "3"

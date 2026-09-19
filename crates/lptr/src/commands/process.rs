@@ -1,12 +1,14 @@
 //! Handlers for the `lptr process` commands.
 //!
 //! `process list` prints one row per process that the Service runs for
-//! a Controller. `process show` prints one process in full. Both read
-//! the local Service over the IPC socket. Every label comes from the
-//! message catalog, and the command text of the process never does.
+//! a Controller. `process show` prints one process in full, and
+//! `process stop` ends one of them. Each one reads the local Service
+//! over the IPC socket. Every label comes from the message catalog,
+//! and the command text of the process never does.
 
+use crate::commands::terminal::UNKNOWN_SIGNAL;
 use lptr::i18n::Catalog;
-use lptr_ipc::{ProcessInfo, ProcessListResult};
+use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
 
 /// The width of the output when no source names one.
@@ -155,6 +157,19 @@ pub fn print_process_show_json(process: &ProcessInfo) {
     println!(
         "{}",
         serde_json::to_string_pretty(&process_json(process)).unwrap_or_default()
+    );
+}
+
+/// Print the line of the process that the stop ended.
+///
+/// The line names the process, the number of the signal, and the name
+/// of that signal. A number outside the table of the Service keeps the
+/// word of an unknown signal.
+pub fn print_process_stopped(cat: &Catalog, result: &ProcessStopResult) {
+    let name = lptr_daemon::signal_name(result.signal).unwrap_or(UNKNOWN_SIGNAL);
+    println!(
+        "{}",
+        cat.msg_process_stopped(&result.id, i64::from(result.signal), name)
     );
 }
 

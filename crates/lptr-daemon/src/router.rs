@@ -53,6 +53,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_NETWORK_PEERS => handle_network_peers(daemon, params).await,
         CMD_PROCESS_LIST => handle_process_list(daemon, params),
         CMD_PROCESS_SHOW => handle_process_show(daemon, params),
+        CMD_PROCESS_STOP => handle_process_stop(daemon, params).await,
         _ => unknown_command(cmd),
     }
 }
@@ -1040,6 +1041,29 @@ fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         return process_not_found();
     };
     match encode_result(&daemon.process_info(&entry)) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(e) => internal_error(&e),
+    }
+}
+
+/// Handle the `process_stop` command.
+///
+/// The argument is the full process ID. The Service ends the process
+/// group of that entry and waits for the exit. The reply carries the
+/// number of the signal that ended the process.
+///
+/// An ID that no entry holds gives the not-found error, and an entry
+/// that already left gives the same error. The Service then signals
+/// nothing.
+async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
+    let ip: IdParams = match decode_params(params) {
+        Ok(v) => v,
+        Err(msg) => return msg,
+    };
+    let Ok(signal) = daemon.stop_process(&ip.id).await else {
+        return process_not_found();
+    };
+    match encode_result(&ProcessStopResult { id: ip.id, signal }) {
         Ok(body) => ServerMsg::ok_result(body),
         Err(e) => internal_error(&e),
     }

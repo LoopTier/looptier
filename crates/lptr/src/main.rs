@@ -132,6 +132,13 @@ enum ProcessAction {
         #[arg(long)]
         json: bool,
     },
+    /// End one process that this Point runs.
+    ///
+    /// Example: `lptr process stop 0a1b2c3d`.
+    Stop {
+        /// The process ID (8 hex characters).
+        id: String,
+    },
 }
 
 /// The kinds that the `--type` option of `process list` takes.
@@ -467,6 +474,20 @@ fn main() {
                         } else {
                             commands::process::print_process_show(&cat, &process);
                         }
+                        Ok(())
+                    },
+                )
+            }
+            ProcessAction::Stop { id } => {
+                let params = encode_body(&IdParams { id }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_PROCESS_STOP,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: ProcessStopResult = decode_body(body)?;
+                        commands::process::print_process_stopped(&cat, &result);
                         Ok(())
                     },
                 )

@@ -11,7 +11,7 @@ use lptr_identity::DeviceId;
 use lptr_ipc::ProcessInfo;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
@@ -35,6 +35,19 @@ pub const PROCESS_ID_LEN: usize = 8;
 /// Two entries never share an ID. A collision is improbable, and the
 /// retry covers it.
 const ID_ATTEMPTS: usize = 8;
+
+/// The number that stands for no signal.
+///
+/// No signal of the system carries the number zero. The value
+/// therefore marks a process that ended with its own exit code.
+const NO_SIGNAL: i32 = 0;
+
+/// The first signal that the end of a process group sends.
+///
+/// The owner of the process sends it at the ask, and it sends the
+/// second signal after the grace. A stop that finds no exit signal
+/// reports this number, because the end path always sends it.
+const FIRST_END_SIGNAL: i32 = libc::SIGTERM;
 
 /// What one registered process serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -114,6 +127,11 @@ pub struct EndSignal {
     deadline: Mutex<Option<tokio::time::Instant>>,
     /// The wake-up of the waiting owner.
     notify: Notify,
+    /// The number of the signal that ended the process.
+    ///
+    /// The owner writes it with the exit status. [`NO_SIGNAL`] stands
+    /// for a process that ended with its own exit code.
+    ended_with: AtomicI32,
 }
 
 impl EndSignal {
@@ -149,6 +167,26 @@ impl EndSignal {
     /// Whether the end was asked for.
     pub fn asked(&self) -> bool {
         self.deadline().is_some()
+    }
+
+    /// Record the signal that ended the process.
+    ///
+    /// The owner calls it with the exit status of the process. `None`
+    /// stands for a process that ended with its own exit code.
+    pub fn record_end(&self, signal: Option<i32>) {
+        self.ended_with
+            .store(signal.unwrap_or(NO_SIGNAL), Ordering::SeqCst);
+    }
+
+    /// The number of the signal that ended the process.
+    ///
+    /// The answer is `None` before the exit status. A process that
+    /// ended with its own exit code answers `None` too.
+    pub fn ended_with(&self) -> Option<i32> {
+        match self.ended_with.load(Ordering::SeqCst) {
+            NO_SIGNAL => None,
+            signal => Some(signal),
+        }
     }
 
     /// Wait until the end is asked for.
@@ -237,6 +275,17 @@ pub enum ProcessError {
         /// What the random source reported.
         detail: String,
     },
+}
+
+/// The registry holds no entry with that identifier.
+///
+/// An identifier that no entry ever held gives this error. An entry
+/// that left the table after its exit status gives it too.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("no process of this service holds the identifier {id}")]
+pub struct ProcessNotFound {
+    /// The identifier that the caller named.
+    pub id: String,
 }
 
 /// One entry with the rank of its registration.
@@ -367,10 +416,24 @@ impl ProcessRegistry {
     /// Drop one entry after the exit status is known.
     ///
     /// The call returns the entry when the table held it. The end
-    /// signal rises, so an owner that still waits wakes up.
+    /// signal rises, so an owner that still waits wakes up. The entry
+    /// records no signal of an end; [`ProcessRegistry::remove_ended`]
+    /// records one.
     pub fn remove(&self, id: &str) -> Option<ProcessEntry> {
+        self.remove_ended(id, None)
+    }
+
+    /// Drop one entry and record the end of its process.
+    ///
+    /// `signal` is the number of the signal that ended the process. A
+    /// process that ended with its own exit code gives `None`. A
+    /// caller of [`ProcessRegistry::stop`] reads that number.
+    pub fn remove_ended(&self, id: &str, signal: Option<i32>) -> Option<ProcessEntry> {
         let entry = self.table().remove(id).map(|ranked| ranked.entry);
         if let Some(entry) = &entry {
+            // The record comes before the wake-up. A caller that sees
+            // the entry leave therefore reads the signal of its end.
+            entry.end.record_end(signal);
             let _ = entry.end.ask();
         }
         // A caller that waits for the end of a process reads the table
@@ -402,6 +465,38 @@ impl ProcessRegistry {
     /// deadline.
     pub(crate) async fn wait_empty_until(&self, deadline: tokio::time::Instant) -> bool {
         self.wait_while(deadline, || !self.is_empty()).await
+    }
+
+    /// End one process and wait for its exit.
+    ///
+    /// The call raises the end signal of the entry. The owner of the
+    /// process then ends the process group: SIGTERM first, SIGKILL
+    /// after the grace. This is the end path of a revoke and of the
+    /// Service stop, and this call adds none of its own.
+    ///
+    /// The answer is the number of the signal that ended the process.
+    /// A process that ended with its own exit code after the first
+    /// signal reports that first signal.
+    ///
+    /// An identifier that no entry holds gives the error, and the call
+    /// then signals nothing. An entry that stays past `bound` reports
+    /// the first signal too, so the caller waits no longer.
+    pub async fn stop(
+        &self,
+        id: &str,
+        bound: std::time::Duration,
+    ) -> Result<i32, ProcessNotFound> {
+        let Some(entry) = self.get(id) else {
+            return Err(ProcessNotFound { id: id.to_string() });
+        };
+        // The signal of the entry outlives the table. The end of the
+        // process writes the exit signal into it.
+        let end = Arc::clone(&entry.end);
+        self.finish(id);
+        let deadline = tokio::time::Instant::now() + bound;
+        self.wait_while(deadline, || self.table().contains_key(id))
+            .await;
+        Ok(end.ended_with().unwrap_or(FIRST_END_SIGNAL))
     }
 
     /// Wait while a condition of the table holds.
@@ -1128,6 +1223,71 @@ mod tests {
         assert_eq!(other.controller_short_id, stranger.short());
         assert_eq!(other.pid, None, "no process number before the spawn");
         assert_eq!(other.state, "starting");
+    }
+
+    /// The stop answers the signal that ended the process.
+    ///
+    /// The stop raises the end signal of the entry. The owner of the
+    /// process ends the process group and drops the entry with the
+    /// exit status. The stop then answers the number of that status.
+    ///
+    /// A process that ended with its own exit code answers the first
+    /// signal of the end path. An identifier that no entry holds
+    /// answers the error, and an entry that already left answers it
+    /// too.
+    ///
+    /// Falsification: answer `FIRST_END_SIGNAL` in every case in
+    /// `stop`. The assertion on the second signal then goes RED.
+    #[tokio::test]
+    async fn stop_answers_the_signal_of_the_end() {
+        let registry = Arc::new(ProcessRegistry::new());
+        let controller = test_id(91);
+        let bound = std::time::Duration::from_secs(5);
+
+        // The owner of the process reads the ask and drops the entry
+        // with the exit status of the second signal.
+        let killed = register(&registry, &controller);
+        let owner = Arc::clone(&registry);
+        let id = killed.id.clone();
+        tokio::spawn(async move {
+            killed.end.wait().await;
+            owner.remove_ended(&id, Some(9));
+        });
+        assert_eq!(
+            registry.stop(&killed.id, bound).await,
+            Ok(9),
+            "the stop answers the signal of the exit status"
+        );
+        assert!(registry.get(&killed.id).is_none(), "the entry must leave");
+
+        // A process that ends with its own exit code answers the first
+        // signal of the end path.
+        let quiet = register(&registry, &controller);
+        let owner = Arc::clone(&registry);
+        let id = quiet.id.clone();
+        tokio::spawn(async move {
+            quiet.end.wait().await;
+            owner.remove_ended(&id, None);
+        });
+        assert_eq!(
+            registry.stop(&quiet.id, bound).await,
+            Ok(FIRST_END_SIGNAL),
+            "the stop answers the first signal of the end path"
+        );
+
+        // An identifier of no entry answers the error.
+        assert_eq!(
+            registry.stop("00000000", bound).await,
+            Err(ProcessNotFound {
+                id: "00000000".to_string()
+            }),
+            "an unknown identifier answers the error"
+        );
+        assert_eq!(
+            registry.stop(&quiet.id, bound).await,
+            Err(ProcessNotFound { id: quiet.id }),
+            "an entry that left answers the error"
+        );
     }
 
     /// The owner of a process wakes up at the end signal.
