@@ -8,9 +8,10 @@
 //! carries a bound for the Service and a bound for one Controller.
 
 use lptr_identity::DeviceId;
+use lptr_ipc::ProcessInfo;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
@@ -40,6 +41,11 @@ const ID_ATTEMPTS: usize = 8;
 pub enum ProcessKind {
     /// One command of the terminal capability.
     Terminal,
+    /// One process of the agent capability.
+    ///
+    /// The value is reserved. No capability of this release registers
+    /// an entry with it, so a filter on it gives the empty list.
+    Agent,
 }
 
 impl ProcessKind {
@@ -47,6 +53,19 @@ impl ProcessKind {
     pub fn as_str(self) -> &'static str {
         match self {
             ProcessKind::Terminal => "terminal",
+            ProcessKind::Agent => "agent",
+        }
+    }
+
+    /// Read one kind from its stable word.
+    ///
+    /// A word outside the table gives `None`. The caller then keeps
+    /// the entries of no kind.
+    pub fn from_word(word: &str) -> Option<Self> {
+        match word {
+            "terminal" => Some(ProcessKind::Terminal),
+            "agent" => Some(ProcessKind::Agent),
+            _ => None,
         }
     }
 }
@@ -173,6 +192,30 @@ pub struct ProcessEntry {
     pub end: Arc<EndSignal>,
 }
 
+impl ProcessEntry {
+    /// Build the reply form of this entry.
+    ///
+    /// `controller_name` is the display name of the record of the
+    /// Controller. The caller reads it, because the registry holds no
+    /// record. An unknown Controller takes the empty name.
+    ///
+    /// The command text crosses as data of the reply. It keeps every
+    /// byte that the Target joined, and no catalog renders it.
+    pub fn to_info(&self, controller_name: String) -> ProcessInfo {
+        ProcessInfo {
+            id: self.id.clone(),
+            kind: self.kind.as_str().to_string(),
+            controller_short_id: self.controller.short(),
+            controller_name,
+            started: crate::format_unix_time(self.started_at),
+            state: self.state.as_str().to_string(),
+            command: self.command.clone(),
+            cwd: self.cwd.to_string_lossy().into_owned(),
+            pid: self.pid,
+        }
+    }
+}
+
 /// Why the registry refused a new entry.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ProcessError {
@@ -196,6 +239,20 @@ pub enum ProcessError {
     },
 }
 
+/// One entry with the rank of its registration.
+///
+/// The rank rises with every registration. The list of the registry
+/// follows it, so the rows come in start order. The start time of the
+/// entry holds whole seconds only, and two processes of one second
+/// therefore keep their order here.
+#[derive(Debug, Clone)]
+struct Ranked {
+    /// The rank of the registration.
+    rank: u64,
+    /// The entry itself.
+    entry: ProcessEntry,
+}
+
 /// The table of the running processes of the Service.
 ///
 /// The table holds plain data behind one lock. Every call takes the
@@ -204,7 +261,9 @@ pub enum ProcessError {
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     /// The entries, keyed by the registry ID.
-    entries: Mutex<HashMap<String, ProcessEntry>>,
+    entries: Mutex<HashMap<String, Ranked>>,
+    /// The rank of the next registration.
+    next_rank: AtomicU64,
     /// The wake-up of a caller that waits for an entry to leave.
     left: Notify,
 }
@@ -221,7 +280,7 @@ impl ProcessRegistry {
     /// holds plain data, and every call writes one entry. The recovery
     /// therefore keeps the registry usable, so no process stays without
     /// an entry.
-    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, ProcessEntry>> {
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, Ranked>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -244,7 +303,7 @@ impl ProcessRegistry {
         }
         let for_controller = table
             .values()
-            .filter(|entry| &entry.controller == controller)
+            .filter(|ranked| &ranked.entry.controller == controller)
             .count();
         if for_controller >= MAX_PROCESSES_PER_CONTROLLER {
             return Err(ProcessError::ControllerFull);
@@ -262,7 +321,14 @@ impl ProcessRegistry {
             pgid: None,
             end: Arc::new(EndSignal::default()),
         };
-        table.insert(id, entry.clone());
+        let rank = self.next_rank.fetch_add(1, Ordering::SeqCst);
+        table.insert(
+            id,
+            Ranked {
+                rank,
+                entry: entry.clone(),
+            },
+        );
         Ok(entry)
     }
 
@@ -274,10 +340,10 @@ impl ProcessRegistry {
     pub fn mark_running(&self, id: &str, pid: u32, pgid: i32) -> bool {
         let mut table = self.table();
         match table.get_mut(id) {
-            Some(entry) => {
-                entry.state = ProcessState::Running;
-                entry.pid = Some(pid);
-                entry.pgid = Some(pgid);
+            Some(ranked) => {
+                ranked.entry.state = ProcessState::Running;
+                ranked.entry.pid = Some(pid);
+                ranked.entry.pgid = Some(pgid);
                 true
             }
             None => false,
@@ -293,9 +359,9 @@ impl ProcessRegistry {
     /// The answer is nothing when the entry is gone.
     pub fn finish(&self, id: &str) -> Option<tokio::time::Instant> {
         let mut table = self.table();
-        let entry = table.get_mut(id)?;
-        entry.state = ProcessState::Ending;
-        Some(entry.end.ask())
+        let ranked = table.get_mut(id)?;
+        ranked.entry.state = ProcessState::Ending;
+        Some(ranked.entry.end.ask())
     }
 
     /// Drop one entry after the exit status is known.
@@ -303,7 +369,7 @@ impl ProcessRegistry {
     /// The call returns the entry when the table held it. The end
     /// signal rises, so an owner that still waits wakes up.
     pub fn remove(&self, id: &str) -> Option<ProcessEntry> {
-        let entry = self.table().remove(id);
+        let entry = self.table().remove(id).map(|ranked| ranked.entry);
         if let Some(entry) = &entry {
             let _ = entry.end.ask();
         }
@@ -355,20 +421,34 @@ impl ProcessRegistry {
     }
 
     /// Return one entry.
+    ///
+    /// An identifier that no entry holds gives `None`. An entry that
+    /// left the table after its exit status gives `None` too.
     pub fn get(&self, id: &str) -> Option<ProcessEntry> {
-        self.table().get(id).cloned()
+        self.table().get(id).map(|ranked| ranked.entry.clone())
     }
 
-    /// Return every entry.
-    pub fn list(&self) -> Vec<ProcessEntry> {
-        self.table().values().cloned().collect()
+    /// Return the entries of one kind, in start order.
+    ///
+    /// `kind` of `None` keeps every entry. The rows come in the order
+    /// of the registrations, so the process that started first comes
+    /// first.
+    pub fn list(&self, kind: Option<ProcessKind>) -> Vec<ProcessEntry> {
+        let mut ranked: Vec<Ranked> = self
+            .table()
+            .values()
+            .filter(|ranked| kind.is_none_or(|wanted| ranked.entry.kind == wanted))
+            .cloned()
+            .collect();
+        ranked.sort_by_key(|ranked| ranked.rank);
+        ranked.into_iter().map(|ranked| ranked.entry).collect()
     }
 
     /// Return the number of processes of one Controller.
     pub fn count_for(&self, controller: &DeviceId) -> usize {
         self.table()
             .values()
-            .filter(|entry| &entry.controller == controller)
+            .filter(|ranked| &ranked.entry.controller == controller)
             .count()
     }
 
@@ -377,8 +457,8 @@ impl ProcessRegistry {
         let mut ids: Vec<String> = self
             .table()
             .values()
-            .filter(|entry| &entry.controller == controller)
-            .map(|entry| entry.id.clone())
+            .filter(|ranked| &ranked.entry.controller == controller)
+            .map(|ranked| ranked.entry.id.clone())
             .collect();
         // One order serves a log line and a test.
         ids.sort();
@@ -411,10 +491,10 @@ impl ProcessRegistry {
     ) -> usize {
         let mut table = self.table();
         let mut asked = 0;
-        for entry in table.values_mut() {
-            if &entry.controller == controller {
-                entry.state = ProcessState::Ending;
-                let _ = entry.end.ask_by(deadline);
+        for ranked in table.values_mut() {
+            if &ranked.entry.controller == controller {
+                ranked.entry.state = ProcessState::Ending;
+                let _ = ranked.entry.end.ask_by(deadline);
                 asked += 1;
             }
         }
@@ -429,8 +509,8 @@ impl ProcessRegistry {
     pub(crate) fn end_deadline_for(&self, controller: &DeviceId) -> Option<tokio::time::Instant> {
         self.table()
             .values()
-            .filter(|entry| &entry.controller == controller)
-            .filter_map(|entry| entry.end.deadline())
+            .filter(|ranked| &ranked.entry.controller == controller)
+            .filter_map(|ranked| ranked.entry.end.deadline())
             .max()
     }
 
@@ -444,9 +524,9 @@ impl ProcessRegistry {
     /// Ask every process of the Service to end before one deadline.
     pub(crate) fn end_all_by(&self, deadline: tokio::time::Instant) -> usize {
         let mut table = self.table();
-        for entry in table.values_mut() {
-            entry.state = ProcessState::Ending;
-            let _ = entry.end.ask_by(deadline);
+        for ranked in table.values_mut() {
+            ranked.entry.state = ProcessState::Ending;
+            let _ = ranked.entry.end.ask_by(deadline);
         }
         table.len()
     }
@@ -466,7 +546,7 @@ impl ProcessRegistry {
 ///
 /// The identifier carries four random bytes as lowercase hex. The form
 /// is the form of the link request ID.
-fn free_id(table: &HashMap<String, ProcessEntry>) -> Result<String, ProcessError> {
+fn free_id(table: &HashMap<String, Ranked>) -> Result<String, ProcessError> {
     for _ in 0..ID_ATTEMPTS {
         let mut bytes = [0u8; PROCESS_ID_LEN / 2];
         getrandom::fill(&mut bytes).map_err(|error| ProcessError::NoRandom {

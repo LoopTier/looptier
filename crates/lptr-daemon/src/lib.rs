@@ -20,8 +20,8 @@ use lptr_identity::keystore::{
 };
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
-    IpcError, LinkDirection, SelfInfo, ServiceInfoResult, StatusDiscovery, StatusLinks,
-    StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
+    IpcError, LinkDirection, ProcessInfo, SelfInfo, ServiceInfoResult, StatusDiscovery,
+    StatusLinks, StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
     TransportErrorKind,
 };
 use lptr_transport::TransportError;
@@ -1828,6 +1828,26 @@ impl Daemon {
     /// Return the number of processes that run for a peer.
     pub fn process_count(&self, peer: &DeviceId) -> usize {
         self.processes.count_for(peer)
+    }
+
+    /// Build the reply form of one process entry.
+    ///
+    /// The display name comes from the record of the Controller. A
+    /// Controller without a record takes the empty name, and the short
+    /// Device ID still names it. A poisoned trust lock gives the empty
+    /// name too, so the list of the user still arrives.
+    pub fn process_info(&self, entry: &ProcessEntry) -> ProcessInfo {
+        let name = self
+            .trust_store
+            .lock()
+            .ok()
+            .and_then(|store| {
+                store
+                    .get(&entry.controller)
+                    .map(|record| record.display_name.clone())
+            })
+            .unwrap_or_default();
+        entry.to_info(name)
     }
 
     /// End every process that runs for a peer and return the count.
