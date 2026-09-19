@@ -172,8 +172,8 @@ impl TerminalProvider {
 ///
 /// The Service registers an entry before it spawns a command. That
 /// entry must leave the registry when the command ends. It must also
-/// leave when the task of the provider drops, because no owner of the
-/// command stands after that drop.
+/// leave when the task of the provider drops. No owner of the command
+/// stands after that drop.
 struct EntryGuard<'a, P: ProcessPort> {
     /// The registry of the Service, while the entry stands.
     registry: Option<&'a P>,
@@ -278,9 +278,9 @@ where
 /// 3. Gone: the group holds no live member besides the unreaped shell,
 ///    or the deadline passed. The relay then leaves its loop.
 ///
-/// The triggers of the end are the stop message of the Controller, the
-/// close of the stream, the loss of the stream, the ask of the
-/// Service, and the exit of the shell while its group holds a member.
+/// The end has five triggers. The Controller sends a stop message. The
+/// stream closes, or the Session of that stream goes. The Service asks
+/// for the end. The shell exits while its group holds a member.
 ///
 /// # The duties
 ///
@@ -288,8 +288,7 @@ where
 ///   trigger and SIGKILL at the last step.
 /// - This relay alone reaps the shell, and only after its last signal.
 ///   The operating system therefore holds the process group ID until
-///   then, and no signal of this crate reaches the group of another
-///   owner.
+///   then. No signal of this crate reaches the group of another owner.
 /// - The registry of the Service records the deadline of one end. The
 ///   relay reads that one value through its port, and every step of
 ///   the end follows it.
@@ -343,8 +342,8 @@ where
     // Whether the process group holds no live member.
     //
     // The shell of the command leads that group. A member that
-    // outlives the shell keeps the rules of the command, so the relay
-    // reads the group of the operating system.
+    // outlives the shell keeps the rules of the command. The relay
+    // therefore reads the group of the operating system.
     let mut group_gone = false;
     // Whether the deadline of the end passed.
     let mut bound_passed = false;
@@ -370,9 +369,10 @@ where
     let mut drain_at: Option<tokio::time::Instant> = None;
 
     // The loop runs while the shell, its process group, or the output
-    // of the command is open. The relay leaves it when the shell
-    // ended, no member of the group lives, and both pipes gave their
-    // last block. The deadline of the end ends it in every other case.
+    // of the command is open. The relay leaves it at three conditions
+    // together: the shell ended, no member of the group lives, and
+    // both pipes gave their last block. The deadline of the end ends
+    // the loop in every other case.
     while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
         // A deadline that never fires stands for a step that is not
         // due.
@@ -509,8 +509,8 @@ where
 /// The end sequence of one command.
 ///
 /// The relay starts this sequence at the first trigger of the end. The
-/// value holds the deadline of that end and the two times that follow
-/// from it: the second signal and the next read of the process group.
+/// value holds the deadline of that end. Two times follow from it: the
+/// second signal and the next read of the process group.
 #[derive(Debug)]
 struct EndState {
     /// Whether the end sequence runs.

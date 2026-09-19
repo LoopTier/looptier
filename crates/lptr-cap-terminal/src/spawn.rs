@@ -80,8 +80,8 @@ const DESCRIPTOR_SWEEP_LIMIT: i32 = 65_536;
 /// The largest descriptor sweep that a spawn runs.
 ///
 /// The sweep marks one descriptor per call. A bound far above this
-/// number would hold the child of a command for seconds between the
-/// fork and the exec. A spawn that needs such a sweep fails instead,
+/// number holds the child of a command for seconds. That wait sits
+/// between the fork and the exec. A spawn that needs such a sweep fails instead,
 /// and the error names the bound and this limit.
 const MAX_SWEEP_BOUND: i32 = 1_048_576;
 
@@ -306,9 +306,9 @@ pub enum SpawnError {
 
     /// The descriptor bound of the Service is too large for a sweep.
     ///
-    /// The kernel of this host holds no range operation, so each
-    /// child marks the descriptors of the Service one at a time. The
-    /// Service refuses a command instead of a sweep that stalls.
+    /// The kernel of this host holds no range operation. Each child
+    /// therefore marks the descriptors of the Service one at a time.
+    /// The Service refuses a command instead of a sweep that stalls.
     #[error("the open descriptor bound {bound} passes the sweep limit {limit}")]
     DescriptorBound {
         /// The bound of the open descriptors of this process.
@@ -403,7 +403,8 @@ pub struct Spawned {
 ///
 /// The value holds the shell of the command while the owner ends the
 /// group. The shell stays unreaped, so the operating system holds the
-/// process group ID and no signal reaches a group of another owner.
+/// process group ID. No signal therefore reaches a group of another
+/// owner.
 ///
 /// A drop of the owner is an end of the command. The drop therefore
 /// sends SIGKILL to the whole group, and the child handle ends the
@@ -603,7 +604,7 @@ fn range_cloexec_works() -> bool {
 /// one call. The child then needs no sweep and no bound.
 ///
 /// The answer is the bound of the sweep when the kernel holds no such
-/// call. A bound above [`MAX_SWEEP_BOUND`] fails the spawn: a sweep of
+/// call. A bound above [`MAX_SWEEP_BOUND`] fails the spawn. A sweep of
 /// that size holds the child for seconds, and a stalled spawn serves
 /// nobody. macOS holds a finite and small bound, so its sweep stands.
 fn sweep_plan(bound: i32, range_works: bool) -> Result<Option<i32>, SpawnError> {
@@ -784,9 +785,9 @@ pub fn group_lives(pgid: i32) -> bool {
 /// A process that ended and waits for its parent is no member. It runs
 /// nothing, and it holds nothing of the command.
 ///
-/// The owner calls this once at the exit of the shell, and then at a
-/// short interval while the end of the command runs. A command whose
-/// group is empty therefore ends with no wait.
+/// The owner calls this once at the exit of the shell. It calls it
+/// again at a short interval while the end of the command runs. A
+/// command whose group is empty therefore ends with no wait.
 ///
 /// The call reads the process table of the operating system. On Linux
 /// it reads the table directory. On macOS it asks the process library

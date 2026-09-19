@@ -1019,8 +1019,8 @@ async fn a_held_exit_message_still_drops_the_entry() {
 ///
 /// Falsification: build the deadline of `begin_end` from
 /// `tokio::time::Instant::now() + END_BOUND` in `src/provider.rs`. The
-/// second signal then comes five seconds after the ask, and the case
-/// goes RED at the deadline of this end.
+/// second signal then comes five seconds after the ask. The case goes
+/// RED at the deadline of this end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_end_follows_the_deadline_of_the_registry() {
     /// The whole end of this case, from the ask.
@@ -1066,8 +1066,8 @@ async fn the_end_follows_the_deadline_of_the_registry() {
 ///
 /// The shell can start a member that writes nowhere. The pipes of the
 /// command then end with the shell. The end of the pipes is therefore
-/// no report about the process group: the relay reads the group of the
-/// operating system instead.
+/// no report about the process group. The relay reads that group in
+/// the operating system.
 ///
 /// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
 /// false for every group. The member then survives the command and the
@@ -1163,12 +1163,12 @@ async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
 /// The member of the group writes into the pipes of the command and
 /// ignores SIGTERM. The Controller grants no credit for that output,
 /// so the pipes report no end. The relay stops that wait at the last
-/// step of the deadline, sends the second signal, and reports the end
-/// of the command before the deadline.
+/// step of the deadline. It sends the second signal and reports the
+/// end of the command before the deadline.
 ///
 /// Falsification: drop `drain_at = drain_at.or(end.kill_at)` in the
 /// branch of the shell in the relay (`src/provider.rs`). The relay
-/// then holds its wait for the pipes to the deadline, the end of the
+/// then holds its wait for the pipes to the deadline. The end of the
 /// command comes one second later, and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deaf_member_that_holds_the_pipes_meets_the_second_signal() {
