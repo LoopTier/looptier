@@ -480,6 +480,19 @@ impl Fixture {
             .expect("the provider must read the message");
     }
 
+    /// Send one start message that carries the command as one word.
+    ///
+    /// The provider joins the words of a command with one space. A
+    /// command with quotation of its own therefore reaches the shell
+    /// unchanged.
+    async fn start_one_word(&self, command: &str) {
+        self.send(&ExecMsg::Start {
+            words: vec![command.to_string()],
+            cwd: None,
+        })
+        .await;
+    }
+
     /// Send one start message with the given command.
     async fn start_command(&self, command: &str) {
         self.send(&ExecMsg::Start {
@@ -1116,10 +1129,11 @@ async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
     let pid_file = dir.path().join("member.pid");
     let fixture = Fixture::start();
-    // The member keeps the first signal and holds no pipe.
+    // The member keeps the first signal and holds no pipe. The shell
+    // writes the number of that member and exits with the code 0.
     fixture
-        .start_command(&format!(
-            "sh -c 'trap \"\" TERM; echo $$ > {}; sleep 30' >/dev/null 2>&1 & exit 0",
+        .start_one_word(&format!(
+            "(trap '' TERM; while true; do sleep 1; done) </dev/null >/dev/null 2>&1 &              echo $! > {}; exit 0",
             pid_file.display()
         ))
         .await;
@@ -1136,6 +1150,63 @@ async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
     assert!(
         took >= END_GRACE,
         "the second signal comes at the last step of the deadline: {took:?}"
+    );
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// A member that holds the pipes and keeps the first signal.
+///
+/// The member of the group writes into the pipes of the command and
+/// ignores SIGTERM. The Controller grants no credit for that output,
+/// so the pipes report no end. The relay stops that wait at the last
+/// step of the deadline, sends the second signal, and reports the end
+/// of the command before the deadline.
+///
+/// Falsification: drop `drain_at = drain_at.or(end.kill_at)` in the
+/// branch of the shell in the relay (`src/provider.rs`). The relay
+/// then holds its wait for the pipes to the deadline, the end of the
+/// command comes one second later, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deaf_member_that_holds_the_pipes_meets_the_second_signal() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The Controller grants no credit for the output of the command.
+    fixture.log.hold_output();
+    // The member writes into the pipes of the command, keeps the
+    // first signal, and outlives its shell.
+    fixture
+        .start_one_word(&format!(
+            "(trap '' TERM; while true; do echo tick; sleep 1; done) & echo $! > {}; exit 0",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+    // The shell wrote that number and then exited.
+    let started = std::time::Instant::now();
+    fixture.log.wait_for_a_held_send().await;
+
+    let registry = Arc::clone(&fixture.registry);
+    let _ = fixture.wait_for_exit(END_BOUND + MARGIN).await;
+    let took = started.elapsed();
+    let gone = process_gone_within(member, END_LAST_STEP).await;
+    end_process(member);
+    fixture.log.release();
+    fixture.finish().await;
+
+    assert!(gone, "the second signal must end the member");
+    assert!(
+        took >= END_GRACE - MARGIN,
+        "the second signal comes at the last step of the deadline: {took:?}"
+    );
+    assert!(
+        took < END_BOUND - MARGIN,
+        "the command reports its end before the deadline: {took:?}"
     );
     assert!(
         group_ended(pgid).await,
