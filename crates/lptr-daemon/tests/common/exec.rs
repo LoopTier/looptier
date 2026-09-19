@@ -382,6 +382,18 @@ impl ExecFixture {
         result
     }
 
+    /// The number of streams that the gate gave to a provider.
+    ///
+    /// The count is the start probe of the Service. A refused stream
+    /// never reaches the provider, so it never raises this number.
+    pub fn admitted_streams(&self) -> u64 {
+        self.daemon
+            .providers()
+            .lock()
+            .expect("the provider lock must hold")
+            .admitted_streams()
+    }
+
     /// Wait until the Session of the Target is gone.
     pub async fn session_ended(&self) -> bool {
         let deadline = std::time::Instant::now() + STEP;

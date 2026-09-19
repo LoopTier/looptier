@@ -230,6 +230,20 @@ impl Drop for Service {
     }
 }
 
+/// What the Target knows about the Controller.
+#[derive(Clone, Copy)]
+enum TargetTrust {
+    /// The Target holds the grant of the Controller.
+    Granted,
+    /// The Target holds a record of the Controller without a grant.
+    ///
+    /// The Target controls the Controller, and the Controller controls
+    /// nothing on the Target.
+    LinkOnly,
+    /// The Target holds no record of the Controller.
+    Stranger,
+}
+
 /// One Controller and the Target that it controls.
 struct Linked {
     /// The Point that runs the command line.
@@ -241,13 +255,22 @@ struct Linked {
 impl Linked {
     /// Start both services and link them in one direction.
     async fn start() -> Self {
+        Self::start_with(TargetTrust::Granted).await
+    }
+
+    /// Start both services with one trust state on the Target.
+    async fn start_with(trust: TargetTrust) -> Self {
         let mut controller = Service::start();
         let mut target = Service::start();
         target.listen().await;
-        // The Controller controls the Target, and the Target holds the
-        // grant of the Controller.
+        // The Controller controls the Target in every case. The record
+        // of the Target carries the state of the case.
         controller.seed_record(&target, false, true);
-        target.seed_record(&controller, true, false);
+        match trust {
+            TargetTrust::Granted => target.seed_record(&controller, true, false),
+            TargetTrust::LinkOnly => target.seed_record(&controller, false, true),
+            TargetTrust::Stranger => {}
+        }
         controller.seed_discovery(&target);
         controller.serve_ipc();
         Self { controller, target }
@@ -1190,5 +1213,125 @@ async fn lan_no_localized_text_on_ipc_stream() {
         holds_a_line(error.key.as_bytes()),
         None,
         "the key is no line of the catalog"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The refusal of a command without authorization
+// ---------------------------------------------------------------------------
+
+/// The bound of the refusal of the Target.
+const REFUSAL_BOUND: Duration = Duration::from_secs(5);
+
+/// A Point that holds no grant on the Target is refused.
+///
+/// The Target controls the Controller, and the Controller controls
+/// nothing on the Target. The gate of the Target therefore refuses the
+/// stream of the command. The command line names the missing grant, it
+/// exits with one, and the Target starts no process.
+///
+/// Falsification: admit every capability stream in `StreamGate::answer`
+/// (`lptr-daemon/src/lib.rs`). The Target then runs the command, the
+/// exit code turns to zero, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_reverse_link_exec_exits_one_names_authorization() {
+    let linked = Linked::start_with(TargetTrust::LinkOnly).await;
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    let start = Instant::now();
+    let output = linked.exec(&["--", "id"]).await;
+    let took = start.elapsed();
+
+    assert_eq!(output.code, 1, "a refused command exits with one");
+    assert!(
+        took < REFUSAL_BOUND,
+        "the refusal must come inside five seconds: {took:?}"
+    );
+    assert!(
+        output.stderr.contains(&english.get("error-no-grant")),
+        "the line names the missing grant: {}",
+        output.stderr
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refused command writes no output: {:?}",
+        output.stdout
+    );
+    assert_eq!(
+        linked.target.daemon.processes().len(),
+        0,
+        "the refusal starts no process on the Target"
+    );
+    assert!(
+        target_holds_no_process(&linked.target, REFUSAL_BOUND).await,
+        "the Target holds no entry after the refusal"
+    );
+}
+
+/// A Point without a record is refused at the handshake.
+///
+/// The Target holds no record of the Controller, so the listener
+/// refuses the connection after the handshake. The command line prints
+/// the refusal line of the ping command and exits with one.
+///
+/// Falsification: let `seed_record` of the Stranger case write the
+/// record of a granted Point. The handshake then passes, the command
+/// runs, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_no_record_handshake_refused_exits_one() {
+    let linked = Linked::start_with(TargetTrust::Stranger).await;
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    let output = linked.exec(&["--", "id"]).await;
+
+    assert_eq!(output.code, 1, "a refused command exits with one");
+    assert!(
+        output.stderr.contains(&english.get("error-peer-rejected")),
+        "the line is the handshake refusal of the ping command: {}",
+        output.stderr
+    );
+    assert!(
+        output.stdout.is_empty(),
+        "a refused command writes no output: {:?}",
+        output.stdout
+    );
+    assert_eq!(
+        linked.target.daemon.processes().len(),
+        0,
+        "the refusal starts no process on the Target"
+    );
+}
+
+/// The refusal lines follow the locale of the person.
+///
+/// The command line prints the refusal of the Target from the catalog
+/// of that locale. No text of the refusal is English by hand.
+///
+/// Falsification: write the grant refusal as English text in
+/// `render_ipc_error` (`lptr/src/i18n.rs`). The German assertion then
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_refusal_lines_localized() {
+    let linked = Linked::start_with(TargetTrust::LinkOnly).await;
+    let german = Catalog::load(&["de".parse().expect("a valid language tag")]);
+    let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
+
+    let output = linked.exec_in_locale("de_DE.UTF-8", &["--", "id"]).await;
+
+    assert_eq!(output.code, 1, "a refused command exits with one");
+    assert!(
+        output.stderr.contains(&german.get("error-no-grant")),
+        "the refusal line comes from the German catalog: {}",
+        output.stderr
+    );
+    assert!(
+        !output.stderr.contains(&english.get("error-no-grant")),
+        "the English line must not reach a German screen: {}",
+        output.stderr
+    );
+    assert_eq!(
+        linked.target.daemon.processes().len(),
+        0,
+        "the refusal starts no process on the Target"
     );
 }

@@ -430,6 +430,78 @@ async fn no_grant_refused_within_five_seconds_no_entry() {
         0,
         "the refusal starts no process"
     );
+    assert_eq!(
+        fixture.admitted_streams(),
+        0,
+        "the refused stream never reaches the provider"
+    );
+}
+
+/// A Controller whose grant went reads the same refusal.
+///
+/// The Controller holds a grant and runs one command with it. The
+/// Target then takes the grant back, the state that a revoke leaves.
+/// The next stream of that Controller meets the gate, and the Target
+/// starts nothing.
+///
+/// Falsification: read the grant once at the start of the Session in
+/// `StreamGate::answer` (`src/lib.rs`). The second stream then passes
+/// the gate and the case goes RED.
+#[tokio::test]
+async fn revoked_grant_refused_no_entry() {
+    let mut fixture = ExecFixture::start().await;
+    let first = fixture.open_exec().await;
+    fixture.start_command(first, "echo ok").await;
+    let result = fixture.read_exec(first).await;
+    assert_eq!(result.stdout, b"ok\n", "the grant carries the command");
+    assert_eq!(result.code, Some(0), "the command ends with zero");
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the granted stream reaches the provider"
+    );
+    assert!(
+        fixture.next_message(first).await.is_none(),
+        "the Target closes the stream of the command"
+    );
+
+    // The Target takes the grant of the Controller back.
+    {
+        let mut store = fixture
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        store
+            .remove_grant(&fixture.peer_id())
+            .expect("the grant must leave the store");
+    }
+
+    let second = fixture.open(TERMINAL).await;
+    let refusal = tokio::time::timeout(Duration::from_secs(5), fixture.gate_answer(second))
+        .await
+        .expect("the refusal must come inside five seconds");
+    assert_eq!(
+        refusal.as_deref(),
+        Some(lptr_ipc::ERR_NO_GRANT),
+        "a Controller whose grant went reads the grant refusal"
+    );
+    assert!(
+        matches!(
+            fixture.next_event().await,
+            MuxEvent::StreamClosed { stream_id: id } if id == second
+        ),
+        "the Target must close the refused stream"
+    );
+    assert!(
+        fixture.registry_empty_within(Duration::from_secs(5)).await,
+        "the refusal leaves no entry"
+    );
+    assert_eq!(
+        fixture.admitted_streams(),
+        1,
+        "the refused stream never reaches the provider"
+    );
 }
 
 /// A command that writes to the error output alone still ends.
