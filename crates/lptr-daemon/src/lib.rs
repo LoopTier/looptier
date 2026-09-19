@@ -1918,14 +1918,11 @@ impl Daemon {
     /// the number of the signal that ended the process.
     ///
     /// An identifier that no entry holds gives the error, and nothing
-    /// changes. The wait stops at
-    /// [`crate::process::PROCESS_END_DEADLINE`], so a process that
-    /// keeps every signal holds the caller no longer.
+    /// changes. The ask of the end records one deadline. The wait
+    /// reads that deadline, so a process that keeps every signal holds
+    /// the caller no longer.
     pub async fn stop_process(&self, id: &str) -> Result<i32, ProcessNotFound> {
-        let signal = self
-            .processes
-            .stop(id, crate::process::PROCESS_END_DEADLINE)
-            .await?;
+        let signal = self.processes.stop(id).await?;
         if self.processes.get(id).is_some() {
             tracing::warn!(process = %id, "a process stayed past the end bound of the stop");
         } else {

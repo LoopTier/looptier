@@ -13,7 +13,6 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
@@ -479,18 +478,21 @@ impl ProcessRegistry {
     /// after the grace. A revoke and the Service stop run the same
     /// path. This call adds no path of its own.
     ///
+    /// The ask of the end records one deadline. This wait reads that
+    /// deadline, so a stop behind another end adds no second bound.
+    ///
+    /// The entry stands while the process group of the command holds
+    /// the output. A shell that already ended therefore keeps its
+    /// entry, and this call waits for the group of that command.
+    ///
     /// The answer is the number of the signal that ended the process.
-    /// A process that ended with its own exit code after the first
-    /// signal reports that first signal.
+    /// A process that ended with its own exit code reports the first
+    /// signal of the end path.
     ///
     /// An identifier that no entry holds gives the error, and the call
-    /// then signals nothing. An entry that stays past `bound` reports
-    /// the first signal too, so the caller waits no longer.
-    pub async fn stop(
-        &self,
-        id: &str,
-        bound: std::time::Duration,
-    ) -> Result<i32, ProcessNotFound> {
+    /// then signals nothing. An entry that stays past the deadline
+    /// reports the first signal too, so the caller waits no longer.
+    pub async fn stop(&self, id: &str) -> Result<i32, ProcessNotFound> {
         let Some(entry) = self.get(id) else {
             return Err(ProcessNotFound { id: id.to_string() });
         };
@@ -498,7 +500,9 @@ impl ProcessRegistry {
         // process writes the exit signal into it.
         let end = Arc::clone(&entry.end);
         self.finish(id);
-        let deadline = tokio::time::Instant::now() + bound;
+        let deadline = end.deadline().unwrap_or_else(|| {
+            tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE
+        });
         self.wait_while(deadline, || self.table().contains_key(id))
             .await;
         Ok(end.ended_with().unwrap_or(FIRST_END_SIGNAL))
@@ -1247,7 +1251,6 @@ mod tests {
     async fn stop_answers_the_signal_of_the_end() {
         let registry = Arc::new(ProcessRegistry::new());
         let controller = test_id(91);
-        let bound = std::time::Duration::from_secs(5);
 
         // The owner of the process reads the ask and drops the entry
         // with the exit status of the second signal.
@@ -1259,7 +1262,7 @@ mod tests {
             owner.remove_ended(&id, Some(9));
         });
         assert_eq!(
-            registry.stop(&killed.id, bound).await,
+            registry.stop(&killed.id).await,
             Ok(9),
             "the stop answers the signal of the exit status"
         );
@@ -1275,21 +1278,21 @@ mod tests {
             owner.remove_ended(&id, None);
         });
         assert_eq!(
-            registry.stop(&quiet.id, bound).await,
+            registry.stop(&quiet.id).await,
             Ok(FIRST_END_SIGNAL),
             "the stop answers the first signal of the end path"
         );
 
         // An identifier of no entry answers the error.
         assert_eq!(
-            registry.stop("00000000", bound).await,
+            registry.stop("00000000").await,
             Err(ProcessNotFound {
                 id: "00000000".to_string()
             }),
             "an unknown identifier answers the error"
         );
         assert_eq!(
-            registry.stop(&quiet.id, bound).await,
+            registry.stop(&quiet.id).await,
             Err(ProcessNotFound { id: quiet.id }),
             "an entry that left answers the error"
         );
