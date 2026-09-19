@@ -151,16 +151,36 @@ fn trapped_command(pid_file: &Path) -> String {
     )
 }
 
+/// The identifier and the process group of every entry of the table.
+///
+/// An entry stands before the spawn, and it carries its process group
+/// after it. The call waits until every entry carries one.
+async fn entry_groups(fixture: &Fixture) -> Vec<(String, i32)> {
+    let deadline = Instant::now() + WAIT_BOUND;
+    loop {
+        let entries = fixture.target.daemon().processes().list(None);
+        let groups: Vec<(String, i32)> = entries
+            .iter()
+            .filter_map(|entry| entry.pgid.map(|pgid| (entry.id.clone(), pgid)))
+            .collect();
+        if !entries.is_empty() && groups.len() == entries.len() {
+            return groups;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "every entry of the table must carry its process group"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// The process group of the first entry of the table.
-fn first_group(fixture: &Fixture) -> i32 {
-    fixture
-        .target
-        .daemon()
-        .processes()
-        .list(None)
+async fn first_group(fixture: &Fixture) -> i32 {
+    entry_groups(fixture)
+        .await
         .first()
-        .and_then(|entry| entry.pgid)
-        .expect("the running entry must carry its process group")
+        .map(|(_, pgid)| *pgid)
+        .expect("the table must hold one entry")
 }
 
 // ---------------------------------------------------------------------------
@@ -186,7 +206,7 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
 
     let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
-    let group = first_group(&fixture);
+    let group = first_group(&fixture).await;
     assert!(group_lives(group), "the command of the Controller runs");
 
     let listed = fixture.target_run(&["process", "list"]).await;
@@ -254,7 +274,7 @@ async fn lan_stop_trapped_controller_exits_137() {
     let running = fixture.start_exec(0, &["--", &trapped_command(&pid_file)]);
     fixture.wait_entries(1).await;
     let shell = wait_for_pid(&pid_file).await;
-    let group = first_group(&fixture);
+    let group = first_group(&fixture).await;
 
     let listed = fixture.target_run(&["process", "list"]).await;
     let id = first_id(&listed);
@@ -317,7 +337,7 @@ async fn lan_stop_unknown_id_exits_one() {
 
     let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
-    let group = first_group(&fixture);
+    let group = first_group(&fixture).await;
     let listed = fixture.target_run(&["process", "list"]).await;
     let id = first_id(&listed);
 
@@ -377,14 +397,11 @@ async fn lan_stop_ended_id_exits_one() {
     let ended_id = first_id(&fixture.target_run(&["process", "list"]).await);
     let second = fixture.start_exec(1, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(2).await;
-    let other_group = fixture
-        .target
-        .daemon()
-        .processes()
-        .list(None)
-        .iter()
-        .find(|entry| entry.id != ended_id)
-        .and_then(|entry| entry.pgid)
+    let other_group = entry_groups(&fixture)
+        .await
+        .into_iter()
+        .find(|(id, _)| *id != ended_id)
+        .map(|(_, pgid)| pgid)
         .expect("the second entry must carry its process group");
 
     // The first command ends, so its entry leaves the table.
@@ -434,7 +451,7 @@ async fn lan_stop_from_other_same_user_process_works() {
 
     let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
-    let group = first_group(&fixture);
+    let group = first_group(&fixture).await;
     let id = first_id(&fixture.target_run(&["process", "list"]).await);
     let params = encode_body(&IdParams { id: id.clone() }).expect("the parameters must encode");
 
@@ -513,7 +530,7 @@ async fn lan_stop_lines_localized() {
 
     let running = fixture.start_exec(0, &["--", RUNNING_COMMAND]);
     fixture.wait_entries(1).await;
-    let group = first_group(&fixture);
+    let group = first_group(&fixture).await;
     let id = first_id(&fixture.target_run(&["process", "list"]).await);
 
     let missing = fixture

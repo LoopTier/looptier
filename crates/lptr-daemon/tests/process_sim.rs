@@ -51,17 +51,39 @@ async fn group_gone_within(pgid: i32, bound: Duration) -> bool {
     !group_lives(pgid)
 }
 
-/// The one entry that the registry of the Target holds.
-fn only_entry(fixture: &ExecFixture) -> ProcessEntry {
-    let entries = fixture.daemon.processes().list(None);
-    assert_eq!(entries.len(), 1, "the registry must hold one entry");
-    entries.into_iter().next().expect("the entry must stand")
+/// Every running entry of the registry of the Target.
+///
+/// An entry stands before the spawn, and it carries its process group
+/// after it. The call waits until `count` entries carry one.
+async fn running_entries(fixture: &ExecFixture, count: usize) -> Vec<ProcessEntry> {
+    let deadline = Instant::now() + STEP;
+    loop {
+        let entries = fixture.daemon.processes().list(None);
+        let running: Vec<ProcessEntry> = entries
+            .into_iter()
+            .filter(|entry| entry.pgid.is_some())
+            .collect();
+        if running.len() == count {
+            return running;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the registry must hold {count} running entries"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The one running entry of the registry of the Target.
+async fn only_entry(fixture: &ExecFixture) -> ProcessEntry {
+    running_entries(fixture, 1)
+        .await
+        .into_iter()
+        .next()
+        .expect("the registry must hold one running entry")
 }
 
 /// The process group of one running entry.
-///
-/// The entry carries the group after the spawn. The case reads it
-/// before the end, so it can watch the group in the operating system.
 fn group_of(entry: &ProcessEntry) -> i32 {
     entry.pgid.expect("the running entry must carry its group")
 }
@@ -90,7 +112,7 @@ async fn stop_delivers_signal_to_controller_exec() {
         fixture.wait_for_processes(1).await,
         "the command must start"
     );
-    let entry = only_entry(&fixture);
+    let entry = only_entry(&fixture).await;
     let group = group_of(&entry);
     assert!(group_lives(group), "the process group of the command runs");
 
@@ -157,7 +179,7 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
     );
     // The shell installs its trap before the case asks for the end.
     tokio::time::sleep(Duration::from_millis(500)).await;
-    let entry = only_entry(&fixture);
+    let entry = only_entry(&fixture).await;
     let group = group_of(&entry);
 
     let daemon = Arc::clone(&fixture.daemon);
@@ -218,7 +240,7 @@ async fn stop_unknown_id_not_found() {
         fixture.wait_for_processes(1).await,
         "the command must start"
     );
-    let entry = only_entry(&fixture);
+    let entry = only_entry(&fixture).await;
     let group = group_of(&entry);
 
     let answer = fixture.daemon.stop_process("00000000").await;
@@ -274,10 +296,8 @@ async fn service_stop_ends_every_entry() {
     // The shell installs its trap before the case asks for the end.
     tokio::time::sleep(Duration::from_millis(500)).await;
 
-    let groups: Vec<i32> = fixture
-        .daemon
-        .processes()
-        .list(None)
+    let groups: Vec<i32> = running_entries(&fixture, 2)
+        .await
         .iter()
         .map(group_of)
         .collect();
