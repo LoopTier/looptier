@@ -33,8 +33,8 @@ pub struct StreamGone;
 
 /// The events of the gated stream that carries one exec.
 ///
-/// The half is separate from [`ExecStream`], so the provider can wait
-/// for a send and read the stream in one `select!`. A stalled send
+/// The half is separate from [`ExecStream`]. The provider can wait for
+/// a send and read the stream in one `select!`. A stalled send
 /// therefore never hides the stop of the Controller.
 pub trait ExecEvents: Send {
     /// Take the next event of the stream.

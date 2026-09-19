@@ -257,7 +257,7 @@ pub(crate) async fn wait_for_cancel(mut signal: watch::Receiver<bool>) {
 /// End every process of one peer and wait for the ends.
 ///
 /// The Session of the peer ends. Every command that the peer started
-/// ends with it. The call waits, so the owner of each process writes
+/// ends with it. The call waits. The owner of each process then writes
 /// the last message of its command while the Session still stands. A
 /// peer without a process returns at once.
 pub(crate) async fn end_peer_processes(processes: &ProcessRegistry, peer: &DeviceId) {
@@ -1238,8 +1238,8 @@ impl Daemon {
     ///
     /// The process hook then ends the processes of the peer, still
     /// under both locks. The call cancels every connection after that
-    /// ask. Each Session task waits for the ends of those processes,
-    /// so the last message of every command reaches the Controller
+    /// ask. It waits for the ends of those processes first. The last
+    /// message of every command therefore reaches the Controller
     /// before the Session closes.
     ///
     /// The call waits for the ends of the connections together under
@@ -1286,10 +1286,10 @@ impl Daemon {
             // Both locks still stand, and the grant is gone. A failed
             // removal above therefore cancels nothing.
             //
-            // The link request of the peer goes now: a link flow that
+            // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
             // connections stay open until the processes of the peer
-            // end, so the last message of every command reaches the
+            // end. The last message of every command then reaches the
             // Controller.
             let processes_ended = self.end_processes(&peer);
             cancel_link_request(&mut manager, &peer);

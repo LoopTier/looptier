@@ -532,8 +532,8 @@ async fn handle_terminal_exec_flow(
 /// Answer one command that did not take the dial gate.
 ///
 /// The command takes the Session that the other dial opened. Without
-/// such a Session the command reports the busy admission, because a
-/// dial beside the gate would fight for the one admission place of the
+/// such a Session the command reports the busy admission. A dial
+/// beside the gate would fight for the one admission place of the
 /// Point.
 fn session_or_busy(
     open: Option<crate::session_lifecycle::SessionRequest>,
@@ -3178,8 +3178,8 @@ mod tests {
     ///
     /// The dial of another command can hold the gate past the bound.
     /// The waiting command then takes the Session of that dial. With no
-    /// such Session it reports the busy admission, so two dials of one
-    /// Point never fight for its one admission place.
+    /// such Session it reports the busy admission. Two dials of one
+    /// Point then never fight for its one admission place.
     ///
     /// Falsification: let `session_or_busy` answer the dial of this
     /// command instead of the busy admission. The match below then goes

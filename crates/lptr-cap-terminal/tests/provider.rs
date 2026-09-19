@@ -808,7 +808,7 @@ async fn every_inbound_message_returns_its_credit() {
 ///
 /// Falsification: send the waiting body outside the `select!` of
 /// `relay` (`src/provider.rs`), the shape before this fix. The stop
-/// then waits for the credit, the group runs on, and the case goes RED
+/// then waits for the credit and the group runs on. The case goes RED
 /// at the end of the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stalled_send_takes_the_stop_of_the_controller() {

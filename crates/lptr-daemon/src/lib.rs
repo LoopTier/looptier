@@ -1378,8 +1378,8 @@ impl StreamReceiver {
 /// The owner reads the inbound messages with [`StreamHandle::recv`] and
 /// writes outbound messages with [`StreamHandle::send`].
 ///
-/// An owner that waits for a send and reads the stream at the same time
-/// takes the two halves with [`StreamHandle::split`].
+/// One owner can wait for a send and read the stream at the same time.
+/// That owner takes the two halves with [`StreamHandle::split`].
 ///
 /// The handle closes its stream when it drops.
 #[derive(Debug)]

@@ -1072,16 +1072,16 @@ async fn credit_refill_resumes_output() {
 /// Small frames refill the window, and the stall still holds one window.
 ///
 /// Every small frame of the Target costs the charge of a frame on the
-/// wire, and that charge is larger than the pipe read behind it. The
+/// wire. That charge is larger than the pipe read behind it. The
 /// grant of the Controller therefore returns more bytes than the
 /// reader of the Target took. The window of the Target stops at its
-/// first size, so the stall that follows holds one window and no more.
+/// first size. The stall that follows holds one window and no more.
 ///
 /// Falsification: drop the `min(self.ceiling)` of `CreditWindow::give`
 /// (`lptr-cap-terminal/src/spawn.rs`) and the window of the Target
 /// grows past its first size. The exact byte count of the stall then
 /// passes the window. The mux of the Session bounds the wire in the
-/// same run, so this case reads the flow, and
+/// same run. This case therefore reads the flow, and
 /// `lptr-cap-terminal::spawn::the_credit_window_never_passes_its_first_size`
 /// reads the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

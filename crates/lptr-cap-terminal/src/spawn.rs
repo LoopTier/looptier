@@ -394,8 +394,8 @@ fn descriptor_sweep_bound() -> i32 {
 /// Mark every descriptor of the Service close-on-exec, as a range.
 ///
 /// The kernel of Linux holds one call for the whole range. It needs no
-/// list and no bound, so a descriptor that another thread opened after
-/// the bound was read still goes.
+/// list and no bound. A descriptor that another thread opened after
+/// the bound was read therefore goes too.
 ///
 /// The answer is nothing when the kernel does not hold the call. The
 /// caller then sweeps.
@@ -521,7 +521,7 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
     // operation is one system call. The closure allocates nothing, it
     // takes no lock, and it reads one number of the parent. The
     // standard input and the two outputs of the child carry the numbers
-    // 0, 1, and 2 at this point, and the work starts above them.
+    // 0, 1, and 2 at this point. The work starts above them.
     unsafe {
         command.pre_exec(move || {
             if let Some(answer) = range_cloexec() {

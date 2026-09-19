@@ -35,7 +35,7 @@ const OUTPUT_DEPTH: usize = 2;
 /// How often the relay reads the state of its process group.
 ///
 /// The relay waits for the group after the shell ended. The probe
-/// tells it that the last member left, so the exit of the command
+/// tells it that the last member left. The exit of the command then
 /// needs no wait for the second signal.
 const GROUP_PROBE: Duration = Duration::from_millis(20);
 
@@ -77,7 +77,7 @@ impl TerminalProvider {
 
     /// Serve one exec on one gated stream.
     ///
-    /// The two halves of the stream come apart, so the relay can wait
+    /// The two halves of the stream come apart. The relay can then wait
     /// for a send and read the stream at the same time.
     ///
     /// The call returns after the command ended and the stream closed.
@@ -260,7 +260,7 @@ where
     let mut blocks_done = false;
     let mut status: Option<ExecEnd> = None;
     // The body that waits for the credit of the peer. The select below
-    // polls it, so a stalled send never hides the stop of the
+    // polls it. A stalled send therefore never hides the stop of the
     // Controller or the end ask of the Service.
     let mut pending: Option<Vec<u8>> = None;
     // Whether the stream of the Controller is gone. The relay then
@@ -273,10 +273,11 @@ where
     // this deadline bounds the wait.
     let mut drain_at: Option<tokio::time::Instant> = None;
 
-    // The loop runs while one of three things is open: the exit status
-    // of the shell, the output of a command that still runs, or the end
-    // of the process group. The last one holds a group whose members
-    // outlive the shell, so every member meets the second signal.
+    // The loop runs while one of three things is open. The three are
+    // the exit status of the shell, the output of a command, and the
+    // end of the process group. The last one holds a group whose
+    // members outlive the shell. Every member then meets the second
+    // signal.
     while status.is_none() || !blocks_done || kill_at.is_some() {
         // A deadline that never fires stands for a group that runs.
         let kill_deadline =

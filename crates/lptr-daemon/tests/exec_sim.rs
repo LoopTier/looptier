@@ -405,7 +405,7 @@ async fn stream_close_ends_group_within_five_seconds() {
 /// The drop of the Session ends the group of every command.
 ///
 /// The Session of the Controller goes. The Target ends the process
-/// group of each command of that Controller, and the Controller reads
+/// group of each command of that Controller. The Controller then reads
 /// the end of its connection.
 ///
 /// Falsification: drop the `end_for` call after the loop of
@@ -866,11 +866,11 @@ async fn wait_for_pid(path: &std::path::Path) -> i32 {
 /// The command starts a second shell that ignores SIGTERM. The first
 /// shell then ends at once on the first signal, and the second one
 /// runs on. The Target holds the timer of the second signal until the
-/// group is gone, so no member of the group survives the command.
+/// group is gone. No member of the group survives the command.
 ///
 /// Falsification: drop the `kill_at.is_some()` term of the loop
 /// condition in `relay` (`lptr-cap-terminal/src/provider.rs`). The
-/// relay then leaves at the exit of the first shell, the second shell
+/// relay then leaves at the exit of the first shell. The second shell
 /// keeps running, and the case goes RED at the end of the group.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sigterm_ignored_gets_sigkill() {

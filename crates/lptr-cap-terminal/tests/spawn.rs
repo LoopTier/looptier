@@ -112,7 +112,7 @@ async fn login_shell_from_passwd() {
 /// The user number that no passwd entry can carry.
 ///
 /// The system uses this number as the mark of an absent user. A
-/// nearby number is a real user on some systems: macOS holds the
+/// nearby number is a real user on some systems. macOS holds the
 /// unprivileged user at the number below this one.
 const NO_SUCH_USER: u32 = u32::MAX;
 
@@ -675,8 +675,8 @@ fn descriptor_soft_bound() -> i32 {
 /// A descriptor with a high number does not reach the child.
 ///
 /// The Service can hold a descriptor far above the standard three. The
-/// rule of the child covers the whole range, not a short list, so that
-/// descriptor goes with every other one.
+/// rule of the child covers the whole range, not a short list. That
+/// descriptor therefore goes with every other one.
 ///
 /// Falsification: let `range_cloexec` (`src/spawn.rs`) answer nothing
 /// and let `sweep_cloexec` return at once. The child then lists the
