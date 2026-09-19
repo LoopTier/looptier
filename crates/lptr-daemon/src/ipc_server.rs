@@ -563,7 +563,9 @@ async fn handle_terminal_exec_flow(
             let _ = handle.grant_credit(taken).await;
             answer
         }
-        _ => return timed_write_msg(writer, &exec_session_lost()).await,
+        // The Session ended before the answer of the gate. A peer that
+        // refused this Point at the handshake carries its own line.
+        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
     };
     match answer {
         Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
