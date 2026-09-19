@@ -1068,3 +1068,413 @@ async fn credit_refill_resumes_output() {
     assert_eq!(received, TOTAL, "every byte of the command must arrive");
     assert_eq!(code, Some(5), "the exit code follows the output");
 }
+
+// ---------------------------------------------------------------------------
+// The Controller end: a slow client of the local socket
+// ---------------------------------------------------------------------------
+
+/// The bytes of one output message of the Target end.
+///
+/// The value stays under the block limit of the exec messages, so one
+/// message crosses one frame.
+const OUTPUT_BLOCK: usize = 32_000;
+
+/// How long one drain of the Controller waits for a frame.
+const DRAIN_WINDOW: Duration = Duration::from_millis(300);
+
+/// One Controller with a raw Target and one client of the local socket.
+///
+/// The Service under test runs the exec relay. The Target end is a raw
+/// peer that the case drives frame by frame. The client of the local
+/// socket sends the request and then reads at the ask of the case.
+struct ControllerFixture {
+    /// The Service under test.
+    daemon: Arc<lptr_daemon::Daemon>,
+    /// The Device of the Target.
+    peer_id: DeviceId,
+    /// The stream of the Target.
+    stream: client::TlsStream<tokio::io::DuplexStream>,
+    /// The session record of the Target, with its mux.
+    session: Session,
+    /// The client of the local socket.
+    client: tokio::net::UnixStream,
+    /// Whether the Target read a close of the exec stream.
+    closed: bool,
+    /// The data directory of the Service.
+    _dir: tempfile::TempDir,
+}
+
+impl ControllerFixture {
+    /// Start a Controller with one open Session to a raw Target.
+    async fn start() -> Self {
+        let dir = tempfile::TempDir::new().expect("the data directory must exist");
+        lptr_daemon::ipc_server::ensure_dir_permissions(dir.path())
+            .expect("the data directory permissions must apply");
+        let daemon = Arc::new(
+            lptr_daemon::Daemon::start(dir.path().to_path_buf()).expect("the service must start"),
+        );
+        let peer = Party::new();
+        common::seed_trust(daemon.trust_store(), peer.record("target"));
+
+        let configs = lptr_secure::ServerConfigs::new(
+            daemon.identity().signer(),
+            Arc::new(lptr_daemon::TrustPeerLookup::new(Arc::clone(
+                daemon.trust_store(),
+            ))),
+            Arc::new(lptr_daemon::TrustLinkGate::new(Arc::clone(
+                daemon.link_manager(),
+            ))),
+        )
+        .expect("the listener configurations must build");
+
+        let (client_io, server_io) = duplex(DUPLEX_SIZE);
+        let config = lptr_secure::client_config(
+            peer.signer(),
+            lptr_secure::ClientPolicy::Target(daemon.identity().device_id().clone()),
+        )
+        .expect("the dialer configuration must build");
+        let (local, remote) = tokio::join!(
+            lptr_secure::accept(server_io, &configs),
+            lptr_secure::connect(client_io, config, lptr_secure::DialKind::Linked),
+        );
+        let (stream, outcome) = local.expect("the Service must admit the Target");
+        let (peer_stream, _) = remote.expect("the dial must complete");
+        let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
+        daemon
+            .admit_session(stream, outcome, session)
+            .await
+            .expect("the Service must admit the session");
+
+        // The client of the local socket, with the connection open.
+        let socket = dir.path().join("relay.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+        // SAFETY: `getuid` reads the real user of this process. It
+        // takes no argument and touches no memory.
+        let uid = unsafe { libc::getuid() };
+        let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&daemon), uid);
+        let client = tokio::net::UnixStream::connect(&socket)
+            .await
+            .expect("the client must connect");
+        let (accepted, _) = listener.accept().await.expect("the Service must accept");
+        server.handle_connection(accepted).await;
+
+        // The Target dialed, so it is the initiator of its own mux.
+        let session = Session::new(
+            daemon.identity().device_id().clone(),
+            SessionMode::Linked,
+            true,
+        );
+        Self {
+            daemon,
+            peer_id: peer.device_id(),
+            stream: peer_stream,
+            session,
+            client,
+            closed: false,
+            _dir: dir,
+        }
+    }
+
+    /// Send one exec request on the client connection.
+    async fn send_request(&mut self, command: &str) {
+        let params = lptr_ipc::encode_body(&lptr_ipc::TerminalExecParams {
+            point: self.peer_id.full(),
+            words: vec![command.to_string()],
+            cwd: None,
+        })
+        .expect("the parameters must encode");
+        lptr_ipc::write_msg(
+            &mut self.client,
+            &lptr_ipc::ClientMsg::Request {
+                v: lptr_ipc::PROTOCOL_VERSION,
+                cmd: lptr_ipc::CMD_TERMINAL_EXEC.to_string(),
+                params,
+            },
+        )
+        .await
+        .expect("the request must go out");
+    }
+
+    /// Read one frame of the Service and take its event.
+    async fn next_event(&mut self) -> MuxEvent {
+        loop {
+            let frame = tokio::time::timeout(STEP, read_frame(&mut self.stream))
+                .await
+                .expect("a frame must arrive inside the bound")
+                .expect("the frame must read");
+            if let Some(event) = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Service must be valid")
+            {
+                return event;
+            }
+        }
+    }
+
+    /// Send one body on a stream, inside the credit of the Target.
+    async fn send_body(&mut self, stream_id: u32, body: &[u8]) {
+        let frame = self
+            .session
+            .mux_mut()
+            .build_data_frame(stream_id, body)
+            .expect("the data frame must build");
+        write_frame(&mut self.stream, &frame)
+            .await
+            .expect("the frame must reach the Service");
+    }
+
+    /// Read the open of the exec stream and admit it.
+    async fn admit_exec_stream(&mut self) -> u32 {
+        match self.next_event().await {
+            MuxEvent::StreamOpened { stream_id, purpose } => {
+                assert_eq!(purpose, PURPOSE, "the Service opens the exec stream");
+                let body = lptr_daemon::encode_stream_msg(&lptr_daemon::StreamMsg::admit())
+                    .expect("the answer of the gate must encode");
+                self.send_body(stream_id, &body).await;
+                stream_id
+            }
+            other => panic!("expected the open of the exec stream, got {other:?}"),
+        }
+    }
+
+    /// Read one exec message of the Service.
+    async fn next_exec_message(&mut self, stream_id: u32) -> lptr_cap_terminal::ExecMsg {
+        match self.next_event().await {
+            MuxEvent::Data {
+                stream_id: id,
+                data,
+            } if id == stream_id => {
+                lptr_cap_terminal::wire::decode(&data).expect("the message must decode")
+            }
+            other => panic!("expected a message of the Service, got {other:?}"),
+        }
+    }
+
+    /// Send one exec message to the Service.
+    async fn send_exec_message(&mut self, stream_id: u32, message: &lptr_cap_terminal::ExecMsg) {
+        let body = lptr_cap_terminal::wire::encode(message).expect("the message must encode");
+        self.send_body(stream_id, &body).await;
+    }
+
+    /// Send output blocks until the credit of the Target runs out.
+    ///
+    /// The call returns the bytes that left the Target.
+    async fn send_until_the_credit_runs_out(&mut self, stream_id: u32) -> usize {
+        let mut sent = 0usize;
+        loop {
+            let message = lptr_cap_terminal::ExecMsg::Output {
+                fd: 1,
+                data: vec![7u8; OUTPUT_BLOCK],
+            };
+            let body = lptr_cap_terminal::wire::encode(&message).expect("the message must encode");
+            let Ok(frame) = self.session.mux_mut().build_data_frame(stream_id, &body) else {
+                return sent;
+            };
+            write_frame(&mut self.stream, &frame)
+                .await
+                .expect("the frame must reach the Service");
+            sent += OUTPUT_BLOCK;
+        }
+    }
+
+    /// Read the frames of the Service until the bound passes.
+    ///
+    /// A close of the stream, and an end of the connection, both end
+    /// the case. Every other frame of the Service raises the credit of
+    /// the Target through its mux.
+    async fn drain_for(&mut self, bound: Duration) {
+        let deadline = tokio::time::Instant::now() + bound;
+        loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            let Ok(frame) = tokio::time::timeout(left, read_frame(&mut self.stream)).await else {
+                return;
+            };
+            let frame = frame.expect("the Service must hold the connection of a slow client");
+            let event = self
+                .session
+                .mux_mut()
+                .process_frame(&frame)
+                .expect("the frame of the Service must be valid");
+            if let Some(MuxEvent::StreamClosed { stream_id }) = event {
+                self.closed = true;
+                panic!("the Service closed the stream {stream_id}");
+            }
+        }
+    }
+
+    /// The credit that the Target may still spend on one stream.
+    fn send_credit(&self, stream_id: u32) -> u32 {
+        self.session
+            .mux()
+            .credit_for(stream_id, CreditDirection::Send)
+            .expect("the exec stream must carry credit")
+    }
+
+    /// Read one message of the client connection.
+    async fn read_client(&mut self) -> lptr_ipc::ServerMsg {
+        tokio::time::timeout(STEP, lptr_ipc::read_msg(&mut self.client))
+            .await
+            .expect("the message must arrive inside the bound")
+            .expect("the message must read")
+    }
+
+    /// Whether the Session of the Target still stands.
+    fn session_stands(&self) -> bool {
+        self.daemon
+            .sessions()
+            .lock()
+            .expect("the table lock must hold")
+            .get(&self.peer_id)
+            .is_some()
+    }
+}
+
+/// A client that reads nothing holds the credit of the Target.
+///
+/// The client of the local socket sends the request and then reads
+/// nothing. The Service writes the updates into that connection and
+/// gives the credit of each message back after its write. The write
+/// buffer of the client fills, so the writes wait and the credit stops.
+/// The Target then spends its window and waits. The Service closes
+/// neither the stream nor the Session. The client reads again, the
+/// waiting writes pass, and the credit reaches the Target again.
+///
+/// Falsification: write the updates of `relay_exec`
+/// (`src/ipc_server.rs`) with `timed_write_msg`. The Service then
+/// closes the stream of the slow client at its write bound, and the
+/// case goes RED. Drop the `grant_credit` call of the output arm: the
+/// output never starts again, and the case goes RED at the last step.
+#[tokio::test]
+async fn slow_ipc_client_withholds_credit() {
+    /// The rounds that a stalled credit needs to stop.
+    const ROUND_LIMIT: usize = 64;
+    /// The messages that the client reads when it wakes up.
+    const READ_BACK: usize = 12;
+
+    let mut fixture = ControllerFixture::start().await;
+    fixture.send_request("true").await;
+
+    let stream_id = fixture.admit_exec_stream().await;
+    match fixture.next_exec_message(stream_id).await {
+        lptr_cap_terminal::ExecMsg::Start { words, .. } => {
+            assert_eq!(
+                words,
+                vec!["true".to_string()],
+                "the command reaches the Target"
+            );
+        }
+        other => panic!("the Service must send the start, got {}", other.kind()),
+    }
+    fixture
+        .send_exec_message(
+            stream_id,
+            &lptr_cap_terminal::ExecMsg::Started {
+                id: "abcd1234".to_string(),
+            },
+        )
+        .await;
+
+    // The Target writes while the client reads nothing. Each round
+    // takes the credit that the Service gave back and spends it.
+    let mut sent = 0usize;
+    let mut rounds = 0usize;
+    loop {
+        let round = fixture.send_until_the_credit_runs_out(stream_id).await;
+        sent += round;
+        if round == 0 {
+            break;
+        }
+        rounds += 1;
+        assert!(
+            rounds < ROUND_LIMIT,
+            "the credit must stop while the client reads nothing: {sent} bytes"
+        );
+        fixture.drain_for(DRAIN_WINDOW).await;
+    }
+    assert!(
+        sent >= INITIAL_STREAM_CREDIT as usize - 4 * OUTPUT_BLOCK,
+        "the Target must spend its whole window: {sent} bytes"
+    );
+    let left = fixture.send_credit(stream_id);
+    assert!(
+        left < OUTPUT_BLOCK as u32,
+        "the window of the Target must hold less than one block: {left} bytes"
+    );
+    assert!(
+        !fixture.closed,
+        "the Service must close no stream of a slow client"
+    );
+    assert!(
+        fixture.session_stands(),
+        "the Service must keep the Session of a slow client"
+    );
+    assert_eq!(
+        fixture.daemon.processes().len(),
+        0,
+        "the Controller runs no process of its own"
+    );
+
+    // The stall stands past the write bound of a one-reply command. A
+    // reply stream carries no such bound.
+    let hold = Duration::from_secs(lptr_daemon::ipc_server::WRITE_STALL_TIMEOUT_SECS + 2);
+    fixture.drain_for(hold).await;
+    assert!(
+        !fixture.closed,
+        "the Service must close no stream of a slow client"
+    );
+    assert!(
+        fixture.session_stands(),
+        "the Service must keep the Session of a slow client"
+    );
+
+    // The client reads again. The writes that waited then pass, and the
+    // credit of those messages reaches the Target.
+    match fixture.read_client().await {
+        lptr_ipc::ServerMsg::Update { body } => {
+            match lptr_ipc::decode_body::<lptr_ipc::TerminalExecUpdate>(&body)
+                .expect("the update must decode")
+            {
+                lptr_ipc::TerminalExecUpdate::Started { .. } => {}
+                other => panic!("the first update must report the start, got {other:?}"),
+            }
+        }
+        other => panic!("the client must read an update, got {other:?}"),
+    }
+    let mut read = 0usize;
+    while read < READ_BACK {
+        match fixture.read_client().await {
+            lptr_ipc::ServerMsg::Update { body } => {
+                match lptr_ipc::decode_body::<lptr_ipc::TerminalExecUpdate>(&body)
+                    .expect("the update must decode")
+                {
+                    lptr_ipc::TerminalExecUpdate::Output { data, .. } => {
+                        assert_eq!(data.len(), OUTPUT_BLOCK, "the block crosses unchanged");
+                        read += 1;
+                    }
+                    other => panic!("the update must carry output, got {other:?}"),
+                }
+            }
+            other => panic!("the client must read an update, got {other:?}"),
+        }
+    }
+
+    fixture.drain_for(DRAIN_WINDOW).await;
+    let resumed = fixture.send_until_the_credit_runs_out(stream_id).await;
+    assert!(
+        resumed > 0,
+        "the credit must reach the Target after the client reads"
+    );
+    assert!(
+        !fixture.closed,
+        "the Service must close no stream of a slow client"
+    );
+    assert!(
+        fixture.session_stands(),
+        "the Service must keep the Session of a slow client"
+    );
+}

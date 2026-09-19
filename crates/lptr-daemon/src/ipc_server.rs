@@ -196,7 +196,11 @@ impl IpcServer {
 /// Timeout for a single reply write in seconds. A stalled reader that
 /// cannot accept data within this window causes that connection to close.
 /// Other connections are unaffected.
-const WRITE_STALL_TIMEOUT_SECS: u64 = 10;
+///
+/// The bound covers a one-reply command. A streaming reply carries no
+/// such bound: a client that reads slowly holds the credit of the
+/// Target instead, and the connection stays open.
+pub const WRITE_STALL_TIMEOUT_SECS: u64 = 10;
 
 /// Write one length-prefixed message to a writer with a per-write stall
 /// timeout. The size cap is enforced by [`encode_frame`] (which rejects
