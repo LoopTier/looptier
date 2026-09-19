@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
@@ -119,6 +120,10 @@ impl ProcessState {
 /// One lock holds the ask and its deadline together. The deadline is
 /// the ask: a waiter that reads the ask therefore always reads the
 /// deadline of that ask.
+///
+/// The value also carries the end of the process. The owner writes the
+/// number of the exit signal into it. A caller of the stop reads that
+/// number after the entry left the table.
 #[derive(Debug, Default)]
 pub struct EndSignal {
     /// When the end of the process is due, after the ask.

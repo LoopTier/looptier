@@ -8,6 +8,7 @@
 mod common;
 
 use common::exec::{ExecFixture, STEP};
+use lptr_cap_terminal::spawn::END_BOUND;
 use lptr_daemon::ProcessEntry;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -309,7 +310,7 @@ async fn service_stop_ends_every_entry() {
 
     assert_eq!(asked, 2, "the stop asks every process to end");
     assert!(
-        took < lptr_daemon::process::PROCESS_END_DEADLINE,
+        took < END_BOUND,
         "the stop of the Service ends inside its bound: {took:?}"
     );
     assert!(
