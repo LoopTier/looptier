@@ -1168,9 +1168,10 @@ fn read_table(taken: tokio::time::Instant, pgid: i32) -> GroupReading {
 /// Read the state of one member of a group.
 ///
 /// A process that ended and waits for its parent is no member. It runs
-/// nothing, and it holds nothing of the command.
+/// nothing, and it holds nothing of the command. This system reports
+/// no such process for it, so the answer is `Gone`.
 ///
-/// A failed read leaves the state of the process open. The end
+/// Every other failure leaves the state of the process open. The end
 /// sequence of the command then runs one step more.
 #[cfg(target_os = "macos")]
 fn member_state(pid: libc::pid_t) -> TableEntry {
@@ -1192,6 +1193,12 @@ fn member_state(pid: libc::pid_t) -> TableEntry {
         )
     };
     if written != room {
+        let error = io::Error::last_os_error();
+        // The system holds no such process. That process ended, or it
+        // waits for its parent. It runs nothing in both cases.
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            return TableEntry::Gone;
+        }
         return TableEntry::Unknown;
     }
     if info.pbi_status == libc::SZOMB {
@@ -1670,6 +1677,9 @@ mod tests {
         /// The bound of the wait for the end of the child.
         const BOUND: Duration = Duration::from_secs(5);
 
+        /// A process number that no process of this host holds.
+        const HIGH_NUMBER: libc::pid_t = 99_999;
+
         let mut child = std::process::Command::new("/usr/bin/true")
             .spawn()
             .expect("the child must start");
@@ -1696,9 +1706,14 @@ mod tests {
             "a process that waits for its parent is no member"
         );
         assert_eq!(
-            member_state(libc::pid_t::MAX),
+            member_state(HIGH_NUMBER),
+            TableEntry::Gone,
+            "a number without a process is gone"
+        );
+        assert_eq!(
+            member_state(1),
             TableEntry::Unknown,
-            "a number without a process leaves the state open"
+            "a process of another user leaves the state open"
         );
     }
 
