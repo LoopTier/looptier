@@ -85,6 +85,19 @@ fn first_id(output: &Output) -> String {
 /// The answer is every line of the output, without the carriage
 /// return of the terminal.
 fn run_on_pty(dir: &Path, columns: u16, env_columns: Option<&str>, args: &[&str]) -> Vec<String> {
+    run_on_pty_in_locale(dir, "C", columns, env_columns, args)
+}
+
+/// Run one `lptr` command on a pseudo-terminal under one locale.
+///
+/// The rule of [`run_on_pty`] covers every other argument.
+fn run_on_pty_in_locale(
+    dir: &Path,
+    locale: &str,
+    columns: u16,
+    env_columns: Option<&str>,
+    args: &[&str],
+) -> Vec<String> {
     let mut primary_fd: libc::c_int = -1;
     let mut secondary_fd: libc::c_int = -1;
     let size = libc::winsize {
@@ -114,7 +127,7 @@ fn run_on_pty(dir: &Path, columns: u16, env_columns: Option<&str>, args: &[&str]
     let secondary = unsafe { OwnedFd::from_raw_fd(secondary_fd) };
 
     let mut child = {
-        let mut command = Fixture::command(dir, "C");
+        let mut command = Fixture::command(dir, locale);
         command.args(args);
         if let Some(value) = env_columns {
             command.env("COLUMNS", value);
@@ -924,6 +937,81 @@ async fn lan_command_cut_on_terminal_full_on_pipe() {
     fixture.end_commands(vec![running]).await;
 }
 
+/// A wide table fits the width of the terminal.
+///
+/// The catalog and the command text of this case are Chinese. Each
+/// character of both takes two columns of the terminal. Every line
+/// fits the width, and the cut of the command keeps whole characters.
+///
+/// Falsification: count the characters in `width_of`
+/// (`lptr/src/commands/process.rs`). The row is then wider than the
+/// terminal and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_wide_command_fits_the_terminal() {
+    let fixture = Fixture::start(1).await;
+    let chinese = catalog("zh-Hans");
+    let command = wide_command();
+
+    let running = fixture.start_exec(0, &["--", &command]);
+    fixture.wait_entries(1).await;
+
+    let lines = run_on_pty_in_locale(
+        fixture.target.dir(),
+        "zh_CN.UTF-8",
+        0,
+        Some("70"),
+        &["process", "list"],
+    );
+    assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
+    for line in &lines {
+        assert!(
+            display_width(line) <= 70,
+            "the line fits seventy columns: {line} ({} columns)",
+            display_width(line)
+        );
+    }
+    assert!(
+        lines[0].contains(&chinese.header_command())
+            && lines[1].contains(&chinese.process_state_word("running")),
+        "the table carries the words of the Chinese catalog: {lines:?}"
+    );
+
+    // A wider terminal cuts inside the Chinese part of the command.
+    let wider = run_on_pty_in_locale(
+        fixture.target.dir(),
+        "zh_CN.UTF-8",
+        0,
+        Some("80"),
+        &["process", "list"],
+    );
+    assert!(
+        display_width(&wider[1]) <= 80,
+        "the row fits eighty columns: {}",
+        wider[1]
+    );
+    let cell = wider[1]
+        .rsplit("  ")
+        .next()
+        .expect("the row holds a command cell");
+    assert!(
+        cell.ends_with('…'),
+        "the command column ends with the cut mark: {cell}"
+    );
+    let kept = cell.trim_end_matches('…');
+    assert!(
+        command.starts_with(kept),
+        "the cut keeps the first characters of the command: {kept}"
+    );
+    assert!(
+        kept.chars().filter(|c| !c.is_ascii()).count() >= 2,
+        "the cut runs inside the Chinese part: {kept}"
+    );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
+}
+
 /// No character of a command drives the terminal of the owner.
 ///
 /// The Controller chooses the command text. This text carries an
@@ -1167,6 +1255,18 @@ fn long_command() -> String {
 /// A command text with a quote and a line break in one word.
 fn quoted_command() -> String {
     format!("{RUNNING_COMMAND} # say \"hi\"\n# second line")
+}
+
+/// A command text with a long comment in Chinese.
+///
+/// Each character of the comment takes two columns of a terminal.
+fn wide_command() -> String {
+    format!("{RUNNING_COMMAND} # 睡眠六百秒的中文注释很长很长")
+}
+
+/// The width of one line in terminal columns.
+fn display_width(line: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(line)
 }
 
 /// A command text with the characters that a terminal runs.

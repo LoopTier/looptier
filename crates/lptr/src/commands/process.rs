@@ -16,6 +16,7 @@ use crate::commands::text::{visible, visible_one_line};
 use lptr::i18n::Catalog;
 use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// The width of the output when no source names one.
 const DEFAULT_WIDTH: usize = 80;
@@ -230,20 +231,32 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
     })
 }
 
-/// The width of one cell in characters.
+/// The width of one cell in terminal columns.
+///
+/// A character of an East Asian script takes two columns, and a
+/// combining mark takes none. The columns of the table therefore line
+/// up under a Chinese, a Japanese, or a Korean catalog.
 fn width_of(text: &str) -> usize {
-    text.chars().count()
+    UnicodeWidthStr::width(text)
 }
 
-/// Cut one text to a number of characters.
+/// The width of one character in terminal columns.
+///
+/// A character that a terminal does not print takes no column. The
+/// visible form of a command text holds no such character.
+fn char_width(character: char) -> usize {
+    UnicodeWidthChar::width(character).unwrap_or(0)
+}
+
+/// Cut one text to a number of terminal columns.
 ///
 /// A text inside the room stays. A longer text ends with the cut mark,
-/// so the user sees that the row holds more.
+/// so the user sees that the row holds more. The cut keeps whole
+/// characters: a character that does not fit stays out.
 ///
-/// The mark takes one character. A room under two characters holds no
-/// character of the text, and the answer is then the empty text. The
-/// row ends at the state, because the mark alone says nothing about
-/// the command.
+/// The mark takes one column. A room that holds no character of the
+/// text and the mark gives the empty text. The row then ends at the
+/// state, because the mark alone says nothing about the command.
 fn cut_to(text: &str, room: usize) -> String {
     if width_of(text) <= room {
         return text.to_string();
@@ -251,7 +264,16 @@ fn cut_to(text: &str, room: usize) -> String {
     let Some(left) = room.checked_sub(CUT_MARK_WIDTH) else {
         return String::new();
     };
-    let cut: String = text.chars().take(left).collect();
+    let mut cut = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let width = char_width(character);
+        if used + width > left {
+            break;
+        }
+        cut.push(character);
+        used += width;
+    }
     if cut.is_empty() {
         return String::new();
     }
@@ -356,6 +378,83 @@ mod tests {
         assert_eq!(cut_to("sleep 600", 2), "s…");
         // The cut counts characters, not bytes.
         assert_eq!(cut_to("échoué long", 4), "éch…");
+    }
+
+    /// The cut counts the columns of the terminal.
+    ///
+    /// A character of an East Asian script takes two columns. The cut
+    /// keeps whole characters, so a row never holds half of one.
+    ///
+    /// Falsification: count the characters in `width_of` and
+    /// `char_width`. The first assertion then goes RED.
+    #[test]
+    fn the_cut_counts_the_columns_of_a_wide_text() {
+        assert_eq!(width_of("中文"), 4, "one wide character takes two columns");
+        assert_eq!(width_of("sleep"), 5);
+        assert_eq!(width_of("e\u{301}"), 1, "a combining mark takes no column");
+
+        let wide = "睡眠六百秒";
+        assert_eq!(width_of(wide), 10, "five wide characters take ten columns");
+        assert_eq!(cut_to(wide, 9), "睡眠六百…");
+        assert_eq!(cut_to(wide, 5), "睡眠…");
+        // One column of the room stays empty, because no half
+        // character stands in a row.
+        assert_eq!(cut_to(wide, 4), "睡…");
+        assert_eq!(cut_to(wide, 2), "", "two columns hold no wide character");
+        for room in 0..12 {
+            assert!(
+                width_of(&cut_to(wide, room)) <= room,
+                "the cut of {room} columns fits its room"
+            );
+        }
+    }
+
+    /// A wide table fits the width of the terminal.
+    ///
+    /// The catalog of this case is Chinese, and the command text is
+    /// Chinese as well. Each character of both takes two columns. The
+    /// row fits the width of the terminal, and the cut keeps whole
+    /// characters.
+    ///
+    /// Falsification: count the characters in `width_of`. The row is
+    /// then wider than the terminal and the case goes RED.
+    #[test]
+    fn a_wide_table_fits_the_terminal() {
+        let chinese = catalog("zh-Hans");
+        let command = "睡眠六百秒 # 中文注释";
+        let lines = table_of(&chinese, command, Some(70));
+        assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
+        for line in &lines {
+            assert!(
+                width_of(line) <= 70,
+                "the line fits seventy columns: {line} ({} columns)",
+                width_of(line)
+            );
+        }
+
+        let row = &lines[1];
+        let cell = row
+            .rsplit("  ")
+            .next()
+            .expect("the row holds a command cell");
+        assert!(
+            cell.ends_with(CUT_MARK),
+            "the command column ends with the cut mark: {cell}"
+        );
+        let kept = cell.trim_end_matches(CUT_MARK);
+        assert!(
+            command.starts_with(kept),
+            "the cut keeps the first characters of the command: {kept}"
+        );
+        assert!(
+            width_of(kept) + CUT_MARK_WIDTH <= 10,
+            "the command column keeps the room of the table: {cell}"
+        );
+        assert!(
+            lines[0].contains(&chinese.header_command())
+                && row.contains(&chinese.process_state_word("running")),
+            "the table carries the words of the Chinese catalog: {lines:?}"
+        );
     }
 
     /// A room under two columns holds no command text.

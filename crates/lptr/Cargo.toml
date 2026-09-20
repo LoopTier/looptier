@@ -43,6 +43,9 @@ rust-embed = "8"
 serde_json = "1"
 thiserror = { workspace = true }
 unic-langid = "0.9"
+# The width of a text on a terminal. The table of `process list` cuts
+# by the columns that a character takes, not by its length.
+unicode-width = "0.2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zeroize = "1.9.0"
