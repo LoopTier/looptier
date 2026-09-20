@@ -2987,7 +2987,7 @@ pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 /// that takes no byte of it for this long is gone or hostile. The task
 /// closes the session at the bound, and every owner of a stream of
 /// that session reads the close.
-pub const SESSION_WRITE_STALL_SECS: u64 = 30;
+const SESSION_WRITE_STALL_SECS: u64 = 30;
 
 /// The pending PONG waiters of one session, keyed by the wire token.
 type PongWaiters = HashMap<u64, tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>>;

@@ -925,7 +925,7 @@ pub fn group_lives(pgid: i32) -> bool {
 /// member. A read that fails therefore counts as a member, not as an
 /// empty group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GroupScan {
+enum GroupScan {
     /// The read found a live member besides the leader.
     Member,
     /// The read found no member, and every step of it was certain.
@@ -939,7 +939,7 @@ impl GroupScan {
     ///
     /// An uncertain read counts as a member. The owner then runs the
     /// end sequence of the command, which keeps its own deadline.
-    pub(crate) fn may_live(self) -> bool {
+    fn may_live(self) -> bool {
         !matches!(self, GroupScan::NoMember)
     }
 }
