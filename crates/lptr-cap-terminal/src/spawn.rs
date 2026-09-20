@@ -1137,10 +1137,7 @@ enum TableEntry {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn table_entry(read: io::Result<String>) -> TableEntry {
     match read {
-        Ok(line) => match member_group(&line) {
-            Some(group) => TableEntry::Live(group),
-            None => TableEntry::Gone,
-        },
+        Ok(line) => member_group(&line),
         Err(error) if vanished(&error) => TableEntry::Gone,
         Err(_) => TableEntry::Unknown,
     }
@@ -1152,27 +1149,39 @@ fn vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Read the process group of one live process of the table.
+/// Read the state and the group of one record of the table.
 ///
-/// The line holds the name of the command in brackets. That name can
-/// hold a space and a bracket, so the read starts after the last
+/// The record holds the name of the command in brackets. That name
+/// can hold a space and a bracket, so the read starts after the last
 /// bracket. The three fields there are the state, the parent, and the
 /// process group.
 ///
 /// A process in the state `Z` ended and waits for its parent. Such a
-/// process is no member of a running command, so the answer is
-/// nothing.
+/// process is no member of a running command, so the answer is `Gone`.
+///
+/// A record that this reader cannot parse holds an open state. The
+/// answer is then `Unknown`, because a member of the group can stand
+/// behind it.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn member_group(line: &str) -> Option<i32> {
-    let (_, rest) = line.rsplit_once(')')?;
+fn member_group(line: &str) -> TableEntry {
+    let Some((_, rest)) = line.rsplit_once(')') else {
+        return TableEntry::Unknown;
+    };
     let mut fields = rest.split_whitespace();
-    let state = fields.next()?;
+    let Some(state) = fields.next() else {
+        return TableEntry::Unknown;
+    };
     if state == "Z" {
-        return None;
+        return TableEntry::Gone;
     }
     // The parent stands between the state and the process group.
-    let _parent = fields.next();
-    fields.next()?.parse::<i32>().ok()
+    if fields.next().is_none() {
+        return TableEntry::Unknown;
+    }
+    match fields.next().and_then(|group| group.parse::<i32>().ok()) {
+        Some(group) => TableEntry::Live(group),
+        None => TableEntry::Unknown,
+    }
 }
 
 /// Read the process table for the members of one group.
@@ -1918,24 +1927,43 @@ mod tests {
     /// A member of a process group reads from the process table.
     ///
     /// The name of a command can hold a space and a bracket. The read
-    /// therefore starts after the last bracket of the line.
+    /// therefore starts after the last bracket of the record.
     ///
-    /// Falsification: split the line at the first bracket in
+    /// A record that the reader cannot parse holds an open state. Only
+    /// a process that waits for its parent is certainly gone.
+    ///
+    /// Falsification: split the record at the first bracket in
     /// `member_group`. The name with a bracket then hides the group
-    /// and the case goes RED.
+    /// and the case goes RED. Answer `Gone` for a record without a
+    /// bracket, and the malformed assertion goes RED.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_process_table_names_the_group_of_a_member() {
         let plain = "421 (sleep) S 7 99 99 0 -1 4194304";
-        assert_eq!(member_group(plain), Some(99), "the line names the group");
+        assert_eq!(
+            member_group(plain),
+            TableEntry::Live(99),
+            "the record names the group"
+        );
         let tricky = "421 (a b) c) S 7 99 99 0 -1 4194304";
-        assert_eq!(member_group(tricky), Some(99), "the name holds a bracket");
+        assert_eq!(
+            member_group(tricky),
+            TableEntry::Live(99),
+            "the name holds a bracket and a space"
+        );
         let ended = "421 (sleep) Z 7 99 99 0 -1 4194304";
         assert_eq!(
             member_group(ended),
-            None,
+            TableEntry::Gone,
             "a process that waits for its parent is no member"
         );
+        for malformed in ["", "421 sleep S 7 99", "421 (sleep) S", "421 (sleep) S 7 x"] {
+            assert_eq!(
+                member_group(malformed),
+                TableEntry::Unknown,
+                "a record that the reader cannot parse holds an open state: {malformed:?}"
+            );
+        }
     }
 
     /// A read that fails counts as a member of the group.
@@ -1967,6 +1995,18 @@ mod tests {
             table_entry(Err(gone)),
             TableEntry::Gone,
             "the table lost this process, so it is gone"
+        );
+        let malformed = "421 (sleep".to_string();
+        assert_eq!(
+            table_entry(Ok(malformed)),
+            TableEntry::Unknown,
+            "a record without a name leaves the state open"
+        );
+        let ended = "421 (sleep) Z 7 99 99 0 -1 4194304".to_string();
+        assert_eq!(
+            table_entry(Ok(ended)),
+            TableEntry::Gone,
+            "a process that waits for its parent is gone"
         );
 
         let mut reading = GroupReading {
