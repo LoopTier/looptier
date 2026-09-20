@@ -279,4 +279,4 @@ error-session-lost = die Verbindung zum Zielpunkt wurde beendet
 error-exec-no-words = nach `--` folgt kein Befehl
 error-service-stopped-mid-stream = der Dienst wurde beendet, während der Befehl lief
 msg-exec-ended-by-signal = der Befehl wurde durch Signal { $number } ({ $name }) beendet
-msg-exec-stopped = der Befehl wurde angehalten
+msg-exec-stopped = der Befehl wurde gestoppt
