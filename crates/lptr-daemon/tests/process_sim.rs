@@ -177,9 +177,17 @@ async fn stop_delivers_signal_to_controller_exec() {
 /// five seconds later. The stop answers that number, and the Controller
 /// reads it too.
 ///
+/// This case measures the operation of the Service alone. The start of
+/// a command line takes no part in it. The answer of the stop
+/// therefore stands against the end bound itself, with no margin.
+///
 /// Falsification: pass `Some(15)` to `remove_ended` in
 /// `RegistryPort::remove` (`src/process/terminal.rs`). The stop then
 /// answers the first signal and the case goes RED.
+///
+/// Second falsification: wait one more second before the answer of
+/// `ProcessRegistry::stop` (`src/process/registry.rs`). The bound
+/// assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_trapped_process_sigkill_after_five_seconds() {
     let mut fixture = ExecFixture::start().await;
@@ -217,6 +225,10 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
     assert!(
         took >= END_GRACE,
         "the second signal comes after the grace: {took:?}"
+    );
+    assert!(
+        took < END_BOUND,
+        "the stop of a trapped process keeps the end bound: {took:?}"
     );
     assert_eq!(
         result.signal,

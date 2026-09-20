@@ -56,6 +56,11 @@ const PROCESS_END_BOUND: Duration = Duration::from_secs(6);
 /// The bound of the end belongs to the Target. The case measures the
 /// whole call, and the start of the binary stands outside that end.
 /// The case therefore adds this room and no more.
+///
+/// The simulation case
+/// `lptr-daemon::process_sim::stop_trapped_process_sigkill_after_five_seconds`
+/// measures the operation of the Service alone. That case holds the
+/// end bound itself, with no room.
 const CALL_MARGIN: Duration = Duration::from_millis(300);
 
 /// The bound of the whole stop of the Service.
