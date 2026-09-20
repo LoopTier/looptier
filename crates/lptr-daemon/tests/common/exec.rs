@@ -54,6 +54,11 @@ pub struct ExecFixture {
     /// A case of the flow control turns this off, so the window of the
     /// Target runs out.
     pub auto_credit: bool,
+    /// Whether the Session of the Target refreshed its traffic keys.
+    ///
+    /// The value stands only for a Target that holds the flush of a
+    /// key update.
+    refreshed: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// The data directory of the Service.
     _dir: tempfile::TempDir,
 }
@@ -139,18 +144,32 @@ impl ExecFixture {
     /// long. A case with a Controller that reads nothing then needs no
     /// long wait.
     pub async fn start_with_write_stall(stall: Duration) -> Self {
-        Self::start_with_bounds(None, Some(stall)).await
+        Self::start_with_bounds(None, Some(stall), false).await
     }
 
     /// Start a Target whose Session runs the given key update triggers.
     pub async fn start_with_policy(policy: Option<(u64, Duration)>) -> Self {
-        Self::start_with_bounds(policy, None).await
+        Self::start_with_bounds(policy, None, false).await
+    }
+
+    /// Start a Target whose Controller stops reading at a key update.
+    ///
+    /// The Session of the Target refreshes its keys on the time
+    /// trigger of `policy`. The peer takes no byte from that moment,
+    /// so the flush of the refresh holds. The Session closes at
+    /// `stall`.
+    pub async fn start_with_key_update_stall(policy: (u64, Duration), stall: Duration) -> Self {
+        Self::start_with_bounds(Some(policy), Some(stall), true).await
     }
 
     /// Start a Target with the bounds of one case.
+    ///
+    /// `stall_at_key_update` wraps the stream of the Session in the
+    /// adapter that holds every flush after a key refresh.
     async fn start_with_bounds(
         policy: Option<(u64, Duration)>,
         write_stall: Option<Duration>,
+        stall_at_key_update: bool,
     ) -> Self {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
         let daemon =
@@ -203,10 +222,22 @@ impl ExecFixture {
         let (stream, outcome) = local.expect("the listener must admit the peer");
         let (peer_stream, _) = remote.expect("the dial must complete");
         let session = Session::new(outcome.peer_device_id().clone(), outcome.mode(), false);
-        daemon
-            .admit_session(stream, outcome, session)
-            .await
-            .expect("the Service must admit the session");
+        // The adapter answers the flush of a key update with a wait.
+        // The stream under it stays a real TLS stream of the Session.
+        let mut refreshed = None;
+        if stall_at_key_update {
+            let stream = lptr_secure::StallAfterRefresh::new(stream);
+            refreshed = Some(stream.refreshed());
+            daemon
+                .admit_session(stream, outcome, session)
+                .await
+                .expect("the Service must admit the session");
+        } else {
+            daemon
+                .admit_session(stream, outcome, session)
+                .await
+                .expect("the Service must admit the session");
+        }
 
         // The Controller dialed, so it is the initiator of the mux.
         let session = Session::new(
@@ -222,6 +253,7 @@ impl ExecFixture {
             pending: std::collections::HashMap::new(),
             closed: std::collections::HashSet::new(),
             auto_credit: true,
+            refreshed,
             _dir: dir,
         }
     }
@@ -486,6 +518,16 @@ impl ExecFixture {
             .lock()
             .expect("the provider lock must hold")
             .admitted_streams()
+    }
+
+    /// Whether the Session of the Target refreshed its traffic keys.
+    ///
+    /// The answer is false for a Target that holds no flush of a key
+    /// update. Only a case of that kind reads this flag.
+    pub fn key_update_started(&self) -> bool {
+        self.refreshed
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Wait until the Session of the Target is gone.

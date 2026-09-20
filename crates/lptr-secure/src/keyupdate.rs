@@ -145,6 +145,100 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoTrafficKeys<S> {
     }
 }
 
+/// A stream that holds every flush after a key refresh. Test use only.
+///
+/// The adapter passes every read, every write, and every key refresh to
+/// the stream under it. The first refresh raises the flag of the
+/// adapter. Every flush after that answers `Pending`, and that answer
+/// holds no wake-up. The bound of the caller therefore ends the wait.
+///
+/// The adapter stands for a peer that takes no byte at the moment of a
+/// key update. The refresh of the stream under the adapter answers the
+/// call, so the adapter claims no key install of its own.
+///
+/// [`TrafficKeys`] is sealed, so a test outside this crate cannot wrap
+/// a TLS stream. The default feature set leaves this type out.
+#[cfg(any(test, feature = "test-util"))]
+pub struct StallAfterRefresh<S> {
+    /// The stream under the adapter.
+    inner: S,
+    /// Whether one key refresh passed the adapter.
+    refreshed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S> StallAfterRefresh<S> {
+    /// Wrap one stream.
+    pub fn new(inner: S) -> Self {
+        Self {
+            inner,
+            refreshed: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// The flag that the first key refresh raises.
+    ///
+    /// The caller keeps this handle and moves the adapter into the task
+    /// under test. A raised flag reports that the stall of the flush
+    /// stands on a key update.
+    pub fn refreshed(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+        std::sync::Arc::clone(&self.refreshed)
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S> sealed::Sealed for StallAfterRefresh<S> {}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S: TrafficKeys> TrafficKeys for StallAfterRefresh<S> {
+    fn refresh_traffic_keys(&mut self) -> Result<(), SecureError> {
+        self.refreshed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner.refresh_traffic_keys()
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for StallAfterRefresh<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl<S: AsyncWrite + Unpin> AsyncWrite for StallAfterRefresh<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, data)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.refreshed.load(std::sync::atomic::Ordering::SeqCst) {
+            // The peer takes no byte. The bound of the caller ends this
+            // wait, so the adapter needs no wake-up of its own.
+            return std::task::Poll::Pending;
+        }
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Wrap a refusal of the TLS stack.
 fn refresh_error(source: rustls::Error) -> SecureError {
     SecureError::KeyUpdateFailed {

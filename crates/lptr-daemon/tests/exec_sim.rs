@@ -1434,3 +1434,76 @@ async fn a_slow_reader_inside_the_bound_loses_no_output() {
         "the entry must leave the registry"
     );
 }
+
+/// A key update on a stalled reader closes the Session.
+///
+/// The Session refreshes its traffic keys on a timer. The refresh
+/// writes one record and flushes the stream. A Controller that takes
+/// no byte holds that flush, and the timer path carries no frame of
+/// its own. The bound of one write covers the refresh, so the Session
+/// closes and the command of that Controller meets the end sequence.
+///
+/// The Controller of this case takes every byte until the key update.
+/// The adapter of the stream holds the flush from the refresh on.
+///
+/// Falsification: drop the bound of the refresh on the timer path of
+/// `run_session` (`lptr-daemon/src/lib.rs`), so the arm calls
+/// `update_traffic_keys` again. The flush then holds the Session task
+/// with no bound, and the case goes RED at the bound of
+/// `session_ended`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_update_on_a_stalled_reader_closes_the_session() {
+    /// The write bound of the Session of this case.
+    const STALL: Duration = Duration::from_secs(2);
+
+    /// The time trigger of the key update of this case.
+    ///
+    /// The value stands well above the start of the command, so the
+    /// refresh comes after it.
+    const TRIGGER: Duration = Duration::from_secs(4);
+
+    /// The volume trigger of this case.
+    ///
+    /// The value is the trigger of the protocol. The short output of
+    /// this command never reaches it, so the time trigger alone fires.
+    const NO_VOLUME: u64 = 1 << 30;
+
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start_with_key_update_stall((NO_VOLUME, TRIGGER), STALL).await;
+    let stream_id = fixture.open_exec().await;
+    // The command writes its process number and then holds the group.
+    // It sends nothing to the Controller, so the refresh of the keys
+    // is the one write that meets the stalled reader.
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec sleep 600", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let started = std::time::Instant::now();
+    let closed = fixture.session_ended().await;
+    let took = started.elapsed();
+    let refreshed = fixture.key_update_started();
+    let entry_gone = fixture
+        .registry_empty_within(SECOND_SIGNAL_BOUND + MARGIN)
+        .await;
+    let gone = process_gone_within(leader, MARGIN).await;
+    end_process(leader);
+
+    assert!(refreshed, "the Session must refresh its traffic keys");
+    assert!(closed, "the Target must close the Session of that peer");
+    assert!(
+        took < TRIGGER + STALL + MARGIN,
+        "the Session closes at the bound of its write: {took:?}"
+    );
+    assert!(entry_gone, "the entry must leave the registry");
+    assert!(gone, "the process group of the command must end");
+}

@@ -3756,10 +3756,11 @@ fn with_mux<T>(
 /// The policy counts the bytes of the wire, so every frame of the
 /// session passes one call.
 ///
-/// The `stall` bound covers the write and the refresh. A peer that
-/// takes no byte for that long ends the session. The caller of a
-/// stalled write never goes on. No half frame therefore stands on a
-/// session that carries more.
+/// One deadline covers the frame, its flush, and the refresh of the
+/// same turn. The turn starts at the call, so a peer that takes no
+/// byte holds the task for the `stall` bound and no multiple of it.
+/// The caller of a stalled write never goes on. No half frame
+/// therefore stands on a session that carries more.
 async fn write_session_frame<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
@@ -3769,12 +3770,32 @@ async fn write_session_frame<S>(
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
-    match tokio::time::timeout(stall, key_update.write_frame(stream, frame)).await {
+    let deadline = tokio::time::Instant::now() + stall;
+    match tokio::time::timeout_at(deadline, key_update.write_frame(stream, frame)).await {
         Ok(Ok(_)) => {}
         Ok(Err(_)) => return Err(SessionCloseReason::WriteFailed),
         Err(_) => return Err(SessionCloseReason::WriteStalled),
     }
-    match tokio::time::timeout(stall, update_traffic_keys(key_update, stream)).await {
+    refresh_traffic_keys_by(key_update, stream, deadline).await
+}
+
+/// Refresh the traffic keys of one session inside a deadline.
+///
+/// The refresh writes a KeyUpdate record and flushes the stream. A
+/// peer that takes no byte holds that flush. The deadline ends the
+/// wait, and the session closes through the stalled-write path.
+///
+/// The caller writes nothing after a cancelled refresh. The record of
+/// that refresh therefore never reaches a later turn.
+async fn refresh_traffic_keys_by<S>(
+    key_update: &mut lptr_secure::KeyUpdatePolicy,
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> Result<(), SessionCloseReason>
+where
+    S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
+{
+    match tokio::time::timeout_at(deadline, update_traffic_keys(key_update, stream)).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(_)) => Err(SessionCloseReason::KeyUpdateFailed),
         Err(_) => Err(SessionCloseReason::WriteStalled),
@@ -4480,8 +4501,18 @@ where
                             }
                         }
                         _ = tokio::time::sleep_until(key_update_at) => {
-                            if update_traffic_keys(&mut key_update, &mut stream).await.is_err() {
-                                break SessionCloseReason::KeyUpdateFailed;
+                            // The refresh flushes the stream, so it is a
+                            // write of this session. The bound of one
+                            // write covers it.
+                            let deadline = tokio::time::Instant::now() + write_stall;
+                            if let Err(reason) = refresh_traffic_keys_by(
+                                &mut key_update,
+                                &mut stream,
+                                deadline,
+                            )
+                            .await
+                            {
+                                break reason;
                             }
                         }
                         cmd = cmd_rx.recv() => {
@@ -4509,8 +4540,12 @@ where
                                         Ok(frame) => {
                                             // The policy writes the frame and counts
                                             // the bytes of the wire in one call.
-                                            let written = tokio::time::timeout(
-                                                write_stall,
+                                            // One deadline covers the probe and the
+                                            // refresh that follows it.
+                                            let deadline =
+                                                tokio::time::Instant::now() + write_stall;
+                                            let written = tokio::time::timeout_at(
+                                                deadline,
                                                 key_update.write_frame(&mut stream, &frame),
                                             )
                                             .await;
@@ -4545,11 +4580,14 @@ where
                                                 break reason;
                                             }
                                             insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
-                                            if update_traffic_keys(&mut key_update, &mut stream)
-                                                .await
-                                                .is_err()
+                                            if let Err(reason) = refresh_traffic_keys_by(
+                                                &mut key_update,
+                                                &mut stream,
+                                                deadline,
+                                            )
+                                            .await
                                             {
-                                                break SessionCloseReason::KeyUpdateFailed;
+                                                break reason;
                                             }
                                         }
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
