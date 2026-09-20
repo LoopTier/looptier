@@ -376,7 +376,7 @@ async fn lan_show_full_fields() {
         format!("{}:  running", cat.get("label-state")),
         format!("{}:  {pid}", cat.label_pid()),
         format!("{}:  /tmp", cat.label_directory()),
-        format!("{}:  {command}", cat.label_command()),
+        format!("{}:  {}", cat.label_command(), visible_field(&command)),
     ] {
         assert!(
             text.contains(&line),
@@ -534,13 +534,14 @@ async fn wait_for_command(child: std::process::Child) -> Output {
 
 /// The JSON list holds the stable keys of one entry.
 ///
-/// The command text carries a quote and a line break. The JSON form
-/// escapes the break and keeps every other byte. The kind word and
-/// the state word stay English under a Japanese locale.
+/// The command text carries a quote and a line break, and it holds
+/// over eighty characters. The JSON form escapes the break and keeps
+/// every other byte of the whole text. The kind word and the state
+/// word stay English under a Japanese locale.
 ///
-/// Falsification: print the one-line text in `process_json`
-/// (`lptr/src/commands/process.rs`). The command assertion then goes
-/// RED.
+/// Falsification: cut the command text to eighty characters in
+/// `process_json` (`lptr/src/commands/process.rs`). The command
+/// assertion then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_list_json_shape() {
     let fixture = Fixture::start(1).await;
@@ -574,9 +575,13 @@ async fn lan_list_json_shape() {
     }
     assert_eq!(entry["kind"], "terminal", "the kind word stays English");
     assert_eq!(entry["state"], "running", "the state word stays English");
+    assert!(
+        command.chars().count() > 80,
+        "the case carries a long command text"
+    );
     assert_eq!(
         entry["command"], command,
-        "the command text crosses unchanged"
+        "the JSON form carries the whole command text"
     );
     assert_eq!(
         entry["controller_short_id"],
@@ -600,11 +605,12 @@ async fn lan_list_json_shape() {
 /// The JSON show holds one object with the stable keys.
 ///
 /// The object holds the nine keys of the interface and no other one.
-/// The short Device ID of the Controller stands in it.
+/// The short Device ID of the Controller stands in it, and the
+/// command key holds the whole text of over eighty characters.
 ///
 /// Falsification: drop the `cwd` key from `process_json`
 /// (`lptr/src/commands/process.rs`). The key set assertion then goes
-/// RED.
+/// RED. A cut of the command text there takes the command assertion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_show_json_shape() {
     let fixture = Fixture::start(1).await;
@@ -625,9 +631,13 @@ async fn lan_show_json_shape() {
     assert_eq!(entry["kind"], "terminal", "the kind word stays English");
     assert_eq!(entry["state"], "running", "the state word stays English");
     assert_eq!(entry["cwd"], "/tmp", "the object holds the directory");
+    assert!(
+        command.chars().count() > 80,
+        "the case carries a long command text"
+    );
     assert_eq!(
         entry["command"], command,
-        "the command text crosses unchanged"
+        "the JSON form carries the whole command text"
     );
     assert_eq!(entry["controller_name"], "controller-0");
     assert_eq!(
@@ -1294,8 +1304,22 @@ fn long_command() -> String {
 }
 
 /// A command text with a quote and a line break in one word.
+///
+/// The text holds over eighty characters. A JSON form that cuts the
+/// command therefore shows in a case.
 fn quoted_command() -> String {
-    format!("{RUNNING_COMMAND} # say \"hi\"\n# second line")
+    format!(
+        "{RUNNING_COMMAND} # say \"hi\"\n# second line {}",
+        "c".repeat(80)
+    )
+}
+
+/// The visible form of one command text in a field of the show.
+///
+/// The field holds one line. A line break of the text therefore
+/// stands as its escape.
+fn visible_field(command: &str) -> String {
+    command.replace('\n', "\\n")
 }
 
 /// A command text with a long comment in Chinese.
