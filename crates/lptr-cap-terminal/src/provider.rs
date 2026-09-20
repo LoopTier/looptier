@@ -279,8 +279,8 @@ where
 /// 3. Gone: the group holds no live member besides the unreaped shell,
 ///    or the deadline passed. The relay then leaves its loop. A read
 ///    of the process table that fails counts as a live member. A read
-///    that passes its own bound counts the same, so no step of the
-///    end waits for the operating system.
+///    that passes its own bound counts the same. No step of the end
+///    therefore waits for the operating system.
 ///
 /// The end has five triggers. The Controller sends a stop message. The
 /// stream closes, or the Session of that stream goes. The Service asks

@@ -1215,8 +1215,8 @@ async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
 ///
 /// The relay reads the process group between the steps of the end.
 /// This case holds every place of that read, so each one waits for a
-/// place and answers at its bound. The relay keeps its schedule, and
-/// the deaf member of the group meets the second signal one last step
+/// place and answers at its bound. The relay keeps its schedule. The
+/// deaf member of the group meets the second signal one last step
 /// before the deadline.
 ///
 /// Falsification: drop the bound of `scan_group` (`src/spawn.rs`). The

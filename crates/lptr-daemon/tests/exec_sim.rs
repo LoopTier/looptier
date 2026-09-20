@@ -1440,8 +1440,8 @@ async fn a_slow_reader_inside_the_bound_loses_no_output() {
 /// The Session refreshes its traffic keys on a timer. The refresh
 /// writes one record and flushes the stream. A Controller that takes
 /// no byte holds that flush, and the timer path carries no frame of
-/// its own. The bound of one write covers the refresh, so the Session
-/// closes and the command of that Controller meets the end sequence.
+/// its own. The bound of one write covers the refresh. The Session
+/// closes, and the command of that Controller meets the end sequence.
 ///
 /// The Controller of this case takes every byte until the key update.
 /// The adapter of the stream holds the flush from the refresh on.
@@ -1474,8 +1474,8 @@ async fn a_key_update_on_a_stalled_reader_closes_the_session() {
     let mut fixture = ExecFixture::start_with_key_update_stall((NO_VOLUME, TRIGGER), STALL).await;
     let stream_id = fixture.open_exec().await;
     // The command writes its process number and then holds the group.
-    // It sends nothing to the Controller, so the refresh of the keys
-    // is the one write that meets the stalled reader.
+    // It sends nothing to the Controller. The refresh of the keys is
+    // the one write that meets the stalled reader.
     fixture
         .start_command(
             stream_id,

@@ -96,7 +96,8 @@ const GROUP_SCAN_LIMIT: usize = 2;
 /// The relay of a command reads the group between the steps of its
 /// end. A read that waits for a place, or a system that answers late,
 /// must not hold that relay. The value stays under the margin of the
-/// end deadline, so the second signal of a group still comes on time.
+/// end deadline. The second signal of a group therefore comes on
+/// time.
 ///
 /// A wait that passes this bound answers "unknown". The end sequence
 /// of the command then runs one step more.
@@ -974,7 +975,7 @@ pub(crate) async fn group_member_lives(pgid: i32, leader: u32, max_age: Duration
 ///
 /// [`GROUP_SCAN_BOUND`] bounds the whole wait: the place of the read
 /// and the read itself. The caller of a slow read gets "unknown" at
-/// that bound, so the end sequence of a command keeps its schedule.
+/// that bound. The end sequence of a command keeps its schedule.
 async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
     if let Some(answer) = last_reading(pgid, leader, max_age) {
         return answer;
@@ -991,9 +992,9 @@ async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
 /// Read the process table for one group.
 ///
 /// The call takes one of the places of the read and runs the read as
-/// blocking work. The place moves into that work, so a caller that
-/// leaves at its bound gives no place back before the read ends. The
-/// limit of the reads that run at one time therefore holds.
+/// blocking work. The place moves into that work. A caller that
+/// leaves at its bound therefore gives no place back early. The limit
+/// of the reads that run at one time holds.
 ///
 /// The work writes its reading into the shared value. A read whose
 /// caller left therefore still answers the next caller.
@@ -1014,8 +1015,8 @@ async fn read_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
         let reading = read_table(taken, pgid);
         let answer = reading.answer(pgid, leader);
         *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
-        // The place of this read goes back here, at the end of the
-        // work and not at the end of the caller.
+        // The place of this read goes back here. It goes back at
+        // the end of the work, not at the end of the caller.
         drop(permit);
         answer
     })

@@ -153,8 +153,8 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for NoTrafficKeys<S> {
 /// holds no wake-up. The bound of the caller therefore ends the wait.
 ///
 /// The adapter stands for a peer that takes no byte at the moment of a
-/// key update. The refresh of the stream under the adapter answers the
-/// call, so the adapter claims no key install of its own.
+/// key update. The stream under the adapter answers the refresh. The
+/// adapter therefore claims no key install of its own.
 ///
 /// [`TrafficKeys`] is sealed, so a test outside this crate cannot wrap
 /// a TLS stream. The default feature set leaves this type out.

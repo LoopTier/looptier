@@ -3757,8 +3757,8 @@ fn with_mux<T>(
 /// session passes one call.
 ///
 /// One deadline covers the frame, its flush, and the refresh of the
-/// same turn. The turn starts at the call, so a peer that takes no
-/// byte holds the task for the `stall` bound and no multiple of it.
+/// same turn. The turn starts at the call. A peer that takes no byte
+/// therefore holds the task for the `stall` bound alone.
 /// The caller of a stalled write never goes on. No half frame
 /// therefore stands on a session that carries more.
 async fn write_session_frame<S>(
