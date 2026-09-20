@@ -264,13 +264,11 @@ msg-discovery-no-point = 附近沒有節點
 msg-discovery-points-nearby = 附近有 { $count } 個節點
 
 # -- The terminal command --
-# The lines below hold the English text. The translation pass of this
-# feature replaces them.
-error-cwd-missing = the working directory does not exist on the target point
-error-cwd-unreadable = the target point cannot read that working directory
-error-spawn-failed = the target point could not start the command
-error-session-lost = the connection to the target point ended
-error-exec-no-words = no command follows `--`
-error-service-stopped-mid-stream = the service stopped while the command ran
-msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
-msg-exec-stopped = the command stopped
+error-cwd-missing = 工作目錄在目標節點上不存在
+error-cwd-unreadable = 目標節點無法讀取該工作目錄
+error-spawn-failed = 目標節點無法啟動該命令
+error-session-lost = 與目標節點的連線已結束
+error-exec-no-words = `--` 後面沒有命令
+error-service-stopped-mid-stream = 命令執行期間服務已停止
+msg-exec-ended-by-signal = 命令因訊號 { $number }（{ $name }）而結束
+msg-exec-stopped = 命令已停止

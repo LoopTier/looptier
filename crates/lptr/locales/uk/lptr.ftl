@@ -274,13 +274,11 @@ msg-discovery-no-point = поблизу немає точок
 msg-discovery-points-nearby = точок поблизу: { $count }
 
 # -- The terminal command --
-# The lines below hold the English text. The translation pass of this
-# feature replaces them.
-error-cwd-missing = the working directory does not exist on the target point
-error-cwd-unreadable = the target point cannot read that working directory
-error-spawn-failed = the target point could not start the command
-error-session-lost = the connection to the target point ended
-error-exec-no-words = no command follows `--`
-error-service-stopped-mid-stream = the service stopped while the command ran
-msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
-msg-exec-stopped = the command stopped
+error-cwd-missing = робочий каталог не існує на цільовій точці
+error-cwd-unreadable = цільова точка не може прочитати цей робочий каталог
+error-spawn-failed = цільова точка не змогла запустити команду
+error-session-lost = з'єднання з цільовою точкою завершилося
+error-exec-no-words = після `--` немає команди
+error-service-stopped-mid-stream = служба зупинилася під час виконання команди
+msg-exec-ended-by-signal = команда завершилася сигналом { $number } ({ $name })
+msg-exec-stopped = команда зупинилася

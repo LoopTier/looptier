@@ -264,13 +264,11 @@ msg-discovery-no-point = tidak ada titik di sekitar
 msg-discovery-points-nearby = { $count } titik di sekitar
 
 # -- The terminal command --
-# The lines below hold the English text. The translation pass of this
-# feature replaces them.
-error-cwd-missing = the working directory does not exist on the target point
-error-cwd-unreadable = the target point cannot read that working directory
-error-spawn-failed = the target point could not start the command
-error-session-lost = the connection to the target point ended
-error-exec-no-words = no command follows `--`
-error-service-stopped-mid-stream = the service stopped while the command ran
-msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
-msg-exec-stopped = the command stopped
+error-cwd-missing = direktori kerja tidak ada di titik tujuan
+error-cwd-unreadable = titik tujuan tidak dapat membaca direktori kerja tersebut
+error-spawn-failed = titik tujuan tidak dapat memulai perintah
+error-session-lost = koneksi ke titik tujuan terputus
+error-exec-no-words = tidak ada perintah setelah `--`
+error-service-stopped-mid-stream = layanan berhenti saat perintah berjalan
+msg-exec-ended-by-signal = perintah berakhir dengan sinyal { $number } ({ $name })
+msg-exec-stopped = perintah berhenti

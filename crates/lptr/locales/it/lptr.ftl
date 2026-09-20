@@ -272,13 +272,11 @@ msg-discovery-no-point = nessun punto nelle vicinanze
 msg-discovery-points-nearby = { $count } punti nelle vicinanze
 
 # -- The terminal command --
-# The lines below hold the English text. The translation pass of this
-# feature replaces them.
-error-cwd-missing = the working directory does not exist on the target point
-error-cwd-unreadable = the target point cannot read that working directory
-error-spawn-failed = the target point could not start the command
-error-session-lost = the connection to the target point ended
-error-exec-no-words = no command follows `--`
-error-service-stopped-mid-stream = the service stopped while the command ran
-msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
-msg-exec-stopped = the command stopped
+error-cwd-missing = la directory di lavoro non esiste sul punto di destinazione
+error-cwd-unreadable = il punto di destinazione non può leggere quella directory di lavoro
+error-spawn-failed = il punto di destinazione non è riuscito ad avviare il comando
+error-session-lost = la connessione al punto di destinazione si è interrotta
+error-exec-no-words = nessun comando segue `--`
+error-service-stopped-mid-stream = il servizio si è arrestato mentre il comando era in esecuzione
+msg-exec-ended-by-signal = il comando è terminato con il segnale { $number } ({ $name })
+msg-exec-stopped = il comando si è arrestato

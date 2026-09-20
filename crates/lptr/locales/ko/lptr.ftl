@@ -273,13 +273,11 @@ msg-discovery-no-point = 근처에 포인트가 없습니다
 msg-discovery-points-nearby = 근처에 포인트가 { $count }개 있습니다
 
 # -- The terminal command --
-# The lines below hold the English text. The translation pass of this
-# feature replaces them.
-error-cwd-missing = the working directory does not exist on the target point
-error-cwd-unreadable = the target point cannot read that working directory
-error-spawn-failed = the target point could not start the command
-error-session-lost = the connection to the target point ended
-error-exec-no-words = no command follows `--`
-error-service-stopped-mid-stream = the service stopped while the command ran
-msg-exec-ended-by-signal = the command ended with signal { $number } ({ $name })
-msg-exec-stopped = the command stopped
+error-cwd-missing = 작업 디렉터리가 대상 포인트에 존재하지 않습니다
+error-cwd-unreadable = 대상 포인트가 그 작업 디렉터리를 읽을 수 없습니다
+error-spawn-failed = 대상 포인트가 명령을 시작할 수 없었습니다
+error-session-lost = 대상 포인트와의 연결이 끊어졌습니다
+error-exec-no-words = `--` 뒤에 명령이 없습니다
+error-service-stopped-mid-stream = 명령이 실행되는 동안 서비스가 중지되었습니다
+msg-exec-ended-by-signal = 명령이 시그널 { $number } ({ $name })로 종료되었습니다
+msg-exec-stopped = 명령이 중지되었습니다
