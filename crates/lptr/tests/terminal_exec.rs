@@ -664,6 +664,11 @@ fn stderr_lines(text: &str) -> usize {
 
 /// A named working directory carries the command.
 ///
+/// The case compares the canonical path of the directory. A host can
+/// hold the named directory as a link, and macOS does. Both Services
+/// run on this host, so the canonical path here is the canonical path
+/// of the Target.
+///
 /// Falsification: drop the working directory from the parameters of
 /// the request in `run_exec` (`src/commands/terminal.rs`). The command
 /// then runs in the home of the user and the case goes RED.
@@ -673,10 +678,14 @@ async fn lan_cwd_runs_there() {
     let output = linked.exec(&["--cwd", "/tmp", "--", "pwd"]).await;
 
     assert_eq!(output.code, 0, "the command must end with zero");
+    let named = std::fs::canonicalize("/tmp").expect("the named directory must stand");
+    let reached = std::fs::canonicalize(output.stdout_text().trim_end())
+        .expect("the command must print a directory");
     assert_eq!(
-        output.stdout_text().trim_end(),
-        "/tmp",
-        "the command runs in the named directory"
+        reached,
+        named,
+        "the command runs in the named directory: {}",
+        output.stdout_text()
     );
 }
 
