@@ -22,8 +22,8 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_BOUND, END_LAST_STEP, group_member_lives, login_shell, read_pipe, service_uid,
-    signal_group, wait_leader_end,
+    END_BOUND, END_LAST_STEP, GROUP_SCAN_AGE, group_member_lives, login_shell, read_pipe,
+    service_uid, signal_group, wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
@@ -271,7 +271,8 @@ where
 /// 2. Ending: a trigger asked for the end. The relay sent the first
 ///    signal and holds one deadline. It sends the second signal one
 ///    last step before that deadline. It reads the process group of
-///    the operating system at a short interval.
+///    the operating system at a short interval. Commands that end at
+///    the same time share one read of that table.
 /// 3. Gone: the group holds no live member besides the unreaped shell,
 ///    or the deadline passed. The relay then leaves its loop. A read
 ///    of the process table that fails counts as a live member.
@@ -409,7 +410,10 @@ where
                 // of the command or without them. A command is its
                 // process group, so that member meets the end sequence
                 // of the command. The read of the group decides.
-                group_gone = !group_member_lives(pgid, pid);
+                // The answer of this read decides the first signal
+                // of the group. It therefore comes from a read of
+                // this moment.
+                group_gone = !group_member_lives(pgid, pid, Duration::ZERO).await;
                 if group_gone {
                     end.scan_at = None;
                 } else {
@@ -428,7 +432,7 @@ where
                 // relay reads the group again. It holds the shell
                 // unreaped until that read finds no member.
                 end.scan_at = None;
-                if group_member_lives(pgid, pid) {
+                if group_member_lives(pgid, pid, GROUP_SCAN_AGE).await {
                     end.scan_again();
                 } else {
                     group_gone = true;

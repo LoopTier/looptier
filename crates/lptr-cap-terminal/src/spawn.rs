@@ -72,6 +72,75 @@ const LEADER_PROBE: Duration = Duration::from_millis(20);
 #[cfg(any(target_os = "linux", target_os = "android"))]
 const PROCESS_TABLE: &str = "/proc";
 
+/// The age of a read of the process table that a command accepts.
+///
+/// The owner of a command reads the table again and again while the
+/// end of the command runs. Commands that end at the same time share
+/// a read of this age, so a burst of ends holds the table of the
+/// operating system for one read.
+///
+/// The first read at the exit of a shell takes the age zero. That
+/// answer decides the first signal of the group, so it comes from a
+/// read of this moment.
+pub(crate) const GROUP_SCAN_AGE: Duration = Duration::from_millis(25);
+
+/// How many reads of the process table run at one time.
+///
+/// One read walks the whole table of the operating system. This bound
+/// holds the work of a burst of commands, and it leaves the blocking
+/// threads of the runtime for other work.
+const GROUP_SCAN_LIMIT: usize = 2;
+
+/// The bound of the reads of the process table that run at one time.
+static SCAN_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GROUP_SCAN_LIMIT);
+
+/// The last read of the process table of this process.
+///
+/// A command that ends reads this value first. A read that covers its
+/// group and holds the age of the caller answers without a new read
+/// of the table.
+static LAST_READING: Mutex<Option<GroupReading>> = Mutex::new(None);
+
+/// How many reads of the process table run now. Test use only.
+#[cfg(test)]
+static SCANS_NOW: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The largest number of reads that ran at one time. Test use only.
+#[cfg(test)]
+static SCANS_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many reads of the process table ran. Test use only.
+#[cfg(test)]
+static SCANS_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The count of the reads that run. Test use only.
+///
+/// The value stands while one read runs. It holds that read for a
+/// moment, so a case reads the number of reads that meet each other.
+#[cfg(test)]
+struct ScanCount;
+
+#[cfg(test)]
+impl ScanCount {
+    /// Count one read of the process table.
+    fn enter() -> Self {
+        use std::sync::atomic::Ordering;
+
+        SCANS_TOTAL.fetch_add(1, Ordering::SeqCst);
+        let now = SCANS_NOW.fetch_add(1, Ordering::SeqCst) + 1;
+        SCANS_PEAK.fetch_max(now, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(20));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScanCount {
+    fn drop(&mut self) {
+        SCANS_NOW.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The lowest descriptor that the child never inherits.
 ///
 /// The child keeps the standard input and the two standard outputs.
@@ -802,18 +871,6 @@ impl GroupScan {
     pub(crate) fn may_live(self) -> bool {
         !matches!(self, GroupScan::NoMember)
     }
-
-    /// Join this result with the result of one more process.
-    ///
-    /// One live member decides the group. One uncertain read decides
-    /// every result without such a member.
-    fn and(self, other: GroupScan) -> GroupScan {
-        match (self, other) {
-            (GroupScan::Member, _) | (_, GroupScan::Member) => GroupScan::Member,
-            (GroupScan::Unknown, _) | (_, GroupScan::Unknown) => GroupScan::Unknown,
-            _ => GroupScan::NoMember,
-        }
-    }
 }
 
 /// Report whether one process group holds a live member.
@@ -826,66 +883,169 @@ impl GroupScan {
 /// A process that ended and waits for its parent is no member. It runs
 /// nothing, and it holds nothing of the command.
 ///
-/// The owner calls this once at the exit of the shell. It calls it
-/// again at a short interval while the end of the command runs. A
-/// command whose group is empty therefore ends with no wait.
-///
-/// The call reads the process table of the operating system. On Linux
-/// it reads the table directory. On macOS it asks the process library
-/// for the members of the group. A system with neither answers true,
-/// so the end sequence of the command runs to its bound.
-pub(crate) fn group_member_lives(pgid: i32, leader: u32) -> bool {
-    scan_group(pgid, leader).may_live()
+/// The owner calls this once at the exit of the shell, with the age
+/// zero. It calls it again at a short interval while the end of the
+/// command runs, with [`GROUP_SCAN_AGE`]. A command whose group is
+/// empty therefore ends with no wait.
+pub(crate) async fn group_member_lives(pgid: i32, leader: u32, max_age: Duration) -> bool {
+    scan_group(pgid, leader, max_age).await.may_live()
 }
 
-/// Read the process table for the members of one group.
+/// Answer one group from a read of the process table.
 ///
-/// The read passes the leader of the group and every process that
-/// ended. A file of the table that the read cannot take makes the
-/// answer uncertain: the process behind it can be a member.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
-    let Ok(entries) = std::fs::read_dir(PROCESS_TABLE) else {
-        // This system gave no process table. A member of the group can
-        // stand behind that failure.
+/// The answer can come from the read of another command, when that
+/// read covers this group and is younger than `max_age`. Commands
+/// that end at the same time therefore share one read.
+///
+/// Every other call runs a read of its own. The read blocks, so it
+/// runs as blocking work of the runtime. [`GROUP_SCAN_LIMIT`] bounds
+/// the reads that run at one time.
+async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
+    if let Some(answer) = last_reading(pgid, leader, max_age) {
+        return answer;
+    }
+    let permit = SCAN_PERMITS.acquire().await;
+    if permit.is_err() {
+        // No permit stands. The owner of the command must not end a
+        // group that it did not read.
+        return GroupScan::Unknown;
+    }
+    // Another command can finish its read while this one waits here.
+    if let Some(answer) = last_reading(pgid, leader, max_age) {
+        return answer;
+    }
+    let taken = tokio::time::Instant::now();
+    let Ok(reading) = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        let _count = ScanCount::enter();
+        read_table(taken, pgid)
+    })
+    .await
+    else {
+        // The runtime dropped the read. The group of this command
+        // stays open.
         return GroupScan::Unknown;
     };
-    let mut answer = GroupScan::NoMember;
+    let answer = reading.answer(pgid, leader);
+    *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
+    answer
+}
+
+/// The answer of the last read of the process table for one group.
+///
+/// The answer is nothing when no read stands, when the read is older
+/// than `max_age`, and when it covers another group.
+fn last_reading(pgid: i32, leader: u32, max_age: Duration) -> Option<GroupScan> {
+    let reading = LAST_READING.lock().unwrap_or_else(PoisonError::into_inner);
+    let reading = reading.as_ref()?;
+    reading
+        .answers(pgid, max_age)
+        .then(|| reading.answer(pgid, leader))
+}
+
+/// One read of the process table of the operating system.
+struct GroupReading {
+    /// When the read started.
+    taken: tokio::time::Instant,
+    /// The one group that this read covers.
+    ///
+    /// A read of the whole table covers every group. The value is
+    /// then nothing.
+    only_group: Option<i32>,
+    /// The live processes of each covered group.
+    members: std::collections::HashMap<i32, Vec<u32>>,
+    /// Whether one step of the read failed.
+    uncertain: bool,
+}
+
+impl GroupReading {
+    /// Whether this read answers one group at an age.
+    fn answers(&self, pgid: i32, max_age: Duration) -> bool {
+        self.only_group.is_none_or(|id| id == pgid) && self.taken.elapsed() <= max_age
+    }
+
+    /// The answer of this read for one group.
+    ///
+    /// The leader of the group is no member. Without a member, one
+    /// failed step of the read holds the answer open.
+    fn answer(&self, pgid: i32, leader: u32) -> GroupScan {
+        let member = self
+            .members
+            .get(&pgid)
+            .is_some_and(|pids| pids.iter().any(|pid| *pid != leader));
+        if member {
+            GroupScan::Member
+        } else if self.uncertain {
+            GroupScan::Unknown
+        } else {
+            GroupScan::NoMember
+        }
+    }
+}
+
+/// Read the process table of this system.
+///
+/// The read walks the whole table, so it covers every group. The
+/// caller runs it as blocking work.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn read_table(taken: tokio::time::Instant, _pgid: i32) -> GroupReading {
+    let mut reading = GroupReading {
+        taken,
+        only_group: None,
+        members: std::collections::HashMap::new(),
+        uncertain: false,
+    };
+    let Ok(entries) = std::fs::read_dir(PROCESS_TABLE) else {
+        // This system gave no process table. A member of a group can
+        // stand behind that failure.
+        reading.uncertain = true;
+        return reading;
+    };
     for entry in entries {
         let Ok(entry) = entry else {
-            answer = answer.and(GroupScan::Unknown);
+            reading.uncertain = true;
             continue;
         };
         let name = entry.file_name();
         // The table holds files that carry no process number. Such a
-        // file names no process of the group.
+        // file names no process.
         let Some(pid) = name.to_str().and_then(|text| text.parse::<u32>().ok()) else {
             continue;
         };
-        if pid == leader {
-            continue;
+        match table_entry(std::fs::read_to_string(entry.path().join("stat"))) {
+            TableEntry::Live(group) => reading.members.entry(group).or_default().push(pid),
+            TableEntry::Gone => {}
+            TableEntry::Unknown => reading.uncertain = true,
         }
-        let state = member_state(std::fs::read_to_string(entry.path().join("stat")), pgid);
-        if state == GroupScan::Member {
-            return GroupScan::Member;
-        }
-        answer = answer.and(state);
     }
-    answer
+    reading
 }
 
-/// Read the state of one process of the table for a group.
+/// What one read of one process of the table found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableEntry {
+    /// The process runs and belongs to this group.
+    Live(i32),
+    /// The process ended, or the table lost it.
+    Gone,
+    /// The read failed, so the group of the process stays open.
+    Unknown,
+}
+
+/// Read the state and the group of one process of the table.
 ///
 /// A read that reports no such process is certain: that process ended
-/// between the two steps of the scan. Every other failure leaves the
-/// state of the process open, so the answer is uncertain.
+/// between the two steps of the read. Every other failure leaves the
+/// state of the process open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn member_state(read: io::Result<String>, pgid: i32) -> GroupScan {
+fn table_entry(read: io::Result<String>) -> TableEntry {
     match read {
-        Ok(line) if live_member(&line, pgid) => GroupScan::Member,
-        Ok(_) => GroupScan::NoMember,
-        Err(error) if vanished(&error) => GroupScan::NoMember,
-        Err(_) => GroupScan::Unknown,
+        Ok(line) => match member_group(&line) {
+            Some(group) => TableEntry::Live(group),
+            None => TableEntry::Gone,
+        },
+        Err(error) if vanished(&error) => TableEntry::Gone,
+        Err(_) => TableEntry::Unknown,
     }
 }
 
@@ -895,7 +1055,7 @@ fn vanished(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
 }
 
-/// Read one line of the process table for a live member of a group.
+/// Read the process group of one live process of the table.
 ///
 /// The line holds the name of the command in brackets. That name can
 /// hold a space and a bracket, so the read starts after the last
@@ -903,32 +1063,25 @@ fn vanished(error: &io::Error) -> bool {
 /// process group.
 ///
 /// A process in the state `Z` ended and waits for its parent. Such a
-/// process is no member of a running command.
+/// process is no member of a running command, so the answer is
+/// nothing.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn live_member(line: &str, pgid: i32) -> bool {
-    let Some((_, rest)) = line.rsplit_once(')') else {
-        return false;
-    };
+fn member_group(line: &str) -> Option<i32> {
+    let (_, rest) = line.rsplit_once(')')?;
     let mut fields = rest.split_whitespace();
-    let Some(state) = fields.next() else {
-        return false;
-    };
+    let state = fields.next()?;
     if state == "Z" {
-        return false;
+        return None;
     }
     // The parent stands between the state and the process group.
     let _parent = fields.next();
-    fields
-        .next()
-        .and_then(|group| group.parse::<i32>().ok())
-        .is_some_and(|group| group == pgid)
+    fields.next()?.parse::<i32>().ok()
 }
 
 /// Read the process table for the members of one group.
 ///
 /// The process library of this system lists the members of a group.
-/// The answer drops the leader of the group, which the owner holds
-/// unreaped.
+/// The read therefore covers that one group.
 ///
 /// The call writes the members into a buffer of zeros. It answers with
 /// the number of members on this platform, and the manual page names
@@ -938,15 +1091,22 @@ fn live_member(line: &str, pgid: i32) -> bool {
 ///
 /// A member that ended and waits for its parent stands in the list.
 /// The read of its state drops it, so such a member holds no command.
+///
+/// The caller runs this read as blocking work.
 #[cfg(target_os = "macos")]
-pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
+fn read_table(taken: tokio::time::Instant, pgid: i32) -> GroupReading {
     /// How many process numbers one read of a group holds.
     const GROUP_ROOM: usize = 256;
 
     /// The largest list that one read of a group builds.
     const GROUP_LIMIT: usize = 16 * GROUP_ROOM;
 
-    let leader = libc::pid_t::try_from(leader).unwrap_or(-1);
+    let mut reading = GroupReading {
+        taken,
+        only_group: Some(pgid),
+        members: std::collections::HashMap::new(),
+        uncertain: false,
+    };
     let mut pids = vec![0 as libc::pid_t; GROUP_ROOM];
     loop {
         // Every place of the buffer starts empty. The call writes the
@@ -954,7 +1114,8 @@ pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
         pids.fill(0);
         let room = std::mem::size_of_val(&pids[..]);
         let Ok(bytes) = libc::c_int::try_from(room) else {
-            return GroupScan::Unknown;
+            reading.uncertain = true;
+            return reading;
         };
         // SAFETY: the buffer is live and holds `bytes` writable bytes.
         // The call writes at most that many bytes of process numbers.
@@ -965,7 +1126,8 @@ pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
         if written < 0 {
             // The system gave no answer. A member of the group can
             // stand behind that failure.
-            return GroupScan::Unknown;
+            reading.uncertain = true;
+            return reading;
         }
         if written as usize >= pids.len() && pids.len() < GROUP_LIMIT {
             // The answer reaches the length of the buffer. A larger
@@ -973,15 +1135,15 @@ pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
             pids.resize(pids.len() * 2, 0);
             continue;
         }
-        let mut answer = GroupScan::NoMember;
-        for &pid in pids.iter().filter(|&&pid| pid > 0 && pid != leader) {
-            let state = member_state(pid);
-            if state == GroupScan::Member {
-                return GroupScan::Member;
+        let live = reading.members.entry(pgid).or_default();
+        for &pid in pids.iter().filter(|&&pid| pid > 0) {
+            match member_state(pid) {
+                TableEntry::Live(_) => live.push(pid.unsigned_abs()),
+                TableEntry::Gone => {}
+                TableEntry::Unknown => reading.uncertain = true,
             }
-            answer = answer.and(state);
         }
-        return answer;
+        return reading;
     }
 }
 
@@ -990,10 +1152,10 @@ pub(crate) fn scan_group(pgid: i32, leader: u32) -> GroupScan {
 /// A process that ended and waits for its parent is no member. It runs
 /// nothing, and it holds nothing of the command.
 ///
-/// A failed read counts as a live member. The state of that process
-/// stays open, so the end sequence of the command runs one step more.
+/// A failed read leaves the state of the process open. The end
+/// sequence of the command then runs one step more.
 #[cfg(target_os = "macos")]
-fn member_state(pid: libc::pid_t) -> GroupScan {
+fn member_state(pid: libc::pid_t) -> TableEntry {
     // SAFETY: `libc::proc_bsdinfo` holds plain numbers. A zeroed value
     // of that shape is valid, and the call writes the fields that it
     // reports.
@@ -1012,22 +1174,27 @@ fn member_state(pid: libc::pid_t) -> GroupScan {
         )
     };
     if written != room {
-        return GroupScan::Member;
+        return TableEntry::Unknown;
     }
     if info.pbi_status == libc::SZOMB {
-        return GroupScan::NoMember;
+        return TableEntry::Gone;
     }
-    GroupScan::Member
+    TableEntry::Live(pid)
 }
 
-/// Read the process table for the members of one group.
+/// Read the process table of this system.
 ///
 /// This system holds no list of the members of a group. The answer is
 /// therefore uncertain, and the end sequence of a command runs to its
 /// bound.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-pub(crate) fn scan_group(_pgid: i32, _leader: u32) -> GroupScan {
-    GroupScan::Unknown
+fn read_table(taken: tokio::time::Instant, pgid: i32) -> GroupReading {
+    GroupReading {
+        taken,
+        only_group: Some(pgid),
+        members: std::collections::HashMap::new(),
+        uncertain: true,
+    }
 }
 
 /// End one process group.
@@ -1467,87 +1634,147 @@ mod tests {
         );
     }
 
+    /// The reads of the process table hold a bound, and commands
+    /// share one read.
+    ///
+    /// Each read walks the table of the operating system. A burst of
+    /// commands that end at the same time therefore meets a bound,
+    /// and every command after a read takes the answer of that read.
+    ///
+    /// Falsification: drop the permit of `scan_group` (`src/spawn.rs`).
+    /// Every call then reads the table at one time and the first
+    /// assertion goes RED. Drop the age check of
+    /// `GroupReading::answers`, and the second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_reads_of_the_process_table_hold_a_bound() {
+        use std::sync::atomic::Ordering;
+
+        /// How many commands of this case end at the same time.
+        const COMMANDS: i32 = 8;
+
+        /// The group of the commands that share one read.
+        const SHARED_GROUP: i32 = 999_000;
+
+        /// The age of a read that this case accepts.
+        const LONG: Duration = Duration::from_secs(30);
+
+        let mut ends = Vec::new();
+        for step in 0..COMMANDS {
+            // Each command asks for its own group with the age zero,
+            // so each one needs a read of its own.
+            ends.push(tokio::spawn(async move {
+                group_member_lives(SHARED_GROUP + step, 1, Duration::ZERO).await
+            }));
+        }
+        for end in ends {
+            end.await.expect("the read must not panic");
+        }
+        let peak = SCANS_PEAK.load(Ordering::SeqCst);
+        assert!(
+            peak <= GROUP_SCAN_LIMIT,
+            "the reads of the table hold their bound: {peak}"
+        );
+
+        // One read of this moment, then the answers of the commands
+        // that end with it.
+        group_member_lives(SHARED_GROUP, 1, Duration::ZERO).await;
+        let after_one = SCANS_TOTAL.load(Ordering::SeqCst);
+        for _ in 0..COMMANDS {
+            group_member_lives(SHARED_GROUP, 1, LONG).await;
+        }
+        assert_eq!(
+            SCANS_TOTAL.load(Ordering::SeqCst),
+            after_one,
+            "commands that end together share one read"
+        );
+    }
+
     /// A member of a process group reads from the process table.
     ///
     /// The name of a command can hold a space and a bracket. The read
     /// therefore starts after the last bracket of the line.
     ///
     /// Falsification: split the line at the first bracket in
-    /// `live_member`. The name with a bracket then hides the group and
-    /// the case goes RED.
+    /// `member_group`. The name with a bracket then hides the group
+    /// and the case goes RED.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn the_process_table_names_the_group_of_a_member() {
         let plain = "421 (sleep) S 7 99 99 0 -1 4194304";
-        assert!(live_member(plain, 99), "the line names the group");
-        assert!(!live_member(plain, 98), "another group is no member");
+        assert_eq!(member_group(plain), Some(99), "the line names the group");
         let tricky = "421 (a b) c) S 7 99 99 0 -1 4194304";
-        assert!(live_member(tricky, 99), "the name holds a bracket");
+        assert_eq!(member_group(tricky), Some(99), "the name holds a bracket");
         let ended = "421 (sleep) Z 7 99 99 0 -1 4194304";
-        assert!(
-            !live_member(ended, 99),
+        assert_eq!(
+            member_group(ended),
+            None,
             "a process that waits for its parent is no member"
         );
     }
 
     /// A read that fails counts as a member of the group.
     ///
-    /// The scan must never end a group that still holds a process. A
+    /// The read must never end a group that still holds a process. A
     /// process whose state stays unknown can be such a process. Only a
     /// process that the table lost is certainly gone.
     ///
-    /// Falsification: let `GroupScan::may_live` answer false for
-    /// `GroupScan::Unknown`. An uncertain read then ends the command,
-    /// its member lives on, and the case goes RED.
+    /// Falsification: drop the `uncertain` arm of
+    /// `GroupReading::answer`. An uncertain read then ends the
+    /// command, its member lives on, and the case goes RED.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn an_uncertain_read_counts_as_a_member() {
         let line = "421 (sleep) S 7 99 99 0 -1 4194304".to_string();
         assert_eq!(
-            member_state(Ok(line), 99),
-            GroupScan::Member,
-            "the line names a live member"
+            table_entry(Ok(line)),
+            TableEntry::Live(99),
+            "the line names a live process of the group"
         );
         let refused = io::Error::from(io::ErrorKind::PermissionDenied);
         assert_eq!(
-            member_state(Err(refused), 99),
-            GroupScan::Unknown,
+            table_entry(Err(refused)),
+            TableEntry::Unknown,
             "a refused read leaves the state open"
         );
         let gone = io::Error::from(io::ErrorKind::NotFound);
         assert_eq!(
-            member_state(Err(gone), 99),
-            GroupScan::NoMember,
+            table_entry(Err(gone)),
+            TableEntry::Gone,
             "the table lost this process, so it is gone"
         );
+
+        let mut reading = GroupReading {
+            taken: tokio::time::Instant::now(),
+            only_group: None,
+            members: std::collections::HashMap::new(),
+            uncertain: true,
+        };
+        assert_eq!(
+            reading.answer(99, 421),
+            GroupScan::Unknown,
+            "an uncertain read holds the group open"
+        );
         assert!(
-            GroupScan::Unknown.may_live(),
+            reading.answer(99, 421).may_live(),
             "an uncertain read counts as a member"
         );
-        assert!(
-            !GroupScan::NoMember.may_live(),
+        reading.uncertain = false;
+        assert_eq!(
+            reading.answer(99, 421),
+            GroupScan::NoMember,
             "a certain read of an empty group ends the command"
         );
-    }
-
-    /// One uncertain read decides the answer of a whole scan.
-    ///
-    /// The scan reads many processes. One live member decides the
-    /// group. Without such a member, one open state holds the answer
-    /// open.
-    ///
-    /// Falsification: let `GroupScan::and` drop the `Unknown` arm. The
-    /// scan then answers `NoMember` and the case goes RED.
-    #[test]
-    fn one_open_state_holds_the_scan_open() {
-        let answer = GroupScan::NoMember
-            .and(GroupScan::NoMember)
-            .and(GroupScan::Unknown);
-        assert_eq!(answer, GroupScan::Unknown, "one open state stands");
+        reading.members.insert(99, vec![421]);
         assert_eq!(
-            answer.and(GroupScan::Member),
+            reading.answer(99, 421),
+            GroupScan::NoMember,
+            "the leader of the group is no member"
+        );
+        reading.members.insert(99, vec![421, 422]);
+        assert_eq!(
+            reading.answer(99, 421),
             GroupScan::Member,
-            "one live member decides the group"
+            "another process of the group is a member"
         );
     }
 }
