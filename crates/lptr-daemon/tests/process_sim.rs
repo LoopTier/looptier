@@ -240,7 +240,8 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
 /// A command is its process group, so the entry stands until that
 /// member is gone.
 ///
-/// The stop of that entry answers after the second signal ended the
+/// The list of this Point holds that entry while the group lives.
+/// The stop of the entry answers after the second signal ended the
 /// group. The Controller reads the code of the shell.
 ///
 /// Falsification: answer `Err(ProcessNotFound)` for an end without a
@@ -265,6 +266,17 @@ async fn stop_ends_the_group_of_an_ended_shell() {
     assert!(
         fixture.daemon.processes().get(&entry.id).is_some(),
         "the entry stands while the group holds the output"
+    );
+    // The list of the Point reads this table. The row of the command
+    // therefore stands while the group of that command lives.
+    assert!(
+        fixture
+            .daemon
+            .processes()
+            .list(None)
+            .iter()
+            .any(|listed| listed.id == entry.id),
+        "the list holds the entry while the group lives"
     );
 
     let daemon = Arc::clone(&fixture.daemon);
