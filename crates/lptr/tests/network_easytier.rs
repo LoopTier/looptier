@@ -705,6 +705,157 @@ fn lan_grant_add_over_easytier_then_ping() {
     );
 }
 
+/// The command that writes to both descriptors and ends with three.
+const TWO_STREAM_COMMAND: &str = "echo one; echo first 1>&2; echo two; echo second 1>&2; exit 3";
+
+/// One command over the EasyTier network keeps both streams and its
+/// code.
+///
+/// The seed is the Controller and the joiner is the Target. Both
+/// Services reach each other over the overlay alone. An invalid D-Bus
+/// address silences the local discovery of each one.
+///
+/// The Target offers control of itself, so the grant comes from the
+/// real ceremony. The command then writes to both descriptors in turn
+/// and ends with the code three. Each stream keeps its own order at
+/// the command line. The path list names the overlay row as the active
+/// path, so the EasyTier network carried the command.
+///
+/// Falsification: write every block on the standard output in
+/// `write_output` (`lptr/src/commands/terminal.rs`). The error output
+/// of the case then holds no line of the command and it goes RED.
+#[test]
+fn lan_exec_over_easytier() {
+    let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+
+    let _controller_service = debug_overlay_service(controller_dir.path());
+    let _target_service = debug_overlay_service(target_dir.path());
+
+    add_grant_profile(controller_dir.path(), "et-a", SEED_ADDR, None);
+    assert!(
+        wait_for_listener(15),
+        "the seed profile must open a listener on port {SEED_PORT}"
+    );
+    let peer_url = format!("tcp://127.0.0.1:{SEED_PORT}");
+    add_grant_profile(target_dir.path(), "et-b", JOIN_ADDR, Some(&peer_url));
+
+    assert!(
+        wait_for_joined(controller_dir.path(), "et-a", 30).contains("joined"),
+        "the seed must reach the joined state"
+    );
+    assert!(
+        wait_for_joined(target_dir.path(), "et-b", 30).contains("joined"),
+        "the joiner must reach the joined state"
+    );
+    assert!(
+        wait_for_peer_address(controller_dir.path(), "et-a", JOIN_ADDR, 30),
+        "the Target must reach the peer list of the Controller"
+    );
+    assert!(
+        wait_for_peer_address(target_dir.path(), "et-b", SEED_ADDR, 30),
+        "the Controller must reach the peer list of the Target"
+    );
+
+    let controller_id = self_device_id(controller_dir.path());
+    let target_id = self_device_id(target_dir.path());
+
+    // The Target offers control of itself over the overlay. The person
+    // at the Controller picks the card of the Target.
+    let run = drive_grant_add_network(
+        target_dir.path(),
+        controller_dir.path(),
+        SEED_ADDR,
+        "et-b",
+        Pick::True,
+    );
+    assert!(
+        run.request.success(),
+        "the offer must complete: {} {}",
+        run.request.stdout_text(),
+        run.request.stderr_text()
+    );
+    let grant = record_of(target_dir.path(), &controller_id)
+        .expect("the Target must hold a record of the Controller");
+    assert!(
+        !grant["control_grant"].is_null(),
+        "the Target must hold the grant of the Controller: {grant}"
+    );
+    let link = record_of(controller_dir.path(), &target_id)
+        .expect("the Controller must hold a record of the Target");
+    assert!(
+        !link["control_link"].is_null(),
+        "the Controller must control the Target: {link}"
+    );
+
+    // The ceremony gave the Controller the route of the Target.
+    let controller_profile = profile_id_of(controller_dir.path(), "easytier");
+    let recorded = address_hint(controller_dir.path(), &target_id, &controller_profile)
+        .unwrap_or_else(|| panic!("the ceremony must record the route of the Target"));
+    assert_eq!(
+        recorded,
+        (JOIN_ADDR.to_string(), lptr_transport::DEFAULT_PORT),
+        "the Controller must record the address of the Target"
+    );
+
+    let target_short = lptr_identity::DeviceId::parse(&target_id)
+        .expect("the Device ID of the Target must parse")
+        .short();
+    let exec = lptr_cmd(controller_dir.path())
+        .env("LC_ALL", "C")
+        .args([
+            "terminal",
+            "exec",
+            target_short.as_str(),
+            "--",
+            TWO_STREAM_COMMAND,
+        ])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the command must run");
+    let stdout = String::from_utf8_lossy(&exec.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&exec.stderr).into_owned();
+
+    assert_eq!(
+        stdout, "one\ntwo\n",
+        "the output keeps its order: [{stdout}] [{stderr}]"
+    );
+    assert!(
+        stderr.contains("first\nsecond\n"),
+        "the error output keeps its order: [{stderr}]"
+    );
+    assert_eq!(
+        exec.status.code(),
+        Some(3),
+        "the command line exits with the code: [{stdout}] [{stderr}]"
+    );
+
+    // The path list holds the overlay row of the recorded route.
+    let listed = lptr_cmd(controller_dir.path())
+        .env("LC_ALL", "C")
+        .args(["point", "paths", target_short.as_str()])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the path list must run");
+    let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
+    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
+    // the overlay is the only path. On macOS the Local candidate can
+    // win, so the case asserts the overlay row alone.
+    let overlay_row = paths_out
+        .lines()
+        .find(|line| line.contains(&controller_profile))
+        .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
+    #[cfg(target_os = "linux")]
+    assert!(
+        overlay_row.starts_with('*'),
+        "the overlay row must be the active path: [{overlay_row}]"
+    );
+    assert!(
+        overlay_row.contains(JOIN_ADDR),
+        "the overlay row must name the address of the Target: [{overlay_row}]"
+    );
+}
+
 /// Debug diagnostics retain useful records without exposing credentials.
 ///
 /// Two embedded nodes add matching profiles and join over loopback.
