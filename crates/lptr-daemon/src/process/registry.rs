@@ -74,7 +74,7 @@ impl ProcessKind {
     ///
     /// A word outside the table gives `None`. The caller then keeps
     /// the entries of no kind.
-    pub fn from_word(word: &str) -> Option<Self> {
+    pub(crate) fn from_word(word: &str) -> Option<Self> {
         match word {
             "terminal" => Some(ProcessKind::Terminal),
             "agent" => Some(ProcessKind::Agent),
@@ -177,7 +177,7 @@ impl EndSignal {
     ///
     /// The owner calls it with the exit status of the process. `None`
     /// stands for a process that ended with its own exit code.
-    pub fn record_end(&self, signal: Option<i32>) {
+    pub(crate) fn record_end(&self, signal: Option<i32>) {
         self.ended_with
             .store(signal.unwrap_or(NO_SIGNAL), Ordering::SeqCst);
     }
@@ -186,7 +186,7 @@ impl EndSignal {
     ///
     /// The answer is `None` before the exit status. A process that
     /// ended with its own exit code answers `None` too.
-    pub fn ended_with(&self) -> Option<i32> {
+    pub(crate) fn ended_with(&self) -> Option<i32> {
         match self.ended_with.load(Ordering::SeqCst) {
             NO_SIGNAL => None,
             signal => Some(signal),
@@ -243,7 +243,7 @@ impl ProcessEntry {
     ///
     /// The command text crosses as data of the reply. It keeps every
     /// byte that the Target joined, and no catalog renders it.
-    pub fn to_info(&self, controller_name: String) -> ProcessInfo {
+    pub(crate) fn to_info(&self, controller_name: String) -> ProcessInfo {
         ProcessInfo {
             id: self.id.clone(),
             kind: self.kind.as_str().to_string(),
@@ -432,7 +432,7 @@ impl ProcessRegistry {
     /// `signal` is the number of the signal that ended the process. A
     /// process that ended with its own exit code gives `None`. A
     /// caller of [`ProcessRegistry::stop`] reads that number.
-    pub fn remove_ended(&self, id: &str, signal: Option<i32>) -> Option<ProcessEntry> {
+    pub(crate) fn remove_ended(&self, id: &str, signal: Option<i32>) -> Option<ProcessEntry> {
         let entry = self.table().remove(id).map(|ranked| ranked.entry);
         if let Some(entry) = &entry {
             // The record comes before the wake-up. A caller that sees
@@ -494,7 +494,7 @@ impl ProcessRegistry {
     /// An identifier that no entry holds gives the error, and the call
     /// then signals nothing. An entry that stays past the deadline
     /// reports the first signal too, so the caller waits no longer.
-    pub async fn stop(&self, id: &str) -> Result<i32, ProcessNotFound> {
+    pub(crate) async fn stop(&self, id: &str) -> Result<i32, ProcessNotFound> {
         let Some(entry) = self.get(id) else {
             return Err(ProcessNotFound { id: id.to_string() });
         };
