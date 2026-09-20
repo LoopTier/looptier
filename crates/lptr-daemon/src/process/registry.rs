@@ -10,7 +10,7 @@
 use lptr_identity::DeviceId;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex, PoisonError};
 use tokio::sync::Notify;
 
@@ -83,11 +83,15 @@ impl ProcessState {
 /// The first ask records the deadline of the end. Every caller that
 /// waits for the same end reads that one deadline, so two waits never
 /// add their bounds.
+///
+/// One lock holds the ask and its deadline together. The deadline is
+/// the ask: a waiter that reads the ask therefore always reads the
+/// deadline of that ask.
 #[derive(Debug, Default)]
 pub struct EndSignal {
-    /// Whether the end was asked for.
-    asked: AtomicBool,
-    /// When the end of the process is due.
+    /// When the end of the process is due, after the ask.
+    ///
+    /// The value is nothing while no caller asked for the end.
     deadline: Mutex<Option<tokio::time::Instant>>,
     /// The wake-up of the waiting owner.
     notify: Notify,
@@ -96,25 +100,23 @@ pub struct EndSignal {
 impl EndSignal {
     /// Ask for the end of the process before one deadline.
     ///
-    /// The call returns true when it raised the signal, and false when
-    /// the signal already stood. The first ask keeps the deadline. The
-    /// call never blocks.
-    pub(crate) fn ask_by(&self, deadline: tokio::time::Instant) -> bool {
-        let first = !self.asked.swap(true, Ordering::SeqCst);
-        {
-            let mut due = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
-            if due.is_none() {
-                *due = Some(deadline);
-            }
-        }
+    /// The call returns the deadline that stands after it. The first
+    /// ask records the deadline, and a later ask keeps that one value.
+    /// The call never blocks.
+    pub(crate) fn ask_by(&self, deadline: tokio::time::Instant) -> tokio::time::Instant {
+        let due = {
+            let mut recorded = self.deadline.lock().unwrap_or_else(PoisonError::into_inner);
+            *recorded.get_or_insert(deadline)
+        };
         self.notify.notify_waiters();
-        first
+        due
     }
 
     /// Ask for the end of the process.
     ///
     /// The end takes the deadline of [`crate::process::PROCESS_END_DEADLINE`].
-    pub fn ask(&self) -> bool {
+    /// The call returns the deadline that stands after it.
+    pub fn ask(&self) -> tokio::time::Instant {
         self.ask_by(tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE)
     }
 
@@ -127,18 +129,19 @@ impl EndSignal {
 
     /// Whether the end was asked for.
     pub fn asked(&self) -> bool {
-        self.asked.load(Ordering::SeqCst)
+        self.deadline().is_some()
     }
 
     /// Wait until the end is asked for.
     ///
-    /// The call registers the wake-up before it reads the flag. A
-    /// signal that rises in between therefore reaches the waiter.
-    pub async fn wait(&self) {
+    /// The call returns the deadline of that end. It registers the
+    /// wake-up before it reads the deadline, so an ask that rises in
+    /// between reaches the waiter.
+    pub async fn wait(&self) -> tokio::time::Instant {
         loop {
             let waiting = self.notify.notified();
-            if self.asked() {
-                return;
+            if let Some(due) = self.deadline() {
+                return due;
             }
             waiting.await;
         }
@@ -292,8 +295,7 @@ impl ProcessRegistry {
         let mut table = self.table();
         let entry = table.get_mut(id)?;
         entry.state = ProcessState::Ending;
-        entry.end.ask();
-        entry.end.deadline()
+        Some(entry.end.ask())
     }
 
     /// Drop one entry after the exit status is known.
@@ -303,7 +305,7 @@ impl ProcessRegistry {
     pub fn remove(&self, id: &str) -> Option<ProcessEntry> {
         let entry = self.table().remove(id);
         if let Some(entry) = &entry {
-            entry.end.ask();
+            let _ = entry.end.ask();
         }
         // A caller that waits for the end of a process reads the table
         // again. The wake-up comes after the entry left it.
@@ -412,7 +414,7 @@ impl ProcessRegistry {
         for entry in table.values_mut() {
             if &entry.controller == controller {
                 entry.state = ProcessState::Ending;
-                entry.end.ask_by(deadline);
+                let _ = entry.end.ask_by(deadline);
                 asked += 1;
             }
         }
@@ -444,7 +446,7 @@ impl ProcessRegistry {
         let mut table = self.table();
         for entry in table.values_mut() {
             entry.state = ProcessState::Ending;
-            entry.end.ask_by(deadline);
+            let _ = entry.end.ask_by(deadline);
         }
         table.len()
     }
@@ -498,6 +500,41 @@ mod tests {
                 1_700_000_000,
             )
             .expect("the registration must pass")
+    }
+
+    /// The wait for an end answers with the deadline of that ask.
+    ///
+    /// One lock holds the ask and its deadline. A waiter that reads
+    /// the ask therefore always reads the deadline of that ask. A
+    /// second ask keeps the first deadline, so two asks never add
+    /// their bounds.
+    ///
+    /// Falsification: let `EndSignal::wait` answer with a deadline of
+    /// its own. The owner of the process then holds a bound that no
+    /// caller recorded, and the case goes RED.
+    #[tokio::test]
+    async fn the_wait_answers_with_the_deadline_of_the_ask() {
+        let signal = Arc::new(EndSignal::default());
+        let due = tokio::time::Instant::now() + std::time::Duration::from_millis(1234);
+        assert!(!signal.asked(), "no caller asked for this end");
+
+        // The waiter stands before the ask, as the owner of a process
+        // does.
+        let waiting = tokio::spawn({
+            let signal = Arc::clone(&signal);
+            async move { signal.wait().await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(signal.ask_by(due), due, "the first ask records its bound");
+        let read = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the waiter must wake up")
+            .expect("the waiting task must not panic");
+        assert_eq!(read, due, "the waiter reads the deadline of the ask");
+
+        let later = due + std::time::Duration::from_secs(60);
+        assert_eq!(signal.ask_by(later), due, "a second ask keeps the bound");
+        assert_eq!(signal.wait().await, due, "every waiter reads one bound");
     }
 
     /// The stop of the Service reaches a command before its spawn.

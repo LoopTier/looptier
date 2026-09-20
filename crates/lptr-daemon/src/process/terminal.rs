@@ -192,12 +192,9 @@ impl ProcessPort for RegistryPort {
             let Some(entry) = entry else {
                 return tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
             };
-            entry.end.wait().await;
-            // The ask records the deadline before it raises the
-            // signal. The wait therefore always reads a deadline here.
-            entry.end.deadline().unwrap_or_else(|| {
-                tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE
-            })
+            // One lock holds the ask and its deadline. The wait
+            // therefore answers with the deadline of that ask.
+            entry.end.wait().await
         }
     }
 }
