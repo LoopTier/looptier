@@ -433,13 +433,33 @@ impl ProcessRegistry {
     /// process that ended with its own exit code gives `None`. A
     /// caller of [`ProcessRegistry::stop`] reads that number.
     pub(crate) fn remove_ended(&self, id: &str, signal: Option<i32>) -> Option<ProcessEntry> {
-        let entry = self.table().remove(id).map(|ranked| ranked.entry);
-        if let Some(entry) = &entry {
-            // The record comes before the wake-up. A caller that sees
-            // the entry leave therefore reads the signal of its end.
-            entry.end.record_end(signal);
-            let _ = entry.end.ask();
-        }
+        self.remove_ended_after(id, signal, || {})
+    }
+
+    /// Drop one entry, record the end, and then run one call.
+    ///
+    /// `between` runs after the table lock and before the wake-up of
+    /// the waiters. A caller of [`ProcessRegistry::stop`] reads the
+    /// table and the end signal in that window. A unit case takes the
+    /// window with this call and reads the two values there.
+    fn remove_ended_after(
+        &self,
+        id: &str,
+        signal: Option<i32>,
+        between: impl FnOnce(),
+    ) -> Option<ProcessEntry> {
+        let entry = {
+            let mut table = self.table();
+            // The record of the end stands before the entry leaves the
+            // table. Both steps hold one lock. A caller that misses
+            // the entry therefore reads the signal of its end.
+            if let Some(ranked) = table.get(id) {
+                ranked.entry.end.record_end(signal);
+                let _ = ranked.entry.end.ask();
+            }
+            table.remove(id).map(|ranked| ranked.entry)
+        };
+        between();
         // A caller that waits for the end of a process reads the table
         // again. The wake-up comes after the entry left it.
         self.left.notify_waiters();
@@ -1297,6 +1317,41 @@ mod tests {
             registry.stop(&quiet.id).await,
             Err(ProcessNotFound { id: quiet.id }),
             "an entry that left answers the error"
+        );
+    }
+
+    /// The end of a process stands when its entry leaves the table.
+    ///
+    /// A stop reads the table, misses the entry, and then reads the
+    /// end signal of that entry. The registry therefore records the
+    /// end under the lock of the table. A reader in that window reads
+    /// the signal of the exit status, not the first signal of the end
+    /// path.
+    ///
+    /// Falsification: record the end after the block of the table
+    /// lock in `remove_ended_after`. The reader then finds no signal,
+    /// and the case goes RED.
+    #[test]
+    fn the_end_stands_when_the_entry_leaves_the_table() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(93);
+        let entry = register(&registry, &controller);
+        let end = Arc::clone(&entry.end);
+        let id = entry.id.clone();
+        registry.mark_running(&id, 4242, -4242);
+
+        // The reader stands between the removal and the wake-up. A
+        // stop of another caller reads the two values there.
+        let mut read: Option<(bool, Option<i32>)> = None;
+        let gone = registry.remove_ended_after(&id, Some(9), || {
+            read = Some((registry.get(&id).is_some(), end.ended_with()));
+        });
+
+        assert_eq!(gone.map(|entry| entry.id), Some(id), "the removal answers");
+        assert_eq!(
+            read,
+            Some((false, Some(9))),
+            "a reader that misses the entry reads the signal of the end"
         );
     }
 
