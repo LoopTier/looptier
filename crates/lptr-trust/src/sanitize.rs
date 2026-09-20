@@ -212,9 +212,9 @@ mod tests {
     /// that touch would say one thing twice.
     #[test]
     fn the_table_of_hidden_ranges_stands_in_order() {
-        for pair in HIDDEN_RANGES.windows(2) {
-            let (_, last) = pair[0];
-            let (next, end) = pair[1];
+        for neighbours in HIDDEN_RANGES.windows(2) {
+            let (_, last) = neighbours[0];
+            let (next, end) = neighbours[1];
             assert!(last < next, "the range after {last:?} starts at {next:?}");
             assert!(next <= end, "the range {next:?} to {end:?} is empty");
         }
