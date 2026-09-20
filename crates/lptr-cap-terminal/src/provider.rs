@@ -516,7 +516,8 @@ where
     // The last act of the relay. A member can start after the last
     // read of the group, so the group meets one more signal here. The
     // shell is unreaped, so the operating system still holds the group
-    // ID and the signal reaches the members of this command alone.
+    // ID. The signal therefore reaches the members of this command
+    // alone.
     let _ = signal_group(pgid, libc::SIGKILL);
     // Every signal of this command left. The shell can leave the
     // process table now, and no later call of this crate signals the

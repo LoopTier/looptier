@@ -3757,9 +3757,9 @@ fn with_mux<T>(
 /// session passes one call.
 ///
 /// The `stall` bound covers the write and the refresh. A peer that
-/// takes no byte for that long ends the session: the caller of a
-/// stalled write never goes on, so no half frame stands on a session
-/// that carries more.
+/// takes no byte for that long ends the session. The caller of a
+/// stalled write never goes on. No half frame therefore stands on a
+/// session that carries more.
 async fn write_session_frame<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,

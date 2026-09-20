@@ -76,8 +76,8 @@ const PROCESS_TABLE: &str = "/proc";
 ///
 /// The owner of a command reads the table again and again while the
 /// end of the command runs. Commands that end at the same time share
-/// a read of this age, so a burst of ends holds the table of the
-/// operating system for one read.
+/// a read of this age. A burst of ends therefore holds the table of
+/// the operating system for one read.
 ///
 /// The first read at the exit of a shell takes the age zero. That
 /// answer decides the first signal of the group, so it comes from a
@@ -87,7 +87,7 @@ pub(crate) const GROUP_SCAN_AGE: Duration = Duration::from_millis(25);
 /// How many reads of the process table run at one time.
 ///
 /// One read walks the whole table of the operating system. This bound
-/// holds the work of a burst of commands, and it leaves the blocking
+/// holds the work of a burst of commands. It leaves the blocking
 /// threads of the runtime for other work.
 const GROUP_SCAN_LIMIT: usize = 2;
 
@@ -96,9 +96,9 @@ static SCAN_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 
 /// The last read of the process table of this process.
 ///
-/// A command that ends reads this value first. A read that covers its
-/// group and holds the age of the caller answers without a new read
-/// of the table.
+/// A command that ends reads this value first. That read answers the
+/// command when it covers the group and holds the age of the
+/// caller.
 static LAST_READING: Mutex<Option<GroupReading>> = Mutex::new(None);
 
 /// How many reads of the process table run now. Test use only.
@@ -911,9 +911,9 @@ pub(crate) async fn group_member_lives(pgid: i32, leader: u32, max_age: Duration
 
 /// Answer one group from a read of the process table.
 ///
-/// The answer can come from the read of another command, when that
-/// read covers this group and is younger than `max_age`. Commands
-/// that end at the same time therefore share one read.
+/// The answer can come from the read of another command. That read
+/// must cover this group and hold the age `max_age`. Commands that
+/// end at the same time therefore share one read.
 ///
 /// Every other call runs a read of its own. The read blocks, so it
 /// runs as blocking work of the runtime. [`GROUP_SCAN_LIMIT`] bounds
@@ -951,8 +951,8 @@ async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
 
 /// The answer of the last read of the process table for one group.
 ///
-/// The answer is nothing when no read stands, when the read is older
-/// than `max_age`, and when it covers another group.
+/// The answer is nothing when no read stands. It is nothing when the
+/// read is older than `max_age`, and when it covers another group.
 fn last_reading(pgid: i32, leader: u32, max_age: Duration) -> Option<GroupScan> {
     let reading = LAST_READING.lock().unwrap_or_else(PoisonError::into_inner);
     let reading = reading.as_ref()?;
@@ -1654,9 +1654,9 @@ mod tests {
 
     /// A process that waits for its parent is no member.
     ///
-    /// The list of a group holds every process of it, and a process
-    /// that ended stands in that list until its parent reads the end.
-    /// Such a process runs nothing, so the read of its state drops it.
+    /// The list of a group holds every process of it. A process that
+    /// ended stands in that list until its parent reads the end. Such
+    /// a process runs nothing, so the read of its state drops it.
     ///
     /// A process number without a process leaves the state open. The
     /// end sequence of that command then runs one step more.
@@ -1706,8 +1706,8 @@ mod tests {
     /// share one read.
     ///
     /// Each read walks the table of the operating system. A burst of
-    /// commands that end at the same time therefore meets a bound,
-    /// and every command after a read takes the answer of that read.
+    /// commands that end at the same time therefore meets a bound.
+    /// Every command after a read takes the answer of that read.
     ///
     /// Falsification: drop the permit of `scan_group` (`src/spawn.rs`).
     /// Every call then reads the table at one time and the first

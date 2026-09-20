@@ -1310,13 +1310,14 @@ async fn a_command_without_a_member_ends_at_once() {
 /// signal.
 ///
 /// The relay reads the process group at the exit of the shell. A
-/// member can start after that read: a process of the group forks a
+/// member can start after that read. A process of the group forks a
 /// successor and ends between the two steps. The relay therefore
 /// signals the whole group one last time before it reaps the shell.
 ///
-/// The Controller of this case holds the output of the command, so the
-/// relay stays in its loop after the read of the group. The case then
-/// puts one process into that group and releases the output.
+/// The Controller of this case holds the output of the command. The
+/// relay therefore stays in its loop after the read of the group. The
+/// case then puts one process into that group and releases the
+/// output.
 ///
 /// Falsification: drop the last `signal_group` call before the reap in
 /// `relay` (`src/provider.rs`). The joined process then keeps its own
@@ -1399,8 +1400,9 @@ async fn end_of_child(
 /// A command that does not start names its reason to the Service.
 ///
 /// The Controller reads one code. The Service writes the reason of
-/// the refusal to its log, so the person who runs the Service reads
-/// what stopped the command. No line of that path holds the command.
+/// the refusal to its log. The person who runs the Service then reads
+/// what stopped the command. No line of that path holds the
+/// command.
 ///
 /// Falsification: drop the `refused` call of
 /// `TerminalProvider::handle` (`src/provider.rs`). The Service then
