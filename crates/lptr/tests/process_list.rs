@@ -19,6 +19,13 @@ use lptr::i18n::Catalog;
 /// The command that a running case starts on the Target.
 const RUNNING_COMMAND: &str = "sleep 600";
 
+/// The room that a case gives the exit of a command line.
+///
+/// The Target drops the entry of a command after the Controller can
+/// read the end of that command. A case reads the two events from the
+/// outside, so it adds this room and no more.
+const EXIT_MARGIN: Duration = Duration::from_millis(500);
+
 /// Load one message catalog for a case.
 fn catalog(language: &str) -> Catalog {
     Catalog::load(&[language.parse().expect("a valid language tag")])
@@ -559,17 +566,7 @@ async fn lan_list_json_shape() {
         .expect("the value holds the process array");
     assert_eq!(entries.len(), 1, "one command gives one entry");
     let entry = &entries[0];
-    for key in [
-        "id",
-        "kind",
-        "controller_short_id",
-        "controller_name",
-        "started",
-        "state",
-        "command",
-        "cwd",
-        "pid",
-    ] {
+    for key in ENTRY_KEYS {
         assert!(
             entry.get(key).is_some(),
             "the entry must hold {key}: {entry}"
@@ -602,8 +599,11 @@ async fn lan_list_json_shape() {
 
 /// The JSON show holds one object with the stable keys.
 ///
+/// The object holds the nine keys of the interface and no other one.
+/// The short Device ID of the Controller stands in it.
+///
 /// Falsification: drop the `cwd` key from `process_json`
-/// (`lptr/src/commands/process.rs`). The directory assertion then goes
+/// (`lptr/src/commands/process.rs`). The key set assertion then goes
 /// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_show_json_shape() {
@@ -630,8 +630,25 @@ async fn lan_show_json_shape() {
         "the command text crosses unchanged"
     );
     assert_eq!(entry["controller_name"], "controller-0");
+    assert_eq!(
+        entry["controller_short_id"],
+        fixture.controllers[0].short_id().as_str(),
+        "the object names the Controller that asked"
+    );
     assert!(entry["pid"].as_u64().unwrap_or_default() > 1);
     assert!(is_point_time(entry["started"].as_str().unwrap_or_default()));
+
+    // The object holds the keys of the interface and no other one.
+    let mut keys: Vec<&str> = entry
+        .as_object()
+        .expect("the show must answer one object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    let mut sorted = ENTRY_KEYS.to_vec();
+    sorted.sort_unstable();
+    assert_eq!(keys, sorted, "the object holds the keys of the interface");
 
     // The case ends its command and waits for the table. No
     // process of this case survives it.
@@ -727,14 +744,22 @@ async fn lan_entry_present_from_spawn_to_exit() {
     }
     // The command sleeps for two seconds. The row therefore stands
     // until the exit of that command.
+    let gone_at = samples[gone].0;
     assert!(
-        samples[gone].0 >= Duration::from_millis(1500),
+        gone_at >= Duration::from_millis(1500),
         "the entry stands until the command ends: {samples:?}"
+    );
+    // The first sample without the row stands at the exit of the
+    // command. The Target drops the entry after the Controller can
+    // read the end of its command, so that sample comes no earlier.
+    assert!(
+        gone_at + EXIT_MARGIN >= exit_at,
+        "the entry leaves no earlier than the exit at {exit_at:?}: {samples:?}"
     );
     // The row leaves inside one second after the exit.
     assert!(
-        samples[gone].0 <= exit_at + Duration::from_secs(1),
-        "the entry must leave inside one second: {samples:?}"
+        gone_at <= exit_at + Duration::from_secs(1),
+        "the entry must leave inside one second of the exit at {exit_at:?}: {samples:?}"
     );
     assert_eq!(
         std::fs::read_to_string(&path).unwrap_or_default(),
@@ -1207,6 +1232,22 @@ async fn lan_localized_lines() {
     // process of this case survives it.
     fixture.end_commands(vec![running]).await;
 }
+
+/// The keys of one entry of the JSON form.
+///
+/// The interface of the command holds these nine keys. No other key
+/// stands in an entry.
+const ENTRY_KEYS: &[&str] = &[
+    "id",
+    "kind",
+    "controller_short_id",
+    "controller_name",
+    "started",
+    "state",
+    "command",
+    "cwd",
+    "pid",
+];
 
 /// The catalog keys of the process group.
 ///

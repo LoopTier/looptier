@@ -51,6 +51,13 @@ const END_GRACE: Duration = Duration::from_secs(5);
 /// last message of the command out. This bound covers that work.
 const PROCESS_END_BOUND: Duration = Duration::from_secs(6);
 
+/// The room that a case gives one call of the command line.
+///
+/// The bound of the end belongs to the Target. The case measures the
+/// whole call, and the start of the binary stands outside that end.
+/// The case therefore adds this room and no more.
+const CALL_MARGIN: Duration = Duration::from_millis(300);
+
 /// The bound of the whole stop of the Service.
 ///
 /// The end of the processes holds the stop for its own bound. The rest
@@ -294,6 +301,10 @@ async fn lan_stop_trapped_controller_exits_137() {
         "the second signal comes after the grace: {took:?}"
     );
     assert!(
+        took < PROCESS_END_BOUND + CALL_MARGIN,
+        "the trapped stop answers inside the bound of one end: {took:?}"
+    );
+    assert!(
         !process_lives(shell),
         "the shell of the command must be gone"
     );
@@ -520,6 +531,10 @@ async fn lan_stop_from_other_same_user_process_works() {
 /// line is the text of the Japanese catalog, and the sixteen catalogs
 /// hold the key of the stopped line.
 ///
+/// The second command of the case keeps the first signal. Its row
+/// therefore carries the ending state while the stop runs, and the
+/// case reads the word of that state from the Japanese catalog.
+///
 /// Falsification: print a fixed English line in
 /// `print_process_stopped` (`lptr/src/commands/process.rs`). The
 /// assertion on the stopped line then goes RED.
@@ -582,6 +597,60 @@ async fn lan_stop_lines_localized() {
         controller.code,
         SIGNAL_EXIT_BASE + SIGTERM_NUMBER as i32,
         "the Controller reports the end of its command"
+    );
+
+    // A command that keeps the first signal holds its entry in the
+    // ending state. The row of that entry carries the word of the
+    // Japanese catalog while the stop runs.
+    let files = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = files.path().join("trapped.pid");
+    let trapped = fixture.start_exec(0, &["--", &trapped_command(&pid_file)]);
+    fixture.wait_entries(1).await;
+    wait_for_pid(&pid_file).await;
+    let trapped_group = first_group(&fixture).await;
+    let trapped_id = first_id(&fixture.target_run(&["process", "list"]).await);
+
+    let ending_word = japanese.process_state_word("ending");
+    let stop_arguments = ["process", "stop", trapped_id.as_str()];
+    let stop = fixture.target_run_in_locale("ja_JP.UTF-8", &stop_arguments);
+    let watch = async {
+        let deadline = Instant::now() + END_GRACE;
+        loop {
+            let listed = fixture
+                .target_run_in_locale("ja_JP.UTF-8", &["process", "list"])
+                .await;
+            let row = listed.lines().get(1).cloned().unwrap_or_default();
+            if row.contains(&ending_word) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (stopped, saw_ending) = tokio::join!(stop, watch);
+
+    assert!(
+        saw_ending,
+        "the row of the command carries the ending word {ending_word} while the stop runs"
+    );
+    assert_ne!(ending_word, "ending", "the word comes from the catalog");
+    assert_eq!(stopped.code, 0, "the second stop must end with zero");
+    assert_eq!(
+        stopped.stdout_text().trim_end(),
+        japanese.msg_process_stopped(&trapped_id, SIGKILL_NUMBER, SIGKILL_NAME),
+        "the line of the second signal comes from the Japanese catalog"
+    );
+    assert!(
+        group_gone_within(trapped_group, WAIT_BOUND).await,
+        "no process of the second command survives the stop"
+    );
+    let controller = wait_for_output(trapped).await;
+    assert_eq!(
+        controller.code,
+        SIGNAL_EXIT_BASE + SIGKILL_NUMBER as i32,
+        "the Controller reports the second signal"
     );
 }
 

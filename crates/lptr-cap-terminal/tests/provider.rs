@@ -301,6 +301,15 @@ struct RegistryState {
     full: AtomicBool,
     /// The reasons of the commands that did not start.
     refused: Mutex<Vec<String>>,
+    /// The file that the command of a case writes at its start.
+    ///
+    /// A case of the spawn order names one. The registration then
+    /// holds for one step and watches that file.
+    marker: Mutex<Option<PathBuf>>,
+    /// Whether the marker stood while the registration ran.
+    marker_at_register: AtomicBool,
+    /// Whether one registration watched the marker.
+    watched: AtomicBool,
 }
 
 impl RegistryState {
@@ -320,6 +329,49 @@ impl RegistryState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// Watch one marker file at the next registration.
+    ///
+    /// The command of the case writes that file at its start. The
+    /// registration holds for one step and reads the file.
+    fn watch_marker(&self, path: &Path) {
+        *self.marker.lock().unwrap_or_else(PoisonError::into_inner) = Some(path.to_path_buf());
+    }
+
+    /// Hold one registration and watch the marker of the case.
+    ///
+    /// The call returns after one step. It records whether the
+    /// command wrote its marker inside that step. The Service spawns
+    /// the command after the registration, so no marker may stand.
+    fn hold_for_marker(&self) {
+        let Some(path) = self
+            .marker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+        else {
+            return;
+        };
+        self.watched.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + STEP_SHORT;
+        while std::time::Instant::now() < deadline {
+            if path.exists() {
+                self.marker_at_register.store(true, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether the command ran before its entry stood.
+    fn marker_at_register(&self) -> bool {
+        self.marker_at_register.load(Ordering::SeqCst)
+    }
+
+    /// Whether one registration watched the marker of the case.
+    fn watched(&self) -> bool {
+        self.watched.load(Ordering::SeqCst)
     }
 
     /// The reason of the first command that did not start.
@@ -381,6 +433,9 @@ impl ProcessPort for FakeRegistry {
             });
         }
         let id = format!("{:08x}", self.state.len() + 1);
+        // A case of the spawn order holds the registration here. The
+        // command of this entry must not run before the call.
+        self.state.hold_for_marker();
         self.state
             .entries
             .lock()
@@ -665,6 +720,66 @@ async fn start_runs_the_command_and_reports_the_exit() {
         Some(Some(ExecEnd::Code(3))),
         "the entry leaves with the status of the command"
     );
+}
+
+/// The entry of a command stands before the spawn of that command.
+///
+/// The Service registers the entry first. A revoke and a Service stop
+/// therefore reach every process, and the table never misses a
+/// running command.
+///
+/// The case holds the registration for one step. The command writes a
+/// marker file at its start, and no marker may stand inside that
+/// step. The marker appears after the registration, so the command of
+/// the entry really ran.
+///
+/// Falsification: spawn the command before the `registry.register`
+/// call in `TerminalProvider::handle` (`src/provider.rs`). The marker
+/// then stands while the registration runs, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_entry_stands_before_the_spawn() {
+    let files = tempfile::TempDir::new().expect("the directory must exist");
+    let marker = files.path().join("started");
+    let fixture = Fixture::start();
+    fixture.registry.watch_marker(&marker);
+
+    fixture
+        .start_one_word(&format!("touch {}; sleep 30", marker.display()))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+
+    assert!(
+        fixture.registry.watched(),
+        "the registration must watch the marker"
+    );
+    assert!(
+        !fixture.registry.marker_at_register(),
+        "the command must not run before its entry stands"
+    );
+    assert!(
+        marker_within(&marker, STEP).await,
+        "the command of the entry must run"
+    );
+    let entry = fixture.registry.entry().expect("the entry must stand");
+    assert!(entry.pid.is_some(), "the entry holds the process number");
+
+    fixture.send(&ExecMsg::Stop {}).await;
+    let registry = Arc::clone(&fixture.registry);
+    fixture.finish().await;
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+    assert!(group_ended(pgid).await, "the command must end");
+}
+
+/// Wait until one file of a command stands.
+async fn marker_within(path: &Path, bound: Duration) -> bool {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    path.exists()
 }
 
 /// The registry entry carries the process while the command runs.
