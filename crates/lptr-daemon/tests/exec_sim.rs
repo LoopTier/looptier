@@ -166,14 +166,15 @@ async fn two_execs_run_on_two_streams() {
 /// bytes with the reference.
 ///
 /// The case writes the reference into a file. The command is one
-/// `cat` of that path. The Target runs the login shell of the user,
-/// and the shells differ in their escape rules. A path holds no
-/// escape, so every login shell gives the same bytes.
+/// `cat` of that path in single quotes. The Target runs the login
+/// shell of the user, and the shells differ in their escape rules.
+/// Single quotes hold the same meaning in every such shell, so each
+/// one gives the same bytes.
 ///
-/// Falsification: let the output field of `ExecMsg` drop its byte
-/// string helper (`lptr-cap-terminal/src/wire.rs`). The body then
-/// carries numbers, and the length of the message breaks the frame
-/// bound, so the case goes RED.
+/// Falsification: in the relay `spawn.rs` of the terminal capability
+/// crate, change the data of `ExecMsg::Output`. Map each 0x0d byte of
+/// `buffer[..read]` to 0x0a. The case then fails at the first carriage
+/// return, index 13, with "every byte must cross unchanged".
 #[tokio::test]
 async fn binary_bytes_unchanged() {
     let mut fixture = ExecFixture::start().await;
@@ -186,19 +187,17 @@ async fn binary_bytes_unchanged() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
     let source = dir.path().join("bytes.bin");
     std::fs::write(&source, &reference).expect("the reference file must be written");
-    let path = source.display().to_string();
     // The child of the fixture reads the file as the same user.
     assert!(
         std::fs::read(&source).is_ok_and(|bytes| bytes == reference),
         "the case must read the file back"
     );
-    // A space in the path would need a quote of the shell.
-    assert!(
-        !path.contains(char::is_whitespace),
-        "the path must hold no space: {path}"
-    );
+    // The single quotes cover a space and every other special
+    // character of the shell. An embedded single quote leaves the
+    // quotes, takes a backslash, and enters them again.
+    let quoted = format!("'{}'", source.display().to_string().replace('\'', "'\\''"));
     fixture
-        .start_command(stream_id, &format!("cat {path}"))
+        .start_command(stream_id, &format!("cat {quoted}"))
         .await;
 
     let result = fixture.read_exec(stream_id).await;
