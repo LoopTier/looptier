@@ -117,9 +117,9 @@ fn run_on_pty_in_locale(
     // descriptors into the two values of this frame and reads the
     // window size of the third. The two null pointers stand for the
     // name and the terminal settings, which this case does not need.
-    // The two mutable pointers serve both systems: one system takes
-    // the window size as a mutable pointer, and the other one takes a
-    // pointer that it never writes.
+    // The two mutable pointers serve both systems. One system takes
+    // the window size as a mutable pointer. The other one takes a
+    // pointer that the call never writes.
     let answer = unsafe {
         libc::openpty(
             &raw mut primary_fd,
