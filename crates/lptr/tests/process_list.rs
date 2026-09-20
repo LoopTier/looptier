@@ -107,7 +107,7 @@ fn run_on_pty_in_locale(
 ) -> Vec<String> {
     let mut primary_fd: libc::c_int = -1;
     let mut secondary_fd: libc::c_int = -1;
-    let size = libc::winsize {
+    let mut size = libc::winsize {
         ws_row: 40,
         ws_col: columns,
         ws_xpixel: 0,
@@ -117,13 +117,16 @@ fn run_on_pty_in_locale(
     // descriptors into the two values of this frame and reads the
     // window size of the third. The two null pointers stand for the
     // name and the terminal settings, which this case does not need.
+    // The two mutable pointers serve both systems: one system takes
+    // the window size as a mutable pointer, and the other one takes a
+    // pointer that it never writes.
     let answer = unsafe {
         libc::openpty(
             &raw mut primary_fd,
             &raw mut secondary_fd,
             std::ptr::null_mut(),
-            std::ptr::null(),
-            &raw const size,
+            std::ptr::null_mut::<libc::termios>(),
+            &raw mut size,
         )
     };
     assert_eq!(answer, 0, "the pseudo-terminal must open");
