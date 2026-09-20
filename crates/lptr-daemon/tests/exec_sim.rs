@@ -1143,6 +1143,9 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
         .expect("the revoke must end inside the bound")
         .expect("the revoke task must not panic");
     let took = started.elapsed();
+    // The product ends this group with the second signal. The case
+    // reads that end before it ends anything of its own.
+    let gone = process_gone_within(leader, Duration::from_secs(2)).await;
     end_process(leader);
 
     assert!(entry_gone, "the entry must leave inside the deadline");
@@ -1158,10 +1161,7 @@ async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {
         matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
         "the revoke must answer with its result: {reply:?}"
     );
-    assert!(
-        process_gone_within(leader, Duration::from_secs(2)).await,
-        "the second signal must end the group"
-    );
+    assert!(gone, "the second signal must end the group");
 }
 
 /// A revoke of a command that ends on the first signal holds five
