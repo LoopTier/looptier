@@ -391,6 +391,24 @@ pub enum SpawnError {
     },
 }
 
+impl SpawnError {
+    /// The reason of this refusal, for a log line.
+    ///
+    /// The text names the fault and the numbers of the descriptor
+    /// bound. It never holds the command, the working directory, or
+    /// the shell of the user.
+    pub fn reason(&self) -> String {
+        match self {
+            SpawnError::Cwd(error) => format!("the working directory: {}", error.code()),
+            SpawnError::Start { .. } => "the shell did not start".to_string(),
+            SpawnError::NoHandle { part } => format!("the child started without {part}"),
+            SpawnError::DescriptorBound { bound, limit } => {
+                format!("the open descriptor bound {bound} passes the sweep limit {limit}")
+            }
+        }
+    }
+}
+
 /// One command that is ready to start.
 ///
 /// The value holds the checked working directory and the joined text.

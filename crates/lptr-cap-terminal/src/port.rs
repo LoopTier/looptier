@@ -114,6 +114,17 @@ pub trait ProcessPort: Send + Sync {
     /// The status is nothing when no process ran.
     fn remove(&self, id: &str, end: Option<ExecEnd>);
 
+    /// Report why one command did not start.
+    ///
+    /// The Service writes the reason to its log. The reason names the
+    /// fault of the Service. It never holds the command, the working
+    /// directory, or any other text of the peer.
+    ///
+    /// A port without a log writes nothing.
+    fn refused(&self, reason: &str) {
+        let _ = reason;
+    }
+
     /// Wait until the Service asks this process to end.
     ///
     /// A revoke, the end of a Session, and the stop of the Service all

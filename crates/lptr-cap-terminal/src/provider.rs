@@ -113,7 +113,10 @@ impl TerminalProvider {
         let mut entry = EntryGuard::new(&registry, id);
         let spawned = match crate::spawn::spawn(&request) {
             Ok(spawned) => spawned,
-            Err(_) => {
+            Err(error) => {
+                // The log of the Service holds the reason of this
+                // refusal. The Controller reads the code alone.
+                registry.refused(&error.reason());
                 entry.release(None);
                 refuse(&stream, CODE_SPAWN_FAILED).await;
                 return;

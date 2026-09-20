@@ -8,7 +8,8 @@ use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
 use lptr_cap_terminal::spawn::{
-    END_BOUND, END_GRACE, END_LAST_STEP, ExecEnd, FALLBACK_SHELL, LoginShell, group_lives,
+    END_BOUND, END_GRACE, END_LAST_STEP, ExecEnd, FALLBACK_SHELL, LoginShell, SpawnError,
+    group_lives,
 };
 use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
@@ -298,6 +299,8 @@ struct RegistryState {
     wake: Notify,
     /// Whether the registry refuses every entry.
     full: AtomicBool,
+    /// The reasons of the commands that did not start.
+    refused: Mutex<Vec<String>>,
 }
 
 impl RegistryState {
@@ -317,6 +320,15 @@ impl RegistryState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
+    }
+
+    /// The reason of the first command that did not start.
+    fn refusal(&self) -> Option<String> {
+        self.refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .first()
+            .cloned()
     }
 
     /// The end of the entry that left the table.
@@ -425,6 +437,14 @@ impl ProcessPort for FakeRegistry {
             .push((id.to_string(), end));
     }
 
+    fn refused(&self, reason: &str) {
+        self.state
+            .refused
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(reason.to_string());
+    }
+
     fn wait_for_end(&self, _id: &str) -> impl Future<Output = tokio::time::Instant> + Send {
         let state = Arc::clone(&self.state);
         async move {
@@ -462,9 +482,14 @@ struct Fixture {
 impl Fixture {
     /// Start a provider that runs the standard shell.
     fn start() -> Self {
+        Self::start_with_shell(PathBuf::from(FALLBACK_SHELL))
+    }
+
+    /// Start a provider that runs one shell.
+    fn start_with_shell(shell: PathBuf) -> Self {
         let home = tempfile::TempDir::new().expect("the home must exist");
         let user = LoginShell {
-            shell: PathBuf::from(FALLBACK_SHELL),
+            shell,
             home: home.path().to_path_buf(),
             name: "tester".to_string(),
         };
@@ -1369,6 +1394,67 @@ async fn end_of_child(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     None
+}
+
+/// A command that does not start names its reason to the Service.
+///
+/// The Controller reads one code. The Service writes the reason of
+/// the refusal to its log, so the person who runs the Service reads
+/// what stopped the command. No line of that path holds the command.
+///
+/// Falsification: drop the `refused` call of
+/// `TerminalProvider::handle` (`src/provider.rs`). The Service then
+/// holds no reason and the case goes RED.
+#[tokio::test]
+async fn a_command_that_does_not_start_names_its_reason() {
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    // No shell stands at this path, so the spawn fails.
+    let fixture = Fixture::start_with_shell(dir.path().join("no-shell"));
+    fixture.start_command("echo hi").await;
+
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    fixture.finish().await;
+
+    let reason = registry.refusal().expect("the Service must hold a reason");
+    assert_eq!(
+        reason, "the shell did not start",
+        "the reason names the fault of the Service: {reason}"
+    );
+    assert!(
+        !reason.contains("echo"),
+        "no reason holds the command: {reason}"
+    );
+    assert_eq!(
+        log.messages(),
+        vec![ExecMsg::Error {
+            code: CODE_SPAWN_FAILED.to_string(),
+        }],
+        "the Controller reads the code of the refusal"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// The reason of a descriptor bound names the two numbers.
+///
+/// The bound of the open descriptors of the Service can pass the
+/// sweep limit. The log of the Service then names both numbers, so
+/// the person can raise or lower the bound.
+///
+/// Falsification: let `SpawnError::reason` answer one word for every
+/// fault (`src/spawn.rs`). The case then finds no number and goes
+/// RED.
+#[test]
+fn the_reason_of_a_descriptor_bound_names_the_two_numbers() {
+    let error = SpawnError::DescriptorBound {
+        bound: 2_000_000,
+        limit: 1_048_576,
+    };
+    let reason = error.reason();
+    assert!(
+        reason.contains("2000000") && reason.contains("1048576"),
+        "the reason names the bound and the limit: {reason}"
+    );
 }
 
 /// A lost start message ends the command on the recorded deadline.

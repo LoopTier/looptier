@@ -184,6 +184,16 @@ impl ProcessPort for RegistryPort {
         );
     }
 
+    fn refused(&self, reason: &str) {
+        // The line of a command that did not start. It holds the
+        // reason of the Service. It never holds the command.
+        tracing::warn!(
+            peer = %self.peer.short(),
+            reason = %reason,
+            "exec refused"
+        );
+    }
+
     fn wait_for_end(&self, id: &str) -> impl Future<Output = tokio::time::Instant> + Send {
         // The entry of a process that no table holds needs no wait. Its
         // end is already asked.
