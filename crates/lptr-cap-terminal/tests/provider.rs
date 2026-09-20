@@ -14,6 +14,7 @@ use lptr_cap_terminal::wire::{ExecMsg, FD_STDERR, FD_STDOUT, decode, encode};
 use lptr_cap_terminal::{CODE_SPAWN_FAILED, TerminalProvider};
 use std::collections::HashMap;
 use std::future::Future;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,6 +23,12 @@ use tokio::sync::{Notify, mpsc};
 
 /// The bound of one step of a case.
 const STEP: Duration = Duration::from_secs(15);
+
+/// The wait of a case for one step of the Target.
+///
+/// The step is the exit of a shell and the read of its process group.
+/// Both take milliseconds.
+const STEP_SHORT: Duration = Duration::from_millis(500);
 
 /// The room that a case gives the scheduler of the host.
 ///
@@ -1252,6 +1259,96 @@ async fn a_command_without_a_member_ends_at_once() {
     );
     assert_eq!(log.output(FD_STDOUT), b"done\n", "the output must arrive");
     assert!(group_ended(pgid).await, "the command must end");
+}
+
+/// A member that joins the group after the last read meets the last
+/// signal.
+///
+/// The relay reads the process group at the exit of the shell. A
+/// member can start after that read: a process of the group forks a
+/// successor and ends between the two steps. The relay therefore
+/// signals the whole group one last time before it reaps the shell.
+///
+/// The Controller of this case holds the output of the command, so the
+/// relay stays in its loop after the read of the group. The case then
+/// puts one process into that group and releases the output.
+///
+/// Falsification: drop the last `signal_group` call before the reap in
+/// `relay` (`src/provider.rs`). The joined process then keeps its own
+/// life and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_joins_after_the_last_read_meets_the_last_signal() {
+    let fixture = Fixture::start();
+    // The Controller grants no credit for the output of the command.
+    fixture.log.hold_output();
+    fixture.start_command("echo hi").await;
+    let pgid = fixture.wait_for_group().await;
+    fixture.log.wait_for_a_held_send().await;
+    // The shell wrote its line and ended. The relay read the group
+    // once and found no member.
+    tokio::time::sleep(STEP_SHORT).await;
+    let ending = fixture.registry.entry().is_some_and(|entry| entry.ending);
+
+    // The process joins the group of the command. The group ID still
+    // stands, because the relay holds the shell unreaped.
+    let mut member = std::process::Command::new("sleep")
+        .arg("30")
+        .process_group(pgid)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the process must join the group of the command");
+
+    // The output passes now. The relay leaves its loop and signals the
+    // group one last time.
+    fixture.log.release();
+    let log = Arc::clone(&fixture.log);
+    let registry = Arc::clone(&fixture.registry);
+    let _ = fixture.wait_for_exit(END_BOUND).await;
+    let end = end_of_child(&mut member, END_GRACE).await;
+    let _ = member.kill();
+    let _ = member.wait();
+    fixture.finish().await;
+
+    assert!(
+        !ending,
+        "the command takes the path of a group without a member"
+    );
+    let end = end.expect("the last signal must end the joined process");
+    assert_eq!(
+        end.signal(),
+        Some(libc::SIGKILL),
+        "the last signal of the relay ends the member: {end:?}"
+    );
+    assert_eq!(
+        log.exit(),
+        Some(ExecMsg::Exit {
+            code: Some(0),
+            signal: None,
+        }),
+        "the command carries the status of its shell"
+    );
+    assert!(group_ended(pgid).await, "the group of the command must end");
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
+/// Wait until one child of this process ends, to a bound.
+///
+/// The call returns nothing at the bound. A child that a signal ended
+/// carries that number in its status.
+async fn end_of_child(
+    child: &mut std::process::Child,
+    bound: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Some(status);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
 }
 
 /// A dropped provider leaves no process and no entry.

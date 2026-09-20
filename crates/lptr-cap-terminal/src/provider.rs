@@ -276,7 +276,8 @@ where
 ///    last step before that deadline. It reads the process group of
 ///    the operating system at a short interval.
 /// 3. Gone: the group holds no live member besides the unreaped shell,
-///    or the deadline passed. The relay then leaves its loop.
+///    or the deadline passed. The relay then leaves its loop. A read
+///    of the process table that fails counts as a live member.
 ///
 /// The end has five triggers. The Controller sends a stop message. The
 /// stream closes, or the Session of that stream goes. The Service asks
@@ -285,7 +286,9 @@ where
 /// # The duties
 ///
 /// - This relay alone signals the group. It sends SIGTERM at the
-///   trigger and SIGKILL at the last step.
+///   trigger and SIGKILL at the last step. It sends one last SIGKILL
+///   to the group before it reaps the shell, on every path. A member
+///   that starts after the last read of the group meets that signal.
 /// - This relay alone reaps the shell, and only after its last signal.
 ///   The operating system therefore holds the process group ID until
 ///   then. No signal of this crate reaches the group of another owner.
@@ -489,6 +492,11 @@ where
     for reader in readers {
         reader.abort();
     }
+    // The last act of the relay. A member can start after the last
+    // read of the group, so the group meets one more signal here. The
+    // shell is unreaped, so the operating system still holds the group
+    // ID and the signal reaches the members of this command alone.
+    let _ = signal_group(pgid, libc::SIGKILL);
     // Every signal of this command left. The shell can leave the
     // process table now, and no later call of this crate signals the
     // group.
