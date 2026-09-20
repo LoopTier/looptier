@@ -1014,6 +1014,429 @@ fn lan_grant_add_over_headscale_then_ping() {
     );
 }
 
+// -- One command of a Point over the tailnet -------------------------------
+
+/// The command that writes to both descriptors and ends with three.
+const TWO_STREAM_COMMAND: &str = "echo one; echo first 1>&2; echo two; echo second 1>&2; exit 3";
+
+/// The record of one key refresh in the log of a Service.
+const KEY_UPDATE_LINE: &str = "key update sent";
+
+/// The log level of the Target of one linked tailnet.
+#[derive(Clone, Copy)]
+enum ServiceLog {
+    /// Both Services keep the default level.
+    Default,
+    /// The Target writes its debug records.
+    TargetDebug,
+}
+
+/// Start an overlay-only Service that writes its debug records.
+fn debug_overlay_service(data_dir: &std::path::Path) -> ServiceProcess {
+    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+    ServiceProcess::builder(data_dir)
+        .env("RUST_LOG", "debug")
+        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start()
+}
+
+/// Two Services on one tailnet, with the grant of the Target.
+///
+/// Both Services reach each other over the tailnet alone. An invalid
+/// D-Bus address silences the local discovery of each one.
+///
+/// The fixture drives the real offer of the Target. The Controller then
+/// holds the control marker, and the Target holds the grant. The same
+/// ceremony records the route of the Target at the Controller.
+///
+/// The field order ends both Services before the headscale server.
+struct LinkedTailnet {
+    /// The Service of the Point that runs the command.
+    target_service: ServiceProcess,
+    /// The Service of the Point that runs the command line.
+    _controller_service: ServiceProcess,
+    /// The headscale server of the tailnet.
+    _fixture: HeadscaleFixture,
+    /// The data directory of the Target.
+    _target_dir: tempfile::TempDir,
+    /// The data directory of the Controller.
+    controller_dir: tempfile::TempDir,
+    /// The short identifier of the Target.
+    target_short: String,
+    /// The tailnet address of the Target.
+    target_address: String,
+    /// The profile identifier of the Controller.
+    controller_profile: String,
+}
+
+impl LinkedTailnet {
+    /// Start both Services and drive the offer of the Target.
+    fn start(log: ServiceLog) -> Self {
+        let hs_bin = common::headscale_bin();
+        let fixture = HeadscaleFixture::start(&hs_bin);
+        let controller_key = fixture.create_user_and_key(&hs_bin, "user-a");
+        let target_key = fixture.create_user_and_key(&hs_bin, "user-b");
+        let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
+        let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+
+        let controller_service = overlay_only_service(controller_dir.path());
+        let target_service = match log {
+            ServiceLog::Default => overlay_only_service(target_dir.path()),
+            ServiceLog::TargetDebug => debug_overlay_service(target_dir.path()),
+        };
+        join_one(
+            controller_dir.path(),
+            "ts-a",
+            "node-a",
+            &fixture.url,
+            &controller_key,
+        );
+        join_one(
+            target_dir.path(),
+            "ts-b",
+            "node-b",
+            &fixture.url,
+            &target_key,
+        );
+
+        let controller_address =
+            tailnet_address(&wait_for_joined(controller_dir.path(), "ts-a", 60));
+        let target_address = tailnet_address(&wait_for_joined(target_dir.path(), "ts-b", 60));
+        assert!(
+            wait_for_overlay_peer(target_dir.path(), "ts-b", &controller_address),
+            "the Controller must reach the peer list of the Target"
+        );
+        assert!(
+            wait_for_overlay_peer(controller_dir.path(), "ts-a", &target_address),
+            "the Target must reach the peer list of the Controller"
+        );
+
+        let controller_id = self_device_id(controller_dir.path());
+        let target_id = self_device_id(target_dir.path());
+
+        // The Target offers control of itself over the tailnet. The
+        // person at the Controller picks the card of the Target.
+        let run = drive_grant_add_network(
+            target_dir.path(),
+            controller_dir.path(),
+            &controller_address,
+            "ts-b",
+            Pick::True,
+        );
+        assert!(
+            run.request.success(),
+            "the offer must complete: {} {}",
+            run.request.stdout_text(),
+            run.request.stderr_text()
+        );
+        let grant = record_of(target_dir.path(), &controller_id)
+            .expect("the Target must hold a record of the Controller");
+        assert!(
+            !grant["control_grant"].is_null(),
+            "the Target must hold the grant of the Controller: {grant}"
+        );
+        let link = record_of(controller_dir.path(), &target_id)
+            .expect("the Controller must hold a record of the Target");
+        assert!(
+            !link["control_link"].is_null(),
+            "the Controller must control the Target: {link}"
+        );
+
+        // The ceremony gave the Controller the route of the Target.
+        let controller_profile = profile_id_of(controller_dir.path(), "tailscale");
+        let recorded = address_hint(controller_dir.path(), &target_id, &controller_profile)
+            .unwrap_or_else(|| panic!("the ceremony must record the route of the Target"));
+        assert_eq!(
+            recorded,
+            (target_address.clone(), lptr_transport::DEFAULT_PORT),
+            "the Controller must record the address of the Target"
+        );
+
+        let target_short = lptr_identity::DeviceId::parse(&target_id)
+            .expect("the Device ID of the Target must parse")
+            .short();
+
+        Self {
+            target_service,
+            _controller_service: controller_service,
+            _fixture: fixture,
+            _target_dir: target_dir,
+            controller_dir,
+            target_short,
+            target_address,
+            controller_profile,
+        }
+    }
+
+    /// The data directory of the Controller.
+    fn controller_dir(&self) -> &std::path::Path {
+        self.controller_dir.path()
+    }
+
+    /// Count the key refresh records in the log of the Target.
+    fn key_updates(&self) -> usize {
+        self.target_service
+            .captured_stdout()
+            .into_iter()
+            .chain(self.target_service.captured_stderr())
+            .filter(|line| line.contains(KEY_UPDATE_LINE))
+            .count()
+    }
+
+    /// Assert that the overlay carries the Session of the Target.
+    ///
+    /// The path list marks the active path with a star. The invalid
+    /// D-Bus address silences Avahi, not Bonjour. On Linux the overlay
+    /// is the only path. On macOS the Local candidate can win, so the
+    /// case asserts the overlay row alone there.
+    fn assert_overlay_path(&self) {
+        let listed = lptr_cmd(self.controller_dir())
+            .env("LC_ALL", "C")
+            .args(["point", "paths", self.target_short.as_str()])
+            .timeout(OVERLAY_COMMAND_BOUND)
+            .output()
+            .expect("the path list must run");
+        let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let row = text
+            .lines()
+            .find(|line| line.contains(&self.controller_profile))
+            .unwrap_or_else(|| panic!("the path list must hold the overlay row: {text}"));
+        #[cfg(target_os = "linux")]
+        assert!(
+            row.starts_with('*'),
+            "the overlay row must be the active path: [{row}]"
+        );
+        assert!(
+            row.contains(&self.target_address),
+            "the overlay row must name the address of the Target: [{row}]"
+        );
+    }
+}
+
+/// One command over the tailnet keeps both streams and its code.
+///
+/// The command writes to both descriptors in turn. It then ends with
+/// the code three. Each stream keeps its own order at the command
+/// line. The path list names the overlay row as the active path, so
+/// the tailnet carried the command.
+///
+/// Falsification: write every block on the standard output in
+/// `write_output` (`lptr/src/commands/terminal.rs`). The error output
+/// of the case then holds no line of the command and it goes RED.
+#[test]
+fn lan_exec_over_headscale() {
+    let linked = LinkedTailnet::start(ServiceLog::Default);
+
+    let exec = lptr_cmd(linked.controller_dir())
+        .env("LC_ALL", "C")
+        .args([
+            "terminal",
+            "exec",
+            linked.target_short.as_str(),
+            "--",
+            TWO_STREAM_COMMAND,
+        ])
+        .timeout(OVERLAY_COMMAND_BOUND)
+        .output()
+        .expect("the command must run");
+    let stdout = String::from_utf8_lossy(&exec.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&exec.stderr).into_owned();
+
+    assert_eq!(
+        stdout, "one\ntwo\n",
+        "the output keeps its order: [{stdout}] [{stderr}]"
+    );
+    assert!(
+        stderr.contains("first\nsecond\n"),
+        "the error output keeps its order: [{stderr}]"
+    );
+    assert_eq!(
+        exec.status.code(),
+        Some(3),
+        "the command line exits with the code: [{stdout}] [{stderr}]"
+    );
+    linked.assert_overlay_path();
+}
+
+/// The counted bytes of the large command.
+const LARGE_STDOUT_BYTES: u64 = 1_073_741_824;
+
+/// The bytes that the large command writes before the counted phase.
+///
+/// A Session refreshes its keys after one gibibyte of frames. This
+/// phase spends that budget but 64 mebibytes of it. The counted phase
+/// therefore crosses the refresh near its start. The case needs no
+/// hook, and the Services keep the trigger of the product.
+const CHARGE_STDERR_BYTES: u64 = LARGE_STDOUT_BYTES - 64 * 1024 * 1024;
+
+/// The bound of the large command.
+///
+/// The command moves two gibibytes over the tailnet of one host.
+const LARGE_COMMAND_BOUND: std::time::Duration = std::time::Duration::from_secs(1800);
+
+/// The bound on the last read of one counted stream.
+const COUNTER_JOIN_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The bytes of one stream that the counter keeps.
+///
+/// The command writes zero bytes alone. A line of the command line
+/// carries text, so the counter keeps it. The bound holds the memory
+/// of the case low.
+const KEPT_BYTES: usize = 4096;
+
+/// Count the bytes of one stream and keep the bytes that are not zero.
+///
+/// The thread reads the stream to its end. It answers with the count
+/// and the kept bytes. It never holds the whole stream.
+fn count_zero_stream(
+    mut stream: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<(u64, Vec<u8>)> {
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 256 * 1024];
+        let zeros = vec![0u8; buffer.len()];
+        let mut total = 0u64;
+        let mut kept: Vec<u8> = Vec::new();
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => count,
+            };
+            total += read as u64;
+            // The comparison of two slices reads the block at once.
+            if buffer[..read] != zeros[..read] {
+                for byte in &buffer[..read] {
+                    if *byte != 0 && kept.len() < KEPT_BYTES {
+                        kept.push(*byte);
+                    }
+                }
+            }
+        }
+        (total, kept)
+    })
+}
+
+/// Join one counter thread inside a bound.
+fn join_counter(handle: std::thread::JoinHandle<(u64, Vec<u8>)>, label: &str) -> (u64, Vec<u8>) {
+    let deadline = std::time::Instant::now() + COUNTER_JOIN_BOUND;
+    while !handle.is_finished() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the counter of the {label} must reach the end of the stream"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    handle
+        .join()
+        .unwrap_or_else(|_| panic!("the counter of the {label} must not panic"))
+}
+
+/// Wait for one command line inside a bound.
+///
+/// The call ends a command line that passes the bound. No case
+/// therefore waits without an end.
+fn wait_bounded(
+    child: &mut std::process::Child,
+    bound: std::time::Duration,
+) -> std::process::ExitStatus {
+    let deadline = std::time::Instant::now() + bound;
+    while std::time::Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(status)) => return status,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(error) => panic!("the command line must answer: {error}"),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    panic!("the command line must end inside {bound:?}");
+}
+
+/// One gibibyte crosses a key refresh with its exact count.
+///
+/// The command writes two phases. The charge phase spends the volume
+/// budget of the Session but 64 mebibytes. The counted phase then
+/// writes one gibibyte, and the Session refreshes its keys near the
+/// start of that phase.
+///
+/// The case counts both streams as they arrive. It holds no phase in
+/// memory. The command line writes no line of its own, so no deadline
+/// ended the stream.
+///
+/// Falsification: drop one block of `relay`
+/// (`lptr-cap-terminal/src/provider.rs`) after the first megabyte. The
+/// count of the counted phase then falls short and the case goes RED.
+#[test]
+fn lan_one_gib_across_key_update_exact_count() {
+    let linked = LinkedTailnet::start(ServiceLog::TargetDebug);
+    assert_eq!(
+        linked.key_updates(),
+        0,
+        "the Session must carry no refresh before the command"
+    );
+
+    let command = format!(
+        "head -c {CHARGE_STDERR_BYTES} /dev/zero 1>&2; head -c {LARGE_STDOUT_BYTES} /dev/zero; \
+         exit 7"
+    );
+    let started = std::time::Instant::now();
+    let mut child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", linked.controller_dir())
+        .env("LC_ALL", "C")
+        .args([
+            "terminal",
+            "exec",
+            linked.target_short.as_str(),
+            "--",
+            command.as_str(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command line must start");
+    let stdout = count_zero_stream(child.stdout.take().expect("the output must be piped"));
+    let stderr = count_zero_stream(child.stderr.take().expect("the error output must be piped"));
+    let status = wait_bounded(&mut child, LARGE_COMMAND_BOUND);
+    let elapsed = started.elapsed();
+    let (out_bytes, out_kept) = join_counter(stdout, "output");
+    let (err_bytes, err_kept) = join_counter(stderr, "error output");
+
+    assert_eq!(
+        out_bytes, LARGE_STDOUT_BYTES,
+        "every byte of the counted phase must arrive in {elapsed:?}"
+    );
+    assert!(
+        out_kept.is_empty(),
+        "the output must carry the bytes of the command alone"
+    );
+    assert_eq!(
+        err_bytes, CHARGE_STDERR_BYTES,
+        "every byte of the charge phase must arrive in {elapsed:?}"
+    );
+    assert!(
+        err_kept.is_empty(),
+        "the command line must write no line of its own: {}",
+        String::from_utf8_lossy(&err_kept)
+    );
+    assert_eq!(
+        status.code(),
+        Some(7),
+        "the command line exits with the code of the command"
+    );
+
+    // The record of the refresh can lag the end of the command line.
+    assert!(
+        linked
+            .target_service
+            .wait_for_log_line(KEY_UPDATE_LINE, std::time::Duration::from_secs(10))
+            .is_some(),
+        "the Session must refresh its keys inside the run"
+    );
+    assert!(
+        linked.key_updates() >= 1,
+        "the Session must refresh its keys inside the run"
+    );
+}
+
 /// The name prefix of the two log threads of one embedded node.
 const LOG_THREAD_PREFIX: &str = "tsnet-log";
 
