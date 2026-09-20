@@ -26,6 +26,9 @@ const COLUMN_GAP: usize = 2;
 /// The last character of a command text that the table cut.
 const CUT_MARK: char = '…';
 
+/// The width of the cut mark in columns.
+const CUT_MARK_WIDTH: usize = 1;
+
 /// The number of columns before the COMMAND column.
 const FIXED_COLUMNS: usize = 5;
 
@@ -235,18 +238,24 @@ fn width_of(text: &str) -> usize {
 /// Cut one text to a number of characters.
 ///
 /// A text inside the room stays. A longer text ends with the cut mark,
-/// so the user sees that the row holds more. A room of zero gives the
-/// empty text.
+/// so the user sees that the row holds more.
+///
+/// The mark takes one character. A room under two characters holds no
+/// character of the text, and the answer is then the empty text. The
+/// row ends at the state, because the mark alone says nothing about
+/// the command.
 fn cut_to(text: &str, room: usize) -> String {
     if width_of(text) <= room {
         return text.to_string();
     }
-    if room == 0 {
+    let Some(left) = room.checked_sub(CUT_MARK_WIDTH) else {
+        return String::new();
+    };
+    let cut: String = text.chars().take(left).collect();
+    if cut.is_empty() {
         return String::new();
     }
-    let mut cut: String = text.chars().take(room - 1).collect();
-    cut.push(CUT_MARK);
-    cut
+    format!("{cut}{CUT_MARK}")
 }
 
 /// The width of the output in columns, when a cut applies.
@@ -344,9 +353,37 @@ mod tests {
         assert_eq!(cut_to("sleep 600", 20), "sleep 600");
         assert_eq!(cut_to("sleep 600", 9), "sleep 600");
         assert_eq!(cut_to("sleep 600", 5), "slee…");
-        assert_eq!(cut_to("sleep 600", 0), "");
+        assert_eq!(cut_to("sleep 600", 2), "s…");
         // The cut counts characters, not bytes.
         assert_eq!(cut_to("échoué long", 4), "éch…");
+    }
+
+    /// A room under two columns holds no command text.
+    ///
+    /// The mark alone says nothing about the command. The row of such
+    /// a table therefore ends at the state.
+    ///
+    /// Falsification: answer the mark for a room of one column in
+    /// `cut_to`. The first assertion then goes RED.
+    #[test]
+    fn a_narrow_room_holds_no_command() {
+        assert_eq!(cut_to("sleep 600", 1), "");
+        assert_eq!(cut_to("sleep 600", 0), "");
+
+        let cat = catalog("en");
+        let state = cat.process_state_word("running");
+        // The five columns before the command leave one column here.
+        let lines = table_of(&cat, "sleep 600", Some(66));
+        assert!(
+            lines[1].ends_with(&state),
+            "a row without room ends at the state: {}",
+            lines[1]
+        );
+        assert!(
+            !lines[1].contains(CUT_MARK),
+            "the row holds no mark of a cut: {}",
+            lines[1]
+        );
     }
 
     /// The command column of a row holds the visible text.

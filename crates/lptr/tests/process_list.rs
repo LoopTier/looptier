@@ -891,6 +891,14 @@ async fn lan_command_cut_on_terminal_full_on_pipe() {
         tight_row.ends_with("running"),
         "a row without room holds no command text: {tight_row}"
     );
+    // One column is room for the cut mark alone. The mark says
+    // nothing about the command, so the row ends at the state too.
+    let one_column = run_on_pty(fixture.target.dir(), 0, Some("66"), &["process", "list"]);
+    assert_eq!(
+        one_column[1], *tight_row,
+        "a row with one column holds no command text: {}",
+        one_column[1]
+    );
     assert!(
         tight_row.chars().count() < narrow_row.chars().count(),
         "a tighter terminal cuts more"
