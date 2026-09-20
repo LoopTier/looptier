@@ -6,9 +6,11 @@
 //! the line. Every table and every field of `lptr` therefore prints
 //! the visible form of such a text.
 //!
-//! The visible form is for reading. It is no round trip: a text that
-//! already holds a backslash keeps that backslash. The `--json` form
-//! of each command carries the exact text of the Point.
+//! The visible form is for reading. Every escape starts with a
+//! backslash, so a backslash of the text itself takes two characters.
+//! A reader therefore tells one escape from the same characters typed
+//! by hand. The `--json` form of each command carries the exact text
+//! of the Point.
 
 /// Return the visible form of a text on one line.
 ///
@@ -33,6 +35,10 @@ pub fn visible(text: &str) -> String {
 /// `line_break` is the form of the line break character. The tab, the
 /// carriage return, and the line break take a named form. Every other
 /// character of [`is_hidden`] takes the form of [`escape_of`].
+///
+/// A backslash of the text takes two backslashes. The backslash is
+/// the first character of every escape. Without this form the escape
+/// character and the four characters `\x1b` would read the same.
 fn render(text: &str, line_break: &str) -> String {
     let mut form = String::with_capacity(text.len());
     for character in text.chars() {
@@ -40,6 +46,7 @@ fn render(text: &str, line_break: &str) -> String {
             '\n' => form.push_str(line_break),
             '\t' => form.push_str("\\t"),
             '\r' => form.push_str("\\r"),
+            '\\' => form.push_str("\\\\"),
             other if is_hidden(other) => form.push_str(&escape_of(other)),
             other => form.push(other),
         }
@@ -172,9 +179,31 @@ mod tests {
     /// `is_hidden`. The assertion on the Chinese text then goes RED.
     #[test]
     fn a_plain_text_stays() {
-        assert_eq!(visible("echo \"hi\" # a\\b"), "echo \"hi\" # a\\b");
+        assert_eq!(visible("echo \"hi\" # end"), "echo \"hi\" # end");
         assert_eq!(visible_one_line("sleep 600"), "sleep 600");
         assert_eq!(visible("echo 中文"), "echo 中文");
         assert_eq!(visible("echo é"), "echo é");
+    }
+
+    /// An escape never reads the same as the text of a command.
+    ///
+    /// The first command carries the escape character of a terminal.
+    /// The second one carries the four characters of that escape. The
+    /// two forms differ, so the owner knows which command ran.
+    ///
+    /// A backslash of the text stands as two backslashes. A path of
+    /// the other system therefore keeps every part of its name.
+    ///
+    /// Falsification: drop the backslash arm of `render`. The
+    /// assertion on the two forms then goes RED.
+    #[test]
+    fn an_escape_never_reads_as_the_text_of_a_command() {
+        let control = visible("ls\u{1b}[31m");
+        let typed = visible("ls\\x1b[31m");
+        assert_eq!(control, "ls\\x1b[31m");
+        assert_eq!(typed, "ls\\\\x1b[31m");
+        assert_ne!(control, typed, "the two commands read apart");
+        assert_eq!(visible("dir C:\\dir"), "dir C:\\\\dir");
+        assert_eq!(visible_one_line("echo a\\b"), "echo a\\\\b");
     }
 }

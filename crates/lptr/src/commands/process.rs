@@ -491,15 +491,18 @@ mod tests {
     /// terminal. It also carries a tab and a character that reorders
     /// the line. The row holds none of them, and it stays one line.
     ///
+    /// A backslash of the command stands as two backslashes. The width
+    /// of the row counts that form, so the row fits the terminal.
+    ///
     /// Falsification: pass `process.command` to the row in
     /// `process_table`. The first assertion then goes RED.
     #[test]
     fn the_row_holds_the_visible_command() {
         let cat = catalog("en");
-        let lines = table_of(&cat, "ls\u{1b}[31m\ta\u{202e}b\nc", None);
+        let lines = table_of(&cat, "ls\u{1b}[31m\ta\u{202e}b\\c\nd", None);
         assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
         assert!(
-            lines[1].ends_with("ls\\x1b[31m\\ta\\u{202e}b c"),
+            lines[1].ends_with("ls\\x1b[31m\\ta\\u{202e}b\\\\c d"),
             "the row holds the visible command: {}",
             lines[1]
         );
@@ -508,6 +511,22 @@ mod tests {
         assert!(
             !lines[1].contains('\u{202e}'),
             "no override reaches the row"
+        );
+
+        // The escaped form is longer than the text of the Controller.
+        // The width of the row counts the form that the row prints.
+        let narrow = table_of(&cat, "ls\u{1b}[31m\ta\u{202e}b\\c\nd", Some(80));
+        for line in &narrow {
+            assert!(
+                width_of(line) <= 80,
+                "the line fits eighty columns: {line} ({} columns)",
+                width_of(line)
+            );
+        }
+        assert!(
+            narrow[1].contains(CUT_MARK),
+            "the escaped form is over the room, so the row is cut: {}",
+            narrow[1]
         );
     }
 
