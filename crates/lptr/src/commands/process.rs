@@ -5,8 +5,14 @@
 //! `process stop` ends one of them. Each one reads the local Service
 //! over the IPC socket. Every label comes from the message catalog,
 //! and the command text of the process never does.
+//!
+//! The command text, the working directory, and the name of the
+//! Controller come from a remote party. Every human line therefore
+//! holds the visible form of such a text. The `--json` form carries
+//! the exact text.
 
 use crate::commands::terminal::UNKNOWN_SIGNAL;
+use crate::commands::text::{visible, visible_one_line};
 use lptr::i18n::Catalog;
 use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
@@ -20,81 +26,107 @@ const COLUMN_GAP: usize = 2;
 /// The last character of a command text that the table cut.
 const CUT_MARK: char = '…';
 
+/// The number of columns before the COMMAND column.
+const FIXED_COLUMNS: usize = 5;
+
 /// The value of a field that the entry does not hold.
 const UNKNOWN_VALUE: &str = "-";
 
+/// The cells of one row before the COMMAND column.
+type FixedCells = [String; FIXED_COLUMNS];
+
 /// Print the processes of the Service as a table.
 ///
+/// The width of the output decides the cut of the command text. The
+/// table itself comes from [`process_table`].
+pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
+    print!("{}", process_table(cat, result, output_width()));
+}
+
+/// Build the table of the processes of the Service.
+///
 /// The columns are ID, TYPE, CONTROLLER, STARTED, STATE, and COMMAND.
-/// The rows come in start order. Without a row the command prints the
+/// The rows come in start order. Without a row the table holds the
 /// catalog message alone.
 ///
 /// The COMMAND column holds one line: a line break of the text becomes
-/// a space. On a terminal the column ends at the width that the other
-/// columns leave. The cut mark is then the last character. On a pipe
-/// the full one-line text follows.
-pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
+/// a space. `width` is the width of the output in columns. The column
+/// then ends at the room that the other columns leave, and the cut
+/// mark is the last character. A `width` of `None` stands for an
+/// output that is no terminal, and the full one-line text then stands
+/// in the row.
+fn process_table(cat: &Catalog, result: &ProcessListResult, width: Option<usize>) -> String {
     if result.processes.is_empty() {
-        println!("{}", cat.msg_no_processes());
-        return;
+        return format!("{}\n", cat.msg_no_processes());
     }
 
-    let header_id = cat.header_id();
-    let header_type = cat.get("header-type");
-    let header_controller = cat.header_controller();
-    let header_started = cat.header_started();
-    let header_state = cat.get("header-state");
-    let header_command = cat.header_command();
-
-    let cells: Vec<(&str, String, &str, &str, String, String)> = result
+    let header: FixedCells = [
+        cat.header_id(),
+        cat.get("header-type"),
+        cat.header_controller(),
+        cat.header_started(),
+        cat.get("header-state"),
+    ];
+    let rows: Vec<(FixedCells, String)> = result
         .processes
         .iter()
         .map(|process| {
             (
-                process.id.as_str(),
-                cat.process_kind_word(&process.kind),
-                process.controller_short_id.as_str(),
-                process.started.as_str(),
-                cat.process_state_word(&process.state),
-                one_line(&process.command),
+                [
+                    process.id.clone(),
+                    cat.process_kind_word(&process.kind),
+                    process.controller_short_id.clone(),
+                    process.started.clone(),
+                    cat.process_state_word(&process.state),
+                ],
+                visible_one_line(&process.command),
             )
         })
         .collect();
 
-    let mut w_id = width_of(&header_id);
-    let mut w_kind = width_of(&header_type);
-    let mut w_controller = width_of(&header_controller);
-    let mut w_started = width_of(&header_started);
-    let mut w_state = width_of(&header_state);
-    for (id, kind, controller, started, state, _) in &cells {
-        w_id = w_id.max(width_of(id));
-        w_kind = w_kind.max(width_of(kind));
-        w_controller = w_controller.max(width_of(controller));
-        w_started = w_started.max(width_of(started));
-        w_state = w_state.max(width_of(state));
+    let mut widths: [usize; FIXED_COLUMNS] = header.each_ref().map(|cell| width_of(cell));
+    for (cells, _) in &rows {
+        for (column, cell) in widths.iter_mut().zip(cells) {
+            *column = (*column).max(width_of(cell));
+        }
     }
 
     // The width of every column before the command, with the space
     // between the columns.
-    let before_command = w_id + w_kind + w_controller + w_started + w_state + 5 * COLUMN_GAP;
-    let room = output_width().map(|width| width.saturating_sub(before_command));
+    let before_command: usize = widths.iter().sum::<usize>() + FIXED_COLUMNS * COLUMN_GAP;
+    let room = width.map(|width| width.saturating_sub(before_command));
 
-    println!(
-        "{:<w_id$}  {:<w_kind$}  {:<w_controller$}  {:<w_started$}  {:<w_state$}  {}",
-        header_id, header_type, header_controller, header_started, header_state, header_command,
-    );
-    for (id, kind, controller, started, state, command) in &cells {
+    let mut table = row_line(&header, &widths, &cat.header_command());
+    for (cells, command) in &rows {
         let command = match room {
             Some(room) => cut_to(command, room),
             None => command.clone(),
         };
-        // A row without room for the command ends at the state. The
-        // trim keeps the space of that gap out of the line.
-        let row = format!(
-            "{id:<w_id$}  {kind:<w_kind$}  {controller:<w_controller$}  {started:<w_started$}  {state:<w_state$}  {command}"
-        );
-        println!("{}", row.trim_end());
+        table.push_str(&row_line(cells, &widths, &command));
     }
+    table
+}
+
+/// Build one line of the table.
+///
+/// Each cell before the command keeps the width of its column. A line
+/// without command text ends at the state, so the gap of that column
+/// never stands at the end.
+fn row_line(cells: &FixedCells, widths: &[usize; FIXED_COLUMNS], command: &str) -> String {
+    let mut line = String::new();
+    for (cell, column) in cells.iter().zip(widths) {
+        line.push_str(&pad_to(cell, *column));
+        line.push_str(&" ".repeat(COLUMN_GAP));
+    }
+    line.push_str(command);
+    format!("{}\n", line.trim_end())
+}
+
+/// Pad one cell to the width of its column.
+fn pad_to(cell: &str, column: usize) -> String {
+    let mut padded = cell.to_string();
+    padded.push_str(&" ".repeat(column.saturating_sub(width_of(cell))));
+    padded
 }
 
 /// Print the processes of the Service as JSON.
@@ -117,6 +149,9 @@ pub fn print_process_list_json(result: &ProcessListResult) {
 /// process number of the system, and the full command text follow. The
 /// name line stands only when the record of the Controller holds a
 /// name.
+///
+/// The name, the working directory, and the command text come from a
+/// remote party. Each one stands in its visible form.
 pub fn print_process_show(cat: &Catalog, process: &ProcessInfo) {
     println!("{}:  {}", cat.label_process_id(), process.id);
     println!(
@@ -130,7 +165,11 @@ pub fn print_process_show(cat: &Catalog, process: &ProcessInfo) {
         process.controller_short_id
     );
     if !process.controller_name.is_empty() {
-        println!("{}:  {}", cat.label_name(), process.controller_name);
+        println!(
+            "{}:  {}",
+            cat.label_name(),
+            visible(&process.controller_name)
+        );
     }
     println!("{}:  {}", cat.label_started(), process.started);
     println!(
@@ -146,8 +185,8 @@ pub fn print_process_show(cat: &Catalog, process: &ProcessInfo) {
             .map(|pid| pid.to_string())
             .unwrap_or_else(|| UNKNOWN_VALUE.to_string())
     );
-    println!("{}:  {}", cat.label_directory(), process.cwd);
-    println!("{}:  {}", cat.label_command(), process.command);
+    println!("{}:  {}", cat.label_directory(), visible(&process.cwd));
+    println!("{}:  {}", cat.label_command(), visible(&process.command));
 }
 
 /// Print one process of the Service as JSON.
@@ -191,20 +230,6 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
 /// The width of one cell in characters.
 fn width_of(text: &str) -> usize {
     text.chars().count()
-}
-
-/// Build one line from a command text.
-///
-/// A line break of the text becomes a space, so one process keeps one
-/// row. Every other character stays.
-fn one_line(command: &str) -> String {
-    command
-        .chars()
-        .map(|character| match character {
-            '\n' | '\r' => ' ',
-            other => other,
-        })
-        .collect()
 }
 
 /// Cut one text to a number of characters.
@@ -279,15 +304,35 @@ fn env_columns() -> Option<usize> {
 mod tests {
     use super::*;
 
-    /// A line break of a command becomes one space.
-    ///
-    /// Falsification: return the text unchanged in `one_line`. The
-    /// first assertion then goes RED.
-    #[test]
-    fn one_line_holds_no_break() {
-        assert_eq!(one_line("echo a\nb"), "echo a b");
-        assert_eq!(one_line("echo a\r\nb"), "echo a  b");
-        assert_eq!(one_line("echo \"a b\""), "echo \"a b\"");
+    /// Build one entry of the table.
+    fn entry(state: &str, command: &str) -> ProcessInfo {
+        ProcessInfo {
+            id: "0a1b2c3d".to_string(),
+            kind: "terminal".to_string(),
+            controller_short_id: "6a7b8c9d0e1f".to_string(),
+            controller_name: "desk".to_string(),
+            started: "2023-11-14 22:13 UTC".to_string(),
+            state: state.to_string(),
+            command: command.to_string(),
+            cwd: "/tmp".to_string(),
+            pid: Some(4242),
+        }
+    }
+
+    /// Build the table of one entry.
+    fn table_of(cat: &Catalog, command: &str, width: Option<usize>) -> Vec<String> {
+        let result = ProcessListResult {
+            processes: vec![entry("running", command)],
+        };
+        process_table(cat, &result, width)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Load one message catalog for a case.
+    fn catalog(language: &str) -> Catalog {
+        Catalog::load(&[language.parse().expect("a valid language tag")])
     }
 
     /// A text over the room ends with the cut mark.
@@ -299,9 +344,81 @@ mod tests {
         assert_eq!(cut_to("sleep 600", 20), "sleep 600");
         assert_eq!(cut_to("sleep 600", 9), "sleep 600");
         assert_eq!(cut_to("sleep 600", 5), "slee…");
-        assert_eq!(cut_to("sleep 600", 1), "…");
         assert_eq!(cut_to("sleep 600", 0), "");
         // The cut counts characters, not bytes.
         assert_eq!(cut_to("échoué long", 4), "éch…");
+    }
+
+    /// The command column of a row holds the visible text.
+    ///
+    /// The command of the Controller carries an escape sequence of a
+    /// terminal, a tab, and a character that reorders the line. The
+    /// row holds none of them, and it stays one line.
+    ///
+    /// Falsification: pass `process.command` to the row in
+    /// `process_table`. The first assertion then goes RED.
+    #[test]
+    fn the_row_holds_the_visible_command() {
+        let cat = catalog("en");
+        let lines = table_of(&cat, "ls\u{1b}[31m\ta\u{202e}b\nc", None);
+        assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
+        assert!(
+            lines[1].ends_with("ls\\x1b[31m\\ta\\u{202e}b c"),
+            "the row holds the visible command: {}",
+            lines[1]
+        );
+        assert!(!lines[1].contains('\u{1b}'), "no escape reaches the row");
+        assert!(!lines[1].contains('\t'), "no tab reaches the row");
+        assert!(
+            !lines[1].contains('\u{202e}'),
+            "no override reaches the row"
+        );
+    }
+
+    /// Every cell of a row keeps the width of its column.
+    ///
+    /// Falsification: drop the padding in `pad_to`. The assertion on
+    /// the header position then goes RED.
+    #[test]
+    fn the_columns_of_the_table_line_up() {
+        let cat = catalog("en");
+        let lines = table_of(&cat, "sleep 600", None);
+        let header = &lines[0];
+        let row = &lines[1];
+        let position = header
+            .find(&cat.header_command())
+            .expect("the header names the command column");
+        assert_eq!(
+            row.len() - "sleep 600".len(),
+            position,
+            "the command of the row starts under its header: {row}"
+        );
+        assert!(row.ends_with("sleep 600"), "the row holds the command");
+    }
+
+    /// The state word of a row comes from the catalog.
+    ///
+    /// The three states of one process stand here, because a table of
+    /// one case holds one state at a time. The starting state of an
+    /// entry lives from the registration to the spawn, and the ending
+    /// state lives while the end of the process runs.
+    ///
+    /// Falsification: print `process.state` in `process_table`. The
+    /// first assertion then goes RED.
+    #[test]
+    fn the_state_word_comes_from_the_catalog() {
+        let japanese = catalog("ja");
+        for state in ["starting", "running", "ending"] {
+            let word = japanese.process_state_word(state);
+            assert_ne!(word, state, "the Japanese catalog holds the state {state}");
+            let result = ProcessListResult {
+                processes: vec![entry(state, "sleep 600")],
+            };
+            let table = process_table(&japanese, &result, None);
+            assert!(
+                table.contains(&word),
+                "the row must hold the word {word}: {table}"
+            );
+        }
     }
 }

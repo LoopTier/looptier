@@ -916,6 +916,78 @@ async fn lan_command_cut_on_terminal_full_on_pipe() {
     fixture.end_commands(vec![running]).await;
 }
 
+/// No character of a command drives the terminal of the owner.
+///
+/// The Controller chooses the command text. This text carries an
+/// escape sequence of a terminal, a tab, a bell, a character of the
+/// second control block, a line break, and a right-to-left override.
+/// The row of the table and the field of the show hold the visible
+/// form of each one. The JSON form carries the exact text.
+///
+/// Falsification: pass `process.command` to the row in
+/// `process_table` (`lptr/src/commands/process.rs`). The assertion on
+/// the escape character then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_control_text_never_reaches_the_terminal() {
+    let fixture = Fixture::start(1).await;
+    let cat = catalog("en");
+    let command = control_command();
+
+    let running = fixture.start_exec(0, &["--", &command]);
+    fixture.wait_entries(1).await;
+
+    // The table on a terminal holds the visible form of the command.
+    let lines = run_on_pty(fixture.target.dir(), 200, None, &["process", "list"]);
+    assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
+    let row = &lines[1];
+    assert!(
+        row.ends_with(VISIBLE_ROW_COMMAND),
+        "the row holds the visible command: {row}"
+    );
+    for character in CONTROL_CHARACTERS {
+        assert!(
+            !row.contains(character),
+            "no {character:?} reaches the terminal: {row}"
+        );
+    }
+
+    // The show holds the visible form with the escape of the break.
+    let id = first_id(&fixture.target_run(&["process", "list"]).await);
+    let shown = fixture.target_run(&["process", "show", &id]).await;
+    assert_eq!(shown.code, 0, "the show must end with zero");
+    let text = shown.stdout_text();
+    assert!(
+        text.contains(&format!("{}:  {VISIBLE_SHOW_COMMAND}", cat.label_command())),
+        "the field holds the visible command: {text}"
+    );
+    for character in CONTROL_CHARACTERS {
+        assert!(
+            !text.contains(character),
+            "no {character:?} reaches the terminal: {text}"
+        );
+    }
+    assert_eq!(
+        text.lines().count(),
+        9,
+        "the break of the command starts no line: {text}"
+    );
+
+    // The JSON form carries the text as the Controller wrote it.
+    let json = fixture
+        .target_run(&["process", "show", &id, "--json"])
+        .await;
+    let entry: serde_json::Value =
+        serde_json::from_str(&json.stdout_text()).expect("the output must be one JSON value");
+    assert_eq!(
+        entry["command"], command,
+        "the JSON form carries the exact text"
+    );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
+}
+
 /// Every line of the group comes from the catalog.
 ///
 /// The case runs the list, the show, and the error under a Japanese
@@ -1088,3 +1160,22 @@ fn long_command() -> String {
 fn quoted_command() -> String {
     format!("{RUNNING_COMMAND} # say \"hi\"\n# second line")
 }
+
+/// A command text with the characters that a terminal runs.
+///
+/// Each one stands in a comment of the shell, so the command itself
+/// runs. The line break starts a second comment line.
+fn control_command() -> String {
+    format!("{RUNNING_COMMAND} # \u{1b}[31m\tbell\u{7}\u{9b}m\u{202e}txt\n# tail")
+}
+
+/// The characters of the control command that no terminal must run.
+const CONTROL_CHARACTERS: [char; 5] = ['\u{1b}', '\t', '\u{7}', '\u{9b}', '\u{202e}'];
+
+/// The visible form of the control command in one row.
+///
+/// The row holds one line, so the break of the text is one space.
+const VISIBLE_ROW_COMMAND: &str = "sleep 600 # \\x1b[31m\\tbell\\x07\\u{9b}m\\u{202e}txt # tail";
+
+/// The visible form of the control command in one field.
+const VISIBLE_SHOW_COMMAND: &str = "sleep 600 # \\x1b[31m\\tbell\\x07\\u{9b}m\\u{202e}txt\\n# tail";

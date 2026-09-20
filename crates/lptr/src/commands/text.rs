@@ -1,0 +1,157 @@
+//! The visible form of a text that another Point chose.
+//!
+//! A command, a working directory, and a display name come from a
+//! remote party. Such a text can hold a terminal escape sequence, a
+//! carriage return, or a character that reorders or hides the rest of
+//! the line. Every table and every field of `lptr` therefore prints
+//! the visible form of such a text.
+//!
+//! The visible form is for reading. It is no round trip: a text that
+//! already holds a backslash keeps that backslash. The `--json` form
+//! of each command carries the exact text of the Point.
+
+/// Return the visible form of a text on one line.
+///
+/// A line break becomes one space, so one entry keeps one row of a
+/// table. Every character that no terminal must run becomes its
+/// escape.
+pub fn visible_one_line(text: &str) -> String {
+    render(text, " ")
+}
+
+/// Return the visible form of a text.
+///
+/// A line break becomes the escape `\n`, so one field keeps one line.
+/// Every other character that no terminal must run becomes its escape
+/// as well.
+pub fn visible(text: &str) -> String {
+    render(text, "\\n")
+}
+
+/// Build the visible form of a text.
+///
+/// `line_break` is the form of the line break character. The tab, the
+/// carriage return, and the line break take a named form. Every other
+/// character of [`is_hidden`] takes the form of [`escape_of`].
+fn render(text: &str, line_break: &str) -> String {
+    let mut form = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => form.push_str(line_break),
+            '\t' => form.push_str("\\t"),
+            '\r' => form.push_str("\\r"),
+            other if is_hidden(other) => form.push_str(&escape_of(other)),
+            other => form.push(other),
+        }
+    }
+    form
+}
+
+/// Whether a terminal must never receive one character.
+///
+/// The set holds the control characters of the two control blocks
+/// (U+0000 to U+001F, U+007F to U+009F). A terminal reads them as a
+/// command, and an escape sequence can paint the screen or move the
+/// cursor.
+///
+/// The set also holds the format characters that reorder or hide a
+/// text: the two directional marks, the embedding and override
+/// characters, the isolate characters, the zero-width characters, the
+/// two separators, and the byte order mark. A row that holds one of
+/// them can show a command text that the process never ran.
+fn is_hidden(character: char) -> bool {
+    matches!(character,
+        '\u{0}'..='\u{1f}'
+        | '\u{7f}'..='\u{9f}'
+        | '\u{61c}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{2028}'..='\u{202e}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{feff}')
+}
+
+/// The escape of one character that no terminal must receive.
+///
+/// A character of the ASCII block takes the hex form `\xNN`. Every
+/// other character takes the form `\u{...}` with its code point.
+fn escape_of(character: char) -> String {
+    let code = u32::from(character);
+    if code <= 0x7f {
+        format!("\\x{code:02x}")
+    } else {
+        format!("\\u{{{code:x}}}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every control character of a text becomes its escape.
+    ///
+    /// The text of this case carries the escape character of a
+    /// terminal, a tab, a bell, a carriage return, and a control
+    /// character of the second block. No byte of the answer reaches a
+    /// terminal as a command.
+    ///
+    /// Falsification: return the text unchanged in `render`. The first
+    /// assertion then goes RED.
+    #[test]
+    fn a_control_character_becomes_an_escape() {
+        assert_eq!(visible("ls\u{1b}[31m"), "ls\\x1b[31m");
+        assert_eq!(visible("a\tb"), "a\\tb");
+        assert_eq!(visible("a\u{7}b"), "a\\x07b");
+        assert_eq!(visible("a\rb"), "a\\rb");
+        assert_eq!(visible("a\u{9b}b"), "a\\u{9b}b");
+        assert_eq!(visible("a\u{7f}b"), "a\\x7fb");
+        assert_eq!(visible("a\u{0}b"), "a\\x00b");
+    }
+
+    /// Every character that reorders or hides a text becomes its
+    /// escape.
+    ///
+    /// Falsification: drop the format characters from `is_hidden`. The
+    /// first assertion then goes RED.
+    #[test]
+    fn a_hidden_character_becomes_an_escape() {
+        assert_eq!(visible("cat \u{202e}txt.exe"), "cat \\u{202e}txt.exe");
+        assert_eq!(visible("a\u{202a}b"), "a\\u{202a}b");
+        assert_eq!(visible("a\u{2066}b"), "a\\u{2066}b");
+        assert_eq!(visible("a\u{2069}b"), "a\\u{2069}b");
+        assert_eq!(visible("a\u{200b}b"), "a\\u{200b}b");
+        assert_eq!(visible("a\u{200f}b"), "a\\u{200f}b");
+        assert_eq!(visible("a\u{feff}b"), "a\\u{feff}b");
+        assert_eq!(visible("a\u{2028}b"), "a\\u{2028}b");
+    }
+
+    /// A line break takes the form of its line.
+    ///
+    /// A row of a table holds one space, and a field holds the escape.
+    /// Both forms keep one line.
+    ///
+    /// Falsification: pass `"\n"` as the line break of
+    /// `visible_one_line`. The row assertion then goes RED.
+    #[test]
+    fn a_line_break_takes_the_form_of_its_line() {
+        assert_eq!(visible_one_line("echo a\nb"), "echo a b");
+        assert_eq!(visible("echo a\nb"), "echo a\\nb");
+        assert_eq!(visible_one_line("echo a\r\nb"), "echo a\\r b");
+        assert!(!visible_one_line("a\nb").contains('\n'));
+        assert!(!visible("a\nb").contains('\n'));
+    }
+
+    /// A plain text passes through the visible form unchanged.
+    ///
+    /// The form keeps every letter, every quote, and every character
+    /// of a script that a terminal prints.
+    ///
+    /// Falsification: escape every character outside ASCII in
+    /// `is_hidden`. The assertion on the Chinese text then goes RED.
+    #[test]
+    fn a_plain_text_stays() {
+        assert_eq!(visible("echo \"hi\" # a\\b"), "echo \"hi\" # a\\b");
+        assert_eq!(visible_one_line("sleep 600"), "sleep 600");
+        assert_eq!(visible("echo 中文"), "echo 中文");
+        assert_eq!(visible("echo é"), "echo é");
+    }
+}

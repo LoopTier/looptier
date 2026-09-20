@@ -13,3 +13,4 @@ pub mod process;
 pub mod service;
 pub mod status;
 pub mod terminal;
+pub mod text;
