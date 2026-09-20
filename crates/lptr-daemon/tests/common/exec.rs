@@ -133,8 +133,25 @@ impl ExecFixture {
         Ok(())
     }
 
+    /// Start a Target whose Session closes a stalled write early.
+    ///
+    /// The Session of the Target closes when one write holds this
+    /// long. A case with a Controller that reads nothing then needs no
+    /// long wait.
+    pub async fn start_with_write_stall(stall: Duration) -> Self {
+        Self::start_with_bounds(None, Some(stall)).await
+    }
+
     /// Start a Target whose Session runs the given key update triggers.
     pub async fn start_with_policy(policy: Option<(u64, Duration)>) -> Self {
+        Self::start_with_bounds(policy, None).await
+    }
+
+    /// Start a Target with the bounds of one case.
+    async fn start_with_bounds(
+        policy: Option<(u64, Duration)>,
+        write_stall: Option<Duration>,
+    ) -> Self {
         let dir = tempfile::TempDir::new().expect("the data directory must exist");
         let daemon =
             Arc::new(Daemon::start(dir.path().to_path_buf()).expect("the service must start"));
@@ -157,6 +174,9 @@ impl ExecFixture {
         );
         if let Some((bytes, time)) = policy {
             daemon.set_key_update_triggers_for_test(bytes, time);
+        }
+        if let Some(stall) = write_stall {
+            daemon.set_session_write_stall_for_test(stall);
         }
 
         let configs = lptr_secure::ServerConfigs::new(

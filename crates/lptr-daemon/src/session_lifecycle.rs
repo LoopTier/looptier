@@ -1108,6 +1108,9 @@ impl Daemon {
             // the trust store and the providers of this Service.
             gate: Some(self.stream_gate()),
             cancel: Some(connection.cancel_signal()),
+            // A simulation lowers this bound, so a case reads a peer
+            // that stops reading without a long wait.
+            write_stall: self.session_write_stall(),
         };
         // The Session of a simulation can carry its own triggers.
         let policy = self.key_update_policy();

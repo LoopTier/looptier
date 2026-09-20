@@ -1332,3 +1332,105 @@ async fn a_revoke_waits_for_a_slow_end_before_it_closes() {
         "the Session closes after the exit message"
     );
 }
+
+/// A Controller that stops reading loses its Session.
+///
+/// The Session task of the Target writes one frame and then reads the
+/// next frame of the peer. A Controller that takes no byte holds that
+/// write, so its own stop message never reaches the Target. The bound
+/// of the write ends the Session. The command of that Controller then
+/// meets the end sequence, and its entry leaves the registry.
+///
+/// Falsification: drop the timeout of `write_session_frame`
+/// (`lptr-daemon/src/lib.rs`). The Session then holds the write with
+/// no bound, the command keeps running, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_that_stops_reading_loses_its_session() {
+    /// The write bound of the Session of this case.
+    const STALL: Duration = Duration::from_secs(2);
+
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("group.pid");
+
+    let mut fixture = ExecFixture::start_with_write_stall(STALL).await;
+    let stream_id = fixture.open_exec().await;
+    // The command writes without an end. The Controller reads no
+    // frame of it, so every buffer between the two ends fills up.
+    fixture
+        .start_command(
+            stream_id,
+            &format!("echo $$ > {}; exec yes", pid_file.display()),
+        )
+        .await;
+    let leader = wait_for_pid(&pid_file).await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let started = std::time::Instant::now();
+    let closed = fixture.session_ended().await;
+    let took = started.elapsed();
+    let entry_gone = fixture
+        .registry_empty_within(SECOND_SIGNAL_BOUND + MARGIN)
+        .await;
+    let gone = process_gone_within(leader, MARGIN).await;
+    end_process(leader);
+
+    assert!(closed, "the Target must close the Session of that peer");
+    assert!(
+        took < STALL + SECOND_SIGNAL_BOUND,
+        "the Session closes at the bound of its write: {took:?}"
+    );
+    assert!(entry_gone, "the entry must leave the registry");
+    assert!(gone, "the process group of the command must end");
+}
+
+/// A slow reader inside the bound loses no output.
+///
+/// The Controller of this case stops reading for less than the write
+/// bound. The Target holds its output, and the Controller reads every
+/// byte of it after the pause. The command ends with its own code.
+///
+/// Falsification: lower the bound of `write_session_frame`
+/// (`lptr-daemon/src/lib.rs`) to one moment. The Session then closes
+/// under an honest reader and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_reader_inside_the_bound_loses_no_output() {
+    /// The write bound of the Session of this case.
+    const STALL: Duration = Duration::from_secs(4);
+
+    /// How long the Controller of this case reads nothing.
+    const PAUSE: Duration = Duration::from_secs(1);
+
+    /// How many bytes the command of this case writes.
+    const BYTES: usize = 300_000;
+
+    let mut fixture = ExecFixture::start_with_write_stall(STALL).await;
+    let stream_id = fixture.open_exec().await;
+    // The output of this command passes the buffers between the two
+    // ends, so the Target waits for the reader.
+    fixture
+        .start_command(stream_id, &format!("head -c {BYTES} /dev/zero"))
+        .await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    // The honest reader pauses inside the bound and then takes every
+    // byte of the command.
+    tokio::time::sleep(PAUSE).await;
+    let result = fixture.read_exec(stream_id).await;
+
+    assert_eq!(result.stdout.len(), BYTES, "every byte must arrive");
+    assert!(
+        result.stdout.iter().all(|byte| *byte == 0),
+        "the bytes of the command pass unchanged"
+    );
+    assert_eq!(result.code, Some(0), "the command ends with its own code");
+    assert!(
+        fixture.registry_empty_within(FIRST_SIGNAL_BOUND).await,
+        "the entry must leave the registry"
+    );
+}

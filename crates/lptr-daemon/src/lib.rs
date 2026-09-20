@@ -577,6 +577,13 @@ pub struct Daemon {
     /// a key update. Production keeps the triggers of the protocol.
     #[cfg(any(test, feature = "test-util"))]
     key_update_triggers: Mutex<Option<(u64, Duration)>>,
+    /// The write bound of a new Session. Test use only.
+    ///
+    /// A simulation lowers the bound, so a case reads a peer that
+    /// stops reading without a long wait. Production keeps
+    /// [`SESSION_WRITE_STALL_SECS`].
+    #[cfg(any(test, feature = "test-util"))]
+    session_write_stall: Mutex<Option<Duration>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1646,6 +1653,8 @@ impl Daemon {
             step_pauses: session_lifecycle::StepPauses::default(),
             #[cfg(any(test, feature = "test-util"))]
             key_update_triggers: Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            session_write_stall: Mutex::new(None),
         })
     }
 
@@ -1749,6 +1758,30 @@ impl Daemon {
         if let Ok(mut triggers) = self.key_update_triggers.lock() {
             *triggers = Some((bytes, time));
         }
+    }
+
+    /// Set the write bound of every new Session. Test use only.
+    ///
+    /// A case with a peer that stops reading then reads the close of
+    /// the Session without a long wait.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_session_write_stall_for_test(&self, stall: Duration) {
+        if let Ok(mut bound) = self.session_write_stall.lock() {
+            *bound = Some(stall);
+        }
+    }
+
+    /// The write bound of a new Session of this Service.
+    ///
+    /// The loop closes a Session when one write holds this long.
+    pub(crate) fn session_write_stall(&self) -> Duration {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Ok(bound) = self.session_write_stall.lock()
+            && let Some(stall) = *bound
+        {
+            return stall;
+        }
+        Duration::from_secs(SESSION_WRITE_STALL_SECS)
     }
 
     /// The key update policy of a new Session of this Service.
@@ -2943,6 +2976,19 @@ impl Daemon {
 /// the constant is public.
 pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 
+/// The bound of one write of a session, in seconds.
+///
+/// The session task writes one frame and then reads the next frame of
+/// the peer. A peer that reads nothing fills the buffers of the
+/// transport, so that write waits. The task then reads nothing, and
+/// the stop of that peer never arrives.
+///
+/// One credit window of a stream stands between the two ends. A peer
+/// that takes no byte of it for this long is gone or hostile. The task
+/// closes the session at the bound, and every owner of a stream of
+/// that session reads the close.
+pub const SESSION_WRITE_STALL_SECS: u64 = 30;
+
 /// The pending PONG waiters of one session, keyed by the wire token.
 type PongWaiters = HashMap<u64, tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>>;
 
@@ -3130,6 +3176,7 @@ enum SessionCloseReason {
     ReadReset,
     ReadFailed,
     WriteFailed,
+    WriteStalled,
     ProtocolViolation,
     KeyUpdateFailed,
     PeerRejected,
@@ -3164,6 +3211,7 @@ impl SessionCloseReason {
             Self::ReadReset => "read_reset",
             Self::ReadFailed => "read_failed",
             Self::WriteFailed => "write_failed",
+            Self::WriteStalled => "write_stalled",
             Self::ProtocolViolation => "protocol_violation",
             Self::KeyUpdateFailed => "key_update_failed",
             Self::PeerRejected => "peer_rejected",
@@ -3356,6 +3404,12 @@ struct SessionTaskContext {
     /// Session admission sets the signal. A grant revocation turns it
     /// on, and the loop then ends like a removed Session.
     cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    /// The bound of one write of this Session.
+    ///
+    /// The loop closes the Session when a write holds this long. A
+    /// simulation lowers the bound, so a case reads a stalled peer
+    /// without a long wait.
+    write_stall: Duration,
 }
 
 impl SessionTaskContext {
@@ -3398,6 +3452,7 @@ impl SessionTaskContext {
             channel_identity,
             gate: None,
             cancel: None,
+            write_stall: Duration::from_secs(SESSION_WRITE_STALL_SECS),
         }
     }
 }
@@ -3531,6 +3586,8 @@ struct GatedSession<'a> {
     session_id: Option<lptr_secure::session::SessionId>,
     /// The gate of the Service that admitted the session.
     gate: Option<&'a StreamGate>,
+    /// The bound of one write of this session.
+    write_stall: Duration,
 }
 
 /// Answer one stream that the peer opened on a linked session.
@@ -3564,6 +3621,7 @@ where
         peer_id,
         session_id,
         gate,
+        write_stall,
     } = *live;
     let answer = match gate {
         Some(gate) => gate.answer(peer_id, purpose),
@@ -3661,12 +3719,7 @@ where
     };
 
     for frame in frames.iter().flatten() {
-        if key_update.write_frame(stream, frame).await.is_err() {
-            return Err(SessionCloseReason::WriteFailed);
-        }
-    }
-    if update_traffic_keys(key_update, stream).await.is_err() {
-        return Err(SessionCloseReason::KeyUpdateFailed);
+        write_session_frame(stream, key_update, frame, write_stall).await?;
     }
     Ok(match answer {
         GateAnswer::Admit => Capability::from_wire(purpose),
@@ -3702,21 +3755,30 @@ fn with_mux<T>(
 ///
 /// The policy counts the bytes of the wire, so every frame of the
 /// session passes one call.
+///
+/// The `stall` bound covers the write and the refresh. A peer that
+/// takes no byte for that long ends the session: the caller of a
+/// stalled write never goes on, so no half frame stands on a session
+/// that carries more.
 async fn write_session_frame<S>(
     stream: &mut S,
     key_update: &mut lptr_secure::KeyUpdatePolicy,
     frame: &[u8],
+    stall: Duration,
 ) -> Result<(), SessionCloseReason>
 where
     S: tokio::io::AsyncWrite + Unpin + lptr_secure::TrafficKeys,
 {
-    if key_update.write_frame(stream, frame).await.is_err() {
-        return Err(SessionCloseReason::WriteFailed);
+    match tokio::time::timeout(stall, key_update.write_frame(stream, frame)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(_)) => return Err(SessionCloseReason::WriteFailed),
+        Err(_) => return Err(SessionCloseReason::WriteStalled),
     }
-    if update_traffic_keys(key_update, stream).await.is_err() {
-        return Err(SessionCloseReason::KeyUpdateFailed);
+    match tokio::time::timeout(stall, update_traffic_keys(key_update, stream)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(SessionCloseReason::KeyUpdateFailed),
+        Err(_) => Err(SessionCloseReason::WriteStalled),
     }
-    Ok(())
 }
 
 /// Close one handed-out stream from this end.
@@ -3747,7 +3809,7 @@ where
         frame
     })?
     .map_err(|_| SessionCloseReason::ProtocolViolation)?;
-    write_session_frame(stream, key_update, &frame).await
+    write_session_frame(stream, key_update, &frame, live.write_stall).await
 }
 
 /// Build the slot of one stream and return its handle.
@@ -3889,7 +3951,7 @@ where
     let built = with_mux(live, |mux| mux.build_data_frame(stream_id, &body))?;
     match built {
         Ok(frame) => {
-            write_session_frame(stream, key_update, &frame).await?;
+            write_session_frame(stream, key_update, &frame, live.write_stall).await?;
             Ok(SendOutcome::Sent)
         }
         Err(lptr_secure::SecureError::NoSendCredit { .. }) => {
@@ -4075,6 +4137,7 @@ where
         mut channel_identity,
         gate,
         cancel,
+        write_stall,
     } = context;
 
     // Pending PONG waiters keyed by token.
@@ -4146,6 +4209,7 @@ where
                             peer_id: &peer_id,
                             session_id,
                             gate: gate.as_ref(),
+                            write_stall,
                         };
                         if let Err(reason) = flush_stream_bodies(
                             &mut stream,
@@ -4211,14 +4275,15 @@ where
                                         Ok(frame) => {
                                             // The policy writes the frame and counts
                                             // the bytes of the wire in one call.
-                                            if key_update.write_frame(&mut stream, &frame).await.is_err() {
-                                                break SessionCloseReason::WriteFailed;
-                                            }
-                                            if update_traffic_keys(&mut key_update, &mut stream)
-                                                .await
-                                                .is_err()
+                                            if let Err(reason) = write_session_frame(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &frame,
+                                                write_stall,
+                                            )
+                                            .await
                                             {
-                                                break SessionCloseReason::KeyUpdateFailed;
+                                                break reason;
                                             }
                                         }
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
@@ -4242,6 +4307,7 @@ where
                                         peer_id: &peer_id,
                                         session_id,
                                         gate: gate.as_ref(),
+                                        write_stall,
                                     };
                                     let gated = answer_stream_open(
                                         &mut stream,
@@ -4309,8 +4375,15 @@ where
                                     };
                                     match close {
                                         Ok(frame) => {
-                                            if key_update.write_frame(&mut stream, &frame).await.is_err() {
-                                                break SessionCloseReason::WriteFailed;
+                                            if let Err(reason) = write_session_frame(
+                                                &mut stream,
+                                                &mut key_update,
+                                                &frame,
+                                                write_stall,
+                                            )
+                                            .await
+                                            {
+                                                break reason;
                                             }
                                         }
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
@@ -4359,6 +4432,7 @@ where
                                                 peer_id: &peer_id,
                                                 session_id,
                                                 gate: gate.as_ref(),
+                                                write_stall,
                                             };
                                             if let Err(reason) = close_handed_stream(
                                                 &mut stream,
@@ -4435,9 +4509,19 @@ where
                                         Ok(frame) => {
                                             // The policy writes the frame and counts
                                             // the bytes of the wire in one call.
-                                            if let Err(error) =
-                                                key_update.write_frame(&mut stream, &frame).await
-                                            {
+                                            let written = tokio::time::timeout(
+                                                write_stall,
+                                                key_update.write_frame(&mut stream, &frame),
+                                            )
+                                            .await;
+                                            let Ok(written) = written else {
+                                                // The peer took no byte of the probe
+                                                // inside the bound. The aftermath
+                                                // answers this request.
+                                                insert_pong_waiter(&mut pong_waiters, &peer_id, token, reply);
+                                                break SessionCloseReason::WriteStalled;
+                                            };
+                                            if let Err(error) = written {
                                                 let mut reason = SessionCloseReason::WriteFailed;
                                                 // The alert of the listener can wait
                                                 // in the stream. One read brings it
@@ -4506,16 +4590,17 @@ where
                                         Ok(opened) => opened,
                                         Err(_) => break SessionCloseReason::ProtocolViolation,
                                     };
-                                    if key_update.write_frame(&mut stream, &frame).await.is_err() {
-                                        break SessionCloseReason::WriteFailed;
+                                    if let Err(reason) = write_session_frame(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &frame,
+                                        write_stall,
+                                    )
+                                    .await
+                                    {
+                                        break reason;
                                     }
                                     grant_waiter = Some((stream_id, reply));
-                                    if update_traffic_keys(&mut key_update, &mut stream)
-                                        .await
-                                        .is_err()
-                                    {
-                                        break SessionCloseReason::KeyUpdateFailed;
-                                    }
                                 }
                                 Some(SessionCmd::OpenStream { purpose, reply }) => {
                                     let live = GatedSession {
@@ -4523,6 +4608,7 @@ where
                                         peer_id: &peer_id,
                                         session_id,
                                         gate: gate.as_ref(),
+                                        write_stall,
                                     };
                                     let opened = match with_mux(&live, |mux| {
                                         mux.open_stream(&purpose).and_then(|stream_id| {
@@ -4548,9 +4634,13 @@ where
                                             continue;
                                         }
                                     };
-                                    if let Err(mut reason) =
-                                        write_session_frame(&mut stream, &mut key_update, &frame)
-                                            .await
+                                    if let Err(mut reason) = write_session_frame(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &frame,
+                                        write_stall,
+                                    )
+                                    .await
                                     {
                                         // The listener checks the key of
                                         // the dialer after the handshake
@@ -4595,6 +4685,7 @@ where
                                             peer_id: &peer_id,
                                             session_id,
                                             gate: gate.as_ref(),
+                                            write_stall,
                                         };
                                         if let Err(reason) = close_handed_stream(
                                             &mut stream,
@@ -4618,6 +4709,7 @@ where
                                 peer_id: &peer_id,
                                 session_id,
                                 gate: gate.as_ref(),
+                                write_stall,
                             };
                             match work {
                                 StreamWork::Body(body) => {
@@ -4665,6 +4757,7 @@ where
                                                 &mut stream,
                                                 &mut key_update,
                                                 &frame,
+                                                write_stall,
                                             )
                                             .await
                                             {
