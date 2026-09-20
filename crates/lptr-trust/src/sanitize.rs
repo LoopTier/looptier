@@ -35,6 +35,11 @@ pub fn sanitize_display_name(raw: &str) -> Option<String> {
 
 /// Return `true` when the character is printable Unicode.
 ///
+/// This test is the one rule of the project for a character that no
+/// terminal must receive. A display name of a peer with such a
+/// character is refused. A command line that must show the text of a
+/// peer prints an escape in place of the character.
+///
 /// Rejects:
 /// - ASCII control characters (U+0000..U+001F) and DEL (U+007F)
 /// - Unicode Cc control characters (`char::is_control`)
@@ -46,7 +51,7 @@ pub fn sanitize_display_name(raw: &str) -> Option<String> {
 /// - Interlinear annotation anchors (U+FFF9..U+FFFB)
 /// - BOM (U+FEFF) and object replacement character (U+FFFC)
 /// - Private Use Area (U+E000..U+F8FF, U+F0000..U+10FFFD)
-fn is_printable(ch: char) -> bool {
+pub fn is_printable(ch: char) -> bool {
     // Reject ASCII control characters and DEL.
     if ch <= '\x1F' || ch == '\x7F' {
         return false;

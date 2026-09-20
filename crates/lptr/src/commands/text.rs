@@ -49,25 +49,20 @@ fn render(text: &str, line_break: &str) -> String {
 
 /// Whether a terminal must never receive one character.
 ///
-/// The set holds the control characters of the two control blocks
-/// (U+0000 to U+001F, U+007F to U+009F). A terminal reads them as a
-/// command, and an escape sequence can paint the screen or move the
-/// cursor.
+/// The test is the test of the trust crate, which refuses such a
+/// character in the display name of a peer. One rule therefore names
+/// the characters that no terminal must receive. The two places
+/// answer it in two ways: a name with such a character is refused,
+/// and a command text stands with an escape. The owner of the Target
+/// must see what the process ran.
 ///
-/// The set also holds the format characters that reorder or hide a
-/// text: the two directional marks, the embedding and override
-/// characters, the isolate characters, the zero-width characters, the
-/// two separators, and the byte order mark. A row that holds one of
-/// them can show a command text that the process never ran.
+/// The set holds the control characters of the two control blocks. A
+/// terminal reads them as a command, and an escape sequence can paint
+/// the screen or move the cursor. The set also holds the format
+/// characters that reorder or hide a text. A row with one of them can
+/// show a command that the process never ran.
 fn is_hidden(character: char) -> bool {
-    matches!(character,
-        '\u{0}'..='\u{1f}'
-        | '\u{7f}'..='\u{9f}'
-        | '\u{61c}'
-        | '\u{200b}'..='\u{200f}'
-        | '\u{2028}'..='\u{202e}'
-        | '\u{2066}'..='\u{2069}'
-        | '\u{feff}')
+    !lptr_trust::sanitize::is_printable(character)
 }
 
 /// The escape of one character that no terminal must receive.
@@ -122,6 +117,11 @@ mod tests {
         assert_eq!(visible("a\u{200f}b"), "a\\u{200f}b");
         assert_eq!(visible("a\u{feff}b"), "a\\u{feff}b");
         assert_eq!(visible("a\u{2028}b"), "a\\u{2028}b");
+        // The rule of the trust crate names more characters. The
+        // soft hyphen and a character of the private area stand as an
+        // escape too.
+        assert_eq!(visible("a\u{ad}b"), "a\\u{ad}b");
+        assert_eq!(visible("a\u{e000}b"), "a\\u{e000}b");
     }
 
     /// A line break takes the form of its line.
