@@ -455,10 +455,14 @@ impl ProcessRegistry {
             // the entry therefore reads the signal of its end.
             if let Some(ranked) = table.get(id) {
                 ranked.entry.end.record_end(signal);
-                let _ = ranked.entry.end.ask();
             }
             table.remove(id).map(|ranked| ranked.entry)
         };
+        // The ask wakes the owner of the process. It runs outside the
+        // table lock, so no waiter starts under that lock.
+        if let Some(entry) = &entry {
+            let _ = entry.end.ask();
+        }
         between();
         // A caller that waits for the end of a process reads the table
         // again. The wake-up comes after the entry left it.
