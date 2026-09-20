@@ -16,7 +16,7 @@ use crate::commands::text::{visible, visible_one_line};
 use lptr::i18n::Catalog;
 use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 /// The width of the output when no source names one.
 const DEFAULT_WIDTH: usize = 80;
@@ -240,12 +240,24 @@ fn width_of(text: &str) -> usize {
     UnicodeWidthStr::width(text)
 }
 
-/// The width of one character in terminal columns.
+/// The longest start of a text inside a number of columns.
 ///
-/// A character that a terminal does not print takes no column. The
-/// visible form of a command text holds no such character.
-fn char_width(character: char) -> usize {
-    UnicodeWidthChar::width(character).unwrap_or(0)
+/// The width of a start is the width of that whole start. A mark that
+/// takes no column therefore stays with the character before it. A
+/// character and the sign that follows it keep one width together.
+///
+/// The answer ends at a character boundary, so no half character
+/// reaches a row.
+fn longest_start(text: &str, columns: usize) -> &str {
+    let mut kept = "";
+    for (index, _) in text.char_indices().skip(1) {
+        let start = &text[..index];
+        if width_of(start) > columns {
+            break;
+        }
+        kept = start;
+    }
+    kept
 }
 
 /// Cut one text to a number of terminal columns.
@@ -257,6 +269,9 @@ fn char_width(character: char) -> usize {
 /// The mark takes one column. A room that holds no character of the
 /// text and the mark gives the empty text. The row then ends at the
 /// state, because the mark alone says nothing about the command.
+///
+/// A start of marks alone takes no column. Such a start says nothing
+/// about the command either, so it gives the empty text too.
 fn cut_to(text: &str, room: usize) -> String {
     if width_of(text) <= room {
         return text.to_string();
@@ -264,20 +279,11 @@ fn cut_to(text: &str, room: usize) -> String {
     let Some(left) = room.checked_sub(CUT_MARK_WIDTH) else {
         return String::new();
     };
-    let mut cut = String::new();
-    let mut used = 0;
-    for character in text.chars() {
-        let width = char_width(character);
-        if used + width > left {
-            break;
-        }
-        cut.push(character);
-        used += width;
-    }
-    if cut.is_empty() {
+    let kept = longest_start(text, left);
+    if width_of(kept) == 0 {
         return String::new();
     }
-    format!("{cut}{CUT_MARK}")
+    format!("{kept}{CUT_MARK}")
 }
 
 /// The width of the output in columns, when a cut applies.
@@ -385,8 +391,8 @@ mod tests {
     /// A character of an East Asian script takes two columns. The cut
     /// keeps whole characters, so a row never holds half of one.
     ///
-    /// Falsification: count the characters in `width_of` and
-    /// `char_width`. The first assertion then goes RED.
+    /// Falsification: count the characters in `width_of`. The first
+    /// assertion then goes RED.
     #[test]
     fn the_cut_counts_the_columns_of_a_wide_text() {
         assert_eq!(width_of("中文"), 4, "one wide character takes two columns");
@@ -455,6 +461,69 @@ mod tests {
                 && row.contains(&chinese.process_state_word("running")),
             "the table carries the words of the Chinese catalog: {lines:?}"
         );
+    }
+
+    /// The cut reads the width of the text, not of one character.
+    ///
+    /// A sign that follows a character keeps one width with it. The
+    /// emoji of this case carries such a sign. The cut therefore keeps
+    /// the two together and fills the room of the row.
+    ///
+    /// A mark that takes no column stands at the head of the second
+    /// text. One column of room holds the cut mark alone, so the row
+    /// shows no command text.
+    ///
+    /// Falsification: add the width of each character in `cut_to`, the
+    /// rule before this one. The first assertion then goes RED, and
+    /// the assertion on the one column follows it.
+    #[test]
+    fn the_cut_reads_the_width_of_the_text() {
+        let signed = "a\u{1f44d}\u{1f3fd}bcdef";
+        assert_eq!(width_of(signed), 8, "the sign keeps the width of its emoji");
+        assert_eq!(cut_to(signed, 5), "a\u{1f44d}\u{1f3fd}b…");
+        assert_eq!(cut_to(signed, 4), "a\u{1f44d}\u{1f3fd}…");
+
+        let marked = "\u{301}abc";
+        assert_eq!(cut_to(marked, 1), "", "one column holds no command text");
+        assert_eq!(cut_to(marked, 2), "\u{301}a…");
+        for room in 0..10 {
+            assert!(
+                width_of(&cut_to(marked, room)) <= room,
+                "the cut of {room} columns fits its room"
+            );
+        }
+    }
+
+    /// The row of a command with an emoji sequence fits the terminal.
+    ///
+    /// The sequence of this command joins three emoji with a joiner.
+    /// The visible form shows that joiner as an escape. The cut works
+    /// on that form. Every row fits its width, and the text of the row
+    /// is the start of the form.
+    ///
+    /// Falsification: add the width of each character in `cut_to`, the
+    /// rule before this one. The assertion on the room then goes RED
+    /// for the rooms that split the escape.
+    #[test]
+    fn a_row_with_an_emoji_sequence_fits_the_terminal() {
+        let command = "echo \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let shown = crate::commands::text::visible_one_line(command);
+        assert_eq!(
+            shown, "echo 👨\\u{200d}👩\\u{200d}👧",
+            "the joiner of the sequence stands as an escape"
+        );
+        for room in 0..width_of(&shown) + 2 {
+            let cut = cut_to(&shown, room);
+            assert!(
+                width_of(&cut) <= room,
+                "the cut of {room} columns fits its room: {cut}"
+            );
+            let kept = cut.trim_end_matches(CUT_MARK);
+            assert!(
+                shown.starts_with(kept),
+                "the cut keeps the start of the form: {kept}"
+            );
+        }
     }
 
     /// A room under two columns holds no command text.
