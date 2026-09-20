@@ -605,8 +605,8 @@ async fn lan_list_json_shape() {
 /// The JSON show holds one object with the stable keys.
 ///
 /// The object holds the nine keys of the interface and no other one.
-/// The short Device ID of the Controller stands in it, and the
-/// command key holds the whole text of over eighty characters.
+/// The short Device ID of the Controller stands in it. The command
+/// key holds the whole text of over eighty characters.
 ///
 /// Falsification: drop the `cwd` key from `process_json`
 /// (`lptr/src/commands/process.rs`). The key set assertion then goes
@@ -761,7 +761,7 @@ async fn lan_entry_present_from_spawn_to_exit() {
     );
     // The first sample without the row stands at the exit of the
     // command. The Target drops the entry after the Controller can
-    // read the end of its command, so that sample comes no earlier.
+    // read the end. That sample therefore comes no earlier.
     assert!(
         gone_at + EXIT_MARGIN >= exit_at,
         "the entry leaves no earlier than the exit at {exit_at:?}: {samples:?}"
@@ -1050,10 +1050,11 @@ async fn lan_wide_command_fits_the_terminal() {
 /// No character of a command drives the terminal of the owner.
 ///
 /// The Controller chooses the command text. This text carries an
-/// escape sequence of a terminal, a tab, a bell, a character of the
-/// second control block, a line break, and a right-to-left override.
-/// The row of the table and the field of the show hold the visible
-/// form of each one. The JSON form carries the exact text.
+/// escape sequence of a terminal, a tab, and a bell. It also carries
+/// a character of the second control block. A line break and a
+/// right-to-left override end it. The row of the table and the field
+/// of the show hold the visible form of each one. The JSON form
+/// carries the exact text.
 ///
 /// Falsification: pass `process.command` to the row in
 /// `process_table` (`lptr/src/commands/process.rs`). The assertion on

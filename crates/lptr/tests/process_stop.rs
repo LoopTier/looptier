@@ -532,8 +532,8 @@ async fn lan_stop_from_other_same_user_process_works() {
 /// hold the key of the stopped line.
 ///
 /// The second command of the case keeps the first signal. Its row
-/// therefore carries the ending state while the stop runs, and the
-/// case reads the word of that state from the Japanese catalog.
+/// therefore carries the ending state while the stop runs. The case
+/// reads the word of that state from the Japanese catalog.
 ///
 /// Falsification: print a fixed English line in
 /// `print_process_stopped` (`lptr/src/commands/process.rs`). The

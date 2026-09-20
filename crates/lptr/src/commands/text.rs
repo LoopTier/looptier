@@ -49,12 +49,12 @@ fn render(text: &str, line_break: &str) -> String {
 
 /// Whether a terminal must never receive one character.
 ///
-/// The test is the test of the trust crate, which refuses such a
-/// character in the display name of a peer. One rule therefore names
-/// the characters that no terminal must receive. The two places
-/// answer it in two ways: a name with such a character is refused,
-/// and a command text stands with an escape. The owner of the Target
-/// must see what the process ran.
+/// The test is the test of the trust crate. That crate refuses such
+/// a character in the display name of a peer. One rule therefore
+/// names the characters that no terminal must receive. The two places
+/// answer it in two ways. A name with such a character is refused. A
+/// command text stands with an escape, because the owner of the
+/// Target must see what the process ran.
 ///
 /// The set holds the control characters of the two control blocks. A
 /// terminal reads them as a command, and an escape sequence can paint
@@ -85,9 +85,9 @@ mod tests {
     /// Every control character of a text becomes its escape.
     ///
     /// The text of this case carries the escape character of a
-    /// terminal, a tab, a bell, a carriage return, and a control
-    /// character of the second block. No byte of the answer reaches a
-    /// terminal as a command.
+    /// terminal. It also carries a tab, a bell, and a carriage
+    /// return. A control character of the second block ends it. No
+    /// byte of the answer reaches a terminal as a command.
     ///
     /// Falsification: return the text unchanged in `render`. The first
     /// assertion then goes RED.

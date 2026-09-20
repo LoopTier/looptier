@@ -57,8 +57,8 @@ pub fn print_process_list(cat: &Catalog, result: &ProcessListResult) {
 /// a space. `width` is the width of the output in columns. The column
 /// then ends at the room that the other columns leave, and the cut
 /// mark is the last character. A `width` of `None` stands for an
-/// output that is no terminal, and the full one-line text then stands
-/// in the row.
+/// output that is no terminal. The full one-line text then stands in
+/// the row.
 fn process_table(cat: &Catalog, result: &ProcessListResult, width: Option<usize>) -> String {
     if result.processes.is_empty() {
         return format!("{}\n", cat.msg_no_processes());
@@ -488,8 +488,8 @@ mod tests {
     /// The command column of a row holds the visible text.
     ///
     /// The command of the Controller carries an escape sequence of a
-    /// terminal, a tab, and a character that reorders the line. The
-    /// row holds none of them, and it stays one line.
+    /// terminal. It also carries a tab and a character that reorders
+    /// the line. The row holds none of them, and it stays one line.
     ///
     /// Falsification: pass `process.command` to the row in
     /// `process_table`. The first assertion then goes RED.
@@ -535,9 +535,9 @@ mod tests {
     /// The state word of a row comes from the catalog.
     ///
     /// The three states of one process stand here, because a table of
-    /// one case holds one state at a time. The starting state of an
-    /// entry lives from the registration to the spawn, and the ending
-    /// state lives while the end of the process runs.
+    /// one case holds one state at a time. The starting state lives
+    /// from the registration to the spawn. The ending state lives
+    /// while the end of the process runs.
     ///
     /// Falsification: print `process.state` in `process_table`. The
     /// first assertion then goes RED.
