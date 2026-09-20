@@ -1211,6 +1211,70 @@ async fn a_deaf_member_with_closed_pipes_meets_the_second_signal() {
     assert_eq!(registry.len(), 0, "the entry must leave the registry");
 }
 
+/// The second signal comes on time when no read of the group answers.
+///
+/// The relay reads the process group between the steps of the end.
+/// This case holds every place of that read, so each one waits for a
+/// place and answers at its bound. The relay keeps its schedule, and
+/// the deaf member of the group meets the second signal one last step
+/// before the deadline.
+///
+/// Falsification: drop the bound of `scan_group` (`src/spawn.rs`). The
+/// read of the group then waits for a place with no end. The relay
+/// starts no end sequence, the member lives on, and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_second_signal_comes_on_time_without_a_read_of_the_group() {
+    let places = lptr_cap_terminal::spawn::hold_the_table_reads()
+        .await
+        .expect("the places of the read must stand");
+
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The member keeps the first signal and holds no pipe. The shell
+    // writes the number of that member and exits with the code 0.
+    fixture
+        .start_one_word(&format!(
+            "(trap '' TERM; while true; do sleep 1; done) </dev/null >/dev/null 2>&1 &              echo $! > {}; exit 0",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+    let watched = u32::try_from(member).expect("the number of the member must fit");
+
+    // The end starts at the exit of the shell, which follows the
+    // number of the member at once.
+    let started = std::time::Instant::now();
+    let mut gone_at = None;
+    while started.elapsed() < END_BOUND + MARGIN {
+        if !process_lives(watched) {
+            gone_at = Some(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    end_process(member);
+    let registry = Arc::clone(&fixture.registry);
+    places.release();
+
+    let gone_at = gone_at.expect("the second signal must end the member");
+    assert!(
+        gone_at >= END_GRACE - MARGIN,
+        "the second signal waits for its step of the deadline: {gone_at:?}"
+    );
+    assert!(
+        gone_at < END_GRACE + MARGIN,
+        "the second signal comes one last step before the deadline: {gone_at:?}"
+    );
+    fixture.finish().await;
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+}
+
 /// A member that holds the pipes and keeps the first signal.
 ///
 /// The member of the group writes into the pipes of the command and

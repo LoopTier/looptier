@@ -6,6 +6,11 @@ rust-version.workspace = true
 license.workspace = true
 description = "LoopTier terminal capability: the exec messages, the spawn, and the process group end."
 
+[features]
+# The relay cases hold the places of the process-table read. The hook
+# lives behind this feature.
+test-util = []
+
 [lints]
 workspace = true
 
@@ -32,6 +37,9 @@ tokio = { version = "1", features = [
 ] }
 
 [dev-dependencies]
+# The relay cases hold the places of the process-table read. The hook
+# of this crate serves them.
+lptr-cap-terminal = { path = ".", features = ["test-util"] }
 # The tests build a hostile body by hand, without the bound check of
 # this crate.
 ciborium = "0.2.2"

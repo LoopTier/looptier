@@ -91,8 +91,52 @@ pub(crate) const GROUP_SCAN_AGE: Duration = Duration::from_millis(25);
 /// threads of the runtime for other work.
 const GROUP_SCAN_LIMIT: usize = 2;
 
+/// The bound of one wait for a read of the process table.
+///
+/// The relay of a command reads the group between the steps of its
+/// end. A read that waits for a place, or a system that answers late,
+/// must not hold that relay. The value stays under the margin of the
+/// end deadline, so the second signal of a group still comes on time.
+///
+/// A wait that passes this bound answers "unknown". The end sequence
+/// of the command then runs one step more.
+const GROUP_SCAN_BOUND: Duration = Duration::from_millis(200);
+
 /// The bound of the reads of the process table that run at one time.
 static SCAN_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(GROUP_SCAN_LIMIT);
+
+/// Take every place of the process-table read. Test use only.
+///
+/// A case of the relay holds the places while a command ends. Every
+/// read of a group then waits for a place, and the bound of the wait
+/// answers. The places go back at the drop of the guard.
+///
+/// The call waits for the reads that run now. It answers nothing when
+/// the semaphore is closed, and no case closes it.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn hold_the_table_reads() -> Option<TableReadPlaces> {
+    let limit = u32::try_from(GROUP_SCAN_LIMIT).ok()?;
+    let places = SCAN_PERMITS.acquire_many(limit).await.ok()?;
+    Some(TableReadPlaces(places))
+}
+
+/// The places of the process-table read of one case. Test use only.
+///
+/// The guard holds every place. A read of a group therefore finds no
+/// place while the guard stands.
+#[cfg(any(test, feature = "test-util"))]
+pub struct TableReadPlaces(tokio::sync::SemaphorePermit<'static>);
+
+#[cfg(any(test, feature = "test-util"))]
+impl TableReadPlaces {
+    /// Give every place back.
+    ///
+    /// The drop of the guard does the same. A case that reads the
+    /// state after the places go back calls this instead.
+    pub fn release(self) {
+        drop(self.0);
+    }
+}
 
 /// The last read of the process table of this process.
 ///
@@ -113,10 +157,19 @@ static SCANS_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(test)]
 static SCANS_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How long one read of the process table holds. Test use only.
+///
+/// The hold of a moment lets a case read the number of reads that
+/// meet each other. A case of the read bound raises the value above
+/// [`GROUP_SCAN_BOUND`], so its caller leaves while the read runs on.
+#[cfg(test)]
+static SCAN_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(20);
+
 /// The count of the reads that run. Test use only.
 ///
-/// The value stands while one read runs. It holds that read for a
-/// moment, so a case reads the number of reads that meet each other.
+/// The value stands while one read runs. It holds that read for
+/// [`SCAN_HOLD_MS`], so a case reads the number of reads that meet
+/// each other.
 #[cfg(test)]
 struct ScanCount;
 
@@ -129,7 +182,7 @@ impl ScanCount {
         SCANS_TOTAL.fetch_add(1, Ordering::SeqCst);
         let now = SCANS_NOW.fetch_add(1, Ordering::SeqCst) + 1;
         SCANS_PEAK.fetch_max(now, Ordering::SeqCst);
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(SCAN_HOLD_MS.load(Ordering::SeqCst)));
         Self
     }
 }
@@ -918,25 +971,53 @@ pub(crate) async fn group_member_lives(pgid: i32, leader: u32, max_age: Duration
 /// Every other call runs a read of its own. The read blocks, so it
 /// runs as blocking work of the runtime. [`GROUP_SCAN_LIMIT`] bounds
 /// the reads that run at one time.
+///
+/// [`GROUP_SCAN_BOUND`] bounds the whole wait: the place of the read
+/// and the read itself. The caller of a slow read gets "unknown" at
+/// that bound, so the end sequence of a command keeps its schedule.
 async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
     if let Some(answer) = last_reading(pgid, leader, max_age) {
         return answer;
     }
-    let permit = SCAN_PERMITS.acquire().await;
-    if permit.is_err() {
+    let deadline = tokio::time::Instant::now() + GROUP_SCAN_BOUND;
+    match tokio::time::timeout_at(deadline, read_group(pgid, leader, max_age)).await {
+        Ok(answer) => answer,
+        // The read holds the table of the operating system. The owner
+        // of the command must not end a group that it did not read.
+        Err(_) => GroupScan::Unknown,
+    }
+}
+
+/// Read the process table for one group.
+///
+/// The call takes one of the places of the read and runs the read as
+/// blocking work. The place moves into that work, so a caller that
+/// leaves at its bound gives no place back before the read ends. The
+/// limit of the reads that run at one time therefore holds.
+///
+/// The work writes its reading into the shared value. A read whose
+/// caller left therefore still answers the next caller.
+async fn read_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
+    let Ok(permit) = SCAN_PERMITS.acquire().await else {
         // No permit stands. The owner of the command must not end a
         // group that it did not read.
         return GroupScan::Unknown;
-    }
+    };
     // Another command can finish its read while this one waits here.
     if let Some(answer) = last_reading(pgid, leader, max_age) {
         return answer;
     }
     let taken = tokio::time::Instant::now();
-    let Ok(reading) = tokio::task::spawn_blocking(move || {
+    let Ok(answer) = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         let _count = ScanCount::enter();
-        read_table(taken, pgid)
+        let reading = read_table(taken, pgid);
+        let answer = reading.answer(pgid, leader);
+        *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
+        // The place of this read goes back here, at the end of the
+        // work and not at the end of the caller.
+        drop(permit);
+        answer
     })
     .await
     else {
@@ -944,8 +1025,6 @@ async fn scan_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
         // stays open.
         return GroupScan::Unknown;
     };
-    let answer = reading.answer(pgid, leader);
-    *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
     answer
 }
 
@@ -1769,6 +1848,70 @@ mod tests {
             SCANS_TOTAL.load(Ordering::SeqCst),
             after_one,
             "commands that end together share one read"
+        );
+    }
+
+    /// A slow read answers "unknown" at the bound of the wait.
+    ///
+    /// The caller leaves at the bound. The place of the read stays
+    /// with the work, so the limit of the reads holds after that. The
+    /// late read still writes its answer, so the next caller reads it
+    /// without a read of its own.
+    ///
+    /// Falsification: drop the bound of `scan_group` (`src/spawn.rs`).
+    /// The call then waits for the whole read, the answer names the
+    /// group, and the first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_slow_read_answers_unknown_at_the_bound() {
+        use std::sync::atomic::Ordering;
+
+        /// The group of this case.
+        const SLOW_GROUP: i32 = 999_100;
+
+        /// How long the read of this case holds.
+        const HOLD: Duration = Duration::from_millis(500);
+
+        /// The age of a read that the second call accepts.
+        const LONG: Duration = Duration::from_secs(30);
+
+        let hold = u64::try_from(HOLD.as_millis()).expect("the hold must fit");
+        SCAN_HOLD_MS.store(hold, Ordering::SeqCst);
+
+        let started = tokio::time::Instant::now();
+        let answer = scan_group(SLOW_GROUP, 1, Duration::ZERO).await;
+        let took = started.elapsed();
+        let places_now = SCAN_PERMITS.available_permits();
+
+        assert_eq!(answer, GroupScan::Unknown, "the slow read answers open");
+        assert!(
+            took < GROUP_SCAN_BOUND * 2,
+            "the caller leaves at the bound of the wait: {took:?}"
+        );
+        assert_eq!(
+            places_now,
+            GROUP_SCAN_LIMIT - 1,
+            "the place of the read stays with the work"
+        );
+
+        // The read ends and writes its answer. The next caller takes
+        // that answer, so the late read still serves the command.
+        tokio::time::sleep(HOLD).await;
+        let total = SCANS_TOTAL.load(Ordering::SeqCst);
+        let late = scan_group(SLOW_GROUP, 1, LONG).await;
+        assert_eq!(
+            late,
+            GroupScan::NoMember,
+            "the late read answers the next caller"
+        );
+        assert_eq!(
+            SCANS_TOTAL.load(Ordering::SeqCst),
+            total,
+            "the next caller needs no read of its own"
+        );
+        assert_eq!(
+            SCAN_PERMITS.available_permits(),
+            GROUP_SCAN_LIMIT,
+            "the place goes back at the end of the read"
         );
     }
 
