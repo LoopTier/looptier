@@ -823,25 +823,25 @@ fn ghost_peers_do_not_block_real_peer() {
 }
 
 /// The virtual address of the seed profile of the overlay case.
-#[cfg(feature = "net-easytier")]
+#[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_SEED_ADDR: &str = "198.51.100.11";
 
 /// The virtual address of the joiner profile of the overlay case.
-#[cfg(feature = "net-easytier")]
+#[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_JOIN_ADDR: &str = "198.51.100.12";
 
 /// The overlay port of a seed profile.
 ///
 /// The value matches the listener port of the embedded stack.
-#[cfg(feature = "net-easytier")]
+#[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_SEED_PORT: u16 = 21_010;
 
 /// The network identifier of the overlay case.
-#[cfg(feature = "net-easytier")]
+#[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_NETWORK_ID: &str = "discover-link-net";
 
 /// The network secret of the overlay case.
-#[cfg(feature = "net-easytier")]
+#[cfg(all(feature = "net-easytier", target_os = "linux"))]
 const OVERLAY_NETWORK_SECRET: &str = "discover-link-secret";
 
 /// Start a service with local discovery off.
