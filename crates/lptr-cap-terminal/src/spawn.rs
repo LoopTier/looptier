@@ -1634,6 +1634,56 @@ mod tests {
         );
     }
 
+    /// A process that waits for its parent is no member.
+    ///
+    /// The list of a group holds every process of it, and a process
+    /// that ended stands in that list until its parent reads the end.
+    /// Such a process runs nothing, so the read of its state drops it.
+    ///
+    /// A process number without a process leaves the state open. The
+    /// end sequence of that command then runs one step more.
+    ///
+    /// Falsification: drop the `SZOMB` arm of `member_state`
+    /// (`src/spawn.rs`). The child of this case then reads as a live
+    /// member and the case goes RED at its bound.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_process_that_waits_for_its_parent_is_no_member() {
+        /// The bound of the wait for the end of the child.
+        const BOUND: Duration = Duration::from_secs(5);
+
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("the child must start");
+        let pid = libc::pid_t::try_from(child.id()).expect("the number must fit");
+        assert!(
+            matches!(member_state(pid), TableEntry::Live(_)),
+            "a process that runs is a member of its group"
+        );
+
+        // The child ends and waits for this process. No call reads
+        // that end before the assertion below.
+        let deadline = std::time::Instant::now() + BOUND;
+        let mut state = member_state(pid);
+        while state != TableEntry::Gone && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            state = member_state(pid);
+        }
+        let ended = state;
+        child.wait().expect("the child must be reaped");
+
+        assert_eq!(
+            ended,
+            TableEntry::Gone,
+            "a process that waits for its parent is no member"
+        );
+        assert_eq!(
+            member_state(libc::pid_t::MAX),
+            TableEntry::Unknown,
+            "a number without a process leaves the state open"
+        );
+    }
+
     /// The reads of the process table hold a bound, and commands
     /// share one read.
     ///
