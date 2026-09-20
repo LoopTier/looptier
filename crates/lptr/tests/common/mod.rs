@@ -450,11 +450,61 @@ pub struct ServiceCapture {
     pub stderr_read_error: Option<String>,
 }
 
+/// The source of the local discovery of one Service.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum LocalDiscovery {
+    /// The Service uses the discovery daemon of the platform.
+    Platform,
+    /// The Service reaches no discovery daemon.
+    Blocked,
+}
+
+/// The sandbox tool of macOS.
+#[cfg(target_os = "macos")]
+const SANDBOX_TOOL: &str = "/usr/bin/sandbox-exec";
+
+/// The sandbox rule that hides the Bonjour daemon.
+///
+/// The rule denies the socket of mDNSResponder and allows every other
+/// operation. The client library of the Service then reports that the
+/// daemon does not run. The rule also stops each name lookup of the
+/// Service, so every address of such a case must be numeric.
+#[cfg(target_os = "macos")]
+const NO_BONJOUR_PROFILE: &str = "(version 1)(allow default)\
+     (deny network-outbound (literal \"/private/var/run/mDNSResponder\"))";
+
+/// Build the command that starts one Service.
+///
+/// A blocked Service on macOS runs under the sandbox rule. The tool
+/// replaces itself with the Service, so the process keeps one
+/// identifier. Linux needs no wrapper here: the environment of the
+/// child holds the invalid bus address.
+fn service_command(discovery: LocalDiscovery) -> std::process::Command {
+    let bin = assert_cmd::cargo::cargo_bin("lptr");
+    match discovery {
+        LocalDiscovery::Platform => std::process::Command::new(bin),
+        LocalDiscovery::Blocked => {
+            #[cfg(target_os = "macos")]
+            {
+                let mut cmd = std::process::Command::new(SANDBOX_TOOL);
+                cmd.args(["-p", NO_BONJOUR_PROFILE]).arg(bin);
+                cmd
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                std::process::Command::new(bin)
+            }
+        }
+    }
+}
+
 /// Builder for a `ServiceProcess` with extra configuration.
 #[allow(dead_code)]
 pub struct ServiceProcessBuilder {
     data_dir: std::path::PathBuf,
     env_vars: Vec<(String, String)>,
+    discovery: LocalDiscovery,
 }
 
 #[allow(dead_code)]
@@ -465,9 +515,20 @@ impl ServiceProcessBuilder {
         self
     }
 
+    /// Keep the Service away from the discovery daemon of the platform.
+    ///
+    /// Linux: an invalid bus address stops the Avahi contact. macOS: a
+    /// sandbox rule denies the socket of mDNSResponder. The Service
+    /// then finds no Point over the local network, and it advertises
+    /// itself to none. A case with one overlay keeps one path.
+    pub fn without_local_discovery(mut self) -> Self {
+        self.discovery = LocalDiscovery::Blocked;
+        self
+    }
+
     /// Spawn the service and wait for the ready line.
     pub fn start(self) -> ServiceProcess {
-        ServiceProcess::start_inner(&self.data_dir, &self.env_vars)
+        ServiceProcess::start_inner(&self.data_dir, &self.env_vars, self.discovery)
     }
 }
 
@@ -478,6 +539,7 @@ impl ServiceProcess {
         ServiceProcessBuilder {
             data_dir: data_dir.to_path_buf(),
             env_vars: Vec::new(),
+            discovery: LocalDiscovery::Platform,
         }
     }
 
@@ -489,17 +551,26 @@ impl ServiceProcess {
     /// `captured_stdout` and `captured_stderr`.
     #[allow(dead_code)]
     pub fn start(data_dir: &std::path::Path) -> Self {
-        Self::start_inner(data_dir, &[])
+        Self::start_inner(data_dir, &[], LocalDiscovery::Platform)
     }
 
     /// Internal constructor shared by `start` and the builder.
-    fn start_inner(data_dir: &std::path::Path, extra_env: &[(String, String)]) -> Self {
-        let bin = assert_cmd::cargo::cargo_bin("lptr");
-        let mut cmd = std::process::Command::new(bin);
+    fn start_inner(
+        data_dir: &std::path::Path,
+        extra_env: &[(String, String)],
+        discovery: LocalDiscovery,
+    ) -> Self {
+        let mut cmd = service_command(discovery);
         cmd.env("LPTR_DATA_DIR", data_dir)
             .args(["service", "run"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if discovery == LocalDiscovery::Blocked {
+            // An invalid address stops the contact with the system bus.
+            // The Avahi client of the Service then reaches no daemon.
+            let bus = format!("unix:path=/nonexistent-{}", std::process::id());
+            cmd.env("DBUS_SYSTEM_BUS_ADDRESS", bus);
+        }
         for (key, value) in extra_env {
             cmd.env(key, value);
         }
@@ -867,4 +938,22 @@ pub fn detail_field(stdout: &str, label: &str) -> Option<String> {
         .lines()
         .find_map(|line| line.strip_prefix(prefix.as_str()))
         .map(|value| value.trim().to_string())
+}
+
+/// The network name of the local path in the list of `point paths`.
+#[allow(dead_code)]
+pub const LOCAL_NETWORK: &str = "local";
+
+/// Report whether one path list holds a row of the local network.
+///
+/// The Service writes a local row for a Point of its discovery cache
+/// alone. A row of that kind therefore proves a live local discovery.
+/// The first word of a row is the network name. A star can lead the
+/// row, and the test reads the list under the C locale.
+#[allow(dead_code)]
+pub fn holds_local_row(paths_out: &str) -> bool {
+    paths_out
+        .lines()
+        .filter_map(|line| line.trim_start_matches('*').split_whitespace().next())
+        .any(|network| network == LOCAL_NETWORK)
 }

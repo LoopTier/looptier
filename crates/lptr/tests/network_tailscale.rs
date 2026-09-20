@@ -7,8 +7,8 @@ mod common;
 use common::headscale::join_one;
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
-    ServiceProcess, address_hint, detail_field, lptr_cmd, profile_id_of, record_of, request_ids,
-    wait_for_overlay_peer,
+    ServiceProcess, address_hint, detail_field, holds_local_row, lptr_cmd, profile_id_of,
+    record_of, request_ids, wait_for_overlay_peer,
 };
 use std::process::{Command, Stdio};
 
@@ -1031,19 +1031,29 @@ enum ServiceLog {
     TargetDebug,
 }
 
-/// Start an overlay-only Service that writes its debug records.
-fn debug_overlay_service(data_dir: &std::path::Path) -> ServiceProcess {
-    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
+/// Start a Service that no peer reaches over the local network.
+///
+/// The builder stops the contact with the discovery daemon of the
+/// platform. The tailnet is then the only path of the Service.
+fn isolated_service(data_dir: &std::path::Path) -> ServiceProcess {
+    ServiceProcess::builder(data_dir)
+        .without_local_discovery()
+        .start()
+}
+
+/// Start an isolated Service that writes its debug records.
+fn isolated_debug_service(data_dir: &std::path::Path) -> ServiceProcess {
     ServiceProcess::builder(data_dir)
         .env("RUST_LOG", "debug")
-        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .without_local_discovery()
         .start()
 }
 
 /// Two Services on one tailnet, with the grant of the Target.
 ///
-/// Both Services reach each other over the tailnet alone. An invalid
-/// D-Bus address silences the local discovery of each one.
+/// Both Services reach each other over the tailnet alone. Neither one
+/// reaches the discovery daemon of the platform, so the local network
+/// carries no candidate of this case.
 ///
 /// The fixture drives the real offer of the Target. The Controller then
 /// holds the control marker, and the Target holds the grant. The same
@@ -1079,10 +1089,10 @@ impl LinkedTailnet {
         let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
         let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
 
-        let controller_service = overlay_only_service(controller_dir.path());
+        let controller_service = isolated_service(controller_dir.path());
         let target_service = match log {
-            ServiceLog::Default => overlay_only_service(target_dir.path()),
-            ServiceLog::TargetDebug => debug_overlay_service(target_dir.path()),
+            ServiceLog::Default => isolated_service(target_dir.path()),
+            ServiceLog::TargetDebug => isolated_debug_service(target_dir.path()),
         };
         join_one(
             controller_dir.path(),
@@ -1185,10 +1195,9 @@ impl LinkedTailnet {
 
     /// Assert that the overlay carries the Session of the Target.
     ///
-    /// The path list marks the active path with a star. The invalid
-    /// D-Bus address silences Avahi, not Bonjour. On Linux the overlay
-    /// is the only path. On macOS the Local candidate can win, so the
-    /// case asserts the overlay row alone there.
+    /// The path list marks the active path with a star. Both Services
+    /// reach no discovery daemon, so the list holds no local row. The
+    /// overlay row is therefore the active row on every platform.
     fn assert_overlay_path(&self) {
         let listed = lptr_cmd(self.controller_dir())
             .env("LC_ALL", "C")
@@ -1197,11 +1206,14 @@ impl LinkedTailnet {
             .output()
             .expect("the path list must run");
         let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+        assert!(
+            !holds_local_row(&text),
+            "the local network must reach no Point of this case: {text}"
+        );
         let row = text
             .lines()
             .find(|line| line.contains(&self.controller_profile))
             .unwrap_or_else(|| panic!("the path list must hold the overlay row: {text}"));
-        #[cfg(target_os = "linux")]
         assert!(
             row.starts_with('*'),
             "the overlay row must be the active path: [{row}]"
@@ -1360,7 +1372,8 @@ fn wait_bounded(
 ///
 /// The case counts both streams as they arrive. It holds no phase in
 /// memory. The command line writes no line of its own, so no deadline
-/// ended the stream.
+/// ended the stream. The path list names the overlay row as the active
+/// path, so the tailnet carried the command.
 ///
 /// Falsification: drop one block of `relay`
 /// (`lptr-cap-terminal/src/provider.rs`) after the first megabyte. The
@@ -1422,6 +1435,7 @@ fn lan_one_gib_across_key_update_exact_count() {
         Some(7),
         "the command line exits with the code of the command"
     );
+    linked.assert_overlay_path();
 
     // The record of the refresh can lag the end of the command line.
     assert!(

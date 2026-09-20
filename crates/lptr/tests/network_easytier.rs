@@ -5,7 +5,9 @@
 mod common;
 
 use common::link::{Pick, drive_grant_add_network, self_device_id};
-use common::{ServiceProcess, address_hint, lptr_cmd, profile_id_of, record_of, request_ids};
+use common::{
+    ServiceProcess, address_hint, holds_local_row, lptr_cmd, profile_id_of, record_of, request_ids,
+};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_ipc::{
     CMD_NETWORK_ADD, CMD_NETWORK_LIST, CMD_NETWORK_PEERS, CMD_NETWORK_SHOW, ClientMsg,
@@ -39,6 +41,18 @@ fn debug_overlay_service(data_dir: &std::path::Path) -> ServiceProcess {
     ServiceProcess::builder(data_dir)
         .env("RUST_LOG", "debug")
         .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
+        .start()
+}
+
+/// Start a Service that no peer reaches over the local network.
+///
+/// The builder stops the contact with the discovery daemon of the
+/// platform. The EasyTier network is then the only path of the
+/// Service. The Service writes its debug records.
+fn isolated_debug_service(data_dir: &std::path::Path) -> ServiceProcess {
+    ServiceProcess::builder(data_dir)
+        .env("RUST_LOG", "debug")
+        .without_local_discovery()
         .start()
 }
 
@@ -712,8 +726,9 @@ const TWO_STREAM_COMMAND: &str = "echo one; echo first 1>&2; echo two; echo seco
 /// code.
 ///
 /// The seed is the Controller and the joiner is the Target. Both
-/// Services reach each other over the overlay alone. An invalid D-Bus
-/// address silences the local discovery of each one.
+/// Services reach each other over the overlay alone. Neither one
+/// reaches the discovery daemon of the platform, so the local network
+/// carries no candidate of this case.
 ///
 /// The Target offers control of itself, so the grant comes from the
 /// real ceremony. The command then writes to both descriptors in turn
@@ -729,8 +744,8 @@ fn lan_exec_over_easytier() {
     let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
 
-    let _controller_service = debug_overlay_service(controller_dir.path());
-    let _target_service = debug_overlay_service(target_dir.path());
+    let _controller_service = isolated_debug_service(controller_dir.path());
+    let _target_service = isolated_debug_service(target_dir.path());
 
     add_grant_profile(controller_dir.path(), "et-a", SEED_ADDR, None);
     assert!(
@@ -838,14 +853,16 @@ fn lan_exec_over_easytier() {
         .output()
         .expect("the path list must run");
     let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
-    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
-    // the overlay is the only path. On macOS the Local candidate can
-    // win, so the case asserts the overlay row alone.
+    // Both Services reach no discovery daemon, so the list holds no
+    // local row. The overlay row is the active row on every platform.
+    assert!(
+        !holds_local_row(&paths_out),
+        "the local network must reach no Point of this case: {paths_out}"
+    );
     let overlay_row = paths_out
         .lines()
         .find(|line| line.contains(&controller_profile))
         .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
-    #[cfg(target_os = "linux")]
     assert!(
         overlay_row.starts_with('*'),
         "the overlay row must be the active path: [{overlay_row}]"
