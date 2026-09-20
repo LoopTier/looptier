@@ -249,6 +249,7 @@ fn rejoin_and_errors() {
         let list2 = lptr_cmd(tmp.path())
             .env("LC_ALL", "C")
             .args(["network", "list"])
+            .timeout(std::time::Duration::from_secs(10))
             .output()
             .unwrap();
         let list2_out = String::from_utf8_lossy(&list2.stdout);
@@ -1582,8 +1583,104 @@ fn scan_dir_for_bytes(dir: &std::path::Path, needle: &[u8]) -> usize {
 
 // -- Fixture helpers -------------------------------------------------------
 
-struct HeadscaleFixture {
+/// The bound of the start of one headscale server.
+const SERVER_START_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The bound of one administrative call of the fixture.
+///
+/// A call of headscale ends in about one second. The bound holds a
+/// loaded host, and it ends a call that never answers.
+const ADMIN_CALL_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A running headscale server that its drop ends.
+///
+/// The guard owns the child from the spawn on. Every end of the start,
+/// a panic included, therefore ends the server and reaps it.
+struct ServerChild {
+    /// The server process.
     child: std::process::Child,
+}
+
+impl ServerChild {
+    /// Spawn one headscale server with the given configuration.
+    fn spawn(bin: &std::path::Path, config_path: &str) -> Self {
+        let child = Command::new(bin)
+            .args(["serve", "--config", config_path])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the headscale server must start");
+        Self { child }
+    }
+
+    /// Report the end of the server, or `None` while it runs.
+    fn ended(&mut self) -> Option<std::process::ExitStatus> {
+        self.child.try_wait().ok().flatten()
+    }
+}
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        // Check whether the process already exited before sending a
+        // signal. This avoids killing a reused PID.
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Err(_) => return,
+            Ok(None) => {}
+        }
+        // Send SIGTERM for a clean shutdown.
+        let pid = self.child.id() as i32;
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        // Wait up to 2 seconds for the process to exit.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(_) => break,
+            }
+        }
+        // SIGKILL as a fallback.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Run one administrative call of the fixture inside a bound.
+///
+/// The call reads both streams of the command in the background. It
+/// kills and reaps a command that passes the bound. It then fails with
+/// the label, the elapsed time, and the captured output.
+fn admin_call(bin: &std::path::Path, args: &[&str], label: &str) -> std::process::Output {
+    let started = std::time::Instant::now();
+    let output = assert_cmd::Command::new(bin)
+        .args(args)
+        .timeout(ADMIN_CALL_BOUND)
+        .output()
+        .unwrap_or_else(|e| panic!("the {label} call of the fixture must run: {e}"));
+    assert!(
+        output.status.success(),
+        "the {label} call must succeed inside {ADMIN_CALL_BOUND:?}; it took {:?}: {} {}",
+        started.elapsed(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+struct HeadscaleFixture {
+    /// The guard of the server process. Its drop ends the server.
+    ///
+    /// The field comes first, so the server ends before the fixture
+    /// removes its directory.
+    _server: ServerChild,
     url: String,
     config_path: String,
     _dir: tempfile::TempDir,
@@ -1625,24 +1722,29 @@ impl HeadscaleFixture {
             dk = dir.path().join("derp.key").display(),
         );
         std::fs::write(&cfg_path, &config).unwrap();
-        let child = Command::new(bin)
-            .args(["serve", "--config", cfg_path.to_str().unwrap()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut server = ServerChild::spawn(
+            bin,
+            cfg_path
+                .to_str()
+                .expect("the configuration path must be text"),
+        );
+        // The guard holds the server. A panic of the deadline therefore
+        // ends it and reaps it.
+        let deadline = std::time::Instant::now() + SERVER_START_BOUND;
         loop {
-            if std::time::Instant::now() > deadline {
-                panic!("headscale did not start");
-            }
             if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
                 break;
             }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the headscale server must listen inside {SERVER_START_BOUND:?}; \
+                 the server ended with {:?}",
+                server.ended()
+            );
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         Self {
-            child,
+            _server: server,
             url,
             config_path: cfg_path.to_string_lossy().into_owned(),
             _dir: dir,
@@ -1654,17 +1756,14 @@ impl HeadscaleFixture {
     /// The key is not reusable, so a second join with the same key must
     /// fail with the reason from the control server.
     fn create_user_and_key(&self, bin: &std::path::Path, user: &str) -> String {
-        let o = Command::new(bin)
-            .args(["--config", &self.config_path, "users", "create", user])
-            .output()
-            .unwrap();
-        assert!(
-            o.status.success(),
-            "create user: {}",
-            String::from_utf8_lossy(&o.stderr)
+        admin_call(
+            bin,
+            &["--config", &self.config_path, "users", "create", user],
+            "user create",
         );
-        let o = Command::new(bin)
-            .args([
+        let key = admin_call(
+            bin,
+            &[
                 "--config",
                 &self.config_path,
                 "preauthkeys",
@@ -1673,53 +1772,14 @@ impl HeadscaleFixture {
                 "1",
                 "--expiration",
                 "1h",
-            ])
-            .output()
-            .unwrap();
-        assert!(
-            o.status.success(),
-            "create key: {}",
-            String::from_utf8_lossy(&o.stderr)
+            ],
+            "key create",
         );
-        String::from_utf8_lossy(&o.stdout)
+        String::from_utf8_lossy(&key.stdout)
             .lines()
             .last()
             .unwrap_or("")
             .trim()
             .to_string()
-    }
-}
-
-impl Drop for HeadscaleFixture {
-    fn drop(&mut self) {
-        // Check whether the process already exited before sending a
-        // signal. This avoids killing a reused PID.
-        match self.child.try_wait() {
-            Ok(Some(_)) => return,
-            Err(_) => return,
-            Ok(None) => {}
-        }
-        // Send SIGTERM for a clean shutdown.
-        let pid = self.child.id() as i32;
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        // Wait up to 2 seconds for the process to exit.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) => {
-                    if std::time::Instant::now() >= deadline {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Err(_) => break,
-            }
-        }
-        // SIGKILL as a fallback.
-        let _ = self.child.kill();
-        let _ = self.child.wait();
     }
 }

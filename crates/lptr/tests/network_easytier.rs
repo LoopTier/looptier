@@ -1287,6 +1287,7 @@ fn two_profiles() {
             let list = lptr_cmd(dir)
                 .env("LC_ALL", "C")
                 .args(["network", "list"])
+                .timeout(std::time::Duration::from_secs(10))
                 .output()
                 .unwrap();
             let list_out = String::from_utf8_lossy(&list.stdout);
