@@ -285,23 +285,21 @@ msg-exec-ended-by-signal = команда завершилась сигнало�
 msg-exec-stopped = команда остановилась
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+header-controller = УПРАВЛЯЮЩАЯ ТОЧКА
+header-started = ЗАПУЩЕН
+header-command = КОМАНДА
+msg-no-processes = нет процессов
+error-process-not-found = ни один процесс этой службы не имеет такого ID
+state-starting = запускается
+state-running = работает
+state-ending = завершается
+kind-terminal = терминал
+kind-agent = агент
+label-process-id = ID процесса
+label-controller = Управляющая точка
+label-started = Запущен
+label-command = Команда
+label-directory = Каталог
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = процесс { $id } завершился по сигналу { $number } ({ $name })

@@ -282,23 +282,21 @@ msg-exec-ended-by-signal = lệnh đã kết thúc bởi tín hiệu { $number }
 msg-exec-stopped = lệnh đã dừng
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+header-controller = ĐIỀU KHIỂN
+header-started = BẮT ĐẦU
+header-command = LỆNH
+msg-no-processes = không có tiến trình nào
+error-process-not-found = không có tiến trình nào của dịch vụ này có ID đó
+state-starting = khởi động
+state-running = chạy
+state-ending = kết thúc
+kind-terminal = đầu cuối
+kind-agent = tác nhân
+label-process-id = ID tiến trình
+label-controller = Điều khiển
+label-started = Bắt đầu
+label-command = Lệnh
+label-directory = Thư mục
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = tiến trình { $id } đã kết thúc bởi tín hiệu { $number } ({ $name })

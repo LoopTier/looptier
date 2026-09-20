@@ -274,23 +274,21 @@ msg-exec-ended-by-signal = perintah berakhir dengan sinyal { $number } ({ $name 
 msg-exec-stopped = perintah berhenti
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
+header-controller = PENGONTROL
+header-started = DIMULAI
+header-command = PERINTAH
+msg-no-processes = tidak ada proses
+error-process-not-found = tidak ada proses dengan ID tersebut pada layanan ini
+state-starting = dimulai
+state-running = berjalan
+state-ending = berakhir
 kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+kind-agent = agen
+label-process-id = ID Proses
+label-controller = Pengontrol
+label-started = Dimulai
+label-command = Perintah
+label-directory = Direktori
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = proses { $id } berakhir dengan sinyal { $number } ({ $name })

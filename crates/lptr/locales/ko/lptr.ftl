@@ -283,23 +283,21 @@ msg-exec-ended-by-signal = 명령이 시그널 { $number } ({ $name })로 종료
 msg-exec-stopped = 명령이 중지되었습니다
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+header-controller = 제어 포인트
+header-started = 시작 시각
+header-command = 명령
+msg-no-processes = 프로세스가 없습니다
+error-process-not-found = 이 서비스에는 해당 ID의 프로세스가 없습니다
+state-starting = 시작
+state-running = 실행
+state-ending = 종료
+kind-terminal = 터미널
+kind-agent = 에이전트
+label-process-id = 프로세스 ID
+label-controller = 제어 포인트
+label-started = 시작 시각
+label-command = 명령
+label-directory = 작업 디렉터리
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = 프로세스 { $id }이(가) 시그널 { $number } ({ $name })로 종료되었습니다

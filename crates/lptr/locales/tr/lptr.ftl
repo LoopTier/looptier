@@ -275,23 +275,21 @@ msg-exec-ended-by-signal = komut, { $number } ({ $name }) sinyaliyle sona erdi
 msg-exec-stopped = komut durdu
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
-header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+header-id = KİMLİK
+header-controller = KONTROL EDEN
+header-started = BAŞLAMA ZAMANI
+header-command = KOMUT
+msg-no-processes = süreç yok
+error-process-not-found = bu hizmette bu kimliğe sahip bir süreç yok
+state-starting = başlıyor
+state-running = çalışıyor
+state-ending = sonlanıyor
+kind-terminal = uçbirim
+kind-agent = ajan
+label-process-id = Süreç Kimliği
+label-controller = Kontrol eden
+label-started = Başlama zamanı
+label-command = Komut
+label-directory = Dizin
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = { $id } süreci { $number } ({ $name }) sinyaliyle sona erdi

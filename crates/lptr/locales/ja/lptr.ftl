@@ -275,23 +275,21 @@ msg-exec-ended-by-signal = コマンドはシグナル { $number }（{ $name }�
 msg-exec-stopped = コマンドが停止しました
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+header-controller = 制御元
+header-started = 開始日時
+header-command = コマンド
+msg-no-processes = プロセスはありません
+error-process-not-found = このサービスにその ID のプロセスはありません
+state-starting = 開始中
+state-running = 実行中
+state-ending = 終了中
+kind-terminal = ターミナル
+kind-agent = エージェント
+label-process-id = プロセス ID
+label-controller = 制御元
+label-started = 開始日時
+label-command = コマンド
+label-directory = 作業ディレクトリ
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = プロセス { $id } はシグナル { $number }（{ $name }）で終了しました

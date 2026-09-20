@@ -282,23 +282,21 @@ msg-exec-ended-by-signal = el comando terminó con la señal { $number } ({ $nam
 msg-exec-stopped = el comando se detuvo
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
+header-controller = CONTROLADOR
+header-started = INICIADO
+header-command = COMANDO
+msg-no-processes = no hay procesos
+error-process-not-found = ningún proceso de este servicio tiene ese ID
+state-starting = iniciando
+state-running = activo
+state-ending = finalizando
 kind-terminal = terminal
-kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+kind-agent = agente
+label-process-id = ID del proceso
+label-controller = Controlador
+label-started = Iniciado
+label-command = Comando
+label-directory = Directorio
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = el proceso { $id } terminó con la señal { $number } ({ $name })

@@ -275,23 +275,21 @@ msg-exec-ended-by-signal = 命令因信号 { $number }（{ $name }）而结束
 msg-exec-stopped = 命令已停止
 
 # -- The process table --
-# The lines below hold the English text. The translation pass of
-# this feature replaces them.
 header-id = ID
-header-controller = CONTROLLER
-header-started = STARTED
-header-command = COMMAND
-msg-no-processes = no processes
-error-process-not-found = no process of this service holds that ID
-state-starting = starting
-state-running = running
-state-ending = ending
-kind-terminal = terminal
+header-controller = 控制方
+header-started = 启动时间
+header-command = 命令
+msg-no-processes = 没有进程
+error-process-not-found = 此服务中没有该 ID 的进程
+state-starting = 启动中
+state-running = 运行中
+state-ending = 结束中
+kind-terminal = 终端
 kind-agent = agent
-label-process-id = Process ID
-label-controller = Controller
-label-started = Started
-label-command = Command
-label-directory = Directory
+label-process-id = 进程 ID
+label-controller = 控制方
+label-started = 启动时间
+label-command = 命令
+label-directory = 工作目录
 label-pid = PID
-msg-process-stopped = the process { $id } ended with signal { $number } ({ $name })
+msg-process-stopped = 进程 { $id } 因信号 { $number }（{ $name }）而结束
