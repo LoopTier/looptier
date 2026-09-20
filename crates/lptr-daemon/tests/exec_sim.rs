@@ -165,6 +165,11 @@ async fn two_execs_run_on_two_streams() {
 /// The command writes every byte value. The Controller compares the
 /// bytes with the reference.
 ///
+/// The case writes the reference into a file. The command is one
+/// `cat` of that path. The Target runs the login shell of the user,
+/// and the shells differ in their escape rules. A path holds no
+/// escape, so every login shell gives the same bytes.
+///
 /// Falsification: let the output field of `ExecMsg` drop its byte
 /// string helper (`lptr-cap-terminal/src/wire.rs`). The body then
 /// carries numbers, and the length of the message breaks the frame
@@ -173,27 +178,47 @@ async fn two_execs_run_on_two_streams() {
 async fn binary_bytes_unchanged() {
     let mut fixture = ExecFixture::start().await;
     let stream_id = fixture.open_exec().await;
-    // The command writes 64 KiB of every byte value, in order.
-    fixture
-        .start_command(
-            stream_id,
-            "for i in $(seq 1 256); do printf '%b' \
-             \"$(printf '\\\\%03o' $(seq 0 255))\"; done",
-        )
-        .await;
-
-    let result = fixture.read_exec(stream_id).await;
-    assert_eq!(result.code, Some(0), "the command must end with zero");
+    // The reference holds 64 KiB of every byte value, in order.
     let mut reference = Vec::new();
     for _ in 0..256 {
         reference.extend(0u8..=255);
     }
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let source = dir.path().join("bytes.bin");
+    std::fs::write(&source, &reference).expect("the reference file must be written");
+    let path = source.display().to_string();
+    // The child of the fixture reads the file as the same user.
+    assert!(
+        std::fs::read(&source).is_ok_and(|bytes| bytes == reference),
+        "the case must read the file back"
+    );
+    // A space in the path would need a quote of the shell.
+    assert!(
+        !path.contains(char::is_whitespace),
+        "the path must hold no space: {path}"
+    );
+    fixture
+        .start_command(stream_id, &format!("cat {path}"))
+        .await;
+
+    let result = fixture.read_exec(stream_id).await;
+    assert_eq!(result.code, Some(0), "the command must end with zero");
     assert_eq!(
         result.stdout.len(),
         reference.len(),
         "the byte count must match"
     );
     assert_eq!(result.stdout, reference, "every byte must cross unchanged");
+    assert_eq!(
+        result.stdout.iter().filter(|byte| **byte == 0x0a).count(),
+        256,
+        "every line feed must cross"
+    );
+    assert_eq!(
+        result.stdout.iter().filter(|byte| **byte == 0x0d).count(),
+        256,
+        "every carriage return must cross"
+    );
 }
 
 /// One exec crosses a key update of the channel.
