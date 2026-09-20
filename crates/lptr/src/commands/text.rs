@@ -124,6 +124,29 @@ mod tests {
         assert_eq!(visible("a\u{e000}b"), "a\\u{e000}b");
     }
 
+    /// Every invisible character of a command text becomes its escape.
+    ///
+    /// The word joiner and the invisible operators carry no column.
+    /// The language tag, the variation selector, and the combining
+    /// grapheme joiner carry none either. Each one stands as its
+    /// escape, so the owner reads what the process ran.
+    ///
+    /// An emoji with a variation selector therefore reads as the
+    /// emoji and the escape of that selector.
+    ///
+    /// Falsification: start the range of the word joiner at U+2065 in
+    /// `HIDDEN_RANGES` (`lptr-trust/src/sanitize.rs`). The first
+    /// assertion then goes RED.
+    #[test]
+    fn an_invisible_character_becomes_an_escape() {
+        assert_eq!(visible("a\u{2060}b"), "a\\u{2060}b");
+        assert_eq!(visible("a\u{2064}b"), "a\\u{2064}b");
+        assert_eq!(visible("a\u{e0001}b"), "a\\u{e0001}b");
+        assert_eq!(visible("a\u{fe0f}b"), "a\\u{fe0f}b");
+        assert_eq!(visible("a\u{34f}b"), "a\\u{34f}b");
+        assert_eq!(visible_one_line("echo \u{2764}\u{fe0f}"), "echo ❤\\u{fe0f}");
+    }
+
     /// A line break takes the form of its line.
     ///
     /// A row of a table holds one space, and a field holds the escape.
