@@ -79,6 +79,11 @@ struct StreamLog {
     /// A Controller that grants no credit holds the last message of a
     /// command this way.
     holding_exit: AtomicBool,
+    /// Whether the start message of the provider waits.
+    ///
+    /// A case holds that message and ends the stream while it waits.
+    /// The send then fails, as it does for a Session that is gone.
+    holding_start: AtomicBool,
     /// The wake-up of a send that waits.
     release: Notify,
     /// A flag that never stands. Every other message passes at once.
@@ -91,15 +96,29 @@ impl StreamLog {
         self.holding_output.store(true, Ordering::SeqCst);
     }
 
+    /// End the stream of the Controller.
+    ///
+    /// Every send of the provider fails after this call. The Session
+    /// of the Controller is gone.
+    fn drop_stream(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
     /// Hold the exit message of the provider.
     fn hold_exit(&self) {
         self.holding_exit.store(true, Ordering::SeqCst);
+    }
+
+    /// Hold the start message of the provider.
+    fn hold_start(&self) {
+        self.holding_start.store(true, Ordering::SeqCst);
     }
 
     /// Let every held message of the provider pass.
     fn release(&self) {
         self.holding_output.store(false, Ordering::SeqCst);
         self.holding_exit.store(false, Ordering::SeqCst);
+        self.holding_start.store(false, Ordering::SeqCst);
         self.release.notify_waiters();
     }
 
@@ -200,6 +219,7 @@ impl ExecStream for FakeStream {
             let holds = match message {
                 ExecMsg::Output { .. } => &log.holding_output,
                 ExecMsg::Exit { .. } => &log.holding_exit,
+                ExecMsg::Started { .. } => &log.holding_start,
                 _ => &log.never_holds,
             };
             loop {
@@ -1349,6 +1369,67 @@ async fn end_of_child(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     None
+}
+
+/// A lost start message ends the command on the recorded deadline.
+///
+/// The send of the start message fails when the Session of the
+/// Controller is gone. The command then ends through the normal
+/// sequence. The deadline of the registry bounds the two signals, the
+/// status of the shell, and the entry.
+///
+/// Falsification: give that path its own grace with `end_group` in
+/// `TerminalProvider::handle` (`src/provider.rs`). The deaf member
+/// then holds the command for five seconds and the case goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_start_message_ends_the_command_on_the_deadline() {
+    /// The deadline that the registry of this case records.
+    const SHORT_END: Duration = Duration::from_secs(2);
+
+    let dir = tempfile::TempDir::new().expect("the directory must exist");
+    let pid_file = dir.path().join("member.pid");
+    let fixture = Fixture::start();
+    // The start message of the provider waits here.
+    fixture.log.hold_start();
+    // The member keeps the first signal and holds no pipe.
+    fixture
+        .start_one_word(&format!(
+            "(trap '' TERM; while true; do sleep 1; done) </dev/null >/dev/null 2>&1 &              echo $! > {}; exit 0",
+            pid_file.display()
+        ))
+        .await;
+    let pgid = fixture.wait_for_group().await;
+    let member = member_pid(&pid_file).await;
+    fixture.log.wait_for_a_held_send().await;
+
+    // The Session of the Controller ends while the start message
+    // waits. The Service records the deadline of the end.
+    fixture.log.drop_stream();
+    fixture
+        .registry
+        .record(tokio::time::Instant::now() + SHORT_END);
+    let registry = Arc::clone(&fixture.registry);
+    let started = std::time::Instant::now();
+    fixture.log.release();
+    fixture.finish().await;
+    let took = started.elapsed();
+    let gone = process_gone_within(member, MARGIN).await;
+    end_process(member);
+
+    assert!(gone, "the second signal must end the member");
+    assert!(
+        took < SHORT_END + MARGIN,
+        "the command keeps the deadline of the registry: {took:?}"
+    );
+    assert!(
+        group_ended(pgid).await,
+        "no member of the group outlives the command"
+    );
+    assert_eq!(registry.len(), 0, "the entry must leave the registry");
+    assert!(
+        registry.removed_end().is_some(),
+        "the entry carries the status of its shell"
+    );
 }
 
 /// A dropped provider leaves no process and no entry.

@@ -22,7 +22,7 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_BOUND, END_GRACE, END_LAST_STEP, group_member_lives, login_shell, read_pipe, service_uid,
+    END_BOUND, END_LAST_STEP, group_member_lives, login_shell, read_pipe, service_uid,
     signal_group, wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
@@ -127,21 +127,18 @@ impl TerminalProvider {
             Ok(body) => stream.send(body).await.is_ok(),
             Err(_) => false,
         };
-        if !started {
-            // The Controller is gone. The process ends with its group,
-            // and the entry leaves the registry.
-            let Spawned {
-                mut guard, pgid, ..
-            } = spawned;
-            let _ = registry.finish(entry.id());
-            crate::spawn::end_group(pgid, END_GRACE).await;
-            let end = guard.reap().await;
-            entry.release(Some(end));
-            return;
-        }
-
-        let RelayEnd { end, deadline } =
-            relay(&stream, &mut events, &registry, entry.id(), spawned).await;
+        // A Controller that did not read the start message is gone.
+        // The relay ends the command through the normal sequence, so
+        // this path holds the deadline of the registry as well.
+        let RelayEnd { end, deadline } = relay(
+            &stream,
+            &mut events,
+            &registry,
+            entry.id(),
+            spawned,
+            !started,
+        )
+        .await;
         // One deadline covers the last message, the close, and the
         // entry. An end sequence took that deadline from the registry.
         // A command that ended on its own takes it here.
@@ -299,12 +296,17 @@ where
 ///   the registry entry. That work keeps the same deadline.
 /// - A drop of this future ends the child of the shell. The shell dies
 ///   with it, and the caller carries no status.
+///
+/// A Controller that is gone before the first message starts the end
+/// at once. That command therefore keeps the rules of every other
+/// command, and one deadline covers it.
 async fn relay<S, E, P>(
     stream: &S,
     events: &mut E,
     registry: &P,
     id: &str,
     spawned: Spawned,
+    controller_gone: bool,
 ) -> RelayEnd
 where
     S: ExecStream,
@@ -370,6 +372,18 @@ where
     // out. A process that the group left behind can hold the pipes, so
     // this deadline bounds the wait.
     let mut drain_at: Option<tokio::time::Instant> = None;
+
+    if controller_gone {
+        // The Controller never read the start of this command. The
+        // output goes nowhere, so the window opens and the readers
+        // drain the pipes. The end sequence starts here with the
+        // deadline of the registry.
+        stream_gone = true;
+        credit.open();
+        let due = registry.finish(id);
+        end.begin(pgid, due);
+        drain_at = end.kill_at;
+    }
 
     // The loop runs while the shell, its process group, or the output
     // of the command is open. Three conditions together end it. The
