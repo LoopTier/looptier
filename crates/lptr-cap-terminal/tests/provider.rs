@@ -1552,6 +1552,13 @@ async fn the_shell_stays_a_process_until_the_last_signal() {
         process_lives(pid),
         "the shell must stand while the group can meet a signal"
     );
+    // The shell ended, and a member of its group still runs. The
+    // command therefore stands, and so does its entry.
+    assert_eq!(
+        fixture.registry.len(),
+        1,
+        "the entry stands while a member of the group lives"
+    );
     // The stop starts the end of the group on every branch of this
     // feature.
     fixture.send(&ExecMsg::Stop {}).await;
@@ -1561,12 +1568,18 @@ async fn the_shell_stays_a_process_until_the_last_signal() {
         "the shell must stand while the second signal waits"
     );
 
+    let registry = Arc::clone(&fixture.registry);
     fixture.finish().await;
     assert!(
         !process_lives(pid),
         "the relay must read the end of the shell after the last signal"
     );
     assert!(group_ended(pgid).await, "the command must end");
+    assert_eq!(
+        registry.len(),
+        0,
+        "the entry leaves after the group of the command is gone"
+    );
 }
 
 /// A member that outlives the shell meets the end of the command.

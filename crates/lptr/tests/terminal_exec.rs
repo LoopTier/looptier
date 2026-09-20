@@ -1866,38 +1866,29 @@ async fn lan_service_stop_on_target_ends_process() {
 /// command line prints the catalog line of that refusal and exits with
 /// one.
 ///
-/// Falsification: drop the read check of `check_cwd`
-/// (`lptr-cap-terminal/src/spawn.rs`). The Target then starts the
-/// command and the case goes RED.
+/// A path under a regular file is no directory for any user. The first
+/// user of the system meets that refusal as well. A directory of mode
+/// 000 refuses every other user, so that step runs for them.
+///
+/// Falsification: let `classify_cwd` answer `Missing` for every
+/// failure (`lptr-cap-terminal/src/spawn.rs`). The Target then names
+/// a missing directory and the first clause goes RED. Drop the read
+/// check of `check_cwd`, and the step of the mode 000 goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_cwd_unreadable_exits_one() {
     use std::os::unix::fs::PermissionsExt;
 
-    // SAFETY: `geteuid` takes no argument and reads no memory of this
-    // process.
-    if unsafe { libc::geteuid() } == 0 {
-        // The first user of the system reads every directory. The
-        // refusal of this case needs another user, and the unit case
-        // of the capability crate covers this user.
-        eprintln!(
-            "skipped: the first user of the system reads every directory, \
-             so no directory refuses it"
-        );
-        return;
-    }
     let dir = tempfile::TempDir::new().expect("the directory must exist");
-    let closed = dir.path().join("closed");
-    std::fs::create_dir(&closed).expect("the directory must exist");
-    let mut mode = std::fs::metadata(&closed)
-        .expect("the directory must exist")
-        .permissions();
-    mode.set_mode(0o000);
-    std::fs::set_permissions(&closed, mode).expect("the mode must apply");
+    // A path under a regular file. No user of the system reads it as
+    // a directory.
+    let file = dir.path().join("plain");
+    std::fs::write(&file, b"one line\n").expect("the file must be written");
+    let under_a_file = file.join("inside");
 
     let linked = Linked::start().await;
     let english = Catalog::load(&["en".parse().expect("a valid language tag")]);
     let output = linked
-        .exec(&["--cwd", &closed.to_string_lossy(), "--", "pwd"])
+        .exec(&["--cwd", &under_a_file.to_string_lossy(), "--", "pwd"])
         .await;
 
     assert_eq!(output.code, 1, "a refused command exits with one");
@@ -1916,4 +1907,45 @@ async fn lan_cwd_unreadable_exits_one() {
         0,
         "the refusal starts no process on the Target"
     );
+
+    // SAFETY: `geteuid` takes no argument and reads no memory of this
+    // process.
+    let root = unsafe { libc::geteuid() } == 0;
+    if !root {
+        // The first user of the system reads every directory. Every
+        // other user meets this refusal.
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).expect("the directory must exist");
+        let mut mode = std::fs::metadata(&closed)
+            .expect("the directory must exist")
+            .permissions();
+        mode.set_mode(0o000);
+        std::fs::set_permissions(&closed, mode).expect("the mode must apply");
+
+        let closed_output = linked
+            .exec(&["--cwd", &closed.to_string_lossy(), "--", "pwd"])
+            .await;
+
+        assert_eq!(
+            closed_output.code, 1,
+            "a directory of mode 000 refuses the command"
+        );
+        assert!(
+            closed_output
+                .stderr
+                .contains(&english.get("error-cwd-unreadable")),
+            "the line names the unreadable directory: {}",
+            closed_output.stderr
+        );
+        assert!(
+            closed_output.stdout.is_empty(),
+            "a refused command writes no output: {:?}",
+            closed_output.stdout
+        );
+        assert_eq!(
+            linked.target.daemon.processes().len(),
+            0,
+            "the refusal starts no process on the Target"
+        );
+    }
 }
