@@ -1123,6 +1123,107 @@ async fn lan_control_text_never_reaches_the_terminal() {
     fixture.end_commands(vec![running]).await;
 }
 
+/// The name and the directory never drive the terminal of the owner.
+///
+/// The record of the Controller carries an escape sequence of a
+/// terminal. It carries a tab and a character that reorders the line
+/// too. The working directory of the command carries such characters
+/// as well. The show holds the visible form of both fields. The JSON
+/// forms hold the exact text of each one.
+///
+/// The link flow refuses such a name today. The case writes the
+/// record itself, the way an older release could leave one.
+///
+/// Falsification: print `process.cwd` in `print_process_show`
+/// (`lptr/src/commands/process.rs`). The directory assertion then goes
+/// RED. Print `process.controller_name` there, and the name assertion
+/// goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lan_unsafe_name_and_directory_never_reach_the_terminal() {
+    let fixture = Fixture::start(1).await;
+    let cat = catalog("en");
+    let home = tempfile::TempDir::new().expect("the directory must exist");
+    let work = home.path().join(UNSAFE_DIR_NAME);
+    std::fs::create_dir(&work).expect("the working directory must exist");
+    let work_text = work.to_string_lossy().into_owned();
+    let visible_work = format!("{}/{VISIBLE_DIR_NAME}", home.path().to_string_lossy());
+
+    fixture
+        .target
+        .seed_record(&fixture.controllers[0], true, false, UNSAFE_CONTROLLER_NAME);
+
+    let running = fixture.start_exec(0, &["--cwd", &work_text, "--", RUNNING_COMMAND]);
+    fixture.wait_entries(1).await;
+
+    // The show holds the visible form of the name and of the
+    // directory.
+    let id = first_id(&fixture.target_run(&["process", "list"]).await);
+    let shown = fixture.target_run(&["process", "show", &id]).await;
+    assert_eq!(shown.code, 0, "the show must end with zero");
+    let text = shown.stdout_text();
+    assert!(
+        text.contains(&format!("{}:  {VISIBLE_CONTROLLER_NAME}", cat.label_name())),
+        "the name line holds the visible name: {text}"
+    );
+    assert!(
+        text.contains(&format!("{}:  {visible_work}", cat.label_directory())),
+        "the directory line holds the visible directory: {text}"
+    );
+    for character in UNSAFE_FIELD_CHARACTERS {
+        assert!(
+            !text.contains(character),
+            "no {character:?} reaches the terminal: {text}"
+        );
+    }
+    assert_eq!(
+        text.lines().count(),
+        9,
+        "every field of the show keeps one line: {text}"
+    );
+
+    // The table on a terminal carries no character of the two fields.
+    let lines = run_on_pty(fixture.target.dir(), 200, None, &["process", "list"]);
+    assert_eq!(lines.len(), 2, "one header and one row: {lines:?}");
+    for character in UNSAFE_FIELD_CHARACTERS {
+        assert!(
+            !lines[1].contains(character),
+            "no {character:?} reaches the row: {}",
+            lines[1]
+        );
+    }
+
+    // The JSON forms carry the text of the two fields as it stands.
+    let shown_json = fixture
+        .target_run(&["process", "show", &id, "--json"])
+        .await;
+    let entry: serde_json::Value =
+        serde_json::from_str(&shown_json.stdout_text()).expect("the output must be one JSON value");
+    assert_eq!(
+        entry["controller_name"], UNSAFE_CONTROLLER_NAME,
+        "the JSON form carries the exact name"
+    );
+    assert_eq!(
+        entry["cwd"], work_text,
+        "the JSON form carries the exact directory"
+    );
+
+    let list_json = fixture.target_run(&["process", "list", "--json"]).await;
+    let table: serde_json::Value =
+        serde_json::from_str(&list_json.stdout_text()).expect("the output must be one JSON value");
+    assert_eq!(
+        table["processes"][0]["controller_name"], UNSAFE_CONTROLLER_NAME,
+        "the list in JSON carries the exact name"
+    );
+    assert_eq!(
+        table["processes"][0]["cwd"], work_text,
+        "the list in JSON carries the exact directory"
+    );
+
+    // The case ends its command and waits for the table. No
+    // process of this case survives it.
+    fixture.end_commands(vec![running]).await;
+}
+
 /// Every line of the group comes from the catalog.
 ///
 /// The case runs the list, the show, and the error under a Japanese
@@ -1356,3 +1457,21 @@ const VISIBLE_ROW_COMMAND: &str = "sleep 600 # \\x1b[31m\\tbell\\x07\\u{9b}m\\u{
 
 /// The visible form of the control command in one field.
 const VISIBLE_SHOW_COMMAND: &str = "sleep 600 # \\x1b[31m\\tbell\\x07\\u{9b}m\\u{202e}txt\\n# tail";
+
+/// The name of the working directory that one case creates.
+///
+/// The name carries the escape character of a terminal. It also
+/// carries a character that reorders the rest of the line.
+const UNSAFE_DIR_NAME: &str = "work\u{1b}[31m\u{202e}dir";
+
+/// The visible form of that directory name.
+const VISIBLE_DIR_NAME: &str = "work\\x1b[31m\\u{202e}dir";
+
+/// The display name of the Controller record of one case.
+const UNSAFE_CONTROLLER_NAME: &str = "desk\u{1b}[31m\tA\u{202e}B";
+
+/// The visible form of that display name.
+const VISIBLE_CONTROLLER_NAME: &str = "desk\\x1b[31m\\tA\\u{202e}B";
+
+/// The characters of the unsafe name and the unsafe directory.
+const UNSAFE_FIELD_CHARACTERS: [char; 3] = ['\u{1b}', '\t', '\u{202e}'];
