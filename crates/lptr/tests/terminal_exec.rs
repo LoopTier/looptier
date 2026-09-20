@@ -12,7 +12,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lptr::i18n::Catalog;
 use lptr_daemon::{Daemon, TrustLinkGate, TrustPeerLookup, ipc_server};
@@ -345,6 +345,7 @@ impl Linked {
             |body| {
                 updates.push(Update {
                     at: Instant::now(),
+                    wall: SystemTime::now(),
                     body: body.to_vec(),
                 });
                 Ok(())
@@ -381,6 +382,11 @@ struct RecordArgs<'a> {
 struct Update {
     /// The arrival of the update.
     at: Instant,
+    /// The arrival of the update on the clock of the host.
+    ///
+    /// A command can write the time of its own line. A case then
+    /// compares that time with this one.
+    wall: SystemTime,
     /// The body of the update, as the wire carried it.
     body: Vec<u8>,
 }
@@ -989,13 +995,35 @@ const STREAM_LINES: usize = 120;
 /// The bound of one line, from its write to its arrival.
 const LINE_BOUND: Duration = Duration::from_secs(1);
 
-/// The cost of one turn of the remote loop above its own sleep.
+/// The command of the streaming case.
 ///
-/// The command runs `sleep 1` once per line, and each turn starts that
-/// program. The write of line `n` therefore comes a little after the
-/// start plus `n - 1` seconds. The measured cost on this host is about
-/// 2 milliseconds per turn. The bound holds double that.
-const LOOP_COST_PER_LINE: Duration = Duration::from_millis(4);
+/// Each turn of the loop writes the number of the line and the clock
+/// of the Target. The case reads the write time from the line itself.
+/// No schedule of the loop takes part in the bound. The turns of the
+/// loop drift on a slow host, and macOS drifts more than Linux.
+///
+/// The writer is `perl`. It stands on both hosts of this project,
+/// and it reads the clock in milliseconds. The `date` program of
+/// macOS holds no part below one second.
+fn stream_command() -> String {
+    format!(
+        "for i in $(seq {STREAM_LINES}); do \
+perl -MTime::HiRes=time -e 'printf \"%d %.6f\\n\", $ARGV[0], time' $i; sleep 1; done"
+    )
+}
+
+/// The number and the write time of one line of the streaming case.
+///
+/// The write time is the clock of the Target in seconds.
+fn stream_line(text: &str) -> (usize, f64) {
+    let mut parts = text.split_whitespace();
+    let number = parts.next().expect("the line must carry its number");
+    let written = parts.next().expect("the line must carry its write time");
+    (
+        number.parse().expect("the number of the line must read"),
+        written.parse().expect("the write time must read"),
+    )
+}
 
 /// Wait until the Target holds the entry of a command.
 ///
@@ -1015,18 +1043,19 @@ async fn wait_for_the_spawn(target: &Service) -> Instant {
 /// A command that writes one line per second streams line by line.
 ///
 /// The command runs for two minutes. The client reads one started
-/// update, one update per line, and one final. Each line arrives
-/// inside one second of its write on the Target. No part of this path
-/// therefore holds the output back. No deadline ends the stream over
-/// the two minutes.
+/// update, one update per line, and one final. Each line carries the
+/// clock of its own write. Each line arrives inside one second of that
+/// write. No part of this path therefore holds the output back. No
+/// deadline ends the stream over the two minutes.
 ///
 /// Falsification: hold every block until the exit in `relay`
 /// (`lptr-cap-terminal/src/provider.rs`). The first line then arrives
-/// after two minutes and the case goes RED.
+/// after two minutes and the case goes RED. A delay of three seconds
+/// on each block gives the same answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_line_per_second_arrives_within_one_second() {
     let linked = Linked::start().await;
-    let command = format!("for i in $(seq {STREAM_LINES}); do echo $i; sleep 1; done");
+    let command = stream_command();
     let run = linked.record(RecordArgs {
         cwd: None,
         command: &command,
@@ -1052,18 +1081,24 @@ async fn lan_line_per_second_arrives_within_one_second() {
                 lines += 1;
                 let text = String::from_utf8_lossy(data);
                 assert_eq!(
-                    text.trim_end(),
-                    lines.to_string(),
-                    "each update carries the next line alone"
+                    text.lines().count(),
+                    1,
+                    "each update carries one line alone: {text}"
                 );
-                // The write of this line comes after the start plus the
-                // turns of the loop before it.
-                let waited = recorded.updates[index].at.duration_since(started);
-                let written = LINE_BOUND * u32::try_from(lines - 1).unwrap_or(0)
-                    + LOOP_COST_PER_LINE * u32::try_from(lines).unwrap_or(0);
+                let (number, written) = stream_line(&text);
+                assert_eq!(number, lines, "each update carries the next line");
+                // The line holds the clock of its own write. The case
+                // reads the delay of the path, and no drift of the
+                // remote loop adds to it.
+                let arrival = recorded.updates[index]
+                    .wall
+                    .duration_since(UNIX_EPOCH)
+                    .expect("the clock of the host must pass the epoch")
+                    .as_secs_f64();
+                let waited = arrival - written;
                 assert!(
-                    waited <= written + LINE_BOUND,
-                    "line {lines} must arrive inside one second of its write: {waited:?}"
+                    waited <= LINE_BOUND.as_secs_f64(),
+                    "line {lines} must arrive inside one second of its write: {waited} s"
                 );
             }
         }
