@@ -473,13 +473,15 @@ impl ProcessRegistry {
 
     /// End one process and wait for its exit.
     ///
-    /// The call raises the end signal of the entry. The owner of the
-    /// process then ends the process group: SIGTERM first, SIGKILL
-    /// after the grace. A revoke and the Service stop run the same
-    /// path. This call adds no path of its own.
+    /// The call records the ask of the end with
+    /// [`ProcessRegistry::finish`], the call of a revoke. The owner of
+    /// the process then ends the process group: SIGTERM at the ask,
+    /// SIGKILL one step before the deadline. This call adds no path
+    /// of its own.
     ///
-    /// The ask of the end records one deadline. This wait reads that
-    /// deadline, so a stop behind another end adds no second bound.
+    /// The first ask of an end records its deadline. This call reads
+    /// that deadline, so a stop behind another end adds no second
+    /// bound.
     ///
     /// The entry stands while the process group of the command holds
     /// the output. A shell that already ended therefore keeps its
@@ -499,12 +501,12 @@ impl ProcessRegistry {
         // The signal of the entry outlives the table. The end of the
         // process writes the exit signal into it.
         let end = Arc::clone(&entry.end);
-        self.finish(id);
-        let deadline = end
-            .deadline()
-            .unwrap_or_else(|| tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE);
-        self.wait_while(deadline, || self.table().contains_key(id))
-            .await;
+        // An entry that left the table between the two calls needs no
+        // wait. Its process ended, and its signal stands.
+        if let Some(deadline) = self.finish(id) {
+            self.wait_while(deadline, || self.table().contains_key(id))
+                .await;
+        }
         Ok(end.ended_with().unwrap_or(FIRST_END_SIGNAL))
     }
 
