@@ -248,7 +248,6 @@ pub fn print_grant_allow(cat: &Catalog, result: &GrantAllowResult) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::text::width_of;
     use lptr_ipc::GrantRequestInfo;
 
     /// A name that no terminal must receive as it stands.
@@ -324,11 +323,13 @@ mod tests {
         let table = format_grant_requests(&cat, &requests());
         let lines: Vec<&str> = table.lines().collect();
 
+        // The measure reads the crate of the width itself. A measure
+        // through the helper of the table would pass with any rule.
         let start = |line: &str, cell: &str| {
             let index = line
                 .find(cell)
                 .unwrap_or_else(|| panic!("the line must hold {cell}: {line}"));
-            width_of(&line[..index])
+            unicode_width::UnicodeWidthStr::width(&line[..index])
         };
         let kind = start(lines[0], &cat.header_kind());
         assert_eq!(

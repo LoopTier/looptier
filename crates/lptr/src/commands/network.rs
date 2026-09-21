@@ -4,7 +4,7 @@
 //! That daemon carries the text of another node. Every cell of a row
 //! therefore holds the visible form of its value.
 
-use crate::commands::text::visible_one_line;
+use crate::commands::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::{
     NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult, NetworkShowResult,
@@ -107,6 +107,11 @@ pub fn print_network_peers(cat: &Catalog, result: &NetworkPeersResult) {
 ///
 /// The state line stays away when the state is empty. Every other line
 /// always appears.
+///
+/// Every cell of a row comes from the daemon of the network, so every
+/// cell holds its visible form. The width of a column comes from that
+/// form, counted in the columns of a terminal. A wide name therefore
+/// never moves the table.
 pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> String {
     let mut buf = String::new();
     let _ = writeln!(buf, "{}", cat.get("msg-network-peers-title"));
@@ -117,22 +122,44 @@ pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> Strin
         let _ = writeln!(buf, "{}", cat.get("msg-no-network-peers"));
         return buf;
     }
+
+    let header_name = cat.get("header-peer-name");
+    let header_address = cat.header_address();
+    let header_presence = cat.get("header-presence");
+
+    let cells: Vec<(String, String, String)> = result
+        .peers
+        .iter()
+        .map(|peer| {
+            (
+                visible_one_line(&peer.name),
+                visible_one_line(&peer.address),
+                visible_one_line(&peer.presence),
+            )
+        })
+        .collect();
+
+    let mut w_name = width_of(&header_name);
+    let mut w_address = width_of(&header_address);
+    for (name, address, _) in &cells {
+        w_name = w_name.max(width_of(name));
+        w_address = w_address.max(width_of(address));
+    }
+
+    let gap = " ".repeat(COLUMN_GAP);
     let _ = writeln!(
         buf,
-        "{:<24} {:<20} {}",
-        cat.get("header-peer-name"),
-        cat.header_address(),
-        cat.get("header-presence")
+        "{}{gap}{}{gap}{}",
+        pad_to(&header_name, w_name),
+        pad_to(&header_address, w_address),
+        header_presence,
     );
-    // Every cell of a row comes from the daemon of the network. The
-    // row therefore holds the visible form of each one.
-    for peer in &result.peers {
+    for (name, address, presence) in &cells {
         let _ = writeln!(
             buf,
-            "{:<24} {:<20} {}",
-            visible_one_line(&peer.name),
-            visible_one_line(&peer.address),
-            visible_one_line(&peer.presence)
+            "{}{gap}{}{gap}{presence}",
+            pad_to(name, w_name),
+            pad_to(address, w_address),
         );
     }
     buf
@@ -202,6 +229,62 @@ mod tests {
         assert_eq!(lines.next(), Some("Network Peers"), "got: {text}");
         assert_eq!(lines.next(), Some("State: joined"), "got: {text}");
         assert!(text.contains("198.51.100.2"), "got: {text}");
+    }
+
+    /// Every row of the peer list keeps the columns of the table.
+    ///
+    /// The name of the first row holds two Chinese characters. Each
+    /// one takes two columns of a terminal. The name of the second row
+    /// holds an escape, which is longer than the character it stands
+    /// for. The presence cell of both rows therefore starts at one
+    /// column only when the width counts the columns.
+    ///
+    /// Falsification: count the characters of a cell in `width_of` of
+    /// `commands/text.rs`. The first assertion then goes RED.
+    #[test]
+    fn format_peers_lines_the_columns_up() {
+        let cat = Catalog::english();
+        let result = NetworkPeersResult {
+            peers: vec![
+                NetworkPeerRow {
+                    name: "节点".to_string(),
+                    address: "198.51.100.2".to_string(),
+                    presence: "online".to_string(),
+                },
+                NetworkPeerRow {
+                    name: "node\u{1b}[31m".to_string(),
+                    address: "198.51.100.3".to_string(),
+                    presence: "offline".to_string(),
+                },
+            ],
+            state: "joined".to_string(),
+        };
+
+        let text = format_network_peers(&cat, &result);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5, "a title, a state, a header, two rows");
+
+        // The measure reads the crate of the width itself. A measure
+        // through the helper of the table would pass with any rule.
+        let start = |line: &str, cell: &str| {
+            let index = line
+                .find(cell)
+                .unwrap_or_else(|| panic!("the line must hold {cell}: {line}"));
+            unicode_width::UnicodeWidthStr::width(&line[..index])
+        };
+        let column = start(lines[2], &cat.get("header-presence"));
+        assert_eq!(
+            start(lines[3], "online"),
+            column,
+            "the wide name keeps the column of the presence: {}",
+            lines[3]
+        );
+        assert_eq!(
+            start(lines[4], "offline"),
+            column,
+            "the escaped name keeps the column of the presence: {}",
+            lines[4]
+        );
     }
 
     /// A row of the peer list holds the visible form of every cell.

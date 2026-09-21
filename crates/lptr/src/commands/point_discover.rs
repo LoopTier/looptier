@@ -166,11 +166,13 @@ mod tests {
         assert!(!table.contains('\u{1b}'), "no escape reaches the table");
 
         let word = cat.link_none();
+        // The measure reads the crate of the width itself. A measure
+        // through the helper of the table would pass with any rule.
         let start = |line: &str, cell: &str| {
             let index = line
                 .find(cell)
                 .unwrap_or_else(|| panic!("the line must hold {cell}: {line}"));
-            width_of(&line[..index])
+            unicode_width::UnicodeWidthStr::width(&line[..index])
         };
         assert_eq!(
             start(lines[1], &word),
