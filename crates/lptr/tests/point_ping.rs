@@ -3,8 +3,9 @@
 mod common;
 
 use common::seeded::{
-    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_ADDRESS, VISIBLE_ROW_ADDRESS, column_start_of,
-    debug_service, run_lptr, texts, wait_for_discovery, write_trust,
+    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_ADDRESS, UNSAFE_PEER_NAME, VISIBLE_ROW_ADDRESS,
+    VISIBLE_ROW_NAME, column_start_of, debug_service, run_lptr, texts, wait_for_discovery,
+    write_trust,
 };
 use common::{LOCAL_NETWORK, ServiceProcess, lptr_cmd, write_address_hint, write_identity};
 use tempfile::TempDir;
@@ -310,13 +311,16 @@ fn ping_error_reports_the_no_link_message() {
 /// find each other on the local network. The local row carries the
 /// dial, and the hint row carries the unsafe address.
 ///
-/// The row of the hint holds the visible form of that address on one
+/// The hint of this case also carries an unsafe network name. The
+/// profile of a hint is a key of the store.
+///
+/// The row of the hint holds the visible form of both values on one
 /// line. No character that a terminal runs reaches the output. The
 /// port column starts at one terminal column in every line.
 ///
 /// Falsification: pass `p.address` to the cells in `format_paths`
 /// (`lptr/src/commands/point_paths.rs`). The row assertion then goes
-/// RED.
+/// RED. Pass `p.network` there. The network assertion then goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_unsafe_stored_address_never_reaches_the_paths_table() {
@@ -339,7 +343,16 @@ fn lan_unsafe_stored_address_never_reaches_the_paths_table() {
     let _peer_service = debug_service(tmp_peer.path());
     wait_for_discovery(&service, &peer_id);
     let port: u16 = HINT_PORT.parse().expect("the port must be a number");
-    write_address_hint(tmp.path(), &peer_id, "ts-hint", UNSAFE_PEER_ADDRESS, port);
+    // The profile of a hint is a key of the store. A record of an
+    // older store can hold an unsafe key. The network cell of the row
+    // therefore carries one here.
+    write_address_hint(
+        tmp.path(),
+        &peer_id,
+        UNSAFE_PEER_NAME,
+        UNSAFE_PEER_ADDRESS,
+        port,
+    );
 
     let output = run_lptr(tmp.path(), &["point", "paths", &peer_id[..8]]);
     let (stdout, stderr) = texts(&output);
@@ -355,12 +368,12 @@ fn lan_unsafe_stored_address_never_reaches_the_paths_table() {
     );
     let row = stdout
         .lines()
-        .find(|line| line.contains("ts-hint"))
+        .find(|line| line.contains(VISIBLE_ROW_ADDRESS))
         .unwrap_or_else(|| panic!("the table must hold the row of the hint: {stdout}"))
         .to_string();
     assert!(
-        row.contains(VISIBLE_ROW_ADDRESS),
-        "the row must hold the visible address: {row}"
+        row.contains(VISIBLE_ROW_NAME),
+        "the row must hold the visible network name: {row}"
     );
     for character in UNSAFE_NAME_CHARACTERS {
         assert!(
