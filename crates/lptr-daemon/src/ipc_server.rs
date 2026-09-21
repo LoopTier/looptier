@@ -342,6 +342,37 @@ async fn read_exec_client(
     }
 }
 
+/// The longest error code that a peer may name.
+///
+/// The codes of the protocol are short words. The bound holds every
+/// one of them, with room for a code of a later version.
+const MAX_PEER_CODE_LEN: usize = 64;
+
+/// The detail of an error code that this Point cannot read.
+const UNREADABLE_PEER_CODE: &str = "unreadable code";
+
+/// Return the detail of an error code that a peer sent.
+///
+/// The Service of a peer names the code of a refusal. An honest peer
+/// sends a word of the protocol: lowercase ASCII letters, digits, and
+/// the underscore, up to [`MAX_PEER_CODE_LEN`] characters. The line of
+/// the owner then names that word.
+///
+/// Every other value takes one fixed detail. A long value and a
+/// control character therefore never leave this function.
+fn peer_code_detail(code: &str) -> String {
+    let readable = !code.is_empty()
+        && code.len() <= MAX_PEER_CODE_LEN
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if readable {
+        code.to_string()
+    } else {
+        UNREADABLE_PEER_CODE.to_string()
+    }
+}
+
 /// Map the answer of the gate of the Target to the error of the client.
 fn exec_refusal(code: &str) -> IpcError {
     match code {
@@ -355,8 +386,10 @@ fn exec_refusal(code: &str) -> IpcError {
             IpcError::with_args(ERR_NO_PROVIDER, "error-no-provider", args)
         }
         other => {
+            // The peer names this code. The detail therefore takes the
+            // word of an honest peer, or one fixed text.
             let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), other.to_string());
+            args.insert("detail".to_string(), peer_code_detail(other));
             IpcError::with_args("internal_error", "error-internal", args)
         }
     }
@@ -721,8 +754,10 @@ fn exec_error(code: &str) -> IpcError {
         ERR_CWD_UNREADABLE => IpcError::simple(ERR_CWD_UNREADABLE, "error-cwd-unreadable"),
         ERR_SPAWN_FAILED => IpcError::simple(ERR_SPAWN_FAILED, "error-spawn-failed"),
         other => {
+            // The peer names this code. The detail therefore takes the
+            // word of an honest peer, or one fixed text.
             let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), other.to_string());
+            args.insert("detail".to_string(), peer_code_detail(other));
             IpcError::with_args("internal_error", "error-internal", args)
         }
     }
@@ -2077,8 +2112,10 @@ fn refusal_to_ipc_error(code: &str) -> IpcError {
             IpcError::with_args(ERR_NO_PROVIDER, "error-no-provider", args)
         }
         other => {
+            // The peer names this code. The detail therefore takes the
+            // word of an honest peer, or one fixed text.
             let mut args = BTreeMap::new();
-            args.insert("detail".to_string(), other.to_string());
+            args.insert("detail".to_string(), peer_code_detail(other));
             IpcError::with_args("internal_error", "error-internal", args)
         }
     }
@@ -3318,5 +3355,72 @@ mod tests {
             Err(crate::DialError::AdmissionBusy) => {}
             other => panic!("expected the busy admission, got {other:?}"),
         }
+    }
+
+    /// An unsafe error code of a peer never reaches the reply.
+    ///
+    /// The code of this case holds the escape character of a terminal.
+    /// It also holds a line break and an override of the writing
+    /// direction. It is 300 characters long as well. The three paths that take a code of a
+    /// peer answer one fixed detail for it: the gate of an exec, the
+    /// error of an exec, and the refusal of a reverse grant offer.
+    ///
+    /// The word of an honest peer stays. The protocol names such a
+    /// word with lowercase letters, digits, and the underscore.
+    ///
+    /// Falsification: pass `other` to the detail in `exec_refusal`.
+    /// The first assertion then goes RED.
+    #[test]
+    fn an_unsafe_peer_code_takes_one_fixed_detail() {
+        let unsafe_code = format!("gate\u{1b}[31m\n\u{202e}{}", "a".repeat(300));
+        for error in [
+            exec_refusal(&unsafe_code),
+            exec_error(&unsafe_code),
+            refusal_to_ipc_error(&unsafe_code),
+        ] {
+            let detail = error
+                .args
+                .get("detail")
+                .expect("the reply must name a detail");
+            assert_eq!(
+                detail, UNREADABLE_PEER_CODE,
+                "the detail must hold one fixed text: {detail}"
+            );
+        }
+
+        // A word of the protocol reaches the owner as it stands.
+        for error in [
+            exec_refusal("later_code"),
+            exec_error("later_code"),
+            refusal_to_ipc_error("later_code"),
+        ] {
+            assert_eq!(
+                error.args.get("detail").map(String::as_str),
+                Some("later_code"),
+                "a word of the protocol must stay"
+            );
+        }
+    }
+
+    /// The rule of a readable code of a peer.
+    ///
+    /// Falsification: answer the code itself in `peer_code_detail`.
+    /// The assertion on the empty code then goes RED.
+    #[test]
+    fn a_readable_peer_code_holds_the_words_of_the_protocol() {
+        assert_eq!(peer_code_detail("no_grant"), "no_grant");
+        assert_eq!(peer_code_detail("a1_2"), "a1_2");
+        assert_eq!(peer_code_detail(""), UNREADABLE_PEER_CODE);
+        assert_eq!(peer_code_detail("No_Grant"), UNREADABLE_PEER_CODE);
+        assert_eq!(peer_code_detail("no-grant"), UNREADABLE_PEER_CODE);
+        assert_eq!(peer_code_detail("no grant"), UNREADABLE_PEER_CODE);
+        assert_eq!(
+            peer_code_detail(&"a".repeat(MAX_PEER_CODE_LEN)),
+            "a".repeat(MAX_PEER_CODE_LEN)
+        );
+        assert_eq!(
+            peer_code_detail(&"a".repeat(MAX_PEER_CODE_LEN + 1)),
+            UNREADABLE_PEER_CODE
+        );
     }
 }

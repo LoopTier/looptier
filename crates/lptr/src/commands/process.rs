@@ -12,19 +12,13 @@
 //! the exact text.
 
 use crate::commands::terminal::UNKNOWN_SIGNAL;
-use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
+use crate::commands::text::{COLUMN_GAP, cut_to, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
 
 /// The width of the output when no source names one.
 const DEFAULT_WIDTH: usize = 80;
-
-/// The last character of a command text that the table cut.
-const CUT_MARK: char = '…';
-
-/// The width of the cut mark in columns.
-const CUT_MARK_WIDTH: usize = 1;
 
 /// The number of columns before the COMMAND column.
 const FIXED_COLUMNS: usize = 5;
@@ -220,52 +214,6 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
     })
 }
 
-/// The longest start of a text inside a number of columns.
-///
-/// The width of a start is the width of that whole start. A mark that
-/// takes no column therefore stays with the character before it. A
-/// character and the sign that follows it keep one width together.
-///
-/// The answer ends at a character boundary, so no half character
-/// reaches a row.
-fn longest_start(text: &str, columns: usize) -> &str {
-    let mut kept = "";
-    for (index, _) in text.char_indices().skip(1) {
-        let start = &text[..index];
-        if width_of(start) > columns {
-            break;
-        }
-        kept = start;
-    }
-    kept
-}
-
-/// Cut one text to a number of terminal columns.
-///
-/// A text inside the room stays. A longer text ends with the cut mark,
-/// so the user sees that the row holds more. The cut keeps whole
-/// characters: a character that does not fit stays out.
-///
-/// The mark takes one column. A room that holds no character of the
-/// text and the mark gives the empty text. The row then ends at the
-/// state, because the mark alone says nothing about the command.
-///
-/// A start of marks alone takes no column. Such a start says nothing
-/// about the command either, so it gives the empty text too.
-fn cut_to(text: &str, room: usize) -> String {
-    if width_of(text) <= room {
-        return text.to_string();
-    }
-    let Some(left) = room.checked_sub(CUT_MARK_WIDTH) else {
-        return String::new();
-    };
-    let kept = longest_start(text, left);
-    if width_of(kept) == 0 {
-        return String::new();
-    }
-    format!("{kept}{CUT_MARK}")
-}
-
 /// The width of the output in columns, when a cut applies.
 ///
 /// The answer is `None` when the output is not a terminal. The full
@@ -320,6 +268,7 @@ fn env_columns() -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use lptr::text::{CUT_MARK, CUT_MARK_WIDTH};
 
     /// Build one entry of the table.
     fn entry(state: &str, command: &str) -> ProcessInfo {

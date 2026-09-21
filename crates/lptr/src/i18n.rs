@@ -348,22 +348,29 @@ impl Catalog {
     ///
     /// Values that parse as integers are passed as `FluentValue::Number`
     /// so CLDR plural selectors work. Other values are strings.
+    ///
+    /// A Service of a peer can name the detail of such an error. Every
+    /// value that is no number therefore takes the visible form of
+    /// [`error_argument`] first. The escape runs before Fluent. The
+    /// isolation marks of Fluent then wrap the whole value, and
+    /// [`strip_bidi`] removes those marks alone.
     pub fn render_ipc_error(&self, err: &lptr_ipc::IpcError) -> String {
         let key = &err.key;
         let rendered = if err.args.is_empty() {
             self.get(key)
         } else {
-            let args: HashMap<&str, FluentValue<'_>> = err
+            let shown: Vec<(&str, FluentValue<'_>)> = err
                 .args
                 .iter()
                 .map(|(k, v)| {
                     let fv = match v.parse::<i64>() {
                         Ok(n) => FluentValue::from(n),
-                        Err(_) => FluentValue::String(v.as_str().into()),
+                        Err(_) => FluentValue::String(error_argument(v).into()),
                     };
                     (k.as_str(), fv)
                 })
                 .collect();
+            let args: HashMap<&str, FluentValue<'_>> = shown.into_iter().collect();
             strip_bidi(&self.loader.get_args_concrete(key, args))
         };
         // Guard: when the Fluent engine leaves an unresolved
@@ -371,7 +378,12 @@ impl Catalog {
         // args appended. Fluent renders unresolved variables as
         // "{$name}" (no space) or "{ $name }" (with spaces).
         if rendered.contains("{$") || rendered.contains("{ $") {
-            let detail = err.args.values().cloned().collect::<Vec<_>>().join("; ");
+            let detail = err
+                .args
+                .values()
+                .map(|value| error_argument(value))
+                .collect::<Vec<_>>()
+                .join("; ");
             if detail.is_empty() {
                 // Strip the placeholder syntax so the user sees no
                 // raw Fluent markup. Re-render the key text with a
@@ -1076,6 +1088,26 @@ fn strip_bidi(s: &str) -> String {
     s.replace(['\u{2068}', '\u{2069}'], "")
 }
 
+/// How many columns one argument of an error line may take.
+///
+/// A Service of a peer can name the detail of an error. Such a value
+/// can be long, and a long line hides the words of the catalog. The
+/// error code of the protocol is a short word, so this room holds
+/// every value of an honest peer.
+const ERROR_ARGUMENT_COLUMNS: usize = 64;
+
+/// Return the form of one argument of an error line.
+///
+/// The value takes its visible form on one line, so no character of
+/// it reaches the terminal as a command. A value over
+/// [`ERROR_ARGUMENT_COLUMNS`] columns ends with the cut mark.
+fn error_argument(value: &str) -> String {
+    crate::text::cut_to(
+        &crate::text::visible_one_line(value),
+        ERROR_ARGUMENT_COLUMNS,
+    )
+}
+
 /// Strip the encoding suffix (e.g. `.UTF-8`) from a locale string.
 fn strip_encoding(s: &str) -> &str {
     match s.find('.') {
@@ -1692,5 +1724,67 @@ demo-multi =
             rendered.contains("connection refused"),
             "correct-args: must contain the detail, got: {rendered}"
         );
+    }
+
+    /// Every argument of an error line stands in its visible form.
+    ///
+    /// A Service of a peer names the detail of an error. The value of
+    /// this case holds the escape character of a terminal. It also
+    /// holds a line break and an override of the writing direction.
+    /// The line holds none of them, and it keeps one line. The value
+    /// is 300 characters long, so the line ends with the cut mark.
+    ///
+    /// The fallback path of an unresolved placeholder takes the same
+    /// form.
+    ///
+    /// Falsification: pass the value of the argument to Fluent in
+    /// `render_ipc_error`. The first assertion then goes RED.
+    #[test]
+    fn an_error_argument_holds_its_visible_form() {
+        let ftl = "test-dial = dial failed: { $detail }\n";
+        let cat = Catalog::with_test_ftl(ftl);
+        let value = format!("code\u{1b}[31m\n\u{202e}{}", "a".repeat(300));
+
+        let mut args = std::collections::BTreeMap::new();
+        args.insert("detail".to_string(), value.clone());
+        let rendered = cat.render_ipc_error(&lptr_ipc::IpcError::with_args(
+            "dial_failed",
+            "test-dial",
+            args,
+        ));
+
+        assert!(
+            rendered.starts_with("dial failed: code\\x1b[31m \\u{202e}aaa"),
+            "the line holds the visible value: {rendered}"
+        );
+        assert_eq!(rendered.lines().count(), 1, "the line stays one line");
+        assert!(!rendered.contains('\u{1b}'), "no escape reaches the line");
+        assert!(
+            !rendered.contains('\u{202e}'),
+            "no override reaches the line"
+        );
+        assert!(
+            rendered.ends_with(crate::text::CUT_MARK),
+            "the long value ends with the cut mark: {rendered}"
+        );
+        assert!(
+            crate::text::width_of(&rendered) <= "dial failed: ".len() + ERROR_ARGUMENT_COLUMNS,
+            "the value keeps its room: {rendered}"
+        );
+
+        // The fallback path of an unresolved placeholder holds the
+        // same form.
+        let mut wrong = std::collections::BTreeMap::new();
+        wrong.insert("wrong_name".to_string(), value);
+        let fallback = cat.render_ipc_error(&lptr_ipc::IpcError::with_args(
+            "dial_failed",
+            "test-dial",
+            wrong,
+        ));
+        assert!(
+            !fallback.contains('\u{1b}') && !fallback.contains('\u{202e}'),
+            "no character of the value reaches the fallback line: {fallback}"
+        );
+        assert_eq!(fallback.lines().count(), 1, "the fallback stays one line");
     }
 }
