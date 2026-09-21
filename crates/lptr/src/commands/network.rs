@@ -290,10 +290,10 @@ mod tests {
     /// A row of the peer list holds the visible form of every cell.
     ///
     /// The daemon of the network carries the text of another node. The
-    /// name of this case holds the escape character of a terminal. It
-    /// also holds an override of the writing direction and a line
-    /// break. The row keeps one line, and no character of the name
-    /// reaches a terminal as a command.
+    /// three cells of this case hold the escape character of a
+    /// terminal. They also hold an override of the writing direction
+    /// or a line break. The row keeps one line, and no character of a
+    /// cell reaches a terminal as a command.
     ///
     /// Falsification: pass `peer.name` to the row in
     /// `format_network_peers`. The first assertion then goes RED.
@@ -303,8 +303,8 @@ mod tests {
         let result = NetworkPeersResult {
             peers: vec![NetworkPeerRow {
                 name: "node\u{1b}[31m\u{202e}A\nB".to_string(),
-                address: "198.51.100.2".to_string(),
-                presence: "online".to_string(),
+                address: "198.51.100.2\u{1b}[32m\nC".to_string(),
+                presence: "online\u{1b}[33m\u{202e}D".to_string(),
             }],
             state: "joined".to_string(),
         };
@@ -314,6 +314,14 @@ mod tests {
         assert!(
             text.contains("node\\x1b[31m\\u{202e}A B"),
             "the row holds the visible name: {text}"
+        );
+        assert!(
+            text.contains("198.51.100.2\\x1b[32m C"),
+            "the row holds the visible address: {text}"
+        );
+        assert!(
+            text.contains("online\\x1b[33m\\u{202e}D"),
+            "the row holds the visible presence: {text}"
         );
         assert_eq!(text.lines().count(), 4, "the row keeps one line: {text}");
         assert!(!text.contains('\u{1b}'), "no escape reaches the row");

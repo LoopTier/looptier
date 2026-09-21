@@ -281,6 +281,15 @@ mod tests {
                     kind: "grant".to_string(),
                     remaining_secs: 20,
                 },
+                // A kind value that this version does not name comes
+                // from the peer as it stands.
+                GrantRequestInfo {
+                    id: "2a3b4c5d".to_string(),
+                    peer_short_id: "8a9b0c1d2e3f".to_string(),
+                    peer_name: "bb".to_string(),
+                    kind: "later\u{1b}[31m\nkind".to_string(),
+                    remaining_secs: 10,
+                },
             ],
         }
     }
@@ -288,7 +297,8 @@ mod tests {
     /// The NAME cell of a request row holds the visible name.
     ///
     /// The row keeps one line, and no character of the name reaches a
-    /// terminal as a command.
+    /// terminal as a command. A kind value that this version does not
+    /// name comes from the peer too, and it takes the same form.
     ///
     /// Falsification: pass `r.peer_name` to the row in
     /// `format_grant_requests`. The first assertion then goes RED.
@@ -298,11 +308,16 @@ mod tests {
         let table = format_grant_requests(&cat, &requests());
         let lines: Vec<&str> = table.lines().collect();
 
-        assert_eq!(lines.len(), 3, "one header and two rows: {table}");
+        assert_eq!(lines.len(), 4, "one header and three rows: {table}");
         assert!(
             lines[1].contains(VISIBLE_NAME),
             "the row holds the visible name: {}",
             lines[1]
+        );
+        assert!(
+            lines[3].contains("later\\x1b[31m kind"),
+            "an unknown kind stands in its visible form: {}",
+            lines[3]
         );
         assert!(!table.contains('\u{1b}'), "no escape reaches the table");
         assert!(!table.contains('\u{202e}'), "no override reaches the table");
