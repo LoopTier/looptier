@@ -11,6 +11,34 @@
 //! A reader therefore tells one escape from the same characters typed
 //! by hand. The `--json` form of each command carries the exact text
 //! of the Point.
+//!
+//! The module also holds the column rules of every table of `lptr`. A
+//! table counts the columns of the visible form, never its characters.
+
+use unicode_width::UnicodeWidthStr;
+
+/// The space between two columns of a table.
+pub const COLUMN_GAP: usize = 2;
+
+/// The width of one cell in terminal columns.
+///
+/// A character of an East Asian script takes two columns, and a
+/// combining mark takes none. The columns of a table therefore line
+/// up under a Chinese, a Japanese, or a Korean catalog. They also line
+/// up with a name of such a script.
+pub fn width_of(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Pad one cell to the width of its column.
+///
+/// The padding counts the columns of the cell, so a wide character
+/// takes the room of two spaces.
+pub fn pad_to(cell: &str, column: usize) -> String {
+    let mut padded = cell.to_string();
+    padded.push_str(&" ".repeat(column.saturating_sub(width_of(cell))));
+    padded
+}
 
 /// Return the visible form of a text on one line.
 ///

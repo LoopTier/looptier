@@ -3,7 +3,12 @@
 //! Both commands print one row for each Point of one link direction.
 //! The columns are POINT, NAME, a time column, and STATUS. Every label
 //! comes from the message catalog.
+//!
+//! The name of a row comes from the record of a peer. The table
+//! therefore prints the visible form of that name. The `--json` form
+//! of both commands carries the exact name.
 
+use crate::commands::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 
 /// One row of a link table.
@@ -29,51 +34,79 @@ pub fn status_word(cat: &Catalog, online: bool) -> String {
 
 /// Print the rows of one link direction as a table.
 ///
-/// The columns are POINT, NAME, the time column, and STATUS.
-/// `time_header` names the time column. The time column holds the
-/// marker time in UTC. Without a row the table prints `empty_message`
-/// alone.
+/// The table itself comes from [`format_link_table`].
 pub fn print_link_table(
     cat: &Catalog,
     time_header: &str,
     empty_message: &str,
     rows: &[LinkRow<'_>],
 ) {
+    print!(
+        "{}",
+        format_link_table(cat, time_header, empty_message, rows)
+    );
+}
+
+/// Build the table of one link direction.
+///
+/// The columns are POINT, NAME, the time column, and STATUS.
+/// `time_header` names the time column. The time column holds the
+/// marker time in UTC. Without a row the table holds `empty_message`
+/// alone.
+///
+/// NAME holds the visible form of the name of the record, on one
+/// line. Every column keeps the columns of its widest cell. A name of
+/// an East Asian script therefore lines the table up.
+pub fn format_link_table(
+    cat: &Catalog,
+    time_header: &str,
+    empty_message: &str,
+    rows: &[LinkRow<'_>],
+) -> String {
     if rows.is_empty() {
-        println!("{empty_message}");
-        return;
+        return format!("{empty_message}\n");
     }
 
     let header_point = cat.header_point();
     let header_name = cat.header_peer_name();
     let header_status = cat.header_status();
 
-    let cells: Vec<(&str, &str, String, String)> = rows
+    let cells: Vec<(&str, String, String, String)> = rows
         .iter()
         .map(|row| {
             (
                 row.short_id,
-                row.name,
+                visible_one_line(row.name),
                 lptr_daemon::format_unix_time(row.time),
                 status_word(cat, row.online),
             )
         })
         .collect();
 
-    let mut w_point = header_point.chars().count();
-    let mut w_name = header_name.chars().count();
-    let mut w_time = time_header.chars().count();
+    let mut w_point = width_of(&header_point);
+    let mut w_name = width_of(&header_name);
+    let mut w_time = width_of(time_header);
     for (point, name, time, _) in &cells {
-        w_point = w_point.max(point.chars().count());
-        w_name = w_name.max(name.chars().count());
-        w_time = w_time.max(time.chars().count());
+        w_point = w_point.max(width_of(point));
+        w_name = w_name.max(width_of(name));
+        w_time = w_time.max(width_of(time));
     }
 
-    println!(
-        "{:<w_point$}  {:<w_name$}  {:<w_time$}  {}",
-        header_point, header_name, time_header, header_status,
+    let gap = " ".repeat(COLUMN_GAP);
+    let mut table = format!(
+        "{}{gap}{}{gap}{}{gap}{}\n",
+        pad_to(&header_point, w_point),
+        pad_to(&header_name, w_name),
+        pad_to(time_header, w_time),
+        header_status,
     );
     for (point, name, time, status) in &cells {
-        println!("{point:<w_point$}  {name:<w_name$}  {time:<w_time$}  {status}");
+        table.push_str(&format!(
+            "{}{gap}{}{gap}{}{gap}{status}\n",
+            pad_to(point, w_point),
+            pad_to(name, w_name),
+            pad_to(time, w_time),
+        ));
     }
+    table
 }

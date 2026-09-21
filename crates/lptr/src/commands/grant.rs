@@ -3,8 +3,14 @@
 //! `grant list`, `grant show`, and `grant revoke` read and change the
 //! grants of this Point. `grant add`, `grant requests`, `grant allow`,
 //! and `grant deny` run the link flow.
+//!
+//! The name of a peer comes from the record of that peer. An
+//! inbound request carries a name that the peer claims. Every human
+//! line therefore holds the visible form of such a name. The `--json` form carries the exact
+//! name.
 
 use super::link_table::{LinkRow, print_link_table, status_word};
+use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::{
     GrantAddResult, GrantAllowResult, GrantListResult, GrantRequestsList, GrantRevokeResult,
@@ -61,9 +67,11 @@ pub fn print_grant_list_json(result: &GrantListResult) {
 /// The lines hold the Point ID, the name, the grant time, and the
 /// status. The last known address, its network, and the process count
 /// follow. Every label comes from the message catalog.
+///
+/// The name line holds the visible form of the name of the record.
 pub fn print_grant_show(cat: &Catalog, result: &GrantShowResult) {
     println!("{}:  {}", cat.label_point_id(), result.id);
-    println!("{}:  {}", cat.label_name(), result.name);
+    println!("{}:  {}", cat.label_name(), visible(&result.name));
     println!(
         "{}:  {}",
         cat.label_granted(),
@@ -103,8 +111,14 @@ pub fn print_grant_show_json(result: &GrantShowResult) {
 ///
 /// The first line names the Point. The second line holds the number of
 /// closed Sessions and the number of ended processes.
+///
+/// The first line holds the visible form of the name of the record, on
+/// one line.
 pub fn print_grant_revoke(cat: &Catalog, result: &GrantRevokeResult) {
-    println!("{}", cat.msg_grant_revoked(&result.short_id, &result.name));
+    println!(
+        "{}",
+        cat.msg_grant_revoked(&result.short_id, &visible_one_line(&result.name))
+    );
     println!(
         "{}",
         cat.msg_grant_revoke_counts(result.sessions_closed, result.processes_ended)
@@ -153,9 +167,16 @@ pub fn print_grant_add(cat: &Catalog, result: &GrantAddResult) -> bool {
 /// peer offers control of itself. All labels and both kind values come
 /// from the message catalog.
 pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
+    print!("{}", format_grant_requests(cat, list));
+}
+
+/// Build the table of the inbound link requests.
+///
+/// NAME holds the visible form of the name that the peer claims, on
+/// one line. Every column keeps the columns of its widest cell.
+pub fn format_grant_requests(cat: &Catalog, list: &GrantRequestsList) -> String {
     if list.requests.is_empty() {
-        println!("{}", cat.msg_no_grant_requests());
-        return;
+        return format!("{}\n", cat.msg_no_grant_requests());
     }
 
     let header_id = cat.header_request_id();
@@ -164,40 +185,53 @@ pub fn print_grant_requests(cat: &Catalog, list: &GrantRequestsList) {
     let header_kind = cat.header_kind();
     let header_remaining = cat.header_remaining();
 
-    // The kind value of a row. An unknown value prints as it arrived, so
-    // the row never hides a request.
+    // The kind value of a row. An unknown value prints in its visible
+    // form, so the row never hides a request.
     let kind_of = |kind: &str| match kind {
         "control" => cat.kind_control(),
         "grant" => cat.kind_grant(),
-        other => other.to_string(),
+        other => visible_one_line(other),
     };
 
-    let mut w_id = header_id.len();
-    let mut w_point = header_point.len();
-    let mut w_name = header_name.len();
-    let mut w_kind = header_kind.len();
-    for r in &list.requests {
-        w_id = w_id.max(r.id.len());
-        w_point = w_point.max(r.peer_short_id.len());
-        w_name = w_name.max(r.peer_name.chars().count());
-        w_kind = w_kind.max(kind_of(&r.kind).chars().count());
+    // The name and an unknown kind value come from the peer. The
+    // identifier and the short ID hold hexadecimal digits alone.
+    let rows: Vec<(String, String)> = list
+        .requests
+        .iter()
+        .map(|r| (visible_one_line(&r.peer_name), kind_of(&r.kind)))
+        .collect();
+
+    let mut w_id = width_of(&header_id);
+    let mut w_point = width_of(&header_point);
+    let mut w_name = width_of(&header_name);
+    let mut w_kind = width_of(&header_kind);
+    for (request, (name, kind)) in list.requests.iter().zip(&rows) {
+        w_id = w_id.max(width_of(&request.id));
+        w_point = w_point.max(width_of(&request.peer_short_id));
+        w_name = w_name.max(width_of(name));
+        w_kind = w_kind.max(width_of(kind));
     }
 
-    println!(
-        "{:<w_id$}  {:<w_point$}  {:<w_name$}  {:<w_kind$}  {}",
-        header_id, header_point, header_name, header_kind, header_remaining,
+    let gap = " ".repeat(COLUMN_GAP);
+    let mut table = format!(
+        "{}{gap}{}{gap}{}{gap}{}{gap}{}\n",
+        pad_to(&header_id, w_id),
+        pad_to(&header_point, w_point),
+        pad_to(&header_name, w_name),
+        pad_to(&header_kind, w_kind),
+        header_remaining,
     );
-
-    for r in &list.requests {
-        println!(
-            "{:<w_id$}  {:<w_point$}  {:<w_name$}  {:<w_kind$}  {}s",
-            r.id,
-            r.peer_short_id,
-            r.peer_name,
-            kind_of(&r.kind),
-            r.remaining_secs,
-        );
+    for (request, (name, kind)) in list.requests.iter().zip(&rows) {
+        table.push_str(&format!(
+            "{}{gap}{}{gap}{}{gap}{}{gap}{}s\n",
+            pad_to(&request.id, w_id),
+            pad_to(&request.peer_short_id, w_point),
+            pad_to(name, w_name),
+            pad_to(kind, w_kind),
+            request.remaining_secs,
+        ));
     }
+    table
 }
 
 /// Print the verification cards for `grant allow`.
@@ -206,4 +240,121 @@ pub fn print_grant_allow(cat: &Catalog, result: &GrantAllowResult) {
         println!("{}", cat.format_card(i + 1, card));
     }
     println!("{}", cat.msg_pick_prompt());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::text::width_of;
+    use lptr_ipc::GrantRequestInfo;
+
+    /// A name that no terminal must receive as it stands.
+    ///
+    /// The name holds the escape character of a terminal. It also
+    /// holds an override of the writing direction, a line break, and
+    /// a Chinese character.
+    const UNSAFE_NAME: &str = "desk\u{1b}[31m\u{202e}A\n名";
+
+    /// The visible form of [`UNSAFE_NAME`] in a row.
+    const VISIBLE_NAME: &str = "desk\\x1b[31m\\u{202e}A 名";
+
+    /// Build one request list of two rows.
+    ///
+    /// The first row carries the unsafe name. The second row carries a
+    /// short name, so the two rows differ in width.
+    fn requests() -> GrantRequestsList {
+        GrantRequestsList {
+            requests: vec![
+                GrantRequestInfo {
+                    id: "0a1b2c3d".to_string(),
+                    peer_short_id: "6a7b8c9d0e1f".to_string(),
+                    peer_name: UNSAFE_NAME.to_string(),
+                    kind: "control".to_string(),
+                    remaining_secs: 30,
+                },
+                GrantRequestInfo {
+                    id: "1a2b3c4d".to_string(),
+                    peer_short_id: "7a8b9c0d1e2f".to_string(),
+                    peer_name: "aa".to_string(),
+                    kind: "grant".to_string(),
+                    remaining_secs: 20,
+                },
+            ],
+        }
+    }
+
+    /// The NAME cell of a request row holds the visible name.
+    ///
+    /// The row keeps one line, and no character of the name reaches a
+    /// terminal as a command.
+    ///
+    /// Falsification: pass `r.peer_name` to the row in
+    /// `format_grant_requests`. The first assertion then goes RED.
+    #[test]
+    fn the_request_row_holds_the_visible_name() {
+        let cat = Catalog::english();
+        let table = format_grant_requests(&cat, &requests());
+        let lines: Vec<&str> = table.lines().collect();
+
+        assert_eq!(lines.len(), 3, "one header and two rows: {table}");
+        assert!(
+            lines[1].contains(VISIBLE_NAME),
+            "the row holds the visible name: {}",
+            lines[1]
+        );
+        assert!(!table.contains('\u{1b}'), "no escape reaches the table");
+        assert!(!table.contains('\u{202e}'), "no override reaches the table");
+    }
+
+    /// Every row of the request table keeps the columns of the table.
+    ///
+    /// The wide name of the first row holds a Chinese character. That
+    /// character takes two columns, so a count of characters would
+    /// move the columns of that row.
+    ///
+    /// Falsification: count the characters of a cell in `width_of` of
+    /// `commands/text.rs`. The assertion on the second row then goes
+    /// RED.
+    #[test]
+    fn the_columns_of_the_request_table_line_up() {
+        let cat = Catalog::english();
+        let table = format_grant_requests(&cat, &requests());
+        let lines: Vec<&str> = table.lines().collect();
+
+        let start = |line: &str, cell: &str| {
+            let index = line
+                .find(cell)
+                .unwrap_or_else(|| panic!("the line must hold {cell}: {line}"));
+            width_of(&line[..index])
+        };
+        let kind = start(lines[0], &cat.header_kind());
+        assert_eq!(
+            start(lines[1], &cat.kind_control()),
+            kind,
+            "the wide name keeps the column of the kind: {}",
+            lines[1]
+        );
+        assert_eq!(
+            start(lines[2], &cat.kind_grant()),
+            kind,
+            "the short name keeps the column of the kind: {}",
+            lines[2]
+        );
+    }
+
+    /// An empty list prints the message of the catalog alone.
+    ///
+    /// Falsification: build the header without a row in
+    /// `format_grant_requests`. The line count then goes RED.
+    #[test]
+    fn an_empty_request_list_holds_the_message() {
+        let cat = Catalog::english();
+        let table = format_grant_requests(
+            &cat,
+            &GrantRequestsList {
+                requests: Vec::new(),
+            },
+        );
+        assert_eq!(table, format!("{}\n", cat.msg_no_grant_requests()));
+    }
 }

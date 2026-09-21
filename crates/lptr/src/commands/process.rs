@@ -12,17 +12,13 @@
 //! the exact text.
 
 use crate::commands::terminal::UNKNOWN_SIGNAL;
-use crate::commands::text::{visible, visible_one_line};
+use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::{ProcessInfo, ProcessListResult, ProcessStopResult};
 use std::io::IsTerminal;
-use unicode_width::UnicodeWidthStr;
 
 /// The width of the output when no source names one.
 const DEFAULT_WIDTH: usize = 80;
-
-/// The space between two columns of the table.
-const COLUMN_GAP: usize = 2;
 
 /// The last character of a command text that the table cut.
 const CUT_MARK: char = '…';
@@ -126,13 +122,6 @@ fn row_line(cells: &FixedCells, widths: &[usize; FIXED_COLUMNS], command: &str) 
     format!("{}\n", line.trim_end())
 }
 
-/// Pad one cell to the width of its column.
-fn pad_to(cell: &str, column: usize) -> String {
-    let mut padded = cell.to_string();
-    padded.push_str(&" ".repeat(column.saturating_sub(width_of(cell))));
-    padded
-}
-
 /// Print the processes of the Service as JSON.
 ///
 /// The keys are stable English words, and the values stay raw. The
@@ -229,15 +218,6 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
         "cwd": process.cwd,
         "pid": process.pid,
     })
-}
-
-/// The width of one cell in terminal columns.
-///
-/// A character of an East Asian script takes two columns, and a
-/// combining mark takes none. The columns of the table therefore line
-/// up under a Chinese, a Japanese, or a Korean catalog.
-fn width_of(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
 }
 
 /// The longest start of a text inside a number of columns.

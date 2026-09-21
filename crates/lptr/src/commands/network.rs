@@ -1,5 +1,10 @@
 //! CLI output formatters for the `network` subcommands.
+//!
+//! The rows of `network peers` come from the daemon of the network.
+//! That daemon carries the text of another node. Every cell of a row
+//! therefore holds the visible form of its value.
 
+use crate::commands::text::visible_one_line;
 use lptr::i18n::Catalog;
 use lptr_ipc::{
     NetworkAddResult, NetworkListResult, NetworkLocalResult, NetworkPeersResult, NetworkShowResult,
@@ -119,11 +124,15 @@ pub fn format_network_peers(cat: &Catalog, result: &NetworkPeersResult) -> Strin
         cat.header_address(),
         cat.get("header-presence")
     );
+    // Every cell of a row comes from the daemon of the network. The
+    // row therefore holds the visible form of each one.
     for peer in &result.peers {
         let _ = writeln!(
             buf,
             "{:<24} {:<20} {}",
-            peer.name, peer.address, peer.presence
+            visible_one_line(&peer.name),
+            visible_one_line(&peer.address),
+            visible_one_line(&peer.presence)
         );
     }
     buf
@@ -193,5 +202,38 @@ mod tests {
         assert_eq!(lines.next(), Some("Network Peers"), "got: {text}");
         assert_eq!(lines.next(), Some("State: joined"), "got: {text}");
         assert!(text.contains("198.51.100.2"), "got: {text}");
+    }
+
+    /// A row of the peer list holds the visible form of every cell.
+    ///
+    /// The daemon of the network carries the text of another node. The
+    /// name of this case holds the escape character of a terminal. It
+    /// also holds an override of the writing direction and a line
+    /// break. The row keeps one line, and no character of the name
+    /// reaches a terminal as a command.
+    ///
+    /// Falsification: pass `peer.name` to the row in
+    /// `format_network_peers`. The first assertion then goes RED.
+    #[test]
+    fn format_peers_holds_the_visible_row() {
+        let cat = Catalog::english();
+        let result = NetworkPeersResult {
+            peers: vec![NetworkPeerRow {
+                name: "node\u{1b}[31m\u{202e}A\nB".to_string(),
+                address: "198.51.100.2".to_string(),
+                presence: "online".to_string(),
+            }],
+            state: "joined".to_string(),
+        };
+
+        let text = format_network_peers(&cat, &result);
+
+        assert!(
+            text.contains("node\\x1b[31m\\u{202e}A B"),
+            "the row holds the visible name: {text}"
+        );
+        assert_eq!(text.lines().count(), 4, "the row keeps one line: {text}");
+        assert!(!text.contains('\u{1b}'), "no escape reaches the row");
+        assert!(!text.contains('\u{202e}'), "no override reaches the row");
     }
 }

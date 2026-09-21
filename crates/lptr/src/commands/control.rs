@@ -1,7 +1,13 @@
 //! Handlers for `lptr control list`, `lptr control status`, and `lptr
 //! control cancel`.
+//!
+//! The name of a peer comes from the record of that peer. A link
+//! request carries a name that the peer claims. Every human line
+//! therefore holds the visible form of such a name. The `--json` form carries the exact
+//! name.
 
 use super::link_table::{LinkRow, print_link_table};
+use crate::commands::text::visible_one_line;
 use lptr::i18n::Catalog;
 use lptr_ipc::{ControlListResult, ControlStatusInfo};
 
@@ -54,14 +60,71 @@ pub fn print_control_list_json(result: &ControlListResult) {
 /// the catalog. State and direction values are stable protocol labels
 /// shared with `--json` output and stay in English.
 pub fn print_control_status(cat: &Catalog, info: &ControlStatusInfo) {
+    println!("{}", format_control_status(cat, info));
+}
+
+/// Build the status line of a link request.
+///
+/// The line holds the visible form of the name that the peer claims,
+/// on one line. Every other value of the line comes from this Point.
+pub fn format_control_status(cat: &Catalog, info: &ControlStatusInfo) -> String {
     let label = cat.header_status();
-    println!(
+    format!(
         "{label}: {id} {peer} ({name}) [{state}] {secs}s {dir}",
         id = info.id,
         peer = info.peer_short_id,
-        name = info.peer_name,
+        name = visible_one_line(&info.peer_name),
         state = info.state,
         secs = info.remaining_secs,
         dir = info.direction,
-    );
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name that no terminal must receive as it stands.
+    ///
+    /// The name holds the escape character of a terminal. It also
+    /// holds an override of the writing direction, a line break, and
+    /// a Chinese character.
+    const UNSAFE_NAME: &str = "desk\u{1b}[31m\u{202e}A\n名";
+
+    /// The visible form of [`UNSAFE_NAME`] on one line.
+    const VISIBLE_NAME: &str = "desk\\x1b[31m\\u{202e}A 名";
+
+    /// The status line holds the visible name of the peer.
+    ///
+    /// The name of the claim reaches no terminal as it stands, and the
+    /// line stays one line.
+    ///
+    /// Falsification: pass `info.peer_name` to the line in
+    /// `format_control_status`. The first assertion then goes RED.
+    #[test]
+    fn the_status_line_holds_the_visible_name() {
+        let cat = Catalog::english();
+        let info = ControlStatusInfo {
+            id: "0a1b2c3d".to_string(),
+            peer_short_id: "6a7b8c9d0e1f".to_string(),
+            peer_name: UNSAFE_NAME.to_string(),
+            state: "pending".to_string(),
+            remaining_secs: 30,
+            direction: "inbound".to_string(),
+        };
+
+        let line = format_control_status(&cat, &info);
+
+        assert!(
+            line.contains(&format!("({VISIBLE_NAME})")),
+            "the line holds the visible name: {line}"
+        );
+        assert_eq!(line.lines().count(), 1, "the line stays one line: {line}");
+        assert!(!line.contains('\u{1b}'), "no escape reaches the line");
+        assert!(!line.contains('\u{202e}'), "no override reaches the line");
+        assert!(
+            line.contains("0a1b2c3d") && line.contains("[pending]") && line.contains("inbound"),
+            "the line keeps every value of this Point: {line}"
+        );
+    }
 }

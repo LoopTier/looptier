@@ -12,8 +12,9 @@
 mod common;
 
 use common::seeded::{
-    Markers, debug_service, keys_of, log_line_with, row_of, run_json, run_lptr, texts,
-    wait_for_discovery, wait_for_log_with, write_trust,
+    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_NAME, VISIBLE_FIELD_NAME, VISIBLE_ROW_NAME,
+    column_start_of, debug_service, keys_of, log_line_with, row_of, run_json, run_lptr, texts,
+    wait_for_discovery, wait_for_log_with, write_trust, write_trust_named,
 };
 use common::{
     ServiceProcess, detail_field, record_of, trust_file, write_address_hint, write_identity,
@@ -966,6 +967,145 @@ fn lan_grant_revoke_without_grant_exits_one() {
         before, after,
         "the refusal must leave the trust file as it was"
     );
+}
+
+/// A stored name never reaches the terminal as it stands.
+///
+/// The record of the first Point carries the escape character of a
+/// terminal. It also carries an override of the writing direction, a
+/// line break, and a Chinese character. `grant list`, `grant show`,
+/// and `grant revoke` print the visible form of that name. No line of the three carries a
+/// character that a terminal runs, and every line stays one line. The
+/// table keeps its columns, because the width counts the columns of
+/// the terminal. Both JSON forms carry the name of the record.
+///
+/// Falsification: pass `row.name` to the cells in `format_link_table`
+/// of `lptr/src/commands/link_table.rs`. The row assertion then goes
+/// RED. Pass `result.name` in `print_grant_revoke` of
+/// `lptr/src/commands/grant.rs`. The revoke assertion then goes RED.
+#[test]
+fn lan_unsafe_stored_name_never_reaches_the_grant_lines() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    let tmp_first = TempDir::new().expect("the data directory must exist");
+    let tmp_second = TempDir::new().expect("the data directory must exist");
+    for dir in [&tmp, &tmp_first, &tmp_second] {
+        write_identity(dir.path());
+    }
+    let second = Markers {
+        grant: Some(SECOND_GRANT),
+        link: None,
+    };
+    let ids = write_trust_named(
+        tmp.path(),
+        &[
+            (tmp_first.path(), GRANT, UNSAFE_PEER_NAME),
+            (tmp_second.path(), second, "aa"),
+        ],
+    );
+    let _service = ServiceProcess::start(tmp.path());
+
+    // The table shows the visible form of the name on one line.
+    let output = run_lptr(tmp.path(), &["grant", "list"]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the list must succeed: {stderr}"
+    );
+    assert_eq!(
+        stdout.lines().count(),
+        3,
+        "the header and the two rows keep one line each: {stdout}"
+    );
+    let first = row_of(&stdout, &ids[0]);
+    assert!(
+        first.contains(VISIBLE_ROW_NAME),
+        "the row must hold the visible name: {first}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !stdout.contains(character),
+            "no {character:?} reaches the table: {stdout}"
+        );
+    }
+
+    // Every row starts the time column at the same terminal column.
+    let second_row = row_of(&stdout, &ids[1]);
+    let header = stdout.lines().next().unwrap_or_default();
+    let first_time = lptr_daemon::format_unix_time(FIRST_GRANT);
+    let second_time = lptr_daemon::format_unix_time(SECOND_GRANT);
+    let start = column_start_of(header, "GRANTED");
+    assert_eq!(
+        column_start_of(first, &first_time),
+        start,
+        "the wide name must keep the column of the time: {first}"
+    );
+    assert_eq!(
+        column_start_of(second_row, &second_time),
+        start,
+        "the narrow name must keep the column of the time: {second_row}"
+    );
+
+    // The JSON form carries the name of the record.
+    let json = run_json(tmp.path(), &["grant", "list", "--json"]);
+    assert_eq!(
+        json["points"][0]["name"], UNSAFE_PEER_NAME,
+        "the JSON form carries the exact name: {json}"
+    );
+
+    // The show holds the visible form of the name in its field.
+    let shown = run_lptr(tmp.path(), &["grant", "show", &ids[0][..8]]);
+    let (shown_out, shown_err) = texts(&shown);
+    assert_eq!(
+        shown.status.code(),
+        Some(0),
+        "the show must succeed: {shown_err}"
+    );
+    assert_eq!(
+        detail_field(&shown_out, "Name").as_deref(),
+        Some(VISIBLE_FIELD_NAME),
+        "the name line must hold the visible name: {shown_out}"
+    );
+    assert_eq!(
+        shown_out.lines().count(),
+        7,
+        "every field of the show keeps one line: {shown_out}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !shown_out.contains(character),
+            "no {character:?} reaches the show: {shown_out}"
+        );
+    }
+    let shown_json = run_json(tmp.path(), &["grant", "show", &ids[0][..8], "--json"]);
+    assert_eq!(
+        shown_json["name"], UNSAFE_PEER_NAME,
+        "the JSON form carries the exact name: {shown_json}"
+    );
+
+    // The report of the revoke holds the visible form on one line.
+    let revoked = run_lptr(tmp.path(), &["grant", "revoke", &ids[0][..8]]);
+    let (revoked_out, revoked_err) = texts(&revoked);
+    assert_eq!(
+        revoked.status.code(),
+        Some(0),
+        "the revoke must succeed: {revoked_out} {revoked_err}"
+    );
+    assert!(
+        revoked_out.contains(VISIBLE_ROW_NAME),
+        "the report must hold the visible name: {revoked_out}"
+    );
+    assert_eq!(
+        revoked_out.lines().count(),
+        2,
+        "the report of the revoke keeps two lines: {revoked_out}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !revoked_out.contains(character),
+            "no {character:?} reaches the report: {revoked_out}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

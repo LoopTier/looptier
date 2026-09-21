@@ -11,8 +11,9 @@
 mod common;
 
 use common::seeded::{
-    Markers, debug_service, keys_of, log_line_with, row_of, run_json, run_lptr, texts,
-    wait_for_discovery, write_trust,
+    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_NAME, VISIBLE_ROW_NAME, column_start_of,
+    debug_service, keys_of, log_line_with, row_of, run_json, run_lptr, texts, wait_for_discovery,
+    write_trust, write_trust_named,
 };
 use common::{ServiceProcess, record_of, trust_file, write_identity};
 use std::path::Path;
@@ -541,5 +542,73 @@ fn lan_control_list_json_shape() {
     assert!(
         row_of(&table, &ids[0]).contains(&lptr_daemon::format_unix_time(SECOND_LINK)),
         "the table form renders the same link time: {table}"
+    );
+}
+
+/// A stored name never reaches the terminal of `control list`.
+///
+/// The record of the first Point carries the escape character of a
+/// terminal. It also carries an override of the writing direction, a
+/// line break, and a Chinese character. The table prints the visible
+/// form of that name on one line. No line carries a character that a
+/// terminal runs. The time column starts at one terminal column in
+/// every line. The
+/// JSON form carries the name of the record.
+///
+/// Falsification: pass `row.name` to the cells in `format_link_table`
+/// of `lptr/src/commands/link_table.rs`. The row assertion then goes
+/// RED. Count the characters of a cell in `width_of` of
+/// `lptr/src/commands/text.rs`. The column assertion then goes RED.
+#[test]
+fn lan_unsafe_stored_name_never_reaches_the_control_list() {
+    let dirs = points(3);
+    let (mine, first, second) = (dirs[0].path(), dirs[1].path(), dirs[2].path());
+    let later = Markers {
+        grant: None,
+        link: Some(SECOND_LINK),
+    };
+    let ids = write_trust_named(
+        mine,
+        &[(first, LINK, UNSAFE_PEER_NAME), (second, later, "aa")],
+    );
+    let _service = ServiceProcess::start(mine);
+
+    let table = run_table(mine, &["control", "list"]);
+    assert_eq!(
+        table.lines().count(),
+        3,
+        "the header and the two rows keep one line each: {table}"
+    );
+    let first_row = row_of(&table, &ids[0]);
+    assert!(
+        first_row.contains(VISIBLE_ROW_NAME),
+        "the row must hold the visible name: {first_row}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !table.contains(character),
+            "no {character:?} reaches the table: {table}"
+        );
+    }
+
+    let second_row = row_of(&table, &ids[1]);
+    let header = table.lines().next().unwrap_or_default();
+    let start = column_start_of(header, "SINCE");
+    assert_eq!(
+        column_start_of(first_row, &lptr_daemon::format_unix_time(FIRST_LINK)),
+        start,
+        "the wide name must keep the column of the time: {first_row}"
+    );
+    assert_eq!(
+        column_start_of(second_row, &lptr_daemon::format_unix_time(SECOND_LINK)),
+        start,
+        "the narrow name must keep the column of the time: {second_row}"
+    );
+
+    let json = run_json(mine, &["control", "list", "--json"]);
+    assert_eq!(
+        entries_of(&json, &ids[0])[0]["name"],
+        UNSAFE_PEER_NAME,
+        "the JSON form carries the exact name: {json}"
     );
 }

@@ -52,21 +52,88 @@ pub fn identity_id(data_dir: &Path) -> (String, String) {
     (id, key)
 }
 
+/// The display name of a seeded record.
+const SEEDED_NAME: &str = "peer";
+
+/// A display name that no terminal must receive as it stands.
+///
+/// The name holds the escape character of a terminal. It also holds
+/// an override of the writing direction, a line break, and a Chinese
+/// character. That Chinese character takes two columns.
+///
+/// The link flow refuses such a name. A record of an older store can
+/// still hold one. No guard reads a record on the way to a table.
+#[allow(dead_code)]
+pub const UNSAFE_PEER_NAME: &str = "desk\u{1b}[31m\u{202e}A\n名";
+
+/// The visible form of [`UNSAFE_PEER_NAME`] in a row of a table.
+///
+/// The line break stands as one space, so the row keeps one line.
+#[allow(dead_code)]
+pub const VISIBLE_ROW_NAME: &str = "desk\\x1b[31m\\u{202e}A 名";
+
+/// The visible form of [`UNSAFE_PEER_NAME`] in a field of a command.
+///
+/// The line break stands as its escape, so the field keeps one line.
+#[allow(dead_code)]
+pub const VISIBLE_FIELD_NAME: &str = "desk\\x1b[31m\\u{202e}A\\n名";
+
+/// The two characters of [`UNSAFE_PEER_NAME`] that a terminal runs.
+///
+/// The line break of that name carries its own check: a row that holds
+/// it counts as two lines.
+#[allow(dead_code)]
+pub const UNSAFE_NAME_CHARACTERS: [char; 2] = ['\u{1b}', '\u{202e}'];
+
+/// The width of one text in the columns of a terminal.
+#[allow(dead_code)]
+pub fn width_of(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// The width of the start of one line before a cell.
+///
+/// The answer names the column where that cell starts. Two lines of
+/// one table answer the same value for the same column.
+#[allow(dead_code)]
+pub fn column_start_of(line: &str, cell: &str) -> usize {
+    let index = line
+        .find(cell)
+        .unwrap_or_else(|| panic!("the line must hold the cell {cell}: {line}"));
+    width_of(&line[..index])
+}
+
 /// Write a trust file with one record for each named Point.
 ///
 /// Each entry names the data directory of a Point and the markers of
-/// its record. The file keeps the mode of the store. The call returns
-/// the Device ID of each Point in the order of the entries.
+/// its record. Every record carries the same display name. The file
+/// keeps the mode of the store. The call returns the Device ID of each
+/// Point in the order of the entries.
 #[allow(dead_code)]
 pub fn write_trust(data_dir: &Path, entries: &[(&Path, Markers)]) -> Vec<String> {
+    let named: Vec<(&Path, Markers, &str)> = entries
+        .iter()
+        .map(|(dir, markers)| (*dir, *markers, SEEDED_NAME))
+        .collect();
+    write_trust_named(data_dir, &named)
+}
+
+/// Write a trust file whose records carry chosen display names.
+///
+/// Each entry names the data directory of a Point. It also names the
+/// markers and the display name of its record. A name that a peer
+/// chose reaches the store this way, and no guard of the link flow
+/// reads it.
+#[allow(dead_code)]
+pub fn write_trust_named(data_dir: &Path, entries: &[(&Path, Markers, &str)]) -> Vec<String> {
     let mut ids = Vec::new();
     let mut peers = Vec::new();
-    for (peer_dir, markers) in entries {
+    for (peer_dir, markers, name) in entries {
         let (id, key) = identity_id(peer_dir);
         let mut record = serde_json::json!({
             "device_id": id,
             "public_key_spki": key,
-            "display_name": "peer",
+            "display_name": name,
             "linked_at": SEEDED_AT,
             "last_seen": SEEDED_AT,
         });
