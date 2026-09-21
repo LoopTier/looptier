@@ -100,8 +100,8 @@ pub fn trust_file(data_dir: &Path) -> Option<serde_json::Value> {
 ///
 /// The write is atomic and durable: the service writes a temporary
 /// file, syncs it, renames it, and syncs the directory. macOS syncs
-/// the whole drive cache, so the call can end after the exit of the
-/// command that started the flow.
+/// the whole drive cache. The call can therefore end after the exit
+/// of the command of the flow.
 #[allow(dead_code)]
 pub const LINK_STATE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
