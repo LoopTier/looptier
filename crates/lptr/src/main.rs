@@ -1494,12 +1494,29 @@ enum PromptEnd {
     Expired,
 }
 
+/// The grace that the fallback timer of the prompt adds to the window.
+///
+/// The service runs the same verification window as this prompt. At
+/// the end of that window the service counts the expiry. It writes the
+/// counter and sends the last message of the flow. Without a grace the
+/// two ends run out together. A prompt that wins that tie ends the
+/// command, and the service then drops the flow with no count.
+///
+/// The grace lets the message of the service arrive first. The exit of
+/// the command therefore follows the write of the counter. A silent
+/// service holds the prompt for the grace and no longer. The command
+/// then names the expiry itself, with the same line.
+const PROMPT_WINDOW_GRACE_SECS: u64 = 5;
+
 /// Wait for the pick of the person, for the service, or for the window.
 ///
 /// The read of the terminal has no end of its own. The service can end
 /// the flow at any moment, and the window of the verification can run
 /// out. Either one ends this wait, so the person needs no key press
 /// after the end of a flow.
+///
+/// The fallback timer carries [`PROMPT_WINDOW_GRACE_SECS`] over the
+/// window of the service.
 ///
 /// The message channel keeps every frame that this call does not read.
 /// The caller reads such a message next.
@@ -1511,7 +1528,8 @@ async fn read_pick_or_end(
         let mut input = String::new();
         std::io::stdin().read_line(&mut input).map(|_| input)
     });
-    let window = tokio::time::Duration::from_secs(window_secs);
+    let window =
+        tokio::time::Duration::from_secs(window_secs.saturating_add(PROMPT_WINDOW_GRACE_SECS));
     tokio::select! {
         answer = &mut line => match answer {
             Ok(Ok(text)) => PromptEnd::Pick(text),

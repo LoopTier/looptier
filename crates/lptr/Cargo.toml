@@ -18,6 +18,15 @@ close-test-hooks = [
     "lptr-daemon/close-test-hooks",
     "lptr-transport/close-test-hooks",
 ]
+# Pass the slow-save test hook of the trust crate through. The dev
+# dependency below turns the feature on for the tests of this crate,
+# and for no other build. The `lptr` binary of a release build
+# therefore never reads `LPTR_TEST_SLOW_LINK_STATE_SECS`.
+#
+# The feature names the trust crate itself. The test feature of the
+# daemon crate needs the test feature of the secure crate beside it.
+# This build needs neither of the two.
+test-util = ["lptr-trust/test-util"]
 
 [lints]
 workspace = true
@@ -52,7 +61,10 @@ zeroize = "1.9.0"
 
 [dev-dependencies]
 assert_cmd = "2"
-lptr = { path = ".", default-features = false, features = ["close-test-hooks"] }
+lptr = { path = ".", default-features = false, features = [
+    "close-test-hooks",
+    "test-util",
+] }
 data-encoding = "2.11.1"
 fluent-bundle = "0.16.0"
 hostname = "0.4.2"

@@ -12,7 +12,7 @@ mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
 use common::{
-    LINK_STATE_BOUND, SeededMarker, ServiceProcess, lptr_cmd, record_of, trust_file,
+    LINK_STATE_BOUND, SeededMarker, ServiceProcess, link_state, lptr_cmd, record_of, trust_file,
     wait_for_link_failures, write_identity, write_seeded_record,
 };
 use data_encoding::BASE64;
@@ -33,6 +33,18 @@ const COMMAND_BOUND: Duration = Duration::from_secs(60);
 /// The path opens one stream on a Session and reads one answer. The
 /// bound stays under the reply deadline of the client.
 const REVERSE_BOUND: Duration = Duration::from_secs(30);
+
+/// The variable of the test hook that holds the link state save.
+///
+/// The hook stands behind the `test-util` feature of the trust crate.
+/// A released `lptr` never reads the variable.
+const SLOW_SAVE_VAR: &str = "LPTR_TEST_SLOW_LINK_STATE_SECS";
+
+/// How long the held save of the link state file takes.
+///
+/// The value stays under the grace of the prompt of `grant add`. The
+/// last message of the service therefore still ends that prompt.
+const SLOW_SAVE_SECS: u64 = 2;
 
 /// Return how many records the trust file of one service holds.
 fn record_count(data_dir: &Path) -> usize {
@@ -715,16 +727,26 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
 /// command reads that end at its open prompt. It prints the expiry
 /// line and exits with code 1, and no person presses a key.
 ///
+/// The service of the dialer counts the expiry, because that end
+/// validates the pick. The counter reaches the file before the command
+/// exits. The service of this case holds every save of that file for
+/// [`SLOW_SAVE_SECS`]. The order of the two is then plain, and the
+/// last read of the case takes no wait.
+///
 /// Falsification: read the pick with `read_card_pick` in
 /// `cmd_grant_add` of `lptr/src/main.rs`. The command then holds its
 /// prompt past the window, the driver ends it, and the status
-/// assertion goes RED.
+/// assertion goes RED. Drop the grace of the fallback timer in
+/// `read_pick_or_end` of the same file. The command then ends at the
+/// window, before the held save, and the counter assertion goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
 fn lan_grant_add_prompt_ends_at_the_expiry() {
     let tmp_dialer = TempDir::new().expect("the data directory must exist");
     let tmp_peer = TempDir::new().expect("the data directory must exist");
-    let _dialer = ServiceProcess::start(tmp_dialer.path());
+    let _dialer = ServiceProcess::builder(tmp_dialer.path())
+        .env(SLOW_SAVE_VAR, &SLOW_SAVE_SECS.to_string())
+        .start();
     let _peer = ServiceProcess::start(tmp_peer.path());
     std::thread::sleep(DISCOVERY_WAIT);
 
@@ -758,5 +780,20 @@ fn lan_grant_add_prompt_ends_at_the_expiry() {
         record_count(tmp_peer.path()),
         0,
         "the expired window must leave the peer without a record"
+    );
+
+    // The service holds each save of the state file. The counter
+    // therefore stands in the file only when the write came first.
+    // This read takes no wait, so it reads that order.
+    let state = link_state(tmp_dialer.path()).unwrap_or_else(|| {
+        panic!(
+            "the exit of the command must follow the write of the counter; \
+             the dialer kept no link state: {}",
+            run.request.stderr_text()
+        )
+    });
+    assert_eq!(
+        state["consecutive_failures"], 1,
+        "the counter must stand in the file at the exit of the command: {state}"
     );
 }

@@ -640,6 +640,36 @@ struct LinkStateFile {
     cooldown_until_unix: u64,
 }
 
+/// Hold the save of the link state file (test hook).
+///
+/// A link flow counts a failure and then reports its end. A case that
+/// reads the order of the two needs a save that takes a known time.
+/// The hook reads the number of seconds from
+/// `LPTR_TEST_SLOW_LINK_STATE_SECS` and blocks its thread for that
+/// time. The write of the file follows it.
+///
+/// The hook stands behind the cargo feature `test-util`. A build
+/// without that feature holds the empty function below. That build
+/// never reads the variable, so a shipped `lptr` keeps the plain
+/// write.
+#[cfg(any(test, feature = "test-util"))]
+fn hold_save_for_test() {
+    let Ok(value) = std::env::var("LPTR_TEST_SLOW_LINK_STATE_SECS") else {
+        return;
+    };
+    let Ok(secs) = value.parse::<u64>() else {
+        return;
+    };
+    if secs == 0 {
+        return;
+    }
+    std::thread::sleep(Duration::from_secs(secs));
+}
+
+/// The save hook of a build without the test feature.
+#[cfg(not(any(test, feature = "test-util")))]
+fn hold_save_for_test() {}
+
 /// The global failure counter with escalating cooldown.
 pub struct FailureCounter {
     /// The number of consecutive verification failures.
@@ -772,6 +802,7 @@ impl FailureCounter {
 
     /// Save the failure counter to disk with an atomic write.
     pub fn save(&self) -> Result<(), TrustError> {
+        hold_save_for_test();
         let cooldown_unix = match self.cooldown_until {
             Some(deadline) => deadline
                 .duration_since(UNIX_EPOCH)
