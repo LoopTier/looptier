@@ -4040,9 +4040,9 @@ where
 /// Log one refusal of the stream gate.
 ///
 /// The line carries the short ID of the peer, the stream purpose, and
-/// the code. It carries no part of the request. A refused purpose that
-/// reaches this call is one of the names of the table. The reason text
-/// is the one of the listener log interface.
+/// the code. It carries no part of the request. The peer names the
+/// purpose, so the line holds the visible form of that name alone.
+/// The code comes from the gate of this Point.
 pub fn log_stream_refusal(peer: &DeviceId, purpose: &str, code: &str) {
     tracing::debug!(
         peer = %peer.short(),
@@ -4058,7 +4058,7 @@ pub fn log_stream_refusal(peer: &DeviceId, purpose: &str, code: &str) {
 /// at most [`PURPOSE_LOG_LIMIT`] characters of it, so one line stays
 /// one line.
 fn bounded_purpose(purpose: &str) -> String {
-    purpose.chars().take(PURPOSE_LOG_LIMIT).collect()
+    lptr_trust::sanitize::visible_for_log(purpose, PURPOSE_LOG_LIMIT)
 }
 
 /// Run the read/write loop for an established linked session.

@@ -4860,3 +4860,88 @@ async fn the_wrong_pick_result_of_a_grant_dialer_carries_no_nonce() {
         other => panic!("the dialer must answer with its result: {other:?}"),
     }
 }
+
+/// A stream purpose of a peer never reaches an operator line raw.
+///
+/// The peer names the purpose of every stream that it opens. The
+/// responder of a link refuses a purpose that is not `link`, and the
+/// context of that error reaches the operator line of the Service
+/// ("link responder: ..." in `lptr/src/main.rs`).
+///
+/// The purpose of this case holds the escape character of a terminal,
+/// a line break, and an override of the writing direction. It is 300
+/// characters long. The context holds the visible form of that value,
+/// bounded, so the line stays one line and no character of the peer
+/// reaches the terminal as a command.
+///
+/// Falsification: put `purpose` itself in the context of the wrong
+/// purpose in `recv_link_msg_timed` (`lptr-trust/src/wire.rs`). The
+/// first assertion then goes RED.
+#[tokio::test]
+async fn a_hostile_stream_purpose_never_reaches_an_operator_line() {
+    let device_a = make_device();
+    let id_a = device_a.id.clone();
+    let device_b = make_device();
+    let id_b = device_b.id.clone();
+
+    let (_mgr_a, _ts_a, _tmp_a) = make_manager(&id_a);
+    let (mgr_b, _ts_b, _tmp_b) = make_manager(&id_b);
+
+    let (mut stream_a, mut stream_b, dial_outcome, listen_outcome) =
+        link_pair_of_stores(&device_a, &device_b).await;
+
+    let hostile = format!("li\u{1b}[31mnk\n\u{202e}{}", "a".repeat(300));
+    let opener = hostile.clone();
+    let initiator = tokio::spawn(async move {
+        let peer_id = dial_outcome.peer_device_id().clone();
+        let mut session = lptr_secure::session::Session::new(peer_id, SessionMode::LinkOnly, true);
+        let stream_id = session.mux_mut().open_stream(&opener).unwrap();
+        let open_frame = session.mux().build_open_stream(stream_id, &opener).unwrap();
+        lptr_secure::session::write_frame(&mut stream_a, &open_frame)
+            .await
+            .unwrap();
+        // The responder answers on the open frame alone. The stream
+        // stays until the case ends.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        drop(stream_a);
+    });
+
+    let mgr_b2 = Arc::clone(&mgr_b);
+    let end = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        wire::run_responder(
+            &mut stream_b,
+            listen_outcome,
+            "Device B",
+            &mgr_b2,
+            std::future::pending::<ResponderDecision>(),
+            |_id, _cards, true_index| async move { Some(true_index) },
+            |_| {},
+        ),
+    )
+    .await
+    .expect("the responder must answer inside the bound");
+
+    let Err(error) = end else {
+        panic!("the responder must refuse the purpose");
+    };
+    let line = error.to_string();
+    assert!(
+        line.contains("li\\x1b[31mnk \\u{202e}aaa"),
+        "the line holds the visible purpose: {line}"
+    );
+    assert_eq!(line.lines().count(), 1, "the line stays one line: {line}");
+    assert!(
+        !line.contains('\u{1b}'),
+        "no escape reaches the line: {line}"
+    );
+    assert!(
+        !line.contains('\u{202e}'),
+        "no override reaches the line: {line}"
+    );
+    assert!(
+        !line.contains(&hostile),
+        "the whole purpose never stands in the line: {line}"
+    );
+    initiator.abort();
+}

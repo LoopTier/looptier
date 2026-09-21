@@ -628,7 +628,10 @@ where
             Some(MuxEvent::StreamOpened { stream_id, purpose }) => {
                 if purpose != "link" {
                     return Err(TrustError::Io {
-                        context: format!("expected purpose \"link\", got \"{purpose}\""),
+                        context: format!(
+                            "expected purpose \"link\", got \"{}\"",
+                            crate::sanitize::visible_for_log(&purpose, PURPOSE_LOG_LIMIT)
+                        ),
                         source: std::io::Error::other("protocol error"),
                     });
                 }
@@ -1710,6 +1713,13 @@ where
         other => other,
     }
 }
+
+/// The longest purpose of a stream that an error line holds.
+///
+/// The peer names the purpose. A purpose of the protocol is a short
+/// word, so this bound holds every one of them. The line of the
+/// operator then stays one line.
+const PURPOSE_LOG_LIMIT: usize = 32;
 
 /// The lowest bound for the wait on the `link_ack` of the peer.
 ///

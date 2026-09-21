@@ -5,6 +5,11 @@
 //! terminal escape sequences (only printable Unicode passes) and caps the
 //! length at 64 code points. An over-long or illegal name is truncated or
 //! replaced with the short Point ID.
+//!
+//! The same rule serves every text that a peer chose. A command text
+//! and a stream purpose stand with an escape, because the owner must
+//! read what arrived. [`visible_one_line`] and [`visible`] build that
+//! form, and the CLI and the Service read one copy of it.
 
 /// Maximum display name length in Unicode code points.
 pub const MAX_NAME_CODEPOINTS: usize = 64;
@@ -31,6 +36,104 @@ pub fn sanitize_display_name(raw: &str) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// Return the visible form of a text on one line.
+///
+/// A line break becomes one space, so one entry keeps one row of a
+/// table. Every character that no terminal must run becomes its
+/// escape.
+pub fn visible_one_line(text: &str) -> String {
+    render(text, " ")
+}
+
+/// Return the visible form of a text.
+///
+/// A line break becomes the escape `\n`, so one field keeps one line.
+/// Every other character that no terminal must run becomes its escape
+/// as well.
+pub fn visible(text: &str) -> String {
+    render(text, "\\n")
+}
+
+/// Build the visible form of a text.
+///
+/// `line_break` is the form of the line break character. The tab, the
+/// carriage return, and the line break take a named form. Every other
+/// character of [`is_hidden`] takes the form of [`escape_of`].
+///
+/// A backslash of the text takes two backslashes. The backslash is
+/// the first character of every escape. Without this form the escape
+/// character and the four characters `\x1b` would read the same.
+fn render(text: &str, line_break: &str) -> String {
+    let mut form = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\n' => form.push_str(line_break),
+            '\t' => form.push_str("\\t"),
+            '\r' => form.push_str("\\r"),
+            '\\' => form.push_str("\\\\"),
+            other if is_hidden(other) => form.push_str(&escape_of(other)),
+            other => form.push(other),
+        }
+    }
+    form
+}
+
+/// Whether a terminal must never receive one character.
+///
+/// The test is [`is_printable`]. This crate refuses such a character
+/// in the display name of a peer. One rule therefore names the
+/// characters that no terminal must receive. The two places answer it
+/// in two ways. A name with such a character is refused. A command
+/// text stands with an escape, because the owner of the Target must
+/// see what the process ran.
+///
+/// The set holds the control characters of the two control blocks. A
+/// terminal reads them as a command, and an escape sequence can paint
+/// the screen or move the cursor. The set also holds the format
+/// characters that reorder or hide a text. A row with one of them can
+/// show a command that the process never ran.
+fn is_hidden(character: char) -> bool {
+    !is_printable(character)
+}
+
+/// The escape of one character that no terminal must receive.
+///
+/// A character of the ASCII block takes the hex form `\xNN`. Every
+/// other character takes the form `\u{...}` with its code point.
+fn escape_of(character: char) -> String {
+    let code = u32::from(character);
+    if code <= 0x7f {
+        format!("\\x{code:02x}")
+    } else {
+        format!("\\u{{{code:x}}}")
+    }
+}
+
+/// The mark at the end of a text that a line cut.
+pub const LOG_CUT_MARK: char = '…';
+
+/// Return the visible form of a text for one line of a log.
+///
+/// The Service writes an operator line with a text that a peer chose:
+/// the purpose of a stream, or the first word of a command. The form
+/// holds no character that a terminal runs, it keeps one line, and it
+/// ends after `characters` characters with [`LOG_CUT_MARK`].
+///
+/// The bound counts characters, not the columns of a terminal. A log
+/// line needs no table, and this crate then needs no width crate.
+pub fn visible_for_log(text: &str, characters: usize) -> String {
+    let form = visible_one_line(text);
+    let mut kept = String::with_capacity(form.len());
+    for (count, character) in form.chars().enumerate() {
+        if count == characters {
+            kept.push(LOG_CUT_MARK);
+            break;
+        }
+        kept.push(character);
+    }
+    kept
 }
 
 /// The characters that a terminal must never receive, as ranges.
