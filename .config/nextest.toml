@@ -74,7 +74,7 @@ threads-required = "num-test-threads"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=wrong_card_aborts) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 
@@ -104,7 +104,7 @@ filter = "test(=port_fallback_when_taken)"
 threads-required = "num-test-threads"
 
 [[profile.evidence.overrides]]
-filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=wrong_card_aborts) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
+filter = "test(=window_timing) | test(=spoofed_advert_no_trust) | test(=names_missing_daemon) | test(=peer_appears_within_window) | test(=ghost_peers_do_not_block_real_peer) | test(=two_service_live_link) | test(=two_service_wrong_pick_no_trust) | test(=ping_paths_and_remove_recovery) | test(/^lan_/) | test(=verify_timeout_aborts) | test(=remove_then_refused) | test(=overlay_link_learn) | test(=active_path) | test(=failure_states) | test(=found_points_branch) | binary_id(=lptr::overlay) | test(=empty_list_exit_zero) | test(=network_flag_validation) | (binary_id(=lptr::point_discover) & test(=localized_output))"
 test-group = "dnssd"
 threads-required = "num-test-threads"
 

@@ -218,7 +218,7 @@ fn lan_full_link() {
 /// RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn wrong_card_aborts() {
+fn lan_wrong_card_aborts() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
     let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
