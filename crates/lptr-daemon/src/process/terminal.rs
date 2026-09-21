@@ -214,15 +214,15 @@ impl ProcessPort for RegistryPort {
 
 /// The first word of a command, for a log line.
 ///
-/// The word comes from the peer. The line keeps a bounded part of it.
+/// The word comes from the peer, so the line holds its visible form.
+/// No character of that word reaches the terminal of an operator as a
+/// command. The form keeps [`FIRST_WORD_LOG_LIMIT`] characters, and a
+/// longer word ends with the cut mark.
 fn first_word(command: &str) -> String {
-    command
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .chars()
-        .take(FIRST_WORD_LOG_LIMIT)
-        .collect()
+    lptr_trust::sanitize::visible_for_log(
+        command.split_whitespace().next().unwrap_or_default(),
+        FIRST_WORD_LOG_LIMIT,
+    )
 }
 
 /// The exit status of one command, for a log line.

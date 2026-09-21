@@ -411,6 +411,52 @@ async fn exec_log_lines_redacted() {
             "the {word} line names the registry identifier: {line}"
         );
     }
+
+    // The first word comes from the Controller. A word with an escape
+    // sequence, a line break, or an override reaches the line in its
+    // visible form alone.
+    let hostile = format!("ec\u{1b}[31m\u{202e}ho{}", "z".repeat(300));
+    let hostile_command = format!("{hostile} MARKER-8b2c");
+    let sink2 = LogSink::new();
+    let writer2 = sink2.clone();
+    let subscriber2 = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer2.clone())
+        .with_ansi(false)
+        .finish();
+    let guard2 = tracing::subscriber::set_default(subscriber2);
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, &hostile_command).await;
+    let _ = fixture.read_exec(stream_id).await;
+    drop(guard2);
+
+    let log = sink2.text();
+    let start = log
+        .lines()
+        .find(|line| line.contains("exec start"))
+        .unwrap_or_else(|| panic!("the Target must write the start line: {log}"));
+    assert!(
+        start.contains("first=ec\\x1b[31m\\u{202e}ho"),
+        "the start line holds the visible first word: {start}"
+    );
+    assert!(
+        start.ends_with(&format!("bytes={} \"exec start\"", hostile_command.len()))
+            || start.contains(&format!("bytes={}", hostile_command.len())),
+        "the start line names the byte length: {start}"
+    );
+    assert!(!log.contains('\u{1b}'), "no escape reaches the log: {log}");
+    assert!(
+        !log.contains('\u{202e}'),
+        "no override reaches the log: {log}"
+    );
+    assert!(
+        !log.contains(&hostile),
+        "the whole word never stands in the log: {log}"
+    );
+    assert!(
+        !log.contains("MARKER-8b2c"),
+        "no line holds the command text: {log}"
+    );
 }
 
 /// The stream close ends the process group of the command.
