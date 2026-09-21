@@ -134,12 +134,19 @@ fn two_services(tmp_a: &TempDir, tmp_b: &TempDir) -> (ServiceProcess, ServicePro
 /// The exporter of the TLS handshake gives both ends the same 32 bytes, so
 /// the symbols agree. Only one card can therefore match.
 ///
+/// `control status` then reads the state of the request at both ends. The
+/// line holds `linked`, the state of a request that completed. The command
+/// of the link reads the boolean of the result alone, so this line is the
+/// one observation of that state word.
+///
 /// Falsification: export the material under a second label on the listener
 /// in `export_sas`. The two ends then derive different symbols, no card
-/// matches, and the driver ends the case.
+/// matches, and the driver ends the case. Set another state in the linked
+/// branch of `mark_linked` (`lptr-trust/src/link.rs`). The state line then
+/// holds that word and the case goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn full_link() {
+fn lan_full_link() {
     let tmp_a = TempDir::new().expect("the data directory must exist");
     let tmp_b = TempDir::new().expect("the data directory must exist");
     let (_service_a, _service_b) = two_services(&tmp_a, &tmp_b);
@@ -166,6 +173,27 @@ fn full_link() {
     );
     assert_trust_pins(tmp_a.path(), tmp_b.path());
     assert_trust_pins(tmp_b.path(), tmp_a.path());
+
+    // The state of the request reads `linked` at both ends. That word
+    // stands between the brackets of the status line.
+    for (data_dir, end) in [(tmp_a.path(), "requester"), (tmp_b.path(), "target")] {
+        let status = lptr_cmd(data_dir)
+            .env("LC_ALL", "C")
+            .args(["control", "status"])
+            .timeout(COMMAND_BOUND)
+            .output()
+            .expect("control status must run");
+        let stdout = String::from_utf8_lossy(&status.stdout).into_owned();
+        assert_eq!(
+            status.status.code(),
+            Some(0),
+            "the {end} must report the status: {stdout}"
+        );
+        assert!(
+            stdout.contains("[linked]"),
+            "the {end} must read the linked state: {stdout}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
