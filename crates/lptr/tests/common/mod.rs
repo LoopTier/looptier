@@ -96,6 +96,72 @@ pub fn trust_file(data_dir: &Path) -> Option<serde_json::Value> {
     )
 }
 
+/// How long a service may take to write its link state file.
+///
+/// The write is atomic and durable: the service writes a temporary
+/// file, syncs it, renames it, and syncs the directory. macOS syncs
+/// the whole drive cache, so the call can end after the exit of the
+/// command that started the flow.
+#[allow(dead_code)]
+pub const LINK_STATE_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Read the link state file of one data directory.
+///
+/// The answer is `None` when the file is absent. A service writes the
+/// file at the first end of a link flow.
+#[allow(dead_code)]
+pub fn link_state(data_dir: &Path) -> Option<serde_json::Value> {
+    let content = std::fs::read_to_string(data_dir.join("link-state.json")).ok()?;
+    Some(
+        serde_json::from_str(&content)
+            .unwrap_or_else(|e| panic!("the link state must be valid JSON: {e}")),
+    )
+}
+
+/// Wait until the link state of one data directory counts failures.
+///
+/// The call polls the file until `failures` stands in it. Returns that
+/// state, so the caller reads the cooldown field of the same read.
+///
+/// The service writes the file after the end of a link flow. That
+/// write can end after the exit of the command of the flow. One read
+/// at the exit of the command is therefore a false failure.
+///
+/// The call panics at the bound. The message names the last state.
+#[allow(dead_code)]
+pub fn wait_for_link_failures(
+    data_dir: &Path,
+    failures: u64,
+    bound: std::time::Duration,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + bound;
+    loop {
+        let state = link_state(data_dir);
+        let counted = state
+            .as_ref()
+            .and_then(|state| state["consecutive_failures"].as_u64());
+        if counted == Some(failures) {
+            return state.unwrap_or_else(|| serde_json::json!({}));
+        }
+        // An absent file counts no failure. Such a state answers the
+        // wait for zero at once.
+        if failures == 0 && state.is_none() {
+            return serde_json::json!({ "consecutive_failures": 0 });
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the link state of {} must count {failures} failures inside {bound:?}; \
+             the last state was {}",
+            data_dir.display(),
+            match state {
+                Some(state) => state.to_string(),
+                None => "no file".to_string(),
+            }
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 /// Return the record of one peer in the trust file of a data directory.
 #[allow(dead_code)]
 pub fn record_of(data_dir: &Path, peer_id: &str) -> Option<serde_json::Value> {

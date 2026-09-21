@@ -21,7 +21,10 @@ mod common;
 #[cfg(feature = "net-tailscale")]
 use common::headscale::{HeadscaleFixture, join_tailnet};
 use common::link::{Pick, drive_link, emoji_body, self_device_id};
-use common::{SeededMarker, ServiceProcess, lptr_cmd, write_seeded_record};
+use common::{
+    LINK_STATE_BOUND, SeededMarker, ServiceProcess, lptr_cmd, wait_for_link_failures,
+    write_seeded_record,
+};
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_trust::link::LinkKind;
 use sha2::{Digest, Sha256};
@@ -228,15 +231,10 @@ fn wrong_card_aborts() {
         );
     }
 
-    // The three failures stand in the state file of the target.
-    let state = std::fs::read_to_string(tmp_b.path().join("link-state.json"))
-        .expect("the target must keep its link state");
-    let state: serde_json::Value =
-        serde_json::from_str(&state).expect("the link state must be valid JSON");
-    assert_eq!(
-        state["consecutive_failures"], 3,
-        "the target must count the three failures: {state}"
-    );
+    // The three failures stand in the state file of the target. The
+    // write of that file can end after the exit of the command, so the
+    // check polls.
+    let state = wait_for_link_failures(tmp_b.path(), 3, LINK_STATE_BOUND);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("the clock must run")

@@ -12,8 +12,8 @@ mod common;
 
 use common::link::{Pick, drive_grant_add, drive_link, self_device_id};
 use common::{
-    SeededMarker, ServiceProcess, lptr_cmd, record_of, trust_file, write_identity,
-    write_seeded_record,
+    LINK_STATE_BOUND, SeededMarker, ServiceProcess, lptr_cmd, record_of, trust_file,
+    wait_for_link_failures, write_identity, write_seeded_record,
 };
 use data_encoding::BASE64;
 use lptr_identity::DeviceSigner;
@@ -639,8 +639,8 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
     let id_peer = self_device_id(tmp_peer.path());
 
     // The window of the ceremony runs out. The person at the dialer
-    // picks no card. The command of the dialer holds its prompt, and
-    // the driver ends it. The peer reads the failed ceremony.
+    // picks no card. The service ends the flow, and the command of the
+    // dialer ends by itself. The peer reads the failed ceremony.
     let run = drive_grant_add(tmp_dialer.path(), tmp_peer.path(), &id_peer, Pick::None);
     assert!(
         run.allow.exited_with_failure(),
@@ -658,11 +658,9 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
         0,
         "the expired window must leave the peer without a record"
     );
-    let state = link_state(tmp_dialer.path()).expect("the dialer must keep its link state");
-    assert_eq!(
-        state["consecutive_failures"], 1,
-        "the expired window must count at the dialer: {state}"
-    );
+    // The service writes the counter after the end of the flow. That
+    // write can end after the exit of the command, so the check polls.
+    wait_for_link_failures(tmp_dialer.path(), 1, LINK_STATE_BOUND);
 
     // Every wrong card raises the counter of the end that validates it.
     for round in 1..=WRONG_ROUNDS {
@@ -687,22 +685,12 @@ fn lan_grant_add_expiry_leaves_links_unchanged() {
             0,
             "round {round}: the peer must hold no record"
         );
-        let state = link_state(tmp_dialer.path()).expect("the dialer must keep its link state");
-        assert_eq!(
-            state["consecutive_failures"],
-            round + 1,
-            "round {round}: the end that validates the pick must count it: {state}"
-        );
+        let counted = u64::try_from(round + 1).expect("the round must fit the counter");
+        wait_for_link_failures(tmp_dialer.path(), counted, LINK_STATE_BOUND);
     }
 
     // The peer validates no pick, so it counts no failure.
-    assert_eq!(
-        link_state(tmp_peer.path())
-            .map(|state| state["consecutive_failures"].clone())
-            .unwrap_or(serde_json::json!(0)),
-        serde_json::json!(0),
-        "the peer must count no failure"
-    );
+    wait_for_link_failures(tmp_peer.path(), 0, LINK_STATE_BOUND);
 
     // The cooldown of the dialer refuses its own next offer.
     let blocked = run_lptr(tmp_dialer.path(), &["grant", "add", &id_peer[..8]]);
@@ -771,13 +759,4 @@ fn lan_grant_add_prompt_ends_at_the_expiry() {
         0,
         "the expired window must leave the peer without a record"
     );
-}
-
-/// Read the link state file of one service.
-fn link_state(data_dir: &Path) -> Option<serde_json::Value> {
-    let content = std::fs::read_to_string(data_dir.join("link-state.json")).ok()?;
-    Some(
-        serde_json::from_str(&content)
-            .unwrap_or_else(|e| panic!("the link state must be valid JSON: {e}")),
-    )
 }
