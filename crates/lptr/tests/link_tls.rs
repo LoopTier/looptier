@@ -136,8 +136,8 @@ fn two_services(tmp_a: &TempDir, tmp_b: &TempDir) -> (ServiceProcess, ServicePro
 ///
 /// `control status` then reads the state of the request at both ends. The
 /// line holds `linked`, the state of a request that completed. The command
-/// of the link reads the boolean of the result alone, so this line is the
-/// one observation of that state word.
+/// of the link reads the boolean of the result alone. This line is
+/// therefore the one observation of that state word.
 ///
 /// Falsification: export the material under a second label on the listener
 /// in `export_sas`. The two ends then derive different symbols, no card
