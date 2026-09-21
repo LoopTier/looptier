@@ -1741,7 +1741,8 @@ demo-multi =
     /// the cut mark.
     ///
     /// The fallback path of an unresolved placeholder takes the same
-    /// form.
+    /// form. Its value ends with the cut mark too, and it keeps the
+    /// same room.
     ///
     /// Falsification: pass the value of the argument to Fluent in
     /// `render_ipc_error`. The first assertion then goes RED.
@@ -1792,5 +1793,20 @@ demo-multi =
             "no character of the value reaches the fallback line: {fallback}"
         );
         assert_eq!(fallback.lines().count(), 1, "the fallback stays one line");
+        assert!(
+            fallback.ends_with(crate::text::CUT_MARK),
+            "the fallback ends with the cut mark: {fallback}"
+        );
+        // The fallback names the key of the catalog, then the value.
+        let head = "test-dial: ";
+        assert!(
+            fallback.starts_with(head),
+            "the fallback names the key: {fallback}"
+        );
+        assert_eq!(
+            crate::text::width_of(&fallback),
+            crate::text::width_of(head) + ERROR_ARGUMENT_COLUMNS,
+            "the value of the fallback keeps its room: {fallback}"
+        );
     }
 }
