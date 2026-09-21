@@ -12,9 +12,10 @@
 mod common;
 
 use common::seeded::{
-    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_NAME, VISIBLE_FIELD_NAME, VISIBLE_ROW_NAME,
-    column_start_of, debug_service, keys_of, log_line_with, row_of, run_json, run_lptr, texts,
-    wait_for_discovery, wait_for_log_with, write_trust, write_trust_named,
+    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_ADDRESS, UNSAFE_PEER_NAME, VISIBLE_FIELD_ADDRESS,
+    VISIBLE_FIELD_NAME, VISIBLE_ROW_NAME, column_start_of, debug_service, keys_of, log_line_with,
+    row_of, run_json, run_lptr, texts, wait_for_discovery, wait_for_log_with, write_trust,
+    write_trust_named,
 };
 use common::{
     ServiceProcess, detail_field, record_of, trust_file, write_address_hint, write_identity,
@@ -576,6 +577,63 @@ fn lan_grant_show_json_shape() {
     assert_eq!(json["network"], "ts-hint");
     assert_eq!(json["processes"], 0);
     assert_eq!(field("Processes"), "0");
+}
+
+/// A stored route address never reaches the terminal as it stands.
+///
+/// The route hint of the store holds the address of the Point. That
+/// value comes from a Session or from the claim of a peer. The value
+/// of this case holds the escape character of a terminal. It also
+/// holds an override of the writing direction, a line break, and a
+/// Chinese character.
+///
+/// The address line of `grant show` holds the visible form of that
+/// value. Every field of the show keeps one line, and no character
+/// that a terminal runs reaches the output. The JSON form carries the
+/// address of the store.
+///
+/// Falsification: print `result.address` in `print_grant_show`
+/// (`lptr/src/commands/grant.rs`). The address assertion then goes
+/// RED.
+#[test]
+fn lan_unsafe_stored_address_never_reaches_the_grant_show() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+    write_identity(tmp.path());
+    write_identity(tmp_peer.path());
+    let peer_id = write_trust(tmp.path(), &[(tmp_peer.path(), GRANT)]).remove(0);
+    write_address_hint(tmp.path(), &peer_id, "ts-hint", UNSAFE_PEER_ADDRESS, 47_100);
+    let _service = ServiceProcess::start(tmp.path());
+
+    let output = run_lptr(tmp.path(), &["grant", "show", &peer_id[..8]]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the show must succeed: {stderr}"
+    );
+    assert_eq!(
+        detail_field(&stdout, "Address").as_deref(),
+        Some(VISIBLE_FIELD_ADDRESS),
+        "the address line must hold the visible address: {stdout}"
+    );
+    assert_eq!(
+        stdout.lines().count(),
+        7,
+        "every field of the show keeps one line: {stdout}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !stdout.contains(character),
+            "no {character:?} reaches the show: {stdout}"
+        );
+    }
+
+    let json = run_json(tmp.path(), &["grant", "show", &peer_id[..8], "--json"]);
+    assert_eq!(
+        json["address"], UNSAFE_PEER_ADDRESS,
+        "the JSON form carries the exact address: {json}"
+    );
 }
 
 /// `grant show` for a Point without a grant exits with one.

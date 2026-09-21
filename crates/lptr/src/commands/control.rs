@@ -3,8 +3,8 @@
 //!
 //! The name of a peer comes from the record of that peer. A link
 //! request carries a name that the peer claims. Every human line
-//! therefore holds the visible form of such a name. The `--json` form carries the exact
-//! name.
+//! therefore holds the visible form of such a name. The `--json` form
+//! carries the exact name.
 
 use super::link_table::{LinkRow, print_link_table};
 use crate::commands::text::visible_one_line;

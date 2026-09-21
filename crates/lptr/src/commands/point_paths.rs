@@ -1,5 +1,11 @@
 //! Handler for `lptr point paths`.
+//!
+//! The rows come from the route hints of the store and from the live
+//! Session. A peer can name the route of a hint. Every row therefore
+//! holds the visible form of its network and its address. The
+//! `--json` form carries the exact values.
 
+use crate::commands::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
 use lptr::i18n::Catalog;
 use lptr_ipc::PathsResult;
 use std::fmt::Write;
@@ -12,6 +18,10 @@ pub fn print_paths(cat: &Catalog, result: &PathsResult) {
 /// Format the paths table as a displayable string.
 ///
 /// Each path produces one row. The active path is marked with `*`.
+///
+/// The network cell and the address cell hold the visible form of
+/// their value, on one line. Every column keeps the columns of its
+/// widest cell, so a wide character never moves the table.
 pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
     let mut buf = String::new();
 
@@ -25,36 +35,48 @@ pub fn format_paths(cat: &Catalog, result: &PathsResult) -> String {
     let h_port = cat.header_port();
     let h_lat = cat.header_latency();
 
-    let mut w_net = h_net.len();
-    let mut w_addr = h_addr.len();
-    let mut w_port = h_port.len();
-    let mut w_lat = h_lat.len();
+    let mut w_net = width_of(&h_net);
+    let mut w_addr = width_of(&h_addr);
+    let mut w_port = width_of(&h_port);
+    let mut w_lat = width_of(&h_lat);
 
-    let mut lat_strings = Vec::with_capacity(result.paths.len());
+    // The network and the address come from a route hint or from the
+    // Session. Both cells therefore stand in their visible form.
+    let mut cells = Vec::with_capacity(result.paths.len());
     for p in &result.paths {
-        w_net = w_net.max(p.network.len());
-        w_addr = w_addr.max(p.address.len());
-        w_port = w_port.max(p.port.to_string().len());
-        let lat_str = match p.latency_us {
+        let network = visible_one_line(&p.network);
+        let address = visible_one_line(&p.address);
+        let port = p.port.to_string();
+        let latency = match p.latency_us {
             Some(us) => format!("{:.1} ms", us as f64 / 1000.0),
             None => "-".to_string(),
         };
-        w_lat = w_lat.max(lat_str.len());
-        lat_strings.push(lat_str);
+        w_net = w_net.max(width_of(&network));
+        w_addr = w_addr.max(width_of(&address));
+        w_port = w_port.max(width_of(&port));
+        w_lat = w_lat.max(width_of(&latency));
+        cells.push((network, address, port, latency));
     }
 
+    let gap = " ".repeat(COLUMN_GAP);
     let _ = writeln!(
         buf,
-        "  {:<w_net$}  {:<w_addr$}  {:<w_port$}  {:<w_lat$}",
-        h_net, h_addr, h_port, h_lat,
+        "  {}{gap}{}{gap}{}{gap}{}",
+        pad_to(&h_net, w_net),
+        pad_to(&h_addr, w_addr),
+        pad_to(&h_port, w_port),
+        pad_to(&h_lat, w_lat),
     );
 
-    for (p, lat) in result.paths.iter().zip(&lat_strings) {
+    for (p, (network, address, port, latency)) in result.paths.iter().zip(&cells) {
         let marker = if p.active { "*" } else { " " };
         let _ = writeln!(
             buf,
-            "{marker} {:<w_net$}  {:<w_addr$}  {:<w_port$}  {:<w_lat$}",
-            p.network, p.address, p.port, lat,
+            "{marker} {}{gap}{}{gap}{}{gap}{}",
+            pad_to(network, w_net),
+            pad_to(address, w_addr),
+            pad_to(port, w_port),
+            pad_to(latency, w_lat),
         );
     }
 

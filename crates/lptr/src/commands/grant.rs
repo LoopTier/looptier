@@ -4,10 +4,10 @@
 //! grants of this Point. `grant add`, `grant requests`, `grant allow`,
 //! and `grant deny` run the link flow.
 //!
-//! The name of a peer comes from the record of that peer. An
-//! inbound request carries a name that the peer claims. Every human
-//! line therefore holds the visible form of such a name. The `--json` form carries the exact
-//! name.
+//! The name of a peer comes from the record of that peer. An inbound
+//! request carries a name that the peer claims. Every human line
+//! therefore holds the visible form of such a name. The `--json` form
+//! carries the exact name.
 
 use super::link_table::{LinkRow, print_link_table, status_word};
 use crate::commands::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
@@ -69,6 +69,9 @@ pub fn print_grant_list_json(result: &GrantListResult) {
 /// follow. Every label comes from the message catalog.
 ///
 /// The name line holds the visible form of the name of the record.
+/// The address line and the network line hold the visible form too.
+/// A route hint of the store carries both values, and a peer can
+/// name the route of a hint.
 pub fn print_grant_show(cat: &Catalog, result: &GrantShowResult) {
     println!("{}:  {}", cat.label_point_id(), result.id);
     println!("{}:  {}", cat.label_name(), visible(&result.name));
@@ -82,8 +85,8 @@ pub fn print_grant_show(cat: &Catalog, result: &GrantShowResult) {
         cat.label_status(),
         status_word(cat, result.online)
     );
-    println!("{}:  {}", cat.label_address(), result.address);
-    println!("{}:  {}", cat.label_network(), result.network);
+    println!("{}:  {}", cat.label_address(), visible(&result.address));
+    println!("{}:  {}", cat.label_network(), visible(&result.network));
     println!("{}:  {}", cat.label_processes(), result.processes);
 }
 

@@ -2,8 +2,18 @@
 
 mod common;
 
-use common::{ServiceProcess, lptr_cmd};
+use common::seeded::{
+    Markers, UNSAFE_NAME_CHARACTERS, UNSAFE_PEER_ADDRESS, VISIBLE_ROW_ADDRESS, column_start_of,
+    debug_service, run_lptr, texts, wait_for_discovery, write_trust,
+};
+use common::{LOCAL_NETWORK, ServiceProcess, lptr_cmd, write_address_hint, write_identity};
 use tempfile::TempDir;
+
+/// The marker time of a seeded record (Unix seconds).
+const SEEDED_LINK: u64 = 1_789_000_000;
+
+/// The port of the seeded route hint.
+const HINT_PORT: &str = "47100";
 
 /// `point ping` against an unlinked Point fails with a clear error that
 /// names the correct link command: `lptr control request <point>`.
@@ -285,5 +295,100 @@ fn ping_error_reports_the_no_link_message() {
     assert!(
         stderr.contains("no link with the target point"),
         "error output must contain the not-linked message, got: {stderr}"
+    );
+}
+
+/// A stored route address never reaches the paths table as it stands.
+///
+/// The route hint of the store holds the address of an overlay path.
+/// That value comes from a Session or from the claim of a peer. The
+/// value of this case holds the escape character of a terminal. It
+/// also holds an override of the writing direction, a line break, and
+/// a Chinese character.
+///
+/// The command needs one live path, so both Points run a service and
+/// find each other on the local network. The local row carries the
+/// dial, and the hint row carries the unsafe address.
+///
+/// The row of the hint holds the visible form of that address on one
+/// line. No character that a terminal runs reaches the output. The
+/// port column starts at one terminal column in every line.
+///
+/// Falsification: pass `p.address` to the cells in `format_paths`
+/// (`lptr/src/commands/point_paths.rs`). The row assertion then goes
+/// RED.
+#[test]
+#[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
+fn lan_unsafe_stored_address_never_reaches_the_paths_table() {
+    let tmp = TempDir::new().expect("the data directory must exist");
+    let tmp_peer = TempDir::new().expect("the data directory must exist");
+    write_identity(tmp.path());
+    write_identity(tmp_peer.path());
+    let link = Markers {
+        grant: None,
+        link: Some(SEEDED_LINK),
+    };
+    let grant = Markers {
+        grant: Some(SEEDED_LINK),
+        link: None,
+    };
+    let peer_id = write_trust(tmp.path(), &[(tmp_peer.path(), link)]).remove(0);
+    write_trust(tmp_peer.path(), &[(tmp.path(), grant)]);
+
+    let service = debug_service(tmp.path());
+    let _peer_service = debug_service(tmp_peer.path());
+    wait_for_discovery(&service, &peer_id);
+    let port: u16 = HINT_PORT.parse().expect("the port must be a number");
+    write_address_hint(tmp.path(), &peer_id, "ts-hint", UNSAFE_PEER_ADDRESS, port);
+
+    let output = run_lptr(tmp.path(), &["point", "paths", &peer_id[..8]]);
+    let (stdout, stderr) = texts(&output);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "the paths command must succeed: {stdout} {stderr}"
+    );
+    assert_eq!(
+        stdout.lines().count(),
+        3,
+        "the header and the two rows keep one line each: {stdout}"
+    );
+    let row = stdout
+        .lines()
+        .find(|line| line.contains("ts-hint"))
+        .unwrap_or_else(|| panic!("the table must hold the row of the hint: {stdout}"))
+        .to_string();
+    assert!(
+        row.contains(VISIBLE_ROW_ADDRESS),
+        "the row must hold the visible address: {row}"
+    );
+    for character in UNSAFE_NAME_CHARACTERS {
+        assert!(
+            !stdout.contains(character),
+            "no {character:?} reaches the table: {stdout}"
+        );
+    }
+
+    let header = stdout.lines().next().unwrap_or_default();
+    let port_column = column_start_of(header, "PORT");
+    assert_eq!(
+        column_start_of(&row, HINT_PORT),
+        port_column,
+        "the wide address must keep the column of the port: {stdout}"
+    );
+    // The local row holds the port of the peer service. That value
+    // comes from the system, so the case reads it from the row.
+    let local = stdout
+        .lines()
+        .find(|line| line.contains(LOCAL_NETWORK))
+        .unwrap_or_else(|| panic!("the table must hold the local row: {stdout}"));
+    let local_port = local
+        .split_whitespace()
+        .find(|cell| cell.len() >= 4 && cell.chars().all(|c| c.is_ascii_digit()))
+        .unwrap_or_else(|| panic!("the local row must hold a port: {local}"));
+    assert_eq!(
+        column_start_of(local, local_port),
+        port_column,
+        "the local row must keep the column of the port: {stdout}"
     );
 }

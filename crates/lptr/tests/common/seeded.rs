@@ -78,10 +78,28 @@ pub const VISIBLE_ROW_NAME: &str = "desk\\x1b[31m\\u{202e}A 名";
 #[allow(dead_code)]
 pub const VISIBLE_FIELD_NAME: &str = "desk\\x1b[31m\\u{202e}A\\n名";
 
-/// The two characters of [`UNSAFE_PEER_NAME`] that a terminal runs.
+/// A route address that no terminal must receive as it stands.
 ///
-/// The line break of that name carries its own check: a row that holds
-/// it counts as two lines.
+/// A route hint of the store holds the address. The hint comes from a
+/// Session or from the claim of a peer, so a peer can name it. The
+/// value holds the escape character of a terminal. It also holds an
+/// override of the writing direction, a line break, and a Chinese
+/// character.
+#[allow(dead_code)]
+pub const UNSAFE_PEER_ADDRESS: &str = "100.64.0.2\u{1b}[31m\u{202e}A\n名";
+
+/// The visible form of [`UNSAFE_PEER_ADDRESS`] in a row of a table.
+#[allow(dead_code)]
+pub const VISIBLE_ROW_ADDRESS: &str = "100.64.0.2\\x1b[31m\\u{202e}A 名";
+
+/// The visible form of [`UNSAFE_PEER_ADDRESS`] in a field of a command.
+#[allow(dead_code)]
+pub const VISIBLE_FIELD_ADDRESS: &str = "100.64.0.2\\x1b[31m\\u{202e}A\\n名";
+
+/// The two characters of the unsafe values that a terminal runs.
+///
+/// The line break of such a value carries its own check: a row that
+/// holds it counts as two lines.
 #[allow(dead_code)]
 pub const UNSAFE_NAME_CHARACTERS: [char; 2] = ['\u{1b}', '\u{202e}'];
 
