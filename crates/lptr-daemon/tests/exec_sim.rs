@@ -414,7 +414,8 @@ async fn exec_log_lines_redacted() {
 
     // The first word comes from the Controller. A word with an escape
     // sequence, a line break, or an override reaches the line in its
-    // visible form alone.
+    // visible form alone. The field ends after the bound of the log
+    // with the cut mark.
     let hostile = format!("ec\u{1b}[31m\u{202e}ho{}", "z".repeat(300));
     let hostile_command = format!("{hostile} MARKER-8b2c");
     let sink2 = LogSink::new();
@@ -435,14 +436,20 @@ async fn exec_log_lines_redacted() {
         .lines()
         .find(|line| line.contains("exec start"))
         .unwrap_or_else(|| panic!("the Target must write the start line: {log}"));
-    assert!(
-        start.contains("first=ec\\x1b[31m\\u{202e}ho"),
-        "the start line holds the visible first word: {start}"
+    // The field holds 24 characters of the visible form and then the
+    // cut mark. The byte length of the whole text follows it.
+    let shown = "ec\\x1b[31m\\u{202e}hozzzz";
+    assert_eq!(
+        shown.chars().count(),
+        FIRST_WORD_LOG_CHARACTERS,
+        "the case names the bound of the field"
     );
     assert!(
-        start.ends_with(&format!("bytes={} \"exec start\"", hostile_command.len()))
-            || start.contains(&format!("bytes={}", hostile_command.len())),
-        "the start line names the byte length: {start}"
+        start.contains(&format!(
+            "first={shown}\u{2026} bytes={}",
+            hostile_command.len()
+        )),
+        "the field holds the bounded visible word, then the length: {start}"
     );
     assert!(!log.contains('\u{1b}'), "no escape reaches the log: {log}");
     assert!(
@@ -458,6 +465,13 @@ async fn exec_log_lines_redacted() {
         "no line holds the command text: {log}"
     );
 }
+
+/// How many characters of the visible first word a log line holds.
+///
+/// The value is the bound of `FIRST_WORD_LOG_LIMIT` in
+/// `lptr-daemon/src/process/terminal.rs`. The case names it here, so
+/// a change of the bound reaches this case.
+const FIRST_WORD_LOG_CHARACTERS: usize = 24;
 
 /// The stream close ends the process group of the command.
 ///
@@ -1576,4 +1590,112 @@ async fn a_key_update_on_a_stalled_reader_closes_the_session() {
     );
     assert!(entry_gone, "the entry must leave the registry");
     assert!(gone, "the process group of the command must end");
+}
+
+/// How many characters of a visible stream purpose a log line holds.
+///
+/// The value is the bound of `PURPOSE_LOG_LIMIT` in
+/// `lptr-daemon/src/lib.rs`. The case names it here, so a change of
+/// the bound reaches this case.
+const PURPOSE_LOG_CHARACTERS: usize = 32;
+
+/// A stream purpose of a peer never reaches a log line raw.
+///
+/// The peer names the purpose of every stream that it opens. Two
+/// lines of the Service print that name. One line reports a purpose
+/// outside the table, and one line reports a refusal of the gate.
+///
+/// The purpose of this case holds the escape character of a terminal.
+/// It also holds a line break and an override of the writing
+/// direction. It is over 300 characters long.
+///
+/// Each line holds the visible form of that name, on one line. The
+/// form ends after the bound with the cut mark, so one peer never
+/// fills the log of the operator.
+///
+/// Falsification: pass `purpose` itself to the two lines in
+/// `dispatch_gate_answer` and `log_stream_refusal`
+/// (`lptr-daemon/src/lib.rs`). Each assertion on the field then goes
+/// RED. Drop the bound in `bounded_purpose`: the assertions on the
+/// cut mark then go RED.
+#[tokio::test]
+async fn a_hostile_stream_purpose_never_reaches_a_log_line() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+
+    // The visible form of the purpose below, at the bound of the log.
+    // The escape of one character stands for that character. The
+    // count of the form is therefore not the count of the purpose.
+    let shown = "li\\x1b[31mnk \\u{202e}aaaaaaaaaaa";
+    assert_eq!(
+        shown.chars().count(),
+        PURPOSE_LOG_CHARACTERS,
+        "the case names the bound of the field"
+    );
+    let hostile = format!("li\u{1b}[31mnk\n\u{202e}{}", "a".repeat(300));
+
+    let mut fixture = ExecFixture::start().await;
+    let peer = fixture.peer_id();
+    let _stream_id = fixture.open(&hostile).await;
+
+    // The Target reads the open frame and closes the stream. The line
+    // of that close carries the purpose.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !sink.text().contains("the purpose is outside the table") {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the Target must write the line of the unknown purpose: {}",
+            sink.text()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // The second line comes from the gate of a known purpose. The
+    // call carries the name of the peer, so the case drives it.
+    lptr_daemon::log_stream_refusal(&peer, &hostile, "no_grant");
+
+    drop(guard);
+    let log = sink.text();
+    let unknown = log
+        .lines()
+        .find(|line| line.contains("the purpose is outside the table"))
+        .unwrap_or_else(|| panic!("the log must hold the line of the unknown purpose: {log}"));
+    let refused = log
+        .lines()
+        .find(|line| line.contains("link refused"))
+        .unwrap_or_else(|| panic!("the log must hold the line of the refusal: {log}"));
+
+    // The first line writes the field with the debug form, so every
+    // backslash of the visible form stands twice.
+    let debug_form = format!("{shown}\u{2026}");
+    assert!(
+        unknown.contains(&format!("purpose={:?}", debug_form)),
+        "the line of the unknown purpose holds the bounded visible name: {unknown}"
+    );
+    assert!(
+        refused.contains(&format!("purpose={shown}\u{2026} code=no_grant")),
+        "the line of the refusal holds the bounded visible name: {refused}"
+    );
+
+    for line in [unknown, refused] {
+        assert_eq!(line.lines().count(), 1, "the line stays one line: {line}");
+        assert!(
+            !line.contains('\u{1b}'),
+            "no escape reaches the line: {line}"
+        );
+        assert!(
+            !line.contains('\u{202e}'),
+            "no override reaches the line: {line}"
+        );
+        assert!(
+            !line.contains(&hostile),
+            "the whole purpose never stands in the line: {line}"
+        );
+    }
 }
