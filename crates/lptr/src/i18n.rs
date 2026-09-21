@@ -1090,15 +1090,15 @@ fn strip_bidi(s: &str) -> String {
 
 /// How many columns one argument of an error line may take.
 ///
-/// A Service of a peer can name the detail of an error, and a long
-/// value would flood the terminal of the owner. The room bounds every
-/// such value.
+/// A Service of a peer can name the detail of an error. A long value
+/// would flood the terminal of the owner. The room bounds every such
+/// value.
 ///
 /// The room is wide, because a local diagnostic stands in the same
 /// place. The failed join of a network carries the log line of the
-/// node, and a narrow room would cut the cause that the owner needs.
-/// The Service keeps a code of a peer under 64 characters where that
-/// code arrives, so no text of a peer fills this room.
+/// node. A narrow room would cut the cause that the owner needs. The
+/// Service keeps a code of a peer under 64 characters where that code
+/// arrives. No text of a peer therefore fills this room.
 const ERROR_ARGUMENT_COLUMNS: usize = 512;
 
 /// Return the form of one argument of an error line.
