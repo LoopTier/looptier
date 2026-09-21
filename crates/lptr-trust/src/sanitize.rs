@@ -116,10 +116,11 @@ pub const LOG_CUT_MARK: char = '…';
 
 /// Return the visible form of a text for one line of a log.
 ///
-/// The Service writes an operator line with a text that a peer chose:
-/// the purpose of a stream, or the first word of a command. The form
-/// holds no character that a terminal runs, it keeps one line, and it
-/// ends after `characters` characters with [`LOG_CUT_MARK`].
+/// The Service writes an operator line with a text that a peer chose.
+/// Such a text is the purpose of a stream or the first word of a
+/// command. The form holds no character that a terminal runs, and it
+/// keeps one line. It ends after `characters` characters with
+/// [`LOG_CUT_MARK`].
 ///
 /// The bound counts characters, not the columns of a terminal. A log
 /// line needs no table, and this crate then needs no width crate.

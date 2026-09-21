@@ -4864,15 +4864,16 @@ async fn the_wrong_pick_result_of_a_grant_dialer_carries_no_nonce() {
 /// A stream purpose of a peer never reaches an operator line raw.
 ///
 /// The peer names the purpose of every stream that it opens. The
-/// responder of a link refuses a purpose that is not `link`, and the
-/// context of that error reaches the operator line of the Service
-/// ("link responder: ..." in `lptr/src/main.rs`).
+/// responder of a link refuses a purpose that is not `link`. The
+/// context of that error reaches the operator line of the Service.
+/// That line stands in `lptr/src/main.rs`.
 ///
-/// The purpose of this case holds the escape character of a terminal,
-/// a line break, and an override of the writing direction. It is 300
-/// characters long. The context holds the visible form of that value,
-/// bounded, so the line stays one line and no character of the peer
-/// reaches the terminal as a command.
+/// The purpose of this case holds the escape character of a terminal.
+/// It also holds a line break and an override of the writing
+/// direction. It is 300 characters long. The context holds the
+/// visible form of that value, and it bounds the value. The line
+/// stays one line. No character of the peer reaches the terminal as a
+/// command.
 ///
 /// Falsification: put `purpose` itself in the context of the wrong
 /// purpose in `recv_link_msg_timed` (`lptr-trust/src/wire.rs`). The
