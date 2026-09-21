@@ -1614,7 +1614,7 @@ const PURPOSE_LOG_CHARACTERS: usize = 32;
 /// fills the log of the operator.
 ///
 /// Falsification: pass `purpose` itself to the two lines in
-/// `dispatch_gate_answer` and `log_stream_refusal`
+/// `answer_stream_open` and `log_stream_refusal`
 /// (`lptr-daemon/src/lib.rs`). Each assertion on the field then goes
 /// RED. Drop the bound in `bounded_purpose`: the assertions on the
 /// cut mark then go RED.
