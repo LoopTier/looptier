@@ -1090,11 +1090,16 @@ fn strip_bidi(s: &str) -> String {
 
 /// How many columns one argument of an error line may take.
 ///
-/// A Service of a peer can name the detail of an error. Such a value
-/// can be long, and a long line hides the words of the catalog. The
-/// error code of the protocol is a short word, so this room holds
-/// every value of an honest peer.
-const ERROR_ARGUMENT_COLUMNS: usize = 64;
+/// A Service of a peer can name the detail of an error, and a long
+/// value would flood the terminal of the owner. The room bounds every
+/// such value.
+///
+/// The room is wide, because a local diagnostic stands in the same
+/// place. The failed join of a network carries the log line of the
+/// node, and a narrow room would cut the cause that the owner needs.
+/// The Service keeps a code of a peer under 64 characters where that
+/// code arrives, so no text of a peer fills this room.
+const ERROR_ARGUMENT_COLUMNS: usize = 512;
 
 /// Return the form of one argument of an error line.
 ///
@@ -1732,7 +1737,8 @@ demo-multi =
     /// this case holds the escape character of a terminal. It also
     /// holds a line break and an override of the writing direction.
     /// The line holds none of them, and it keeps one line. The value
-    /// is 300 characters long, so the line ends with the cut mark.
+    /// is longer than the room of an argument, so the line ends with
+    /// the cut mark.
     ///
     /// The fallback path of an unresolved placeholder takes the same
     /// form.
@@ -1743,7 +1749,7 @@ demo-multi =
     fn an_error_argument_holds_its_visible_form() {
         let ftl = "test-dial = dial failed: { $detail }\n";
         let cat = Catalog::with_test_ftl(ftl);
-        let value = format!("code\u{1b}[31m\n\u{202e}{}", "a".repeat(300));
+        let value = format!("code\u{1b}[31m\n\u{202e}{}", "a".repeat(600));
 
         let mut args = std::collections::BTreeMap::new();
         args.insert("detail".to_string(), value.clone());
