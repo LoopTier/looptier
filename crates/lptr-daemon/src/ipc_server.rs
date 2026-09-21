@@ -3361,9 +3361,11 @@ mod tests {
     ///
     /// The code of this case holds the escape character of a terminal.
     /// It also holds a line break and an override of the writing
-    /// direction. It is 300 characters long as well. The three paths that take a code of a
-    /// peer answer one fixed detail for it: the gate of an exec, the
-    /// error of an exec, and the refusal of a reverse grant offer.
+    /// direction. It is 300 characters long as well.
+    ///
+    /// Three paths take a code of a peer. They are the gate of an
+    /// exec, the error of an exec, and the refusal of a reverse grant
+    /// offer. Each one answers one fixed detail for such a code.
     ///
     /// The word of an honest peer stays. The protocol names such a
     /// word with lowercase letters, digits, and the underscore.
