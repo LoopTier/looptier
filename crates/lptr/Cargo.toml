@@ -24,8 +24,8 @@ close-test-hooks = [
 # therefore never reads `LPTR_TEST_SLOW_LINK_STATE_SECS`.
 #
 # The feature names the trust crate itself. The test feature of the
-# daemon crate needs the test feature of the secure crate beside it.
-# This build needs neither of the two.
+# daemon crate also adds the test hooks of the daemon and the secure
+# crate. The tests of this crate call none of those hooks.
 test-util = ["lptr-trust/test-util"]
 
 [lints]
