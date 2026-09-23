@@ -296,6 +296,20 @@ mod tests {
     use crate::spawn::service_uid;
     use std::os::fd::AsFd;
 
+    /// Open one local connection and return its two ends.
+    ///
+    /// The ends belong to this process, so the kernel names this user as
+    /// the peer of each end.
+    async fn connected() -> (UnixStream, UnixStream) {
+        let dir = tempfile::tempdir().expect("the temporary directory must open");
+        let path = dir.path().join("probe.sock");
+        let listener = UnixListener::bind(&path).expect("the probe socket must bind");
+        let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+        let client = client.expect("the connect must pass");
+        let (server, _) = accepted.expect("the accept must pass");
+        (client, server)
+    }
+
     /// Read the mode bits of a path.
     fn mode(path: &Path) -> u32 {
         fs::metadata(path)
@@ -314,9 +328,9 @@ mod tests {
     /// gets the error code `holder_version`, and the holder closes the
     /// connection.
     ///
-    /// Falsification: let `common_max` answer `self.max`. The pair
-    /// 1..=2 with 2..=3 then gives 2 from one side only. The pair 1..=1
-    /// with 2..=2 gives a version, and the table goes RED.
+    /// Falsification: let `common_max` answer `self.max`. The ranges
+    /// 1..=2 and 2..=3 then give 2 from one side only. The ranges 1..=1
+    /// and 2..=2 give a version, and the table goes RED.
     #[tokio::test]
     async fn hello_ranges() {
         let range = |min, max| VersionRange { min, max };
@@ -343,7 +357,7 @@ mod tests {
         assert_eq!(HOLDER_PROTOCOL, range(1, 1), "the first holder range");
 
         // A client with a range that meets the holder range.
-        let (mut client, server) = UnixStream::pair().expect("the pair must open");
+        let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let agreed = exchange_hello(&mut client, range(1, 2))
             .await
@@ -355,7 +369,7 @@ mod tests {
         holder.await.expect("the handler must end");
 
         // A client with a range that does not meet the holder range.
-        let (mut client, server) = UnixStream::pair().expect("the pair must open");
+        let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let error = exchange_hello(&mut client, range(2, 2))
             .await
@@ -403,7 +417,7 @@ mod tests {
             build: "peer".to_string(),
         };
 
-        let (mut client, server) = UnixStream::pair().expect("the pair must open");
+        let (mut client, server) = connected().await;
         write_msg(&mut client, &hello)
             .await
             .expect("the hello must go out");
@@ -444,7 +458,7 @@ mod tests {
         );
 
         // The control: the right user gets the hello of the holder.
-        let (mut client, server) = UnixStream::pair().expect("the pair must open");
+        let (mut client, server) = connected().await;
         let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let agreed = exchange_hello(&mut client, HOLDER_PROTOCOL)
             .await
