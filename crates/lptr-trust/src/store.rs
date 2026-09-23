@@ -591,11 +591,6 @@ impl TrustStore {
         Ok(removed)
     }
 
-    /// Return the set of linked Device IDs (as full strings).
-    pub fn linked_ids(&self) -> std::collections::HashSet<String> {
-        self.peers.keys().map(|id| id.full()).collect()
-    }
-
     /// Return all peer records.
     pub fn peers(&self) -> impl Iterator<Item = &PeerRecord> {
         self.peers.values()
