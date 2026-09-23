@@ -184,8 +184,8 @@ pub struct State {
     pub titles: Vec<String>,
     /// The working directory of OSC 7.
     pub path: String,
-    /// The character that REP repeats, with its column and row.
-    pub last_print: Option<(char, usize, usize)>,
+    /// The cell of the last print and the character that REP repeats.
+    pub last_print: Option<(usize, usize, Option<char>)>,
     /// The bytes of the open escape sequence or character.
     pub parser_tail: Vec<u8>,
 }
@@ -315,7 +315,7 @@ impl PaneGrid {
             title: screen.title.clone(),
             titles: screen.titles.clone(),
             path: screen.path.clone(),
-            last_print: screen.last.map(|l| (l.ch, l.x, l.y)),
+            last_print: screen.last.map(|l| (l.x, l.y, l.ch)),
             parser_tail: self.decoder.tail(),
         }
     }

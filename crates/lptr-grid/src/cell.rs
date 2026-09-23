@@ -79,6 +79,11 @@ impl Glyph {
         }
     }
 
+    /// The first character of the glyph.
+    pub(crate) fn first(&self) -> Option<char> {
+        self.as_str().chars().next()
+    }
+
     /// The last character of the glyph.
     pub(crate) fn last(&self) -> Option<char> {
         self.as_str().chars().next_back()

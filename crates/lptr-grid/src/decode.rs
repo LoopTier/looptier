@@ -39,7 +39,8 @@ struct Flags {
     /// The parser is inside the name of `ESC k`. tmux reads that name as
     /// a window name; this grid drops it.
     swallow: bool,
-    /// The open sequence was too long. Its dispatch has no effect.
+    /// The open sequence was too long. The decoder drops its bytes, and
+    /// its dispatch has no effect.
     discard: bool,
 }
 
@@ -65,7 +66,8 @@ pub(crate) struct Decoder {
     osc_len: usize,
     /// The open sequence is a DCS string in its body.
     dcs_body: bool,
-    /// The first bytes of a UTF-8 character that the last call cut.
+    /// A copy of the bytes that the parser holds. They start a UTF-8
+    /// character that the end of the input cut.
     partial: Vec<u8>,
 }
 
@@ -85,34 +87,27 @@ impl Decoder {
     /// Parses `bytes` and applies them to `screen`. The answers to queries
     /// go into `replies`.
     pub(crate) fn feed(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Vec<u8>) {
-        let joined: Vec<u8>;
         let mut rest = bytes;
-        if !self.partial.is_empty() {
-            let mut all = std::mem::take(&mut self.partial);
-            all.extend_from_slice(bytes);
-            joined = all;
-            rest = &joined;
-        }
         while !rest.is_empty() {
             if self.pending.is_empty() {
-                let Some(at) = rest.iter().position(|&b| b == ESC) else {
-                    // A character that the end of the input cuts waits for
-                    // the next call. The parser then sees the whole
-                    // character at once, whatever the cut.
-                    let keep = incomplete_tail(rest);
-                    let (run, cut) = rest.split_at(rest.len() - keep);
-                    self.advance(screen, run, replies);
-                    self.partial = cut.to_vec();
-                    return;
-                };
-                let (run, after) = rest.split_at(at);
+                // The ground state: one run up to the next ESC.
+                let at = rest.iter().position(|&b| b == ESC);
+                let (run, after) = rest.split_at(at.unwrap_or(rest.len()));
                 self.advance(screen, run, replies);
+                self.partial = held_back(&self.partial, run);
+                if at.is_none() {
+                    return;
+                }
                 self.begin(screen, replies);
                 rest = after.get(1..).unwrap_or_default();
             } else if let Some((&byte, after)) = rest.split_first() {
                 rest = after;
                 if byte == ESC {
                     self.begin(screen, replies);
+                    continue;
+                }
+                if self.flags.discard {
+                    self.discard(screen, byte, replies);
                     continue;
                 }
                 let signals = self.advance(screen, &[byte], replies);
@@ -146,6 +141,8 @@ impl Decoder {
     /// Feeds an ESC byte. It starts a new sequence in every parser state.
     fn begin(&mut self, screen: &mut Screen, replies: &mut Vec<u8>) {
         self.advance(screen, &[ESC], replies);
+        // The ESC also ends a cut character in the parser.
+        self.partial.clear();
         self.pending.clear();
         self.pending.push(ESC);
         self.osc_len = 0;
@@ -210,23 +207,62 @@ impl Decoder {
         }
     }
 
-    /// Replaces a too long sequence with a short one that the parser also
-    /// ignores. The dispatch of the sequence then has no effect.
+    /// Starts to drop a sequence that is too long.
+    ///
+    /// The record becomes a fixed sequence one byte longer than the limit.
+    /// A new grid that reads it drops the sequence too. The parser of the
+    /// new grid can be in another state of the same kind of sequence. The
+    /// difference has no effect. Only control characters and the
+    /// end of the sequence reach the parser from here on.
     fn overflow(&mut self) {
         self.flags.discard = true;
-        let kind = self.pending.get(1).copied().unwrap_or(b' ');
+        let kind = self
+            .pending
+            .get(1)
+            .copied()
+            .filter(|k| matches!(k, b'[' | b'P'))
+            .unwrap_or(b' ');
+        let filler = if kind == b' ' { b' ' } else { b';' };
         self.pending.clear();
         self.pending.push(ESC);
-        match kind {
-            // More than 32 parameters set the ignore flag of the parser.
-            b'[' | b'P' => {
-                self.pending.push(kind);
-                self.pending.extend(std::iter::repeat_n(b';', 33));
-            }
-            // More than two intermediate bytes set the ignore flag.
-            _ => self.pending.extend_from_slice(b"   "),
+        self.pending.push(kind);
+        self.pending.resize(SEQ_MAX + 1, filler);
+    }
+
+    /// Handles one byte of a dropped sequence. The parser gets the control
+    /// characters, which it executes or ignores as usual, and the byte that
+    /// ends the sequence. The other bytes go away.
+    fn discard(&mut self, screen: &mut Screen, byte: u8, replies: &mut Vec<u8>) {
+        let kind = self.pending.get(1).copied();
+        let ends = match byte {
+            0x18 | 0x1a => true,
+            0x40..=0x7e if kind == Some(b'[') => true,
+            0x30..=0x7e => !matches!(kind, Some(b'[' | b'P')),
+            _ => false,
+        };
+        let control = matches!(byte, 0x00..=0x17 | 0x19 | 0x1c..=0x1f);
+        if ends || control {
+            self.advance(screen, &[byte], replies);
+        }
+        if ends {
+            self.pending.clear();
+            self.flags.discard = false;
         }
     }
+}
+
+/// The bytes that the parser holds after the run `run`, when it held
+/// `before` ahead of the run.
+///
+/// The parser keeps the start of a character that the end of its input
+/// cuts. Such a start has at most three bytes. It begins with a lead byte,
+/// and a lead byte always starts a new character, also after bad bytes.
+/// The last three bytes of the input thus give the held bytes.
+fn held_back(before: &[u8], run: &[u8]) -> Vec<u8> {
+    let mut tail = before.to_vec();
+    tail.extend_from_slice(&run[run.len().saturating_sub(3)..]);
+    let keep = incomplete_tail(&tail);
+    tail.split_off(tail.len() - keep)
 }
 
 /// The number of bytes at the end of `bytes` that start a UTF-8 character
@@ -817,7 +853,17 @@ fn set_palette(style: &mut Style, which: u16, index: Arg) {
 
 #[cfg(test)]
 mod tests {
-    use super::incomplete_tail;
+    use super::{held_back, incomplete_tail};
+
+    #[test]
+    fn held_bytes_follow_the_parser() {
+        assert_eq!(held_back(b"", b"\xf1\xd1"), b"\xd1");
+        assert_eq!(held_back(b"\xe4", b"\xb8"), b"\xe4\xb8");
+        assert_eq!(held_back(b"\xe4\xb8", b"\xad"), b"");
+        assert_eq!(held_back(b"\xf0\x9f\x98", b"A"), b"");
+        assert_eq!(held_back(b"\xe4", b"abc\xe4"), b"\xe4");
+        assert_eq!(held_back(b"", b""), b"");
+    }
 
     #[test]
     fn cut_characters() {

@@ -20,7 +20,7 @@ use crate::screen::{
     AltSaved, Charset, CursorShape, MODE_APP_CURSOR, MODE_APP_KEYPAD, MODE_BLINKING,
     MODE_BLINKING_SET, MODE_CURSOR, MODE_FOCUS, MODE_INSERT, MODE_MOUSE_ANY, MODE_MOUSE_BUTTON,
     MODE_MOUSE_SGR, MODE_MOUSE_STANDARD, MODE_MOUSE_UTF8, MODE_ORIGIN, MODE_PASTE, MODE_SYNC,
-    MODE_WRAP, SavedCursor, Screen, dec_special, default_tabs,
+    MODE_WRAP, Pen, SavedCursor, Screen, dec_special, default_tabs, joins,
 };
 use crate::width;
 
@@ -112,6 +112,8 @@ struct Emitter {
     shifted: bool,
     /// The last output was a printed character.
     printed: bool,
+    /// The cell of the last print, when no other output came after it.
+    prev: Option<Cell>,
 }
 
 impl Emitter {
@@ -123,12 +125,14 @@ impl Emitter {
             g1: Charset::Ascii,
             shifted: false,
             printed: false,
+            prev: None,
         }
     }
 
     fn bytes(&mut self, bytes: &[u8]) {
         self.out.extend_from_slice(bytes);
         self.printed = false;
+        self.prev = None;
     }
 
     fn num(&mut self, n: usize) {
@@ -180,6 +184,7 @@ impl Emitter {
         write_sgr(&mut self.out, style);
         self.style = *style;
         self.printed = false;
+        self.prev = None;
     }
 
     fn charsets(&mut self, g0: Charset, g1: Charset, shifted: bool) {
@@ -202,9 +207,18 @@ impl Emitter {
     }
 
     /// Prints a cell in its style.
+    ///
+    /// A cell that would join the cell of the print before it gets a NUL
+    /// first. The NUL ends the print state, so the two cells stay apart.
     fn cell(&mut self, cell: &Cell) {
         self.sgr(&cell.style);
+        if let (Some(prev), Some(first)) = (self.prev, cell.glyph.first())
+            && joins(&prev, first, width::width(first), true).is_some()
+        {
+            self.bytes(b"\0");
+        }
         self.text(cell.glyph.as_bytes());
+        self.prev = Some(*cell);
     }
 
     fn text(&mut self, text: &[u8]) {
@@ -213,53 +227,138 @@ impl Emitter {
     }
 }
 
-/// The plan to print the last character again at the end. The new grid
-/// can then repeat it with REP, as the old grid can.
+/// Where the final print starts.
 #[derive(Clone, Copy)]
-struct RepPlan {
-    ch: char,
-    x: usize,
-    y: usize,
-    width: usize,
+enum Start {
+    /// At this column of the row of the print.
+    At(usize),
+    /// At the pending wrap after the cell, which prints again first.
+    Pending,
 }
 
-/// Returns the plan when a new print can repeat the last print exactly.
-/// The cell must hold the character in the pen style. A print there must
-/// land on the cursor.
-fn rep_plan(screen: &Screen) -> Option<RepPlan> {
+/// The last print, done again as the last action of the snapshot. The new
+/// grid then repeats with REP and joins characters as the old grid does.
+struct FinalPrint {
+    /// The column of the cell of the print.
+    x: usize,
+    /// The row of that cell.
+    y: usize,
+    /// The cell as the rows show it before the final print. `None` means
+    /// the cell of the old grid.
+    before: Option<Cell>,
+    /// Where the final print starts.
+    start: Start,
+    /// The characters to print.
+    text: String,
+    /// In insert mode, the print moves the row by this count first. The
+    /// rows are drawn with these cells taken out.
+    shift: usize,
+}
+
+/// Translates `c` with the active character set of `pen`.
+fn shown(pen: &Pen, c: char) -> char {
+    let charset = if pen.shifted { pen.g1 } else { pen.g0 };
+    match charset {
+        Charset::DecSpecial => dec_special(c),
+        Charset::Ascii => c,
+    }
+}
+
+/// Returns the final print when it rebuilds the cell and the cursor
+/// exactly.
+///
+/// After a print that took its own cell, the character prints again. After
+/// a join, the cell prints again from its first zero-width character. The
+/// rows show the cell without that tail, and the tail joins it at the
+/// cursor. A cell with no such character prints again as a whole. Its
+/// joins needed the print before them, so the cell has the pen style.
+fn final_print(screen: &Screen) -> Option<FinalPrint> {
     let last = screen.last?;
     let pen = screen.pen;
-    let charset = if pen.shifted { pen.g1 } else { pen.g0 };
-    let shown = match charset {
-        Charset::DecSpecial => dec_special(last.ch),
-        Charset::Ascii => last.ch,
-    };
-    let width = usize::from(width::width(shown));
-    let cell = screen.clipped_cell(&screen.lines, last.x, last.y);
-    let expected = Cell {
-        glyph: Glyph::from_char(shown),
-        width: u8::try_from(width).ok()?,
-        style: pen.style,
-        padding: false,
-    };
-    if cell != expected || width == 0 {
+    let (x, y) = (last.x, last.y);
+    let cell = screen.clipped_cell(&screen.lines, x, y);
+    if cell.padding {
         return None;
     }
+    let chars: Vec<char> = cell.glyph.as_str().chars().collect();
+    let tail_at = chars
+        .iter()
+        .skip(1)
+        .position(|&c| width::width(c) == 0)
+        .map(|i| i + 1);
+    // The tail joins at the cursor after the cell. A join that widens the
+    // cell moves the cursor after its second column. Else the first
+    // character moves the cursor, but not past the last column without
+    // the wrap mode.
+    let width = usize::from(cell.width);
+    let first = usize::from(width::width(*chars.first()?));
     let stop = screen.cols - usize::from(screen.modes & MODE_WRAP == 0);
-    let lands = if last.x + width <= stop {
-        last.x + width
+    let lands = if tail_at.is_some() || width > first {
+        x + width
+    } else if x + first <= stop {
+        x + first
     } else {
         stop
     };
-    if (lands, last.y) != (screen.cx, screen.cy) {
+    if (lands, y) != (screen.cx, screen.cy) {
         return None;
     }
-    Some(RepPlan {
-        ch: last.ch,
-        x: last.x,
-        y: last.y,
-        width,
-    })
+    match (last.ch, tail_at) {
+        (Some(ch), _) => {
+            let shown = shown(&pen, ch);
+            if cell.style != pen.style || chars != [shown] {
+                return None;
+            }
+            Some(FinalPrint {
+                x,
+                y,
+                before: None,
+                start: Start::At(x),
+                text: ch.to_string(),
+                shift: usize::from(width::width(shown)),
+            })
+        }
+        (None, None) => {
+            let first = *chars.first()?;
+            if cell.style != pen.style {
+                return None;
+            }
+            Some(FinalPrint {
+                x,
+                y,
+                before: None,
+                start: Start::At(x),
+                text: cell.glyph.as_str().to_owned(),
+                shift: usize::from(width::width(first)),
+            })
+        }
+        (None, Some(at)) => {
+            let keep: String = chars[..at].iter().collect();
+            let tail: String = chars[at..].iter().collect();
+            let pair = at == 2 && chars[..2].iter().all(|&c| width::is_regional(c));
+            let keep_width = if pair { 2 } else { first };
+            let before = Cell {
+                glyph: Glyph::from_bytes(keep.as_bytes()),
+                width: u8::try_from(keep_width).ok()?,
+                style: cell.style,
+                padding: false,
+            };
+            let after = x + keep_width;
+            let start = if after < screen.cols {
+                Start::At(after)
+            } else {
+                Start::Pending
+            };
+            Some(FinalPrint {
+                x,
+                y,
+                before: Some(before),
+                start,
+                text: tail,
+                shift: 0,
+            })
+        }
+    }
 }
 
 /// The visible cells of row `y`, cut at the right margin.
@@ -269,17 +368,38 @@ fn row_cells(screen: &Screen, lines: &[Line], y: usize) -> Vec<Cell> {
         .collect()
 }
 
-/// Draws the rows of one screen. `shift` removes the cells of a print that
-/// the final print in insert mode puts back.
-fn draw(em: &mut Emitter, screen: &Screen, lines: &[Line], shift: Option<RepPlan>) {
+/// Makes every padding cell that no wide character covers an empty cell.
+/// The drawing moves over each such cell like over any empty cell.
+fn drop_loose_padding(cells: &mut [Cell]) {
+    let mut x = 0;
+    while let Some(cell) = cells.get_mut(x) {
+        if cell.padding {
+            *cell = Cell::DEFAULT;
+            x += 1;
+        } else {
+            x += usize::from(cell.width).max(1);
+        }
+    }
+}
+
+/// Draws the rows of one screen. `plan` is the final print on these rows:
+/// its cell shows as it was before that print.
+fn draw(em: &mut Emitter, screen: &Screen, lines: &[Line], plan: Option<&FinalPrint>) {
     let (cols, rows) = (screen.cols, screen.rows);
+    let insert = screen.modes & MODE_INSERT != 0;
     let cells_of = |y: usize| {
         let mut cells = row_cells(screen, lines, y);
-        if let Some(plan) = shift.filter(|p| p.y == y) {
-            let end = (plan.x + plan.width).min(cells.len());
-            cells.drain(plan.x.min(end)..end);
-            cells.resize(cols, Cell::DEFAULT);
+        if let Some(plan) = plan.filter(|p| p.y == y) {
+            if let (Some(before), Some(cell)) = (plan.before, cells.get_mut(plan.x)) {
+                *cell = before;
+            }
+            if insert && plan.shift > 0 {
+                let end = (plan.x + plan.shift).min(cells.len());
+                cells.drain(plan.x.min(end)..end);
+                cells.resize(cols, Cell::DEFAULT);
+            }
         }
+        drop_loose_padding(&mut cells);
         cells
     };
     // The cursor waits at the pending wrap of the row above.
@@ -374,8 +494,8 @@ fn place(em: &mut Emitter, screen: &Screen, x: usize, y: usize) {
             em.csi_count(x, b'C');
         }
     } else {
-        // In origin mode no move reaches a row below the region. The
-        // cursor goes to the bottom row of the region.
+        // The screen keeps the cursor above the region bottom in origin
+        // mode, so this case does not occur. The bottom row is the nearest.
         em.cup(x, bottom - top);
     }
 }
@@ -520,7 +640,7 @@ fn modes(em: &mut Emitter, screen: &Screen) {
 
 /// Sets the region, the origin mode, the cursor, the pen, and the modes
 /// that change a print. The last print makes REP work in the new grid.
-fn finish(em: &mut Emitter, screen: &Screen, rep: Option<RepPlan>) {
+fn finish(em: &mut Emitter, screen: &Screen, last: Option<FinalPrint>) {
     let (cols, rows) = (screen.cols, screen.rows);
     if (screen.top, screen.bottom) != (0, rows - 1) {
         em.region(screen.top, screen.bottom);
@@ -539,11 +659,21 @@ fn finish(em: &mut Emitter, screen: &Screen, rep: Option<RepPlan>) {
             em.bytes(b"\x1b[4h");
         }
     };
-    if let Some(plan) = rep {
-        place(em, screen, plan.x, plan.y);
-        print_modes(em);
-        let mut buf = [0; 4];
-        em.text(plan.ch.encode_utf8(&mut buf).as_bytes());
+    if let Some(plan) = last {
+        match plan.start {
+            Start::At(x) => {
+                place(em, screen, x, plan.y);
+                print_modes(em);
+            }
+            Start::Pending => {
+                if let Some(before) = plan.before {
+                    place(em, screen, plan.x, plan.y);
+                    em.cell(&before);
+                }
+                print_modes(em);
+            }
+        }
+        em.text(plan.text.as_bytes());
         return;
     }
     let (cx, cy) = (screen.cx, screen.cy);
@@ -574,21 +704,20 @@ pub(crate) fn encode(screen: &Screen, tail: &[u8]) -> Vec<u8> {
     titles(&mut em, screen);
     tabs(&mut em, screen);
     saved_cursor(&mut em, screen);
-    let rep = rep_plan(screen);
-    let shift = rep.filter(|_| screen.modes & MODE_INSERT != 0);
+    let last = final_print(screen);
     match &screen.saved_primary {
         Some(primary) => {
             draw(&mut em, screen, primary, None);
             enter_alternate(&mut em, screen);
-            draw(&mut em, screen, &screen.lines, shift);
+            draw(&mut em, screen, &screen.lines, last.as_ref());
         }
         None => {
             alt_saved_off(&mut em, screen);
-            draw(&mut em, screen, &screen.lines, shift);
+            draw(&mut em, screen, &screen.lines, last.as_ref());
         }
     }
     modes(&mut em, screen);
-    finish(&mut em, screen, rep);
+    finish(&mut em, screen, last);
     em.out.extend_from_slice(tail);
     em.out
 }

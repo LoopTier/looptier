@@ -28,6 +28,21 @@
 //! The grid does not reflow text on a width change. It keeps the cells past
 //! the new width and cuts them on read.
 //!
+//! # Differences from tmux
+//!
+//! A snapshot must rebuild every state exactly, so a few rules differ from
+//! tmux. The comments of the code give the details.
+//!
+//! - A flag, a skin-tone modifier, or a character after a zero width
+//!   joiner joins a cell only right after the print of that cell.
+//! - A join that widens a cell needs room for the second column.
+//! - An erase, an insert, or a delete that cuts a wide character clears
+//!   both of its columns.
+//! - ICH and IL with a large count clear all the cells or rows they move.
+//! - In origin mode, a restored cursor stays above the region bottom.
+//! - Any ESC ends a DCS string, as in the `vte` parser.
+//! - A resize ends the repeat state of REP.
+//!
 //! # Mode bits
 //!
 //! [`Snapshot::modes`] is a bit set. The constants of the [`mode`] module

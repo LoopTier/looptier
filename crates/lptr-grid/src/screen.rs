@@ -116,24 +116,58 @@ pub(crate) enum CursorShape {
     Bar,
 }
 
-/// The last character that took its own cell. REP repeats it.
+/// The cell of the last print, when no other action came after it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct LastPrint {
-    /// The character as the program sent it, before the charset.
-    pub(crate) ch: char,
-    /// The column of its cell.
+    /// The column of the cell that the print wrote or extended.
     pub(crate) x: usize,
-    /// The row of its cell.
+    /// The row of that cell.
     pub(crate) y: usize,
+    /// The character that REP repeats, as the program sent it. A print
+    /// that joined a cell leaves `None`.
+    pub(crate) ch: Option<char>,
 }
 
 enum Combine {
-    /// The character joined the cell before the cursor.
-    Joined,
+    /// The character joined the cell at this column before the cursor.
+    Joined(usize),
     /// The character has no width and no cell to join.
     Dropped,
     /// The character takes its own cell.
     Apart,
+}
+
+/// Decides if the character `c` of width `w` joins the cell `base`.
+/// Returns `Some(widen)` for a join; `widen` asks for two columns.
+///
+/// A zero-width character joins any cell; VS16 also widens it. The other
+/// joins need `fresh`: the last action was the print that wrote or
+/// extended `base`. A skin-tone modifier joins a cell two columns wide. A
+/// regional indicator joins one other regional indicator and widens the
+/// pair to a flag. Any other character joins a cell that ends with a zero
+/// width joiner. An ASCII character never joins.
+///
+/// tmux has no `fresh` rule. Without it, a snapshot could join two cells
+/// that a program wrote with a cursor move between them. The snapshot
+/// prints such cells one after the other.
+pub(crate) fn joins(base: &Cell, c: char, w: u8, fresh: bool) -> Option<bool> {
+    if c.is_ascii() || base.padding {
+        return None;
+    }
+    if w == 0 {
+        return Some(c == VS16);
+    }
+    if !fresh {
+        return None;
+    }
+    if width::is_skin_tone(c) {
+        return (base.width == 2).then_some(false);
+    }
+    if width::is_regional(c) {
+        let pair = base.width == 1 && base.glyph.single().is_some_and(width::is_regional);
+        return pair.then_some(true);
+    }
+    (base.glyph.last() == Some(ZWJ)).then_some(false)
 }
 
 /// The tab stops of a screen `cols` wide: every eighth column.
@@ -403,7 +437,15 @@ impl Screen {
         };
         let w = width::width(shown);
         match self.combine(shown, w) {
-            Combine::Joined | Combine::Dropped => {
+            Combine::Joined(x) => {
+                self.last = Some(LastPrint {
+                    x,
+                    y: self.cy,
+                    ch: None,
+                });
+                return;
+            }
+            Combine::Dropped => {
                 self.last = None;
                 return;
             }
@@ -417,17 +459,15 @@ impl Screen {
         };
         self.last = self
             .write_cell(&cell)
-            .map(|(x, y)| LastPrint { ch: c, x, y });
+            .map(|(x, y)| LastPrint { x, y, ch: Some(c) });
     }
 
-    /// Joins `c` to the cell before the cursor when the rules allow it.
+    /// Joins `c` to the cell before the cursor when [`joins`] allows it.
     ///
-    /// A zero-width character joins any cell. A skin-tone modifier joins a
-    /// cell two columns wide. A regional indicator joins one other regional
-    /// indicator and makes a flag two columns wide. Any character joins a
-    /// cell that ends with a zero width joiner. VS16 makes a narrow cell
-    /// two columns wide when room is left. Nothing joins at column 0, and
-    /// an ASCII character never joins.
+    /// Nothing joins at column 0. A join that widens a cell needs room for
+    /// the second column; without room, the character does not join. The
+    /// width of a cell then follows from its text alone, wherever the cell
+    /// is. tmux widens the cell past the margin instead.
     fn combine(&mut self, c: char, w: u8) -> Combine {
         let refuse = if w == 0 {
             Combine::Dropped
@@ -451,23 +491,18 @@ impl Screen {
         if base.padding || usize::from(base.width) != n {
             return refuse;
         }
-        let (join, widen) = if w == 0 {
-            (true, c == VS16)
-        } else if width::is_skin_tone(c) {
-            (base.width == 2, false)
-        } else if width::is_regional(c) {
-            (base.glyph.single().is_some_and(width::is_regional), true)
-        } else {
-            (base.glyph.last() == Some(ZWJ), false)
+        let fresh = self.last.is_some_and(|l| (l.x, l.y) == (bx, y));
+        let Some(widen) = joins(&base, c, w, fresh) else {
+            return refuse;
         };
-        if !join {
+        let widen = widen && base.width == 1;
+        if widen && bx + 2 > self.cols {
             return refuse;
         }
         let mut cell = base;
         if !cell.glyph.push(c) {
             return refuse;
         }
-        let widen = widen && cell.width == 1 && bx + 2 <= self.cols;
         if widen {
             cell.width = 2;
             self.erase_wide_tail(bx + 1, y);
@@ -480,7 +515,7 @@ impl Screen {
             line.set_padding(bx + 1);
             self.cx = bx + 2;
         }
-        Combine::Joined
+        Combine::Joined(bx)
     }
 
     /// Erases the padding cells of a wide character that starts at `x`.
@@ -535,8 +570,11 @@ impl Screen {
 
     /// Erases the rest of each wide character that a write of `w` cells
     /// at `x` covers in part. This is the tmux rule.
+    ///
+    /// The padding cells go also past the right margin. After a narrower
+    /// screen becomes wide again, no padding cell then stays without its
+    /// character. tmux stops at the margin.
     fn overwrite(&mut self, x: usize, y: usize, w: usize) {
-        let cols = self.cols;
         let Some(line) = self.lines.get_mut(y) else {
             return;
         };
@@ -551,7 +589,7 @@ impl Screen {
         }
         if w != 1 || old.width != 1 || old.padding {
             let mut xx = x + w;
-            while xx < cols && line.is_padding(xx) {
+            while line.is_padding(xx) {
                 line.set_default(xx);
                 xx += 1;
             }
@@ -561,9 +599,9 @@ impl Screen {
     /// Repeats the last printed character `n` times (REP).
     pub(crate) fn repeat(&mut self, n: usize) {
         let n = n.min(self.cols.saturating_sub(self.cx));
-        if let Some(last) = self.last {
+        if let Some(LastPrint { ch: Some(ch), .. }) = self.last {
             for _ in 0..n {
-                self.print(last.ch);
+                self.print(ch);
             }
         }
         self.last = None;
@@ -1173,6 +1211,17 @@ impl Screen {
         }
         self.cx = self.cx.min(self.cols - 1);
         self.cy = self.cy.min(self.rows - 1);
+        self.keep_origin_row();
+    }
+
+    /// In origin mode, a restored cursor stays above the bottom of the
+    /// scroll region, as in xterm. tmux does not cut it. In origin mode,
+    /// no escape sequence of a snapshot reaches a row below the region. So
+    /// the grid never holds that state.
+    fn keep_origin_row(&mut self) {
+        if self.has(MODE_ORIGIN) && self.cy > self.bottom {
+            self.cy = self.bottom;
+        }
     }
 
     // ----------------------------------------------------------------
@@ -1195,6 +1244,7 @@ impl Screen {
         self.pen = saved.pen;
         self.set_flag(MODE_ORIGIN, saved.origin);
         self.cursor_move(Some(saved.x), Some(saved.y), false);
+        self.keep_origin_row();
     }
 
     /// RIS: resets the screen.
