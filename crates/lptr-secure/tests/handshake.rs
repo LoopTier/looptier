@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use data_encoding::{BASE32_NOPAD, BASE64};
 use lptr_identity::{DeviceId, DeviceSigner, SoftwareSigner};
-use lptr_proto::{PREAMBLE_LEN, build_preamble};
+use lptr_proto::{PREAMBLE_LEN, PROTOCOL_VERSION, build_preamble};
 use lptr_secure::config::client_config;
 use lptr_secure::handshake::{SAS_MATERIAL_LEN, connect};
 use lptr_secure::mux::Mux;
@@ -764,9 +764,47 @@ async fn preamble_v1_refused() {
     let v1: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x01, 0x01, 0x00, 0x00];
     match refuse_preamble(&v1).await {
         SecureError::PeerRefused { reason } => {
-            assert_eq!(reason.as_str(), "protocol_v2_required");
+            assert_eq!(reason.as_str(), "protocol_version_required");
         }
         other => panic!("expected the version refusal, got: {other:?}"),
+    }
+}
+
+/// The listener refuses a version 3 preamble before any TLS byte.
+///
+/// A device of the earlier release dials with version 3. The layout of its
+/// preamble equals the layout of this release, and only the version byte
+/// differs. The listener closes the connection before any TLS byte. The
+/// refusal carries the word `protocol_version_required`, and the Service
+/// writes that word into its log.
+///
+/// Falsification: set `PROTOCOL_VERSION` back to 3 (lptr-proto). The
+/// listener then runs a TLS handshake on the bytes, and the match on the
+/// refusal goes RED. Map `UnsupportedVersion` to `BadDialKind` in
+/// `preamble_failure`. The assertion on the word then goes RED.
+#[tokio::test]
+async fn preamble_v3_refused() {
+    assert_eq!(PROTOCOL_VERSION, 4, "this release speaks version 4");
+    for kind in [DialKind::Link, DialKind::Linked] {
+        // The preamble of the earlier release: the magic, the version 3
+        // byte, the dial intent, and the reserved zeros.
+        let v3: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x03, kind.as_u8(), 0x00, 0x00];
+        // The helper also asserts that the listener sent no TLS byte.
+        match refuse_preamble(&v3).await {
+            SecureError::PeerRefused { reason } => {
+                assert_eq!(
+                    reason.as_str(),
+                    "protocol_version_required",
+                    "the refusal word of a version 3 dial ({kind:?})"
+                );
+                assert_eq!(
+                    reason.to_string(),
+                    "protocol_version_required",
+                    "the log form of the word ({kind:?})"
+                );
+            }
+            other => panic!("expected the version refusal for {kind:?}, got: {other:?}"),
+        }
     }
 }
 
@@ -777,7 +815,8 @@ async fn preamble_v1_refused() {
 #[tokio::test]
 async fn bad_kind_refused() {
     for kind in [0x00u8, 0x03, 0xFF] {
-        let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x03, kind, 0x00, 0x00];
+        let preamble: [u8; PREAMBLE_LEN] =
+            [0x4C, 0x50, 0x54, 0x52, PROTOCOL_VERSION, kind, 0x00, 0x00];
         match refuse_preamble(&preamble).await {
             SecureError::PeerRefused { reason } => {
                 assert_eq!(reason.as_str(), "bad_dial_kind", "kind {kind}");
@@ -1301,7 +1340,7 @@ async fn refuse_preamble(preamble: &[u8; PREAMBLE_LEN]) -> SecureError {
 
 /// Dial with a configuration that the channel does not build itself.
 ///
-/// The call writes the preamble of version 3 and then runs the TLS handshake
+/// The call writes the preamble of this release and then runs the TLS handshake
 /// with `config`. The refusal cases use it for two dialers that the channel
 /// never builds. One offers TLS 1.2, and one offers an X.509 certificate.
 async fn dial_raw(

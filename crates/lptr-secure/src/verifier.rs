@@ -133,9 +133,9 @@ impl From<DialKind> for SessionMode {
 /// refusal reaches the peer as one alert. The words are diagnostics, not
 /// protocol. Each word names one moment of the connection:
 ///
-/// 1. `protocol_v2_required`: the preamble named another protocol
-///    version. The word is a log word of the earlier release, and it
-///    keeps its form.
+/// 1. `protocol_version_required`: the preamble named another protocol
+///    version. The word names no version, so it stays right for every
+///    later version.
 /// 2. `bad_dial_kind`: the kind byte named no dial intent.
 /// 3. `peer_unknown`: a linked dial came from a key with no trust record.
 /// 4. `gate_closed`: a link dial met a closed link gate, or the
@@ -151,7 +151,7 @@ pub enum RefusalReason {
     /// pending request closes the gate at both moments.
     GateClosed,
     /// The preamble named another protocol version.
-    ProtocolV2Required,
+    ProtocolVersionRequired,
     /// The kind byte of the preamble named no dial intent.
     BadDialKind,
 }
@@ -162,7 +162,7 @@ impl RefusalReason {
         match self {
             Self::PeerUnknown => "peer_unknown",
             Self::GateClosed => "gate_closed",
-            Self::ProtocolV2Required => "protocol_v2_required",
+            Self::ProtocolVersionRequired => "protocol_version_required",
             Self::BadDialKind => "bad_dial_kind",
         }
     }
@@ -809,8 +809,8 @@ mod tests {
         assert_eq!(RefusalReason::GateClosed.as_str(), "gate_closed");
         assert_eq!(RefusalReason::BadDialKind.as_str(), "bad_dial_kind");
         assert_eq!(
-            RefusalReason::ProtocolV2Required.to_string(),
-            "protocol_v2_required"
+            RefusalReason::ProtocolVersionRequired.to_string(),
+            "protocol_version_required"
         );
     }
 

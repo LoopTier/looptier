@@ -6,7 +6,7 @@
 //! stream is opened by the initiator (requester) with purpose `"link"`.
 //! The TLS stream under the frames carries the encryption.
 //!
-//! The frames use the one codec of protocol version 3
+//! The frames use the one codec of the protocol
 //! ([`lptr_secure::session::write_frame`]): a big-endian `u16` length, the
 //! inner header, and the body.
 
@@ -258,7 +258,7 @@ impl Serialize for LinkNonce {
         S: serde::Serializer,
     {
         // The array keeps the wire form of the earlier build. Both
-        // ends of protocol version 3 read the same bytes.
+        // ends of the current protocol version read the same bytes.
         self.0.serialize(serializer)
     }
 }

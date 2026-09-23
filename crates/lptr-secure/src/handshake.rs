@@ -270,13 +270,13 @@ fn group_word(state: &rustls::CommonState) -> String {
 
 /// Map a preamble that the listener refuses.
 ///
-/// A version 1 dialer and a kind byte that names no intent each get their own
-/// log reason. Both close the connection before any TLS byte. Every other
-/// fault keeps the protocol error.
+/// A dialer of another protocol version and a kind byte that names no intent
+/// each get their own log reason. Both close the connection before any TLS
+/// byte. Every other fault keeps the protocol error.
 fn preamble_failure(error: lptr_proto::ProtoError) -> SecureError {
     match error {
         lptr_proto::ProtoError::UnsupportedVersion { .. } => SecureError::PeerRefused {
-            reason: RefusalReason::ProtocolV2Required,
+            reason: RefusalReason::ProtocolVersionRequired,
         },
         lptr_proto::ProtoError::UnknownDialKind { .. } => SecureError::PeerRefused {
             reason: RefusalReason::BadDialKind,
@@ -1116,7 +1116,16 @@ mod tests {
             let (mut client_io, server_io) = duplex(DUPLEX_SIZE);
             let listen = tokio::spawn(async move { accept(server_io, &configs).await });
 
-            let preamble: [u8; PREAMBLE_LEN] = [0x4C, 0x50, 0x54, 0x52, 0x03, kind, 0x00, 0x00];
+            let preamble: [u8; PREAMBLE_LEN] = [
+                0x4C,
+                0x50,
+                0x54,
+                0x52,
+                lptr_proto::PROTOCOL_VERSION,
+                kind,
+                0x00,
+                0x00,
+            ];
             client_io
                 .write_all(&preamble)
                 .await
@@ -1170,7 +1179,7 @@ mod tests {
         );
         match error {
             SecureError::PeerRefused { reason } => {
-                assert_eq!(reason, RefusalReason::ProtocolV2Required);
+                assert_eq!(reason, RefusalReason::ProtocolVersionRequired);
             }
             other => panic!("expected the version refusal, got: {other:?}"),
         }

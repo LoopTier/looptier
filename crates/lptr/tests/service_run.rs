@@ -356,6 +356,68 @@ fn rejects_version_one_preamble_and_stays_up() {
     drop(svc);
 }
 
+/// The service refuses a version 3 preamble and logs the refusal word.
+///
+/// A device of the earlier release dials with version 3. The listener
+/// closes the connection before any TLS byte. The Service log names the
+/// word `protocol_version_required`, and no line names the retired word.
+/// The Service stays away from the discovery daemon, so the case
+/// advertises nothing on the local network.
+///
+/// Falsification: set `PROTOCOL_VERSION` back to 3 (lptr-proto). The
+/// listener then waits for a ClientHello, no refusal line appears, and
+/// the assertion on the word goes RED.
+#[test]
+fn rejects_version_three_preamble_and_logs_the_word() {
+    let tmp = TempDir::new().unwrap();
+    let mut svc = ServiceProcess::builder(tmp.path())
+        .without_local_discovery()
+        .start();
+
+    let mut probe =
+        std::net::TcpStream::connect(("127.0.0.1", svc.port)).expect("connect must succeed");
+    // Valid magic, the version 3 byte, the linked dial, and the reserved
+    // zeros.
+    let v3_preamble: [u8; 8] = [0x4C, 0x50, 0x54, 0x52, 0x03, 0x02, 0x00, 0x00];
+    use std::io::Write;
+    probe.write_all(&v3_preamble).unwrap();
+
+    // The listener closes the connection before any TLS byte. The bound
+    // stays under the handshake deadline of 10 seconds.
+    use std::io::Read;
+    probe
+        .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+        .unwrap();
+    let mut answer = [0u8; 1];
+    let read = probe.read(&mut answer);
+    assert!(
+        matches!(read, Ok(0)),
+        "the listener must close before any TLS byte, got: {read:?}"
+    );
+    drop(probe);
+
+    // The log line comes from the accept task. Wait for it with a bound.
+    let wanted = "inbound connection closed: protocol_version_required";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut log = String::new();
+    while std::time::Instant::now() < deadline {
+        log = svc.captured_stdout().join("\n");
+        if log.contains(wanted) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(log.contains(wanted), "the log must name the word: {log}");
+    assert!(
+        !log.contains("protocol_v2_required"),
+        "the retired word must not appear: {log}"
+    );
+    assert!(
+        svc.is_alive(),
+        "the service must stay up after refusing a version 3 preamble"
+    );
+}
+
 /// The service rejects a version 2 preamble and stays up.
 ///
 /// The service advertises through DNS-SD, so the test carries the LAN
