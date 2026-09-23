@@ -13,6 +13,11 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod common;
+
+use common::holders::{
+    HolderGuard, alive, holder_pids, lock_is_free, parent_of, send_signal, wait_until,
+};
 use lptr_cap_terminal::client::{connect, connect_or_start};
 use lptr_cap_terminal::holder::socket::{HOLDER_PROTOCOL, lock_path, socket_path};
 use lptr_cap_terminal::session_msg::{HolderState, SessionMsg};
@@ -30,37 +35,6 @@ const WAIT_BOUND: Duration = Duration::from_secs(10);
 /// The number of callers of the race.
 const CALLERS: usize = 8;
 
-/// Ends every holder of one data directory at the drop.
-///
-/// The guard sends SIGTERM first and SIGKILL after five seconds. It then
-/// waits until no holder of the directory runs. It finds the holders by
-/// their arguments, so it also ends a holder whose start the test never
-/// saw. The data directory is unique to the test, so the guard never
-/// touches a process of another test.
-struct HolderGuard {
-    /// The data directory of the holders.
-    data_dir: PathBuf,
-}
-
-impl Drop for HolderGuard {
-    fn drop(&mut self) {
-        for pid in holder_pids(&self.data_dir) {
-            send_signal(pid, libc::SIGTERM);
-        }
-        if wait_until(Duration::from_secs(5), || {
-            holder_pids(&self.data_dir).is_empty()
-        }) {
-            return;
-        }
-        for pid in holder_pids(&self.data_dir) {
-            send_signal(pid, libc::SIGKILL);
-        }
-        wait_until(Duration::from_secs(5), || {
-            holder_pids(&self.data_dir).is_empty()
-        });
-    }
-}
-
 /// Kills one child process at the drop and waits for it.
 struct ChildGuard(std::process::Child);
 
@@ -69,33 +43,6 @@ impl Drop for ChildGuard {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
-}
-
-/// Return the process IDs of the live holders of one data directory.
-///
-/// The process table gives the whole arguments of each process. A holder
-/// runs with `--data-dir <dir> holder`. A holder that ended and waits for its
-/// parent shows no arguments, so the list holds live holders only.
-fn holder_pids(data_dir: &Path) -> Vec<i32> {
-    let needle = format!("--data-dir {} holder", data_dir.display());
-    let output = Command::new("ps")
-        .args(["-A", "-ww", "-o", "pid=", "-o", "args="])
-        .output()
-        .expect("ps must run");
-    String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|line| line.trim_end().ends_with(&needle))
-        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
-        .collect()
-}
-
-/// Return the parent process ID of one process, when it runs.
-fn parent_of(pid: i32) -> Option<i32> {
-    let output = Command::new("ps")
-        .args(["-o", "ppid=", "-p", &pid.to_string()])
-        .output()
-        .expect("ps must run");
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
 /// Return the parent that an orphan process gets on this host.
@@ -115,55 +62,6 @@ fn orphan_parent() -> i32 {
     let parent = parent_of(probe).expect("the probe must run");
     send_signal(probe, libc::SIGKILL);
     parent
-}
-
-/// Send one signal to one process.
-fn send_signal(pid: i32, signal: i32) {
-    // SAFETY: `kill` takes two numbers and touches no memory of this
-    // process. The caller names a process that the test started.
-    unsafe {
-        libc::kill(pid, signal);
-    }
-}
-
-/// Report whether a process ID names a live process.
-///
-/// A process that ended and waits for its parent counts as gone.
-fn alive(pid: i32) -> bool {
-    let output = Command::new("ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .expect("ps must run");
-    let state = String::from_utf8_lossy(&output.stdout);
-    let state = state.trim();
-    !state.is_empty() && !state.starts_with('Z')
-}
-
-/// Wait until `ready` answers true, or until the bound passes.
-fn wait_until(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + bound;
-    while Instant::now() < deadline {
-        if ready() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    ready()
-}
-
-/// Report whether the holder lock of a data directory is free.
-///
-/// The probe takes the lock and releases it at once.
-fn lock_is_free(data_dir: &Path) -> bool {
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .open(lock_path(data_dir))
-        .expect("the lock file must exist");
-    match file.try_lock() {
-        Ok(()) => true,
-        Err(std::fs::TryLockError::WouldBlock) => false,
-        Err(std::fs::TryLockError::Error(error)) => panic!("the lock probe failed: {error}"),
-    }
 }
 
 /// Report whether the kernel lists the lock of `pid` on the lock file.
@@ -461,6 +359,126 @@ fn outlives_its_starter() {
         "the lock of the ended holder is free"
     );
     assert!(!socket_path(&data_dir).exists(), "the socket file is gone");
+}
+
+/// Write a shell script that reports its SIGHUP and then waits.
+///
+/// The script writes `hup` into `<marks>/hup-<pid>` when SIGHUP comes,
+/// then exits. The holder runs it as the shell of a pane.
+fn hangup_shell(dir: &Path, marks: &Path) -> PathBuf {
+    let path = dir.join("hup-shell");
+    let script = format!(
+        "#!/bin/sh\ntrap 'echo hup > \"{}/hup-$$\"; exit 0' HUP\nwhile :; do sleep 0.1; done\n",
+        marks.display()
+    );
+    std::fs::write(&path, script).expect("the script must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the script must exist")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o700);
+    std::fs::set_permissions(&path, mode).expect("the script must run");
+    path
+}
+
+/// SIGTERM closes every pty, and the holder exits.
+///
+/// Two terminal sessions run with no client. Each shell writes a mark on
+/// SIGHUP. On SIGTERM the holder closes both ptys. The kernel then sends
+/// SIGHUP to both shells, both write their mark, and the holder exits.
+/// The holder sends no signal of its own: a pty close is the only cause
+/// of the SIGHUP.
+///
+/// Falsification: let the SIGTERM branch of the loop in `holder::serve`
+/// continue instead of break. The holder then keeps its ptys, and the
+/// wait for the holder exit goes RED.
+#[test]
+fn sigterm_closes_every_pty() {
+    let tmp = TempDir::new().expect("the data directory must open");
+    let data_dir = tmp.path().join("data");
+    let marks = tmp.path().join("marks");
+    std::fs::create_dir_all(&marks).expect("the mark directory must exist");
+    let shell = hangup_shell(tmp.path(), &marks);
+    let _guard = HolderGuard {
+        data_dir: data_dir.clone(),
+    };
+
+    let rt = runtime();
+    let (holder, pids) = rt.block_on(async {
+        let mut started = Vec::new();
+        for name in ["first", "second"] {
+            let mut connection = connect_or_start(&data_dir, Path::new(LPTR))
+                .await
+                .expect("the holder must answer");
+            connection
+                .send(&SessionMsg::SessionNew {
+                    name: Some(name.to_string()),
+                    cwd: Some(tmp.path().display().to_string()),
+                    shell: Some(shell.display().to_string()),
+                    cols: 80,
+                    rows: 24,
+                    attach: false,
+                    controller: None,
+                })
+                .await
+                .expect("the request must go out");
+            match connection.recv().await.expect("the answer must come") {
+                SessionMsg::SessionStarted { name: got, .. } => assert_eq!(got, name),
+                other => panic!("the session must start, got {other:?}"),
+            }
+            started.push(
+                connection
+                    .holder_pid()
+                    .expect("the kernel must name the holder"),
+            );
+        }
+        let (holder, answer) = list_sessions(&data_dir).await;
+        let SessionMsg::Sessions {
+            list, more: false, ..
+        } = answer
+        else {
+            panic!("the list must come in one message: {answer:?}");
+        };
+        assert_eq!(
+            list.iter()
+                .map(|entry| entry.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
+        assert!(started.iter().all(|pid| *pid == holder));
+        let pids: Vec<u32> = list.iter().map(|entry| entry.shell_pid).collect();
+        (holder, pids)
+    });
+    for pid in &pids {
+        assert!(
+            alive(i32::try_from(*pid).expect("the pid must fit")),
+            "shell {pid} runs"
+        );
+    }
+
+    send_signal(holder, libc::SIGTERM);
+    assert!(
+        wait_until(WAIT_BOUND, || !alive(holder)),
+        "the holder must exit on SIGTERM"
+    );
+    for pid in &pids {
+        let mark = marks.join(format!("hup-{pid}"));
+        assert!(
+            wait_until(WAIT_BOUND, || mark.exists()),
+            "shell {pid} must get SIGHUP"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&mark)
+                .expect("the mark must read")
+                .trim(),
+            "hup"
+        );
+        assert!(
+            wait_until(WAIT_BOUND, || !alive(i32::try_from(*pid).unwrap_or(0))),
+            "shell {pid} must end"
+        );
+    }
+    assert!(!socket_path(&data_dir).exists(), "the socket file is gone");
+    drop(rt);
 }
 
 /// The starter role of [`outlives_its_starter`].

@@ -1,0 +1,125 @@
+//! Helpers of the cases that start a session holder.
+//!
+//! A holder runs as `lptr --data-dir <dir> holder`. Every case gives its
+//! holder a data directory of its own, so the arguments name the holders
+//! of one case alone. The guard ends them at the end of the case.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use lptr_cap_terminal::holder::socket::lock_path;
+
+#[allow(dead_code)]
+/// Ends every holder of one data directory at the drop.
+///
+/// The guard sends SIGTERM first and SIGKILL after five seconds. It then
+/// waits until no holder of the directory runs. It finds the holders by
+/// their arguments, so it also ends a holder whose start the test never
+/// saw. The data directory is unique to the test, so the guard never
+/// touches a process of another test.
+pub struct HolderGuard {
+    /// The data directory of the holders.
+    pub data_dir: PathBuf,
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        for pid in holder_pids(&self.data_dir) {
+            send_signal(pid, libc::SIGTERM);
+        }
+        if wait_until(Duration::from_secs(5), || {
+            holder_pids(&self.data_dir).is_empty()
+        }) {
+            return;
+        }
+        for pid in holder_pids(&self.data_dir) {
+            send_signal(pid, libc::SIGKILL);
+        }
+        wait_until(Duration::from_secs(5), || {
+            holder_pids(&self.data_dir).is_empty()
+        });
+    }
+}
+
+#[allow(dead_code)]
+/// Return the process IDs of the live holders of one data directory.
+///
+/// The process table gives the whole arguments of each process. A holder
+/// runs with `--data-dir <dir> holder`. A holder that ended and waits for its
+/// parent shows no arguments, so the list holds live holders only.
+pub fn holder_pids(data_dir: &Path) -> Vec<i32> {
+    let needle = format!("--data-dir {} holder", data_dir.display());
+    let output = Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid=", "-o", "args="])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with(&needle))
+        .filter_map(|line| line.split_whitespace().next()?.parse().ok())
+        .collect()
+}
+
+#[allow(dead_code)]
+/// Return the parent process ID of one process, when it runs.
+pub fn parent_of(pid: i32) -> Option<i32> {
+    let output = Command::new("ps")
+        .args(["-o", "ppid=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+}
+
+#[allow(dead_code)]
+/// Send one signal to one process.
+pub fn send_signal(pid: i32, signal: i32) {
+    // SAFETY: `kill` takes two numbers and touches no memory of this
+    // process. The caller names a process that the test started.
+    unsafe {
+        libc::kill(pid, signal);
+    }
+}
+
+#[allow(dead_code)]
+/// Report whether a process ID names a live process.
+///
+/// A process that ended and waits for its parent counts as gone.
+pub fn alive(pid: i32) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", &pid.to_string()])
+        .output()
+        .expect("ps must run");
+    let state = String::from_utf8_lossy(&output.stdout);
+    let state = state.trim();
+    !state.is_empty() && !state.starts_with('Z')
+}
+
+#[allow(dead_code)]
+/// Wait until `ready` answers true, or until the bound passes.
+pub fn wait_until(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + bound;
+    while Instant::now() < deadline {
+        if ready() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    ready()
+}
+
+#[allow(dead_code)]
+/// Report whether the holder lock of a data directory is free.
+///
+/// The probe takes the lock and releases it at once.
+pub fn lock_is_free(data_dir: &Path) -> bool {
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(lock_path(data_dir))
+        .expect("the lock file must exist");
+    match file.try_lock() {
+        Ok(()) => true,
+        Err(std::fs::TryLockError::WouldBlock) => false,
+        Err(std::fs::TryLockError::Error(error)) => panic!("the lock probe failed: {error}"),
+    }
+}

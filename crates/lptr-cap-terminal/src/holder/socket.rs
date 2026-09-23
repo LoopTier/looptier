@@ -291,7 +291,7 @@ fn io_error(action: &'static str, path: &Path) -> impl FnOnce(io::Error) -> Hold
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::holder::serve_connection;
+    use crate::holder::{Holder, serve_connection};
     use crate::session_msg::{ERR_HOLDER_VERSION, HolderState};
     use crate::spawn::service_uid;
     use std::os::fd::AsFd;
@@ -344,7 +344,7 @@ mod tests {
 
         // A client with a range that meets the holder range.
         let (mut client, server) = UnixStream::pair().expect("the pair must open");
-        let holder = tokio::spawn(serve_connection(server, service_uid()));
+        let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let agreed = exchange_hello(&mut client, range(1, 2))
             .await
             .expect("the ranges meet");
@@ -356,7 +356,7 @@ mod tests {
 
         // A client with a range that does not meet the holder range.
         let (mut client, server) = UnixStream::pair().expect("the pair must open");
-        let holder = tokio::spawn(serve_connection(server, service_uid()));
+        let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let error = exchange_hello(&mut client, range(2, 2))
             .await
             .expect_err("the ranges do not meet");
@@ -416,9 +416,12 @@ mod tests {
             .try_clone_to_owned()
             .expect("the second handle must open");
         let foreign = service_uid().wrapping_add(1);
-        tokio::time::timeout(Duration::from_secs(5), serve_connection(server, foreign))
-            .await
-            .expect("the refusal must not wait for the peer");
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            serve_connection(Holder::for_tests(), server, foreign),
+        )
+        .await
+        .expect("the refusal must not wait for the peer");
 
         // The holder read no byte: the whole hello is still in the socket.
         let spy = std::os::unix::net::UnixStream::from(spy);
@@ -442,7 +445,7 @@ mod tests {
 
         // The control: the right user gets the hello of the holder.
         let (mut client, server) = UnixStream::pair().expect("the pair must open");
-        let holder = tokio::spawn(serve_connection(server, service_uid()));
+        let holder = tokio::spawn(serve_connection(Holder::for_tests(), server, service_uid()));
         let agreed = exchange_hello(&mut client, HOLDER_PROTOCOL)
             .await
             .expect("the user of the peer matches");

@@ -3206,6 +3206,7 @@ name = "lptr-cap-terminal"
 version = "0.1.0"
 dependencies = [
  "ciborium",
+ "getrandom 0.4.3",
  "libc",
  "lptr-cap-terminal",
  "lptr-ipc",

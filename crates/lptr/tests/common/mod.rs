@@ -1,6 +1,7 @@
 //! Shared test helpers for `lptr` CLI tests.
 
 pub mod headscale;
+pub mod holders;
 pub mod link;
 pub mod seeded;
 pub mod services;
