@@ -1,0 +1,1212 @@
+//! Tests for the messages of the session protocol.
+//!
+//! Every field of a message comes from the peer. The codec checks the
+//! body size before it reads, and every field bound after it reads. The
+//! hostile bodies of this file come from a peer that does not run this
+//! codec, so the tests build them by hand.
+
+use std::collections::BTreeSet;
+
+use ciborium::Value;
+use lptr_cap_terminal::session_msg::{
+    ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState,
+    MAX_BODY_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES, MAX_NAME_CHARS, MAX_WORDS,
+    NameError, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
+    check_session_name, decode, encode, split_handle, split_scrollback, split_snapshot,
+};
+use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
+
+/// A Controller identity for the samples.
+fn controller(name: &str) -> ControllerInfo {
+    ControllerInfo {
+        id: "a".repeat(52),
+        short_id: "a".repeat(12),
+        name: name.to_string(),
+    }
+}
+
+/// A session summary for the samples.
+fn summary() -> SessionSummary {
+    SessionSummary {
+        id: "0a1b2c3d".to_string(),
+        name: "build".to_string(),
+        shell: "/bin/bash".to_string(),
+        start_dir: "/home/user".to_string(),
+        created: 1_790_000_000_000,
+        creator: controller("laptop"),
+        shell_pid: 4242,
+        attached: 2,
+        state: "running".to_string(),
+    }
+}
+
+/// An exec child for the samples.
+fn child(end: Option<ChildEnd>) -> ChildSummary {
+    ChildSummary {
+        id: "11223344".to_string(),
+        session: "0a1b2c3d".to_string(),
+        handle: Some("build:1".to_string()),
+        controller: controller("phone"),
+        command: "make test".to_string(),
+        cwd: "/src".to_string(),
+        pid: 777,
+        end,
+    }
+}
+
+/// One sample of every message, with optional fields set and unset.
+fn every_message() -> Vec<SessionMsg> {
+    let every_byte: Vec<u8> = (0..=255u8).collect();
+    vec![
+        SessionMsg::SessionNew {
+            name: Some("build".to_string()),
+            cwd: Some("/tmp".to_string()),
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            attach: true,
+            controller: Some(controller("laptop")),
+        },
+        SessionMsg::SessionNew {
+            name: None,
+            cwd: None,
+            shell: None,
+            cols: 120,
+            rows: 40,
+            attach: false,
+            controller: None,
+        },
+        SessionMsg::SessionAttach {
+            session: "build".to_string(),
+            cols: Some(100),
+            rows: Some(30),
+            control: false,
+            controller: None,
+        },
+        SessionMsg::SessionAttach {
+            session: "0a1b2c3d".to_string(),
+            cols: None,
+            rows: None,
+            control: true,
+            controller: Some(controller("laptop")),
+        },
+        SessionMsg::SessionList { controller: None },
+        SessionMsg::SessionShow {
+            session: "build".to_string(),
+            controller: Some(controller("laptop")),
+        },
+        SessionMsg::SessionStop {
+            session: "build".to_string(),
+            controller: None,
+        },
+        SessionMsg::ExecStart {
+            session: Some("build".to_string()),
+            run_async: true,
+            words: vec!["echo".to_string(), "a  b".to_string()],
+            cwd: Some("/".to_string()),
+            controller: None,
+        },
+        SessionMsg::ExecStart {
+            session: None,
+            run_async: false,
+            words: vec!["id".to_string()],
+            cwd: None,
+            controller: Some(controller("laptop")),
+        },
+        SessionMsg::ExecResult {
+            handle: "build:12".to_string(),
+            controller: None,
+        },
+        SessionMsg::Hello {
+            min: 1,
+            max: 3,
+            build: "0.1.0".to_string(),
+        },
+        SessionMsg::Watch {},
+        SessionMsg::Input {
+            pane: 3,
+            data: b"ls -l\r".to_vec(),
+        },
+        SessionMsg::Resize {
+            cols: 132,
+            rows: 50,
+        },
+        SessionMsg::Scrollback {
+            id: 9,
+            pane: 3,
+            start: 0,
+            count: 100,
+        },
+        SessionMsg::Continue {},
+        SessionMsg::Detach {},
+        SessionMsg::ExecStop {},
+        SessionMsg::SessionStarted {
+            session: "0a1b2c3d".to_string(),
+            name: "0".to_string(),
+            pane: 1,
+        },
+        SessionMsg::Attached {
+            session: "0a1b2c3d".to_string(),
+            name: "build".to_string(),
+            pane: 1,
+            client: 7,
+        },
+        SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary()],
+        },
+        SessionMsg::Sessions {
+            holder: HolderState::NeedsRestart,
+            list: Vec::new(),
+        },
+        SessionMsg::Sessions {
+            holder: HolderState::Absent,
+            list: Vec::new(),
+        },
+        SessionMsg::SessionInfo {
+            session: summary(),
+            clients: vec![
+                ClientInfo {
+                    client: 1,
+                    controller: controller("laptop"),
+                    attached: 1_790_000_000_500,
+                    kind: ClientKind::Interactive,
+                },
+                ClientInfo {
+                    client: 2,
+                    controller: controller("phone"),
+                    attached: 1_790_000_000_900,
+                    kind: ClientKind::Control,
+                },
+            ],
+            children: vec![
+                child(None),
+                child(Some(ChildEnd::Code(3))),
+                child(Some(ChildEnd::Signal(15))),
+            ],
+        },
+        SessionMsg::SessionStopped {
+            session: "0a1b2c3d".to_string(),
+            shell_end: ShellEnd::Signal(1),
+        },
+        SessionMsg::SessionStopped {
+            session: "0a1b2c3d".to_string(),
+            shell_end: ShellEnd::Code(0),
+        },
+        SessionMsg::SessionStopped {
+            session: "0a1b2c3d".to_string(),
+            shell_end: ShellEnd::RunningPid(31337),
+        },
+        SessionMsg::ExecStarted {
+            id: "11223344".to_string(),
+            handle: None,
+        },
+        SessionMsg::ExecStarted {
+            id: "11223344".to_string(),
+            handle: Some("build:1".to_string()),
+        },
+        SessionMsg::ExecQueued {
+            id: "11223344".to_string(),
+            handle: "build:1".to_string(),
+        },
+        SessionMsg::ExecOutput {
+            fd: 1,
+            data: every_byte.clone(),
+        },
+        SessionMsg::ExecOutput {
+            fd: 2,
+            data: Vec::new(),
+        },
+        SessionMsg::ExecExit {
+            code: Some(5),
+            signal: None,
+        },
+        SessionMsg::ExecExit {
+            code: None,
+            signal: Some(9),
+        },
+        SessionMsg::Output {
+            pane: 1,
+            data: every_byte.clone(),
+        },
+        SessionMsg::Snapshot {
+            pane: 1,
+            cols: 80,
+            rows: 24,
+            cursor: Cursor { col: 4, row: 23 },
+            modes: 0b1011,
+            data: b"\x1b[H\x1b[2Jhello".to_vec(),
+            more: false,
+        },
+        SessionMsg::SnapshotMore {
+            pane: 1,
+            data: every_byte,
+            more: true,
+        },
+        SessionMsg::Resized {
+            pane: 1,
+            cols: 100,
+            rows: 30,
+        },
+        SessionMsg::Pause { pane: 1 },
+        SessionMsg::ScrollbackLines {
+            id: 9,
+            pane: 1,
+            lines: vec![
+                b"\x1b[31mred\x1b[0m".to_vec(),
+                Vec::new(),
+                b"plain".to_vec(),
+            ],
+            more: true,
+        },
+        SessionMsg::ScrollbackMore {
+            id: 9,
+            lines: vec![b"last".to_vec()],
+            more: false,
+        },
+        SessionMsg::PaneExit {
+            pane: 1,
+            code: Some(4),
+            signal: None,
+        },
+        SessionMsg::PaneExit {
+            pane: 1,
+            code: None,
+            signal: Some(1),
+        },
+        SessionMsg::SessionExit {
+            session: "0a1b2c3d".to_string(),
+            reason: "shell_exit".to_string(),
+        },
+        SessionMsg::Detached {
+            reason: "detach".to_string(),
+        },
+        SessionMsg::Error {
+            code: "session_not_found".to_string(),
+            id: None,
+        },
+        SessionMsg::Error {
+            code: "control_client".to_string(),
+            id: Some(9),
+        },
+        SessionMsg::SessionAdded { session: summary() },
+        SessionMsg::SessionRemoved {
+            session: "0a1b2c3d".to_string(),
+        },
+        SessionMsg::ChildAdded { child: child(None) },
+        SessionMsg::ChildRemoved {
+            id: "11223344".to_string(),
+        },
+    ]
+}
+
+/// The type words of the session protocol, as the specification names
+/// them.
+const TYPE_WORDS: [&str; 39] = [
+    "session_new",
+    "session_attach",
+    "session_list",
+    "session_show",
+    "session_stop",
+    "exec_start",
+    "exec_result",
+    "hello",
+    "watch",
+    "input",
+    "resize",
+    "scrollback",
+    "continue",
+    "detach",
+    "exec_stop",
+    "session_started",
+    "attached",
+    "sessions",
+    "session_info",
+    "session_stopped",
+    "exec_started",
+    "exec_queued",
+    "exec_output",
+    "exec_exit",
+    "output",
+    "snapshot",
+    "snapshot_more",
+    "resized",
+    "pause",
+    "scrollback_lines",
+    "scrollback_more",
+    "pane_exit",
+    "session_exit",
+    "detached",
+    "error",
+    "session_added",
+    "session_removed",
+    "child_added",
+    "child_removed",
+];
+
+/// Encode a CBOR value by hand, without the checks of the codec.
+fn raw(value: Value) -> Vec<u8> {
+    let mut body = Vec::new();
+    ciborium::into_writer(&value, &mut body).expect("the raw body must encode");
+    body
+}
+
+/// Build a CBOR map from text keys.
+fn map(entries: Vec<(&str, Value)>) -> Value {
+    Value::Map(
+        entries
+            .into_iter()
+            .map(|(key, value)| (Value::Text(key.to_string()), value))
+            .collect(),
+    )
+}
+
+/// Read the `type` field of an encoded body.
+fn type_of(body: &[u8]) -> String {
+    let value: Value = ciborium::from_reader(body).expect("the body must be CBOR");
+    let Value::Map(entries) = value else {
+        panic!("the body must be a map");
+    };
+    entries
+        .into_iter()
+        .find_map(|(key, value)| match (key, value) {
+            (Value::Text(key), Value::Text(word)) if key == "type" => Some(word),
+            _ => None,
+        })
+        .expect("the body must carry a type")
+}
+
+/// Every message round-trips as one CBOR body under its own type word.
+///
+/// The samples cover every message of the protocol, and every optional
+/// field set and unset. Each body is a map whose `type` field holds the
+/// word of the specification.
+///
+/// Falsification: rename the `Continue` variant to `Resume`
+/// (`src/session_msg.rs`). Its body then carries `resume`, and the word
+/// assertion goes RED.
+#[test]
+fn every_message_round_trips() {
+    let messages = every_message();
+    let mut seen = BTreeSet::new();
+    for msg in messages {
+        let body =
+            encode(&msg).unwrap_or_else(|error| panic!("{} must encode: {error}", msg.kind()));
+        assert!(body.len() <= MAX_BODY_BYTES);
+        assert_eq!(type_of(&body), msg.kind(), "the type word of {msg:?}");
+        let back =
+            decode(&body).unwrap_or_else(|error| panic!("{} must decode: {error}", msg.kind()));
+        assert_eq!(back, msg, "{} must round-trip", msg.kind());
+        seen.insert(msg.kind());
+    }
+    let expected: BTreeSet<&str> = TYPE_WORDS.into_iter().collect();
+    assert_eq!(seen, expected, "the samples must cover every message");
+}
+
+/// Byte fields ride as CBOR byte strings.
+///
+/// The byte string form keeps one output block small on the wire: 256
+/// bytes of data plus a small head.
+///
+/// Falsification: drop `with = "serde_bytes"` from the data field of
+/// `Output`. The body then carries a list of numbers, and the length
+/// assertion goes RED.
+#[test]
+fn byte_fields_ride_as_byte_strings() {
+    let data: Vec<u8> = (0..=255u8).collect();
+    for msg in [
+        SessionMsg::Output {
+            pane: 1,
+            data: data.clone(),
+        },
+        SessionMsg::Input {
+            pane: 1,
+            data: data.clone(),
+        },
+        SessionMsg::ExecOutput {
+            fd: 1,
+            data: data.clone(),
+        },
+        SessionMsg::ScrollbackMore {
+            id: 1,
+            lines: vec![data.clone()],
+            more: false,
+        },
+    ] {
+        let body = encode(&msg).expect("the message must encode");
+        assert!(
+            body.len() < 300,
+            "{} must carry bytes as a byte string: {} bytes",
+            msg.kind(),
+            body.len()
+        );
+    }
+}
+
+/// The byte blocks of `input`, `output`, and `exec_output` carry a bound.
+///
+/// The exact bound passes both ways. One byte more fails the encode, and
+/// a hostile body with one byte more fails the decode.
+///
+/// Falsification: remove the data bound of `Input` and `Output` in
+/// `SessionMsg::check`. The two refusals then go RED.
+#[test]
+fn data_blocks_carry_the_bound() {
+    for kind in ["input", "output", "exec_output"] {
+        let build = |len: usize| match kind {
+            "input" => SessionMsg::Input {
+                pane: 1,
+                data: vec![b'x'; len],
+            },
+            "output" => SessionMsg::Output {
+                pane: 1,
+                data: vec![b'x'; len],
+            },
+            _ => SessionMsg::ExecOutput {
+                fd: 1,
+                data: vec![b'x'; len],
+            },
+        };
+        let at_bound = build(MAX_DATA_BYTES);
+        let body = encode(&at_bound).expect("the exact bound must encode");
+        assert_eq!(
+            decode(&body).expect("the exact bound must decode"),
+            at_bound
+        );
+
+        match encode(&build(MAX_DATA_BYTES + 1)) {
+            Err(SessionMsgError::FieldTooLong { field, len, limit }) => {
+                assert_eq!(
+                    (field, len, limit),
+                    ("data", MAX_DATA_BYTES + 1, MAX_DATA_BYTES)
+                );
+            }
+            other => panic!("expected the data bound of {kind}, got {other:?}"),
+        }
+
+        let mut entries = vec![("type", Value::Text(kind.to_string()))];
+        if kind == "exec_output" {
+            entries.push(("fd", Value::Integer(1.into())));
+        } else {
+            entries.push(("pane", Value::Integer(1.into())));
+        }
+        entries.push(("data", Value::Bytes(vec![b'x'; MAX_DATA_BYTES + 1])));
+        match decode(&raw(map(entries))) {
+            Err(SessionMsgError::FieldTooLong {
+                field: "data", len, ..
+            }) => {
+                assert_eq!(len, MAX_DATA_BYTES + 1)
+            }
+            other => panic!("expected the data bound of {kind} on decode, got {other:?}"),
+        }
+    }
+}
+
+/// A body larger than one frame body fails both ways.
+///
+/// Falsification: remove the length check at the start of `decode`. The
+/// hostile body then decodes, and the first match goes RED.
+#[test]
+fn body_over_one_frame_rejected() {
+    let hostile = raw(map(vec![
+        ("type", Value::Text("snapshot_more".to_string())),
+        ("pane", Value::Integer(1.into())),
+        ("data", Value::Bytes(vec![0u8; MAX_BODY_BYTES])),
+        ("more", Value::Bool(false)),
+    ]));
+    match decode(&hostile) {
+        Err(SessionMsgError::BodyTooLong { len }) => assert_eq!(len, hostile.len()),
+        other => panic!("expected the body bound, got {other:?}"),
+    }
+
+    let oversize = SessionMsg::SnapshotMore {
+        pane: 1,
+        data: vec![0u8; MAX_BODY_BYTES],
+        more: false,
+    };
+    assert!(matches!(
+        encode(&oversize),
+        Err(SessionMsgError::BodyTooLong { .. })
+    ));
+}
+
+/// Session names follow the name rules.
+///
+/// A name holds 1 to 64 characters, no `:`, no `.`, no control
+/// character, and no leading `-`. The count is in characters, so 64
+/// characters of three bytes each pass. A request with a bad name fails
+/// the decode as well.
+///
+/// Falsification: drop the `.` arm of `check_session_name`. The name
+/// `a.b` then passes, and its assertion goes RED.
+#[test]
+fn session_names_follow_the_rules() {
+    for good in ["0", "build", "work-2", "a_b", "日本", "0a1b2c3d", "x-"] {
+        assert_eq!(check_session_name(good), Ok(()), "{good:?} must pass");
+    }
+    assert_eq!(check_session_name(&"n".repeat(MAX_NAME_CHARS)), Ok(()));
+    let wide = "語".repeat(MAX_NAME_CHARS);
+    assert_eq!(wide.len(), 3 * MAX_NAME_CHARS);
+    assert_eq!(
+        check_session_name(&wide),
+        Ok(()),
+        "the count is in characters"
+    );
+
+    let cases: [(&str, NameError); 9] = [
+        ("", NameError::Empty),
+        ("a:b", NameError::Colon),
+        ("a.b", NameError::Dot),
+        ("-x", NameError::LeadingDash),
+        ("a\tb", NameError::Control),
+        ("a\u{7f}", NameError::Control),
+        ("a\u{85}b", NameError::Control),
+        ("a\nb", NameError::Control),
+        ("\u{1b}[31m", NameError::Control),
+    ];
+    for (name, expected) in cases {
+        assert_eq!(check_session_name(name), Err(expected), "{name:?}");
+    }
+    let long = "n".repeat(MAX_NAME_CHARS + 1);
+    assert_eq!(
+        check_session_name(&long),
+        Err(NameError::TooLong {
+            chars: MAX_NAME_CHARS + 1
+        })
+    );
+
+    // The rule holds on the way in.
+    for (name, expected) in [
+        ("a:b", NameError::Colon),
+        ("-x", NameError::LeadingDash),
+        (long.as_str(), NameError::TooLong { chars: 65 }),
+    ] {
+        let body = raw(map(vec![
+            ("type", Value::Text("session_new".to_string())),
+            ("name", Value::Text(name.to_string())),
+            ("cols", Value::Integer(80.into())),
+            ("rows", Value::Integer(24.into())),
+            ("attach", Value::Bool(false)),
+        ]));
+        assert_eq!(
+            decode(&body),
+            Err(SessionMsgError::Name(expected)),
+            "{name:?}"
+        );
+        let body = raw(map(vec![
+            ("type", Value::Text("session_attach".to_string())),
+            ("session", Value::Text(name.to_string())),
+            ("control", Value::Bool(false)),
+        ]));
+        assert_eq!(
+            decode(&body),
+            Err(SessionMsgError::Name(expected)),
+            "{name:?}"
+        );
+    }
+}
+
+/// A handle is `<session>:<n>`, with `n` from 1.
+///
+/// Falsification: drop the leading-zero check of `split_handle`. The
+/// handle `work:03` then passes, and its assertion goes RED.
+#[test]
+fn handles_follow_the_rules() {
+    assert_eq!(split_handle("work:3"), Ok(("work", 3)));
+    assert_eq!(split_handle("0:1"), Ok(("0", 1)));
+    assert_eq!(
+        split_handle("build:18446744073709551615"),
+        Ok(("build", u64::MAX))
+    );
+    for bad in [
+        "work",
+        "work:",
+        ":3",
+        "work:0",
+        "work:03",
+        "work:+3",
+        "work:-3",
+        "work:x",
+        "work:1:2",
+        "a.b:1",
+        "-w:1",
+        "work: 3",
+        "work:18446744073709551616",
+    ] {
+        assert!(
+            matches!(
+                split_handle(bad),
+                Err(SessionMsgError::HandleInvalid { .. })
+            ),
+            "{bad:?} must fail"
+        );
+    }
+    let body = raw(map(vec![
+        ("type", Value::Text("exec_result".to_string())),
+        ("handle", Value::Text("work:0".to_string())),
+    ]));
+    assert!(matches!(
+        decode(&body),
+        Err(SessionMsgError::HandleInvalid { .. })
+    ));
+}
+
+/// The words, the command text, and the directory of an exec carry a
+/// bound.
+///
+/// Falsification: drop the word count check of `check_words`. The
+/// refusal of too many words then goes RED.
+#[test]
+fn exec_start_carries_the_bounds() {
+    let start = |words: Vec<String>, cwd: Option<String>| SessionMsg::ExecStart {
+        session: None,
+        run_async: false,
+        words,
+        cwd,
+        controller: None,
+    };
+    assert_eq!(
+        encode(&start(Vec::new(), None)),
+        Err(SessionMsgError::NoWords)
+    );
+    assert_eq!(
+        encode(&start(vec!["x".to_string(); MAX_WORDS + 1], None)),
+        Err(SessionMsgError::TooManyWords {
+            count: MAX_WORDS + 1
+        })
+    );
+    assert_eq!(
+        encode(&start(vec!["y".repeat(MAX_COMMAND_BYTES + 1)], None)),
+        Err(SessionMsgError::FieldTooLong {
+            field: "command",
+            len: MAX_COMMAND_BYTES + 1,
+            limit: MAX_COMMAND_BYTES,
+        })
+    );
+    assert_eq!(
+        encode(&start(
+            vec!["pwd".to_string()],
+            Some("d".repeat(MAX_PATH_BYTES + 1))
+        )),
+        Err(SessionMsgError::FieldTooLong {
+            field: "cwd",
+            len: MAX_PATH_BYTES + 1,
+            limit: MAX_PATH_BYTES,
+        })
+    );
+    // The two words of the joined text carry one space between them.
+    let half = MAX_COMMAND_BYTES / 2;
+    let exact = start(vec!["a".repeat(half), "b".repeat(half - 1)], None);
+    encode(&exact).expect("the exact command bound must encode");
+
+    let body = raw(map(vec![
+        ("type", Value::Text("exec_start".to_string())),
+        ("async", Value::Bool(false)),
+        ("words", Value::Array(Vec::new())),
+    ]));
+    assert_eq!(decode(&body), Err(SessionMsgError::NoWords));
+
+    let body = raw(map(vec![
+        ("type", Value::Text("session_new".to_string())),
+        ("shell", Value::Text("s".repeat(MAX_PATH_BYTES + 1))),
+        ("cols", Value::Integer(80.into())),
+        ("rows", Value::Integer(24.into())),
+        ("attach", Value::Bool(false)),
+    ]));
+    assert!(matches!(
+        decode(&body),
+        Err(SessionMsgError::FieldTooLong { field: "shell", .. })
+    ));
+}
+
+/// Labels, display names, and the build text carry a bound.
+///
+/// Falsification: drop the `code` label check of `Error` in
+/// `SessionMsg::check`. The long code then passes, and its assertion goes
+/// RED.
+#[test]
+fn labels_carry_the_bound() {
+    let long = "c".repeat(MAX_LABEL_BYTES + 1);
+    let cases = [
+        (
+            SessionMsg::Error {
+                code: long.clone(),
+                id: None,
+            },
+            "code",
+        ),
+        (
+            SessionMsg::Hello {
+                min: 1,
+                max: 1,
+                build: long.clone(),
+            },
+            "build",
+        ),
+        (
+            SessionMsg::Detached {
+                reason: long.clone(),
+            },
+            "reason",
+        ),
+        (SessionMsg::ChildRemoved { id: long.clone() }, "id"),
+        (
+            SessionMsg::SessionList {
+                controller: Some(ControllerInfo {
+                    id: long.clone(),
+                    short_id: "s".to_string(),
+                    name: "n".to_string(),
+                }),
+            },
+            "controller.id",
+        ),
+        (
+            SessionMsg::SessionList {
+                controller: Some(controller(&"n".repeat(MAX_NAME_BYTES + 1))),
+            },
+            "controller.name",
+        ),
+    ];
+    for (msg, expected) in cases {
+        match encode(&msg) {
+            Err(SessionMsgError::FieldTooLong { field, .. }) => {
+                assert_eq!(field, expected, "{}", msg.kind())
+            }
+            other => panic!("expected the bound of {expected}, got {other:?}"),
+        }
+    }
+    let body = raw(map(vec![
+        ("type", Value::Text("error".to_string())),
+        ("code", Value::Text(long)),
+    ]));
+    assert!(matches!(
+        decode(&body),
+        Err(SessionMsgError::FieldTooLong { field: "code", .. })
+    ));
+}
+
+/// An end message carries exactly one status.
+///
+/// Falsification: let the end arm of `SessionMsg::check` answer `Ok` for
+/// both fields. The refusals then go RED.
+#[test]
+fn end_messages_carry_one_status() {
+    for (code, signal) in [(None, None), (Some(0), Some(15))] {
+        assert_eq!(
+            encode(&SessionMsg::ExecExit { code, signal }),
+            Err(SessionMsgError::NoStatus)
+        );
+        assert_eq!(
+            encode(&SessionMsg::PaneExit {
+                pane: 1,
+                code,
+                signal
+            }),
+            Err(SessionMsgError::NoStatus)
+        );
+    }
+    let body = raw(map(vec![
+        ("type", Value::Text("pane_exit".to_string())),
+        ("pane", Value::Integer(1.into())),
+    ]));
+    assert_eq!(decode(&body), Err(SessionMsgError::NoStatus));
+}
+
+/// A `hello` range holds at least one version. The descriptor of an exec
+/// block names one of the two outputs.
+#[test]
+fn hello_range_and_descriptor_rules() {
+    assert_eq!(
+        encode(&SessionMsg::Hello {
+            min: 2,
+            max: 1,
+            build: "b".to_string(),
+        }),
+        Err(SessionMsgError::EmptyRange { min: 2, max: 1 })
+    );
+    let body = raw(map(vec![
+        ("type", Value::Text("hello".to_string())),
+        ("min", Value::Integer(3.into())),
+        ("max", Value::Integer(1.into())),
+        ("build", Value::Text("b".to_string())),
+    ]));
+    assert_eq!(
+        decode(&body),
+        Err(SessionMsgError::EmptyRange { min: 3, max: 1 })
+    );
+    for fd in [0u8, 3, 255] {
+        assert_eq!(
+            encode(&SessionMsg::ExecOutput {
+                fd,
+                data: Vec::new()
+            }),
+            Err(SessionMsgError::UnknownDescriptor { fd })
+        );
+    }
+}
+
+/// Hostile bodies fail the decode.
+///
+/// The cases cover an unknown type, a missing type, and a missing field.
+/// They cover a field of the wrong type and a number out of range. They
+/// also cover a body that is no map, a cut body, and a deep nest.
+///
+/// Falsification: give the `pane` field of `Output` a serde default. The
+/// body without a pane then decodes, and its assertion goes RED.
+#[test]
+fn hostile_bodies_rejected() {
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty body", Vec::new()),
+        ("empty map", raw(Value::Map(Vec::new()))),
+        ("no map", raw(Value::Text("output".to_string()))),
+        (
+            "unknown type",
+            raw(map(vec![("type", Value::Text("exec_spawn".to_string()))])),
+        ),
+        (
+            "type of the wrong kind",
+            raw(map(vec![("type", Value::Integer(1.into()))])),
+        ),
+        (
+            "missing field data",
+            raw(map(vec![
+                ("type", Value::Text("output".to_string())),
+                ("pane", Value::Integer(1.into())),
+            ])),
+        ),
+        (
+            "missing field pane",
+            raw(map(vec![
+                ("type", Value::Text("output".to_string())),
+                ("data", Value::Bytes(b"x".to_vec())),
+            ])),
+        ),
+        (
+            "missing field cols",
+            raw(map(vec![
+                ("type", Value::Text("session_new".to_string())),
+                ("rows", Value::Integer(24.into())),
+                ("attach", Value::Bool(true)),
+            ])),
+        ),
+        (
+            "missing field more",
+            raw(map(vec![
+                ("type", Value::Text("snapshot_more".to_string())),
+                ("pane", Value::Integer(1.into())),
+                ("data", Value::Bytes(Vec::new())),
+            ])),
+        ),
+        (
+            "pane as text",
+            raw(map(vec![
+                ("type", Value::Text("output".to_string())),
+                ("pane", Value::Text("one".to_string())),
+                ("data", Value::Bytes(b"x".to_vec())),
+            ])),
+        ),
+        (
+            "data as text",
+            raw(map(vec![
+                ("type", Value::Text("output".to_string())),
+                ("pane", Value::Integer(1.into())),
+                ("data", Value::Text("x".to_string())),
+            ])),
+        ),
+        (
+            "attach as text",
+            raw(map(vec![
+                ("type", Value::Text("session_new".to_string())),
+                ("cols", Value::Integer(80.into())),
+                ("rows", Value::Integer(24.into())),
+                ("attach", Value::Text("yes".to_string())),
+            ])),
+        ),
+        (
+            "cols over u16",
+            raw(map(vec![
+                ("type", Value::Text("resize".to_string())),
+                ("cols", Value::Integer(70_000.into())),
+                ("rows", Value::Integer(24.into())),
+            ])),
+        ),
+        (
+            "negative pane",
+            raw(map(vec![
+                ("type", Value::Text("pause".to_string())),
+                ("pane", Value::Integer((-1).into())),
+            ])),
+        ),
+        (
+            "shell end with two keys",
+            raw(map(vec![
+                ("type", Value::Text("session_stopped".to_string())),
+                ("session", Value::Text("0a1b2c3d".to_string())),
+                (
+                    "shell_end",
+                    map(vec![
+                        ("code", Value::Integer(0.into())),
+                        ("signal", Value::Integer(1.into())),
+                    ]),
+                ),
+            ])),
+        ),
+        (
+            "unknown holder state",
+            raw(map(vec![
+                ("type", Value::Text("sessions".to_string())),
+                ("holder", Value::Text("sleeping".to_string())),
+                ("list", Value::Array(Vec::new())),
+            ])),
+        ),
+        (
+            "lines of numbers in text",
+            raw(map(vec![
+                ("type", Value::Text("scrollback_more".to_string())),
+                ("id", Value::Integer(1.into())),
+                ("lines", Value::Array(vec![Value::Text("x".to_string())])),
+                ("more", Value::Bool(false)),
+            ])),
+        ),
+        ("cut body", {
+            let mut body = encode(&SessionMsg::Detach {}).expect("the message must encode");
+            body.pop();
+            body
+        }),
+        ("deep nest", {
+            let mut body = vec![0x81u8; 10_000];
+            body.push(0x00);
+            body
+        }),
+    ];
+    for (case, body) in cases {
+        match decode(&body) {
+            Err(SessionMsgError::Decode { .. }) => {}
+            other => panic!("{case}: expected a decode refusal, got {other:?}"),
+        }
+    }
+}
+
+/// A snapshot larger than one body splits into `snapshot_more` messages.
+///
+/// Each message fills at most one body, and the parts carry the bytes in
+/// order. Only the last part carries `more: false`. A snapshot that
+/// fits gives one message. The first part fills the body to within a
+/// few bytes, so the split wastes no frame.
+///
+/// Falsification: drop the `- 2` of `byte_room`. The largest part then
+/// passes the body bound, and the encode assertion goes RED.
+#[test]
+fn snapshot_split_fills_each_body() {
+    let head = SnapshotHead {
+        pane: 7,
+        cols: 200,
+        rows: 60,
+        cursor: Cursor { col: 3, row: 59 },
+        modes: 0xffff_ffff,
+    };
+    let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+    let parts = split_snapshot(&head, &data).expect("the split must pass");
+    assert!(parts.len() >= 4, "200 000 bytes need four bodies");
+
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let body = encode(part).expect("every part must fit in one body");
+        let last = index + 1 == parts.len();
+        match part {
+            SessionMsg::Snapshot {
+                pane,
+                cols,
+                rows,
+                cursor,
+                modes,
+                data,
+                more,
+            } => {
+                assert_eq!(index, 0, "only the first part is a snapshot");
+                assert_eq!(
+                    (*pane, *cols, *rows, *cursor, *modes),
+                    (head.pane, head.cols, head.rows, head.cursor, head.modes)
+                );
+                assert!(body.len() + 8 >= MAX_BODY_BYTES, "the first body is full");
+                assert_eq!(*more, !last);
+                joined.extend_from_slice(data);
+            }
+            SessionMsg::SnapshotMore { pane, data, more } => {
+                assert!(index > 0);
+                assert_eq!(*pane, head.pane);
+                assert_eq!(*more, !last, "part {index}");
+                if !last {
+                    assert!(body.len() + 8 >= MAX_BODY_BYTES, "a middle body is full");
+                }
+                joined.extend_from_slice(data);
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+    assert_eq!(joined, data, "the parts must give the same bytes");
+
+    let small = split_snapshot(&head, b"hello").expect("the split must pass");
+    assert_eq!(small.len(), 1);
+    assert!(matches!(
+        &small[0],
+        SessionMsg::Snapshot { more: false, data, .. } if data == b"hello"
+    ));
+
+    // The largest snapshot of one body, and one byte more.
+    let room = {
+        let mut low = 0;
+        let mut high = MAX_BODY_BYTES;
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if split_snapshot(&head, &vec![0u8; mid])
+                .expect("the split must pass")
+                .len()
+                == 1
+            {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    };
+    let one = split_snapshot(&head, &vec![0u8; room]).expect("the split must pass");
+    encode(&one[0]).expect("the largest single snapshot must fit");
+    let two = split_snapshot(&head, &vec![0u8; room + 1]).expect("the split must pass");
+    assert_eq!(two.len(), 2);
+    for part in &two {
+        encode(part).expect("each part must fit");
+    }
+}
+
+/// A scrollback answer larger than one body splits into
+/// `scrollback_more` messages.
+///
+/// Each message fills at most one body, the lines keep their order, and
+/// only the last message carries `more: false`. A line that fits in no
+/// body fails the split.
+///
+/// Falsification: drop the list head term of `split_scrollback`. A body
+/// with more than 23 lines then passes the bound by one byte, and the
+/// encode assertion goes RED.
+#[test]
+fn scrollback_split_fills_each_body() {
+    let lines: Vec<Vec<u8>> = (0..5000u32)
+        .map(|i| {
+            format!("\x1b[3{}mline {i}\x1b[0m", i % 8)
+                .repeat((i % 7 + 1) as usize)
+                .into_bytes()
+        })
+        .collect();
+    let parts = split_scrollback(9, 2, lines.clone()).expect("the split must pass");
+    assert!(parts.len() > 1, "the lines need more than one body");
+
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        encode(part).expect("every part must fit in one body");
+        let last = index + 1 == parts.len();
+        match part {
+            SessionMsg::ScrollbackLines {
+                id,
+                pane,
+                lines,
+                more,
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!((*id, *pane, *more), (9, 2, !last));
+                joined.extend(lines.iter().cloned());
+            }
+            SessionMsg::ScrollbackMore { id, lines, more } => {
+                assert!(index > 0);
+                assert_eq!((*id, *more), (9, !last));
+                joined.extend(lines.iter().cloned());
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+    assert_eq!(joined, lines, "the parts must give the same lines");
+
+    // Many empty lines test the growth of the list head.
+    let empties = vec![Vec::new(); 70_000];
+    for part in split_scrollback(1, 1, empties).expect("the split must pass") {
+        encode(&part).expect("every part must fit in one body");
+    }
+
+    let none = split_scrollback(1, 1, Vec::new()).expect("the split must pass");
+    assert_eq!(
+        none,
+        vec![SessionMsg::ScrollbackLines {
+            id: 1,
+            pane: 1,
+            lines: Vec::new(),
+            more: false,
+        }]
+    );
+
+    let huge = vec![b"short".to_vec(), vec![b'x'; MAX_BODY_BYTES]];
+    assert!(matches!(
+        split_scrollback(1, 1, huge),
+        Err(SessionMsgError::LineTooLong { .. })
+    ));
+}
+
+/// The Service replaces the Controller of a request.
+///
+/// A Controller can put any identity in its request. The Service sets
+/// the authenticated peer in its place. A message that is no request
+/// keeps its fields.
+///
+/// Falsification: let `set_controller` keep a value that is already
+/// set. The forged identity then stays, and its assertion goes RED.
+#[test]
+fn set_controller_replaces_a_forged_value() {
+    let real = controller("real");
+    let forged = ControllerInfo {
+        id: "b".repeat(52),
+        short_id: "b".repeat(12),
+        name: "someone else".to_string(),
+    };
+    let mut request = SessionMsg::SessionNew {
+        name: None,
+        cwd: None,
+        shell: None,
+        cols: 80,
+        rows: 24,
+        attach: true,
+        controller: Some(forged),
+    };
+    assert!(request.is_request());
+    assert!(request.set_controller(real.clone()));
+    match &request {
+        SessionMsg::SessionNew { controller, .. } => {
+            assert_eq!(controller.as_ref(), Some(&real))
+        }
+        other => panic!("unexpected message {other:?}"),
+    }
+
+    let requests = every_message()
+        .into_iter()
+        .filter(SessionMsg::is_request)
+        .map(|msg| msg.kind())
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        requests,
+        [
+            "session_new",
+            "session_attach",
+            "session_list",
+            "session_show",
+            "session_stop",
+            "exec_start",
+            "exec_result",
+        ]
+        .into_iter()
+        .collect()
+    );
+
+    let mut event = SessionMsg::Pause { pane: 1 };
+    assert!(!event.is_request());
+    assert!(!event.set_controller(real));
+    assert_eq!(event, SessionMsg::Pause { pane: 1 });
+}

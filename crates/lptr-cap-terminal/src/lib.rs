@@ -8,9 +8,12 @@
 //! two ports that the Service fills: one for the stream that carries
 //! the messages, and one for the registry that holds the entry of every
 //! process. Every body is one CBOR message in one DATA frame.
+//!
+//! [`session_msg`] holds the messages of the session protocol.
 
 pub mod port;
 pub mod provider;
+pub mod session_msg;
 pub mod spawn;
 pub mod wire;
 
