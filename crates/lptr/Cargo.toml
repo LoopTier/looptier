@@ -41,6 +41,8 @@ dirs = "6.0.0"
 fluent-bundle = "0.16.0"
 i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
+# The hidden `holder` command runs the session holder of this crate.
+lptr-cap-terminal = { path = "../lptr-cap-terminal" }
 lptr-daemon = { path = "../lptr-daemon", default-features = false }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }

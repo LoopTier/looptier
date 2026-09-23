@@ -75,6 +75,13 @@ enum Command {
         #[command(subcommand)]
         action: TerminalAction,
     },
+    /// Run the session holder of this Point.
+    ///
+    /// The Service starts the holder at the first request that needs
+    /// one. The holder keeps the terminal sessions alive across a restart
+    /// of the Service. The help output hides the command.
+    #[command(hide = true)]
+    Holder,
     /// Removed. Use `control` instead.
     ///
     /// The group stays parseable so an old script gets the hint and not
@@ -493,6 +500,7 @@ fn main() {
                 )
             }
         },
+        Command::Holder => cmd_holder(&cat, &data_dir),
         Command::Status { json } => cmd_status(&cat, &data_dir, json),
         Command::Point { action } => match action {
             PointAction::SelfCmd => cmd_ipc_simple(&cat, &data_dir, CMD_SELF, |body| {
@@ -897,6 +905,21 @@ fn cmd_service_status(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
 
     if exit_code != 0 {
         process::exit(exit_code);
+    }
+    Ok(())
+}
+
+/// `lptr holder`: run the session holder of the data directory.
+///
+/// The holder takes the data directory of `service run`. A second holder
+/// of the same directory loses the lock and exits with code 0. The
+/// Service starts the holder with the standard streams on the null
+/// device. An error line therefore reaches a person only on a manual
+/// start.
+fn cmd_holder(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
+    if let Err(error) = lptr_cap_terminal::holder::run(data_dir) {
+        eprintln!("{}: {error}", cat.error_prefix());
+        process::exit(EXIT_CODE_ERROR);
     }
     Ok(())
 }

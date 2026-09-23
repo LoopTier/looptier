@@ -3177,6 +3177,7 @@ dependencies = [
  "libc",
  "libproc",
  "lptr",
+ "lptr-cap-terminal",
  "lptr-daemon",
  "lptr-identity",
  "lptr-ipc",
