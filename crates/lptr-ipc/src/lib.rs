@@ -240,6 +240,22 @@ pub fn decode_frame<T: serde::de::DeserializeOwned>(buf: &[u8]) -> Result<(T, us
 pub async fn read_msg<T: serde::de::DeserializeOwned>(
     reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
 ) -> Result<T, CodecError> {
+    let payload = read_frame(reader).await?;
+    let value: T =
+        ciborium::de::from_reader_with_recursion_limit(payload.as_slice(), CBOR_RECURSION_LIMIT)
+            .map_err(|e| CodecError::CborDecode {
+                detail: e.to_string(),
+            })?;
+    Ok(value)
+}
+
+/// Read one length-prefixed frame from an async reader.
+///
+/// Reads the 4-byte length header, validates the size cap, and returns
+/// the payload bytes. The caller decodes the payload with its own codec.
+pub async fn read_frame(
+    reader: &mut (impl tokio::io::AsyncReadExt + Unpin),
+) -> Result<Vec<u8>, CodecError> {
     let mut len_buf = [0u8; 4];
     match reader.read_exact(&mut len_buf).await {
         Ok(_) => {}
@@ -263,12 +279,29 @@ pub async fn read_msg<T: serde::de::DeserializeOwned>(
         }
         Err(e) => return Err(CodecError::Io(e)),
     }
-    let value: T =
-        ciborium::de::from_reader_with_recursion_limit(payload.as_slice(), CBOR_RECURSION_LIMIT)
-            .map_err(|e| CodecError::CborDecode {
-                detail: e.to_string(),
-            })?;
-    Ok(value)
+    Ok(payload)
+}
+
+/// Write one payload as a length-prefixed frame to an async writer.
+///
+/// The payload is one encoded message of the caller's codec. The call
+/// checks the size cap, then writes the 4-byte length header and the
+/// payload in one write.
+pub async fn write_frame(
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    payload: &[u8],
+) -> Result<(), CodecError> {
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    if len > MAX_MESSAGE_SIZE {
+        return Err(CodecError::MessageTooLarge {
+            size: len,
+            limit: MAX_MESSAGE_SIZE,
+        });
+    }
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(payload);
+    writer.write_all(&frame).await.map_err(CodecError::Io)
 }
 
 /// Write one length-prefixed message to an async writer.
@@ -1867,6 +1900,48 @@ mod tests {
             }
             _ => panic!("expected Request"),
         }
+    }
+
+    /// A raw frame round-trips, and the size cap holds in both directions.
+    ///
+    /// The session holder socket carries the payloads of its own codec in
+    /// these frames. The frame layer never reads the payload.
+    ///
+    /// Falsification: drop the size check of `write_frame`. The refusal
+    /// of the oversize payload then goes RED.
+    #[tokio::test]
+    async fn raw_frame_roundtrip_and_cap() {
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let payload = b"\xa1\x64type\x64ping".to_vec();
+        write_frame(&mut client, &payload).await.unwrap();
+        write_frame(&mut client, &[]).await.unwrap();
+        drop(client);
+        assert_eq!(read_frame(&mut server).await.unwrap(), payload);
+        assert_eq!(read_frame(&mut server).await.unwrap(), Vec::<u8>::new());
+        assert!(matches!(
+            read_frame(&mut server).await,
+            Err(CodecError::ConnectionClosed)
+        ));
+
+        let (mut client, _server) = tokio::io::duplex(8192);
+        let oversize = vec![0u8; MAX_MESSAGE_SIZE as usize + 1];
+        match write_frame(&mut client, &oversize).await {
+            Err(CodecError::MessageTooLarge { size, limit }) => {
+                assert_eq!(size, MAX_MESSAGE_SIZE + 1);
+                assert_eq!(limit, MAX_MESSAGE_SIZE);
+            }
+            other => panic!("expected MessageTooLarge, got: {other:?}"),
+        }
+
+        // A header over the cap fails before the payload is read.
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        tokio::io::AsyncWriteExt::write_all(&mut client, &(MAX_MESSAGE_SIZE + 1).to_be_bytes())
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame(&mut server).await,
+            Err(CodecError::MessageTooLarge { .. })
+        ));
     }
 
     /// A 30000-level nested body inside an envelope does not cause a stack
