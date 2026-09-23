@@ -22,6 +22,41 @@ fn continue_both(holder: &mut PaneGrid, client: &mut PaneGrid, rest: &[u8], cont
     assert_same(&holder.state(), &client.state(), context);
 }
 
+/// A snapshot larger than one frame body: a 200 by 50 pane of direct
+/// colors. The parts of its data, fed one by one, rebuild the grid, and
+/// joined they give the same bytes.
+fn split_snapshot_rebuilds_the_grid() {
+    let (cols, rows) = (200_u16, 50_u16);
+    let mut holder = PaneGrid::new(cols, rows, 100);
+    let mut out = Vec::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            let (r, g, b) = (x % 256, y * 5 % 256, (x + y) % 256);
+            let letter = char::from(b'a' + u8::try_from(x % 26).unwrap_or(0));
+            out.extend_from_slice(format!("\x1b[38;2;{r};{g};{b}m{letter}").as_bytes());
+        }
+    }
+    holder.feed(&out);
+    let snapshot = holder.snapshot();
+    assert!(
+        snapshot.data.len() > FRAME_BODY,
+        "the snapshot has only {} bytes",
+        snapshot.data.len()
+    );
+    let parts: Vec<&[u8]> = snapshot.data.chunks(FRAME_BODY).collect();
+    assert!(parts.len() > 1);
+    let mut client = PaneGrid::new(snapshot.cols, snapshot.rows, 0);
+    for part in &parts {
+        client.feed(part);
+    }
+    assert_eq!(
+        parts.concat(),
+        snapshot.data,
+        "the parts restore the same bytes"
+    );
+    assert_same(&holder.state(), &client.state(), "split snapshot");
+}
+
 #[test]
 fn round_trip() {
     for stream in streams::all() {
@@ -43,6 +78,7 @@ fn round_trip() {
             continue_both(&mut holder, &mut client, rest, &context);
         }
     }
+    split_snapshot_rebuilds_the_grid();
 }
 
 #[test]
@@ -68,45 +104,6 @@ fn a_pending_wrap_shows_one_past_the_last_column() {
     assert_eq!(grid.snapshot().cursor.col, 10);
     let client = replay(&grid, 0);
     assert_same(&grid.state(), &client.state(), "pending wrap");
-}
-
-#[test]
-fn a_snapshot_larger_than_one_frame_rebuilds_the_grid_from_its_parts() {
-    let (cols, rows) = (200_u16, 50_u16);
-    let mut holder = PaneGrid::new(cols, rows, 100);
-    let mut out = Vec::new();
-    for y in 0..rows {
-        for x in 0..cols {
-            let (r, g, b) = (x % 256, y * 5 % 256, (x + y) % 256);
-            out.extend_from_slice(
-                format!(
-                    "\x1b[38;2;{r};{g};{b}m{}",
-                    char::from(b'a' + (x % 26) as u8)
-                )
-                .as_bytes(),
-            );
-        }
-    }
-    holder.feed(&out);
-    let snapshot = holder.snapshot();
-    assert!(
-        snapshot.data.len() > FRAME_BODY,
-        "the snapshot has only {} bytes",
-        snapshot.data.len()
-    );
-    let mut client = PaneGrid::new(snapshot.cols, snapshot.rows, 0);
-    let mut parts = 0;
-    for part in snapshot.data.chunks(FRAME_BODY) {
-        client.feed(part);
-        parts += 1;
-    }
-    assert!(parts > 1);
-    let mut joined = Vec::new();
-    for part in snapshot.data.chunks(FRAME_BODY) {
-        joined.extend_from_slice(part);
-    }
-    assert_eq!(joined, snapshot.data, "the parts restore the same bytes");
-    assert_same(&holder.state(), &client.state(), "split snapshot");
 }
 
 #[test]

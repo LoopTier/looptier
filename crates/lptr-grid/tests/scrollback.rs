@@ -17,13 +17,19 @@ fn expected_len(pushed: usize, cap: usize) -> usize {
     len
 }
 
-/// Prints `count` numbered lines into a pane of 24 rows.
+/// Prints `count` numbered lines into a pane of 24 rows. Line `n` has the
+/// basic text color `n % 8`.
 fn numbered(cap: usize, count: usize) -> PaneGrid {
     let mut grid = PaneGrid::new(80, 24, cap);
     for n in 0..count {
-        grid.feed(format!("line {n}\r\n").as_bytes());
+        grid.feed(format!("\x1b[3{}mline {n}\x1b[m\r\n", n % 8).as_bytes());
     }
     grid
+}
+
+/// The colored text of numbered line `n`, as a fetch returns it.
+fn colored(n: usize) -> Vec<u8> {
+    format!("\x1b[0;3{}mline {n}\x1b[0m", n % 8).into_bytes()
 }
 
 fn texts(lines: &[Vec<u8>]) -> Vec<String> {
@@ -39,38 +45,26 @@ fn cap_and_trim() {
     assert_eq!(len, expected_len(pushed, 5000));
     assert_eq!(len, 4977, "the history holds 90 to 100 percent of the cap");
     let oldest = pushed - len;
-    assert_eq!(texts(&grid.scrollback(0, 1)), [format!("line {oldest}")]);
-    assert_eq!(texts(&grid.scrollback(len - 1, 1)), ["line 11976"]);
+    assert_eq!(oldest, 7000);
+    assert_eq!(grid.scrollback(0, 1), [colored(oldest)]);
+    assert_eq!(grid.scrollback(len - 1, 1), [colored(11_976)]);
     assert_eq!(grid.state().text(0), "line 11977");
 
-    // A fetch returns the lines in order, oldest first.
-    let first: Vec<String> = (oldest..oldest + 100)
-        .map(|n| format!("line {n}"))
-        .collect();
-    assert_eq!(texts(&grid.scrollback(0, 100)), first);
+    // A fetch returns colored lines in order, oldest first.
+    let first: Vec<Vec<u8>> = (oldest..oldest + 100).map(colored).collect();
+    assert_eq!(grid.scrollback(0, 100), first);
     // A range past the history is cut to it.
     assert_eq!(grid.scrollback(len - 10, 100).len(), 10);
     assert!(grid.scrollback(len + 5, 10).is_empty());
     assert_eq!(grid.scrollback(0, usize::MAX).len(), len);
-}
 
-#[test]
-fn the_cap_follows_the_setting() {
-    assert_eq!(
-        numbered(0, 200).history_len(),
-        0,
-        "a cap of 0 keeps no lines"
-    );
-    let pushed = 12_000 - 23;
+    // The cap follows the setting: 0 keeps no lines, and the maximum is
+    // 10 000 lines. A larger value counts as the maximum.
+    assert_eq!(numbered(0, 200).history_len(), 0);
     let grid = numbered(MAX_SCROLLBACK_LINES, 12_000);
     assert_eq!(grid.history_len(), expected_len(pushed, 10_000));
     assert_eq!(grid.history_len(), 9977);
-    let grid = numbered(20_000, 12_000);
-    assert_eq!(
-        grid.history_len(),
-        9977,
-        "a larger cap counts as the maximum"
-    );
+    assert_eq!(numbered(20_000, 12_000).history_len(), 9977);
 }
 
 #[test]
