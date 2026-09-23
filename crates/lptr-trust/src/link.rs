@@ -772,7 +772,7 @@ impl LinkManager {
                     context: "lock failure counter".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
-            let _ = fc.record_failure();
+            count_failure(&mut fc);
             drop(fc);
             let finished = match direction {
                 Direction::Inbound => self.inbound.take(),
@@ -903,7 +903,7 @@ impl LinkManager {
                     context: "lock failure counter".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
-            let _ = fc.record_failure();
+            count_failure(&mut fc);
         }
 
         // The slot of the direction still holds the request. A window
@@ -1202,6 +1202,21 @@ impl std::fmt::Debug for LinkManager {
             .field("outbound", &self.outbound)
             .field("inbound", &self.inbound)
             .finish_non_exhaustive()
+    }
+}
+
+/// Count one verification failure and save the counter.
+///
+/// The count in memory rises even when the save fails, so the cooldown
+/// of this run holds. A failed save reaches the log at warn level with
+/// the path of the state file. The next save writes the whole counter
+/// again.
+fn count_failure(counter: &mut FailureCounter) {
+    if let Err(error) = counter.record_failure() {
+        tracing::warn!(
+            path = %counter.state_file().display(),
+            "failed to save the link failure counter: {error}"
+        );
     }
 }
 

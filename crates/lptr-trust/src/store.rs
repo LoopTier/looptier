@@ -795,6 +795,11 @@ impl FailureCounter {
         }
     }
 
+    /// Return the path of the state file of the counter.
+    pub fn state_file(&self) -> PathBuf {
+        self.data_dir.join(LINK_STATE_FILE)
+    }
+
     /// Save the failure counter to disk with an atomic write.
     pub fn save(&self) -> Result<(), TrustError> {
         hold_save_for_test();
