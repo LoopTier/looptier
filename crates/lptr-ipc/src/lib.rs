@@ -471,6 +471,20 @@ pub const CMD_NETWORK_ADD: &str = "network_add";
 ///
 /// The reply is a stream: zero or more updates and one final.
 pub const CMD_TERMINAL_EXEC: &str = "terminal_exec";
+/// Command name: create a terminal session on a Point.
+///
+/// Without an attach the reply is one final. With an attach the reply
+/// is a stream, as for [`CMD_TERMINAL_ATTACH`].
+pub const CMD_TERMINAL_NEW: &str = "terminal_new";
+/// Command name: attach to a terminal session on a Point.
+///
+/// The reply is a stream. Each update carries one body of the session
+/// protocol, unchanged. Each input of the client carries one body of the
+/// session protocol too. That body holds keys, a size, a scrollback
+/// fetch, a continue, or a detach.
+pub const CMD_TERMINAL_ATTACH: &str = "terminal_attach";
+/// Command name: list the terminal sessions of a Point.
+pub const CMD_TERMINAL_LIST: &str = "terminal_list";
 /// Command name: list the processes that the Service runs.
 pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
@@ -509,6 +523,9 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_NETWORK_PEERS,
     CMD_NETWORK_ADD,
     CMD_TERMINAL_EXEC,
+    CMD_TERMINAL_NEW,
+    CMD_TERMINAL_ATTACH,
+    CMD_TERMINAL_LIST,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
@@ -1378,6 +1395,94 @@ pub enum TerminalExecUpdate {
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
     },
+}
+
+/// Parameters for the `terminal_new` command.
+///
+/// The name, the start directory, and the shell are optional. The size
+/// is the size of the client terminal, or 80 by 24 without one.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalNewParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The session name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The start directory on the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// The shell on the Target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
+    /// The first number of columns.
+    pub cols: u16,
+    /// The first number of rows.
+    pub rows: u16,
+    /// Whether the attach flow follows the start.
+    pub attach: bool,
+}
+
+/// The final reply of the `terminal_new` command without an attach.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalNewResult {
+    /// The session ID (8 hex characters).
+    pub session: String,
+    /// The session name.
+    pub name: String,
+    /// The pane ID.
+    pub pane: u32,
+}
+
+/// Parameters for the `terminal_attach` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalAttachParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The session name or ID.
+    pub session: String,
+    /// The number of columns of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<u16>,
+    /// The number of rows of the client terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<u16>,
+    /// Whether the client is a control client.
+    pub control: bool,
+}
+
+/// The final reply of the `terminal_list` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalListResult {
+    /// The state of the session holder: `running`, `absent`, or
+    /// `needs_restart`.
+    pub holder: String,
+    /// The terminal sessions, in the order of creation.
+    pub sessions: Vec<TerminalSessionEntry>,
+}
+
+/// One terminal session of a list reply.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalSessionEntry {
+    /// The session ID (8 hex characters).
+    pub id: String,
+    /// The session name.
+    pub name: String,
+    /// The shell path.
+    pub shell: String,
+    /// The start directory.
+    pub start_dir: String,
+    /// The creation time, in milliseconds since the Unix epoch.
+    pub created: u64,
+    /// The short Device ID of the Controller that created the session.
+    pub creator_short_id: String,
+    /// The display name of that Controller on the Target.
+    pub creator_name: String,
+    /// The process ID of the shell.
+    pub shell_pid: u32,
+    /// The number of attached clients.
+    pub attached: u32,
+    /// The state word of the session.
+    pub state: String,
 }
 
 /// The final reply of the `terminal_exec` command.

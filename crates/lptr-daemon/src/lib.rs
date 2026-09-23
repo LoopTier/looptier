@@ -1049,7 +1049,15 @@ impl StreamGate {
     fn serve(&self, capability: Capability, handle: StreamHandle, peer: &DeviceId) -> bool {
         match capability {
             Capability::Terminal => {
-                self.terminal.serve(handle, peer.clone());
+                // The holder names the Controller by the record of this
+                // Service. The peer itself never names it.
+                let name = self
+                    .trust_store
+                    .lock()
+                    .ok()
+                    .and_then(|store| store.get(peer).map(|record| record.display_name.clone()))
+                    .unwrap_or_default();
+                self.terminal.serve(handle, peer.clone(), name);
                 true
             }
             _ => false,
@@ -1601,13 +1609,15 @@ impl Daemon {
             identity.device_id().clone(),
         )));
 
-        let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(data_dir)));
+        let network_registry = Arc::new(Mutex::new(network::registry::Registry::new(
+            data_dir.clone(),
+        )));
 
         // The Service serves the terminal capability from its start.
         // The registry of the providers holds it. The stream gate then
         // admits a terminal stream of a peer that holds a grant.
         let processes = Arc::new(ProcessRegistry::new());
-        let terminal = Arc::new(TerminalService::new(Arc::clone(&processes)));
+        let terminal = Arc::new(TerminalService::new(Arc::clone(&processes), data_dir));
         let providers = Arc::new(Mutex::new(ProviderRegistry::new()));
         match providers.lock() {
             Ok(mut registry) => registry.register(Arc::clone(&terminal) as Arc<dyn Provider>),

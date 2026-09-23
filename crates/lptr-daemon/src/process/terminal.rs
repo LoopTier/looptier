@@ -1,21 +1,44 @@
 //! The terminal capability of the Service.
 //!
-//! The capability crate owns the messages, the spawn, and the end of a
-//! process group. It reaches the Session and the registry of this
-//! Service through two ports. This module fills those ports and holds
-//! the two log lines of one exec.
-use std::path::Path;
-use std::sync::Arc;
+//! A terminal stream carries the session protocol. The first message of
+//! the Controller is one request. The Service decodes it, sets the
+//! Controller field from the authenticated peer, and relays the stream
+//! to one connection of the session holder. It starts the holder when a
+//! request needs one. The Service owns no pty.
+//!
+//! The stream of the earlier exec form still reaches the provider of the
+//! capability crate. That provider owns the messages, the spawn, and the
+//! end of a process group. It reaches the Session and the registry of
+//! this Service through two ports. This module fills those ports and
+//! holds the two log lines of one exec.
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use lptr_cap_terminal::TerminalProvider;
+use lptr_cap_terminal::client::{HolderConnection, connect, connect_or_start};
+use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
-use lptr_cap_terminal::spawn::ExecEnd;
+use lptr_cap_terminal::session_msg::{
+    self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_SESSION_NOT_FOUND, HolderState,
+    MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg,
+};
+use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
+use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
+use tokio::sync::mpsc;
 
 use crate::process::registry::{ProcessKind, ProcessRegistry};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
+
+/// The bound of one write to the holder.
+///
+/// The holder reads its connections at once. A write that passes this
+/// bound meets a stalled holder, and the relay then ends.
+const HOLDER_WRITE_BOUND: Duration = Duration::from_secs(10);
 
 /// The longest part of a command that a log line holds.
 ///
@@ -35,18 +58,45 @@ pub struct TerminalService {
     provider: TerminalProvider,
     /// The process registry of the Service.
     processes: Arc<ProcessRegistry>,
+    /// The data directory of the Service, and of its session holder.
+    data_dir: PathBuf,
+    /// The binary that runs the session holder.
+    holder_exe: Mutex<Option<PathBuf>>,
 }
 
 impl TerminalService {
     /// Build the capability for the user of this process.
     ///
     /// The login shell of that user comes from its passwd entry. The
-    /// Service reads it once at its start.
-    pub fn new(processes: Arc<ProcessRegistry>) -> Self {
+    /// Service reads it once at its start. The session holder runs from
+    /// the binary of this process, in `data_dir`.
+    pub fn new(processes: Arc<ProcessRegistry>, data_dir: PathBuf) -> Self {
         Self {
             provider: TerminalProvider::for_service_user(),
             processes,
+            data_dir,
+            holder_exe: Mutex::new(std::env::current_exe().ok()),
         }
+    }
+
+    /// Set the binary that runs the session holder.
+    ///
+    /// The Service starts the holder from its own binary. A Service that
+    /// runs inside another program, such as a test, names the `lptr`
+    /// binary here.
+    pub fn set_holder_exe(&self, exe: PathBuf) {
+        *self
+            .holder_exe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(exe);
+    }
+
+    /// The binary that runs the session holder, when one is known.
+    fn holder_exe(&self) -> Option<PathBuf> {
+        self.holder_exe
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// The process registry that this capability writes.
@@ -56,24 +106,361 @@ impl TerminalService {
 
     /// Serve one gated stream of a peer.
     ///
-    /// The Service runs its authorization gate before this call. The
-    /// task ends with the command and with the stream.
-    pub fn serve(self: &Arc<Self>, handle: StreamHandle, peer: DeviceId) {
+    /// The Service runs its authorization gate before this call. `name`
+    /// is the display name of the peer in the trust store. The task ends
+    /// with the stream.
+    ///
+    /// The first message decides the path. A request of the session
+    /// protocol goes to the session holder. A start message of the
+    /// earlier exec form goes to the provider of the capability crate.
+    /// Every other first message is a protocol violation, and the Session
+    /// closes.
+    pub fn serve(self: &Arc<Self>, handle: StreamHandle, peer: DeviceId, name: String) {
         let service = Arc::clone(self);
         tokio::spawn(async move {
-            let registry = RegistryPort {
-                processes: Arc::clone(&service.processes),
-                peer,
-            };
             // The two halves of the stream come apart here. The relay
-            // of the provider then waits for a send and reads the
-            // stream at the same time.
-            let (sender, receiver) = handle.split();
-            service
-                .provider
-                .handle(HandleSink { sender }, HandleEvents { receiver }, registry)
-                .await;
+            // then waits for a send and reads the stream at the same
+            // time.
+            let (sender, mut receiver) = handle.split();
+            let mut early = VecDeque::new();
+            let first = loop {
+                match receiver.recv().await {
+                    Some(StreamEvent::Data(body)) => break body,
+                    Some(StreamEvent::Credit(bytes)) => early.push_back(ExecEvent::Credit(bytes)),
+                    Some(StreamEvent::Closed) | None => return,
+                }
+            };
+            match session_msg::decode(&first) {
+                Ok(request) if request.is_request() => {
+                    let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
+                    let _ = sender.grant_credit(taken).await;
+                    let credit: u32 = early
+                        .iter()
+                        .map(|event| match event {
+                            ExecEvent::Credit(bytes) => *bytes,
+                            _ => 0,
+                        })
+                        .fold(0u32, u32::saturating_add);
+                    let controller = controller_of(&peer, &name);
+                    service
+                        .relay(sender, receiver, request, controller, credit)
+                        .await;
+                }
+                Ok(_) => sender.report_violation().await,
+                Err(_) if is_exec_start(&first) => {
+                    early.push_back(ExecEvent::Data(first));
+                    let registry = RegistryPort {
+                        processes: Arc::clone(&service.processes),
+                        peer,
+                    };
+                    let events = HandleEvents { early, receiver };
+                    service
+                        .provider
+                        .handle(HandleSink { sender }, events, registry)
+                        .await;
+                }
+                Err(_) => sender.report_violation().await,
+            }
         });
+    }
+
+    /// Relay one terminal stream to one holder connection.
+    ///
+    /// The Service sets the Controller of the request and sends it to the
+    /// holder. It then copies each body both ways, unchanged. It decodes
+    /// each body first: a Controller message that is unknown, malformed,
+    /// or out of order closes the Session. The holder connection is read
+    /// only while the stream holds the credit of a whole frame. The back
+    /// pressure of this client therefore reaches the holder.
+    ///
+    /// A holder that ends before the flow ends gives `holder_lost`.
+    async fn relay(
+        &self,
+        sender: StreamSender,
+        mut receiver: StreamReceiver,
+        mut request: SessionMsg,
+        controller: ControllerInfo,
+        early_credit: u32,
+    ) {
+        request.set_controller(controller);
+        let connection = match self.connect_holder(&request).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                answer_without_holder(&sender, &request, &error).await;
+                return;
+            }
+        };
+        let mut flow = Flow::new(&request);
+        let (holder_read, mut holder_write) = connection.into_stream().into_split();
+        let sent = tokio::time::timeout(
+            HOLDER_WRITE_BOUND,
+            lptr_cap_terminal::holder::socket::write_msg(&mut holder_write, &request),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            send_error(&sender, ERR_HOLDER_LOST).await;
+            sender.close().await;
+            return;
+        }
+
+        let window = Arc::new(CreditWindow::new(INITIAL_STREAM_CREDIT));
+        window.give(early_credit);
+        let (holder_tx, mut holder_rx) = mpsc::channel(1);
+        let reader = tokio::spawn(read_holder(holder_read, Arc::clone(&window), holder_tx));
+        loop {
+            tokio::select! {
+                item = holder_rx.recv() => {
+                    let Some((message, body)) = item else {
+                        // The holder closed its connection, or it sent a
+                        // body that did not decode.
+                        if !flow.finished {
+                            send_error(&sender, ERR_HOLDER_LOST).await;
+                        }
+                        sender.close().await;
+                        break;
+                    };
+                    flow.observe(&message);
+                    if sender.send(body).await.is_err() {
+                        break;
+                    }
+                    if flow.finished {
+                        sender.close().await;
+                        break;
+                    }
+                }
+                event = receiver.recv() => match event {
+                    Some(StreamEvent::Data(body)) => {
+                        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                        let admitted = matches!(
+                            session_msg::decode(&body),
+                            Ok(message) if is_client_message(&message)
+                        );
+                        if !admitted {
+                            sender.report_violation().await;
+                            break;
+                        }
+                        let written = tokio::time::timeout(
+                            HOLDER_WRITE_BOUND,
+                            write_body(&mut holder_write, &body),
+                        )
+                        .await;
+                        if !matches!(written, Ok(true)) {
+                            send_error(&sender, ERR_HOLDER_LOST).await;
+                            sender.close().await;
+                            break;
+                        }
+                        // The body left this Service. The Controller may
+                        // send that much again.
+                        let _ = sender.grant_credit(taken).await;
+                    }
+                    Some(StreamEvent::Credit(bytes)) => window.give(bytes),
+                    Some(StreamEvent::Closed) | None => break,
+                },
+            }
+        }
+        reader.abort();
+    }
+
+    /// Connect to the session holder for one request.
+    ///
+    /// A request that creates a session starts the holder when none
+    /// answers. Every other request only connects.
+    async fn connect_holder(&self, request: &SessionMsg) -> Result<HolderConnection, HolderError> {
+        let starts = matches!(
+            request,
+            SessionMsg::SessionNew { .. } | SessionMsg::ExecStart { session: None, .. }
+        );
+        if !starts {
+            return connect(&self.data_dir).await;
+        }
+        let Some(exe) = self.holder_exe() else {
+            return Err(HolderError::NotRunning {
+                path: lptr_cap_terminal::holder::socket::socket_path(&self.data_dir),
+            });
+        };
+        let started = connect_or_start(&self.data_dir, &exe).await;
+        if let Err(error) = &started {
+            // The line names the fault of the start. It holds no field of
+            // the request.
+            tracing::warn!("session holder start failed: {error}");
+        }
+        started
+    }
+}
+
+/// Read the holder connection while the stream holds credit.
+///
+/// The reader takes the credit of the largest frame before each read. It
+/// gives back the part that the body does not cost. A stream without
+/// credit therefore stops the reads, and the holder meets the back
+/// pressure of this client alone.
+async fn read_holder(
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    window: Arc<CreditWindow>,
+    bodies: mpsc::Sender<(SessionMsg, Vec<u8>)>,
+) {
+    let frame_charge = data_charge(MAX_BODY_BYTES);
+    loop {
+        let taken = window.take(frame_charge, frame_charge).await;
+        let Ok(body) = lptr_ipc::read_frame(&mut reader).await else {
+            return;
+        };
+        window.give_back(taken.saturating_sub(data_charge(body.len())));
+        let Ok(message) = session_msg::decode(&body) else {
+            return;
+        };
+        if bodies.send((message, body)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Write one body to the holder as one frame.
+async fn write_body(writer: &mut tokio::net::unix::OwnedWriteHalf, body: &[u8]) -> bool {
+    use tokio::io::AsyncWriteExt;
+    lptr_ipc::write_frame(writer, body).await.is_ok() && writer.flush().await.is_ok()
+}
+
+/// Answer a request that no holder serves.
+///
+/// Without a holder, a list shows no session, and every other request
+/// names no session. A holder of another protocol range makes the list
+/// show `needs_restart`, and every other request gets `holder_version`.
+/// Every other fault gives `holder_lost`.
+async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, error: &HolderError) {
+    let state = match error {
+        HolderError::NotRunning { .. } => Some(HolderState::Absent),
+        HolderError::Version { .. } => Some(HolderState::NeedsRestart),
+        _ => None,
+    };
+    let answer = match (request, state) {
+        (SessionMsg::SessionList { .. }, Some(holder)) => SessionMsg::Sessions {
+            holder,
+            list: Vec::new(),
+            more: false,
+        },
+        (_, Some(HolderState::Absent)) => error_msg(ERR_SESSION_NOT_FOUND),
+        (_, Some(HolderState::NeedsRestart)) => error_msg(ERR_HOLDER_VERSION),
+        _ => error_msg(ERR_HOLDER_LOST),
+    };
+    if let Ok(body) = session_msg::encode(&answer) {
+        let _ = sender.send(body).await;
+    }
+    sender.close().await;
+}
+
+/// Send one error message on a stream.
+async fn send_error(sender: &StreamSender, code: &str) {
+    if let Ok(body) = session_msg::encode(&error_msg(code)) {
+        let _ = sender.send(body).await;
+    }
+}
+
+/// Build an error message of one code.
+fn error_msg(code: &str) -> SessionMsg {
+    SessionMsg::Error {
+        code: code.to_string(),
+        id: None,
+    }
+}
+
+/// Report whether a message may come from a Controller after its request.
+fn is_client_message(message: &SessionMsg) -> bool {
+    matches!(
+        message,
+        SessionMsg::Input { .. }
+            | SessionMsg::Resize { .. }
+            | SessionMsg::Scrollback { .. }
+            | SessionMsg::Continue {}
+            | SessionMsg::Detach {}
+            | SessionMsg::ExecStop {}
+    )
+}
+
+/// Report whether a body is the start message of the earlier exec form.
+fn is_exec_start(body: &[u8]) -> bool {
+    matches!(
+        lptr_cap_terminal::wire::decode(body),
+        Ok(lptr_cap_terminal::ExecMsg::Start { .. })
+    )
+}
+
+/// The identity of the peer as the holder reads it.
+///
+/// The display name comes from the trust store of this Service. A name
+/// over the bound of the protocol keeps its first characters.
+fn controller_of(peer: &DeviceId, name: &str) -> ControllerInfo {
+    let mut bounded = String::new();
+    for character in name.chars() {
+        if bounded.len() + character.len_utf8() > MAX_NAME_BYTES {
+            break;
+        }
+        bounded.push(character);
+    }
+    ControllerInfo {
+        id: peer.full(),
+        short_id: peer.short(),
+        name: bounded,
+    }
+}
+
+/// The state of one relayed flow.
+///
+/// The flow ends with the last message of its request. A holder that
+/// closes the connection after that end is no fault. A holder that
+/// closes it before that end is lost.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Flow {
+    /// Whether the request carries an attach flow or a streamed exec.
+    streams: bool,
+    /// Whether the stream part of the flow started.
+    streaming: bool,
+    /// Whether the last message of the flow went out.
+    pub(crate) finished: bool,
+}
+
+impl Flow {
+    /// The flow of one request.
+    pub(crate) fn new(request: &SessionMsg) -> Self {
+        let streams = matches!(
+            request,
+            SessionMsg::SessionAttach { .. }
+                | SessionMsg::SessionNew { attach: true, .. }
+                | SessionMsg::ExecStart { .. }
+                | SessionMsg::ExecResult { .. }
+        );
+        Self {
+            streams,
+            streaming: false,
+            finished: false,
+        }
+    }
+
+    /// Record one message of the Target.
+    pub(crate) fn observe(&mut self, message: &SessionMsg) {
+        match message {
+            SessionMsg::Sessions { more, .. }
+            | SessionMsg::SessionsMore { more, .. }
+            | SessionMsg::SessionInfo { more, .. }
+            | SessionMsg::SessionInfoMore { more, .. } => self.finished = !more,
+            SessionMsg::SessionStopped { .. }
+            | SessionMsg::ExecQueued { .. }
+            | SessionMsg::ExecExit { .. }
+            | SessionMsg::Detached { .. }
+            | SessionMsg::SessionExit { .. } => self.finished = true,
+            SessionMsg::SessionStarted { .. } => {
+                self.streaming = self.streams;
+                self.finished = !self.streams;
+            }
+            SessionMsg::Attached { .. } | SessionMsg::ExecStarted { .. } => self.streaming = true,
+            // An error before the stream part ends the flow. A lost holder
+            // ends it at any time. Another error during an attach, such as
+            // a refused size, keeps the attach.
+            SessionMsg::Error { code, .. } => {
+                self.finished = !self.streaming || code == ERR_HOLDER_LOST;
+            }
+            _ => {}
+        }
     }
 }
 
@@ -85,12 +472,18 @@ impl Provider for TerminalService {
 
 /// The event port over one handed-out stream of a Session.
 struct HandleEvents {
+    /// The events that the Service read before the provider took the
+    /// stream. They reach the provider first.
+    early: VecDeque<ExecEvent>,
     /// The receiving half that the session task handed out.
     receiver: StreamReceiver,
 }
 
 impl ExecEvents for HandleEvents {
     async fn recv(&mut self) -> Option<ExecEvent> {
+        if let Some(event) = self.early.pop_front() {
+            return Some(event);
+        }
         self.receiver.recv().await.map(|event| match event {
             StreamEvent::Data(body) => ExecEvent::Data(body),
             StreamEvent::Credit(bytes) => ExecEvent::Credit(bytes),

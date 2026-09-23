@@ -260,6 +260,11 @@ async fn handle_one_request(
                 handle_grant_add_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_EXEC {
                 handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_TERMINAL_NEW
+                || cmd == CMD_TERMINAL_ATTACH
+                || cmd == CMD_TERMINAL_LIST
+            {
+                handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else {
                 let reply = router::route(daemon, &cmd, &params).await;
                 timed_write_msg(&mut writer, &reply).await?;
@@ -524,9 +529,36 @@ async fn handle_terminal_exec_flow(
         }
     };
 
-    let peer = match router::resolve_controlled_point(daemon, &ep.point) {
+    let (mut handle, peer) = match open_terminal_stream(daemon, &ep.point).await {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(start).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+
+    // The client sends its stop on its own task. No message of it waits
+    // for a turn of the loop below.
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_exec_client(reader, actions_tx));
+    let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
+    client.abort();
+    result
+}
+
+/// Open one terminal stream to a Point and read the answer of its gate.
+///
+/// The call resolves the Point and takes or dials its Session. It opens
+/// one stream with the terminal purpose and reads the answer of the gate
+/// of the Target. The answer is the admitted stream and the Device of the
+/// Point. A failure gives the final reply for the client.
+async fn open_terminal_stream(
+    daemon: &Arc<Daemon>,
+    point: &str,
+) -> Result<(StreamHandle, lptr_identity::DeviceId), ServerMsg> {
+    let peer = match router::resolve_controlled_point(daemon, point) {
         Ok(peer) => peer,
-        Err(error) => return timed_write_msg(writer, &ServerMsg::err(error)).await,
+        Err(error) => return Err(ServerMsg::err(error)),
     };
     // One command of this Point dials a peer at a time. A second
     // command waits at the gate and then opens its own stream on the
@@ -555,11 +587,11 @@ async fn handle_terminal_exec_flow(
             Some(session) => session,
             None => {
                 let error = crate::DialError::AdmissionBusy;
-                return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+                return Err(router::dial_error_to_msg(error));
             }
         },
         Err(error) => {
-            return timed_write_msg(writer, &router::dial_error_to_msg(error)).await;
+            return Err(router::dial_error_to_msg(error));
         }
     };
 
@@ -573,16 +605,16 @@ async fn handle_terminal_exec_flow(
         })
         .is_err()
     {
-        return timed_write_msg(writer, &session_end_msg(&session).await).await;
+        return Err(session_end_msg(&session).await);
     }
     let mut handle = match tokio::time::timeout(EXEC_ACK_BOUND, reply_rx).await {
         Ok(Ok(Ok(handle))) => handle,
         // The Session ended under the command. A peer that refused
         // this Point at the handshake carries its own line.
         Ok(Ok(Err(error))) => {
-            return timed_write_msg(writer, &stream_error_msg(error, &session).await).await;
+            return Err(stream_error_msg(error, &session).await);
         }
-        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
+        _ => return Err(session_end_msg(&session).await),
     };
 
     // The answer of the gate comes first. A refusal ends the command
@@ -600,27 +632,401 @@ async fn handle_terminal_exec_flow(
         }
         // The Session ended before the answer of the gate. A peer that
         // refused this Point at the handshake carries its own line.
-        _ => return timed_write_msg(writer, &session_end_msg(&session).await).await,
+        _ => return Err(session_end_msg(&session).await),
     };
     match answer {
         Ok(StreamMsg::StreamAck { ok: true, .. }) => {}
         Ok(StreamMsg::StreamAck { code, .. }) => {
             let code = code.unwrap_or_else(|| ERR_NO_GRANT.to_string());
-            return timed_write_msg(writer, &ServerMsg::err(exec_refusal(&code))).await;
+            return Err(ServerMsg::err(exec_refusal(&code)));
         }
-        Err(_) => return timed_write_msg(writer, &exec_session_lost()).await,
+        Err(_) => return Err(exec_session_lost()),
     }
-    if handle.send(start).await.is_err() {
+    Ok((handle, peer))
+}
+
+// ---------------------------------------------------------------------------
+// The terminal session flows
+// ---------------------------------------------------------------------------
+
+/// What one terminal session command waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionFlow {
+    /// A list: the sessions and their parts, then one final.
+    List,
+    /// A new session without an attach: the start, then one final.
+    Start,
+    /// An attach: every event goes to the client as one update.
+    Attach,
+}
+
+/// Handle `terminal_new`, `terminal_attach`, and `terminal_list`.
+///
+/// The flow builds one request of the session protocol, opens one
+/// terminal stream to the Point, and sends the request. A list and a
+/// start end with one final. An attach carries every message of the
+/// Target to the client as one update, with the body unchanged. The
+/// inputs of the client go to the Target in the same way.
+async fn handle_terminal_session_flow(
+    daemon: &Arc<Daemon>,
+    cmd: &str,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let Some((point, request, flow)) = session_request(cmd, params) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    // The codec checks the name and every bound of the request. The
+    // command line checks them too, so this check covers another client.
+    let Ok(body) = lptr_cap_terminal::session_msg::encode(&request) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let (mut handle, _peer) = match open_terminal_stream(daemon, &point).await {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(body).await.is_err() {
         return timed_write_msg(writer, &exec_session_lost()).await;
     }
+    match flow {
+        SessionFlow::List => {
+            let reply = collect_list(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Start => {
+            let reply = read_start(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Attach => {
+            let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+            let client = tokio::spawn(read_session_client(reader, actions_tx));
+            let result = relay_attach(&mut handle, &mut actions_rx, writer, &request).await;
+            client.abort();
+            result
+        }
+    }
+}
 
-    // The client sends its stop on its own task. No message of it waits
-    // for a turn of the loop below.
-    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
-    let client = tokio::spawn(read_exec_client(reader, actions_tx));
-    let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
-    client.abort();
-    result
+/// Build the request of one terminal session command.
+fn session_request(
+    cmd: &str,
+    params: &[u8],
+) -> Option<(
+    String,
+    lptr_cap_terminal::session_msg::SessionMsg,
+    SessionFlow,
+)> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match cmd {
+        CMD_TERMINAL_NEW => {
+            let p: TerminalNewParams = decode_body(params).ok()?;
+            let flow = if p.attach {
+                SessionFlow::Attach
+            } else {
+                SessionFlow::Start
+            };
+            let request = SessionMsg::SessionNew {
+                name: p.name,
+                cwd: p.cwd,
+                shell: p.shell,
+                cols: p.cols,
+                rows: p.rows,
+                attach: p.attach,
+                controller: None,
+            };
+            Some((p.point, request, flow))
+        }
+        CMD_TERMINAL_ATTACH => {
+            let p: TerminalAttachParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionAttach {
+                session: p.session,
+                cols: p.cols,
+                rows: p.rows,
+                control: p.control,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Attach))
+        }
+        CMD_TERMINAL_LIST => {
+            let p: PointParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionList { controller: None };
+            Some((p.point, request, SessionFlow::List))
+        }
+        _ => None,
+    }
+}
+
+/// Read one message of the Target on a terminal stream.
+///
+/// The call gives the credit of the message back at once, because the
+/// flow keeps no queue. A body that does not decode breaks the protocol:
+/// the Session closes. The answer is nothing when the stream ends.
+async fn next_session_msg(
+    handle: &mut StreamHandle,
+) -> Option<Result<(lptr_cap_terminal::session_msg::SessionMsg, Vec<u8>), ()>> {
+    loop {
+        match handle.recv().await {
+            Some(StreamEvent::Data(body)) => {
+                let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+                let message = lptr_cap_terminal::session_msg::decode(&body);
+                let _ = handle.grant_credit(taken).await;
+                return Some(match message {
+                    Ok(message) => Ok((message, body)),
+                    Err(_) => {
+                        handle.report_violation().await;
+                        Err(())
+                    }
+                });
+            }
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => return None,
+        }
+    }
+}
+
+/// Collect a list answer and its parts into one final.
+async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::{HolderState, SessionMsg};
+    let mut holder = None;
+    let mut sessions = Vec::new();
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (list, more) = match (message, holder) {
+            (
+                SessionMsg::Sessions {
+                    holder: state,
+                    list,
+                    more,
+                },
+                None,
+            ) => {
+                holder = Some(state);
+                (list, more)
+            }
+            (SessionMsg::SessionsMore { list, more }, Some(_)) => (list, more),
+            (SessionMsg::Error { code, .. }, None) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            // Every other message breaks the order of a list answer.
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        sessions.extend(list.into_iter().map(session_entry));
+        if !more {
+            break;
+        }
+    }
+    let holder = match holder {
+        Some(HolderState::Running) => "running",
+        Some(HolderState::Absent) => "absent",
+        Some(HolderState::NeedsRestart) => "needs_restart",
+        None => return exec_session_lost(),
+    };
+    let result = TerminalListResult {
+        holder: holder.to_string(),
+        sessions,
+    };
+    match encode_body(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
+    }
+}
+
+/// Map one session of a list answer to the entry of the IPC reply.
+fn session_entry(summary: lptr_cap_terminal::session_msg::SessionSummary) -> TerminalSessionEntry {
+    TerminalSessionEntry {
+        id: summary.id,
+        name: summary.name,
+        shell: summary.shell,
+        start_dir: summary.start_dir,
+        created: summary.created,
+        creator_short_id: summary.creator.short_id,
+        creator_name: summary.creator.name,
+        shell_pid: summary.shell_pid,
+        attached: summary.attached,
+        state: summary.state,
+    }
+}
+
+/// Read the answer of a start without an attach.
+async fn read_start(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match next_session_msg(handle).await {
+        Some(Ok((
+            SessionMsg::SessionStarted {
+                session,
+                name,
+                pane,
+            },
+            _,
+        ))) => {
+            match encode_body(&TerminalNewResult {
+                session,
+                name,
+                pane,
+            }) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
+    }
+}
+
+/// What the client of an attach asks for.
+enum AttachClient {
+    /// Send this body of the session protocol to the Target.
+    Forward(Vec<u8>),
+    /// The client is gone.
+    Gone,
+}
+
+/// Read the inputs of one attach client.
+///
+/// Each input carries one body of the session protocol that a Controller
+/// may send during an attach. A stop input of the exec form asks for a
+/// detach. Every other input, and the end of the connection, end the
+/// client.
+async fn read_session_client(
+    mut reader: tokio::net::unix::OwnedReadHalf,
+    actions: tokio::sync::mpsc::Sender<AttachClient>,
+) {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    loop {
+        let message: Result<ClientMsg, CodecError> = read_msg(&mut reader).await;
+        let action = match message {
+            Ok(ClientMsg::Input { body }) => match lptr_cap_terminal::session_msg::decode(&body) {
+                Ok(
+                    SessionMsg::Input { .. }
+                    | SessionMsg::Resize { .. }
+                    | SessionMsg::Scrollback { .. }
+                    | SessionMsg::Continue {}
+                    | SessionMsg::Detach {},
+                ) => AttachClient::Forward(body),
+                _ => match decode_body::<StopInput>(&body) {
+                    Ok(input) if input.stop => {
+                        match lptr_cap_terminal::session_msg::encode(&SessionMsg::Detach {}) {
+                            Ok(detach) => AttachClient::Forward(detach),
+                            Err(_) => AttachClient::Gone,
+                        }
+                    }
+                    _ => AttachClient::Gone,
+                },
+            },
+            Ok(ClientMsg::Request { .. }) | Err(_) => AttachClient::Gone,
+        };
+        let gone = matches!(action, AttachClient::Gone);
+        if actions.send(action).await.is_err() || gone {
+            return;
+        }
+    }
+}
+
+/// Carry the messages of one attach between the Target and the client.
+///
+/// Each message of the Target reaches the client as one update, with the
+/// body unchanged. The credit of a message returns after the update
+/// reaches the client. A client that reads slowly therefore holds the
+/// Target.
+/// An error before the attach, and a lost holder, end the flow with that
+/// error. A detach and the end of the session end it with a success.
+async fn relay_attach(
+    handle: &mut StreamHandle,
+    actions: &mut tokio::sync::mpsc::Receiver<AttachClient>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    request: &lptr_cap_terminal::session_msg::SessionMsg,
+) -> Result<(), CodecError> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut flow = crate::process::terminal::Flow::new(request);
+    loop {
+        let event = tokio::select! {
+            event = handle.recv() => event,
+            action = actions.recv() => {
+                match action {
+                    Some(AttachClient::Forward(body)) => {
+                        if handle.send(body).await.is_err() {
+                            return timed_write_msg(writer, &exec_session_lost()).await;
+                        }
+                        continue;
+                    }
+                    // The client is gone. The stream closes, and the
+                    // Target ends the attach of this client.
+                    Some(AttachClient::Gone) | None => {
+                        handle.close().await;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let body = match event {
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let message = match lptr_cap_terminal::session_msg::decode(&body) {
+            Ok(message) => message,
+            Err(_) => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        flow.observe(&message);
+        if flow.finished
+            && let SessionMsg::Error { code, .. } = &message
+        {
+            handle.close().await;
+            return timed_write_msg(writer, &ServerMsg::err(terminal_error(code))).await;
+        }
+        // The write carries no deadline. A client that reads slowly holds
+        // this update, and the credit below waits with it.
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        let _ = handle.grant_credit(taken).await;
+        if flow.finished {
+            handle.close().await;
+            return timed_write_msg(writer, &ServerMsg::ok_empty()).await;
+        }
+    }
+}
+
+/// Map an error code of the session protocol to the error of the client.
+///
+/// The code crosses unchanged. A code that this build does not name gets
+/// the internal error with the word of an honest peer.
+fn terminal_error(code: &str) -> IpcError {
+    use lptr_cap_terminal::session_msg as msg;
+    let key = match code {
+        msg::ERR_SESSION_NOT_FOUND => "error-session-not-found",
+        msg::ERR_NAME_IN_USE => "error-name-in-use",
+        msg::ERR_CWD_MISSING => "error-cwd-missing",
+        msg::ERR_CWD_UNREADABLE => "error-cwd-unreadable",
+        msg::ERR_SHELL_INVALID => "error-shell-invalid",
+        msg::ERR_PTY_UNAVAILABLE => "error-pty-unavailable",
+        msg::ERR_RESOURCE_EXHAUSTED => "error-resource-exhausted",
+        msg::ERR_SIZE_TOO_LARGE => "error-size-too-large",
+        msg::ERR_HOLDER_VERSION => "error-holder-version",
+        msg::ERR_HOLDER_LOST => "error-holder-lost",
+        msg::ERR_CONTROL_CLIENT => "error-control-client",
+        other => return exec_error(other),
+    };
+    IpcError::simple(code, key)
 }
 
 /// Answer one command that did not take the dial gate.
