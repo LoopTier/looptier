@@ -273,6 +273,23 @@ error-service-stopped-mid-stream = 命令執行期間服務已停止
 msg-exec-ended-by-signal = 命令因訊號 { $number }（{ $name }）而結束
 msg-exec-stopped = 命令已停止
 
+# -- Terminal sessions --
+header-shell = SHELL
+header-directory = DIRECTORY
+header-created = CREATED
+header-attached = ATTACHED
+msg-terminal-list-empty = no terminal session runs on the target point
+msg-terminal-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
+error-session-not-found = no terminal session of that name or ID runs on the target point
+error-name-in-use = a terminal session of that name already runs on the target point
+error-shell-invalid = the shell does not exist on the target point, or it cannot run
+error-pty-unavailable = the target point could not open a terminal device
+error-resource-exhausted = the target point has no free process or file descriptor for the session
+error-size-too-large = the terminal size is outside the limits: 1 to 10000 columns and rows, and at most 16 MiB of cells
+error-holder-version = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
+error-holder-lost = the session holder of the target point ended, and its terminal sessions are gone
+error-control-client = a control client sends no keys
+
 # -- The process table --
 header-id = ID
 header-controller = 控制方

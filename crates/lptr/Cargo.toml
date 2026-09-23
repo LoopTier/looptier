@@ -26,7 +26,10 @@ close-test-hooks = [
 # The feature names the trust crate itself. The test feature of the
 # daemon crate also adds the test hooks of the daemon and the secure
 # crate. The tests of this crate call none of those hooks.
-test-util = ["lptr-trust/test-util"]
+#
+# The feature also adds the list padding of the session holder. A test
+# then reaches a list answer larger than one frame body.
+test-util = ["lptr-trust/test-util", "lptr-cap-terminal/test-util"]
 
 [lints]
 workspace = true

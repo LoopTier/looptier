@@ -1,0 +1,291 @@
+//! Command-line tests of the session holder across the end of a Service
+//! and the end of the holder itself.
+//!
+//! A guard ends the holder of each case. The Service processes of these
+//! cases run without local discovery, so they advertise nothing on the
+//! local network.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::ServiceProcess;
+use common::holders::{HolderGuard, alive, holder_pids, send_signal, wait_until};
+use common::seeded::{Markers, write_trust};
+use common::services::{Fixture, Service};
+use common::write_identity;
+use lptr::client::{open_connection, read_server_msg, send_request};
+use lptr::i18n::Catalog;
+use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, SessionMsg, decode};
+use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
+
+/// The bound of every wait of these cases.
+const WAIT_BOUND: Duration = Duration::from_secs(20);
+
+/// Read the English catalog.
+fn english() -> Catalog {
+    Catalog::load(&["en".parse().expect("a valid language tag")])
+}
+
+/// Write a shell script that counts once in each fifth of a second.
+///
+/// The script writes the count into `counter`. The holder runs it as the
+/// shell of a pane.
+fn counting_shell(dir: &Path, counter: &Path) -> PathBuf {
+    let path = dir.join("count-shell");
+    let script = format!(
+        "#!/bin/sh\nn=0\nwhile :; do n=$((n+1)); echo $n > \"{}\"; sleep 0.2; done\n",
+        counter.display()
+    );
+    std::fs::write(&path, script).expect("the script must be written");
+    let mut mode = std::fs::metadata(&path)
+        .expect("the script must exist")
+        .permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut mode, 0o700);
+    std::fs::set_permissions(&path, mode).expect("the script must run");
+    path
+}
+
+/// Read the count that a counting shell wrote last.
+fn count(counter: &Path) -> u64 {
+    std::fs::read_to_string(counter)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// Wait until the count passes a value.
+fn count_passes(counter: &Path, value: u64) -> bool {
+    wait_until(WAIT_BOUND, || count(counter) > value)
+}
+
+/// A holder that dies gives `holder_lost`, and the next start makes a
+/// new holder.
+///
+/// A client attaches to a session over the whole path. The path holds the
+/// CLI socket of the Controller, the Session, the Target relay, and the
+/// holder. The
+/// holder then dies by SIGKILL. The client gets the error `holder_lost`
+/// as the final reply. A list then shows no session. The next
+/// `terminal new -d` starts a new holder with another process ID.
+///
+/// Falsification: in `relay` of `process/terminal.rs`, drop the
+/// `holder_lost` error at the end of the holder connection. The client then gets the lost Session, and
+/// the code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holder_death_is_reported() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d", "--name", "keep"])
+        .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let first_holder = holder_pids(fixture.target.dir());
+    assert_eq!(first_holder.len(), 1, "one holder runs");
+
+    let (mut reader, mut writer) = open_connection(fixture.controllers[0].dir())
+        .await
+        .expect("the Controller must answer");
+    let params = encode_body(&TerminalAttachParams {
+        point: prefix.clone(),
+        session: "keep".to_string(),
+        cols: None,
+        rows: None,
+        control: false,
+    })
+    .expect("the params must encode");
+    send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+        .await
+        .expect("the request must go out");
+    match read_server_msg(&mut reader)
+        .await
+        .expect("an answer must come")
+    {
+        ServerMsg::Update { body } => match decode(&body) {
+            Ok(SessionMsg::Attached { name, .. }) => assert_eq!(name, "keep"),
+            other => panic!("the attach must pass, got {other:?}"),
+        },
+        other => panic!("the attach must pass, got {other:?}"),
+    }
+
+    send_signal(first_holder[0], libc::SIGKILL);
+    match read_server_msg(&mut reader)
+        .await
+        .expect("an answer must come")
+    {
+        ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        } => {
+            assert_eq!(error.code, ERR_HOLDER_LOST);
+            assert_eq!(error.key, "error-holder-lost");
+        }
+        other => panic!("the client must get holder_lost, got {other:?}"),
+    }
+    assert!(
+        wait_until(WAIT_BOUND, || !alive(first_holder[0])),
+        "the holder is gone"
+    );
+
+    let list = fixture
+        .controller_run(0, &["terminal", "list", &prefix])
+        .await;
+    assert_eq!(list.code, 0, "the list must pass: {}", list.stderr);
+    assert_eq!(
+        list.stdout_text().trim(),
+        english().get("msg-terminal-list-empty"),
+        "no session remains"
+    );
+
+    let restarted = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d"])
+        .await;
+    assert_eq!(
+        restarted.code, 0,
+        "a new start must pass: {}",
+        restarted.stderr
+    );
+    let second_holder = holder_pids(fixture.target.dir());
+    assert_eq!(second_holder.len(), 1, "one new holder runs");
+    assert_ne!(second_holder, first_holder, "the holder is new");
+}
+
+/// A terminal session survives a stop and a start of the Service.
+///
+/// The Target runs as its own `lptr service run` process. A session runs
+/// a shell that counts. SIGINT stops the Service. The holder keeps its
+/// process ID and the shell keeps counting. After the new start of the
+/// Service, a list shows the session again within 5 seconds, with the
+/// same shell.
+///
+/// Falsification: set `kill_on_drop(true)` on the holder start in
+/// `client::start`. The stop of the Service then drops the child handle
+/// and kills the holder with its shell, and the count assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_survives_service_restart() {
+    let mut controller = Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    write_identity(target_dir.path());
+    write_trust(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+        )],
+    );
+    let mut target = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target.port);
+    let (target_id, _) = common::seeded::identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let counter = work.path().join("count");
+    let shell = counting_shell(work.path(), &counter);
+    let shell_text = shell.display().to_string();
+    let started = run(
+        &controller,
+        &[
+            "terminal",
+            "new",
+            &prefix,
+            "-d",
+            "--name",
+            "count",
+            "--shell",
+            &shell_text,
+        ],
+    )
+    .await;
+    assert_eq!(
+        started.status.code(),
+        Some(0),
+        "the start must pass: {}",
+        text(&started.stderr)
+    );
+    assert!(count_passes(&counter, 0), "the shell counts");
+    let holder = holder_pids(target_dir.path());
+    assert_eq!(holder.len(), 1, "one holder runs");
+
+    // The stop of the Service: SIGINT, as Ctrl-C sends it.
+    send_signal(target.pid(), libc::SIGINT);
+    assert!(
+        target.wait(WAIT_BOUND).is_some(),
+        "the Service must stop on SIGINT"
+    );
+    let at_stop = count(&counter);
+    assert!(count_passes(&counter, at_stop + 2), "the shell counts on");
+    assert_eq!(holder_pids(target_dir.path()), holder, "the holder runs on");
+
+    let target_again = ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
+    let back = Instant::now();
+    let mut shown = false;
+    while back.elapsed() < Duration::from_secs(5) {
+        let listed = run(&controller, &["terminal", "list", &prefix, "--json"]).await;
+        if listed.status.code() == Some(0) {
+            let list: serde_json::Value =
+                serde_json::from_slice(&listed.stdout).expect("the list must be JSON");
+            let names: Vec<&str> = list["sessions"]
+                .as_array()
+                .map(|sessions| {
+                    sessions
+                        .iter()
+                        .filter_map(|session| session["name"].as_str())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if names == ["count"] {
+                assert_eq!(list["sessions"][0]["shell"], shell_text.as_str());
+                shown = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(shown, "the list shows the session within 5 seconds");
+    assert_eq!(
+        holder_pids(target_dir.path()),
+        holder,
+        "the holder PID stays"
+    );
+    let now = count(&counter);
+    assert!(count_passes(&counter, now), "the shell still counts");
+    drop(target_again);
+}
+
+/// Run one `lptr` command against the data directory of a service.
+async fn run(service: &Service, arguments: &[&str]) -> std::process::Output {
+    let mut command = Fixture::command(service.dir(), "C");
+    command.args(arguments);
+    let child = command.spawn().expect("the lptr binary must start");
+    tokio::time::timeout(
+        common::services::CLI_BOUND,
+        tokio::task::spawn_blocking(move || child.wait_with_output()),
+    )
+    .await
+    .expect("the command must end inside the bound")
+    .expect("the reader task must not panic")
+    .expect("the output must arrive")
+}
+
+/// The text of one output stream.
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}

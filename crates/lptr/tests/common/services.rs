@@ -186,6 +186,48 @@ impl Service {
             .expect("the record must be written");
     }
 
+    /// Write the record and the loopback address of a peer process.
+    ///
+    /// The peer runs as its own `lptr service run` process. Its identity
+    /// file names its Device, and `port` is its listener. This service
+    /// controls the peer.
+    pub fn seed_peer_process(&self, peer_dir: &Path, name: &str, port: u16) {
+        let (_, key) = super::seeded::identity_id(peer_dir);
+        let spki = data_encoding::BASE64
+            .decode(key.as_bytes())
+            .expect("the public key must be base64");
+        let device_id = DeviceId::from_spki(&spki);
+        let record = PeerRecord {
+            device_id: device_id.clone(),
+            public_key_spki: SpkiDer::from(spki),
+            display_name: name.to_string(),
+            linked_at: 1000,
+            last_seen: 1000,
+            control_grant: None,
+            control_link: Some(ControlLink { since: 1000 }),
+        };
+        let mut store = self
+            .daemon
+            .trust_store()
+            .lock()
+            .expect("the trust store lock must hold");
+        if store.get(&device_id).is_none() {
+            store.insert(record).expect("the record must be written");
+        }
+        drop(store);
+        self.daemon
+            .discovery_cache()
+            .lock()
+            .expect("the discovery cache lock must hold")
+            .insert(DiscoveredPoint {
+                device_id,
+                addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                port,
+                target_capable: true,
+                seen_at: Instant::now(),
+            });
+    }
+
     /// Write the loopback address of a peer into the discovery cache.
     pub fn seed_discovery(&self, peer: &Service) {
         self.daemon
@@ -232,6 +274,12 @@ impl Fixture {
     /// its own display name.
     pub async fn start(controllers: usize) -> Self {
         let mut target = Service::start();
+        // The Target runs inside the test process. Its session holder
+        // runs from the `lptr` binary of this build.
+        target
+            .daemon()
+            .terminal()
+            .set_holder_exe(assert_cmd::cargo::cargo_bin("lptr"));
         target.listen().await;
         target.serve_ipc();
         let mut points = Vec::with_capacity(controllers);

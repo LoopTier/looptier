@@ -185,6 +185,39 @@ enum TerminalAction {
         #[arg(last = true, allow_hyphen_values = true, num_args = 0..)]
         words: Vec<String>,
     },
+    /// Create a terminal session on a Point.
+    ///
+    /// Example: `lptr terminal new <point> -d --name build`.
+    New {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name: 1 to 64 characters, no `:`, no `.`, no
+        /// control character, and no leading `-`.
+        #[arg(long, value_parser = commands::terminal::parse_session_name)]
+        name: Option<String>,
+        /// The start directory on the Point.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// The shell on the Point.
+        #[arg(long)]
+        shell: Option<String>,
+        /// Create the session and return at once.
+        ///
+        /// The flag is required until the attach client of this
+        /// command exists.
+        #[arg(short = 'd', long = "detached", required = true)]
+        detached: bool,
+    },
+    /// List the terminal sessions of a Point.
+    ///
+    /// Example: `lptr terminal list <point> --json`.
+    List {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -443,6 +476,53 @@ fn main() {
                 }
                 let code = cmd_terminal_exec(&cat, &data_dir, point, cwd, words);
                 process::exit(code);
+            }
+            TerminalAction::New {
+                point,
+                name,
+                cwd,
+                shell,
+                detached: _,
+            } => {
+                let params = encode_body(&TerminalNewParams {
+                    point,
+                    name,
+                    cwd,
+                    shell,
+                    cols: commands::terminal::DEFAULT_COLS,
+                    rows: commands::terminal::DEFAULT_ROWS,
+                    attach: false,
+                })
+                .ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_NEW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalNewResult = decode_body(body)?;
+                        commands::terminal::print_started(&result);
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::List { point, json } => {
+                let params = encode_body(&PointParams { point }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_LIST,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalListResult = decode_body(body)?;
+                        if json {
+                            commands::terminal::print_session_list_json(&result);
+                        } else {
+                            commands::terminal::print_session_list(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
             }
         },
         Command::Process { action } => match action {
