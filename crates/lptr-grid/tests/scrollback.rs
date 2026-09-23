@@ -1,0 +1,123 @@
+//! The scrollback: the line cap with the ten percent trim, the byte budget,
+//! and the fetch of colored lines.
+
+use lptr_grid::testing::strip_escapes;
+use lptr_grid::{DEFAULT_SCROLLBACK_LINES, MAX_SCROLLBACK_LINES, MEMORY_BUDGET_BYTES, PaneGrid};
+
+/// The length of a history with the line cap `cap` after `pushed` lines.
+/// At the cap, the oldest tenth goes before the next line comes in.
+fn expected_len(pushed: usize, cap: usize) -> usize {
+    let mut len = 0;
+    for _ in 0..pushed {
+        if len >= cap {
+            len -= (cap / 10).max(1);
+        }
+        len += 1;
+    }
+    len
+}
+
+/// Prints `count` numbered lines into a pane of 24 rows.
+fn numbered(cap: usize, count: usize) -> PaneGrid {
+    let mut grid = PaneGrid::new(80, 24, cap);
+    for n in 0..count {
+        grid.feed(format!("line {n}\r\n").as_bytes());
+    }
+    grid
+}
+
+fn texts(lines: &[Vec<u8>]) -> Vec<String> {
+    lines.iter().map(|l| strip_escapes(l)).collect()
+}
+
+#[test]
+fn cap_and_trim() {
+    let grid = numbered(DEFAULT_SCROLLBACK_LINES, 12_000);
+    // The screen keeps the newest 23 lines and the empty cursor row.
+    let pushed = 12_000 - 23;
+    let len = grid.history_len();
+    assert_eq!(len, expected_len(pushed, 5000));
+    assert_eq!(len, 4977, "the history holds 90 to 100 percent of the cap");
+    let oldest = pushed - len;
+    assert_eq!(texts(&grid.scrollback(0, 1)), [format!("line {oldest}")]);
+    assert_eq!(texts(&grid.scrollback(len - 1, 1)), ["line 11976"]);
+    assert_eq!(grid.state().text(0), "line 11977");
+
+    // A fetch returns the lines in order, oldest first.
+    let first: Vec<String> = (oldest..oldest + 100)
+        .map(|n| format!("line {n}"))
+        .collect();
+    assert_eq!(texts(&grid.scrollback(0, 100)), first);
+    // A range past the history is cut to it.
+    assert_eq!(grid.scrollback(len - 10, 100).len(), 10);
+    assert!(grid.scrollback(len + 5, 10).is_empty());
+    assert_eq!(grid.scrollback(0, usize::MAX).len(), len);
+}
+
+#[test]
+fn the_cap_follows_the_setting() {
+    assert_eq!(
+        numbered(0, 200).history_len(),
+        0,
+        "a cap of 0 keeps no lines"
+    );
+    let pushed = 12_000 - 23;
+    let grid = numbered(MAX_SCROLLBACK_LINES, 12_000);
+    assert_eq!(grid.history_len(), expected_len(pushed, 10_000));
+    assert_eq!(grid.history_len(), 9977);
+    let grid = numbered(20_000, 12_000);
+    assert_eq!(
+        grid.history_len(),
+        9977,
+        "a larger cap counts as the maximum"
+    );
+}
+
+#[test]
+fn fetched_lines_keep_their_colors() {
+    let mut grid = PaneGrid::new(20, 2, 100);
+    grid.feed(b"\x1b[31mred\x1b[0m plain\r\n\x1b[1;38;5;208mbold\r\n\r\n");
+    let lines = grid.scrollback(0, 2);
+    assert_eq!(lines[0], b"\x1b[0;31mred\x1b[0m plain");
+    assert_eq!(lines[1], b"\x1b[0;1;38;5;208mbold\x1b[0m");
+}
+
+#[test]
+fn a_wide_character_appears_once_in_a_fetched_line() {
+    let mut grid = PaneGrid::new(20, 2, 100);
+    grid.feed("中文 e\u{301}\r\n\r\n".as_bytes());
+    assert_eq!(texts(&grid.scrollback(0, 1)), ["中文 e\u{301}"]);
+}
+
+#[test]
+fn byte_budget() {
+    // A 200-column pane full of RGB text: every cell is an extended cell.
+    let mut grid = PaneGrid::new(200, 50, MAX_SCROLLBACK_LINES);
+    let text: String = (0..200)
+        .map(|i| char::from(b'a' + (i % 26) as u8))
+        .collect();
+    for n in 0..12_000_u32 {
+        let (r, g, b) = (n % 256, n / 256 % 256, 7);
+        grid.feed(format!("\x1b[38;2;{r};{g};{b};48;2;{b};{g};{r}m{text}\r\n").as_bytes());
+    }
+    let memory = grid.memory_bytes();
+    assert!(
+        memory < MEMORY_BUDGET_BYTES,
+        "the pane takes {memory} bytes"
+    );
+    let len = grid.history_len();
+    assert!(len < 5000, "the budget binds first: {len} lines");
+    assert!(len > 2000, "the budget keeps most of the lines: {len}");
+    assert_eq!(
+        texts(&grid.scrollback(len - 1, 1)),
+        std::slice::from_ref(&text)
+    );
+
+    // Plain text of the same pane stays at the line cap.
+    let mut grid = PaneGrid::new(200, 50, DEFAULT_SCROLLBACK_LINES);
+    for _ in 0..6_000 {
+        grid.feed(format!("{text}\r\n").as_bytes());
+    }
+    assert!(grid.history_len() > 4500);
+    assert!(grid.memory_bytes() < MEMORY_BUDGET_BYTES);
+}
