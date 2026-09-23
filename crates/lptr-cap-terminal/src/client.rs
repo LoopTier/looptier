@@ -1,0 +1,210 @@
+//! The client end of the session holder socket.
+//!
+//! The Service connects to the holder of its data directory. When no
+//! holder answers, the Service starts one and connects again. The holder
+//! lock decides a race of two starts, so every caller reaches the one
+//! holder. The start calls no service manager: it forks, calls `setsid`,
+//! and runs the binary again as `holder`.
+
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::net::UnixStream;
+use tokio::time::Instant;
+
+use crate::holder::HolderError;
+use crate::holder::socket::{self, Agreed, HOLDER_PROTOCOL};
+use crate::session_msg::SessionMsg;
+use crate::spawn::{DescriptorSweep, service_uid};
+
+/// The bound of the wait for a started holder.
+///
+/// A holder binds its socket within milliseconds of its start. The bound
+/// covers a loaded host, and a caller never waits longer for a holder.
+pub const START_BOUND: Duration = Duration::from_secs(5);
+
+/// The pause between two connect attempts after a start.
+const RETRY_STEP: Duration = Duration::from_millis(20);
+
+/// One open connection to the session holder.
+///
+/// The user check and the `hello` exchange passed. The next message of
+/// this end is one request of the session protocol.
+#[derive(Debug)]
+pub struct HolderConnection {
+    /// The connection.
+    stream: UnixStream,
+    /// What the `hello` exchange agreed.
+    agreed: Agreed,
+    /// The process ID of the holder, as the kernel reports it.
+    holder_pid: Option<i32>,
+}
+
+impl HolderConnection {
+    /// The holder protocol version of this connection.
+    pub fn version(&self) -> u32 {
+        self.agreed.version
+    }
+
+    /// The build text of the holder.
+    pub fn holder_build(&self) -> &str {
+        &self.agreed.peer_build
+    }
+
+    /// The process ID of the holder, when the kernel reports one.
+    pub fn holder_pid(&self) -> Option<i32> {
+        self.holder_pid
+    }
+
+    /// Send one message to the holder.
+    pub async fn send(&mut self, msg: &SessionMsg) -> Result<(), HolderError> {
+        socket::write_msg(&mut self.stream, msg).await
+    }
+
+    /// Receive one message from the holder.
+    pub async fn recv(&mut self) -> Result<SessionMsg, HolderError> {
+        socket::read_msg(&mut self.stream).await
+    }
+
+    /// Take the connection, for a relay that copies frames itself.
+    pub fn into_stream(self) -> UnixStream {
+        self.stream
+    }
+}
+
+/// Connect to the running holder of a data directory.
+///
+/// The call starts no holder. A missing socket and a socket without a
+/// listener both give [`HolderError::NotRunning`]. The call checks that
+/// the holder runs as the user of this process, then runs the `hello`
+/// exchange.
+pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
+    let path = socket::socket_path(data_dir);
+    let stream = match UnixStream::connect(&path).await {
+        Ok(stream) => stream,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(HolderError::NotRunning { path });
+        }
+        Err(source) => {
+            return Err(HolderError::Io {
+                context: format!("connect to {}", path.display()),
+                source,
+            });
+        }
+    };
+    socket::check_peer(&stream, service_uid())?;
+    let holder_pid = stream
+        .peer_cred()
+        .ok()
+        .and_then(|credentials| credentials.pid());
+    let mut stream = stream;
+    let agreed = socket::exchange_hello(&mut stream, HOLDER_PROTOCOL).await?;
+    Ok(HolderConnection {
+        stream,
+        agreed,
+        holder_pid,
+    })
+}
+
+/// Connect to the holder of a data directory, and start one when none
+/// answers.
+///
+/// `exe` is the `lptr` binary; the Service passes its own path. The call
+/// connects first. When no holder answers, it starts `exe --data-dir
+/// <data-dir> holder`. It then connects again every 20 milliseconds until
+/// [`START_BOUND`] passes. Two callers can start two holders at once. The
+/// holder lock lets one of them run, and the other exits at once.
+pub async fn connect_or_start(
+    data_dir: &Path,
+    exe: &Path,
+) -> Result<HolderConnection, HolderError> {
+    match connect(data_dir).await {
+        Err(HolderError::NotRunning { .. }) => {}
+        other => return other,
+    }
+    start(data_dir, exe)?;
+    let deadline = Instant::now() + START_BOUND;
+    loop {
+        match connect(data_dir).await {
+            Err(HolderError::NotRunning { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(RETRY_STEP).await;
+            }
+            Err(HolderError::NotRunning { .. }) => {
+                return Err(HolderError::StartTimeout {
+                    waited: START_BOUND,
+                });
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Start one holder process for a data directory.
+///
+/// The child calls `setsid`, so it leads a new session and a new process
+/// group. A signal to the Service, its process group, or its terminal
+/// therefore never reaches the holder. The standard input and the two
+/// outputs are the null device, and the working directory is `/`. The
+/// child keeps the environment of the Service. It keeps no descriptor of
+/// the Service above the standard three.
+///
+/// The start uses the `Command` of the runtime with a hook before the
+/// exec, not a bare fork. A bare fork in a process with many threads can
+/// copy a lock that another thread holds. The child can then stall.
+/// The standard library builds the program, the arguments, and the
+/// environment before the fork. The child then runs only calls that are
+/// safe after a fork: `dup2`, `chdir`, the hook, and the exec.
+///
+/// One fork is enough. The runtime reaps the holder when it ends, so no
+/// zombie stays while the Service runs. A double fork would give the same
+/// session with one more process. The command sets no process group:
+/// `setsid` fails in a process that already leads a group.
+fn start(data_dir: &Path, exe: &Path) -> Result<(), HolderError> {
+    // The child runs in `/`, so a relative path would name another
+    // directory there.
+    let data_dir = std::path::absolute(data_dir).map_err(|source| HolderError::Io {
+        context: format!("resolve the data directory {}", data_dir.display()),
+        source,
+    })?;
+    let sweep = DescriptorSweep::plan().map_err(HolderError::Descriptors)?;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("holder")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .current_dir("/");
+    // SAFETY: the hook runs in the child, between the fork and the exec.
+    // It calls `setsid`, which POSIX names async-signal-safe, and then the
+    // descriptor sweep, whose own contract allows this place. The hook
+    // allocates nothing, takes no lock, and reads one plain value of the
+    // parent.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            sweep.run()
+        });
+    }
+    let mut child = command.spawn().map_err(|source| HolderError::Io {
+        context: format!("start the session holder {}", exe.display()),
+        source,
+    })?;
+    // The task reaps the holder when it ends. A holder that lost the lock
+    // ends at once. The winner runs on, and the task waits for it. The
+    // task ends with the runtime, and the holder then runs on alone.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+    Ok(())
+}

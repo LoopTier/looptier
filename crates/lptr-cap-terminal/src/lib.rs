@@ -9,8 +9,13 @@
 //! the messages, and one for the registry that holds the entry of every
 //! process. Every body is one CBOR message in one DATA frame.
 //!
-//! [`session_msg`] holds the messages of the session protocol.
+//! The crate also holds the session holder: the process that keeps the
+//! terminal sessions of a Point alive. [`session_msg`] holds the messages
+//! of the session protocol, [`holder`] runs the holder, and [`client`]
+//! connects the Service to it.
 
+pub mod client;
+pub mod holder;
 pub mod port;
 pub mod provider;
 pub mod session_msg;

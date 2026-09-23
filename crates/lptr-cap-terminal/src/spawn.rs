@@ -765,6 +765,50 @@ fn sweep_plan(bound: i32, range_works: bool) -> Result<Option<i32>, SpawnError> 
     Ok(Some(bound))
 }
 
+/// The descriptor work of one child between its fork and its exec.
+///
+/// The parent plans the work before the fork, so the child reads no
+/// bound of its own. The child then marks every descriptor above the
+/// standard three close-on-exec. No child keeps the lock file, the local
+/// socket, or a live connection of its parent.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DescriptorSweep {
+    /// The bound of the sweep when the range operation fails.
+    bound: i32,
+}
+
+impl DescriptorSweep {
+    /// Plan the work of one child. The parent calls this before the fork.
+    ///
+    /// A kernel with the range operation needs no sweep. The child still
+    /// carries a bound for the case where that one call fails. The
+    /// practical limit covers every sweep that a child can run.
+    pub(crate) fn plan() -> Result<Self, SpawnError> {
+        let bound = descriptor_sweep_bound();
+        let bound = sweep_plan(bound, range_cloexec_works())?.unwrap_or(bound.min(MAX_SWEEP_BOUND));
+        Ok(Self { bound })
+    }
+
+    /// Mark every descriptor above the standard three close-on-exec.
+    ///
+    /// # Safety
+    ///
+    /// The caller runs this in the child, between the fork and the exec.
+    /// The call runs one range operation of the kernel, or `fcntl` in a
+    /// loop. POSIX names `fcntl` async-signal-safe, and the range
+    /// operation is one system call. The call allocates nothing and takes
+    /// no lock.
+    pub(crate) unsafe fn run(self) -> io::Result<()> {
+        // SAFETY: the caller runs this between the fork and the exec, the
+        // one place that both calls allow.
+        if let Some(answer) = unsafe { range_cloexec() } {
+            return answer;
+        }
+        // SAFETY: as above.
+        unsafe { sweep_cloexec(self.bound) }
+    }
+}
+
 /// Mark each descriptor of one range close-on-exec, one at a time.
 ///
 /// A descriptor that is not open answers `EBADF`, and the sweep passes
@@ -824,11 +868,7 @@ unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
 pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
     // The bound of the sweep comes from the parent. The child then
     // reads no bound of its own between the fork and the exec.
-    let bound = descriptor_sweep_bound();
-    // A kernel with the range operation needs no sweep. The child
-    // still carries a bound for the case where that one call fails.
-    // The practical limit covers every sweep that a child can run.
-    let sweep = sweep_plan(bound, range_cloexec_works())?.unwrap_or(bound.min(MAX_SWEEP_BOUND));
+    let sweep = DescriptorSweep::plan()?;
     let mut command = Command::new(&request.user.shell);
     command
         .arg("-l")
@@ -854,12 +894,7 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
     // standard input and the two outputs of the child carry the numbers
     // 0, 1, and 2 at this point. The work starts above them.
     unsafe {
-        command.pre_exec(move || {
-            if let Some(answer) = range_cloexec() {
-                return answer;
-            }
-            sweep_cloexec(sweep)
-        });
+        command.pre_exec(move || sweep.run());
     }
     let mut child = command
         .spawn()
