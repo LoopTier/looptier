@@ -1314,6 +1314,126 @@ async fn two_grant_add_share_one_flow() {
     );
 }
 
+/// How long both ends may hold a request after the client of the pick
+/// went away.
+const VANISH_BOUND: Duration = Duration::from_secs(5);
+
+/// Count the open link requests of a Service.
+fn open_requests(service: &Service) -> usize {
+    service
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the manager lock must hold")
+        .open_requests()
+}
+
+/// Connect one IPC client to the server of a Service.
+async fn connect_client(
+    server: &lptr_daemon::ipc_server::IpcServer,
+    listener: &tokio::net::UnixListener,
+    socket: &std::path::Path,
+) -> IpcClient {
+    let client = IpcClient {
+        stream: tokio::net::UnixStream::connect(socket)
+            .await
+            .expect("the client must connect"),
+    };
+    let (accepted, _) = listener.accept().await.expect("the server must accept");
+    server.handle_connection(accepted).await;
+    client
+}
+
+/// A client that ends at the card prompt counts one failure.
+///
+/// The person at the peer allows the offer, and the dialer shows the
+/// three cards. The client of the dialer then closes its connection at
+/// the prompt. Within five seconds neither end holds an open request.
+/// The counter of the dialer holds one failure, because the dialer
+/// validates the pick. The counter of the peer holds none. No end
+/// writes a record. The next command then runs the whole ceremony and
+/// grants.
+///
+/// Falsification: drop the signal of the vanished client unsent in
+/// `stream_outbound_flow` of `lptr-daemon/src/ipc_server.rs`. The
+/// counter assertion then goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_ends_at_the_card_prompt_counts_a_failure() {
+    let dialer = Service::software();
+    let peer = Service::software();
+    let (port, _dials) = serve_link_dials(&peer).await;
+    cache_point(&dialer, &peer.device_id(), port);
+
+    let socket = dialer.data_dir.path().join("vanish.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).expect("the socket must bind");
+    let uid = unsafe { libc::getuid() };
+    let server = lptr_daemon::ipc_server::IpcServer::new(Arc::clone(&dialer.daemon), uid);
+    let point = peer.device_id().full();
+
+    let mut client = connect_client(&server, &listener, &socket).await;
+    client.send_grant_add(&point).await;
+
+    // The person at the peer allows the offer. The dialer shows its
+    // cards, and the prompt of the pick opens.
+    let request_id = wait_for_inbound(&peer).await;
+    let mut handles = peer
+        .daemon
+        .decision_registry()
+        .resolve_allow(&request_id)
+        .expect("the request must take the allow");
+    let view = tokio::time::timeout(STEP, handles.view_rx.recv())
+        .await
+        .expect("the view of the peer must arrive")
+        .expect("the wire responder must send the view");
+    assert!(
+        matches!(view, lptr_daemon::AllowView::Symbols(_)),
+        "the peer of a grant offer must show the symbols"
+    );
+    assert_eq!(
+        client.read_cards().await.len(),
+        3,
+        "the dialer shows three cards"
+    );
+
+    // The client ends at the prompt.
+    let vanished_at = std::time::Instant::now();
+    drop(client);
+
+    let deadline = vanished_at + VANISH_BOUND;
+    loop {
+        let open = open_requests(&dialer) + open_requests(&peer);
+        let counted = failures_on_disk(&dialer);
+        if open == 0 && counted == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "within {VANISH_BOUND:?} no request may stay open and the dialer must count \
+             one failure: {open} open, {counted} counted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        failures_on_disk(&peer),
+        0,
+        "the peer validates no pick, so it counts no failure"
+    );
+    assert_eq!(record_count(&dialer), 0, "the dialer must hold no record");
+    assert_eq!(record_count(&peer), 0, "the peer must hold no record");
+
+    // The next command starts clean and grants.
+    let mut next = connect_client(&server, &listener, &socket).await;
+    next.send_grant_add(&point).await;
+    run_the_ceremony(&peer, &mut next, Pick::True).await;
+    let result = final_result(next.final_answer().await);
+    assert_eq!(result.state, "granted", "the next command must grant");
+    assert_eq!(
+        failures_on_disk(&dialer),
+        0,
+        "the completed link clears the counter"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // The overlay harness
 // ---------------------------------------------------------------------------

@@ -911,7 +911,11 @@ async fn handle_grant_allow_flow(
     let input: ClientMsg = match tokio::time::timeout(pick_timeout, read_msg(reader)).await {
         Ok(Ok(msg)) => msg,
         Ok(Err(_)) | Err(_) => {
-            // Drop pick_tx so the wire side gets a RecvError.
+            // Drop pick_tx so the wire side gets a RecvError. This end
+            // validates the pick, so the wire responder counts one
+            // failure and tells the peer. A client that ends here
+            // therefore follows the rule of the dialer of a grant
+            // flow. The window of the request tells an expiry apart.
             drop(handles.pick_tx);
             let reply = ServerMsg::err(IpcError::simple(
                 ERR_VERIFICATION_TIMEOUT,
@@ -2318,6 +2322,14 @@ fn transport_ipc_error(detail: &str) -> IpcError {
     IpcError::with_args("transport_error", "error-transport", args)
 }
 
+/// How long a flow may take to end after its client vanished.
+///
+/// The flow counts one failure, sends one message, and ends. Both ends
+/// of the flow must end within five seconds, and this bound stays
+/// under that time. A flow that runs past it drops, and its request
+/// ends with it.
+const VANISHED_CLIENT_BOUND: tokio::time::Duration = tokio::time::Duration::from_secs(3);
+
 /// The cards of a grant offer and the channel of the pick.
 ///
 /// The dialer of a grant flow validates the pick. Its client shows
@@ -2348,9 +2360,15 @@ struct PickPrompt {
 /// A client that vanishes cancels the request of this flow, and no
 /// other request.
 ///
-/// The flow of `grant add` carries no cancel channel, because the
-/// command has no cancel. The link request keeps its own loop, because
-/// it registers that channel.
+/// A client that vanishes with an open pick gives the pick up. This end
+/// validates the pick, so the flow counts one failure. It then sends
+/// `link_cancel`, and the request ends at both ends. The loop drives
+/// the flow to that end inside [`VANISHED_CLIENT_BOUND`].
+///
+/// The command has no cancel of the user. The cancel channel of the
+/// flow therefore carries the signal of the vanished client alone. The
+/// link request keeps its own loop, because it registers its cancel
+/// channel.
 ///
 /// The return value is `None` when the client vanished.
 #[allow(clippy::too_many_arguments)]
@@ -2375,9 +2393,11 @@ where
     let request_id: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
     let id_holder = Arc::clone(&request_id);
 
-    // The command has no cancel. The sender stays in this frame for the
-    // whole flow, so the receiver never fires.
-    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    // The command has no cancel. The sender stays in this frame until
+    // the client vanishes with an open pick. The receiver therefore
+    // fires on that signal alone.
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut vanish_signal = Some(cancel_tx);
 
     // The pick of the person at this end. The callback runs in a grant
     // flow alone. The true index never leaves the link flow.
@@ -2484,6 +2504,19 @@ where
                         }
                     }
                     ClientAction::Ended => {
+                        // The pick stays open until the flow reads the
+                        // signal. No empty pick can then end the flow
+                        // as an expiry.
+                        if pending_pick.is_some()
+                            && let Some(signal) = vanish_signal.take()
+                        {
+                            tracing::warn!(
+                                "the IPC client ended the outbound link flow at the card prompt"
+                            );
+                            let _ = signal.send(());
+                            let _ = tokio::time::timeout(VANISHED_CLIENT_BOUND, &mut flow_fut).await;
+                            break None;
+                        }
                         tracing::warn!("the IPC client ended the outbound link flow");
                         break None;
                     }
