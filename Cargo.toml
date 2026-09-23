@@ -4,6 +4,7 @@ members = [
     "crates/lptr",
     "crates/lptr-cap-terminal",
     "crates/lptr-daemon",
+    "crates/lptr-grid",
     "crates/lptr-identity",
     "crates/lptr-ipc",
     "crates/lptr-proto",
