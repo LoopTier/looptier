@@ -12,7 +12,8 @@ use lptr_cap_terminal::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState,
     MAX_BODY_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES, MAX_NAME_CHARS, MAX_WORDS,
     NameError, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
-    check_session_name, decode, encode, split_handle, split_scrollback, split_snapshot,
+    check_session_name, decode, encode, split_handle, split_scrollback, split_session_info,
+    split_sessions, split_snapshot,
 };
 use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
@@ -154,14 +155,21 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::Sessions {
             holder: HolderState::Running,
             list: vec![summary()],
+            more: true,
+        },
+        SessionMsg::SessionsMore {
+            list: vec![summary(), summary()],
+            more: false,
         },
         SessionMsg::Sessions {
             holder: HolderState::NeedsRestart,
             list: Vec::new(),
+            more: false,
         },
         SessionMsg::Sessions {
             holder: HolderState::Absent,
             list: Vec::new(),
+            more: false,
         },
         SessionMsg::SessionInfo {
             session: summary(),
@@ -184,6 +192,12 @@ fn every_message() -> Vec<SessionMsg> {
                 child(Some(ChildEnd::Code(3))),
                 child(Some(ChildEnd::Signal(15))),
             ],
+            more: true,
+        },
+        SessionMsg::SessionInfoMore {
+            clients: Vec::new(),
+            children: vec![child(None)],
+            more: false,
         },
         SessionMsg::SessionStopped {
             session: "0a1b2c3d".to_string(),
@@ -302,7 +316,7 @@ fn every_message() -> Vec<SessionMsg> {
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 39] = [
+const TYPE_WORDS: [&str; 41] = [
     "session_new",
     "session_attach",
     "session_list",
@@ -321,7 +335,9 @@ const TYPE_WORDS: [&str; 39] = [
     "session_started",
     "attached",
     "sessions",
+    "sessions_more",
     "session_info",
+    "session_info_more",
     "session_stopped",
     "exec_started",
     "exec_queued",
@@ -957,6 +973,7 @@ fn hostile_bodies_rejected() {
                 ("type", Value::Text("sessions".to_string())),
                 ("holder", Value::Text("sleeping".to_string())),
                 ("list", Value::Array(Vec::new())),
+                ("more", Value::Bool(false)),
             ])),
         ),
         (
@@ -1087,9 +1104,9 @@ fn snapshot_split_fills_each_body() {
 /// only the last message carries `more: false`. A line that fits in no
 /// body fails the split.
 ///
-/// Falsification: drop the list head term of `split_scrollback`. A body
-/// with more than 23 lines then passes the bound by one byte, and the
-/// encode assertion goes RED.
+/// Falsification: drop the list head term of `pack`. A body with more
+/// than 23 lines then passes the bound by one byte, and the encode
+/// assertion goes RED.
 #[test]
 fn scrollback_split_fills_each_body() {
     let lines: Vec<Vec<u8>> = (0..5000u32)
@@ -1209,4 +1226,129 @@ fn set_controller_replaces_a_forged_value() {
     assert!(!event.is_request());
     assert!(!event.set_controller(real));
     assert_eq!(event, SessionMsg::Pause { pane: 1 });
+}
+
+/// A list answer larger than one body splits into `sessions_more`
+/// messages.
+///
+/// Two thousand sessions need several bodies. Each message fits one
+/// body, the entries keep their order, and only the last message carries
+/// `more: false`. A short list gives one `sessions` message.
+///
+/// Falsification: let `pack` keep every item in the current message
+/// (drop its size check). The first part then passes the body bound,
+/// and the encode assertion goes RED.
+#[test]
+fn sessions_split_fills_each_body() {
+    let list: Vec<SessionSummary> = (0..2000u32)
+        .map(|index| SessionSummary {
+            id: format!("{index:08x}"),
+            name: format!("session-{index}"),
+            ..summary()
+        })
+        .collect();
+    let parts = split_sessions(HolderState::Running, list.clone()).expect("the split must pass");
+    assert!(
+        parts.len() > 1,
+        "two thousand sessions need more than one body"
+    );
+
+    let mut joined = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let body = encode(part).expect("every part must fit in one body");
+        assert_eq!(decode(&body).expect("every part must decode"), *part);
+        let last = index + 1 == parts.len();
+        match part {
+            SessionMsg::Sessions { holder, list, more } => {
+                assert_eq!(index, 0, "only the first part is a sessions message");
+                assert_eq!((*holder, *more), (HolderState::Running, !last));
+                joined.extend(list.iter().cloned());
+            }
+            SessionMsg::SessionsMore { list, more } => {
+                assert!(index > 0);
+                assert_eq!(*more, !last, "part {index}");
+                if !last {
+                    assert!(body.len() + 400 >= MAX_BODY_BYTES, "a middle body is full");
+                }
+                joined.extend(list.iter().cloned());
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+    assert_eq!(joined, list, "the parts must give the same list");
+
+    let short = split_sessions(HolderState::Absent, Vec::new()).expect("the split must pass");
+    assert_eq!(
+        short,
+        vec![SessionMsg::Sessions {
+            holder: HolderState::Absent,
+            list: Vec::new(),
+            more: false,
+        }]
+    );
+}
+
+/// A show answer larger than one body splits into `session_info_more`
+/// messages.
+///
+/// The session rides the first message. The clients go out first, then
+/// the children, in order. Each message fits one body.
+///
+/// Falsification: let `pack` keep every item in the current message
+/// (drop its size check). The first part then passes the body bound,
+/// and the encode assertion goes RED.
+#[test]
+fn session_info_split_fills_each_body() {
+    let clients: Vec<ClientInfo> = (0..700u32)
+        .map(|client| ClientInfo {
+            client,
+            controller: controller("laptop"),
+            attached: 1_790_000_000_000 + u64::from(client),
+            kind: ClientKind::Interactive,
+        })
+        .collect();
+    let children: Vec<ChildSummary> = (0..400u32)
+        .map(|index| ChildSummary {
+            id: format!("{index:08x}"),
+            pid: index,
+            ..child(Some(ChildEnd::Code(0)))
+        })
+        .collect();
+    let parts = split_session_info(summary(), clients.clone(), children.clone())
+        .expect("the split must pass");
+    assert!(parts.len() > 1, "the members need more than one body");
+
+    let mut got_clients = Vec::new();
+    let mut got_children = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        encode(part).expect("every part must fit in one body");
+        let last = index + 1 == parts.len();
+        match part {
+            SessionMsg::SessionInfo {
+                session,
+                clients,
+                children,
+                more,
+            } => {
+                assert_eq!(index, 0);
+                assert_eq!(*session, summary());
+                assert_eq!(*more, !last);
+                got_clients.extend(clients.iter().cloned());
+                got_children.extend(children.iter().cloned());
+            }
+            SessionMsg::SessionInfoMore {
+                clients,
+                children,
+                more,
+            } => {
+                assert!(index > 0);
+                assert_eq!(*more, !last);
+                got_clients.extend(clients.iter().cloned());
+                got_children.extend(children.iter().cloned());
+            }
+            other => panic!("unexpected part {other:?}"),
+        }
+    }
+    assert_eq!(got_clients, clients);
+    assert_eq!(got_children, children);
 }

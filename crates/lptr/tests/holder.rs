@@ -280,6 +280,7 @@ fn racing_starts_give_one_holder() {
                 SessionMsg::Sessions {
                     holder: HolderState::Running,
                     list: Vec::new(),
+                    more: false,
                 }
             );
         }
@@ -444,6 +445,7 @@ fn outlives_its_starter() {
         SessionMsg::Sessions {
             holder: HolderState::Running,
             list: Vec::new(),
+            more: false,
         }
     );
     assert!(!lock_is_free(&data_dir), "the holder must keep the lock");

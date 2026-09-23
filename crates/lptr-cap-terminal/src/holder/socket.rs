@@ -456,6 +456,7 @@ mod tests {
             SessionMsg::Sessions {
                 holder: HolderState::Running,
                 list: Vec::new(),
+                more: false,
             }
         );
         holder.await.expect("the handler must end");

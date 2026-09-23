@@ -142,6 +142,7 @@ pub(crate) async fn serve_connection(stream: UnixStream, expected_uid: u32) {
         let answer = SessionMsg::Sessions {
             holder: HolderState::Running,
             list: Vec::new(),
+            more: false,
         };
         let _ = tokio::time::timeout(WRITE_TIMEOUT, socket::write_msg(&mut stream, &answer)).await;
     }

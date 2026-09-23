@@ -71,6 +71,57 @@ pub const ERR_RESULT_NOT_FOUND: &str = "result_not_found";
 pub const ERR_HOLDER_VERSION: &str = "holder_version";
 /// The error code of a holder that died.
 pub const ERR_HOLDER_LOST: &str = "holder_lost";
+/// The error code of a pane size outside the limits.
+pub const ERR_SIZE_TOO_LARGE: &str = "size_too_large";
+
+/// The smallest number of columns or rows of a pane.
+pub const MIN_PANE_DIMENSION: u16 = 1;
+
+/// The largest number of columns or rows of a pane, the limit of tmux.
+pub const MAX_PANE_DIMENSION: u16 = 10_000;
+
+/// The memory budget of one pane: its grid and its scrollback.
+pub const PANE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of one compact cell of the pane grid.
+pub const COMPACT_CELL_BYTES: usize = 5;
+
+/// A pane size outside the limits.
+///
+/// Each dimension holds 1 to [`MAX_PANE_DIMENSION`]. The visible grid in
+/// compact cells stays inside [`PANE_BUDGET_BYTES`]. The error code of
+/// the refusal is [`ERR_SIZE_TOO_LARGE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the pane size {cols}x{rows} is outside the limits")]
+pub struct SizeTooLarge {
+    /// The number of columns that the peer asked for.
+    pub cols: u16,
+    /// The number of rows that the peer asked for.
+    pub rows: u16,
+}
+
+impl SizeTooLarge {
+    /// The error code of the session protocol.
+    pub fn code(&self) -> &'static str {
+        ERR_SIZE_TOO_LARGE
+    }
+}
+
+/// Check one pane size against the limits.
+///
+/// The holder calls this before it creates a pane, before an attach
+/// sets the size, and before a resize. A refused size changes nothing.
+pub fn check_pane_size(cols: u16, rows: u16) -> Result<(), SizeTooLarge> {
+    let dimensions = MIN_PANE_DIMENSION..=MAX_PANE_DIMENSION;
+    let cells = usize::from(cols) * usize::from(rows);
+    if !dimensions.contains(&cols)
+        || !dimensions.contains(&rows)
+        || cells * COMPACT_CELL_BYTES > PANE_BUDGET_BYTES
+    {
+        return Err(SizeTooLarge { cols, rows });
+    }
+    Ok(())
+}
 
 /// The identity of one Controller.
 ///
@@ -414,6 +465,15 @@ pub enum SessionMsg {
         holder: HolderState,
         /// The terminal sessions.
         list: Vec<SessionSummary>,
+        /// Whether `sessions_more` messages follow.
+        more: bool,
+    },
+    /// The next part of a split list answer.
+    SessionsMore {
+        /// The next terminal sessions.
+        list: Vec<SessionSummary>,
+        /// Whether more parts follow.
+        more: bool,
     },
     /// The answer to a show request.
     SessionInfo {
@@ -423,6 +483,17 @@ pub enum SessionMsg {
         clients: Vec<ClientInfo>,
         /// The exec children.
         children: Vec<ChildSummary>,
+        /// Whether `session_info_more` messages follow.
+        more: bool,
+    },
+    /// The next part of a split show answer.
+    SessionInfoMore {
+        /// The next attached clients.
+        clients: Vec<ClientInfo>,
+        /// The next exec children.
+        children: Vec<ChildSummary>,
+        /// Whether more parts follow.
+        more: bool,
     },
     /// The terminal session stopped.
     SessionStopped {
@@ -614,7 +685,9 @@ impl SessionMsg {
             Self::SessionStarted { .. } => "session_started",
             Self::Attached { .. } => "attached",
             Self::Sessions { .. } => "sessions",
+            Self::SessionsMore { .. } => "sessions_more",
             Self::SessionInfo { .. } => "session_info",
+            Self::SessionInfoMore { .. } => "session_info_more",
             Self::SessionStopped { .. } => "session_stopped",
             Self::ExecStarted { .. } => "exec_started",
             Self::ExecQueued { .. } => "exec_queued",
@@ -761,18 +834,21 @@ impl SessionMsg {
                 label("session", session)?;
                 Ok(check_session_name(name)?)
             }
-            Self::Sessions { list, .. } => list.iter().try_for_each(SessionSummary::check),
+            Self::Sessions { list, .. } | Self::SessionsMore { list, .. } => {
+                list.iter().try_for_each(SessionSummary::check)
+            }
             Self::SessionInfo {
                 session,
                 clients,
                 children,
+                ..
             } => {
                 session.check()?;
-                clients
-                    .iter()
-                    .try_for_each(|client| client.controller.check())?;
-                children.iter().try_for_each(ChildSummary::check)
+                check_members(clients, children)
             }
+            Self::SessionInfoMore {
+                clients, children, ..
+            } => check_members(clients, children),
             Self::SessionStopped { session, .. } | Self::SessionRemoved { session } => {
                 label("session", session)
             }
@@ -979,83 +1055,227 @@ pub fn split_snapshot(
 ///
 /// The first message is a `scrollback_lines`, and `scrollback_more`
 /// messages follow. Every message but the last carries `more: true`. A
-/// line that does not fit in one body alone fails the split.
+/// line that does not fit in one body alone fails the split. The size
+/// limits of a pane keep every line of a pane inside one body.
 pub fn split_scrollback(
     id: u32,
     pane: u32,
     lines: Vec<Vec<u8>>,
 ) -> Result<Vec<SessionMsg>, SessionMsgError> {
-    let empty_first = SessionMsg::ScrollbackLines {
+    let first_base = encoded_len(&SessionMsg::ScrollbackLines {
         id,
         pane,
         lines: Vec::new(),
         more: true,
-    };
-    let empty_next = SessionMsg::ScrollbackMore {
+    })?;
+    let next_base = encoded_len(&SessionMsg::ScrollbackMore {
         id,
         lines: Vec::new(),
         more: true,
-    };
-    let first_base = encoded_len(&empty_first)?;
-    let next_base = encoded_len(&empty_next)?;
-
-    let mut groups: Vec<Vec<Vec<u8>>> = Vec::new();
-    let mut group: Vec<Vec<u8>> = Vec::new();
-    let mut group_bytes = 0usize;
-    for line in lines {
-        let base = if groups.is_empty() {
-            first_base
-        } else {
-            next_base
-        };
-        let line_bytes = cbor_head_len(line.len()) + line.len();
-        // The empty message holds a one-byte list head. A longer list
-        // takes a longer head.
-        let with_line = base - 1 + cbor_head_len(group.len() + 1) + group_bytes + line_bytes;
-        if with_line <= MAX_BODY_BYTES {
-            group_bytes += line_bytes;
-            group.push(line);
-            continue;
-        }
-        if group.is_empty() {
-            return Err(SessionMsgError::LineTooLong {
-                len: line.len(),
-                limit: MAX_BODY_BYTES - base - cbor_head_len(line.len()),
-            });
-        }
-        groups.push(std::mem::take(&mut group));
-        let base = next_base;
-        let alone = base - 1 + cbor_head_len(1) + line_bytes;
-        if alone > MAX_BODY_BYTES {
-            return Err(SessionMsgError::LineTooLong {
-                len: line.len(),
-                limit: MAX_BODY_BYTES - base - cbor_head_len(line.len()),
-            });
-        }
-        group_bytes = line_bytes;
-        group.push(line);
-    }
-    groups.push(group);
-
-    let count = groups.len();
-    let messages = groups
+    })?;
+    let sizes = lines
+        .iter()
+        .map(|line| cbor_head_len(line.len()) + line.len())
+        .collect::<Vec<_>>();
+    let plan = pack(first_base, next_base, &[sizes]).map_err(|_| SessionMsgError::LineTooLong {
+        len: lines.iter().map(Vec::len).max().unwrap_or(0),
+        limit: MAX_BODY_BYTES.saturating_sub(first_base.max(next_base) + 5),
+    })?;
+    let mut lines = lines.into_iter();
+    let count = plan.len();
+    let messages = plan
         .into_iter()
         .enumerate()
-        .map(|(index, lines)| {
+        .map(|(index, taken)| {
+            let part: Vec<Vec<u8>> = lines.by_ref().take(taken[0]).collect();
             let more = index + 1 < count;
             if index == 0 {
                 SessionMsg::ScrollbackLines {
                     id,
                     pane,
-                    lines,
+                    lines: part,
                     more,
                 }
             } else {
-                SessionMsg::ScrollbackMore { id, lines, more }
+                SessionMsg::ScrollbackMore {
+                    id,
+                    lines: part,
+                    more,
+                }
             }
         })
         .collect();
     Ok(messages)
+}
+
+/// Split a list answer into messages of one body each.
+///
+/// The first message is a `sessions`, and `sessions_more` messages
+/// follow. Every message but the last carries `more: true`.
+pub fn split_sessions(
+    holder: HolderState,
+    list: Vec<SessionSummary>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    let first_base = encoded_len(&SessionMsg::Sessions {
+        holder,
+        list: Vec::new(),
+        more: true,
+    })?;
+    let next_base = encoded_len(&SessionMsg::SessionsMore {
+        list: Vec::new(),
+        more: true,
+    })?;
+    let sizes = list.iter().map(item_len).collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[sizes]).map_err(item_too_long)?;
+    let mut list = list.into_iter();
+    let count = plan.len();
+    let messages = plan
+        .into_iter()
+        .enumerate()
+        .map(|(index, taken)| {
+            let part: Vec<SessionSummary> = list.by_ref().take(taken[0]).collect();
+            let more = index + 1 < count;
+            if index == 0 {
+                SessionMsg::Sessions {
+                    holder,
+                    list: part,
+                    more,
+                }
+            } else {
+                SessionMsg::SessionsMore { list: part, more }
+            }
+        })
+        .collect();
+    Ok(messages)
+}
+
+/// Split a show answer into messages of one body each.
+///
+/// The first message is a `session_info` with the session and the first
+/// members. `session_info_more` messages carry the rest: the clients
+/// first, then the children. Every message but the last carries
+/// `more: true`.
+pub fn split_session_info(
+    session: SessionSummary,
+    clients: Vec<ClientInfo>,
+    children: Vec<ChildSummary>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    let first_base = encoded_len(&SessionMsg::SessionInfo {
+        session: session.clone(),
+        clients: Vec::new(),
+        children: Vec::new(),
+        more: true,
+    })?;
+    let next_base = encoded_len(&SessionMsg::SessionInfoMore {
+        clients: Vec::new(),
+        children: Vec::new(),
+        more: true,
+    })?;
+    let client_sizes = clients
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let child_sizes = children
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[client_sizes, child_sizes]).map_err(item_too_long)?;
+    let mut clients = clients.into_iter();
+    let mut children = children.into_iter();
+    let count = plan.len();
+    let mut session = Some(session);
+    let mut messages = Vec::with_capacity(count);
+    for (index, taken) in plan.into_iter().enumerate() {
+        let part_clients: Vec<ClientInfo> = clients.by_ref().take(taken[0]).collect();
+        let part_children: Vec<ChildSummary> = children.by_ref().take(taken[1]).collect();
+        let more = index + 1 < count;
+        match session.take() {
+            Some(session) => messages.push(SessionMsg::SessionInfo {
+                session,
+                clients: part_clients,
+                children: part_children,
+                more,
+            }),
+            None => messages.push(SessionMsg::SessionInfoMore {
+                clients: part_clients,
+                children: part_children,
+                more,
+            }),
+        }
+    }
+    Ok(messages)
+}
+
+/// Plan the split of one or more lists into bodies.
+///
+/// `first_base` and `next_base` are the lengths of the first and of a
+/// later message with every list empty. An empty list takes a head of
+/// one byte, and a longer list takes a longer head. `lists` holds the
+/// encoded length of each item. The items go out in order: the whole
+/// first list, then the next.
+///
+/// The answer holds, for each message, the number of items that it takes
+/// from each list. The error holds the length of an item that fits in no
+/// body.
+fn pack(
+    first_base: usize,
+    next_base: usize,
+    lists: &[Vec<usize>],
+) -> Result<Vec<Vec<usize>>, usize> {
+    let empty_heads = lists.len();
+    let mut plan = Vec::new();
+    let mut taken = vec![0usize; lists.len()];
+    let mut items_bytes = 0usize;
+    let size = |base: usize, taken: &[usize], items_bytes: usize| {
+        base - empty_heads
+            + taken
+                .iter()
+                .map(|count| cbor_head_len(*count))
+                .sum::<usize>()
+            + items_bytes
+    };
+    for (list, sizes) in lists.iter().enumerate() {
+        for &item in sizes {
+            let base = if plan.is_empty() {
+                first_base
+            } else {
+                next_base
+            };
+            taken[list] += 1;
+            if size(base, &taken, items_bytes + item) <= MAX_BODY_BYTES {
+                items_bytes += item;
+                continue;
+            }
+            taken[list] -= 1;
+            // The item opens the next message. A message that holds no
+            // item yet cannot take it at all.
+            if taken.iter().all(|count| *count == 0) {
+                return Err(item);
+            }
+            plan.push(std::mem::replace(&mut taken, vec![0usize; lists.len()]));
+            taken[list] = 1;
+            items_bytes = item;
+            if size(next_base, &taken, items_bytes) > MAX_BODY_BYTES {
+                return Err(item);
+            }
+        }
+    }
+    plan.push(taken);
+    Ok(plan)
+}
+
+/// The encoded length of one list item.
+fn item_len<T: Serialize>(item: &T) -> Result<usize, SessionMsgError> {
+    let mut body = Vec::new();
+    ciborium::into_writer(item, &mut body).map_err(|error| SessionMsgError::Encode {
+        detail: error.to_string(),
+    })?;
+    Ok(body.len())
+}
+
+/// Map an item that fits in no body.
+fn item_too_long(len: usize) -> SessionMsgError {
+    SessionMsgError::BodyTooLong { len }
 }
 
 /// The number of data bytes that a message with empty data can take.
@@ -1085,6 +1305,14 @@ fn cbor_head_len(len: usize) -> usize {
         0x1_0000..=0xffff_ffff => 5,
         _ => 9,
     }
+}
+
+/// Check the clients and the children of a show answer.
+fn check_members(clients: &[ClientInfo], children: &[ChildSummary]) -> Result<(), SessionMsgError> {
+    clients
+        .iter()
+        .try_for_each(|client| client.controller.check())?;
+    children.iter().try_for_each(ChildSummary::check)
 }
 
 /// Check the words of a command.
