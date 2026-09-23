@@ -7,7 +7,7 @@
 //! The fixture needs the headscale binary of the test host. `headscale_bin`
 //! finds it and panics when the host carries none.
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 /// How long the fixture waits for the headscale server to listen.
@@ -15,6 +15,35 @@ const START_BUDGET: Duration = Duration::from_secs(15);
 
 /// How long the tailnet settles after both services joined.
 const SETTLE: Duration = Duration::from_secs(5);
+
+/// The bound of one administrative call of a headscale fixture.
+///
+/// A call of headscale ends in about one second. The bound holds a
+/// loaded host, and it ends a call that never answers.
+const ADMIN_CALL_BOUND: Duration = Duration::from_secs(60);
+
+/// Run one administrative call of a headscale fixture inside a bound.
+///
+/// The call reads both streams of the command in the background. It
+/// kills and reaps a command that passes the bound. It then fails with
+/// the label, the elapsed time, and the captured output. The fixture of
+/// this module and the fixture of the Tailscale tests both use it.
+pub fn admin_call(bin: &std::path::Path, args: &[&str], label: &str) -> Output {
+    let started = Instant::now();
+    let output = assert_cmd::Command::new(bin)
+        .args(args)
+        .timeout(ADMIN_CALL_BOUND)
+        .output()
+        .unwrap_or_else(|e| panic!("the {label} call of the fixture must run: {e}"));
+    assert!(
+        output.status.success(),
+        "the {label} call must succeed inside {ADMIN_CALL_BOUND:?}; it took {:?}: {} {}",
+        started.elapsed(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
 
 /// A running headscale server with two pre-auth keys.
 ///
@@ -99,21 +128,28 @@ impl HeadscaleFixture {
         }
 
         let cfg = cfg_path.to_str().expect("the path must be text");
-        let _ = Command::new(&hs_bin)
-            .args(["--config", cfg, "users", "create", "lptr-test"])
-            .output()
-            .expect("the user must be created");
 
-        let key1 = create_key(&hs_bin, cfg);
-        let key2 = create_key(&hs_bin, cfg);
-
-        HeadscaleFixture {
+        // The value owns the server from here on. A failed call below
+        // therefore ends the server through the drop of the value.
+        let mut fixture = HeadscaleFixture {
             child,
             url,
-            key1,
-            key2,
+            key1: String::new(),
+            key2: String::new(),
             _dir: dir,
-        }
+        };
+
+        // The state directory is new, so the user cannot exist. Every
+        // error of this call is therefore a broken fixture.
+        admin_call(
+            &hs_bin,
+            &["--config", cfg, "users", "create", "lptr-test"],
+            "user create",
+        );
+
+        fixture.key1 = create_key(&hs_bin, cfg);
+        fixture.key2 = create_key(&hs_bin, cfg);
+        fixture
     }
 }
 
@@ -126,8 +162,9 @@ impl Drop for HeadscaleFixture {
 
 /// Create one reusable pre-auth key of the fixture tailnet.
 fn create_key(bin: &std::path::Path, cfg: &str) -> String {
-    let output = Command::new(bin)
-        .args([
+    let output = admin_call(
+        bin,
+        &[
             "--config",
             cfg,
             "preauthkeys",
@@ -137,10 +174,9 @@ fn create_key(bin: &std::path::Path, cfg: &str) -> String {
             "--reusable",
             "--expiration",
             "1h",
-        ])
-        .output()
-        .expect("the key command must run");
-    assert!(output.status.success(), "the key must be created");
+        ],
+        "key create",
+    );
     String::from_utf8_lossy(&output.stdout)
         .lines()
         .last()

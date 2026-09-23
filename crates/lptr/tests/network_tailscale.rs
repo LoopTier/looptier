@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::headscale::join_one;
+use common::headscale::{admin_call, join_one};
 use common::link::{Pick, drive_grant_add_network, self_device_id};
 use common::{
     ServiceProcess, address_hint, detail_field, holds_local_row, lptr_cmd, profile_id_of,
@@ -1586,12 +1586,6 @@ fn scan_dir_for_bytes(dir: &std::path::Path, needle: &[u8]) -> usize {
 /// The bound of the start of one headscale server.
 const SERVER_START_BOUND: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// The bound of one administrative call of the fixture.
-///
-/// A call of headscale ends in about one second. The bound holds a
-/// loaded host, and it ends a call that never answers.
-const ADMIN_CALL_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
 /// A running headscale server that its drop ends.
 ///
 /// The guard owns the child from the spawn on. Every end of the start,
@@ -1651,28 +1645,6 @@ impl Drop for ServerChild {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
-}
-
-/// Run one administrative call of the fixture inside a bound.
-///
-/// The call reads both streams of the command in the background. It
-/// kills and reaps a command that passes the bound. It then fails with
-/// the label, the elapsed time, and the captured output.
-fn admin_call(bin: &std::path::Path, args: &[&str], label: &str) -> std::process::Output {
-    let started = std::time::Instant::now();
-    let output = assert_cmd::Command::new(bin)
-        .args(args)
-        .timeout(ADMIN_CALL_BOUND)
-        .output()
-        .unwrap_or_else(|e| panic!("the {label} call of the fixture must run: {e}"));
-    assert!(
-        output.status.success(),
-        "the {label} call must succeed inside {ADMIN_CALL_BOUND:?}; it took {:?}: {} {}",
-        started.elapsed(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    output
 }
 
 struct HeadscaleFixture {
