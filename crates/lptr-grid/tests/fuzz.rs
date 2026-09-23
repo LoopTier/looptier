@@ -60,7 +60,7 @@ impl Rng {
 /// Makes a random chunk. The alphabet leans on escape-sequence bytes, so
 /// the parser reaches its rare states.
 fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
-    const PIECES: [&[u8]; 24] = [
+    const PIECES: [&[u8]; 44] = [
         b"\x1b[",
         b"\x1b]",
         b"\x1bP",
@@ -85,6 +85,26 @@ fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x9b",
         b"\x7f",
         b"\x1b(0",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"\x1b[?6h",
+        b"\x1b[?6l",
+        b"\x1b7",
+        b"\x1b8",
+        b"\x1b[3;5r",
+        b"\x1b[r",
+        b"\x1b[?47h",
+        b"\x1b[?47l",
+        "\u{FE0F}".as_bytes(),
+        "\u{200D}".as_bytes(),
+        "\u{1F3FD}".as_bytes(),
+        "\u{1F44D}".as_bytes(),
+        "\u{2764}".as_bytes(),
+        b"\x1b[4h",
+        b"\x1b[4l",
+        b"\x1b[?7l",
+        b"\x1b[?7h",
+        b"\x0e",
     ];
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
@@ -99,6 +119,46 @@ fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
         }
     }
     out
+}
+
+/// A random size. Panes of one or two rows are left out. There, a
+/// snapshot cannot rebuild the wrap flag of the bottom row.
+fn size(rng: &mut Rng) -> (u16, u16) {
+    let cols = u16::try_from(3 + rng.below(80)).unwrap_or(3);
+    let rows = u16::try_from(3 + rng.below(30)).unwrap_or(3);
+    (cols, rows)
+}
+
+#[test]
+fn random_snapshots_rebuild_the_grid() {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    for round in 0..3000 {
+        if Instant::now() > deadline {
+            break;
+        }
+        let (cols, rows) = size(&mut rng);
+        let mut holder = PaneGrid::new(cols, rows, rng.below(300));
+        for step in 0..12 {
+            let len = 1 + rng.below(300);
+            let bytes = chunk(&mut rng, len);
+            holder.feed(&bytes);
+            if step == 5 {
+                let (cols, rows) = size(&mut rng);
+                holder.resize(cols, rows);
+            }
+        }
+        let mut client = replay(&holder, 0);
+        if let Some(difference) = holder.state().difference(&client.state()) {
+            panic!("round {round}: {difference}");
+        }
+        let rest = chunk(&mut rng, 200);
+        holder.feed(&rest);
+        client.feed(&rest);
+        if let Some(difference) = holder.state().difference(&client.state()) {
+            panic!("round {round} after the rest: {difference}");
+        }
+    }
 }
 
 #[test]

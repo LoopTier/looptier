@@ -103,3 +103,17 @@ fn a_resize_keeps_the_scrollback_under_the_budget() {
     assert!(grid.memory_bytes() < lptr_grid::MEMORY_BUDGET_BYTES);
     assert!(grid.history_len() > 0);
 }
+
+#[test]
+fn a_write_at_a_narrow_margin_leaves_no_loose_padding() {
+    // A wide character sits on the last visible column of a narrower pane.
+    // A write there must also clear its hidden second column.
+    let mut grid = PaneGrid::new(7, 2, 100);
+    grid.feed("abcd中".as_bytes());
+    grid.resize(5, 2);
+    grid.feed(b"\x1b[1;5HX");
+    grid.resize(7, 2);
+    let state = grid.state();
+    assert_eq!(state.text(0), "abcdX");
+    assert!(state.cell(5, 0).is_some_and(|c| !c.padding));
+}

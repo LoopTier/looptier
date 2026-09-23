@@ -24,6 +24,7 @@ pub fn all() -> Vec<Stream> {
         pager(),
         rare_states(),
         erase_and_scroll(),
+        joins_and_cuts(),
     ]
 }
 
@@ -171,5 +172,35 @@ fn erase_and_scroll() -> Stream {
         cols: 20,
         rows: 6,
         bytes: s.into_bytes(),
+    }
+}
+
+/// Joins and cuts that once broke a snapshot. Two regional indicators and
+/// a cell after a zero width joiner are written apart. A mark joins an old
+/// cell under another pen. Widening joins meet the margin. A cut character
+/// follows a bad lead byte. Long sequences are dropped. DECRC restores a
+/// row below the region in origin mode.
+fn joins_and_cuts() -> Stream {
+    let mut b: Vec<u8> = Vec::new();
+    let mut push = |bytes: &[u8]| b.extend_from_slice(bytes);
+    push(b"\xf1\xd1j");
+    push("\x1b[2;5H\u{1F1FA}\x1b[2;4H\u{1F1FA}".as_bytes());
+    push("\x1b[3;1Ha\u{200D}\x1b[3;2H\u{1F600}".as_bytes());
+    push("\x1b[4;12H\u{2764}\u{FE0F}".as_bytes());
+    push("\x1b[5;12H\u{1F1FA}\u{1F1F8}".as_bytes());
+    push("\x1b[6;1He\x1b[1m\x1b(0\x1b[6;2H\u{301}\x1b(B\x1b[m".as_bytes());
+    push(b"\x1b[?7l\x1b[1;11H9\xef\xb8\x8f\x1b[?7h");
+    push(b"\x1bP1;1;1;?");
+    push(&[b'1'; 70]);
+    push(b"XS\x9chidden\x1b\\\x1b");
+    push(&[b' '; 70]);
+    push(b"0ok");
+    push(b"\x1b[?6h\x1b[r\x1b[5;1H\x1b7\x1b[1;3r\x1b8x\x1b[?6l\x1b[r");
+    push("\x1b[6;6H\u{1F44D}\u{1F3FD}\x1b[6;9H\u{1F3FD}".as_bytes());
+    Stream {
+        name: "joins and cuts",
+        cols: 12,
+        rows: 6,
+        bytes: b,
     }
 }
