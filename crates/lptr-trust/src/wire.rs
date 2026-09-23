@@ -11,7 +11,7 @@
 //! inner header, and the body.
 
 use crate::TrustError;
-use crate::link::{Direction, LinkKind, LinkManager, VERIFICATION_WINDOW_SECS};
+use crate::link::{Direction, LinkKind, LinkManager, RequestState, VERIFICATION_WINDOW_SECS};
 use crate::verify;
 use lptr_identity::DeviceId;
 use lptr_secure::HandshakeOutcome;
@@ -84,7 +84,7 @@ impl FrameReader {
             if n == 0 {
                 return Err(TrustError::Io {
                     context: "read frame len: EOF".to_string(),
-                    source: std::io::Error::other("unexpected eof"),
+                    source: peer_closed("unexpected eof"),
                 });
             }
             self.len_pos += n;
@@ -113,7 +113,7 @@ impl FrameReader {
             if n == 0 {
                 return Err(TrustError::Io {
                     context: "read frame body: EOF".to_string(),
-                    source: std::io::Error::other("unexpected eof"),
+                    source: peer_closed("unexpected eof"),
                 });
             }
             self.body_pos += n;
@@ -641,7 +641,7 @@ where
             Some(MuxEvent::StreamClosed { .. }) => {
                 return Err(TrustError::Io {
                     context: "link stream closed by peer".to_string(),
-                    source: std::io::Error::other("stream closed"),
+                    source: peer_closed("stream closed"),
                 });
             }
             None => continue,
@@ -654,6 +654,178 @@ fn io_err(ctx: &str) -> impl FnOnce(std::io::Error) -> TrustError + '_ {
     move |e| TrustError::Io {
         context: ctx.to_string(),
         source: e,
+    }
+}
+
+/// Build the error of a link stream that the peer closed.
+///
+/// The kind names the end of the stream. The flow reads it to tell a
+/// close of the peer from a failure.
+fn peer_closed(detail: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, detail.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// The end of a flow
+// ---------------------------------------------------------------------------
+
+/// How a link flow ended at this end.
+///
+/// The value names the true end of the flow. The log line of the end
+/// names it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowEnd {
+    /// The flow wrote the marker of this end.
+    Linked,
+    /// The target refused the request.
+    Denied,
+    /// The requester ended the flow with `link_cancel`.
+    CancelledByRequester,
+    /// The peer closed the stream without `link_cancel`.
+    ClosedByPeer,
+    /// A window of the flow ran out.
+    Expired,
+    /// The flow failed: a wrong pick, a protocol violation, or a local
+    /// failure.
+    Failed,
+}
+
+impl FlowEnd {
+    /// The name of the end in the log line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Linked => "linked",
+            Self::Denied => "denied",
+            Self::CancelledByRequester => "cancelled_by_requester",
+            Self::ClosedByPeer => "closed_by_peer",
+            Self::Expired => "expired",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl std::fmt::Display for FlowEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The error of a link flow and the way that the flow ended.
+///
+/// A plain [`TrustError`] converts to the failed end. The `?` operator
+/// therefore names every local failure of the flow.
+struct FlowError {
+    /// How the flow ended.
+    end: FlowEnd,
+    /// The error that the caller of the flow reads.
+    error: TrustError,
+}
+
+impl FlowError {
+    /// Build the error of a flow with its end.
+    fn new(end: FlowEnd, error: TrustError) -> Self {
+        Self { end, error }
+    }
+}
+
+impl From<TrustError> for FlowError {
+    fn from(error: TrustError) -> Self {
+        Self::new(FlowEnd::Failed, error)
+    }
+}
+
+/// Return the end of a flow whose read of the peer failed.
+///
+/// A closed stream is the close of the peer. A read bound is the end of
+/// a window. Every other error is a failure of the flow.
+fn read_failure_end(error: &TrustError) -> FlowEnd {
+    use std::io::ErrorKind;
+    match error {
+        TrustError::Io { source, .. } => match source.kind() {
+            ErrorKind::UnexpectedEof
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe => FlowEnd::ClosedByPeer,
+            ErrorKind::TimedOut => FlowEnd::Expired,
+            _ => FlowEnd::Failed,
+        },
+        _ => FlowEnd::Failed,
+    }
+}
+
+/// Build the flow error of a failed read of the peer.
+fn read_failed(error: TrustError) -> FlowError {
+    FlowError::new(read_failure_end(&error), error)
+}
+
+/// Write the log line of the end of one link flow.
+///
+/// The line names the role of this end, the request, and the end.
+fn log_flow_end(role: &str, request_id: Option<&str>, end: FlowEnd) {
+    tracing::info!(
+        role,
+        request = request_id.unwrap_or("none"),
+        end = %end,
+        "link flow ended"
+    );
+}
+
+/// The owner of one link request inside a flow.
+///
+/// The flow arms the guard right after the manager creates the request.
+/// A drop of an armed guard ends the request. Every early return of the
+/// flow therefore frees the slot of its direction at once. A drop of the
+/// whole flow does the same. A terminal transition disarms the guard.
+struct RequestGuard<'a> {
+    /// The manager that holds the request.
+    manager: &'a Mutex<LinkManager>,
+    /// The ID of the request.
+    id: String,
+    /// Whether a drop ends the request.
+    armed: bool,
+}
+
+impl<'a> RequestGuard<'a> {
+    /// Arm the guard for one request that the manager just created.
+    fn arm(manager: &'a Mutex<LinkManager>, id: &str) -> Self {
+        Self {
+            manager,
+            id: id.to_string(),
+            armed: true,
+        }
+    }
+
+    /// Record that a terminal transition ended the request.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// End the request now, and disarm the guard.
+    fn cancel(&mut self) {
+        self.end_request();
+        self.armed = false;
+    }
+
+    /// Cancel the request in the manager.
+    ///
+    /// A request that already left its slot needs no cancel, so the
+    /// call ignores the answer of the manager.
+    fn end_request(&self) {
+        // A panic under the lock leaves the state readable. The end of
+        // a request frees a slot alone, so the call takes that state.
+        let mut manager = match self.manager.lock() {
+            Ok(manager) => manager,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let _ = manager.cancel(&self.id);
+    }
+}
+
+impl Drop for RequestGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.end_request();
+        }
     }
 }
 
@@ -694,8 +866,22 @@ pub struct ResponderResult {
     pub request_id: String,
     /// Whether the link succeeded.
     pub linked: bool,
-    /// Whether the requester cancelled during the flow.
-    pub cancelled_by_requester: bool,
+    /// How the flow ended.
+    ///
+    /// [`FlowEnd::CancelledByRequester`] follows a `link_cancel` of the
+    /// requester alone. A closed stream gives [`FlowEnd::ClosedByPeer`].
+    pub end: FlowEnd,
+}
+
+impl ResponderResult {
+    /// Build the result of a flow that ended in the given way.
+    fn ended(request_id: String, end: FlowEnd) -> Self {
+        Self {
+            request_id,
+            linked: end == FlowEnd::Linked,
+            end,
+        }
+    }
 }
 
 /// Run the responder (target) side of the link flow.
@@ -788,6 +974,9 @@ where
 ///
 /// Both hooks are async. The caller can therefore write a file or take
 /// a lock with no block of a tokio worker.
+///
+/// Every end of the flow writes one log line that names the end. Every
+/// early return ends the request at once and frees the inbound slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     stream: &mut S,
@@ -810,6 +999,61 @@ where
     Answer: FnOnce() -> AnswerFut,
     AnswerFut: std::future::Future<Output = Result<(), TrustError>>,
 {
+    let mut created: Option<String> = None;
+    let flow = respond(
+        stream,
+        outcome,
+        local_display_name,
+        manager,
+        decision,
+        decide,
+        |request_id: &str| {
+            created = Some(request_id.to_string());
+            on_request_created(request_id);
+        },
+        on_symbols,
+        on_verified,
+        on_answer,
+    )
+    .await;
+    match flow {
+        Ok(result) => {
+            log_flow_end("responder", created.as_deref(), result.end);
+            Ok(result)
+        }
+        Err(FlowError { end, error }) => {
+            log_flow_end("responder", created.as_deref(), end);
+            Err(error)
+        }
+    }
+}
+
+/// Run the responder flow and name its end.
+///
+/// The flow is the one of [`run_responder_with_verify_hook`]. An error
+/// carries the end of the flow for the log line.
+#[allow(clippy::too_many_arguments)]
+async fn respond<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
+    stream: &mut S,
+    outcome: HandshakeOutcome,
+    local_display_name: &str,
+    manager: &Arc<Mutex<LinkManager>>,
+    decision: Dec,
+    decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
+    on_request_created: impl FnOnce(&str),
+    on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
+    on_verified: Hook,
+    on_answer: Answer,
+) -> Result<ResponderResult, FlowError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    Dec: std::future::Future<Output = ResponderDecision>,
+    Fut: std::future::Future<Output = Option<usize>>,
+    Hook: FnOnce() -> HookFut,
+    HookFut: std::future::Future<Output = ()>,
+    Answer: FnOnce() -> AnswerFut,
+    AnswerFut: std::future::Future<Output = Result<(), TrustError>>,
+{
     let peer_id = outcome.peer_device_id().clone();
 
     // The session carries at most the link stream.
@@ -822,7 +1066,9 @@ where
     // A link_info without a known kind ends the stream here, before any
     // request exists.
     let (peer_name, kind) = {
-        let msg = recv_link_msg(stream, &mut session, &mut link_sid).await?;
+        let msg = recv_link_msg(stream, &mut session, &mut link_sid)
+            .await
+            .map_err(read_failed)?;
         match msg {
             LinkMsg::LinkInfo { display_name, kind } => {
                 (display_name, kind_of_link_info(kind.as_deref())?)
@@ -831,7 +1077,8 @@ where
                 return Err(TrustError::Io {
                     context: "expected link_info from initiator".to_string(),
                     source: std::io::Error::other("protocol error"),
-                });
+                }
+                .into());
             }
         }
     };
@@ -870,14 +1117,13 @@ where
                 },
             )
             .await?;
-            return Ok(ResponderResult {
-                request_id: String::new(),
-                linked: false,
-                cancelled_by_requester: false,
-            });
+            return Ok(ResponderResult::ended(String::new(), FlowEnd::Denied));
         }
-        Err(other) => return Err(other),
+        Err(other) => return Err(other.into()),
     };
+
+    // The guard ends the request on every early return below.
+    let mut guard = RequestGuard::arm(manager, &request_id);
 
     // Notify the caller so it can register the rendezvous channels.
     on_request_created(&request_id);
@@ -924,44 +1170,36 @@ where
                     // initiator is LinkCancel. EOF and StreamClosed
                     // mean the requester dropped the connection.
                     match read_result {
-                        Err(_) | Ok(None) => {
-                            let _ = manager.lock().map(|mut m| {
-                                let _ = m.cancel(&request_id);
-                            });
-                            return Ok(ResponderResult {
-                                request_id,
-                                linked: false,
-                                cancelled_by_requester: false,
-                            });
+                        Err(error) => {
+                            guard.cancel();
+                            let end = read_failure_end(&error);
+                            return Ok(ResponderResult::ended(request_id, end));
+                        }
+                        Ok(None) => {
+                            guard.cancel();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::Failed));
                         }
                         Ok(Some(MuxEvent::StreamClosed { .. })) => {
-                            let _ = manager.lock().map(|mut m| {
-                                let _ = m.cancel(&request_id);
-                            });
-                            return Ok(ResponderResult {
-                                request_id,
-                                linked: false,
-                                cancelled_by_requester: false,
-                            });
+                            guard.cancel();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::ClosedByPeer));
                         }
                         Ok(Some(MuxEvent::Data { data, .. })) => {
                             // LinkCancel is the one legitimate message
                             // during the pending window.
                             if let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data) {
-                                let _ = manager.lock().map(|mut m| {
-                                    let _ = m.cancel(&request_id);
-                                });
-                                return Ok(ResponderResult {
+                                guard.cancel();
+                                return Ok(ResponderResult::ended(
                                     request_id,
-                                    linked: false,
-                                    cancelled_by_requester: true,
-                                });
+                                    FlowEnd::CancelledByRequester,
+                                ));
                             }
+                            // The guard ends the request.
                             return Err(TrustError::Io {
                                 context: "unexpected data from requester during pending window"
                                     .to_string(),
                                 source: std::io::Error::other("protocol error"),
-                            });
+                            }
+                            .into());
                         }
                         Ok(Some(_)) => {
                             // Non-data frame (e.g. StreamOpened): ignore
@@ -976,25 +1214,29 @@ where
 
     if resolved != PendingEnd::Answered(ResponderDecision::Allow) {
         // The IPC handler may have already transitioned the state.
-        // Ignore errors from deny(). The lock guard is scoped to
-        // this block and dropped before the next await point.
+        // A failed deny leaves the request to the guard. The lock guard
+        // is scoped to this block and dropped before the next await
+        // point.
         {
-            let deny_result = manager.lock().map(|mut m| {
-                let _ = m.deny(&request_id);
-            });
-            if deny_result.is_err() {
-                return Err(TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                });
+            let denied = manager.lock().map(|mut m| m.deny(&request_id).is_ok());
+            match denied {
+                Ok(true) => guard.disarm(),
+                Ok(false) => {}
+                Err(_) => {
+                    return Err(TrustError::Io {
+                        context: "lock link manager".to_string(),
+                        source: std::io::Error::other("poisoned"),
+                    }
+                    .into());
+                }
             }
         }
         // A deny by the person carries no reason. The end of the
         // pending window carries the timeout reason, so the dialer
         // reports an expiry and not a deny.
-        let reason = match resolved {
-            PendingEnd::Expired => Some(REASON_TIMEOUT.to_string()),
-            PendingEnd::Answered(_) => None,
+        let (reason, end) = match resolved {
+            PendingEnd::Expired => (Some(REASON_TIMEOUT.to_string()), FlowEnd::Expired),
+            PendingEnd::Answered(_) => (None, FlowEnd::Denied),
         };
         send_link_msg(
             stream,
@@ -1003,11 +1245,7 @@ where
             &LinkMsg::LinkDeny { reason },
         )
         .await?;
-        return Ok(ResponderResult {
-            request_id,
-            linked: false,
-            cancelled_by_requester: false,
-        });
+        return Ok(ResponderResult::ended(request_id, end));
     }
 
     // The allow of the person is the consent of this end. The rest of
@@ -1023,6 +1261,7 @@ where
             &mut frame_reader,
             link_stream_id,
             manager,
+            guard,
             request_id,
             on_symbols,
             on_verified,
@@ -1070,31 +1309,33 @@ where
                             if let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data) {
                                 // The requester cancelled. Abort the
                                 // verification: no trust record.
-                                let _ = manager.lock().map(|mut m| {
-                                    let _ = m.cancel(&request_id);
-                                });
-                                return Ok(ResponderResult {
+                                guard.cancel();
+                                return Ok(ResponderResult::ended(
                                     request_id,
-                                    linked: false,
-                                    cancelled_by_requester: true,
-                                });
+                                    FlowEnd::CancelledByRequester,
+                                ));
                             }
                             // Any other message is a protocol error.
+                            // The guard ends the request.
                             return Err(TrustError::Io {
                                 context: "unexpected data during verification".to_string(),
                                 source: std::io::Error::other("protocol error"),
-                            });
+                            }
+                            .into());
                         }
-                        Ok(Some(MuxEvent::StreamClosed { .. })) | Err(_) | Ok(None) => {
+                        Ok(Some(MuxEvent::StreamClosed { .. })) => {
                             // The requester disconnected. Abort.
-                            let _ = manager.lock().map(|mut m| {
-                                let _ = m.cancel(&request_id);
-                            });
-                            return Ok(ResponderResult {
-                                request_id,
-                                linked: false,
-                                cancelled_by_requester: true,
-                            });
+                            guard.cancel();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::ClosedByPeer));
+                        }
+                        Err(error) => {
+                            guard.cancel();
+                            let end = read_failure_end(&error);
+                            return Ok(ResponderResult::ended(request_id, end));
+                        }
+                        Ok(None) => {
+                            guard.cancel();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::Failed));
                         }
                         Ok(Some(_)) => {
                             // Non-data frame (e.g. StreamOpened): ignore.
@@ -1129,11 +1370,9 @@ where
                     match mgr.find(&request_id) {
                         Some(req) if req.state.to_string() == "verifying" => {}
                         _ => {
-                            return Ok(ResponderResult {
-                                request_id,
-                                linked: false,
-                                cancelled_by_requester: false,
-                            });
+                            // The cancel ended the request already.
+                            guard.disarm();
+                            return Ok(ResponderResult::ended(request_id, FlowEnd::Failed));
                         }
                     }
                 }
@@ -1151,14 +1390,11 @@ where
                     if let Ok(Ok(Some(MuxEvent::Data { data, .. }))) = drain
                         && let Ok(LinkMsg::LinkCancel {}) = decode_msg(&data)
                     {
-                        let _ = manager.lock().map(|mut m| {
-                            let _ = m.cancel(&request_id);
-                        });
-                        return Ok(ResponderResult {
+                        guard.cancel();
+                        return Ok(ResponderResult::ended(
                             request_id,
-                            linked: false,
-                            cancelled_by_requester: true,
-                        });
+                            FlowEnd::CancelledByRequester,
+                        ));
                     }
                 }
 
@@ -1232,60 +1468,55 @@ where
                                 // flow of that peer therefore starts
                                 // at once, and waits for no expiry.
                                 if let Err(failure) = on_answer().await {
-                                    let _ = manager.lock().map(|mut m| {
-                                        let _ = m.cancel(&request_id);
-                                    });
-                                    return Err(failure);
+                                    guard.cancel();
+                                    return Err(failure.into());
                                 }
                                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                                     context: "lock link manager".to_string(),
                                     source: std::io::Error::other("poisoned"),
                                 })?;
                                 mgr.complete_link(&request_id, Direction::Inbound)?;
-                                Ok(ResponderResult {
-                                    request_id,
-                                    linked: true,
-                                    cancelled_by_requester: false,
-                                })
+                                guard.disarm();
+                                Ok(ResponderResult::ended(request_id, FlowEnd::Linked))
                             }
                             Ok(LinkMsg::LinkCancel {}) => {
-                                let _ = manager.lock().map(|mut m| {
-                                    let _ = m.cancel(&request_id);
-                                });
-                                Ok(ResponderResult {
+                                guard.cancel();
+                                Ok(ResponderResult::ended(
                                     request_id,
-                                    linked: false,
-                                    cancelled_by_requester: true,
-                                })
+                                    FlowEnd::CancelledByRequester,
+                                ))
                             }
                             _ => {
-                                let _ = manager.lock().map(|mut m| {
-                                    let _ = m.cancel(&request_id);
-                                });
-                                Ok(ResponderResult {
-                                    request_id,
-                                    linked: false,
-                                    cancelled_by_requester: false,
-                                })
+                                guard.cancel();
+                                Ok(ResponderResult::ended(request_id, FlowEnd::Failed))
                             }
                         }
                     }
-                    // EOF, stream closed, error, or timeout: no ack.
-                    _ => {
-                        let _ = manager.lock().map(|mut m| {
-                            let _ = m.cancel(&request_id);
-                        });
-                        Ok(ResponderResult {
-                            request_id,
-                            linked: false,
-                            cancelled_by_requester: false,
-                        })
+                    Ok(Ok(Some(MuxEvent::StreamClosed { .. }))) => {
+                        guard.cancel();
+                        Ok(ResponderResult::ended(request_id, FlowEnd::ClosedByPeer))
+                    }
+                    Ok(Err(error)) => {
+                        guard.cancel();
+                        let end = read_failure_end(&error);
+                        Ok(ResponderResult::ended(request_id, end))
+                    }
+                    // The window ran out with no answer of the peer.
+                    Err(_) => {
+                        guard.cancel();
+                        Ok(ResponderResult::ended(request_id, FlowEnd::Expired))
+                    }
+                    // Another frame is no answer of this flow.
+                    Ok(Ok(_)) => {
+                        guard.cancel();
+                        Ok(ResponderResult::ended(request_id, FlowEnd::Failed))
                     }
                 }
             } else {
                 // The check of the pick counted the failure and ended
                 // the request. A second record would count it twice.
-                //
+                guard.disarm();
+
                 // Send verify_result ok=false. The pick was wrong, so
                 // the message carries no reason.
                 send_link_msg(
@@ -1300,44 +1531,50 @@ where
                 )
                 .await?;
 
-                Ok(ResponderResult {
-                    request_id,
-                    linked: false,
-                    cancelled_by_requester: false,
-                })
+                Ok(ResponderResult::ended(request_id, FlowEnd::Failed))
             }
         }
         None => {
-            // No pick arrived inside the verification window. Record a
-            // failure.
-            {
+            // No pick arrived. Either the verification window ran out,
+            // or the client of this end gave the open pick up. This end
+            // validates the pick, so both count one failure.
+            //
+            // A window that ran out gives the timeout reason, so the
+            // dialer reports an expiry. A pick that the client gave up
+            // is a failure, so the message carries no reason.
+            let window_over = {
                 let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                     context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
+                let window_over = match mgr.find(&request_id) {
+                    Some(req) if req.state.is_open() => req.is_expired(),
+                    Some(req) => req.state == RequestState::Expired,
+                    None => true,
+                };
                 let _ = mgr.record_failure(&request_id, Direction::Inbound);
-            }
+                window_over
+            };
+            guard.disarm();
+            let (reason, end) = if window_over {
+                (Some(REASON_TIMEOUT.to_string()), FlowEnd::Expired)
+            } else {
+                (None, FlowEnd::Failed)
+            };
 
-            // The window ran out, so the message carries the timeout
-            // reason. The dialer then reports an expiry and not a
-            // failed verification.
             send_link_msg(
                 stream,
                 &mut session,
                 link_stream_id,
                 &LinkMsg::VerifyResult {
                     ok: false,
-                    reason: Some(REASON_TIMEOUT.to_string()),
+                    reason,
                     nonce: None,
                 },
             )
             .await?;
 
-            Ok(ResponderResult {
-                request_id,
-                linked: false,
-                cancelled_by_requester: false,
-            })
+            Ok(ResponderResult::ended(request_id, end))
         }
     }
 }
@@ -1362,6 +1599,8 @@ where
 /// flow with no write. The failure counter of a grant flow lives at
 /// the dialer. That end validates the pick, so this end counts
 /// nothing.
+///
+/// `guard` owns the request of this end. Every early return ends it.
 #[allow(clippy::too_many_arguments)]
 async fn run_grant_responder<S, Hook, HookFut, Answer, AnswerFut>(
     stream: &mut S,
@@ -1369,11 +1608,12 @@ async fn run_grant_responder<S, Hook, HookFut, Answer, AnswerFut>(
     frame_reader: &mut FrameReader,
     link_stream_id: u32,
     manager: &Arc<Mutex<LinkManager>>,
+    mut guard: RequestGuard<'_>,
     request_id: String,
     on_symbols: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     on_verified: Hook,
     on_answer: Answer,
-) -> Result<ResponderResult, TrustError>
+) -> Result<ResponderResult, FlowError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     Hook: FnOnce() -> HookFut,
@@ -1409,15 +1649,11 @@ where
         }
     };
 
-    // End the request of this end and free its slot.
+    // End the request of this end as a failed verification and free its
+    // slot. This end validates no pick, so the counter stays.
     let end_request = |request_id: &str| {
         let _ = manager.lock().map(|mut m| {
             let _ = m.record_failure(request_id, Direction::Inbound);
-        });
-    };
-    let cancel_request = |request_id: &str| {
-        let _ = manager.lock().map(|mut m| {
-            let _ = m.cancel(request_id);
         });
     };
 
@@ -1432,6 +1668,7 @@ where
                 // person reads the expiry and not a closed stream.
                 Err(_) => {
                     end_request(&request_id);
+                    guard.disarm();
                     let _ = send_link_msg(
                         stream,
                         session,
@@ -1443,16 +1680,14 @@ where
                         },
                     )
                     .await;
-                    return Ok(ResponderResult {
-                        request_id,
-                        linked: false,
-                        cancelled_by_requester: false,
-                    });
+                    return Ok(ResponderResult::ended(request_id, FlowEnd::Expired));
                 }
                 Ok(read) => read,
             };
 
         match event {
+            // A body that decodes as no message ends the flow. The
+            // guard ends the request.
             Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data)? {
                 // The result of the dialer carries the value of this
                 // flow. The acknowledgement of this end returns it.
@@ -1468,47 +1703,57 @@ where
                     nonce: None,
                     ..
                 } => {
-                    cancel_request(&request_id);
+                    guard.cancel();
                     return Err(TrustError::Io {
                         context: "the result of the dialer carries no nonce".to_string(),
                         source: std::io::Error::other("protocol error"),
-                    });
+                    }
+                    .into());
                 }
-                LinkMsg::VerifyResult { ok: false, .. } => {
+                LinkMsg::VerifyResult {
+                    ok: false, reason, ..
+                } => {
                     // The pick of the person at the dialer was wrong,
                     // or the window of that end ran out.
                     end_request(&request_id);
-                    return Ok(ResponderResult {
-                        request_id,
-                        linked: false,
-                        cancelled_by_requester: false,
-                    });
+                    guard.disarm();
+                    let end = if is_timeout(reason.as_deref()) {
+                        FlowEnd::Expired
+                    } else {
+                        FlowEnd::Failed
+                    };
+                    return Ok(ResponderResult::ended(request_id, end));
                 }
                 LinkMsg::LinkCancel {} => {
-                    cancel_request(&request_id);
-                    return Ok(ResponderResult {
+                    guard.cancel();
+                    return Ok(ResponderResult::ended(
                         request_id,
-                        linked: false,
-                        cancelled_by_requester: true,
-                    });
+                        FlowEnd::CancelledByRequester,
+                    ));
                 }
                 // Every other message is a protocol error.
                 _ => {
-                    cancel_request(&request_id);
+                    guard.cancel();
                     return Err(TrustError::Io {
                         context: "unexpected message during the grant verification".to_string(),
                         source: std::io::Error::other("protocol error"),
-                    });
+                    }
+                    .into());
                 }
             },
             // The dialer went away.
-            Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
-                cancel_request(&request_id);
-                return Ok(ResponderResult {
-                    request_id,
-                    linked: false,
-                    cancelled_by_requester: true,
-                });
+            Ok(Some(MuxEvent::StreamClosed { .. })) => {
+                guard.cancel();
+                return Ok(ResponderResult::ended(request_id, FlowEnd::ClosedByPeer));
+            }
+            Err(error) => {
+                guard.cancel();
+                let end = read_failure_end(&error);
+                return Ok(ResponderResult::ended(request_id, end));
+            }
+            Ok(None) => {
+                guard.cancel();
+                return Ok(ResponderResult::ended(request_id, FlowEnd::Failed));
             }
             // Another frame carries no work of this flow.
             Ok(Some(_)) => continue,
@@ -1519,7 +1764,8 @@ where
     // the key. The first hook runs before the write of this end.
     on_verified().await;
 
-    // This end writes its control-link marker first.
+    // This end writes its control-link marker first. A failed write
+    // leaves the request to the guard.
     {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
             context: "lock link manager".to_string(),
@@ -1527,6 +1773,7 @@ where
         })?;
         mgr.complete_link(&request_id, Direction::Inbound)?;
     }
+    guard.disarm();
 
     // The second hook runs on the committed marker, before the answer
     // of this end leaves. The command at the dialer therefore finds
@@ -1562,11 +1809,7 @@ where
     };
     let _ = tokio::time::timeout(end_bound, frame_reader.read_event(stream, session)).await;
 
-    Ok(ResponderResult {
-        request_id,
-        linked: true,
-        cancelled_by_requester: false,
-    })
+    Ok(ResponderResult::ended(request_id, FlowEnd::Linked))
 }
 
 // ---------------------------------------------------------------------------
@@ -1579,8 +1822,11 @@ pub struct InitiatorResult {
     pub request_id: String,
     /// Whether the link succeeded.
     pub linked: bool,
-    /// Whether the user cancelled the request.
-    pub cancelled: bool,
+    /// How the flow ended.
+    ///
+    /// [`FlowEnd::CancelledByRequester`] follows a cancel of the user at
+    /// this end alone. This end then sends `link_cancel`.
+    pub end: FlowEnd,
     /// The derived verification triple (set when verification starts).
     pub triple: Option<[u8; verify::TRIPLE_LEN]>,
     /// The reason of a deny by the target, when the target sent one.
@@ -1594,6 +1840,38 @@ pub struct InitiatorResult {
     /// flow holds `None` here. A flow that ends before the pick holds
     /// `None` as well.
     pub pick_correct: Option<bool>,
+}
+
+impl InitiatorResult {
+    /// Build the result of a flow that ended in the given way.
+    fn ended(request_id: String, end: FlowEnd) -> Self {
+        Self {
+            request_id,
+            linked: end == FlowEnd::Linked,
+            end,
+            triple: None,
+            deny_reason: None,
+            pick_correct: None,
+        }
+    }
+
+    /// Add the triple of the verification.
+    fn with_triple(mut self, triple: [u8; verify::TRIPLE_LEN]) -> Self {
+        self.triple = Some(triple);
+        self
+    }
+
+    /// Add the reason of a deny by the target.
+    fn with_deny_reason(mut self, reason: Option<String>) -> Self {
+        self.deny_reason = reason;
+        self
+    }
+
+    /// Add the check of the pick at this end.
+    fn with_pick(mut self, correct: bool) -> Self {
+        self.pick_correct = Some(correct);
+        self
+    }
 }
 
 /// Run the initiator (requester) side of the link flow.
@@ -1671,6 +1949,14 @@ where
 ///
 /// The callback is async. The caller can therefore wait for a person
 /// over a cross-process channel, with no block of a tokio worker.
+///
+/// A signal on `cancel_rx` while the pick is open ends a flow of the
+/// grant kind. The caller sends it when the client of the pick goes
+/// away. This end validates the pick, so the flow counts one failure.
+/// It then sends `link_cancel` and ends the request.
+///
+/// Every end of the flow writes one log line that names the end. Every
+/// early return ends the request at once and frees the outbound slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator_with_pick<S, Fut>(
     stream: &mut S,
@@ -1690,7 +1976,8 @@ where
 {
     // Whether a frame of the target arrived on the link stream.
     let mut peer_frame_seen = false;
-    let result = run_initiator_flow(
+    let mut created: Option<String> = None;
+    let flow = run_initiator_flow(
         &mut peer_frame_seen,
         stream,
         outcome,
@@ -1699,11 +1986,24 @@ where
         kind,
         manager,
         cancel_rx,
-        on_request_created,
+        |request_id: &str| {
+            created = Some(request_id.to_string());
+            on_request_created(request_id);
+        },
         on_verify,
         decide,
     )
     .await;
+    let result = match flow {
+        Ok(result) => {
+            log_flow_end("initiator", created.as_deref(), result.end);
+            Ok(result)
+        }
+        Err(FlowError { end, error }) => {
+            log_flow_end("initiator", created.as_deref(), end);
+            Err(error)
+        }
+    };
     match result {
         // The target answered first, so this alert is a session close.
         Err(TrustError::PeerRejected) if peer_frame_seen => Err(TrustError::Io {
@@ -1748,15 +2048,23 @@ const ACK_WAIT_FLOOR_SECS: u64 = 5;
 /// It therefore never admits the grant.
 ///
 /// The failure counter of this end counts a wrong pick and an expiry,
-/// because this end validates the pick.
+/// because this end validates the pick. It also counts a pick that the
+/// client of this end gave up. A signal on `cancel_rx` while the pick
+/// is open marks that end. The flow then drops the pick and sends
+/// `link_cancel`, so the peer ends its request at once.
+///
+/// `guard` owns the request of this end. Every early return ends it.
+#[allow(clippy::too_many_arguments)]
 async fn run_grant_initiator<S, Fut>(
     stream: &mut S,
     session: &mut Session,
     link_stream_id: u32,
     manager: &Arc<Mutex<LinkManager>>,
+    mut guard: RequestGuard<'_>,
     request_id: String,
+    mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-) -> Result<InitiatorResult, TrustError>
+) -> Result<InitiatorResult, FlowError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     Fut: std::future::Future<Output = Option<usize>>,
@@ -1779,6 +2087,8 @@ where
     enum PickEnd {
         /// The person answered, or the window of the caller ran out.
         Answer(Option<usize>),
+        /// The client of this end went away while the pick was open.
+        Abandoned,
         /// The peer sent a message that no honest peer sends now.
         Violation,
         /// The peer ended the ceremony without a link.
@@ -1788,18 +2098,27 @@ where
         PeerFailed(Option<String>),
         /// The peer cancelled the flow.
         Cancelled,
-        /// The stream of the peer ended.
-        Closed,
+        /// The stream of the peer ended. The value names the end.
+        Closed(FlowEnd),
     }
 
     let window = std::time::Duration::from_secs(VERIFICATION_WINDOW_SECS);
     let wait = async {
         let decide_fut = decide(request_id.clone(), cards, true_index);
         tokio::pin!(decide_fut);
+        // A cancel channel without a sender carries no cancel.
+        let mut cancel_open = true;
         loop {
             let read = frame_reader.read_event(stream, session);
             tokio::pin!(read);
             tokio::select! {
+                // The signal comes first. A caller that sends it keeps
+                // the pick open, so no empty pick wins the same poll.
+                biased;
+                cancel = &mut cancel_rx, if cancel_open => match cancel {
+                    Ok(()) => break PickEnd::Abandoned,
+                    Err(_) => cancel_open = false,
+                },
                 pick = &mut decide_fut => break PickEnd::Answer(pick),
                 event = &mut read => match event {
                     Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data) {
@@ -1815,9 +2134,11 @@ where
                         // for the pick of this end.
                         _ => break PickEnd::Violation,
                     },
-                    Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
-                        break PickEnd::Closed;
+                    Ok(Some(MuxEvent::StreamClosed { .. })) => {
+                        break PickEnd::Closed(FlowEnd::ClosedByPeer);
                     }
+                    Err(error) => break PickEnd::Closed(read_failure_end(&error)),
+                    Ok(None) => break PickEnd::Closed(FlowEnd::Failed),
                     // Another frame carries no work of this flow.
                     Ok(Some(_)) => continue,
                 },
@@ -1830,19 +2151,14 @@ where
         .await
         .unwrap_or(PickEnd::Answer(None));
 
-    let cancel_request = || {
-        let _ = manager.lock().map(|mut mgr| {
-            let _ = mgr.cancel(&request_id);
-        });
-    };
-
     let pick = match end {
         PickEnd::Violation => {
-            cancel_request();
+            guard.cancel();
             return Err(TrustError::Io {
                 context: "the peer answered before the pick of this end".to_string(),
                 source: std::io::Error::other("protocol error"),
-            });
+            }
+            .into());
         }
         // The ceremony ended at the peer. The counter of this end
         // rises, because this end validates the pick.
@@ -1854,41 +2170,41 @@ where
                 })?;
                 let _ = mgr.record_failure(&request_id, Direction::Outbound);
             }
+            guard.disarm();
             if is_timeout(reason.as_deref()) {
-                return Err(TrustError::VerificationTimeout);
+                return Err(FlowError::new(
+                    FlowEnd::Expired,
+                    TrustError::VerificationTimeout,
+                ));
             }
-            return Ok(InitiatorResult {
-                request_id,
-                linked: false,
-                cancelled: false,
-                triple: Some(triple),
-                deny_reason: None,
-                pick_correct: None,
-            });
+            return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed).with_triple(triple));
         }
+        // The protocol gives the peer no cancel here, so the cancel
+        // ends the flow as a failure.
         PickEnd::Cancelled => {
-            cancel_request();
-            return Ok(InitiatorResult {
-                request_id,
-                linked: false,
-                cancelled: true,
-                triple: Some(triple),
-                deny_reason: None,
-                pick_correct: None,
-            });
+            guard.cancel();
+            return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed).with_triple(triple));
         }
-        // The peer went away before the pick. The flow failed, and no
-        // person cancelled it.
-        PickEnd::Closed => {
-            cancel_request();
-            return Ok(InitiatorResult {
-                request_id,
-                linked: false,
-                cancelled: false,
-                triple: Some(triple),
-                deny_reason: None,
-                pick_correct: None,
-            });
+        // The peer went away before the pick. No person cancelled it.
+        PickEnd::Closed(end) => {
+            guard.cancel();
+            return Ok(InitiatorResult::ended(request_id, end).with_triple(triple));
+        }
+        // The client of this end went away with the pick open. The
+        // flow drops the pick and counts one failure, so a client that
+        // quits reads the cards for no attempt. The cancel then ends
+        // the request of the peer.
+        PickEnd::Abandoned => {
+            {
+                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+                    context: "lock link manager".to_string(),
+                    source: std::io::Error::other("poisoned"),
+                })?;
+                let _ = mgr.record_failure(&request_id, Direction::Outbound);
+            }
+            guard.disarm();
+            let _ = send_link_msg(stream, session, link_stream_id, &LinkMsg::LinkCancel {}).await;
+            return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed).with_triple(triple));
         }
         PickEnd::Answer(None) => {
             // No pick inside the window. The counter of this end rises,
@@ -1900,6 +2216,7 @@ where
                 })?;
                 let _ = mgr.record_failure(&request_id, Direction::Outbound);
             }
+            guard.disarm();
             let _ = send_link_msg(
                 stream,
                 session,
@@ -1911,7 +2228,10 @@ where
                 },
             )
             .await;
-            return Err(TrustError::VerificationTimeout);
+            return Err(FlowError::new(
+                FlowEnd::Expired,
+                TrustError::VerificationTimeout,
+            ));
         }
         PickEnd::Answer(Some(pick)) => pick,
     };
@@ -1926,6 +2246,7 @@ where
         mgr.validate_pick(&request_id, pick, Direction::Outbound)?
     };
     if !correct {
+        guard.disarm();
         send_link_msg(
             stream,
             session,
@@ -1937,14 +2258,9 @@ where
             },
         )
         .await?;
-        return Ok(InitiatorResult {
-            request_id,
-            linked: false,
-            cancelled: false,
-            triple: Some(triple),
-            deny_reason: None,
-            pick_correct: Some(false),
-        });
+        return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
+            .with_triple(triple)
+            .with_pick(false));
     }
 
     // The pick was correct. The peer writes its marker on this
@@ -1988,15 +2304,10 @@ where
                 // marker of the peer stands alone. The next run of the
                 // command completes the offer.
                 Err(_) => {
-                    cancel_request();
-                    return Ok(InitiatorResult {
-                        request_id,
-                        linked: false,
-                        cancelled: false,
-                        triple: Some(triple),
-                        deny_reason: None,
-                        pick_correct: Some(true),
-                    });
+                    guard.cancel();
+                    return Ok(InitiatorResult::ended(request_id, FlowEnd::Expired)
+                        .with_triple(triple)
+                        .with_pick(true));
                 }
                 Ok(read) => read,
             };
@@ -2006,52 +2317,60 @@ where
             Ok(Some(MuxEvent::Data { data, .. })) => match decode_msg(&data) {
                 Ok(LinkMsg::LinkAck { nonce: answer }) => {
                     if !nonce_matches(&nonce, answer.as_ref()) {
-                        cancel_request();
+                        guard.cancel();
                         return Err(TrustError::Io {
                             context:
                                 "the acknowledgement of the peer answers no result of this end"
                                     .to_string(),
                             source: std::io::Error::other("protocol error"),
-                        });
+                        }
+                        .into());
                     }
                     break;
                 }
+                // The protocol gives the peer no cancel here, so the
+                // cancel ends the flow as a failure.
                 Ok(LinkMsg::LinkCancel {}) => {
-                    cancel_request();
-                    return Ok(InitiatorResult {
-                        request_id,
-                        linked: false,
-                        cancelled: true,
-                        triple: Some(triple),
-                        deny_reason: None,
-                        pick_correct: Some(true),
-                    });
+                    guard.cancel();
+                    return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
+                        .with_triple(triple)
+                        .with_pick(true));
                 }
                 _ => {
-                    cancel_request();
+                    guard.cancel();
                     return Err(TrustError::Io {
                         context: "unexpected message after the pick".to_string(),
                         source: std::io::Error::other("protocol error"),
-                    });
+                    }
+                    .into());
                 }
             },
             // The peer went away before its answer.
-            Ok(Some(MuxEvent::StreamClosed { .. })) | Ok(None) | Err(_) => {
-                cancel_request();
-                return Ok(InitiatorResult {
-                    request_id,
-                    linked: false,
-                    cancelled: false,
-                    triple: Some(triple),
-                    deny_reason: None,
-                    pick_correct: Some(true),
-                });
+            Ok(Some(MuxEvent::StreamClosed { .. })) => {
+                guard.cancel();
+                return Ok(InitiatorResult::ended(request_id, FlowEnd::ClosedByPeer)
+                    .with_triple(triple)
+                    .with_pick(true));
+            }
+            Err(error) => {
+                guard.cancel();
+                let end = read_failure_end(&error);
+                return Ok(InitiatorResult::ended(request_id, end)
+                    .with_triple(triple)
+                    .with_pick(true));
+            }
+            Ok(None) => {
+                guard.cancel();
+                return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
+                    .with_triple(triple)
+                    .with_pick(true));
             }
             Ok(Some(_)) => continue,
         }
     }
 
-    // The peer holds its marker now. The grant of this end follows.
+    // The peer holds its marker now. The grant of this end follows. A
+    // failed write leaves the request to the guard.
     {
         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
             context: "lock link manager".to_string(),
@@ -2059,21 +2378,18 @@ where
         })?;
         mgr.complete_link(&request_id, Direction::Outbound)?;
     }
+    guard.disarm();
 
-    Ok(InitiatorResult {
-        request_id,
-        linked: true,
-        cancelled: false,
-        triple: Some(triple),
-        deny_reason: None,
-        pick_correct: Some(true),
-    })
+    Ok(InitiatorResult::ended(request_id, FlowEnd::Linked)
+        .with_triple(triple)
+        .with_pick(true))
 }
 
 /// Run the initiator flow and record the first frame of the target.
 ///
 /// The caller owns the `peer_frame_seen` flag. It reads the flag after
 /// the flow, so it can tell a handshake refusal from a session close.
+/// An error carries the end of the flow for the log line.
 #[allow(clippy::too_many_arguments)]
 async fn run_initiator_flow<S, Fut>(
     peer_frame_seen: &mut bool,
@@ -2087,7 +2403,7 @@ async fn run_initiator_flow<S, Fut>(
     on_request_created: impl FnOnce(&str),
     on_verify: impl FnOnce(&str, &[u8; verify::TRIPLE_LEN]),
     decide: impl FnOnce(String, [[u8; 3]; 3], usize) -> Fut,
-) -> Result<InitiatorResult, TrustError>
+) -> Result<InitiatorResult, FlowError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     Fut: std::future::Future<Output = Option<usize>>,
@@ -2146,20 +2462,16 @@ where
                 display_name
             }
             LinkMsg::LinkDeny { reason } => {
-                return Ok(InitiatorResult {
-                    request_id: String::new(),
-                    linked: false,
-                    cancelled: false,
-                    triple: None,
-                    deny_reason: reason,
-                    pick_correct: None,
-                });
+                return Ok(
+                    InitiatorResult::ended(String::new(), FlowEnd::Denied).with_deny_reason(reason)
+                );
             }
             _ => {
                 return Err(TrustError::Io {
                     context: "expected link_info from target".to_string(),
                     source: std::io::Error::other("protocol error"),
-                });
+                }
+                .into());
             }
         }
     };
@@ -2174,6 +2486,9 @@ where
         mgr.set_outbound_name(&peer_name);
         id
     };
+
+    // The guard ends the request on every early return below.
+    let mut guard = RequestGuard::arm(manager, &request_id);
 
     // Notify the caller so it can capture the outbound request ID
     // for disconnect cancellation.
@@ -2216,9 +2531,7 @@ where
     let (msg, mut cancel_rx) = match outcome {
         PendingOutcome::Msg(m, crx) => (m, crx),
         PendingOutcome::UserCancel => {
-            let _ = manager.lock().map(|mut mgr| {
-                let _ = mgr.cancel(&request_id);
-            });
+            guard.cancel();
             let _ = send_link_msg(
                 stream,
                 &mut session,
@@ -2226,44 +2539,43 @@ where
                 &LinkMsg::LinkCancel {},
             )
             .await;
-            return Ok(InitiatorResult {
+            return Ok(InitiatorResult::ended(
                 request_id,
-                linked: false,
-                cancelled: true,
-                triple: None,
-                deny_reason: None,
-                pick_correct: None,
-            });
+                FlowEnd::CancelledByRequester,
+            ));
         }
         PendingOutcome::ReadError(e) => {
-            let _ = manager.lock().map(|mut mgr| {
-                let _ = mgr.cancel(&request_id);
-            });
+            guard.cancel();
+            let end = read_failure_end(&e);
             // An alert keeps its kind. The caller owns the refusal
             // window, and it decides whether a late alert is a refusal.
             if matches!(e, TrustError::PeerRejected) || e.to_string().contains("read frame len") {
-                return Err(e);
+                return Err(FlowError::new(end, e));
             }
             // The read bound of the pending phase ran out. The grant
             // flow reports that expiry to its client.
             if is_read_timeout(&e)
                 && let Some(expiry) = grant_expiry(kind)
             {
-                return Err(expiry);
+                return Err(FlowError::new(FlowEnd::Expired, expiry));
             }
-            return Err(TrustError::Io {
-                context: format!("waiting for target decision: {e}"),
-                source: std::io::Error::other("timeout"),
-            });
+            return Err(FlowError::new(
+                end,
+                TrustError::Io {
+                    context: format!("waiting for target decision: {e}"),
+                    source: std::io::Error::other("timeout"),
+                },
+            ));
         }
         PendingOutcome::Timeout => {
-            let _ = manager.lock().map(|mut mgr| {
-                let _ = mgr.cancel(&request_id);
-            });
-            return Err(grant_expiry(kind).unwrap_or(TrustError::Io {
-                context: "pending window expired waiting for target decision".to_string(),
-                source: std::io::Error::other("timeout"),
-            }));
+            guard.cancel();
+            return Err(FlowError::new(
+                FlowEnd::Expired,
+                grant_expiry(kind).unwrap_or(TrustError::Io {
+                    context: "pending window expired waiting for target decision".to_string(),
+                    source: std::io::Error::other("timeout"),
+                }),
+            ));
         }
     };
 
@@ -2280,7 +2592,9 @@ where
                     &mut session,
                     link_stream_id,
                     manager,
+                    guard,
                     request_id,
+                    cancel_rx,
                     decide,
                 )
                 .await;
@@ -2331,9 +2645,7 @@ where
             let (result_msg, mut cancel_rx) = match verify_outcome {
                 VerifyOutcome::Msg(m, crx) => (m, crx),
                 VerifyOutcome::UserCancel => {
-                    let _ = manager.lock().map(|mut mgr| {
-                        let _ = mgr.cancel(&request_id);
-                    });
+                    guard.cancel();
                     let _ = send_link_msg(
                         stream,
                         &mut session,
@@ -2341,39 +2653,34 @@ where
                         &LinkMsg::LinkCancel {},
                     )
                     .await;
-                    return Ok(InitiatorResult {
-                        request_id,
-                        linked: false,
-                        cancelled: true,
-                        triple: Some(triple),
-                        deny_reason: None,
-                        pick_correct: None,
-                    });
+                    return Ok(
+                        InitiatorResult::ended(request_id, FlowEnd::CancelledByRequester)
+                            .with_triple(triple),
+                    );
                 }
                 // A flow that ends without an answer frees its slot,
                 // like a flow that ends in the pending window. The next
                 // run of the command then starts a request of its own.
                 VerifyOutcome::Timeout => {
-                    let _ = manager.lock().map(|mut mgr| {
-                        let _ = mgr.cancel(&request_id);
-                    });
-                    return Err(grant_expiry(kind).unwrap_or(TrustError::Io {
-                        context: "verification window expired".to_string(),
-                        source: std::io::Error::other("timeout"),
-                    }));
+                    guard.cancel();
+                    return Err(FlowError::new(
+                        FlowEnd::Expired,
+                        grant_expiry(kind).unwrap_or(TrustError::Io {
+                            context: "verification window expired".to_string(),
+                            source: std::io::Error::other("timeout"),
+                        }),
+                    ));
                 }
                 VerifyOutcome::ReadError(e) => {
-                    let _ = manager.lock().map(|mut mgr| {
-                        let _ = mgr.cancel(&request_id);
-                    });
+                    guard.cancel();
                     // The read bound of the verification phase ran out.
                     // The grant flow reports that expiry to its client.
                     if is_read_timeout(&e)
                         && let Some(expiry) = grant_expiry(kind)
                     {
-                        return Err(expiry);
+                        return Err(FlowError::new(FlowEnd::Expired, expiry));
                     }
-                    return Err(e);
+                    return Err(read_failed(e));
                 }
             };
 
@@ -2383,9 +2690,7 @@ where
                     // now. A non-blocking poll on cancel_rx: if it
                     // fires, send LinkCancel instead of LinkAck.
                     if cancel_rx.try_recv().is_ok() {
-                        let _ = manager.lock().map(|mut mgr| {
-                            let _ = mgr.cancel(&request_id);
-                        });
+                        guard.cancel();
                         let _ = send_link_msg(
                             stream,
                             &mut session,
@@ -2393,17 +2698,15 @@ where
                             &LinkMsg::LinkCancel {},
                         )
                         .await;
-                        return Ok(InitiatorResult {
+                        return Ok(InitiatorResult::ended(
                             request_id,
-                            linked: false,
-                            cancelled: true,
-                            triple: Some(triple),
-                            deny_reason: None,
-                            pick_correct: None,
-                        });
+                            FlowEnd::CancelledByRequester,
+                        )
+                        .with_triple(triple));
                     }
 
-                    // Write trust on the requester side FIRST.
+                    // Write trust on the requester side FIRST. A failed
+                    // write leaves the request to the guard.
                     {
                         let mut mgr = manager.lock().map_err(|_| TrustError::Io {
                             context: "lock link manager".to_string(),
@@ -2411,6 +2714,7 @@ where
                         })?;
                         mgr.complete_link(&request_id, Direction::Outbound)?;
                     }
+                    guard.disarm();
 
                     // Send LinkAck so the target can write trust.
                     // Once the ack is sent, a later cancel is not a
@@ -2426,14 +2730,7 @@ where
                     )
                     .await?;
 
-                    Ok(InitiatorResult {
-                        request_id,
-                        linked: true,
-                        cancelled: false,
-                        triple: Some(triple),
-                        deny_reason: None,
-                        pick_correct: None,
-                    })
+                    Ok(InitiatorResult::ended(request_id, FlowEnd::Linked).with_triple(triple))
                 }
                 LinkMsg::VerifyResult {
                     ok: false, reason, ..
@@ -2445,26 +2742,26 @@ where
                         })?;
                         let _ = mgr.record_failure(&request_id, Direction::Outbound);
                     }
+                    guard.disarm();
                     // The window of the peer ran out before a pick. The
                     // grant flow reports that expiry to its client.
-                    if is_timeout(reason.as_deref())
-                        && let Some(expiry) = grant_expiry(kind)
-                    {
-                        return Err(expiry);
+                    let expired = is_timeout(reason.as_deref());
+                    if expired && let Some(expiry) = grant_expiry(kind) {
+                        return Err(FlowError::new(FlowEnd::Expired, expiry));
                     }
-                    Ok(InitiatorResult {
-                        request_id,
-                        linked: false,
-                        cancelled: false,
-                        triple: Some(triple),
-                        deny_reason: None,
-                        pick_correct: None,
-                    })
+                    let end = if expired {
+                        FlowEnd::Expired
+                    } else {
+                        FlowEnd::Failed
+                    };
+                    Ok(InitiatorResult::ended(request_id, end).with_triple(triple))
                 }
+                // The guard ends the request.
                 _ => Err(TrustError::Io {
                     context: "unexpected message during verification".to_string(),
                     source: std::io::Error::other("protocol error"),
-                }),
+                }
+                .into()),
             }
         }
         LinkMsg::LinkDeny { reason } => {
@@ -2478,42 +2775,31 @@ where
                 })?;
                 let _ = mgr.deny_outbound(&request_id);
             }
+            guard.disarm();
             // The pending window of the peer ran out. No person denied
             // the offer, so the grant flow reports the expiry.
-            if is_timeout(reason.as_deref())
-                && let Some(expiry) = grant_expiry(kind)
-            {
-                return Err(expiry);
+            let expired = is_timeout(reason.as_deref());
+            if expired && let Some(expiry) = grant_expiry(kind) {
+                return Err(FlowError::new(FlowEnd::Expired, expiry));
             }
-            Ok(InitiatorResult {
-                request_id,
-                linked: false,
-                cancelled: false,
-                triple: None,
-                deny_reason: reason,
-                pick_correct: None,
-            })
+            let end = if expired {
+                FlowEnd::Expired
+            } else {
+                FlowEnd::Denied
+            };
+            Ok(InitiatorResult::ended(request_id, end).with_deny_reason(reason))
         }
+        // The protocol gives the target no cancel, so the cancel ends
+        // the flow as a failure.
         LinkMsg::LinkCancel {} => {
-            {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-                let _ = mgr.cancel(&request_id);
-            }
-            Ok(InitiatorResult {
-                request_id,
-                linked: false,
-                cancelled: true,
-                triple: None,
-                deny_reason: None,
-                pick_correct: None,
-            })
+            guard.cancel();
+            Ok(InitiatorResult::ended(request_id, FlowEnd::Failed))
         }
+        // The guard ends the request.
         _ => Err(TrustError::Io {
             context: "unexpected message while pending".to_string(),
             source: std::io::Error::other("protocol error"),
-        }),
+        }
+        .into()),
     }
 }

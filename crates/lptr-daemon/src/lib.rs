@@ -265,8 +265,23 @@ pub enum AllowView {
 pub struct ResponderOutcome {
     /// Whether the link succeeded.
     pub linked: bool,
-    /// Whether the requester cancelled the flow.
-    pub cancelled_by_requester: bool,
+    /// How the flow ended.
+    pub end: lptr_trust::wire::FlowEnd,
+}
+
+impl ResponderOutcome {
+    /// Report whether the requester left the flow before its end.
+    ///
+    /// A `link_cancel` of the requester and a close of its stream both
+    /// count. The command of this end reports both as the cancel of the
+    /// requester. The IPC reply of this version does the same.
+    pub fn requester_left(&self) -> bool {
+        matches!(
+            self.end,
+            lptr_trust::wire::FlowEnd::CancelledByRequester
+                | lptr_trust::wire::FlowEnd::ClosedByPeer
+        )
+    }
 }
 
 /// The channel handles that the IPC `grant allow` handler uses after
@@ -2245,11 +2260,16 @@ impl Daemon {
             let outcome = match &responded {
                 Some(Ok(Ok(result))) => ResponderOutcome {
                     linked: result.linked,
-                    cancelled_by_requester: result.cancelled_by_requester,
+                    end: result.end,
+                },
+                // The safety bound ended the flow.
+                Some(Err(_)) => ResponderOutcome {
+                    linked: false,
+                    end: lptr_trust::wire::FlowEnd::Expired,
                 },
                 _ => ResponderOutcome {
                     linked: false,
-                    cancelled_by_requester: false,
+                    end: lptr_trust::wire::FlowEnd::Failed,
                 },
             };
             let _ = result_tx.send(outcome);
@@ -3181,7 +3201,7 @@ impl std::fmt::Debug for LinkOnlyEnd {
             LinkOnlyEnd::Done(result) => f
                 .debug_struct("Done")
                 .field("linked", &result.linked)
-                .field("cancelled_by_requester", &result.cancelled_by_requester)
+                .field("end", &result.end)
                 .finish(),
             LinkOnlyEnd::Failed(error) => {
                 f.debug_tuple("Failed").field(&error.to_string()).finish()

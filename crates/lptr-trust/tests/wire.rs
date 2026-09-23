@@ -1,0 +1,1076 @@
+//! Tests of the link runners at their ends.
+//!
+//! A case drives one end of a flow by hand over an in-memory connection.
+//! The other end runs the production runner of the crate. No TLS takes
+//! part: the runners read the frames of the mux alone.
+
+mod common;
+
+use common::{
+    MATERIAL, Point, Stores, break_file, capture, clear, lines_with, make_point, make_stores,
+    outcome_with,
+};
+use lptr_identity::DeviceId;
+use lptr_secure::SessionMode;
+use lptr_secure::mux::MuxEvent;
+use lptr_secure::session::{Session, read_frame, write_frame};
+use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS};
+use lptr_trust::wire::{
+    self, FlowEnd, LINK_NONCE_LEN, LinkMsg, LinkNonce, READ_TIMEOUT_SECS, ResponderDecision,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{DuplexStream, duplex};
+
+/// The buffer size of the in-memory connection.
+const DUPLEX_SIZE: usize = 64 * 1024;
+
+/// A CBOR body that decodes as no link message.
+///
+/// The body is a map with one field. It carries no `type` field, so the
+/// decode of the message fails.
+const UNDECODABLE: [u8; 4] = [0xA1, 0x61, b'x', 0x01];
+
+/// The nonce of a hand-made result.
+const SCRIPT_NONCE: [u8; LINK_NONCE_LEN] = [9u8; LINK_NONCE_LEN];
+
+// ---------------------------------------------------------------------------
+// The end that a case drives by hand
+// ---------------------------------------------------------------------------
+
+/// The end of the link stream that a case drives by hand.
+///
+/// Every call returns `None` when the connection ended. The case then
+/// reads the end of the runner under test.
+struct Script {
+    /// The connection of this end.
+    io: DuplexStream,
+    /// The mux state of this end.
+    session: Session,
+    /// The link stream.
+    stream_id: u32,
+}
+
+impl Script {
+    /// Open the link stream as the dialer and name the kind.
+    async fn dial(mut io: DuplexStream, target: &DeviceId, kind: LinkKind) -> Option<Self> {
+        let mut session = Session::new(target.clone(), SessionMode::LinkOnly, true);
+        let stream_id = session.mux_mut().open_stream("link").ok()?;
+        let open = session.mux().build_open_stream(stream_id, "link").ok()?;
+        write_frame(&mut io, &open).await.ok()?;
+        let mut script = Self {
+            io,
+            session,
+            stream_id,
+        };
+        script.send(&LinkMsg::link_info("Script", kind)).await?;
+        Some(script)
+    }
+
+    /// Answer the dialer as the target.
+    ///
+    /// The call reads the open frame and the `link_info` of the dialer.
+    /// It then sends its own `link_info` of the kind.
+    async fn answer(mut io: DuplexStream, dialer: &DeviceId, kind: LinkKind) -> Option<Self> {
+        let mut session = Session::new(dialer.clone(), SessionMode::LinkOnly, false);
+        let mut opened = None;
+        loop {
+            let frame = read_frame(&mut io).await.ok()?;
+            match session.mux_mut().process_frame(&frame).ok()? {
+                Some(MuxEvent::StreamOpened { stream_id, .. }) => opened = Some(stream_id),
+                Some(MuxEvent::Data { .. }) => break,
+                _ => continue,
+            }
+        }
+        let mut script = Self {
+            io,
+            session,
+            stream_id: opened?,
+        };
+        script.send(&LinkMsg::link_info("Script", kind)).await?;
+        Some(script)
+    }
+
+    /// Send one link message.
+    async fn send(&mut self, msg: &LinkMsg) -> Option<()> {
+        let body = wire::encode_msg(msg).ok()?;
+        self.send_raw(&body).await
+    }
+
+    /// Send one raw body on the link stream.
+    async fn send_raw(&mut self, body: &[u8]) -> Option<()> {
+        let frame = self
+            .session
+            .mux_mut()
+            .build_data_frame(self.stream_id, body)
+            .ok()?;
+        write_frame(&mut self.io, &frame).await.ok().map(|_| ())
+    }
+
+    /// Read the next link message of the runner under test.
+    async fn read(&mut self) -> Option<LinkMsg> {
+        loop {
+            let frame = read_frame(&mut self.io).await.ok()?;
+            match self.session.mux_mut().process_frame(&frame).ok()? {
+                Some(MuxEvent::Data { data, .. }) => return wire::decode_msg(&data).ok(),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Read the next link message and keep it when the check holds.
+    async fn expect(&mut self, check: impl Fn(&LinkMsg) -> bool) -> Option<LinkMsg> {
+        let msg = self.read().await?;
+        check(&msg).then_some(msg)
+    }
+}
+
+/// Report whether a message is `link_info`.
+fn is_info(msg: &LinkMsg) -> bool {
+    matches!(msg, LinkMsg::LinkInfo { .. })
+}
+
+/// Report whether a message is `verify_start`.
+fn is_start(msg: &LinkMsg) -> bool {
+    matches!(msg, LinkMsg::VerifyStart {})
+}
+
+/// Report whether a message is a `verify_result` that admits the link.
+fn is_ok_result(msg: &LinkMsg) -> bool {
+    matches!(msg, LinkMsg::VerifyResult { ok: true, .. })
+}
+
+/// Hold the request ID that a runner reports at the creation.
+fn id_holder() -> Arc<Mutex<Option<String>>> {
+    Arc::new(Mutex::new(None))
+}
+
+/// Read the held request ID.
+fn held_id(holder: &Arc<Mutex<Option<String>>>) -> Option<String> {
+    holder.lock().expect("the holder lock must hold").clone()
+}
+
+/// Count the open requests of one manager.
+fn open_requests(stores: &Stores) -> usize {
+    stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .open_requests()
+}
+
+/// Report whether the inbound slot takes a new request.
+fn inbound_slot_free(stores: &Stores, kind: LinkKind) -> bool {
+    let next = make_point();
+    stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .create_inbound(&next.id, outcome_with(&next, Some(MATERIAL)), "Next", kind)
+        .is_ok()
+}
+
+/// Report whether the outbound slot takes a new request to the peer.
+fn outbound_slot_free(stores: &Stores, peer: &Point, kind: LinkKind) -> bool {
+    stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .create_outbound(&peer.id, outcome_with(peer, Some(MATERIAL)), kind)
+        .is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Early returns
+// ---------------------------------------------------------------------------
+
+/// The end of the flow that runs the production runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Role {
+    /// The runner answers a dialer.
+    Responder,
+    /// The runner dials.
+    Initiator,
+}
+
+/// The state of the flow at the fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FlowState {
+    /// The request waits for the decision of the owner.
+    Pending,
+    /// The verification runs.
+    Verifying,
+    /// The runner waits for the acknowledgement of the peer.
+    Answer,
+}
+
+/// The fault that ends the flow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    /// The peer sends a body that decodes as no link message.
+    Malformed,
+    /// The peer sends a link message that the state does not take.
+    Unknown,
+    /// A step of the runner fails at this end.
+    ///
+    /// In the pending state the handshake gave no exporter bytes, so the
+    /// start of the verification fails. In the verifying state the
+    /// trust file takes no write, so the commit fails.
+    Local,
+}
+
+/// One row of the table of early returns.
+#[derive(Clone, Copy, Debug)]
+struct Row {
+    kind: LinkKind,
+    role: Role,
+    state: FlowState,
+    fault: Fault,
+}
+
+/// Build the table of early returns.
+///
+/// Every kind, every role, the pending state, and the verifying state
+/// take each fault. The two ends that wait for an acknowledgement also
+/// take the two faults of the peer in that wait.
+fn early_return_rows() -> Vec<Row> {
+    let mut rows = Vec::new();
+    for kind in [LinkKind::Control, LinkKind::Grant] {
+        for role in [Role::Responder, Role::Initiator] {
+            for state in [FlowState::Pending, FlowState::Verifying] {
+                for fault in [Fault::Malformed, Fault::Unknown, Fault::Local] {
+                    rows.push(Row {
+                        kind,
+                        role,
+                        state,
+                        fault,
+                    });
+                }
+            }
+        }
+    }
+    for (kind, role) in [
+        (LinkKind::Control, Role::Responder),
+        (LinkKind::Grant, Role::Initiator),
+    ] {
+        for fault in [Fault::Malformed, Fault::Unknown] {
+            rows.push(Row {
+                kind,
+                role,
+                state: FlowState::Answer,
+                fault,
+            });
+        }
+    }
+    rows
+}
+
+/// Drive the dialer of a row against the production responder.
+async fn drive_dialer(io: DuplexStream, target: DeviceId, row: Row) -> Option<Script> {
+    let mut script = Script::dial(io, &target, row.kind).await?;
+    script.expect(is_info).await?;
+    match row.state {
+        FlowState::Pending => match row.fault {
+            Fault::Malformed => script.send_raw(&UNDECODABLE).await?,
+            Fault::Unknown => script.send(&LinkMsg::VerifyStart {}).await?,
+            // The allow of the owner fails at the responder.
+            Fault::Local => {}
+        },
+        FlowState::Verifying => {
+            script.expect(is_start).await?;
+            match (row.kind, row.fault) {
+                (_, Fault::Malformed) => script.send_raw(&UNDECODABLE).await?,
+                (LinkKind::Control, Fault::Unknown) => {
+                    script.send(&LinkMsg::VerifyStart {}).await?
+                }
+                (LinkKind::Grant, Fault::Unknown) => {
+                    script
+                        .send(&LinkMsg::link_info("Script", LinkKind::Grant))
+                        .await?
+                }
+                // The pick passes at the responder, and its commit fails.
+                (LinkKind::Control, Fault::Local) => {
+                    script.expect(is_ok_result).await?;
+                    script.send(&LinkMsg::LinkAck { nonce: None }).await?;
+                }
+                // The pick passes at this dialer. The commit of the
+                // responder fails.
+                (LinkKind::Grant, Fault::Local) => {
+                    script
+                        .send(&LinkMsg::VerifyResult {
+                            ok: true,
+                            reason: None,
+                            nonce: Some(LinkNonce::from_bytes(SCRIPT_NONCE)),
+                        })
+                        .await?;
+                }
+            }
+        }
+        FlowState::Answer => {
+            script.expect(is_start).await?;
+            script.expect(is_ok_result).await?;
+            match row.fault {
+                Fault::Malformed => script.send_raw(&UNDECODABLE).await?,
+                _ => script.send(&LinkMsg::VerifyStart {}).await?,
+            }
+        }
+    }
+    Some(script)
+}
+
+/// Drive the target of a row against the production initiator.
+async fn drive_target(io: DuplexStream, dialer: DeviceId, row: Row) -> Option<Script> {
+    let mut script = Script::answer(io, &dialer, row.kind).await?;
+    match row.state {
+        FlowState::Pending => match row.fault {
+            Fault::Malformed => script.send_raw(&UNDECODABLE).await?,
+            Fault::Unknown => script.send(&LinkMsg::LinkAck { nonce: None }).await?,
+            // The start of the verification fails at the initiator.
+            Fault::Local => script.send(&LinkMsg::VerifyStart {}).await?,
+        },
+        FlowState::Verifying => {
+            script.send(&LinkMsg::VerifyStart {}).await?;
+            match (row.kind, row.fault) {
+                (_, Fault::Malformed) => script.send_raw(&UNDECODABLE).await?,
+                (LinkKind::Control, Fault::Unknown) => {
+                    script.send(&LinkMsg::VerifyStart {}).await?
+                }
+                (LinkKind::Grant, Fault::Unknown) => {
+                    script
+                        .send(&LinkMsg::link_info("Script", LinkKind::Grant))
+                        .await?
+                }
+                // The pick passes at this target. The commit of the
+                // initiator fails.
+                (LinkKind::Control, Fault::Local) => {
+                    script
+                        .send(&LinkMsg::VerifyResult {
+                            ok: true,
+                            reason: None,
+                            nonce: None,
+                        })
+                        .await?;
+                }
+                // The pick passes at the initiator, and its commit fails.
+                (LinkKind::Grant, Fault::Local) => {
+                    let nonce = match script.expect(is_ok_result).await? {
+                        LinkMsg::VerifyResult { nonce, .. } => nonce,
+                        _ => None,
+                    };
+                    script.send(&LinkMsg::LinkAck { nonce }).await?;
+                }
+            }
+        }
+        FlowState::Answer => {
+            script.send(&LinkMsg::VerifyStart {}).await?;
+            script.expect(is_ok_result).await?;
+            match row.fault {
+                Fault::Malformed => script.send_raw(&UNDECODABLE).await?,
+                _ => script.send(&LinkMsg::VerifyStart {}).await?,
+            }
+        }
+    }
+    Some(script)
+}
+
+/// Run the production end of a row.
+///
+/// The owner at the responder allows at once, except in a pending fault
+/// of the peer. The person at the end that validates picks the true
+/// card when the flow must pass the pick.
+async fn run_production_end(
+    mut io: DuplexStream,
+    stores: &Stores,
+    peer: &Point,
+    material: Option<[u8; 32]>,
+    row: Row,
+    created: Arc<Mutex<Option<String>>>,
+) {
+    let outcome = outcome_with(peer, material);
+    let owner_answers = !(row.state == FlowState::Pending && row.fault != Fault::Local);
+    let picks = matches!(
+        (row.state, row.fault),
+        (FlowState::Verifying, Fault::Local) | (FlowState::Answer, _)
+    );
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        if picks {
+            Some(true_index)
+        } else {
+            std::future::pending().await
+        }
+    };
+    let on_created = move |id: &str| {
+        if let Ok(mut held) = created.lock() {
+            *held = Some(id.to_string());
+        }
+    };
+    match row.role {
+        Role::Responder => {
+            let decision = async move {
+                if owner_answers {
+                    ResponderDecision::Allow
+                } else {
+                    std::future::pending().await
+                }
+            };
+            let _ = wire::run_responder(
+                &mut io,
+                outcome,
+                "Local",
+                &stores.manager,
+                decision,
+                decide,
+                on_created,
+            )
+            .await;
+        }
+        Role::Initiator => {
+            // The sender stays until the flow ends, so no cancel fires.
+            let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            let _ = wire::run_initiator_with_pick(
+                &mut io,
+                outcome,
+                &peer.id,
+                "Local",
+                row.kind,
+                &stores.manager,
+                cancel_rx,
+                on_created,
+                |_, _| {},
+                decide,
+            )
+            .await;
+        }
+    }
+}
+
+/// Run one row and return every problem of its end.
+async fn problems_of(row: Row) -> Vec<String> {
+    /// How long a flow may take to end after its fault.
+    ///
+    /// Every window of the flow is 30 seconds or longer. A flow that
+    /// ends inside this bound therefore ended at the fault.
+    const ROW_BOUND: Duration = Duration::from_secs(5);
+
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let material = match (row.state, row.fault) {
+        (FlowState::Pending, Fault::Local) => None,
+        _ => Some(MATERIAL),
+    };
+    if (row.state, row.fault) == (FlowState::Verifying, Fault::Local) {
+        break_file(stores.dir.path(), "trust.json");
+    }
+
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let local_id = local.id.clone();
+    let script = tokio::spawn(async move {
+        match row.role {
+            Role::Responder => drive_dialer(peer_io, local_id, row).await,
+            Role::Initiator => drive_target(peer_io, local_id, row).await,
+        }
+    });
+    let created = id_holder();
+    let returned = tokio::time::timeout(
+        ROW_BOUND,
+        run_production_end(
+            local_io,
+            &stores,
+            &peer,
+            material,
+            row,
+            Arc::clone(&created),
+        ),
+    )
+    .await
+    .is_ok();
+    script.abort();
+    let _ = script.await;
+
+    let mut problems = Vec::new();
+    let Some(id) = held_id(&created) else {
+        problems.push("the flow never created its request".to_string());
+        return problems;
+    };
+    if !returned {
+        problems.push(format!("the flow still ran after {ROW_BOUND:?}"));
+    }
+    let state = stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .find(&id)
+        .map(|request| request.state);
+    if state.is_some_and(|state| state.is_open()) {
+        problems.push(format!("the request stays {state:?}"));
+    }
+    let open = open_requests(&stores);
+    if open != 0 {
+        problems.push(format!("{open} request(s) stay open"));
+    }
+    let free = match row.role {
+        Role::Responder => inbound_slot_free(&stores, row.kind),
+        Role::Initiator => outbound_slot_free(&stores, &peer, row.kind),
+    };
+    if !free {
+        problems.push("the slot of the direction takes no new request".to_string());
+    }
+    problems
+}
+
+/// Every early return ends its request at once and frees its slot.
+///
+/// The table holds both kinds, both roles, and every state of a request.
+/// Each row ends the flow with one fault. The peer sends a body that
+/// decodes as no message, or a message that the state does not take.
+/// Or a step fails at this end. After the end the request is no longer
+/// open, and the manager holds no open request. The slot of the
+/// direction then takes a new request. The flow ends inside a bound
+/// that is shorter than every window.
+///
+/// Falsification: create the request guard disarmed in
+/// `RequestGuard::arm` of `lptr-trust/src/wire.rs`. The rows that end
+/// at an early return then keep their requests, and the case goes RED.
+#[tokio::test]
+async fn guard_ends_request_on_every_early_return() {
+    let mut failures = Vec::new();
+    for row in early_return_rows() {
+        for problem in problems_of(row).await {
+            failures.push(format!("{row:?}: {problem}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every early return must end its request at once:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Read bounds
+// ---------------------------------------------------------------------------
+
+/// A flow at this end of one bound case.
+struct BoundCase {
+    /// The stores of this end.
+    stores: Stores,
+    /// The peer of this end.
+    peer: Point,
+    /// The request ID of the flow.
+    created: Arc<Mutex<Option<String>>>,
+    /// The flow under test.
+    flow: tokio::task::JoinHandle<()>,
+    /// The end that the case drives. The task keeps the connection open.
+    script: tokio::task::JoinHandle<Option<Script>>,
+}
+
+impl BoundCase {
+    /// Report whether the request of the flow is open.
+    fn request_open(&self) -> bool {
+        let Some(id) = held_id(&self.created) else {
+            return false;
+        };
+        self.stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .find(&id)
+            .is_some_and(|request| request.state.is_open())
+    }
+
+    /// Stop both tasks of the case.
+    async fn stop(self) {
+        self.flow.abort();
+        let _ = self.flow.await;
+        self.script.abort();
+        let _ = self.script.await;
+    }
+}
+
+/// Start a responder whose peer goes silent in the given state.
+///
+/// With `owner_allows` the owner allows at once. The flow then reaches
+/// the verification of the grant kind, where it waits for the result
+/// of the peer. Without it the owner never answers, and the flow waits
+/// for the owner in the pending state.
+fn start_silent_responder(owner_allows: bool) -> BoundCase {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Grant).await?;
+        script.expect(is_info).await?;
+        if owner_allows {
+            script.expect(is_start).await?;
+        }
+        // The peer sends nothing more and keeps the stream open.
+        Some(script)
+    });
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let decision = async move {
+            if owner_allows {
+                ResponderDecision::Allow
+            } else {
+                std::future::pending().await
+            }
+        };
+        let _ = wire::run_responder(
+            &mut io,
+            outcome,
+            "Local",
+            &manager,
+            decision,
+            |_id, _cards, _true_index| async move { None },
+            move |id: &str| {
+                if let Ok(mut held) = holder.lock() {
+                    *held = Some(id.to_string());
+                }
+            },
+        )
+        .await;
+    });
+    BoundCase {
+        stores,
+        peer,
+        created,
+        flow,
+        script,
+    }
+}
+
+/// Start a control initiator whose target goes silent.
+///
+/// With `target_allows` the target starts the verification and then
+/// sends nothing. The flow then waits for the result of the peer.
+/// Without it the target never answers, so the flow waits for the
+/// owner at the target.
+fn start_silent_initiator(target_allows: bool) -> BoundCase {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (local_io, peer_io) = duplex(DUPLEX_SIZE);
+    let dialer = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::answer(peer_io, &dialer, LinkKind::Control).await?;
+        if target_allows {
+            script.send(&LinkMsg::VerifyStart {}).await?;
+        }
+        // The target sends nothing more and keeps the stream open.
+        Some(script)
+    });
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let manager = Arc::clone(&stores.manager);
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let target = peer.id.clone();
+    let flow = tokio::spawn(async move {
+        let mut io = local_io;
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+        let _ = wire::run_initiator(
+            &mut io,
+            outcome,
+            &target,
+            "Local",
+            LinkKind::Control,
+            &manager,
+            cancel_rx,
+            move |id: &str| {
+                if let Ok(mut held) = holder.lock() {
+                    *held = Some(id.to_string());
+                }
+            },
+            |_, _| {},
+        )
+        .await;
+    });
+    BoundCase {
+        stores,
+        peer,
+        created,
+        flow,
+        script,
+    }
+}
+
+/// Check one case that must end at the read bound.
+async fn assert_ends_at_read_bound(case: BoundCase, free: impl Fn(&BoundCase) -> bool, name: &str) {
+    let start = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_secs(READ_TIMEOUT_SECS - 1)).await;
+    assert!(
+        case.request_open(),
+        "{name}: the request must stay open before the read bound"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        case.flow.is_finished(),
+        "{name}: the flow must end at the read bound, it still ran after {:?}",
+        start.elapsed()
+    );
+    assert!(
+        !case.request_open(),
+        "{name}: the request must end at the read bound"
+    );
+    assert_eq!(
+        open_requests(&case.stores),
+        0,
+        "{name}: no request may stay open"
+    );
+    assert!(free(&case), "{name}: the slot must take a new request");
+    case.stop().await;
+}
+
+/// Check one case that must keep the pending window.
+async fn assert_keeps_pending_window(
+    case: BoundCase,
+    free: impl Fn(&BoundCase) -> bool,
+    name: &str,
+) {
+    tokio::time::sleep(Duration::from_secs(READ_TIMEOUT_SECS + 1)).await;
+    assert!(
+        case.request_open() && !case.flow.is_finished(),
+        "{name}: a request that waits for the owner must outlive the read bound"
+    );
+    tokio::time::sleep(Duration::from_secs(
+        PENDING_WINDOW_SECS - READ_TIMEOUT_SECS - 2,
+    ))
+    .await;
+    assert!(
+        case.request_open(),
+        "{name}: the request must stay open inside the pending window"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        case.flow.is_finished() && !case.request_open(),
+        "{name}: the request must end at the pending window"
+    );
+    assert!(free(&case), "{name}: the slot must take a new request");
+    case.stop().await;
+}
+
+/// A silent peer frees the slot at the read bound of the flow.
+///
+/// The first two cases wait for the peer. A responder of the grant kind
+/// waits for the result of the dialer. A control initiator waits for
+/// the result of the target. Each peer goes silent there. Each request
+/// stays open one second before the read bound, and it ends one second
+/// after it. The slot of its direction then takes a new request.
+///
+/// The last two cases wait for the owner at one end. The owner never
+/// answers, and the peer is silent too. Each request outlives the read
+/// bound and ends at the pending window.
+///
+/// Falsification: give the verification wait of the grant responder the
+/// pending window in `run_grant_responder` of `lptr-trust/src/wire.rs`.
+/// The first case then goes RED. Bound the pending wait of the
+/// responder with the read bound. The third case then goes RED.
+#[tokio::test(start_paused = true)]
+async fn silent_peer_frees_slot_at_read_bound() {
+    assert_ends_at_read_bound(
+        start_silent_responder(true),
+        |case| inbound_slot_free(&case.stores, LinkKind::Grant),
+        "the grant responder in the verification",
+    )
+    .await;
+    assert_ends_at_read_bound(
+        start_silent_initiator(true),
+        |case| outbound_slot_free(&case.stores, &case.peer, LinkKind::Control),
+        "the control initiator in the verification",
+    )
+    .await;
+    assert_keeps_pending_window(
+        start_silent_responder(false),
+        |case| inbound_slot_free(&case.stores, LinkKind::Grant),
+        "the responder that waits for its owner",
+    )
+    .await;
+    assert_keeps_pending_window(
+        start_silent_initiator(false),
+        |case| outbound_slot_free(&case.stores, &case.peer, LinkKind::Control),
+        "the initiator that waits for the owner of the target",
+    )
+    .await;
+}
+
+// ---------------------------------------------------------------------------
+// The end state of a flow
+// ---------------------------------------------------------------------------
+
+/// One way to end a flow.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    /// The dialer sends `link_cancel` while the owner decides.
+    RequesterCancels,
+    /// The dialer closes the stream in the verification.
+    RequesterCloses,
+    /// The owner of the responder never answers.
+    OwnerSilent,
+    /// The person at the responder picks a wrong card.
+    WrongPick,
+    /// The owner of the responder denies.
+    OwnerDenies,
+    /// The control flow links.
+    Linked,
+    /// The user at the dialer cancels while the target decides.
+    UserCancels,
+    /// The target closes the stream while its owner decides.
+    TargetCloses,
+    /// The person at the dialer of a grant flow picks no card.
+    PickWindowEnds,
+    /// The person at the dialer of a grant flow picks a wrong card.
+    DialerWrongPick,
+    /// The target denies.
+    TargetDenies,
+    /// The grant flow links.
+    GrantLinked,
+}
+
+impl Way {
+    /// The end of the flow that runs the production runner.
+    fn role(self) -> Role {
+        match self {
+            Way::RequesterCancels
+            | Way::RequesterCloses
+            | Way::OwnerSilent
+            | Way::WrongPick
+            | Way::OwnerDenies
+            | Way::Linked => Role::Responder,
+            _ => Role::Initiator,
+        }
+    }
+
+    /// The kind of the flow.
+    fn kind(self) -> LinkKind {
+        match self {
+            Way::PickWindowEnds | Way::DialerWrongPick | Way::GrantLinked => LinkKind::Grant,
+            _ => LinkKind::Control,
+        }
+    }
+
+    /// The end that the flow must name, and whether the result is an
+    /// error.
+    fn expected(self) -> (FlowEnd, bool) {
+        match self {
+            Way::RequesterCancels | Way::UserCancels => (FlowEnd::CancelledByRequester, false),
+            Way::RequesterCloses => (FlowEnd::ClosedByPeer, false),
+            // The dialer reads the close before the target answers. The
+            // command reads that end as an error.
+            Way::TargetCloses => (FlowEnd::ClosedByPeer, true),
+            Way::OwnerSilent => (FlowEnd::Expired, false),
+            // The dialer of a grant flow reports the expiry as the
+            // timeout error.
+            Way::PickWindowEnds => (FlowEnd::Expired, true),
+            Way::WrongPick | Way::DialerWrongPick => (FlowEnd::Failed, false),
+            Way::OwnerDenies | Way::TargetDenies => (FlowEnd::Denied, false),
+            Way::Linked | Way::GrantLinked => (FlowEnd::Linked, false),
+        }
+    }
+}
+
+/// Drive the peer of one way against the production end.
+async fn drive_way_peer(io: DuplexStream, local: DeviceId, way: Way) -> Option<Script> {
+    let kind = way.kind();
+    match way.role() {
+        Role::Responder => {
+            let mut script = Script::dial(io, &local, kind).await?;
+            script.expect(is_info).await?;
+            match way {
+                Way::RequesterCancels => script.send(&LinkMsg::LinkCancel {}).await?,
+                Way::RequesterCloses => {
+                    script.expect(is_start).await?;
+                    return None;
+                }
+                Way::WrongPick => {
+                    script.expect(is_start).await?;
+                    script.read().await?;
+                }
+                Way::Linked => {
+                    script.expect(is_start).await?;
+                    script.expect(is_ok_result).await?;
+                    script.send(&LinkMsg::LinkAck { nonce: None }).await?;
+                }
+                _ => {}
+            }
+            Some(script)
+        }
+        Role::Initiator => {
+            let mut script = Script::answer(io, &local, kind).await?;
+            match way {
+                Way::TargetCloses => return None,
+                Way::TargetDenies => script.send(&LinkMsg::LinkDeny { reason: None }).await?,
+                Way::PickWindowEnds => script.send(&LinkMsg::VerifyStart {}).await?,
+                Way::DialerWrongPick => {
+                    script.send(&LinkMsg::VerifyStart {}).await?;
+                    script.read().await?;
+                }
+                Way::GrantLinked => {
+                    script.send(&LinkMsg::VerifyStart {}).await?;
+                    let nonce = match script.expect(is_ok_result).await? {
+                        LinkMsg::VerifyResult { nonce, .. } => nonce,
+                        _ => None,
+                    };
+                    script.send(&LinkMsg::LinkAck { nonce }).await?;
+                }
+                _ => {}
+            }
+            Some(script)
+        }
+    }
+}
+
+/// Run the production end of one way and return the end of its result.
+///
+/// An error result gives `None`. The log line then names the end.
+async fn run_way(way: Way) -> Option<FlowEnd> {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let local_id = local.id.clone();
+    let script = tokio::spawn(drive_way_peer(peer_io, local_id, way));
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+
+    // The person answers after the view. A pending answer holds the
+    // flow in its state.
+    let pick = match way {
+        Way::WrongPick | Way::DialerWrongPick => Some(1),
+        Way::Linked | Way::GrantLinked => Some(0),
+        _ => None,
+    };
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        match pick {
+            Some(offset) => Some((true_index + offset) % 3),
+            None => std::future::pending().await,
+        }
+    };
+
+    let end = match way.role() {
+        Role::Responder => {
+            let decision = async move {
+                match way {
+                    Way::OwnerDenies => ResponderDecision::Deny,
+                    Way::RequesterCancels | Way::OwnerSilent => std::future::pending().await,
+                    _ => ResponderDecision::Allow,
+                }
+            };
+            wire::run_responder(
+                &mut io,
+                outcome,
+                "Local",
+                &stores.manager,
+                decision,
+                decide,
+                |_| {},
+            )
+            .await
+            .ok()
+            .map(|result| result.end)
+        }
+        Role::Initiator => {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            // The user cancels one second after the start. The other
+            // ways keep the sender, so no cancel fires.
+            let user = tokio::spawn(async move {
+                if matches!(way, Way::UserCancels) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = cancel_tx.send(());
+                } else {
+                    std::future::pending::<()>().await;
+                    drop(cancel_tx);
+                }
+            });
+            let end = wire::run_initiator_with_pick(
+                &mut io,
+                outcome,
+                &peer.id,
+                "Local",
+                way.kind(),
+                &stores.manager,
+                cancel_rx,
+                |_| {},
+                |_, _| {},
+                decide,
+            )
+            .await
+            .ok()
+            .map(|result| result.end);
+            user.abort();
+            let _ = user.await;
+            end
+        }
+    };
+    script.abort();
+    let _ = script.await;
+    end
+}
+
+/// The result and the log line name the true end of each flow.
+///
+/// Each end of a flow runs six ways to its end. At the responder the
+/// dialer cancels, or the dialer closes the stream. The owner never
+/// answers, or the person picks a wrong card. The owner denies, or the
+/// flow links. At the initiator the user cancels, or the target closes
+/// the stream. The person picks no card, or picks a wrong card. The
+/// target denies, or the flow links.
+///
+/// Each result names its end: cancelled by the requester, closed by
+/// the peer, expired, failed, denied, or linked. A close of the stream
+/// is no cancel of the requester. Two ends reach the command as an
+/// error, so their log line names the end alone. Each flow writes one
+/// log line with its role and its end.
+///
+/// Falsification: name a closed stream as the cancel of the requester
+/// in `read_failure_end` of `lptr-trust/src/wire.rs`. The two rows of a
+/// closed stream then go RED.
+#[tokio::test(start_paused = true)]
+async fn flow_end_names_the_way() {
+    let (lines, _guard) = capture();
+    let ways = [
+        Way::RequesterCancels,
+        Way::RequesterCloses,
+        Way::OwnerSilent,
+        Way::WrongPick,
+        Way::OwnerDenies,
+        Way::Linked,
+        Way::UserCancels,
+        Way::TargetCloses,
+        Way::PickWindowEnds,
+        Way::DialerWrongPick,
+        Way::TargetDenies,
+        Way::GrantLinked,
+    ];
+    let mut failures = Vec::new();
+    for way in ways {
+        clear(&lines);
+        let (expected, is_error) = way.expected();
+        let end = run_way(way).await;
+        let wanted = if is_error { None } else { Some(expected) };
+        if end != wanted {
+            failures.push(format!("{way:?}: the result names {end:?}, not {wanted:?}"));
+        }
+        let role = match way.role() {
+            Role::Responder => "role=\"responder\"",
+            Role::Initiator => "role=\"initiator\"",
+        };
+        let named = format!("end={expected} ");
+        let logged = lines_with(&lines, &["link flow ended", role, &named]);
+        let all = lines_with(&lines, &["link flow ended"]);
+        if logged.len() != 1 || all.len() != 1 {
+            failures.push(format!(
+                "{way:?}: one log line must name {expected}: {all:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every flow must name its true end:\n{}",
+        failures.join("\n")
+    );
+}

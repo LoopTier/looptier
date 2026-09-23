@@ -2175,7 +2175,11 @@ async fn cancel_during_verification_no_trust() {
 
     // The initiator must be cancelled, not linked.
     assert!(!init_result.linked, "initiator must not be linked");
-    assert!(init_result.cancelled, "initiator must report cancelled");
+    assert_eq!(
+        init_result.end,
+        wire::FlowEnd::CancelledByRequester,
+        "initiator must report cancelled"
+    );
 
     // The responder must not be linked either.
     match resp_result {
@@ -2597,7 +2601,11 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
     match init_result {
         Ok(r) => {
             assert!(!r.linked, "initiator must not be linked");
-            assert!(r.cancelled, "initiator must report cancelled");
+            assert_eq!(
+                r.end,
+                wire::FlowEnd::CancelledByRequester,
+                "initiator must report cancelled"
+            );
         }
         Err(_) => { /* error is acceptable */ }
     }
@@ -2613,7 +2621,7 @@ async fn cancel_between_verify_result_and_ack_both_empty() {
 /// long enough (100 ms) for the cancel frame to arrive. The cancel
 /// may be caught by the verification select loop OR by the drain.
 /// Either way, no trust record is written and the responder reports
-/// `cancelled_by_requester`.
+/// the cancel of the requester.
 ///
 /// Falsification: delete BOTH the read arm in the verification select
 /// (the MuxEvent::Data/LinkCancel match) AND the drain block (the
@@ -2709,13 +2717,14 @@ async fn drain_catches_buffered_cancel_before_trust() {
         "responder trust store must be empty (cancel arrived before complete)"
     );
 
-    // The responder must report cancelled_by_requester.
+    // The responder must report the cancel of the requester.
     match resp_result {
         Ok(r) => {
             assert!(!r.linked, "responder must not be linked");
-            assert!(
-                r.cancelled_by_requester,
-                "responder must report cancelled_by_requester"
+            assert_eq!(
+                r.end,
+                wire::FlowEnd::CancelledByRequester,
+                "responder must report the cancel of the requester"
             );
         }
         Err(_) => {

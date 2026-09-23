@@ -846,9 +846,9 @@ async fn handle_grant_allow_flow(
         Ok(Some(view)) => view,
         Ok(None) => {
             // The wire task exited before the view. Check why:
-            // a LinkCancel from the requester is not an error.
+            // a requester that left is not an error.
             if let Ok(outcome) = handles.result_rx.await
-                && outcome.cancelled_by_requester
+                && outcome.requester_left()
             {
                 return send_cancelled_final(writer, &ip.id).await;
             }
@@ -946,7 +946,7 @@ async fn handle_grant_allow_flow(
     // requester cancel from an internal failure.
     if handles.pick_tx.send(pick).is_err() {
         if let Ok(outcome) = handles.result_rx.await
-            && outcome.cancelled_by_requester
+            && outcome.requester_left()
         {
             return send_cancelled_final(writer, &ip.id).await;
         }
@@ -965,14 +965,13 @@ async fn handle_grant_allow_flow(
         Ok(Ok(o)) => o,
         _ => crate::ResponderOutcome {
             linked: false,
-            cancelled_by_requester: false,
+            end: lptr_trust::wire::FlowEnd::Failed,
         },
     };
 
-    // When the requester cancelled, deliver the message as a normal
-    // final (not an error) so the CLI prints it without the error
-    // prefix.
-    if wire_outcome.cancelled_by_requester {
+    // A requester that left gets a normal final, not an error. The CLI
+    // then prints it without the error prefix.
+    if wire_outcome.requester_left() {
         return send_cancelled_final(writer, &ip.id).await;
     }
 
@@ -1064,13 +1063,13 @@ where
         Ok(Ok(outcome)) => outcome,
         _ => crate::ResponderOutcome {
             linked: false,
-            cancelled_by_requester: false,
+            end: lptr_trust::wire::FlowEnd::Failed,
         },
     };
 
     let state = if outcome.linked {
         "linked"
-    } else if outcome.cancelled_by_requester {
+    } else if outcome.requester_left() {
         "cancelled"
     } else {
         "failed"
@@ -1842,7 +1841,7 @@ async fn send_control_request_final(
         linked: result.linked,
         state: if result.linked {
             "linked".to_string()
-        } else if result.cancelled {
+        } else if result.end == lptr_trust::wire::FlowEnd::CancelledByRequester {
             "cancelled".to_string()
         } else {
             "failed".to_string()
@@ -2556,13 +2555,12 @@ async fn read_client_action(
 /// code of its own, the line names the peer, and the command reports a
 /// failure. The repair runs at the peer.
 ///
-/// The state of every other end comes from the result. `granted`
-/// follows the confirmation. `cancelled` follows a cancel message of
-/// the peer on the link stream. The command has no cancel of its own.
-/// The Service of this release sends no such message. `denied`
-/// names a deny before the verification. `failed` names a failed
-/// verification. A deny arrives before the symbols, so a result without
-/// a triple is a deny.
+/// The state of every other end comes from the end of the flow.
+/// `granted` follows the confirmation. `cancelled` follows a cancel of
+/// the user at this end, and the command has no such cancel. `denied`
+/// names a deny before the verification. `failed` names every other
+/// end: a failed verification, a closed stream, and a cancel message
+/// of the peer. The protocol gives the peer no cancel at this point.
 ///
 /// A window that runs out is no state of the result. The flow answers
 /// with the verification-timeout error, and the caller maps it.
@@ -2570,17 +2568,15 @@ fn grant_add_outcome(
     result: &lptr_trust::wire::InitiatorResult,
     peer_short_id: String,
 ) -> crate::GrantAddOutcome {
+    use lptr_trust::wire::FlowEnd;
     if result.deny_reason.as_deref() == Some(lptr_trust::wire::DENY_REASON_LINK_EXISTS) {
         return Err(peer_link_exists_error(&peer_short_id));
     }
-    let state = if result.linked {
-        "granted"
-    } else if result.cancelled {
-        "cancelled"
-    } else if result.triple.is_some() {
-        "failed"
-    } else {
-        "denied"
+    let state = match result.end {
+        FlowEnd::Linked => "granted",
+        FlowEnd::CancelledByRequester => "cancelled",
+        FlowEnd::Denied => "denied",
+        FlowEnd::ClosedByPeer | FlowEnd::Expired | FlowEnd::Failed => "failed",
     };
     Ok(GrantAddResult {
         peer_short_id,
@@ -3045,7 +3041,7 @@ mod tests {
         // Send the result.
         let outcome = crate::ResponderOutcome {
             linked: true,
-            cancelled_by_requester: false,
+            end: lptr_trust::wire::FlowEnd::Linked,
         };
         result_tx.send(outcome).expect("result send must succeed");
         let result = handles.result_rx.await.expect("result recv must succeed");
@@ -3148,16 +3144,16 @@ mod tests {
         }
     }
 
-    /// When the wire task drops `pick_rx` and sends
-    /// `cancelled_by_requester: true` on `result_tx`, the handler
-    /// must read `result_rx` after `pick_tx.send` fails and find the
-    /// cancel. This test verifies the channel state that triggers the
+    /// The wire task drops `pick_rx` and sends the cancel of the
+    /// requester on `result_tx`. The handler must then read
+    /// `result_rx` after `pick_tx.send` fails, and find the cancel.
+    /// This test verifies the channel state that triggers the
     /// handler's cancel path.
     ///
     /// Falsification: drop `result_tx` before sending the outcome
     /// (so `result_rx` returns Err). Then the handler falls through
     /// to the generic error path. The assertion "the outcome must
-    /// report cancelled_by_requester" goes RED.
+    /// report the requester that left" goes RED.
     #[tokio::test]
     async fn wire_exit_before_pick_delivers_cancel() {
         use crate::InboundDecisionRegistry;
@@ -3191,7 +3187,7 @@ mod tests {
         drop(pick_rx);
         let outcome = crate::ResponderOutcome {
             linked: false,
-            cancelled_by_requester: true,
+            end: lptr_trust::wire::FlowEnd::CancelledByRequester,
         };
         result_tx.send(outcome).expect("result send must succeed");
 
@@ -3214,8 +3210,8 @@ mod tests {
         // The IPC handler reads the result. It must find the cancel.
         let wire_outcome = handles.result_rx.await.expect("result recv must succeed");
         assert!(
-            wire_outcome.cancelled_by_requester,
-            "the outcome must report cancelled_by_requester"
+            wire_outcome.requester_left(),
+            "the outcome must report the requester that left"
         );
     }
 
