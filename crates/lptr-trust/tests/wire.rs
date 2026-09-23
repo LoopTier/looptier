@@ -1074,3 +1074,145 @@ async fn flow_end_names_the_way() {
         failures.join("\n")
     );
 }
+
+// ---------------------------------------------------------------------------
+// The link nonce
+// ---------------------------------------------------------------------------
+
+/// Write one short text string of CBOR.
+fn put_text(out: &mut Vec<u8>, text: &str) {
+    assert!(text.len() < 24, "the helper writes a short text alone");
+    out.push(0x60 | text.len() as u8);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// The CBOR form of a nonce field in one case.
+#[derive(Clone, Copy, Debug)]
+enum NonceForm {
+    /// An array of numbers, one per byte.
+    Array(usize),
+    /// A byte string.
+    Bytes(usize),
+}
+
+/// Write one nonce field in the given form.
+fn put_nonce(out: &mut Vec<u8>, form: NonceForm) {
+    match form {
+        NonceForm::Array(len) => {
+            assert!(len < 24, "the helper writes a short array alone");
+            out.push(0x80 | len as u8);
+            for index in 0..len {
+                // Each value stays under 24, so it takes one byte.
+                out.push(index as u8);
+            }
+        }
+        NonceForm::Bytes(len) => {
+            assert!(len < 24, "the helper writes a short byte string alone");
+            out.push(0x40 | len as u8);
+            out.extend((0..len).map(|index| index as u8));
+        }
+    }
+}
+
+/// Build the two messages that carry a nonce, with a nonce of one form.
+fn messages_with_nonce(form: NonceForm) -> [(&'static str, Vec<u8>); 2] {
+    let mut result = vec![0xA3];
+    put_text(&mut result, "type");
+    put_text(&mut result, "verify_result");
+    put_text(&mut result, "ok");
+    result.push(0xF5);
+    put_text(&mut result, "nonce");
+    put_nonce(&mut result, form);
+
+    let mut ack = vec![0xA2];
+    put_text(&mut ack, "type");
+    put_text(&mut ack, "link_ack");
+    put_text(&mut ack, "nonce");
+    put_nonce(&mut ack, form);
+
+    [("verify_result", result), ("link_ack", ack)]
+}
+
+/// Return the nonce of a decoded message.
+fn nonce_of(msg: &LinkMsg) -> Option<[u8; LINK_NONCE_LEN]> {
+    match msg {
+        LinkMsg::VerifyResult { nonce, .. } | LinkMsg::LinkAck { nonce } => {
+            nonce.map(|nonce| *nonce.as_bytes())
+        }
+        _ => None,
+    }
+}
+
+/// The link nonce decodes from the array form of 16 numbers alone.
+///
+/// An array of 16 numbers decodes, in both messages that carry the
+/// value. An array of 15 or 17 numbers gives a decode error. A byte
+/// string of 16 bytes gives a decode error too, and no decode panics.
+/// The encoder writes the array form, so the wire keeps its form.
+///
+/// Falsification: decode the value through `deserialize_any` with a
+/// `visit_bytes` branch in `LinkNonce` of `lptr-trust/src/wire.rs`. The
+/// byte string then decodes, and the case goes RED. Encode the value
+/// with `serialize_bytes`. The encoder assertion then goes RED.
+#[test]
+fn link_nonce_forms() {
+    let expected: [u8; LINK_NONCE_LEN] = std::array::from_fn(|index| index as u8);
+    for (name, body) in messages_with_nonce(NonceForm::Array(LINK_NONCE_LEN)) {
+        let msg = wire::decode_msg(&body)
+            .unwrap_or_else(|error| panic!("{name}: 16 numbers must decode: {error}"));
+        assert_eq!(
+            nonce_of(&msg),
+            Some(expected),
+            "{name}: the value must keep its bytes"
+        );
+    }
+
+    for form in [
+        NonceForm::Array(LINK_NONCE_LEN - 1),
+        NonceForm::Array(LINK_NONCE_LEN + 1),
+        NonceForm::Bytes(LINK_NONCE_LEN),
+    ] {
+        for (name, body) in messages_with_nonce(form) {
+            let decoded = std::panic::catch_unwind(|| wire::decode_msg(&body));
+            match decoded {
+                Ok(Err(_)) => {}
+                Ok(Ok(msg)) => panic!("{name} {form:?}: the form must not decode: {msg:?}"),
+                Err(_) => panic!("{name} {form:?}: the decode must not panic"),
+            }
+        }
+    }
+
+    let nonce = LinkNonce::from_bytes(expected);
+    for msg in [
+        LinkMsg::VerifyResult {
+            ok: true,
+            reason: None,
+            nonce: Some(nonce),
+        },
+        LinkMsg::LinkAck { nonce: Some(nonce) },
+    ] {
+        let body = wire::encode_msg(&msg).expect("the message must encode");
+        let value: ciborium::Value =
+            ciborium::from_reader(body.as_slice()).expect("the body must be CBOR");
+        let field = value
+            .as_map()
+            .and_then(|map| {
+                map.iter()
+                    .find(|(key, _)| key.as_text() == Some("nonce"))
+                    .map(|(_, value)| value.clone())
+            })
+            .unwrap_or_else(|| panic!("the message must carry the nonce: {msg:?}"));
+        let items = field
+            .as_array()
+            .unwrap_or_else(|| panic!("the encoder must write the array form: {field:?}"));
+        let bytes: Vec<u8> = items
+            .iter()
+            .map(|item| {
+                item.as_integer()
+                    .and_then(|number| u8::try_from(number).ok())
+                    .unwrap_or_else(|| panic!("each item must be one byte: {item:?}"))
+            })
+            .collect();
+        assert_eq!(bytes, expected, "the array must hold the bytes in order");
+    }
+}

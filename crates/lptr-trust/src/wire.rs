@@ -226,10 +226,10 @@ pub const LINK_NONCE_LEN: usize = 16;
 
 /// The value that ties a `link_ack` to its `verify_result`.
 ///
-/// The value holds [`LINK_NONCE_LEN`] bytes. The wire form is a
-/// sequence of that many numbers, one per byte. The decode takes that
-/// length alone. A shorter value and a longer value are protocol
-/// violations, and the flow writes nothing.
+/// The value holds [`LINK_NONCE_LEN`] bytes. The wire form is a CBOR
+/// array of that many numbers, one per byte. The decode takes that form
+/// and that length alone. A shorter value, a longer value, and a byte
+/// string are protocol violations, and the flow writes nothing.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkNonce([u8; LINK_NONCE_LEN]);
 
@@ -276,6 +276,10 @@ impl<'de> Deserialize<'de> for LinkNonce {
 ///
 /// The count runs in this crate and not in the codec. A codec that
 /// takes the first bytes of a longer value therefore admits nothing.
+///
+/// The visitor reads a sequence alone. A link message carries the nonce
+/// inside a tagged map. A byte string there therefore never reaches
+/// this visitor. Its decode fails with a type error first.
 struct LinkNonceVisitor;
 
 impl<'de> serde::de::Visitor<'de> for LinkNonceVisitor {
@@ -298,14 +302,6 @@ impl<'de> serde::de::Visitor<'de> for LinkNonceVisitor {
             bytes.push(byte);
         }
         LinkNonce::of_slice(&bytes)
-            .ok_or_else(|| serde::de::Error::invalid_length(bytes.len(), &self))
-    }
-
-    fn visit_bytes<E>(self, bytes: &[u8]) -> Result<Self::Value, E>
-    where
-        E: serde::de::Error,
-    {
-        LinkNonce::of_slice(bytes)
             .ok_or_else(|| serde::de::Error::invalid_length(bytes.len(), &self))
     }
 }
