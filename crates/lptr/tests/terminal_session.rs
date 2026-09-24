@@ -566,7 +566,8 @@ fn stays_attached(client: &mut PtyClient, keys: &[u8]) -> bool {
 /// line comes after the detach. `ctrl-\` then `x` reaches the shell as two
 /// bytes. `CSI 92;5u` then `d` detaches. The flag, the variable, and the
 /// config key choose the sequence in that order, and `none` never
-/// detaches.
+/// detaches. SIGTERM, SIGINT, SIGHUP, and SIGQUIT each end a client
+/// through its handler, and the terminal is then back in its mode.
 ///
 /// Falsification: drop the `CSI <code>;5u` form of the matcher. That
 /// case then stays attached, and its assertion goes RED.
@@ -657,20 +658,33 @@ async fn detach_key_returns() {
         stays_attached(&mut shell, b"\x1b[92;5ud"),
         "none never detaches"
     );
-    // SAFETY: `kill` takes two numbers. The process is the child of this
-    // test.
-    unsafe {
-        libc::kill(shell.pid(), libc::SIGTERM);
+    drop(shell);
+
+    // Each signal that ends a client runs its handler: the client exits
+    // with the error code, not by the signal, and the terminal is back in
+    // its mode.
+    for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
+        let mut shell = attach(&fixture, name, &[], &[]);
+        // SAFETY: `kill` takes two numbers. The process is the child of
+        // this test.
+        unsafe {
+            libc::kill(shell.pid(), signal);
+        }
+        let status = shell
+            .wait_exit(PTY_BOUND)
+            .expect("the client must end on the signal");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            None,
+            "the handler of signal {signal} ends the client"
+        );
+        assert_eq!(status.code(), Some(1), "signal {signal}");
+        assert_eq!(
+            shell.modes(),
+            PtyClient::modes_of_new_pty(),
+            "the terminal is back in its mode after signal {signal}"
+        );
     }
-    assert!(
-        shell.wait_exit(PTY_BOUND).is_some(),
-        "the client ends on SIGTERM"
-    );
-    assert_eq!(
-        shell.modes(),
-        PtyClient::modes_of_new_pty(),
-        "the terminal is back in its mode after a signal"
-    );
 }
 
 /// A new attach shows the output of the time away.

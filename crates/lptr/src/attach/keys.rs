@@ -10,6 +10,18 @@
 //! sends the held keys and itself to the pane, as docker does. A terminal
 //! that encodes keys as `CSI <code>;5u` sends a control key in that form,
 //! so the matcher takes the `CSI 92;5u` form of `ctrl-\` too.
+//!
+//! A read can cut such a form. The matcher holds a cut start of the form,
+//! from `ESC [` on, until the next read. The attach releases it after
+//! [`CUT_BOUND`] without a next read, so `Alt-[` still reaches the pane. A
+//! lone ESC is never held: it is also the Escape key.
+
+use std::time::Duration;
+
+use super::mouse::{MouseTranslator, MouseView};
+
+/// The longest time that the matcher holds a cut start of a key form.
+pub const CUT_BOUND: Duration = Duration::from_millis(50);
 
 /// The default detach key sequence.
 pub const DEFAULT_DETACH_KEYS: &str = "ctrl-\\,d";
@@ -115,6 +127,9 @@ pub struct Matcher {
     held: Vec<u8>,
     /// The number of keys of the sequence that match so far.
     matched: usize,
+    /// The cut start of a `CSI <code>;5u` form at the end of the last
+    /// read.
+    cut: Vec<u8>,
 }
 
 impl Matcher {
@@ -128,12 +143,37 @@ impl Matcher {
             keys,
             held: Vec::new(),
             matched: 0,
+            cut: Vec::new(),
         }
     }
 
     /// Report whether the start of a sequence is held.
     pub fn pending(&self) -> bool {
         self.matched > 0
+    }
+
+    /// Report whether the matcher holds a cut start of a key form.
+    pub fn has_cut(&self) -> bool {
+        !self.cut.is_empty()
+    }
+
+    /// Release a cut start of a key form that no read completed.
+    ///
+    /// The cut bytes do not go on with the sequence, so the mismatch rule
+    /// applies: they go to the pane after the held keys.
+    pub fn flush(&mut self) -> Vec<KeyAction> {
+        if self.cut.is_empty() {
+            return Vec::new();
+        }
+        let mut both = std::mem::take(&mut self.held);
+        both.append(&mut self.cut);
+        let mut actions = Vec::new();
+        if self.matched > 0 {
+            actions.push(KeyAction::HideHint);
+        }
+        self.matched = 0;
+        actions.push(KeyAction::Send(both));
+        actions
     }
 
     /// Read the keys of one read of the local terminal.
@@ -144,12 +184,27 @@ impl Matcher {
         let Some(keys) = self.keys.clone() else {
             return vec![KeyAction::Send(input.to_vec())];
         };
+        let mut joined = std::mem::take(&mut self.cut);
+        joined.extend_from_slice(input);
+        let input = joined.as_slice();
         let mut actions = Vec::new();
         let mut plain = Vec::new();
         let mut at = 0;
         while at < input.len() {
             let expected = keys[self.matched];
-            let csi_u = csi_u_form(expected).filter(|form| input[at..].starts_with(form));
+            let form = csi_u_form(expected);
+            let rest = &input[at..];
+            // A cut start of the form waits for the next read. A lone ESC
+            // never waits.
+            if let Some(form) = &form
+                && rest.len() >= 2
+                && rest.len() < form.len()
+                && form.starts_with(rest)
+            {
+                self.cut = rest.to_vec();
+                break;
+            }
+            let csi_u = form.filter(|form| rest.starts_with(form));
             let taken = if input[at] == expected {
                 Some(1)
             } else {
@@ -196,6 +251,85 @@ impl Matcher {
             actions.push(KeyAction::Send(plain));
         }
         actions
+    }
+}
+
+/// What the keys of one read ask the attach to do.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Routed {
+    /// The bytes for the pane.
+    pub send: Vec<u8>,
+    /// Whether the hint row changed.
+    pub redraw: bool,
+    /// Whether the client leaves now.
+    pub detach: bool,
+}
+
+/// The way of the keys of the local terminal to the pane.
+///
+/// The detach matcher reads the keys first. The keys of one read then go
+/// out together, so a mouse report that the matcher split stays whole for
+/// the translation. After the detach no key goes out: the client waits
+/// only for the answer of the detach.
+#[derive(Debug)]
+pub struct KeyRouter {
+    /// The matcher of the detach key sequence.
+    matcher: Matcher,
+    /// The translation of the mouse reports.
+    mouse: MouseTranslator,
+    /// Whether the client asked to leave.
+    detached: bool,
+}
+
+impl KeyRouter {
+    /// Build the router of one attach.
+    pub fn new(matcher: Matcher) -> Self {
+        Self {
+            matcher,
+            mouse: MouseTranslator::new(),
+            detached: false,
+        }
+    }
+
+    /// Report whether the start of the detach sequence is held.
+    pub fn pending(&self) -> bool {
+        self.matcher.pending()
+    }
+
+    /// Report whether a cut start of a key form waits.
+    pub fn has_cut(&self) -> bool {
+        self.matcher.has_cut()
+    }
+
+    /// Route the keys of one read.
+    pub fn feed(&mut self, view: &MouseView, keys: &[u8]) -> Routed {
+        let actions = self.matcher.feed(keys);
+        self.route(view, actions)
+    }
+
+    /// Release a cut start of a key form after [`CUT_BOUND`].
+    pub fn flush(&mut self, view: &MouseView) -> Routed {
+        let actions = self.matcher.flush();
+        self.route(view, actions)
+    }
+
+    /// Turn the actions of the matcher into one routed read.
+    fn route(&mut self, view: &MouseView, actions: Vec<KeyAction>) -> Routed {
+        let mut routed = Routed::default();
+        if self.detached {
+            return routed;
+        }
+        let mut outgoing = Vec::new();
+        for action in actions {
+            match action {
+                KeyAction::Send(data) => outgoing.extend_from_slice(&data),
+                KeyAction::ShowHint | KeyAction::HideHint => routed.redraw = true,
+                KeyAction::Detach => routed.detach = true,
+            }
+        }
+        routed.send = self.mouse.feed(view, &outgoing);
+        self.detached = routed.detach;
+        routed
     }
 }
 
@@ -319,5 +453,96 @@ mod tests {
             matcher.feed(b"ax"),
             vec![KeyAction::Send(b"a".to_vec()), KeyAction::Detach]
         );
+    }
+
+    /// A `CSI 92;5u` form that two reads cut still detaches.
+    ///
+    /// The matcher holds a cut start of the form from `ESC [` on until
+    /// the next read. Every cut point from the second byte on then
+    /// detaches, and no byte of the form reaches the pane. A cut right
+    /// after ESC sends the ESC at once, because a lone ESC is never held.
+    /// The rest of the form then reaches the pane.
+    ///
+    /// Falsification: let `feed` hold no cut start. The cut at the second
+    /// byte then sends `ESC [`, and its assertion goes RED.
+    #[test]
+    fn cut_csi_u_form_detaches() {
+        let default = || Matcher::new(DetachKeys::Sequence(vec![0x1c, b'd']));
+        let whole = b"\x1b[92;5ud";
+        for cut in 2..whole.len() {
+            let mut matcher = default();
+            let mut actions = matcher.feed(&whole[..cut]);
+            actions.extend(matcher.feed(&whole[cut..]));
+            assert!(
+                actions.contains(&KeyAction::Detach),
+                "cut at {cut}: {actions:?}"
+            );
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, KeyAction::Send(_))),
+                "cut at {cut}: no byte reaches the pane: {actions:?}"
+            );
+        }
+        let mut matcher = default();
+        assert_eq!(
+            matcher.feed(b"\x1b"),
+            vec![KeyAction::Send(b"\x1b".to_vec())]
+        );
+        assert_eq!(
+            matcher.feed(b"[92;5ud"),
+            vec![KeyAction::Send(b"[92;5ud".to_vec())]
+        );
+
+        // Alt-[ waits for the bound, and the release sends it.
+        let mut matcher = default();
+        assert_eq!(matcher.feed(b"\x1b["), Vec::<KeyAction>::new());
+        assert!(matcher.has_cut());
+        assert_eq!(matcher.flush(), vec![KeyAction::Send(b"\x1b[".to_vec())]);
+        assert!(!matcher.has_cut());
+        assert_eq!(matcher.flush(), Vec::<KeyAction>::new());
+
+        // The second key of `ctrl-a,ctrl-q` has a form of its own. A cut of
+        // it waits too. A cut that no read completes sends the held keys
+        // and itself; a completed one detaches.
+        let pair = || Matcher::new(DetachKeys::Sequence(vec![0x01, 0x11]));
+        let mut matcher = pair();
+        assert_eq!(matcher.feed(b"\x01"), vec![KeyAction::ShowHint]);
+        assert_eq!(matcher.feed(b"\x1b[11"), Vec::<KeyAction>::new());
+        assert_eq!(
+            matcher.flush(),
+            vec![
+                KeyAction::HideHint,
+                KeyAction::Send(b"\x01\x1b[11".to_vec())
+            ]
+        );
+        assert!(!matcher.pending());
+        let mut matcher = pair();
+        assert_eq!(matcher.feed(b"\x01\x1b[11"), vec![KeyAction::ShowHint]);
+        assert_eq!(
+            matcher.feed(b"3;5u"),
+            vec![KeyAction::HideHint, KeyAction::Detach]
+        );
+    }
+
+    /// No key reaches the pane after the client sent its detach.
+    ///
+    /// The keys before the detach sequence go out, and the detach follows.
+    /// The keys of the same read after the sequence, and of every later
+    /// read and release, go nowhere.
+    ///
+    /// Falsification: let `feed` route the keys of a later read after the
+    /// detach. The later read then sends its keys, and its assertion goes
+    /// RED.
+    #[test]
+    fn keys_stop_at_the_detach() {
+        let view = MouseView::default();
+        let mut router = KeyRouter::new(Matcher::new(DetachKeys::Sequence(vec![0x1c, b'd'])));
+        let routed = router.feed(&view, b"ls\x1cdrm");
+        assert_eq!(routed.send, b"ls".to_vec());
+        assert!(routed.detach);
+        assert_eq!(router.feed(&view, b"echo late\r"), Routed::default());
+        assert_eq!(router.feed(&view, b"\x1b["), Routed::default());
+        assert_eq!(router.flush(&view), Routed::default());
     }
 }

@@ -33,8 +33,7 @@ use tokio::time::Instant;
 use crate::client::{self, ClientError};
 use crate::i18n::Catalog;
 use crate::text::visible_one_line;
-use keys::{DETACH_KEYS_VAR, DetachKeys, KeyAction, Matcher};
-use mouse::MouseTranslator;
+use keys::{CUT_BOUND, DETACH_KEYS_VAR, DetachKeys, KeyRouter, Matcher, Routed};
 use raw::RawMode;
 use render::Replica;
 
@@ -190,6 +189,12 @@ pub async fn run(
         }
     };
     eprintln!("{hint}");
+    // The handlers exist before raw mode. A signal then always ends the
+    // loop, and the guard restores the terminal.
+    let mut signals = match Signals::new() {
+        Ok(signals) => signals,
+        Err(error) => return report(cat, &ClientError::Io(error)),
+    };
     let raw_mode = match RawMode::enter(0) {
         Ok(raw_mode) => raw_mode,
         Err(error) => return report(cat, &ClientError::Io(error)),
@@ -199,7 +204,8 @@ pub async fn run(
         &mut server,
         &mut writer,
         &mut replica,
-        Matcher::new(keys),
+        &mut signals,
+        KeyRouter::new(Matcher::new(keys)),
         &pending_hint,
         pane,
         (cols, rows),
@@ -294,36 +300,64 @@ fn pick_keys(
     }
 }
 
+/// The signals of an attach.
+///
+/// The attach takes them before raw mode. A signal that ends the client
+/// then ends the loop, and the raw mode guard restores the terminal.
+struct Signals {
+    /// A change of the local terminal size.
+    resized: tokio::signal::unix::Signal,
+    /// SIGTERM.
+    terminate: tokio::signal::unix::Signal,
+    /// SIGHUP.
+    hangup: tokio::signal::unix::Signal,
+    /// SIGINT.
+    interrupt: tokio::signal::unix::Signal,
+    /// SIGQUIT.
+    quit: tokio::signal::unix::Signal,
+}
+
+impl Signals {
+    /// Install the handlers of every signal of an attach.
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            resized: signal(SignalKind::window_change())?,
+            terminate: signal(SignalKind::terminate())?,
+            hangup: signal(SignalKind::hangup())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            quit: signal(SignalKind::quit())?,
+        })
+    }
+}
+
 /// The loop of one attach, in raw mode.
 #[allow(clippy::too_many_arguments)]
 async fn attach_loop(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
     writer: &mut tokio::net::unix::OwnedWriteHalf,
     replica: &mut Replica,
-    mut matcher: Matcher,
+    signals: &mut Signals,
+    mut router: KeyRouter,
     pending_hint: &str,
     pane: u32,
     size: (u16, u16),
 ) -> Outcome {
     let mut keys = read_keys();
-    let mut mouse = MouseTranslator::new();
-    let (Ok(mut resized), Ok(mut terminate), Ok(mut hangup)) = (
-        signal(SignalKind::window_change()),
-        signal(SignalKind::terminate()),
-        signal(SignalKind::hangup()),
-    ) else {
-        return Outcome::Failed(ClientError::Protocol(
-            "the signal handlers did not start".to_string(),
-        ));
-    };
     let mut size = size;
     let mut exit: (Option<i32>, Option<i32>) = (None, None);
     let mut detach_at: Option<Instant> = None;
+    let mut cut_at: Option<Instant> = None;
     let mut last_frame = Instant::now();
     let mut redraw = false;
     loop {
         let detach_wait = async {
             match detach_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        let cut_wait = async {
+            match cut_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -370,48 +404,64 @@ async fn attach_loop(
                     send(writer, &SessionMsg::Detach {}).await;
                     return Outcome::Detached;
                 };
-                // The keys of one read go out together. A mouse report that
-                // the matcher split thus stays whole for the translation.
-                let mut outgoing = Vec::new();
-                let mut detach = false;
-                for action in matcher.feed(&chunk) {
-                    match action {
-                        KeyAction::Send(data) => outgoing.extend_from_slice(&data),
-                        KeyAction::ShowHint | KeyAction::HideHint => redraw = true,
-                        KeyAction::Detach => detach = true,
-                    }
-                }
-                let outgoing = mouse.feed(&replica.mouse_view(), &outgoing);
-                for part in outgoing.chunks(session_msg::MAX_DATA_BYTES) {
-                    send(writer, &SessionMsg::Input { pane, data: part.to_vec() }).await;
-                }
-                if detach {
-                    send(writer, &SessionMsg::Detach {}).await;
-                    detach_at = Some(Instant::now() + DETACH_BOUND);
-                }
+                let routed = router.feed(&replica.mouse_view(), &chunk);
+                cut_at = router.has_cut().then(|| Instant::now() + CUT_BOUND);
+                deliver(writer, pane, routed, &mut redraw, &mut detach_at).await;
             }
-            _ = resized.recv() => {
+            _ = cut_wait => {
+                let routed = router.flush(&replica.mouse_view());
+                cut_at = None;
+                deliver(writer, pane, routed, &mut redraw, &mut detach_at).await;
+            }
+            _ = signals.resized.recv() => {
                 if let Some((cols, rows)) = raw::terminal_size(1) {
                     size = (cols, rows);
                     send(writer, &SessionMsg::Resize { cols, rows }).await;
                     redraw = true;
                 }
             }
-            _ = terminate.recv() => return Outcome::Signaled,
-            _ = hangup.recv() => return Outcome::Signaled,
+            _ = signals.terminate.recv() => return Outcome::Signaled,
+            _ = signals.hangup.recv() => return Outcome::Signaled,
+            _ = signals.interrupt.recv() => return Outcome::Signaled,
+            _ = signals.quit.recv() => return Outcome::Signaled,
             _ = detach_wait => return Outcome::Detached,
         }
         // Draw when the events of the moment are in, or at the frame
         // interval while output streams in.
         let quiet = server.is_empty();
         if (replica.dirty() || redraw) && (quiet || last_frame.elapsed() >= FRAME_INTERVAL) {
-            let hint = matcher.pending().then_some(pending_hint);
+            let hint = router.pending().then_some(pending_hint);
             if let Some(frame) = replica.frame(hint, size) {
                 let _ = raw::write_all(&frame);
                 last_frame = Instant::now();
                 redraw = false;
             }
         }
+    }
+}
+
+/// Send the keys of one routed read, and the detach when it came.
+async fn deliver(
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    pane: u32,
+    routed: Routed,
+    redraw: &mut bool,
+    detach_at: &mut Option<Instant>,
+) {
+    for part in routed.send.chunks(session_msg::MAX_DATA_BYTES) {
+        send(
+            writer,
+            &SessionMsg::Input {
+                pane,
+                data: part.to_vec(),
+            },
+        )
+        .await;
+    }
+    *redraw |= routed.redraw;
+    if routed.detach {
+        send(writer, &SessionMsg::Detach {}).await;
+        *detach_at = Some(Instant::now() + DETACH_BOUND);
     }
 }
 
