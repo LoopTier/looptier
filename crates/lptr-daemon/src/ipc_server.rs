@@ -8,6 +8,7 @@ use crate::{
     Daemon, DaemonError, SessionCmd, StreamEvent, StreamHandle, StreamMsg, decode_stream_msg,
     router,
 };
+use lptr_cap_terminal::holder::socket::CloseWatch;
 use lptr_ipc::*;
 use std::collections::BTreeMap;
 use std::fs;
@@ -703,9 +704,19 @@ async fn handle_terminal_session_flow(
             timed_write_msg(writer, &reply).await
         }
         SessionFlow::Attach => {
+            // The watch reads no byte of the client. The task below reads
+            // every message of it.
+            let client_closed = CloseWatch::new(reader.as_ref());
             let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
             let client = tokio::spawn(read_session_client(reader, actions_tx));
-            let result = relay_attach(&mut handle, &mut actions_rx, writer, &request).await;
+            let result = relay_attach(
+                &mut handle,
+                &mut actions_rx,
+                writer,
+                &request,
+                &client_closed,
+            )
+            .await;
             client.abort();
             result
         }
@@ -945,22 +956,47 @@ async fn read_session_client(
 /// Target.
 /// An error before the attach, and a lost holder, end the flow with that
 /// error. A detach and the end of the session end it with a success.
+///
+/// A message of the client waits for the credit of the Target. A paste
+/// into a pane that reads no keys holds it without a time bound. The
+/// relay reads no message of the client in that wait. `client_closed`
+/// therefore watches the end of the client connection in the wait. At
+/// that end the stream closes at once, and the Target lets the client
+/// go.
+///
+/// A stream that ends in that wait can still hold its last messages,
+/// such as `holder_lost`. The relay then reads them, and the client gets
+/// the real end of the flow.
 async fn relay_attach(
     handle: &mut StreamHandle,
     actions: &mut tokio::sync::mpsc::Receiver<AttachClient>,
     writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
     request: &lptr_cap_terminal::session_msg::SessionMsg,
+    client_closed: &CloseWatch,
 ) -> Result<(), CodecError> {
     use lptr_cap_terminal::session_msg::SessionMsg;
     let mut flow = crate::process::terminal::Flow::new(request);
+    // Whether the stream still takes the messages of the client.
+    let mut open = true;
     loop {
         let event = tokio::select! {
             event = handle.recv() => event,
-            action = actions.recv() => {
+            action = actions.recv(), if open => {
                 match action {
                     Some(AttachClient::Forward(body)) => {
-                        if handle.send(body).await.is_err() {
-                            return timed_write_msg(writer, &exec_session_lost()).await;
+                        tokio::select! {
+                            biased;
+                            sent = handle.send(body) => {
+                                // The stream is gone. Its last messages
+                                // still wait in the events of the stream.
+                                open = sent.is_ok();
+                            }
+                            // The client left while its message waited
+                            // for credit. The send drops the message.
+                            () = client_closed.closed() => {
+                                handle.close().await;
+                                return Ok(());
+                            }
                         }
                         continue;
                     }

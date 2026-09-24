@@ -18,9 +18,9 @@ use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, write_trust};
 use common::services::{Fixture, Service};
 use common::write_identity;
-use lptr::client::{open_connection, read_server_msg, send_request};
+use lptr::client::{open_connection, read_server_msg, send_input, send_request};
 use lptr::i18n::Catalog;
-use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, SessionMsg, decode};
+use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, MAX_DATA_BYTES, SessionMsg, decode, encode};
 use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -198,6 +198,131 @@ async fn holder_death_is_reported() {
     let second_holder = holder_pids(fixture.target.dir());
     assert_eq!(second_holder.len(), 1, "one new holder runs");
     assert_ne!(second_holder, first_holder, "the holder is new");
+}
+
+/// Read the updates of an attach until the output shows a text.
+async fn read_output_until(reader: &mut tokio::net::unix::OwnedReadHalf, text: &str) {
+    let mut seen = Vec::new();
+    while !String::from_utf8_lossy(&seen).contains(text) {
+        match read_server_msg(reader).await.expect("an answer must come") {
+            ServerMsg::Update { body } => {
+                if let Ok(SessionMsg::Output { data, .. }) = decode(&body) {
+                    seen.extend_from_slice(&data);
+                }
+            }
+            other => panic!("the output must show {text}, got {other:?}"),
+        }
+    }
+}
+
+/// A holder that dies under a paste gives `holder_lost` within two
+/// seconds.
+///
+/// A client attaches over the whole path. The path holds the CLI socket
+/// of the Controller, the Session, the Target relay, and the holder. The
+/// shell puts the pty in raw mode and runs `sleep`, so nothing reads the
+/// keys. The client sends keys until the Controller takes no more. Every
+/// part of the way then waits. The Target relay waits in its write to the
+/// holder. The relay of the Controller waits for credit. The client reads
+/// nothing in that time. The holder then dies by SIGKILL. Within two seconds the
+/// client gets the error `holder_lost` as the final reply.
+///
+/// Falsification: let the relay of the Controller answer `session_lost`
+/// at once after a failed send. The `holder_lost` message then stays
+/// unread, and the code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn holder_death_under_a_paste_is_reported() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d", "--name", "stuck"])
+        .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let holder = holder_pids(fixture.target.dir());
+    assert_eq!(holder.len(), 1, "one holder runs");
+
+    let (mut reader, mut writer) = open_connection(fixture.controllers[0].dir())
+        .await
+        .expect("the Controller must answer");
+    let params = encode_body(&TerminalAttachParams {
+        point: prefix.clone(),
+        session: "stuck".to_string(),
+        cols: None,
+        rows: None,
+        control: false,
+    })
+    .expect("the params must encode");
+    send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+        .await
+        .expect("the request must go out");
+    // The flow takes keys only after `attached`.
+    match read_server_msg(&mut reader)
+        .await
+        .expect("an answer must come")
+    {
+        ServerMsg::Update { body } => match decode(&body) {
+            Ok(SessionMsg::Attached { name, .. }) => assert_eq!(name, "stuck"),
+            other => panic!("the attach must pass, got {other:?}"),
+        },
+        other => panic!("the attach must pass, got {other:?}"),
+    }
+    let stuck = encode(&SessionMsg::Input {
+        pane: 1,
+        data: b"stty raw -echo; printf 'stuck-%d' $((6*7)); exec sleep 1000\r".to_vec(),
+    })
+    .expect("the keys must encode");
+    send_input(&mut writer, stuck)
+        .await
+        .expect("the keys must go out");
+    read_output_until(&mut reader, "stuck-42").await;
+
+    let part = encode(&SessionMsg::Input {
+        pane: 1,
+        data: vec![b'p'; MAX_DATA_BYTES],
+    })
+    .expect("the keys must encode");
+    let mut full = false;
+    for _ in 0..1024 {
+        match tokio::time::timeout(
+            Duration::from_millis(500),
+            send_input(&mut writer, part.clone()),
+        )
+        .await
+        {
+            Ok(sent) => sent.expect("the connection must stay open"),
+            Err(_) => {
+                full = true;
+                break;
+            }
+        }
+    }
+    assert!(full, "the paste must fill the way to the pane");
+
+    send_signal(holder[0], libc::SIGKILL);
+    let last = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match read_server_msg(&mut reader).await {
+                Ok(ServerMsg::Update { .. }) => continue,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the final reply must come within two seconds");
+    match last {
+        Ok(ServerMsg::Final {
+            ok: false,
+            error: Some(error),
+            ..
+        }) => {
+            assert_eq!(error.code, ERR_HOLDER_LOST);
+            assert_eq!(error.key, "error-holder-lost");
+        }
+        other => panic!("the client must get holder_lost, got {other:?}"),
+    }
 }
 
 /// The log lines of the Services inside the test process.

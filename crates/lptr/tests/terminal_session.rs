@@ -760,6 +760,90 @@ async fn detach_returns_behind_an_unread_paste() {
     );
 }
 
+/// The number of attached clients of one session in the list of the
+/// holder of the Target.
+async fn holder_attached(fixture: &Fixture, name: &str) -> Option<u32> {
+    let mut connection = lptr_cap_terminal::client::connect(fixture.target.dir())
+        .await
+        .expect("the holder must answer");
+    connection
+        .send(&SessionMsg::SessionList { controller: None })
+        .await
+        .expect("the request must go out");
+    match connection.recv().await {
+        Ok(SessionMsg::Sessions { list, .. }) => list
+            .into_iter()
+            .find(|summary| summary.name == name)
+            .map(|summary| summary.attached),
+        other => panic!("the list must come: {other:?}"),
+    }
+}
+
+/// A client that leaves behind an unread paste leaves the Target within
+/// one second.
+///
+/// A session starts without a client, and the list of the holder shows no
+/// attached client. A `terminal attach` client joins, and the list shows
+/// one. The shell puts the pty in raw mode and runs `sleep`, so nothing
+/// reads the keys. The client gets a paste of 4 MiB and the detach key. It
+/// leaves by itself behind the paste with the exit code 0, and its
+/// connection to the Controller closes. The relay of the Controller then
+/// waits for the credit of the Target. Within one second of the exit of
+/// the client, the list of the holder shows no attached client again. The
+/// shell still runs, and the list of the command line agrees.
+///
+/// Falsification: drop the watch of the client connection from the
+/// credit wait of `relay_attach`. The stream then stays open, the Target
+/// keeps the client, and the one-second assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leaving_behind_a_paste_frees_the_target() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let name = "left";
+    let started = new_detached(&fixture, &["--name", name, "--shell", "/bin/sh"]).await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    assert_eq!(holder_attached(&fixture, name).await, Some(0));
+    let mut shell = attach(&fixture, name, &[], &[]);
+    assert_eq!(holder_attached(&fixture, name).await, Some(1));
+    shell.type_bytes(b"stty raw -echo; printf 'stuck-%d' $((6*7)); exec sleep 1000\r");
+    assert!(
+        shell.wait_text("stuck-42", PTY_BOUND),
+        "the pane must stop reading: {}",
+        shell.screen_text()
+    );
+    let mut keys = vec![b'p'; PASTE_BYTES];
+    keys.extend_from_slice(DETACH);
+    let typed = shell.type_in_background(keys);
+    typed
+        .recv_timeout(PTY_BOUND)
+        .expect("the client must read the whole paste and the detach key");
+    let status = shell
+        .wait_exit(Duration::from_secs(5))
+        .expect("the client must end without the answer");
+    let left = Instant::now();
+    assert_eq!(status.code(), Some(0));
+
+    let deadline = left + Duration::from_secs(5);
+    while holder_attached(&fixture, name).await != Some(0) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = left.elapsed();
+    assert_eq!(
+        holder_attached(&fixture, name).await,
+        Some(0),
+        "the client must leave the Target"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the client left the Target after {took:?}"
+    );
+    let list = list_json(&fixture).await;
+    assert_eq!(list["sessions"][0]["name"], name, "the session runs on");
+    assert_eq!(list["sessions"][0]["attached"], 0);
+}
+
 /// A new attach shows the output of the time away.
 ///
 /// The client runs `sleep 3` and then an echo, and detaches at once.
