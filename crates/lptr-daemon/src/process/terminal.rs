@@ -840,6 +840,17 @@ mod tests {
     /// output event on B holds at most 32 768 bytes and ends on a UTF-8
     /// edge.
     ///
+    /// B looks for the end mark in the tail of its output alone. The end
+    /// mark ends the output, so the last event and the few bytes before
+    /// it hold it. A scan of the whole output at each event costs time in
+    /// the square of the output. A pty of macOS gives 1024 bytes per read,
+    /// so that cost made B fall behind there.
+    ///
+    /// B acts as a real attach client. A `pause` gets a `continue`, and
+    /// the snapshot after it can show the end mark. A paused B thus never
+    /// holds the test until its bound. It then misses output, and the size
+    /// assertion names the pauses.
+    ///
     /// Falsification: let `read_holder` take no credit before a read. A
     /// then carries the whole output, and the window assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -911,8 +922,14 @@ mod tests {
         let mut output = Vec::new();
         let mut typed = false;
         let mut events = 0usize;
+        let mut pauses = 0usize;
+        let mut snapshot_end = false;
         let deadline = Instant::now() + Duration::from_secs(120);
-        while !String::from_utf8_lossy(&output).contains("END-42") {
+        loop {
+            let tail = &output[output.len().saturating_sub(MAX_DATA_BYTES + 8)..];
+            if snapshot_end || String::from_utf8_lossy(tail).contains("END-42") {
+                break;
+            }
             let left = deadline.saturating_duration_since(Instant::now());
             let body = tokio::time::timeout(left, reading.data.recv())
                 .await
@@ -920,6 +937,19 @@ mod tests {
                 .expect("stream B must stay open");
             let charge = data_charge(body.len());
             match session_msg::decode(&body).expect("each body must decode") {
+                SessionMsg::Pause { .. } => {
+                    pauses += 1;
+                    reading
+                        .events
+                        .send(StreamEvent::Data(body_of(&SessionMsg::Continue {})))
+                        .await
+                        .expect("the continue must reach the relay");
+                }
+                SessionMsg::Snapshot { data, .. } | SessionMsg::SnapshotMore { data, .. }
+                    if typed =>
+                {
+                    snapshot_end |= String::from_utf8_lossy(&data).contains("END-42");
+                }
                 SessionMsg::Snapshot { .. } if !typed => {
                     typed = true;
                     let command = "yes 'text é 漢字 ✓' | head -n 200000; echo END-$((6*7))\r";
@@ -954,7 +984,11 @@ mod tests {
                 .await
                 .expect("the credit must reach the relay");
         }
-        assert!(output.len() > 4_000_000, "the pane wrote the whole command");
+        assert!(
+            output.len() > 4_000_000,
+            "the pane wrote the whole command: {} bytes, {pauses} pauses",
+            output.len()
+        );
         assert!(events > 100, "the output came in many events");
 
         // Stream A carried the start window at most, and nearly all of it.
