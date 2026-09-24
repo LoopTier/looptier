@@ -51,6 +51,25 @@ fn mode_reports() {
     assert_eq!(reply(&mut grid, b"\x1b[20h\x1b[20$p"), b"\x1b[20;1$y");
 }
 
+/// DECRQM 12 reports the blink of a set style. With no style and no
+/// mode 12 from a program, it reports the steady default.
+#[test]
+fn the_blink_report_follows_the_cursor_style() {
+    let cases: [(&[u8], &[u8]); 6] = [
+        (b"", b"\x1b[?12;2$y"),
+        (b"\x1b[1 q", b"\x1b[?12;1$y"),
+        (b"\x1b[6 q", b"\x1b[?12;2$y"),
+        (b"\x1b[?12h", b"\x1b[?12;1$y"),
+        (b"\x1b[3 q\x1b[?12l", b"\x1b[?12;2$y"),
+        (b"\x1b[3 q\x1b[0 q", b"\x1b[?12;2$y"),
+    ];
+    for (bytes, report) in cases {
+        let mut grid = PaneGrid::new(10, 3, 0);
+        grid.feed(bytes);
+        assert_eq!(reply(&mut grid, b"\x1b[?12$p"), report, "{bytes:?}");
+    }
+}
+
 #[test]
 fn version_and_size() {
     let mut grid = PaneGrid::new(30, 7, 0);
