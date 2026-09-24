@@ -1,6 +1,7 @@
 //! The snapshot encoder and the colored text of history lines.
 //!
-//! A snapshot is a byte sequence of standard escape sequences. Fed into a
+//! A snapshot is a byte sequence of standard escape sequences, plus the
+//! private wrap sequence of the crate doc for the wrap flags. Fed into a
 //! new grid of the same size, it gives the same state: the rows of both
 //! screens with their wrap flags, the cursor, the pen, the modes, the
 //! scroll region, the tab stops, the saved cursors, the titles, and the
@@ -19,10 +20,14 @@ use crate::replies::push_num;
 use crate::screen::{
     AltSaved, Charset, CursorShape, MODE_APP_CURSOR, MODE_APP_KEYPAD, MODE_BLINKING,
     MODE_BLINKING_SET, MODE_CURSOR, MODE_FOCUS, MODE_INSERT, MODE_MOUSE_ANY, MODE_MOUSE_BUTTON,
-    MODE_MOUSE_SGR, MODE_MOUSE_STANDARD, MODE_MOUSE_UTF8, MODE_ORIGIN, MODE_PASTE, MODE_SYNC,
-    MODE_WRAP, Pen, SavedCursor, Screen, dec_special, default_tabs, joins,
+    MODE_MOUSE_SGR, MODE_MOUSE_STANDARD, MODE_MOUSE_UTF8, MODE_NEW_LINE, MODE_ORIGIN, MODE_PASTE,
+    MODE_SYNC, MODE_WRAP, Pen, SavedCursor, Screen, dec_special, default_tabs, joins,
 };
 use crate::width;
+
+/// The most rows in one wrap sequence. The parser takes at most 32
+/// parameters, so each sequence stays well under that limit.
+const WRAP_ROWS: usize = 16;
 
 /// Writes the SGR sequence that sets `style` from the default style.
 fn write_sgr(out: &mut Vec<u8>, style: &Style) {
@@ -152,6 +157,18 @@ impl Emitter {
         self.bytes(b"\x1b[");
         self.num(n);
         self.out.push(final_byte);
+    }
+
+    /// The private wrap sequence for the rows `rows`, counted from 1.
+    fn wrap_rows(&mut self, rows: &[usize]) {
+        self.bytes(b"\x1b[=");
+        for (k, row) in rows.iter().enumerate() {
+            if k > 0 {
+                self.out.push(b';');
+            }
+            self.num(*row);
+        }
+        self.out.push(b'z');
     }
 
     /// DECSTBM with the 0-based rows `top` and `bottom`.
@@ -402,74 +419,40 @@ fn draw(em: &mut Emitter, screen: &Screen, lines: &[Line], plan: Option<&FinalPr
         drop_loose_padding(&mut cells);
         cells
     };
-    // The cursor waits at the pending wrap of the row above.
-    let mut chained = false;
+    let mut wrapped = Vec::new();
     for y in 0..rows {
+        if lines.get(y).is_some_and(|l| l.wrapped) {
+            wrapped.push(y + 1);
+        }
         let cells = cells_of(y);
-        let wrapped = lines.get(y).is_some_and(|l| l.wrapped);
-        // A wrapped row is drawn to its end. The first print of the next
-        // row then wraps, and the wrap sets the flag again.
-        let chain_next = wrapped && y + 1 < rows;
-        let content = cells
+        let end = cells
             .iter()
             .rposition(|c| !c.is_default())
             .map_or(0, |i| i + 1);
-        let mut end = if chain_next { cols } else { content };
-        let mut x = 0;
-        if chained {
-            end = end.max(1);
-        } else {
-            if end == 0 {
-                continue;
-            }
-            if !chain_next {
-                x = cells.iter().position(|c| !c.is_default()).unwrap_or(0);
-            }
-            em.cup(x, y);
-        }
+        let Some(mut x) = cells[..end].iter().position(|c| !c.is_default()) else {
+            continue;
+        };
+        em.cup(x, y);
         while x < end {
             let Some(cell) = cells.get(x) else {
                 break;
             };
-            let must_print = chain_next || (chained && x == 0);
-            if cell.padding {
-                x += 1;
-                continue;
-            }
-            if cell.is_default() && !must_print {
+            if cell.is_default() {
                 let next = cells[x..end]
                     .iter()
                     .position(|c| !c.is_default())
                     .map_or(end, |k| x + k);
-                if next < end {
-                    em.csi_count(next - x, b'C');
-                }
+                em.csi_count(next - x, b'C');
                 x = next;
                 continue;
             }
             em.cell(cell);
             x += usize::from(cell.width).max(1);
         }
-        chained = chain_next;
     }
-    // The wrap flag of the bottom row needs a print past its end. A scroll
-    // region above the row keeps that print from a scroll.
-    let bottom = rows - 1;
-    if rows >= 3 && lines.get(bottom).is_some_and(|l| l.wrapped) {
-        let cells = cells_of(bottom);
-        em.region(0, bottom - 1);
-        em.cup(0, bottom);
-        let mut x = 0;
-        while let Some(cell) = cells.get(x) {
-            if !cell.padding {
-                em.cell(cell);
-            }
-            x += usize::from(cell.width).max(1);
-        }
-        if let Some(first) = cells.first() {
-            em.cell(first);
-        }
-        em.region(0, bottom);
+    // The wrap flags go in the private wrap sequence, some rows at a time.
+    for group in wrapped.chunks(WRAP_ROWS) {
+        em.wrap_rows(group);
     }
 }
 
@@ -608,6 +591,9 @@ fn modes(em: &mut Emitter, screen: &Screen) {
     }
     if m & MODE_APP_KEYPAD != 0 {
         em.bytes(b"\x1b=");
+    }
+    if m & MODE_NEW_LINE != 0 {
+        em.bytes(b"\x1b[20h");
     }
     let blinking = m & MODE_BLINKING != 0;
     let blink_set = m & MODE_BLINKING_SET != 0;

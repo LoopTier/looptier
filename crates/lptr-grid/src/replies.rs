@@ -7,7 +7,7 @@
 use crate::screen::{
     CursorShape, MODE_APP_CURSOR, MODE_BLINKING, MODE_BLINKING_SET, MODE_CURSOR, MODE_FOCUS,
     MODE_INSERT, MODE_MOUSE_ANY, MODE_MOUSE_BUTTON, MODE_MOUSE_SGR, MODE_MOUSE_STANDARD,
-    MODE_MOUSE_UTF8, MODE_ORIGIN, MODE_PASTE, MODE_SYNC, MODE_WRAP, Screen,
+    MODE_MOUSE_UTF8, MODE_NEW_LINE, MODE_ORIGIN, MODE_PASTE, MODE_SYNC, MODE_WRAP, Screen,
 };
 
 /// Writes `n` in decimal.
@@ -90,6 +90,7 @@ pub(crate) fn ansi_mode(out: &mut Vec<u8>, screen: &Screen, mode: u16) {
     }
     let state = match mode {
         4 => flag_state(screen, MODE_INSERT),
+        20 => flag_state(screen, MODE_NEW_LINE),
         _ => 0,
     };
     mode_report(out, false, usize::from(mode), state);

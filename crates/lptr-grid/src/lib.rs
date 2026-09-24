@@ -42,6 +42,21 @@
 //! - In origin mode, a restored cursor stays above the region bottom.
 //! - Any ESC ends a DCS string, as in the `vte` parser.
 //! - A resize ends the repeat state of REP.
+//! - In a pane of one row, a line feed at the bottom scrolls the row away.
+//! - The grid keeps the new-line mode (LNM, mode 20).
+//!
+//! # The wrap sequence
+//!
+//! A snapshot marks the rows that wrapped with one private control
+//! sequence: `CSI = Pn ; ... ; Pn z`. Each parameter is the number of a
+//! row of the active screen, counted from 1 at the top of the screen. The
+//! sequence sets the wrap flag of those rows. A row number of 0 or past the
+//! last row has no effect.
+//!
+//! The sequence is in the private-use space of ECMA-48: its parameter
+//! string starts with `=`, and its final byte is in the range 07/00 to
+//! 07/14. Other terminals ignore it. Only this crate reads it, and no
+//! client writes snapshot bytes to a terminal.
 //!
 //! # Mode bits
 //!
@@ -61,14 +76,15 @@
 //! | 8 | [`mode::MOUSE_UTF8`] | UTF-8 mouse coordinates (`?1005`) |
 //! | 9 | [`mode::MOUSE_SGR`] | SGR mouse reports (`?1006`) |
 //! | 10 | [`mode::CURSOR_BLINKING`] | the cursor blinks (`?12`, DECSCUSR) |
+//! | 11 | [`mode::NEW_LINE`] | new-line mode (LNM, `20`) |
 //! | 12 | [`mode::BRACKETED_PASTE`] | bracketed paste (`?2004`) |
 //! | 13 | [`mode::FOCUS_EVENTS`] | focus reports (`?1004`) |
 //! | 14 | [`mode::ORIGIN`] | origin mode (DECOM, `?6`) |
 //! | 15 | [`mode::SYNCHRONIZED_OUTPUT`] | synchronized output (`?2026`) |
 //! | 16 | [`mode::ALTERNATE_SCREEN`] | the alternate screen is on (`?47`, `?1047`, `?1049`) |
 //!
-//! Bit 11 and bits 17 to 31 are not in use. At most one of the three mouse
-//! tracking bits is set.
+//! Bits 17 to 31 are not in use. At most one of the three mouse tracking
+//! bits is set.
 
 mod cell;
 mod decode;
@@ -107,6 +123,8 @@ pub mod mode {
     pub const MOUSE_SGR: u32 = 1 << 9;
     /// The cursor blinks (private mode 12, or DECSCUSR).
     pub const CURSOR_BLINKING: u32 = 1 << 10;
+    /// A line feed also returns to column 0 (LNM, mode 20).
+    pub const NEW_LINE: u32 = 1 << 11;
     /// A paste comes between bracket marks (private mode 2004).
     pub const BRACKETED_PASTE: u32 = 1 << 12;
     /// The program wants focus reports (private mode 1004).
@@ -131,6 +149,7 @@ pub mod mode {
         | MOUSE_UTF8
         | MOUSE_SGR
         | CURSOR_BLINKING
+        | NEW_LINE
         | BRACKETED_PASTE
         | FOCUS_EVENTS
         | ORIGIN
@@ -200,6 +219,7 @@ pub struct Cursor {
 /// Feed [`Snapshot::data`] into a new grid of the same size. The new grid
 /// then has the same rows, cursor, pen, and modes. The scroll region, the
 /// tab stops, the saved cursors, and both screens are also the same. The
+/// wrap flag of every row is the same too, for every pane size. The
 /// scrollback is not in the snapshot; a client fetches it with
 /// [`PaneGrid::scrollback`].
 #[derive(Clone, Debug, PartialEq, Eq)]

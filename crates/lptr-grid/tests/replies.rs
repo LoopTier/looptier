@@ -47,6 +47,8 @@ fn mode_reports() {
     assert_eq!(reply(&mut grid, b"\x1b[4$p"), b"\x1b[4;2$y");
     assert_eq!(reply(&mut grid, b"\x1b[4h\x1b[4$p"), b"\x1b[4;1$y");
     assert_eq!(reply(&mut grid, b"\x1b[?2004$p"), b"\x1b[?2004;2$y");
+    assert_eq!(reply(&mut grid, b"\x1b[20$p"), b"\x1b[20;2$y");
+    assert_eq!(reply(&mut grid, b"\x1b[20h\x1b[20$p"), b"\x1b[20;1$y");
 }
 
 #[test]

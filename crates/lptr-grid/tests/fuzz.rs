@@ -60,7 +60,7 @@ impl Rng {
 /// Makes a random chunk. The alphabet leans on escape-sequence bytes, so
 /// the parser reaches its rare states.
 fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
-    const PIECES: [&[u8]; 44] = [
+    const PIECES: [&[u8]; 48] = [
         b"\x1b[",
         b"\x1b]",
         b"\x1bP",
@@ -105,6 +105,10 @@ fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x1b[?7l",
         b"\x1b[?7h",
         b"\x0e",
+        b"\x1b[=1;2z",
+        b"\x1b[20h",
+        b"\x1b[20l",
+        b"\x07",
     ];
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
@@ -121,11 +125,10 @@ fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
     out
 }
 
-/// A random size. Panes of one or two rows are left out. There, a
-/// snapshot cannot rebuild the wrap flag of the bottom row.
+/// A random size, from one row and three columns up.
 fn size(rng: &mut Rng) -> (u16, u16) {
     let cols = u16::try_from(3 + rng.below(80)).unwrap_or(3);
-    let rows = u16::try_from(3 + rng.below(30)).unwrap_or(3);
+    let rows = u16::try_from(1 + rng.below(30)).unwrap_or(1);
     (cols, rows)
 }
 

@@ -43,6 +43,8 @@ pub(crate) const MODE_FOCUS: u32 = mode::FOCUS_EVENTS;
 pub(crate) const MODE_ORIGIN: u32 = mode::ORIGIN;
 /// Synchronized output (private mode 2026).
 pub(crate) const MODE_SYNC: u32 = mode::SYNCHRONIZED_OUTPUT;
+/// New-line mode (LNM, mode 20): a line feed also returns to column 0.
+pub(crate) const MODE_NEW_LINE: u32 = mode::NEW_LINE;
 /// A program set the blink state (private mode 12). This bit is not
 /// public; a client reads the blink state from `MODE_BLINKING`.
 pub(crate) const MODE_BLINKING_SET: u32 = 1 << 31;
@@ -676,7 +678,7 @@ impl Screen {
     /// cap, so a client grid can use any cap.
     fn scroll_region_up(&mut self, bg: Color) {
         let (top, bottom) = (self.top, self.bottom);
-        if bottom >= self.lines.len() || top >= bottom {
+        if bottom >= self.lines.len() || top > bottom {
             return;
         }
         let line = self.lines.remove(top);
@@ -691,10 +693,17 @@ impl Screen {
     }
 
     /// Scrolls the scroll region down one row. Nothing goes into the
-    /// history.
+    /// history. In a pane of one row, the row becomes empty.
     fn scroll_region_down(&mut self, bg: Color) {
         let (top, bottom) = (self.top, self.bottom);
-        if bottom >= self.lines.len() || top >= bottom {
+        if bottom >= self.lines.len() || top > bottom {
+            return;
+        }
+        if top == bottom {
+            self.lines[top] = Line::blank(self.cols, bg);
+            if top > 0 {
+                self.lines[top - 1].wrapped = false;
+            }
             return;
         }
         self.move_lines(top + 1, top, bottom - top, bg);
@@ -1093,10 +1102,29 @@ impl Screen {
     // Modes
     // ----------------------------------------------------------------
 
-    /// SM and RM: the ANSI modes. Only IRM (4) is kept.
+    /// SM and RM: the ANSI modes IRM (4) and LNM (20).
     pub(crate) fn set_ansi_mode(&mut self, mode: u16, on: bool) {
-        if mode == 4 {
-            self.set_flag(MODE_INSERT, on);
+        match mode {
+            4 => self.set_flag(MODE_INSERT, on),
+            20 => self.set_flag(MODE_NEW_LINE, on),
+            _ => {}
+        }
+    }
+
+    /// LF, VT, and FF: a line feed, and in new-line mode a return to
+    /// column 0 too.
+    pub(crate) fn new_line(&mut self, bg: Color) {
+        self.linefeed(false, bg);
+        if self.has(MODE_NEW_LINE) {
+            self.carriage_return();
+        }
+    }
+
+    /// The private wrap sequence: sets the wrap flag of the row `row`,
+    /// counted from 1. Other numbers have no effect.
+    pub(crate) fn mark_wrapped(&mut self, row: usize) {
+        if let Some(line) = row.checked_sub(1).and_then(|y| self.lines.get_mut(y)) {
+            line.wrapped = true;
         }
     }
 

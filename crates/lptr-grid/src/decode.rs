@@ -403,7 +403,7 @@ impl Perform for Performer<'_> {
             0x07 => self.replies.bells = self.replies.bells.saturating_add(1),
             0x08 => self.screen.backspace(),
             0x09 => self.screen.tab(),
-            0x0a..=0x0c => self.screen.linefeed(false, bg),
+            0x0a..=0x0c => self.screen.new_line(bg),
             0x0d => self.screen.carriage_return(),
             0x0e => self.screen.shift(true),
             0x0f => self.screen.shift(false),
@@ -641,6 +641,14 @@ impl Performer<'_> {
             ([b'?', b'$'], 'p') => {
                 if let Some(m) = args.number(0) {
                     replies::private_mode(out, screen, m);
+                }
+            }
+            // The private wrap sequence of a snapshot (see the crate doc).
+            ([b'='], 'z') => {
+                for i in 0..args.len {
+                    if let Arg::Num(row) = args.get(i) {
+                        screen.mark_wrapped(usize::from(row));
+                    }
                 }
             }
             ([b' '], 'q') => {
