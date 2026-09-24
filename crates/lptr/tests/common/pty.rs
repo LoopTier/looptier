@@ -1,4 +1,5 @@
-//! The pty harness: a test that owns a pty pair as the terminal of `lptr`.
+//! The pty harness: a test that owns both ends of a pty as the terminal
+//! of `lptr`.
 //!
 //! The harness runs one `lptr` command with the slave end of a pty as its
 //! standard input, output, and error, and as its controlling terminal.
