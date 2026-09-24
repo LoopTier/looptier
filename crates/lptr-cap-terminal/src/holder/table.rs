@@ -105,13 +105,14 @@ impl SessionTable {
         self.sessions.remove(id)
     }
 
-    /// Find one session by ID, then by name.
-    pub fn find(&self, session: &str) -> Option<&SessionEntry> {
-        self.sessions.get(session).or_else(|| {
-            self.sessions
-                .values()
-                .find(|entry| entry.summary.name == session)
-        })
+    /// Find one session by ID, then by name, for a change.
+    pub fn find_mut(&mut self, session: &str) -> Option<&mut SessionEntry> {
+        if self.sessions.contains_key(session) {
+            return self.sessions.get_mut(session);
+        }
+        self.sessions
+            .values_mut()
+            .find(|entry| entry.summary.name == session)
     }
 
     /// Find one session by ID, for a change.
@@ -209,7 +210,7 @@ mod tests {
             .iter()
             .map(|summary| {
                 table
-                    .find(&summary.id)
+                    .find_mut(&summary.id)
                     .expect("the session must be found")
                     .pane_id
             })
@@ -220,12 +221,14 @@ mod tests {
             "pane IDs keep their order and never repeat"
         );
         assert_eq!(
-            table.find("1").map(|entry| entry.summary.id.clone()),
+            table.find_mut("1").map(|entry| entry.summary.id.clone()),
             Some(again.clone()),
             "a name finds its session"
         );
         assert_eq!(
-            table.find(&again).map(|entry| entry.summary.name.clone()),
+            table
+                .find_mut(&again)
+                .map(|entry| entry.summary.name.clone()),
             Some("1".to_string()),
             "an ID finds its session"
         );

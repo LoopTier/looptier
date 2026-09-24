@@ -47,7 +47,7 @@ use crate::session_msg::{
     check_pane_size, split_sessions,
 };
 use crate::spawn::{LoginShell, SpawnError, check_cwd, login_shell, service_uid};
-use pane::{ClientQueue, Pane, PaneCmd, PaneFacts};
+use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
 use socket::{HolderLock, VersionRange};
 use table::{SessionEntry, SessionTable};
 
@@ -159,6 +159,38 @@ pub(crate) struct Started {
     pub pane: u32,
 }
 
+/// One client that counts in the `attached` field of its session.
+///
+/// The count goes up in the same lock of the table that finds or inserts
+/// the session. The client then holds the channels of the pane. The pane
+/// task thus serves its attach also after the end of the shell. The drop
+/// takes the count down again on every path. A session that left the
+/// table keeps no count.
+#[derive(Debug)]
+struct Registration {
+    /// The holder of the session.
+    holder: Arc<Holder>,
+    /// The session ID.
+    session: String,
+    /// The session name.
+    name: String,
+    /// The pane ID. No other session ever gets it, so the drop never
+    /// changes a later session of the same ID.
+    pane_id: u32,
+    /// The channels of the pane task.
+    pane: PaneHandle,
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(entry) = self.holder.table().get_mut(&self.session)
+            && entry.pane_id == self.pane_id
+        {
+            entry.summary.attached = entry.summary.attached.saturating_sub(1);
+        }
+    }
+}
+
 impl Holder {
     /// Build the state of a holder for one user.
     ///
@@ -211,17 +243,31 @@ impl Holder {
         self.table().len()
     }
 
-    /// Start a terminal session.
+    /// Start a terminal session without an attach, for a test.
+    #[cfg(test)]
+    pub(crate) fn create_session(
+        self: &Arc<Self>,
+        request: NewSession,
+    ) -> Result<Started, &'static str> {
+        self.start_session(request, false)
+            .map(|(started, _)| started)
+    }
+
+    /// Start a terminal session, and register its creator when it
+    /// attaches.
     ///
     /// The checks run in this order: the size, the name, the start
     /// directory, the shell, the pty, the fork. A failure gives the error
     /// code of the session protocol, starts no process, and leaves no
     /// entry. The caller runs inside a runtime: the pane gets its own
-    /// task.
-    pub(crate) fn create_session(
+    /// task. With `attach`, the entry goes into the table with one
+    /// attached client, in the same lock. The creator then holds the
+    /// channels of the pane before any answer goes out.
+    fn start_session(
         self: &Arc<Self>,
         request: NewSession,
-    ) -> Result<Started, &'static str> {
+        attach: bool,
+    ) -> Result<(Started, Option<Registration>), &'static str> {
         check_pane_size(request.cols, request.rows).map_err(|refused| refused.code())?;
         let mut table = self.table();
         let name = table.pick_name(request.name.as_deref())?;
@@ -245,16 +291,26 @@ impl Holder {
             created: now_millis(),
             creator: request.creator,
             shell_pid: pane.shell_pid(),
-            attached: 0,
+            attached: u32::from(attach),
             state: STATE_RUNNING.to_string(),
         };
         let (handle, inbox) = pane::channels();
+        let creator = attach.then(|| handle.clone());
         table.insert(SessionEntry {
             summary,
             pane_id,
             pane: handle,
         });
         drop(table);
+        // The count of the creator went into the entry above. The guard
+        // takes it down again, so it comes after the lock.
+        let registration = creator.map(|pane| Registration {
+            holder: Arc::clone(self),
+            session: id.clone(),
+            name: name.clone(),
+            pane_id,
+            pane,
+        });
         let holder = Arc::downgrade(self);
         let leaving = id.clone();
         let facts = PaneFacts {
@@ -265,11 +321,34 @@ impl Holder {
         tokio::spawn(pane::run(pane, facts, inbox, move || {
             remove_session(&holder, &leaving);
         }));
-        Ok(Started {
+        let started = Started {
             session: id,
             name,
             pane: pane_id,
-        })
+        };
+        Ok((started, registration))
+    }
+
+    /// Register one client of the session that a selector names.
+    ///
+    /// The selector is an ID or a name. One lock of the table finds the
+    /// session and counts the client. A shell that ends in between thus
+    /// cannot take the session away. The answer is nothing when no
+    /// session matches.
+    fn register(self: &Arc<Self>, selector: &str) -> Option<Registration> {
+        let mut table = self.table();
+        let entry = table.find_mut(selector)?;
+        entry.summary.attached = entry.summary.attached.saturating_add(1);
+        let registration = Registration {
+            holder: Arc::clone(self),
+            session: entry.summary.id.clone(),
+            name: entry.summary.name.clone(),
+            pane_id: entry.pane_id,
+            pane: entry.pane.clone(),
+        };
+        // The lock ends before the guard can drop.
+        drop(table);
+        Some(registration)
     }
 
     /// The summaries of every terminal session, in the order of creation.
@@ -516,7 +595,9 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 rows,
                 creator: controller.unwrap_or_else(unknown_controller),
             };
-            let started = match holder.create_session(request) {
+            // The creator counts from the insert of the session on. A
+            // shell that ends at once thus still gives it the end.
+            let (started, creator) = match holder.start_session(request, attach) {
                 Ok(started) => started,
                 Err(code) => {
                     send(&mut stream, &error(code)).await;
@@ -524,14 +605,17 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 }
             };
             let answer = SessionMsg::SessionStarted {
-                session: started.session.clone(),
+                session: started.session,
                 name: started.name,
                 pane: started.pane,
             };
+            let answered = send(&mut stream, &answer).await;
+            #[cfg(test)]
+            tests::pause_after_answer(&holder, &answer).await;
             // The creator joins with the size of its request, so that size
             // comes back when a later client leaves.
-            if send(&mut stream, &answer).await && attach {
-                attach_client(&holder, stream, &started.session, false, Some((cols, rows))).await;
+            if answered && let Some(creator) = creator {
+                attach_client(creator, stream, false, Some((cols, rows))).await;
             }
         }
         SessionMsg::SessionAttach {
@@ -548,12 +632,8 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 send(&mut stream, &error(refused.code())).await;
                 return;
             }
-            let id = holder
-                .table()
-                .find(&session)
-                .map(|entry| entry.summary.id.clone());
-            match id {
-                Some(id) => attach_client(&holder, stream, &id, control, size).await,
+            match holder.register(&session) {
+                Some(client) => attach_client(client, stream, control, size).await,
                 None => {
                     send(&mut stream, &error(ERR_SESSION_NOT_FOUND)).await;
                 }
@@ -565,36 +645,25 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 
 /// Serve one attached client until it leaves or the session ends.
 ///
-/// The pane task puts `attached` in the queue of the client when it takes
-/// the client. The events of the pane follow. The events are a snapshot,
-/// output, sizes, and the end of the session. A pane that ended gives
-/// the end of the session at once. A writer task sends the events in
-/// order, and it never holds the pane. The keys of an interactive client
-/// go to the key channel of the pane. The other messages become commands
-/// of the pane task. A message out of order, and the end of the
-/// connection, end the attach.
+/// The client counts in `attached` from its registration on, and the
+/// registration drops with this call. The pane task puts `attached` in the
+/// queue of the client when it takes the client. The events of the pane
+/// follow. The events are a snapshot, output, sizes, and the end of the
+/// session. A pane that ended gives the end of the session at once. A
+/// writer task sends the events in order, and it never holds the pane.
+/// The keys of an interactive client go to the key channel of the pane.
+/// The other messages become commands of the pane task. A message out of
+/// order, and the end of the connection, end the attach. The end of the
+/// connection also ends it while keys wait for room in the key channel.
 async fn attach_client(
-    holder: &Arc<Holder>,
+    registration: Registration,
     stream: UnixStream,
-    id: &str,
     control: bool,
     size: Option<(u16, u16)>,
 ) {
-    let registered = holder.table().get_mut(id).map(|entry| {
-        entry.summary.attached = entry.summary.attached.saturating_add(1);
-        (
-            entry.pane.clone(),
-            entry.summary.name.clone(),
-            entry.pane_id,
-        )
-    });
+    let pane = &registration.pane;
     let (mut reader, writer) = stream.into_split();
-    let Some((pane, name, pane_id)) = registered else {
-        let mut writer = writer;
-        write(&mut writer, &error(ERR_SESSION_NOT_FOUND)).await;
-        return;
-    };
-    let client = holder.next_client();
+    let client = registration.holder.next_client();
     let queue = ClientQueue::new();
     let (ack, taken) = oneshot::channel();
     let attach = PaneCmd::Attach {
@@ -603,9 +672,9 @@ async fn attach_client(
         size,
         queue: Arc::clone(&queue),
         attached: Box::new(SessionMsg::Attached {
-            session: id.to_string(),
-            name,
-            pane: pane_id,
+            session: registration.session.clone(),
+            name: registration.name.clone(),
+            pane: registration.pane_id,
             client,
         }),
         ack,
@@ -614,7 +683,7 @@ async fn attach_client(
     if !accepted {
         // The pane task is gone. The client gets the end of the session.
         queue.push_msg(&SessionMsg::SessionExit {
-            session: id.to_string(),
+            session: registration.session.clone(),
             reason: REASON_STOPPED.to_string(),
         });
         queue.close();
@@ -630,13 +699,14 @@ async fn attach_client(
                     Ok(SessionMsg::Input { data, .. }) => {
                         if control {
                             queue.push_msg(&error(ERR_CONTROL_CLIENT));
-                        } else {
-                            // A full key channel holds this client until
-                            // the shell reads. A pane that ended takes no
-                            // keys, and its writer then ends the attach.
-                            let _ = pane.keys.send(data).await;
+                            continue;
                         }
-                        continue;
+                        if offer_keys(&pane.keys, data, reader.as_ref()).await {
+                            continue;
+                        }
+                        // The client closed its connection while its keys
+                        // waited. It leaves without an answer.
+                        PaneCmd::Leave { id: client, reason: None }
                     }
                     Ok(SessionMsg::Resize { cols, rows }) => PaneCmd::Resize { id: client, cols, rows },
                     Ok(SessionMsg::Scrollback { id: request, start, count, .. }) => {
@@ -649,22 +719,81 @@ async fn attach_client(
                     },
                     // A message out of order, and the end of the
                     // connection, end the attach without an answer.
-                    _ => {
-                        let _ = pane.commands.send(PaneCmd::Leave { id: client, reason: None }).await;
-                        writer_task.abort();
-                        break;
-                    }
+                    _ => PaneCmd::Leave { id: client, reason: None },
                 };
+                let silent_leave = matches!(command, PaneCmd::Leave { reason: None, .. });
                 if pane.commands.send(command).await.is_err() {
                     // The pane task is gone. Its last events are in the
                     // queue, and the writer sends them.
                     queue.close();
                 }
+                if silent_leave {
+                    writer_task.abort();
+                    break;
+                }
             }
         }
     }
-    if let Some(entry) = holder.table().get_mut(id) {
-        entry.summary.attached = entry.summary.attached.saturating_sub(1);
+}
+
+/// Put the keys of one message in the key channel of a pane.
+///
+/// A full channel holds the client until the shell reads. The wait also
+/// watches the connection of the client. When the client closes it, the
+/// wait ends, and the keys of this message go nowhere. The pane never
+/// took them. Keys that the channel took stay in it for the shell. A pane
+/// that ended takes no keys, and its writer then ends the attach.
+///
+/// The answer is false when the client closed its connection.
+async fn offer_keys(
+    keys: &tokio::sync::mpsc::Sender<Vec<u8>>,
+    data: Vec<u8>,
+    connection: &UnixStream,
+) -> bool {
+    tokio::select! {
+        // The send comes first, so a channel with room never sets up the
+        // watch of the connection.
+        biased;
+        _ = keys.send(data) => true,
+        () = peer_closed(connection) => false,
+    }
+}
+
+/// Wait until the peer closes its end of a connection.
+///
+/// The wait reads no byte, so the messages that wait in the socket keep
+/// their order. It watches a copy of the descriptor, which the reactor
+/// registers on its own. The readiness of the copy is thus apart from the
+/// readiness of the connection. A socket with unread messages is readable
+/// at once. The wait then clears that state on the copy alone. It waits
+/// for the next change of the socket. New data wakes it once more. The
+/// close of the peer sets the read-closed state and ends the wait.
+///
+/// The read-closed state comes from `EPOLLRDHUP` or `EPOLLHUP` on Linux,
+/// and from `EV_EOF` of the read filter on macOS. A copy that the reactor
+/// does not take gives no watch. The wait then never ends, and the client
+/// waits for room as before.
+async fn peer_closed(connection: &UnixStream) {
+    use std::os::fd::AsFd;
+    use tokio::io::Interest;
+    use tokio::io::unix::AsyncFd;
+    let watch = connection
+        .as_fd()
+        .try_clone_to_owned()
+        .and_then(|copy| AsyncFd::with_interest(copy, Interest::READABLE));
+    let Ok(watch) = watch else {
+        return std::future::pending().await;
+    };
+    loop {
+        let Ok(mut guard) = watch.readable().await else {
+            return std::future::pending().await;
+        };
+        if guard.ready().is_read_closed() {
+            return;
+        }
+        // Nothing reads through the copy. The clear only makes the copy
+        // wait for the next change of the socket.
+        guard.clear_ready();
     }
 }
 
@@ -696,14 +825,6 @@ fn error(code: &str) -> SessionMsg {
 async fn send(stream: &mut UnixStream, msg: &SessionMsg) -> bool {
     matches!(
         tokio::time::timeout(WRITE_TIMEOUT, socket::write_msg(stream, msg)).await,
-        Ok(Ok(()))
-    )
-}
-
-/// Send one message on the write half of a connection, with the bound.
-async fn write(writer: &mut OwnedWriteHalf, msg: &SessionMsg) -> bool {
-    matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, socket::write_msg(writer, msg)).await,
         Ok(Ok(()))
     )
 }
@@ -917,6 +1038,267 @@ mod tests {
                 .await
                 .expect("the message must go out");
         }
+    }
+
+    /// The name prefix of the sessions whose answer the holder holds back.
+    ///
+    /// Each test runs in a process of its own under the test runner. A
+    /// run of every test in one process only slows the sessions of the
+    /// prefix.
+    static ANSWER_PAUSE: Mutex<Option<String>> = Mutex::new(None);
+
+    /// Hold the holder back after one `session_started` answer.
+    ///
+    /// The pause applies to a session name with the prefix of
+    /// [`ANSWER_PAUSE`]. The call then waits, with a bound, until the
+    /// session left the table. The shell of such a session ends at once.
+    /// The attach of the creator thus comes after the end of the pane in
+    /// every run.
+    pub(super) async fn pause_after_answer(holder: &Holder, answer: &SessionMsg) {
+        let SessionMsg::SessionStarted { session, name, .. } = answer else {
+            return;
+        };
+        let armed = ANSWER_PAUSE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if !armed.is_some_and(|prefix| name.starts_with(&prefix)) {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while holder.table().get_mut(session).is_some() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// The number of attached clients of one session in the list.
+    fn attached(holder: &Holder, name: &str) -> Option<u32> {
+        holder
+            .list()
+            .into_iter()
+            .find(|summary| summary.name == name)
+            .map(|summary| summary.attached)
+    }
+
+    /// Wait until a test holds, with a bound, and report whether it held.
+    async fn wait_until(bound: Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = tokio::time::Instant::now() + bound;
+        while !ready() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        true
+    }
+
+    /// A client that got `session_started` always gets the end of the
+    /// session, and every client leaves `attached` at zero.
+    ///
+    /// The shell of each session exits at once. The test hook holds the
+    /// holder after the answer until the session left the table. The
+    /// attach of the creator thus comes after the end of the pane. The
+    /// test runs 50 rounds. In each, the creator gets `session_started`,
+    /// `attached`, `pane_exit` with code 0, and `session_exit`, in this
+    /// order. It never gets an error.
+    /// The holder then closes the connection, and the table is empty. An
+    /// attach with a selector that names nothing gets `session_not_found`.
+    /// Ten clients of a live session and one creator close their
+    /// connections at once, and `attached` returns to zero.
+    ///
+    /// Falsification: count the creator only after the answer, with a
+    /// second lookup of the table. The session is then gone, the creator
+    /// gets `session_not_found`, and the order assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creator_always_gets_the_end() {
+        let holder = Holder::for_tests();
+        *ANSWER_PAUSE.lock().unwrap_or_else(PoisonError::into_inner) = Some("gone-".to_string());
+        for round in 0..50 {
+            let mut stream = TestClient::connect(&holder).await;
+            let request = SessionMsg::SessionNew {
+                name: Some(format!("gone-{round}")),
+                cwd: Some(std::env::temp_dir().display().to_string()),
+                shell: Some("/usr/bin/true".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: true,
+                controller: None,
+            };
+            socket::write_msg(&mut stream, &request)
+                .await
+                .expect("the request must go out");
+            let mut kinds = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            // The holder closes the connection after the end.
+            while let Ok(message) = tokio::time::timeout_at(deadline, socket::read_msg(&mut stream))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the holder must end the flow"))
+            {
+                match &message {
+                    SessionMsg::Error { code, .. } => {
+                        panic!("round {round}: an error after the start: {code} ({kinds:?})")
+                    }
+                    SessionMsg::PaneExit { code, signal, .. } => {
+                        assert_eq!((*code, *signal), (Some(0), None), "round {round}");
+                    }
+                    _ => {}
+                }
+                kinds.push(message.kind());
+            }
+            assert_eq!(
+                kinds,
+                ["session_started", "attached", "pane_exit", "session_exit"],
+                "round {round}"
+            );
+            assert!(
+                wait_until(Duration::from_secs(5), || holder.session_count() == 0).await,
+                "round {round}: the session left the table"
+            );
+        }
+
+        let mut stream = TestClient::connect(&holder).await;
+        let request = SessionMsg::SessionAttach {
+            session: "no-such".to_string(),
+            cols: None,
+            rows: None,
+            control: false,
+            controller: None,
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        let answer = socket::read_msg(&mut stream)
+            .await
+            .expect("an answer must come");
+        assert!(
+            matches!(&answer, SessionMsg::Error { code, .. } if code == ERR_SESSION_NOT_FOUND),
+            "a selector that names nothing: {answer:?}"
+        );
+
+        let id = start(&holder, "live");
+        let one = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        assert_eq!(attached(&holder, "live"), Some(1), "one client counts");
+        drop(one);
+        for _ in 0..10 {
+            let mut stream = TestClient::connect(&holder).await;
+            let request = SessionMsg::SessionAttach {
+                session: "live".to_string(),
+                cols: Some(80),
+                rows: Some(24),
+                control: false,
+                controller: None,
+            };
+            socket::write_msg(&mut stream, &request)
+                .await
+                .expect("the request must go out");
+        }
+        let mut stream = TestClient::connect(&holder).await;
+        let request = SessionMsg::SessionNew {
+            name: Some("closed".to_string()),
+            cwd: Some(std::env::temp_dir().display().to_string()),
+            shell: Some("/bin/sh".to_string()),
+            cols: 80,
+            rows: 24,
+            attach: true,
+            controller: None,
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        drop(stream);
+        assert!(
+            wait_until(Duration::from_secs(5), || {
+                holder.session_count() == 2
+                    && attached(&holder, "live") == Some(0)
+                    && attached(&holder, "closed") == Some(0)
+            })
+            .await,
+            "every client left: {:?}",
+            holder.list()
+        );
+        holder.close_all().await;
+    }
+
+    /// A client whose connection ends leaves the pane at once, also while
+    /// its keys wait for room.
+    ///
+    /// The shell puts the pty in raw mode and runs `sleep`, so nothing
+    /// reads the keys. The client sends keys until the holder reads no
+    /// more. The key channel of the pane is then full, and the holder waits
+    /// for room. The client then closes its connection. Within one second the
+    /// list shows no attached client. The shell still runs, and a new
+    /// client attaches and gets its snapshot.
+    ///
+    /// Falsification: let `offer_keys` wait for room alone, without the
+    /// watch of the connection. The client then stays attached, and the
+    /// one-second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closed_client_leaves_while_keys_wait() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "stuck");
+        let mut client = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        client.until("snapshot").await;
+        client
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"stty raw -echo; printf 'stuck-%d' $((6*7)); exec sleep 1000\r".to_vec(),
+            })
+            .await;
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("stuck-42") {
+            if let SessionMsg::Output { data, .. } = client.next().await {
+                seen.extend_from_slice(&data);
+            }
+        }
+
+        let keys = SessionMsg::Input {
+            pane: 1,
+            data: vec![b'k'; crate::session_msg::MAX_DATA_BYTES],
+        };
+        let mut full = false;
+        for _ in 0..1024 {
+            let sent = tokio::time::timeout(
+                Duration::from_millis(500),
+                socket::write_msg(&mut client.stream, &keys),
+            )
+            .await;
+            match sent {
+                Ok(written) => written.expect("the connection must stay open"),
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full, "the holder must stop reading the keys");
+        assert_eq!(attached(&holder, "stuck"), Some(1));
+        let shell = holder.list()[0].shell_pid;
+
+        drop(client);
+        let closed = tokio::time::Instant::now();
+        let left = wait_until(Duration::from_secs(5), || {
+            attached(&holder, "stuck") == Some(0)
+        })
+        .await;
+        let took = closed.elapsed();
+        assert!(left, "the client must leave");
+        assert!(
+            took < Duration::from_secs(1),
+            "the client left after {took:?}"
+        );
+
+        let shell = i32::try_from(shell).expect("the shell ID fits");
+        // SAFETY: `kill` with signal 0 takes two numbers and sends nothing.
+        let alive = unsafe { libc::kill(shell, 0) } == 0;
+        assert!(alive, "the shell runs on");
+        let mut second = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        second.until("snapshot").await;
+        drop(second);
+        holder.close_all().await;
+        assert!(
+            wait_until(Duration::from_secs(5), || holder.session_count() == 0).await,
+            "the close ends the pane"
+        );
     }
 
     /// Start one session of `/bin/sh` for a test.
