@@ -38,6 +38,15 @@ pub fn parse_session_name(name: &str) -> Result<String, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Check a detach key sequence of the command line.
+///
+/// A broken sequence is a usage error, exit code 2.
+pub fn parse_detach_keys(text: &str) -> Result<String, String> {
+    lptr::attach::keys::parse_detach_keys(text)
+        .map(|_| text.to_string())
+        .map_err(|error| error.to_string())
+}
+
 /// Print the name of a new terminal session.
 ///
 /// The name comes from the Target, so it stands in its visible form.

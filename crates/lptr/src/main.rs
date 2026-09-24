@@ -201,12 +201,21 @@ enum TerminalAction {
         /// The shell on the Point.
         #[arg(long)]
         shell: Option<String>,
-        /// Create the session and return at once.
-        ///
-        /// The flag is required until the attach client of this
-        /// command exists.
-        #[arg(short = 'd', long = "detached", required = true)]
+        /// Create the session and return at once, without an attach.
+        #[arg(short = 'd', long = "detached")]
         detached: bool,
+    },
+    /// Attach to a terminal session on a Point.
+    ///
+    /// Example: `lptr terminal attach <point> build`.
+    Attach {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name or ID.
+        session: String,
+        /// The detach key sequence in the docker format, or `none`.
+        #[arg(long, value_parser = commands::terminal::parse_detach_keys)]
+        detach_keys: Option<String>,
     },
     /// List the terminal sessions of a Point.
     ///
@@ -482,7 +491,31 @@ fn main() {
                 name,
                 cwd,
                 shell,
-                detached: _,
+                detached: false,
+            } => {
+                let target = lptr::attach::Target::New { name, cwd, shell };
+                process::exit(cmd_terminal_attach(&cat, &data_dir, point, target, None));
+            }
+            TerminalAction::Attach {
+                point,
+                session,
+                detach_keys,
+            } => {
+                let target = lptr::attach::Target::Existing { session };
+                process::exit(cmd_terminal_attach(
+                    &cat,
+                    &data_dir,
+                    point,
+                    target,
+                    detach_keys,
+                ));
+            }
+            TerminalAction::New {
+                point,
+                name,
+                cwd,
+                shell,
+                detached: true,
             } => {
                 let params = encode_body(&TerminalNewParams {
                     point,
@@ -871,6 +904,28 @@ fn cmd_terminal_exec(
     runtime.block_on(commands::terminal::run_exec(
         cat, data_dir, point, cwd, words,
     ))
+}
+
+/// `terminal new` without `-d`, and `terminal attach`: run one attach.
+fn cmd_terminal_attach(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: String,
+    target: lptr::attach::Target,
+    detach_keys: Option<String>,
+) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(lptr::attach::run(cat, data_dir, point, target, detach_keys))
 }
 
 /// Resolve the data directory.

@@ -46,6 +46,8 @@ i18n-embed = { version = "0.16", features = ["fluent-system"] }
 libc = "0.2"
 # The hidden `holder` command runs the session holder of this crate.
 lptr-cap-terminal = { path = "../lptr-cap-terminal" }
+# The attach client keeps a replica of the pane grid.
+lptr-grid = { path = "../lptr-grid" }
 lptr-daemon = { path = "../lptr-daemon", default-features = false }
 lptr-identity = { path = "../lptr-identity" }
 lptr-ipc = { path = "../lptr-ipc" }
@@ -63,9 +65,14 @@ unicode-width = "0.2"
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "signal", "time", "net"] }
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 zeroize = "1.9.0"
+# The attach client rebuilds each sequence of a frame through the parser
+# of the pane grid. No byte passes unread.
+vte = { version = "=0.15.0", default-features = false }
 
 [dev-dependencies]
 assert_cmd = "2"
+# The pty harness reads its screen through the test view of the grid.
+lptr-grid = { path = "../lptr-grid", features = ["test-util"] }
 lptr = { path = ".", default-features = false, features = [
     "close-test-hooks",
     "test-util",

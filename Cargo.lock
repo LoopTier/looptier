@@ -3179,6 +3179,7 @@ dependencies = [
  "lptr",
  "lptr-cap-terminal",
  "lptr-daemon",
+ "lptr-grid",
  "lptr-identity",
  "lptr-ipc",
  "lptr-proto",
@@ -3197,6 +3198,7 @@ dependencies = [
  "tracing-subscriber",
  "unic-langid",
  "unicode-width 0.2.2",
+ "vte",
  "zbus",
  "zeroize",
 ]

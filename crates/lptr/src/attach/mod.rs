@@ -1,0 +1,458 @@
+//! The attach client of `terminal new` and `terminal attach`.
+//!
+//! The client puts the local terminal in raw mode, keeps a replica of the
+//! pane grid, and draws each change from that replica. The keys of the
+//! local terminal go to the pane, except the detach key sequence. A
+//! change of the local terminal size goes to the pane as a resize.
+//!
+//! The client ends on a detach, at the end of the terminal session, and
+//! on an error. It restores the local terminal on every path. A detach
+//! and the end of the session give the exit code 0. A lost Session and a
+//! lost holder give 1, and a stopped Service gives 3.
+
+pub mod keys;
+pub mod raw;
+pub mod render;
+
+use std::path::Path;
+use std::time::Duration;
+
+use lptr_cap_terminal::config::{KEY_DETACH_KEYS, TerminalConfig};
+use lptr_cap_terminal::session_msg::{self, SessionMsg};
+use lptr_ipc::{
+    CMD_TERMINAL_ATTACH, CMD_TERMINAL_NEW, EXIT_CODE_ERROR, EXIT_CODE_STOPPED, ServerMsg,
+    TerminalAttachParams, TerminalNewParams, encode_body,
+};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::client::{self, ClientError};
+use crate::i18n::Catalog;
+use crate::text::visible_one_line;
+use keys::{DETACH_KEYS_VAR, DetachKeys, KeyAction, Matcher};
+use raw::RawMode;
+use render::Replica;
+
+/// The number of columns of a terminal that reports no size.
+pub const DEFAULT_COLS: u16 = 80;
+
+/// The number of rows of a terminal that reports no size.
+pub const DEFAULT_ROWS: u16 = 24;
+
+/// The bound of the wait for the answer to a detach.
+///
+/// A detach returns to the local shell within one second. The client
+/// leaves after this bound even without the answer.
+const DETACH_BOUND: Duration = Duration::from_millis(500);
+
+/// The longest time between two frames while output streams in.
+const FRAME_INTERVAL: Duration = Duration::from_millis(30);
+
+/// The bound of the wait for the attach answer.
+///
+/// The Service may dial the Point and start the holder first.
+const ATTACH_BOUND: Duration = Duration::from_secs(90);
+
+/// The terminal session of one attach.
+#[derive(Debug, Clone)]
+pub enum Target {
+    /// Create a terminal session and attach to it.
+    New {
+        /// The session name.
+        name: Option<String>,
+        /// The start directory on the Point.
+        cwd: Option<String>,
+        /// The shell on the Point.
+        shell: Option<String>,
+    },
+    /// Attach to a running terminal session.
+    Existing {
+        /// The session name or ID.
+        session: String,
+    },
+}
+
+/// How an attach ended.
+enum Outcome {
+    /// The client left the session.
+    Detached,
+    /// The shell ended with this code or signal.
+    ShellEnded {
+        /// The exit code.
+        code: Option<i32>,
+        /// The signal number.
+        signal: Option<i32>,
+    },
+    /// The holder closed the pty.
+    Stopped,
+    /// The Service or the Target refused or lost the attach.
+    Failed(ClientError),
+    /// A signal ended the client.
+    Signaled,
+}
+
+/// Run one attach and return the exit code of the command.
+///
+/// `detach_keys` is the value of the `--detach-keys` flag. The command
+/// line checked its format.
+pub async fn run(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: String,
+    target: Target,
+    detach_keys: Option<String>,
+) -> i32 {
+    if !raw::is_terminal(0) || !raw::is_terminal(1) {
+        eprintln!(
+            "{}: {}",
+            cat.error_prefix(),
+            cat.get("error-not-a-terminal")
+        );
+        return EXIT_CODE_ERROR;
+    }
+    let (keys_text, keys) = match pick_keys(cat, data_dir, detach_keys) {
+        Ok(picked) => picked,
+        Err(code) => return code,
+    };
+    let (cols, rows) = raw::terminal_size(1).unwrap_or((DEFAULT_COLS, DEFAULT_ROWS));
+    let (cmd, params) = match target {
+        Target::New { name, cwd, shell } => (
+            CMD_TERMINAL_NEW,
+            encode_body(&TerminalNewParams {
+                point,
+                name,
+                cwd,
+                shell,
+                cols,
+                rows,
+                attach: true,
+            }),
+        ),
+        Target::Existing { session } => (
+            CMD_TERMINAL_ATTACH,
+            encode_body(&TerminalAttachParams {
+                point,
+                session,
+                cols: Some(cols),
+                rows: Some(rows),
+                control: false,
+            }),
+        ),
+    };
+    let params = match params {
+        Ok(params) => params,
+        Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
+    };
+    let (reader, mut writer) = match client::open_connection(data_dir).await {
+        Ok(connection) => connection,
+        Err(error) => return report(cat, &error),
+    };
+    if let Err(error) = client::send_request(&mut writer, cmd, &params).await {
+        return report(cat, &error);
+    }
+    let mut server = client::spawn_server_reader(reader);
+    let mut replica = Replica::new();
+
+    // The start of the attach: the session starts, then the client joins.
+    let deadline = Instant::now() + ATTACH_BOUND;
+    let (name, pane) = loop {
+        let message = match tokio::time::timeout_at(deadline, server.recv()).await {
+            Ok(message) => message,
+            Err(_) => return report(cat, &ClientError::NoReply(ATTACH_BOUND.as_secs())),
+        };
+        match message {
+            Some(Ok(ServerMsg::Update { body })) => match session_msg::decode(&body) {
+                Ok(SessionMsg::Attached { name, pane, .. }) => break (name, pane),
+                Ok(other) => replica.take(&other),
+                Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
+            },
+            Some(Ok(ServerMsg::Final {
+                error: Some(error), ..
+            })) => return report(cat, &ClientError::IpcError(error)),
+            Some(Ok(ServerMsg::Final { .. })) => {
+                return report(cat, &ClientError::Protocol("an empty reply".to_string()));
+            }
+            Some(Err(error)) => return report(cat, &stream_error(error)),
+            None => return report(cat, &ClientError::ServiceStopped),
+        }
+    };
+
+    let shown_name = visible_one_line(&name);
+    let hint = match keys {
+        DetachKeys::Off => cat.get1("msg-attach-hint-off", "name", &shown_name),
+        DetachKeys::Sequence(_) => {
+            cat.get2("msg-attach-hint", "name", &shown_name, "keys", &keys_text)
+        }
+    };
+    eprintln!("{hint}");
+    let raw_mode = match RawMode::enter(0) {
+        Ok(raw_mode) => raw_mode,
+        Err(error) => return report(cat, &ClientError::Io(error)),
+    };
+    let pending_hint = cat.get1("msg-detach-pending", "keys", &keys_text);
+    let outcome = attach_loop(
+        &mut server,
+        &mut writer,
+        &mut replica,
+        Matcher::new(keys),
+        &pending_hint,
+        pane,
+        rows,
+    )
+    .await;
+    drop(raw_mode);
+    match outcome {
+        Outcome::Detached => {
+            eprintln!("{}", cat.get1("msg-detached", "name", &shown_name));
+            0
+        }
+        Outcome::ShellEnded { code, signal } => {
+            let line = match (code, signal) {
+                (_, Some(signal)) => {
+                    cat.getn1("msg-session-ended-signal", "signal", i64::from(signal))
+                }
+                (code, None) => cat.getn1(
+                    "msg-session-ended-code",
+                    "code",
+                    i64::from(code.unwrap_or(0)),
+                ),
+            };
+            eprintln!("{line}");
+            0
+        }
+        Outcome::Stopped => {
+            eprintln!("{}", cat.get1("msg-session-stopped", "name", &shown_name));
+            0
+        }
+        Outcome::Failed(error) => report(cat, &error),
+        Outcome::Signaled => EXIT_CODE_ERROR,
+    }
+}
+
+/// Pick the detach key sequence: the flag, the variable, the config key,
+/// then the default.
+///
+/// A broken variable or config key gives the error line and the exit
+/// code 1.
+fn pick_keys(
+    cat: &Catalog,
+    data_dir: &Path,
+    flag: Option<String>,
+) -> Result<(String, DetachKeys), i32> {
+    let variable = std::env::var(DETACH_KEYS_VAR).ok();
+    let config = if flag.is_none() && variable.is_none() {
+        match TerminalConfig::load(data_dir) {
+            Ok(config) => config.detach_keys,
+            Err(lptr_cap_terminal::config::ConfigError::Invalid { path, key }) => {
+                eprintln!(
+                    "{}: {}",
+                    cat.error_prefix(),
+                    cat.get2(
+                        "error-config-invalid",
+                        "path",
+                        &path.display().to_string(),
+                        "key",
+                        key
+                    )
+                );
+                return Err(EXIT_CODE_ERROR);
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", cat.error_prefix());
+                return Err(EXIT_CODE_ERROR);
+            }
+        }
+    } else {
+        None
+    };
+    let text = keys::pick_detach_keys(flag.as_deref(), variable.as_deref(), config.as_deref());
+    match keys::parse_detach_keys(text) {
+        Ok(keys) => Ok((text.to_string(), keys)),
+        Err(_) => {
+            let line = if flag.is_none() && variable.is_none() {
+                cat.get2(
+                    "error-config-invalid",
+                    "path",
+                    &data_dir
+                        .join(lptr_cap_terminal::config::CONFIG_NAME)
+                        .display()
+                        .to_string(),
+                    "key",
+                    KEY_DETACH_KEYS,
+                )
+            } else {
+                cat.get1("error-detach-keys-invalid", "keys", &visible_one_line(text))
+            };
+            eprintln!("{}: {line}", cat.error_prefix());
+            Err(EXIT_CODE_ERROR)
+        }
+    }
+}
+
+/// The loop of one attach, in raw mode.
+#[allow(clippy::too_many_arguments)]
+async fn attach_loop(
+    server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
+    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    replica: &mut Replica,
+    mut matcher: Matcher,
+    pending_hint: &str,
+    pane: u32,
+    rows: u16,
+) -> Outcome {
+    let mut keys = read_keys();
+    let (Ok(mut resized), Ok(mut terminate), Ok(mut hangup)) = (
+        signal(SignalKind::window_change()),
+        signal(SignalKind::terminate()),
+        signal(SignalKind::hangup()),
+    ) else {
+        return Outcome::Failed(ClientError::Protocol(
+            "the signal handlers did not start".to_string(),
+        ));
+    };
+    let mut rows = rows;
+    let mut exit: (Option<i32>, Option<i32>) = (None, None);
+    let mut detach_at: Option<Instant> = None;
+    let mut last_frame = Instant::now();
+    let mut redraw = false;
+    loop {
+        let detach_wait = async {
+            match detach_at {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            message = server.recv() => {
+                let message = match message {
+                    Some(Ok(message)) => message,
+                    Some(Err(error)) => return Outcome::Failed(stream_error(error)),
+                    None => return Outcome::Failed(ClientError::ServiceStopped),
+                };
+                let body = match message {
+                    ServerMsg::Update { body } => body,
+                    ServerMsg::Final { error: Some(error), .. } => {
+                        return Outcome::Failed(ClientError::IpcError(error));
+                    }
+                    // The Service ends the flow after the last event.
+                    ServerMsg::Final { .. } => return Outcome::Detached,
+                };
+                match session_msg::decode(&body) {
+                    Ok(SessionMsg::Pause { .. }) => {
+                        // This client reads again, so it asks for a new
+                        // snapshot at once.
+                        send(writer, &SessionMsg::Continue {}).await;
+                    }
+                    Ok(SessionMsg::PaneExit { code, signal, .. }) => exit = (code, signal),
+                    Ok(SessionMsg::SessionExit { reason, .. }) => {
+                        if reason == lptr_cap_terminal::holder::REASON_SHELL_EXIT {
+                            return Outcome::ShellEnded { code: exit.0, signal: exit.1 };
+                        }
+                        return Outcome::Stopped;
+                    }
+                    Ok(SessionMsg::Detached { .. }) => return Outcome::Detached,
+                    Ok(other) => replica.take(&other),
+                    Err(error) => return Outcome::Failed(ClientError::Protocol(error.to_string())),
+                }
+            }
+            chunk = keys.recv() => {
+                let Some(chunk) = chunk else {
+                    // The local terminal closed: the client leaves.
+                    send(writer, &SessionMsg::Detach {}).await;
+                    return Outcome::Detached;
+                };
+                for action in matcher.feed(&chunk) {
+                    match action {
+                        KeyAction::Send(data) => {
+                            for part in data.chunks(session_msg::MAX_DATA_BYTES) {
+                                send(writer, &SessionMsg::Input { pane, data: part.to_vec() }).await;
+                            }
+                        }
+                        KeyAction::ShowHint | KeyAction::HideHint => redraw = true,
+                        KeyAction::Detach => {
+                            send(writer, &SessionMsg::Detach {}).await;
+                            detach_at = Some(Instant::now() + DETACH_BOUND);
+                        }
+                    }
+                }
+            }
+            _ = resized.recv() => {
+                if let Some((cols, new_rows)) = raw::terminal_size(1) {
+                    rows = new_rows;
+                    send(writer, &SessionMsg::Resize { cols, rows }).await;
+                    redraw = true;
+                }
+            }
+            _ = terminate.recv() => return Outcome::Signaled,
+            _ = hangup.recv() => return Outcome::Signaled,
+            _ = detach_wait => return Outcome::Detached,
+        }
+        // Draw when the events of the moment are in, or at the frame
+        // interval while output streams in.
+        let quiet = server.is_empty();
+        if (replica.dirty() || redraw) && (quiet || last_frame.elapsed() >= FRAME_INTERVAL) {
+            let hint = matcher.pending().then_some(pending_hint);
+            if let Some(frame) = replica.frame(hint, rows) {
+                let _ = raw::write_all(&frame);
+                last_frame = Instant::now();
+                redraw = false;
+            }
+        }
+    }
+}
+
+/// Read the keys of the local terminal on a thread of their own.
+///
+/// The thread reads the standard input until its end. The channel closes
+/// then.
+fn read_keys() -> mpsc::Receiver<Vec<u8>> {
+    let (keys_tx, keys_rx) = mpsc::channel(16);
+    std::thread::spawn(move || {
+        use std::io::Read;
+        let mut input = std::io::stdin().lock();
+        let mut buf = [0u8; 4096];
+        loop {
+            match input.read(&mut buf) {
+                Ok(0) => return,
+                Ok(read) => {
+                    if keys_tx.blocking_send(buf[..read].to_vec()).is_err() {
+                        return;
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
+            }
+        }
+    });
+    keys_rx
+}
+
+/// Send one message of the session protocol to the Service.
+///
+/// A failed send ends nothing here: the reply stream reports the end.
+async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: &SessionMsg) {
+    if let Ok(body) = session_msg::encode(msg) {
+        let _ = client::send_input(writer, body).await;
+    }
+}
+
+/// Map a failed read of the reply stream.
+fn stream_error(error: ClientError) -> ClientError {
+    match error {
+        ClientError::LostConnection => ClientError::ServiceStopped,
+        other => other,
+    }
+}
+
+/// Print one failure and return its exit code.
+///
+/// A Service that stops under the attach gives the stopped code. Every
+/// other failure gives the error code.
+fn report(cat: &Catalog, error: &ClientError) -> i32 {
+    eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(error));
+    match error {
+        ClientError::ServiceStopped => EXIT_CODE_STOPPED,
+        _ => EXIT_CODE_ERROR,
+    }
+}

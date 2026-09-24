@@ -296,6 +296,16 @@ error-size-too-large = the terminal size is outside the limits: 1 to 10000 colum
 error-holder-version = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
 error-holder-lost = the session holder of the target point ended, and its terminal sessions are gone
 error-control-client = a control client sends no keys
+error-not-a-terminal = this command needs a terminal on its input and its output. Use `terminal new -d` to start a session without one.
+error-detach-keys-invalid = the detach key sequence "{ $keys }" is not valid. Use a comma list of keys, such as ctrl-\,d, or the value none.
+error-config-invalid = the config file { $path } holds an invalid value for { $key }
+msg-attach-hint = attached to the terminal session { $name }. Press { $keys } to detach.
+msg-attach-hint-off = attached to the terminal session { $name }. The detach key is off.
+msg-detach-pending = detach key: finish { $keys }, or press another key to send both
+msg-detached = detached from the terminal session { $name }
+msg-session-ended-code = the terminal session ended: its shell exited with code { $code }
+msg-session-ended-signal = the terminal session ended: its shell ended with signal { $signal }
+msg-session-stopped = the terminal session { $name } was stopped
 
 # -- The process table --
 header-id = ID
