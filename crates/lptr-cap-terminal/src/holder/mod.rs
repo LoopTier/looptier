@@ -2197,9 +2197,9 @@ mod tests {
     /// The second gives code 3 at once. The case runs 20 rounds, and
     /// each stop answers within one second.
     ///
-    /// Falsification: let `serve_after_end` answer a close with a watch
-    /// that never gets a value. A round in the second state then waits
-    /// the whole stop wait and reports the shell PID, so it goes RED.
+    /// Falsification: let the task that reaps the shell after a close
+    /// keep the watch and send no end (`pane::run`). A round that closes
+    /// the pane of a session then reports the shell PID, and it goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_after_the_shell_end() {
         let holder = Holder::for_tests();

@@ -302,13 +302,24 @@ pub(crate) mod tests {
     ///
     /// Falsification: map every open failure to `PtyUnavailable` in
     /// `open_error`. The full-table case then gives the wrong code, and
-    /// its assertion goes RED. Insert the entry before the pane start in
-    /// `start_session`: the feed then gets an event for a failed start.
+    /// its assertion goes RED. Let `SessionTable::insert` announce
+    /// nothing: the feed then gets no event for the start, and the wait
+    /// for it goes RED. The feed thus sees every change of the table.
     #[tokio::test]
     async fn open_failure_maps_codes() {
         use crate::holder::pane::ClientQueue;
         use crate::session_msg::{SessionMsg, decode};
         use std::sync::Arc;
+        use std::time::Duration;
+
+        /// Take the next event of a feed, with a bound.
+        async fn next(feed: &ClientQueue) -> Vec<u8> {
+            tokio::time::timeout(Duration::from_secs(5), feed.next())
+                .await
+                .expect("an event must come")
+                .expect("the feed must stay open")
+                .to_vec()
+        }
 
         let holder = crate::holder::Holder::for_tests();
         let feed = ClientQueue::new();
@@ -316,7 +327,7 @@ pub(crate) mod tests {
             .table()
             .watch(Arc::clone(&feed))
             .expect("the feed must start");
-        let first = feed.next().await.expect("the feed starts with the list");
+        let first = next(&feed).await;
         assert!(
             matches!(decode(&first), Ok(SessionMsg::Sessions { list, more: false, .. }) if list.is_empty()),
             "the list of the feed is empty"
@@ -345,10 +356,7 @@ pub(crate) mod tests {
             .table()
             .watch(Arc::clone(&fresh))
             .expect("the feed must start");
-        let listed = fresh
-            .next()
-            .await
-            .expect("the new feed starts with the list");
+        let listed = next(&fresh).await;
         assert!(
             matches!(decode(&listed), Ok(SessionMsg::Sessions { list, more: false, .. }) if list.is_empty()),
             "a new feed lists no session after the failures"
@@ -360,7 +368,7 @@ pub(crate) mod tests {
             .expect("a start without a fault must pass");
         assert_eq!(holder.session_count(), 1);
         assert_eq!(started.name, "0");
-        let added = feed.next().await.expect("the start gives one event");
+        let added = next(&feed).await;
         assert!(
             matches!(decode(&added), Ok(SessionMsg::SessionAdded { session }) if session.id == started.session),
             "the start gives session_added"
