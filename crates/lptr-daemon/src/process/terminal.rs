@@ -30,6 +30,7 @@ use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
 use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 use crate::process::registry::{ProcessKind, ProcessRegistry};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
@@ -173,6 +174,11 @@ impl TerminalService {
     /// only while the stream holds the credit of a whole frame. The back
     /// pressure of this client therefore reaches the holder.
     ///
+    /// A task of its own writes the bodies of the Controller to the
+    /// holder. The relay thus reads the stream also while a write waits.
+    /// The end of the stream then closes the holder connection at once,
+    /// and the holder lets the client go.
+    ///
     /// A holder that ends before the flow ends gives `holder_lost`.
     async fn relay(
         &self,
@@ -207,6 +213,11 @@ impl TerminalService {
         window.give(early_credit);
         let (holder_tx, mut holder_rx) = mpsc::channel(1);
         let reader = tokio::spawn(read_holder(holder_read, Arc::clone(&window), holder_tx));
+        // The credit bounds the bodies that wait for the holder: each one
+        // gives its credit back only after its write. A Controller that
+        // keeps its credit thus never fills this channel.
+        let (to_holder, bodies) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
+        let mut writer = tokio::spawn(write_holder(holder_write, bodies, sender.clone()));
         loop {
             tokio::select! {
                 item = holder_rx.recv() => {
@@ -228,9 +239,14 @@ impl TerminalService {
                         break;
                     }
                 }
+                // A write to the holder failed or passed its bound.
+                _ = &mut writer => {
+                    send_error(&sender, ERR_HOLDER_LOST).await;
+                    sender.close().await;
+                    break;
+                }
                 event = receiver.recv() => match event {
                     Some(StreamEvent::Data(body)) => {
-                        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
                         let admitted = matches!(
                             session_msg::decode(&body),
                             Ok(message) if flow.admits(&message)
@@ -239,25 +255,28 @@ impl TerminalService {
                             sender.report_violation().await;
                             break;
                         }
-                        let written = tokio::time::timeout(
-                            HOLDER_WRITE_BOUND,
-                            write_body(&mut holder_write, &body),
-                        )
-                        .await;
-                        if !matches!(written, Ok(true)) {
-                            send_error(&sender, ERR_HOLDER_LOST).await;
-                            sender.close().await;
-                            break;
+                        match to_holder.try_send(body) {
+                            Ok(()) => {}
+                            // More bodies than the credit allows.
+                            Err(TrySendError::Full(_)) => {
+                                sender.report_violation().await;
+                                break;
+                            }
+                            Err(TrySendError::Closed(_)) => {
+                                send_error(&sender, ERR_HOLDER_LOST).await;
+                                sender.close().await;
+                                break;
+                            }
                         }
-                        // The body left this Service. The Controller may
-                        // send that much again.
-                        let _ = sender.grant_credit(taken).await;
                     }
                     Some(StreamEvent::Credit(bytes)) => window.give(bytes),
                     Some(StreamEvent::Closed) | None => break,
                 },
             }
         }
+        // The two halves of the holder connection drop with their tasks,
+        // also in a write that waits. The holder then reads the close.
+        writer.abort();
         reader.abort();
     }
 
@@ -302,6 +321,29 @@ async fn read_holder(
         if bodies.send((message, body)).await.is_err() {
             return;
         }
+    }
+}
+
+/// Write the admitted bodies of the Controller to the holder, in order.
+///
+/// Each write has the bound [`HOLDER_WRITE_BOUND`]. After a write the
+/// body left this Service. The Controller may then send that much again,
+/// so the task gives the credit back. The task ends at a failed write,
+/// and when the relay drops the channel. Its end drops the write half of
+/// the holder connection.
+async fn write_holder(
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+    mut bodies: mpsc::Receiver<Vec<u8>>,
+    sender: StreamSender,
+) {
+    while let Some(body) = bodies.recv().await {
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let written =
+            tokio::time::timeout(HOLDER_WRITE_BOUND, write_body(&mut writer, &body)).await;
+        if !matches!(written, Ok(true)) {
+            return;
+        }
+        let _ = sender.grant_credit(taken).await;
     }
 }
 
@@ -402,8 +444,9 @@ fn controller_of(peer: &DeviceId, name: &str) -> ControllerInfo {
 ///
 /// The flow also decides which messages of the Controller it takes. An
 /// attach takes `input`, `resize`, `scrollback`, `continue`, and `detach`
-/// after `attached`. A streamed exec takes `exec_stop` after
-/// `exec_started`. At any other time the Controller sends nothing.
+/// after `attached`. A streamed exec takes `exec_stop` from its start
+/// until its end, as the exec rule of the wire allows. At any other time
+/// the Controller sends nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Flow {
     /// The Controller messages that the operation of the request has.
@@ -450,7 +493,9 @@ impl Flow {
             operation,
             streams,
             streaming: false,
-            open: false,
+            // The Controller may stop an exec at any time after its
+            // start. An attach opens only with `attached`.
+            open: operation == Operation::Exec,
             finished: false,
         }
     }
@@ -492,12 +537,9 @@ impl Flow {
             }
             SessionMsg::Attached { .. } => {
                 self.streaming = true;
-                self.open = self.operation == Operation::Attach;
+                self.open |= self.operation == Operation::Attach;
             }
-            SessionMsg::ExecStarted { .. } => {
-                self.streaming = true;
-                self.open = self.operation == Operation::Exec;
-            }
+            SessionMsg::ExecStarted { .. } => self.streaming = true,
             // An error before the stream part ends the flow. A lost holder
             // ends it at any time. Another error during an attach, such as
             // a refused size, keeps the attach.
@@ -689,6 +731,8 @@ mod tests {
         events: mpsc::Sender<StreamEvent>,
         /// The number of protocol violations that the relay reported.
         violations: Arc<AtomicU64>,
+        /// The bytes that the relay gave back as credit.
+        granted: Arc<AtomicU64>,
     }
 
     /// Build one stream: the handle for the relay and the session end.
@@ -700,11 +744,19 @@ mod tests {
         let (control_tx, mut control_rx) = mpsc::channel::<StreamControl>(STREAM_CONTROL_DEPTH);
         let (event_tx, event_rx) = mpsc::channel(STREAM_INBOUND_DEPTH);
         let violations = Arc::new(AtomicU64::new(0));
+        let granted = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&violations);
+        let credit = Arc::clone(&granted);
         tokio::spawn(async move {
             while let Some(control) = control_rx.recv().await {
-                if matches!(control, StreamControl::Violation) {
-                    counter.fetch_add(1, Ordering::SeqCst);
+                match control {
+                    StreamControl::Violation => {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                    StreamControl::Consumed(bytes) => {
+                        credit.fetch_add(u64::from(bytes), Ordering::SeqCst);
+                    }
+                    StreamControl::Close => {}
                 }
             }
         });
@@ -720,6 +772,7 @@ mod tests {
             data: data_rx,
             events: event_tx,
             violations,
+            granted,
         };
         (handle, session)
     }
@@ -901,12 +954,14 @@ mod tests {
     ///
     /// An attach admits `input`, `resize`, `scrollback`, `continue`, and
     /// `detach` after `attached`, and nothing before it or after its end.
-    /// A streamed exec admits `exec_stop` after `exec_started`. A list, a
-    /// show, a stop, and a start without an attach admit nothing.
+    /// A streamed exec admits `exec_stop` from its start, also before
+    /// `exec_started`, until `exec_exit`. A list, a show, a stop, and a
+    /// start without an attach admit nothing.
     ///
     /// Falsification: let `admits` take every client message at any time.
     /// The `input` after a list is then admitted, and its assertion goes
-    /// RED.
+    /// RED. Open an exec flow only at `exec_started`, and the early
+    /// `exec_stop` assertion goes RED.
     #[test]
     fn flow_admits_by_operation_and_state() {
         let keys = SessionMsg::Input {
@@ -992,15 +1047,24 @@ mod tests {
             controller: None,
         });
         assert!(
-            !exec.admits(&SessionMsg::ExecStop {}),
-            "before exec_started"
+            exec.admits(&SessionMsg::ExecStop {}),
+            "an exec takes exec_stop before exec_started"
         );
+        assert!(!exec.admits(&keys), "an exec takes no attach message");
         exec.observe(&SessionMsg::ExecStarted {
             id: "p1".to_string(),
             handle: None,
         });
         assert!(exec.admits(&SessionMsg::ExecStop {}));
         assert!(!exec.admits(&keys), "an exec takes no attach message");
+        exec.observe(&SessionMsg::ExecExit {
+            code: Some(0),
+            signal: None,
+        });
+        assert!(
+            !exec.admits(&SessionMsg::ExecStop {}),
+            "an exec that ended takes nothing"
+        );
     }
 
     /// The relay closes the Session for a message that its flow does not
@@ -1134,6 +1198,171 @@ mod tests {
             .expect("the holder must stop")
             .expect("the holder task must end")
             .expect("the holder must end in order");
+    }
+
+    /// The end of the Controller stream closes the holder connection, also
+    /// while a write to the holder waits.
+    ///
+    /// A real holder runs in this process. The shell puts the pty in raw
+    /// mode and runs `sleep`, so nothing reads the keys. The Controller
+    /// attaches and sends keys until the relay gives back no more credit.
+    /// The write to the holder then waits. The Controller stream then
+    /// ends. Within one second the holder lists the session with no
+    /// attached client, and the session still runs.
+    ///
+    /// Falsification: write each body to the holder inside the loop of
+    /// the relay again. The relay then reads the end of the stream only
+    /// after the write bound, and the one-second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stream_end_closes_the_holder_connection() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let holder_dir = data_dir.clone();
+        let holder = tokio::spawn(async move {
+            lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the holder must bind its socket");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut setup = connect(&data_dir).await.expect("the holder must answer");
+        setup
+            .send(&SessionMsg::SessionNew {
+                name: Some("load".to_string()),
+                cwd: Some(tmp.path().display().to_string()),
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+            })
+            .await
+            .expect("the request must go out");
+        assert!(matches!(
+            setup.recv().await,
+            Ok(SessionMsg::SessionStarted { .. })
+        ));
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let peer = DeviceId::from_spki(&[7u8; 91]);
+
+        let (handle, mut controller) = stream(1);
+        service.serve(handle, peer, "typing".to_string());
+        controller
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut controller, "snapshot").await;
+        let stuck = SessionMsg::Input {
+            pane: 1,
+            data: b"stty raw -echo; printf 'stuck-%d' $((6*7)); exec sleep 1000\r".to_vec(),
+        };
+        controller
+            .events
+            .send(StreamEvent::Data(body(&stuck)))
+            .await
+            .expect("the keys must reach the relay");
+        wait_for_output(&mut controller, "stuck-42").await;
+
+        // Each body gives its credit back after its write to the holder.
+        // A body without that credit waits in the write.
+        let keys = body(&SessionMsg::Input {
+            pane: 1,
+            data: vec![b'k'; MAX_DATA_BYTES],
+        });
+        let mut waiting = false;
+        for _ in 0..256 {
+            let before = controller.granted.load(Ordering::SeqCst);
+            controller
+                .events
+                .send(StreamEvent::Data(keys.clone()))
+                .await
+                .expect("the keys must reach the relay");
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while controller.granted.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if controller.granted.load(Ordering::SeqCst) == before {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting, "a write to the holder must wait");
+        assert_eq!(attached_of(&data_dir, "load").await, Some(1));
+
+        controller
+            .events
+            .send(StreamEvent::Closed)
+            .await
+            .expect("the end must reach the relay");
+        let closed = Instant::now();
+        let deadline = closed + Duration::from_secs(5);
+        while attached_of(&data_dir, "load").await != Some(0) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let took = closed.elapsed();
+        assert_eq!(
+            attached_of(&data_dir, "load").await,
+            Some(0),
+            "the client must leave"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "the client left after {took:?}"
+        );
+        assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(10), holder)
+            .await
+            .expect("the holder must stop")
+            .expect("the holder task must end")
+            .expect("the holder must end in order");
+    }
+
+    /// The number of attached clients of one session, from a list of the
+    /// holder.
+    async fn attached_of(data_dir: &Path, name: &str) -> Option<u32> {
+        let mut connection = connect(data_dir).await.expect("the holder must answer");
+        connection
+            .send(&SessionMsg::SessionList { controller: None })
+            .await
+            .expect("the request must go out");
+        match connection.recv().await {
+            Ok(SessionMsg::Sessions { list, .. }) => list
+                .into_iter()
+                .find(|summary| summary.name == name)
+                .map(|summary| summary.attached),
+            other => panic!("the list must come: {other:?}"),
+        }
+    }
+
+    /// Read the bodies of a stream until the output holds a text, with a
+    /// bound. The credit of each body goes back.
+    async fn wait_for_output(session: &mut FakeSession, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains(text) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let body = tokio::time::timeout(left, session.data.recv())
+                .await
+                .unwrap_or_else(|_| panic!("the output must show {text}"))
+                .expect("the stream must stay open");
+            let charge = data_charge(body.len());
+            let _ = session.events.send(StreamEvent::Credit(charge)).await;
+            if let Ok(SessionMsg::Output { data, .. }) = session_msg::decode(&body) {
+                seen.extend_from_slice(&data);
+            }
+        }
     }
 
     /// Read the bodies of a stream until a message of one kind, with a
