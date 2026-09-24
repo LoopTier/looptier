@@ -1506,6 +1506,129 @@ async fn a_poisoned_counter_still_counts_and_ends_the_request() {
 }
 
 // ---------------------------------------------------------------------------
+// A dropped flow
+// ---------------------------------------------------------------------------
+
+/// A flow that its caller drops writes its end line.
+///
+/// The caller of a runner can drop the flow before its end. The Service
+/// does that when a revocation closes the connection, and at the safety
+/// bound of a flow. The case drops a responder that waits for its owner.
+/// It also drops an initiator that waits for the owner of the target.
+///
+/// Each drop writes one log line of the flow end with its role and the
+/// failed end. The request of the flow ends, and the slot of its
+/// direction takes a new request.
+///
+/// Falsification: mark the log of the flow as written at its creation
+/// in `FlowLog::new` of `lptr-trust/src/wire.rs`. A drop then writes
+/// no line, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_dropped_flow_writes_its_end_line() {
+    /// How long the caller runs the flow before the drop.
+    const RUN: Duration = Duration::from_secs(5);
+
+    let (lines, _guard) = capture();
+    let mut failures = Vec::new();
+    for role in [Role::Responder, Role::Initiator] {
+        clear(&lines);
+        let local = make_point();
+        let peer = make_point();
+        let stores = make_stores(&local.id);
+        let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+        let local_id = local.id.clone();
+        let script = tokio::spawn(async move {
+            match role {
+                Role::Responder => {
+                    let mut script = Script::dial(peer_io, &local_id, LinkKind::Control).await?;
+                    script.expect(is_info).await?;
+                    Some(script)
+                }
+                Role::Initiator => Script::answer(peer_io, &local_id, LinkKind::Control).await,
+            }
+        });
+        let created = id_holder();
+        let holder = Arc::clone(&created);
+        let on_created = move |id: &str| {
+            if let Ok(mut held) = holder.lock() {
+                *held = Some(id.to_string());
+            }
+        };
+        let outcome = outcome_with(&peer, Some(MATERIAL));
+        let ended = match role {
+            Role::Responder => tokio::time::timeout(
+                RUN,
+                wire::run_responder(
+                    &mut io,
+                    outcome,
+                    "Local",
+                    &stores.manager,
+                    std::future::pending::<ResponderDecision>(),
+                    |_id, _cards, _true_index| std::future::pending::<Option<usize>>(),
+                    on_created,
+                ),
+            )
+            .await
+            .is_ok(),
+            Role::Initiator => {
+                let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+                tokio::time::timeout(
+                    RUN,
+                    wire::run_initiator(
+                        &mut io,
+                        outcome,
+                        &peer.id,
+                        "Local",
+                        LinkKind::Control,
+                        &stores.manager,
+                        cancel_rx,
+                        on_created,
+                        |_, _| {},
+                    ),
+                )
+                .await
+                .is_ok()
+            }
+        };
+        script.abort();
+        let _ = script.await;
+
+        let role_field = match role {
+            Role::Responder => "role=\"responder\"",
+            Role::Initiator => "role=\"initiator\"",
+        };
+        if ended {
+            failures.push(format!("{role:?}: the flow ended before the drop"));
+        }
+        if held_id(&created).is_none() {
+            failures.push(format!("{role:?}: the flow never created its request"));
+        }
+        let named = lines_with(&lines, &["link flow ended", role_field, "end=failed "]);
+        let all = lines_with(&lines, &["link flow ended"]);
+        if named.len() != 1 || all.len() != 1 {
+            failures.push(format!(
+                "{role:?}: the drop must write one failed end line: {all:?}"
+            ));
+        }
+        if open_requests(&stores) != 0 {
+            failures.push(format!("{role:?}: the request stays open"));
+        }
+        let free = match role {
+            Role::Responder => inbound_slot_free(&stores, LinkKind::Control),
+            Role::Initiator => outbound_slot_free(&stores, &peer, LinkKind::Control),
+        };
+        if !free {
+            failures.push(format!("{role:?}: the slot takes no new request"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every dropped flow must write its end line:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The link nonce
 // ---------------------------------------------------------------------------
 

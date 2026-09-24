@@ -766,6 +766,46 @@ fn log_flow_end(role: &str, request_id: Option<&str>, end: FlowEnd) {
     );
 }
 
+/// The log line of the end of one link flow.
+///
+/// The runner writes the line when the flow reaches its end. A caller
+/// can drop the flow before that end, for example on a revocation or
+/// at a safety bound. The drop then writes the line with the failed
+/// end: the flow stopped before any end of its own.
+struct FlowLog {
+    /// The role of this end in the flow.
+    role: &'static str,
+    /// The ID of the request, once the flow created one.
+    request_id: Option<String>,
+    /// Whether the line is written.
+    written: bool,
+}
+
+impl FlowLog {
+    /// Start the log of one flow of the given role.
+    fn new(role: &'static str) -> Self {
+        Self {
+            role,
+            request_id: None,
+            written: false,
+        }
+    }
+
+    /// Write the line of the end of the flow.
+    fn write(&mut self, end: FlowEnd) {
+        log_flow_end(self.role, self.request_id.as_deref(), end);
+        self.written = true;
+    }
+}
+
+impl Drop for FlowLog {
+    fn drop(&mut self) {
+        if !self.written {
+            self.write(FlowEnd::Failed);
+        }
+    }
+}
+
 /// The owner of one link request inside a flow.
 ///
 /// The flow arms the guard right after the manager creates the request.
@@ -994,8 +1034,10 @@ where
 /// Both hooks are async. The caller can therefore write a file or take
 /// a lock with no block of a tokio worker.
 ///
-/// Every end of the flow writes one log line that names the end. Every
-/// early return ends the request at once and frees the inbound slot.
+/// Every end of the flow writes one log line that names the end. A
+/// caller that drops the flow before its end gets the line with the
+/// failed end. Every early return ends the request at once and frees
+/// the inbound slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_responder_with_verify_hook<S, Dec, Fut, Hook, HookFut, Answer, AnswerFut>(
     stream: &mut S,
@@ -1018,7 +1060,8 @@ where
     Answer: FnOnce() -> AnswerFut,
     AnswerFut: std::future::Future<Output = Result<(), TrustError>>,
 {
-    let mut created: Option<String> = None;
+    // A drop of this future before the end still writes the end line.
+    let mut log = FlowLog::new("responder");
     let flow = respond(
         stream,
         outcome,
@@ -1027,7 +1070,7 @@ where
         decision,
         decide,
         |request_id: &str| {
-            created = Some(request_id.to_string());
+            log.request_id = Some(request_id.to_string());
             on_request_created(request_id);
         },
         on_symbols,
@@ -1037,11 +1080,11 @@ where
     .await;
     match flow {
         Ok(result) => {
-            log_flow_end("responder", created.as_deref(), result.end);
+            log.write(result.end);
             Ok(result)
         }
         Err(FlowError { end, error }) => {
-            log_flow_end("responder", created.as_deref(), end);
+            log.write(end);
             Err(error)
         }
     }
@@ -1957,8 +2000,10 @@ where
 /// away. This end validates the pick, so the flow counts one failure.
 /// It then sends `link_cancel` and ends the request.
 ///
-/// Every end of the flow writes one log line that names the end. Every
-/// early return ends the request at once and frees the outbound slot.
+/// Every end of the flow writes one log line that names the end. A
+/// caller that drops the flow before its end gets the line with the
+/// failed end. Every early return ends the request at once and frees
+/// the outbound slot.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_initiator_with_pick<S, Fut>(
     stream: &mut S,
@@ -1978,7 +2023,8 @@ where
 {
     // Whether a frame of the target arrived on the link stream.
     let mut peer_frame_seen = false;
-    let mut created: Option<String> = None;
+    // A drop of this future before the end still writes the end line.
+    let mut log = FlowLog::new("initiator");
     let flow = run_initiator_flow(
         &mut peer_frame_seen,
         stream,
@@ -1989,7 +2035,7 @@ where
         manager,
         cancel_rx,
         |request_id: &str| {
-            created = Some(request_id.to_string());
+            log.request_id = Some(request_id.to_string());
             on_request_created(request_id);
         },
         on_verify,
@@ -1998,11 +2044,11 @@ where
     .await;
     let result = match flow {
         Ok(result) => {
-            log_flow_end("initiator", created.as_deref(), result.end);
+            log.write(result.end);
             Ok(result)
         }
         Err(FlowError { end, error }) => {
-            log_flow_end("initiator", created.as_deref(), end);
+            log.write(end);
             Err(error)
         }
     };

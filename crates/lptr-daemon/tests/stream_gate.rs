@@ -2679,6 +2679,81 @@ async fn a_linked_peer_fills_no_admission_queue() {
         .expect("the waiting candidate must take the released slot");
 }
 
+/// A link-only flow that the Service closes writes its end line.
+///
+/// The peer holds a grant and nothing else. It offers control of itself
+/// on a link-only connection, and the request waits in its pending
+/// window. `point remove` removes the record and closes the flow. The
+/// Service then drops the responder of the flow.
+///
+/// The log of the Service holds one line of the flow end of that
+/// responder. The line names the request and the failed end.
+///
+/// Falsification: mark the log of the flow as written at its creation
+/// in `FlowLog::new` of `lptr-trust/src/wire.rs`. The closed flow then
+/// writes no line, and the case goes RED.
+#[tokio::test]
+async fn a_closed_link_only_flow_writes_its_end_line() {
+    let sink = LogSink::new();
+    let writer = sink.clone();
+    let _guard = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("info"))
+        .with_writer(move || writer.clone())
+        .with_target(false)
+        .with_ansi(false)
+        .finish()
+        .set_default();
+
+    let fixture = Fixture::start(Relation::Grant);
+    let peer = fixture.peer.device_id();
+    let (flow, offer) = fixture.start_flow(LinkKind::Grant).await;
+    let request_id = fixture
+        .daemon
+        .link_manager()
+        .lock()
+        .expect("the link manager lock must hold")
+        .inbound_requests()
+        .first()
+        .map(|request| request.id_hex())
+        .expect("the request of the peer must wait");
+
+    let reply = point_reply(
+        Arc::clone(&fixture.daemon),
+        lptr_ipc::CMD_POINT_REMOVE,
+        peer.clone(),
+    )
+    .await;
+    let end = tokio::time::timeout(ANSWER_DEADLINE, flow)
+        .await
+        .ok()
+        .map(|joined| joined.expect("the flow task must not panic"));
+    drop(offer);
+
+    assert!(
+        matches!(reply, lptr_ipc::ServerMsg::Final { ok: true, .. }),
+        "the remove must succeed: {reply:?}"
+    );
+    assert!(
+        matches!(end, Some(LinkOnlyEnd::Closed)),
+        "the remove must close the link-only flow: {end:?}"
+    );
+    let log = sink.text();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("link flow ended") && line.contains("role=\"responder\""))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "the closed flow must write one end line of the responder: {log}"
+    );
+    assert!(
+        lines[0].contains(&request_id) && lines[0].contains("end=failed"),
+        "the line must name the request and the failed end: {}",
+        lines[0]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A requester that closes after the pick
 // ---------------------------------------------------------------------------
