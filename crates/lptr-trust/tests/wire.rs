@@ -1076,6 +1076,256 @@ async fn flow_end_names_the_way() {
 }
 
 // ---------------------------------------------------------------------------
+// A poisoned failure counter
+// ---------------------------------------------------------------------------
+
+/// Poison the lock of one failure counter.
+///
+/// A thread takes the lock and panics while it holds it. The next lock
+/// of the counter then reports the poison.
+fn poison(counter: &Arc<Mutex<lptr_trust::store::FailureCounter>>) {
+    let held = Arc::clone(counter);
+    let _ = std::thread::spawn(move || {
+        let _lock = held.lock();
+        panic!("the case poisons the lock of the failure counter");
+    })
+    .join();
+}
+
+/// Read the failures of a counter, also through a poisoned lock.
+fn failures_of(counter: &Arc<Mutex<lptr_trust::store::FailureCounter>>) -> u32 {
+    counter
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .consecutive
+}
+
+/// One way to count a failure at the end that validates the pick.
+#[derive(Clone, Copy, Debug)]
+enum Count {
+    /// The client of the control responder gives the pick up.
+    ResponderGivesUp,
+    /// The person at the control responder picks a wrong card.
+    ResponderWrongPick,
+    /// The person at the grant dialer answers with no card.
+    DialerEmptyPick,
+    /// The person at the grant dialer picks a wrong card.
+    DialerWrongPick,
+    /// The client of the grant dialer goes away with the pick open.
+    DialerGivesUp,
+    /// The target of the grant flow ends the ceremony first.
+    TargetFails,
+}
+
+impl Count {
+    /// The end of the flow that runs the production runner.
+    fn role(self) -> Role {
+        match self {
+            Count::ResponderGivesUp | Count::ResponderWrongPick => Role::Responder,
+            _ => Role::Initiator,
+        }
+    }
+}
+
+/// Run one count with a poisoned counter and return every problem.
+///
+/// The pick callback poisons the counter of this end first. The flow
+/// then counts one failure through that lock.
+async fn problems_of_count(count: Count) -> Vec<String> {
+    /// How long a flow may take to end after its count.
+    const COUNT_BOUND: Duration = Duration::from_secs(5);
+
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let counter = Arc::clone(
+        stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .failure_counter(),
+    );
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let local_id = local.id.clone();
+    // The pick callback signals the peer after the poison.
+    let (poisoned_tx, poisoned_rx) = tokio::sync::oneshot::channel::<()>();
+    let script = tokio::spawn(async move {
+        match count.role() {
+            Role::Responder => {
+                let mut script = Script::dial(peer_io, &local_id, LinkKind::Control).await?;
+                script.expect(is_info).await?;
+                script.expect(is_start).await?;
+                script.read().await?;
+                Some(script)
+            }
+            Role::Initiator => {
+                let mut script = Script::answer(peer_io, &local_id, LinkKind::Grant).await?;
+                script.send(&LinkMsg::VerifyStart {}).await?;
+                poisoned_rx.await.ok()?;
+                if matches!(count, Count::TargetFails) {
+                    script
+                        .send(&LinkMsg::VerifyResult {
+                            ok: false,
+                            reason: None,
+                            nonce: None,
+                        })
+                        .await?;
+                }
+                Some(script)
+            }
+        }
+    });
+
+    let poisoner = Arc::clone(&counter);
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        poison(&poisoner);
+        let _ = poisoned_tx.send(());
+        match count {
+            Count::ResponderWrongPick | Count::DialerWrongPick => Some((true_index + 1) % 3),
+            Count::ResponderGivesUp | Count::DialerEmptyPick => None,
+            Count::DialerGivesUp | Count::TargetFails => std::future::pending().await,
+        }
+    };
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let on_created = move |id: &str| {
+        if let Ok(mut held) = holder.lock() {
+            *held = Some(id.to_string());
+        }
+    };
+    let outcome = outcome_with(&peer, Some(MATERIAL));
+    let returned = match count.role() {
+        Role::Responder => tokio::time::timeout(
+            COUNT_BOUND,
+            wire::run_responder(
+                &mut io,
+                outcome,
+                "Local",
+                &stores.manager,
+                async { ResponderDecision::Allow },
+                decide,
+                on_created,
+            ),
+        )
+        .await
+        .is_ok(),
+        Role::Initiator => {
+            let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+            // The client goes away one second after the start. The pick
+            // is open by then.
+            let user = tokio::spawn(async move {
+                if matches!(count, Count::DialerGivesUp) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = cancel_tx.send(());
+                } else {
+                    std::future::pending::<()>().await;
+                    drop(cancel_tx);
+                }
+            });
+            let returned = tokio::time::timeout(
+                COUNT_BOUND,
+                wire::run_initiator_with_pick(
+                    &mut io,
+                    outcome,
+                    &peer.id,
+                    "Local",
+                    LinkKind::Grant,
+                    &stores.manager,
+                    cancel_rx,
+                    on_created,
+                    |_, _| {},
+                    decide,
+                ),
+            )
+            .await
+            .is_ok();
+            user.abort();
+            let _ = user.await;
+            returned
+        }
+    };
+    script.abort();
+    let _ = script.await;
+
+    let mut problems = Vec::new();
+    let Some(id) = held_id(&created) else {
+        problems.push("the flow never created its request".to_string());
+        return problems;
+    };
+    if !returned {
+        problems.push(format!("the flow still ran after {COUNT_BOUND:?}"));
+    }
+    let failures = failures_of(&counter);
+    if failures != 1 {
+        problems.push(format!("the counter holds {failures} failures, not 1"));
+    }
+    let state = stores
+        .manager
+        .lock()
+        .expect("the manager lock must hold")
+        .find(&id)
+        .map(|request| request.state);
+    if state.is_some_and(|state| state.is_open()) {
+        problems.push(format!("the request stays {state:?}"));
+    }
+    let open = open_requests(&stores);
+    if open != 0 {
+        problems.push(format!("{open} request(s) stay open"));
+    }
+    // The next request of the direction checks the counter. The case
+    // clears the poison first, so the check reads the slot alone.
+    counter.clear_poison();
+    let free = match count.role() {
+        Role::Responder => inbound_slot_free(&stores, LinkKind::Control),
+        Role::Initiator => outbound_slot_free(&stores, &peer, LinkKind::Grant),
+    };
+    if !free {
+        problems.push("the slot of the direction takes no new request".to_string());
+    }
+    problems
+}
+
+/// A poisoned counter still counts the failure and ends the request.
+///
+/// A thread panics while it holds the lock of the failure counter. The
+/// end that validates the pick then counts one failure in six ways.
+/// The responder of a control flow counts a pick that its client gave
+/// up, and a wrong pick. The dialer of a grant flow counts an empty
+/// pick and a wrong pick. It also counts a pick that its client gave
+/// up, and a failed ceremony of the target.
+///
+/// Each way counts exactly one failure through the poisoned lock. The
+/// request then leaves its open state at once, and the manager holds
+/// no open request. The slot of the direction takes a new request.
+///
+/// Falsification: return an error at the poisoned lock in
+/// `record_failure` of `lptr-trust/src/link.rs`. The rows of that call
+/// then count nothing, and the case goes RED. Also disarm the guard on
+/// a failed transition in `RequestGuard::settle` of
+/// `lptr-trust/src/wire.rs`. The requests of those rows then stay open.
+#[tokio::test]
+async fn a_poisoned_counter_still_counts_and_ends_the_request() {
+    let mut failures = Vec::new();
+    for count in [
+        Count::ResponderGivesUp,
+        Count::ResponderWrongPick,
+        Count::DialerEmptyPick,
+        Count::DialerWrongPick,
+        Count::DialerGivesUp,
+        Count::TargetFails,
+    ] {
+        for problem in problems_of_count(count).await {
+            failures.push(format!("{count:?}: {problem}"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every count must reach the counter and end the request:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
 // The link nonce
 // ---------------------------------------------------------------------------
 

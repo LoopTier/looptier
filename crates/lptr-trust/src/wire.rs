@@ -796,6 +796,29 @@ impl<'a> RequestGuard<'a> {
         self.armed = false;
     }
 
+    /// Run one terminal transition of the request in the manager.
+    ///
+    /// The guard disarms only when the manager confirms the transition.
+    /// A failed transition leaves the guard armed, so its drop still
+    /// ends the request. The call reports whether the transition passed.
+    fn settle<T>(
+        &mut self,
+        transition: impl FnOnce(&mut LinkManager, &str) -> Result<T, TrustError>,
+    ) -> bool {
+        // A panic under the lock leaves the state readable. A terminal
+        // transition only ends the request, so the call takes that
+        // state.
+        let mut manager = match self.manager.lock() {
+            Ok(manager) => manager,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let passed = transition(&mut manager, &self.id).is_ok();
+        if passed {
+            self.armed = false;
+        }
+        passed
+    }
+
     /// End the request now, and disarm the guard.
     fn cancel(&mut self) {
         self.end_request();
@@ -1539,19 +1562,17 @@ where
             // dialer reports an expiry. A pick that the client gave up
             // is a failure, so the message carries no reason.
             let window_over = {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
+                let mgr = manager.lock().map_err(|_| TrustError::Io {
                     context: "lock link manager".to_string(),
                     source: std::io::Error::other("poisoned"),
                 })?;
-                let window_over = match mgr.find(&request_id) {
+                match mgr.find(&request_id) {
                     Some(req) if req.state.is_open() => req.is_expired(),
                     Some(req) => req.state == RequestState::Expired,
                     None => true,
-                };
-                let _ = mgr.record_failure(&request_id, Direction::Inbound);
-                window_over
+                }
             };
-            guard.disarm();
+            guard.settle(|m, id| m.record_failure(id, Direction::Inbound));
             let (reason, end) = if window_over {
                 (Some(REASON_TIMEOUT.to_string()), FlowEnd::Expired)
             } else {
@@ -1645,14 +1666,6 @@ where
         }
     };
 
-    // End the request of this end as a failed verification and free its
-    // slot. This end validates no pick, so the counter stays.
-    let end_request = |request_id: &str| {
-        let _ = manager.lock().map(|mut m| {
-            let _ = m.record_failure(request_id, Direction::Inbound);
-        });
-    };
-
     // Wait for the result of the pick of the dialer. The window of
     // this end bounds the wait. The loop returns the value that the
     // acknowledgement of this end must carry.
@@ -1663,8 +1676,9 @@ where
                 // card inside it. The message tells that end, so its
                 // person reads the expiry and not a closed stream.
                 Err(_) => {
-                    end_request(&request_id);
-                    guard.disarm();
+                    // The request ends as a failed verification. This
+                    // end validates no pick, so the counter stays.
+                    guard.settle(|m, id| m.record_failure(id, Direction::Inbound));
                     let _ = send_link_msg(
                         stream,
                         session,
@@ -1711,8 +1725,7 @@ where
                 } => {
                     // The pick of the person at the dialer was wrong,
                     // or the window of that end ran out.
-                    end_request(&request_id);
-                    guard.disarm();
+                    guard.settle(|m, id| m.record_failure(id, Direction::Inbound));
                     let end = if is_timeout(reason.as_deref()) {
                         FlowEnd::Expired
                     } else {
@@ -2159,14 +2172,7 @@ where
         // The ceremony ended at the peer. The counter of this end
         // rises, because this end validates the pick.
         PickEnd::PeerFailed(reason) => {
-            {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-                let _ = mgr.record_failure(&request_id, Direction::Outbound);
-            }
-            guard.disarm();
+            guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
             if is_timeout(reason.as_deref()) {
                 return Err(FlowError::new(
                     FlowEnd::Expired,
@@ -2191,28 +2197,14 @@ where
         // quits reads the cards for no attempt. The cancel then ends
         // the request of the peer.
         PickEnd::Abandoned => {
-            {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-                let _ = mgr.record_failure(&request_id, Direction::Outbound);
-            }
-            guard.disarm();
+            guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
             let _ = send_link_msg(stream, session, link_stream_id, &LinkMsg::LinkCancel {}).await;
             return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed).with_triple(triple));
         }
         PickEnd::Answer(None) => {
             // No pick inside the window. The counter of this end rises,
             // because this end validates the pick.
-            {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-                let _ = mgr.record_failure(&request_id, Direction::Outbound);
-            }
-            guard.disarm();
+            guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
             let _ = send_link_msg(
                 stream,
                 session,
@@ -2731,14 +2723,7 @@ where
                 LinkMsg::VerifyResult {
                     ok: false, reason, ..
                 } => {
-                    {
-                        let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                            context: "lock link manager".to_string(),
-                            source: std::io::Error::other("poisoned"),
-                        })?;
-                        let _ = mgr.record_failure(&request_id, Direction::Outbound);
-                    }
-                    guard.disarm();
+                    guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
                     // The window of the peer ran out before a pick. The
                     // grant flow reports that expiry to its client.
                     let expired = is_timeout(reason.as_deref());
@@ -2764,14 +2749,7 @@ where
             // A deny is not a verification failure. Set the state to
             // Denied without bumping the cooldown counter. The reason
             // reaches the caller, so it can name the existing link.
-            {
-                let mut mgr = manager.lock().map_err(|_| TrustError::Io {
-                    context: "lock link manager".to_string(),
-                    source: std::io::Error::other("poisoned"),
-                })?;
-                let _ = mgr.deny_outbound(&request_id);
-            }
-            guard.disarm();
+            guard.settle(|m, id| m.deny_outbound(id));
             // The pending window of the peer ran out. No person denied
             // the offer, so the grant flow reports the expiry.
             let expired = is_timeout(reason.as_deref());
