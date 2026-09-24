@@ -393,8 +393,8 @@ fn wait_frame(client: &mut PtyClient, frame: usize, keys: &str) -> bool {
 
 /// A full-screen program draws, answers keys, and comes back whole.
 ///
-/// The test program runs in a pane: the alternate screen, cursor moves,
-/// colors, and a DA1, a CPR, and a DA2 query. The screen of the client
+/// The test program runs in a pane. It uses the alternate screen, cursor
+/// moves, and colors. It sends a DA1, a CPR, and a DA2 query. The screen of the client
 /// matches each frame of the program after each key, with the colors.
 /// The program gets exactly one DA1 answer and one CPR answer, both from
 /// the holder. The DA2 answer is `ESC [ > 76 ; 0 ; 0 c`. After a detach

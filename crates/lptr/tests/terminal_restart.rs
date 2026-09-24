@@ -306,8 +306,7 @@ async fn holder_start_failure() {
 ///
 /// Falsification: set `kill_on_drop(true)` on the holder start in
 /// `client::start`. The stop of the Service then drops the child handle
-/// and kills the holder with its shell, and the count assertion goes
-/// RED.
+/// and kills the holder with its shell. The count assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_survives_service_restart() {
     let mut controller = Service::start();

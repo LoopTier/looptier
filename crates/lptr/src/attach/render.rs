@@ -30,7 +30,7 @@ use lptr_grid::{Cell, Color, Cursor, CursorStyle, PaneGrid, attr, mode};
 use super::mouse::{MouseEncoding, MouseView};
 
 /// The start of a frame. It opens the synchronized update, hides the
-/// cursor, and turns off the automatic wrap: each row starts with a
+/// cursor, and turns off the automatic wrap. Each row starts with a
 /// cursor move.
 const FRAME_START: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[?7l";
 
