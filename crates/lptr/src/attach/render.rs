@@ -653,13 +653,13 @@ mod tests {
 
     /// A frame clips the pane to the view of a local terminal.
     ///
-    /// Every cell of a 100 by 30 pane holds a character of a pattern. A
-    /// 60 by 20 terminal and the cursor at column 90 and row 28 give the
-    /// view of the columns 40 to 99. The rows are 10 to 29. The cursor at column 50
-    /// and row 10 fits, so the view starts at the top left. A hidden
-    /// cursor gives the top-left part too. A 140 by 40 terminal shows the
-    /// pane at the top left. The text of an earlier frame outside the
-    /// pane goes away.
+    /// Every cell of a 100 by 30 pane holds a character of a pattern. The
+    /// cursor is first at column 90 and row 28. A 60 by 20 terminal then
+    /// shows the columns 40 to 99 and the rows 10 to 29. The cursor at
+    /// column 50 and row 10 fits, so the view starts at the top left. A
+    /// hidden cursor gives the top-left part too. A 140 by 40 terminal
+    /// shows the pane at the top left. The text of an earlier frame
+    /// outside the pane goes away.
     ///
     /// Falsification: let the frame read the cells from column 0 always.
     /// The clipped rows then differ, and the first view assertion goes
