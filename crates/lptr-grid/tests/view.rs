@@ -1,7 +1,8 @@
 //! The read view for a client that draws the pane: the size, the cursor,
 //! the modes, and the cells of a row.
 
-use lptr_grid::{Color, PaneGrid, attr, mode};
+use lptr_grid::testing::replay;
+use lptr_grid::{Color, CursorStyle, PaneGrid, attr, mode};
 
 #[test]
 fn size_cursor_and_modes() {
@@ -63,4 +64,65 @@ fn a_part_of_a_row() {
     let cut = grid.cells(0, 0, 2);
     assert_eq!(cut[1].text(), " ");
     assert!(!cut[1].is_padding());
+}
+
+/// The styles in the order of their DECSCUSR value.
+const STYLES: [CursorStyle; 7] = [
+    CursorStyle::Default,
+    CursorStyle::BlinkingBlock,
+    CursorStyle::SteadyBlock,
+    CursorStyle::BlinkingUnderline,
+    CursorStyle::SteadyUnderline,
+    CursorStyle::BlinkingBar,
+    CursorStyle::SteadyBar,
+];
+
+/// Checks the style and the blink bit of `grid` and of a client grid that
+/// a snapshot of `grid` rebuilds.
+fn check_style(grid: &PaneGrid, style: CursorStyle, blinking: bool, case: &str) {
+    assert_eq!(grid.cursor_style(), style, "{case}");
+    let blink = grid.modes() & mode::CURSOR_BLINKING != 0;
+    assert_eq!(blink, blinking, "{case}: the blink bit");
+    let client = replay(grid, 0);
+    assert_eq!(client.cursor_style(), style, "{case}: after the snapshot");
+    if let Some(difference) = grid.state().difference(&client.state()) {
+        panic!("{case}: the snapshot differs: {difference}");
+    }
+}
+
+/// DECSCUSR 0 to 6 give the seven styles, from each of the seven styles.
+#[test]
+fn cursor_styles_follow_decscusr() {
+    for (value, style) in STYLES.iter().enumerate() {
+        assert_eq!(usize::from(style.decscusr()), value);
+    }
+    for from in 0..STYLES.len() {
+        for (to, &style) in STYLES.iter().enumerate() {
+            let mut grid = PaneGrid::new(10, 3, 0);
+            grid.feed(format!("\x1b[{from} q\x1b[{to} q").as_bytes());
+            // DECSCUSR 0 keeps the blink state of the style before it.
+            let blinking = if to == 0 { from % 2 == 1 } else { to % 2 == 1 };
+            check_style(&grid, style, blinking, &format!("{from} then {to}"));
+        }
+    }
+}
+
+/// Private mode 12 changes the blink of a set shape. An unknown value of
+/// Ps has no effect, and RIS keeps the shape but ends the blink.
+#[test]
+fn the_blink_mode_and_the_cursor_style() {
+    let cases: [(&[u8], CursorStyle, bool); 7] = [
+        (b"", CursorStyle::Default, false),
+        (b"\x1b[2 q\x1b[?12h", CursorStyle::BlinkingBlock, true),
+        (b"\x1b[5 q\x1b[?12l", CursorStyle::SteadyBar, false),
+        (b"\x1b[?12h", CursorStyle::Default, true),
+        (b"\x1b[?12h\x1b[0 q", CursorStyle::Default, true),
+        (b"\x1b[4 q\x1b[7 q", CursorStyle::SteadyUnderline, false),
+        (b"\x1b[1 q\x1bc", CursorStyle::SteadyBlock, false),
+    ];
+    for (bytes, style, blinking) in cases {
+        let mut grid = PaneGrid::new(10, 3, 0);
+        grid.feed(bytes);
+        check_style(&grid, style, blinking, &format!("{bytes:?}"));
+    }
 }

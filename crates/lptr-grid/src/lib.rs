@@ -98,7 +98,7 @@ pub mod testing;
 mod width;
 
 use decode::Decoder;
-use screen::Screen;
+use screen::{CursorShape, MODE_BLINKING, Screen};
 
 pub use cell::{Cell, Color, attr};
 
@@ -218,13 +218,53 @@ pub struct Cursor {
     pub row: u16,
 }
 
+/// The cursor style of DECSCUSR (`CSI Ps SP q`): a shape and its blink.
+///
+/// Each style has one value of Ps, which [`CursorStyle::decscusr`] gives.
+/// A client sets the same style on its own terminal with `CSI Ps SP q`.
+/// With [`CursorStyle::Default`], the terminal of the user chooses the
+/// shape. The blink state is then the bit [`mode::CURSOR_BLINKING`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CursorStyle {
+    /// Ps 0: the shape that the terminal of the user chooses.
+    #[default]
+    Default,
+    /// Ps 1: a blinking block.
+    BlinkingBlock,
+    /// Ps 2: a steady block.
+    SteadyBlock,
+    /// Ps 3: a blinking underline.
+    BlinkingUnderline,
+    /// Ps 4: a steady underline.
+    SteadyUnderline,
+    /// Ps 5: a blinking vertical bar.
+    BlinkingBar,
+    /// Ps 6: a steady vertical bar.
+    SteadyBar,
+}
+
+impl CursorStyle {
+    /// The value of Ps in DECSCUSR for this style: 0 to 6.
+    pub fn decscusr(self) -> u8 {
+        match self {
+            CursorStyle::Default => 0,
+            CursorStyle::BlinkingBlock => 1,
+            CursorStyle::SteadyBlock => 2,
+            CursorStyle::BlinkingUnderline => 3,
+            CursorStyle::SteadyUnderline => 4,
+            CursorStyle::BlinkingBar => 5,
+            CursorStyle::SteadyBar => 6,
+        }
+    }
+}
+
 /// The state of a grid for a client that attaches.
 ///
 /// Feed [`Snapshot::data`] into a new grid of the same size. The new grid
-/// then has the same rows, cursor, pen, and modes. The scroll region, the
-/// tab stops, the saved cursors, and both screens are also the same. The
-/// wrap flag of every row is the same too, for every pane size. The
-/// scrollback is not in the snapshot; a client fetches it with
+/// then has the same rows, cursor, cursor style, pen, and modes. The scroll
+/// region, the tab stops, the saved cursors, and both screens are also the
+/// same. The wrap flag of every row is the same too, for every pane size.
+/// The scrollback is not in the snapshot; a client fetches it with
 /// [`PaneGrid::scrollback`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
@@ -309,6 +349,23 @@ impl PaneGrid {
         Cursor {
             col: to_u16(self.screen.cx),
             row: to_u16(self.screen.cy),
+        }
+    }
+
+    /// The cursor style that a program set with DECSCUSR.
+    ///
+    /// Private mode 12 changes the blink of a set shape too. A snapshot
+    /// keeps the style, so a client grid gives the same style.
+    pub fn cursor_style(&self) -> CursorStyle {
+        let blinking = self.screen.modes & MODE_BLINKING != 0;
+        match (self.screen.shape, blinking) {
+            (CursorShape::Default, _) => CursorStyle::Default,
+            (CursorShape::Block, true) => CursorStyle::BlinkingBlock,
+            (CursorShape::Block, false) => CursorStyle::SteadyBlock,
+            (CursorShape::Underline, true) => CursorStyle::BlinkingUnderline,
+            (CursorShape::Underline, false) => CursorStyle::SteadyUnderline,
+            (CursorShape::Bar, true) => CursorStyle::BlinkingBar,
+            (CursorShape::Bar, false) => CursorStyle::SteadyBar,
         }
     }
 
