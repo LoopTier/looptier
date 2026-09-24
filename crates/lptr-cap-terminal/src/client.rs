@@ -123,8 +123,11 @@ pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
 /// [`START_BOUND`] passes. Two callers can start two holders at once. The
 /// holder lock lets one of them run, and the other exits at once.
 ///
-/// When no holder answers within the bound, the error names the exit of
-/// the started process, if it ended.
+/// A started process that ends while no socket answers gets one more
+/// start. That covers the handover from a holder that just stopped: the
+/// new holder can meet the lock of the old one and exit, and the old one
+/// then lets the lock go. When no holder answers within the bound, the
+/// error names the exit of the last started process, if it ended.
 pub async fn connect_or_start(
     data_dir: &Path,
     exe: &Path,
@@ -134,10 +137,15 @@ pub async fn connect_or_start(
         other => return other,
     }
     let mut exited = start(data_dir, exe)?;
+    let mut retried = false;
     let deadline = Instant::now() + START_BOUND;
     loop {
         match connect(data_dir).await {
             Err(HolderError::NotRunning { .. }) if Instant::now() < deadline => {
+                if !retried && exited.try_recv().is_ok() {
+                    retried = true;
+                    exited = start(data_dir, exe)?;
+                }
                 tokio::time::sleep(RETRY_STEP).await;
             }
             Err(HolderError::NotRunning { .. }) => {
@@ -222,4 +230,46 @@ fn start(data_dir: &Path, exe: &Path) -> Result<oneshot::Receiver<ExitStatus>, H
         }
     });
     Ok(exited)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A started holder that ends while no socket answers gets one more
+    /// start.
+    ///
+    /// The binary of the test counts its starts and exits at once, so no
+    /// holder ever answers. The start then runs twice: not once, and not
+    /// three times. The error names the exit of the second process.
+    ///
+    /// Falsification: drop the second start of `connect_or_start`. The
+    /// count is then 1, and its assertion goes RED.
+    #[tokio::test]
+    async fn exited_start_retries_once() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let count = dir.path().join("count");
+        let exe = dir.path().join("fake-holder");
+        std::fs::write(
+            &exe,
+            format!("#!/bin/sh\necho start >> '{}'\nexit 3\n", count.display()),
+        )
+        .expect("the script must be written");
+        std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("the script must run");
+        let data_dir = dir.path().join("data");
+        let error = connect_or_start(&data_dir, &exe)
+            .await
+            .expect_err("no holder answers");
+        let starts = std::fs::read_to_string(&count)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert_eq!(starts, 2, "one more start after the first one ended");
+        assert!(
+            matches!(error, HolderError::StartExited { .. }),
+            "the error names the exit: {error}"
+        );
+        assert!(error.to_string().contains("exit status: 3"), "{error}");
+    }
 }
