@@ -797,8 +797,8 @@ fn error(code: &str) -> SessionMsg {
 /// A peer that reads slowly holds only the task of its own connection.
 /// The other connections go on, and the write holds no lock of the table.
 /// A gone peer ends the write. The kernel fails a write to a closed
-/// connection with a broken pipe or a reset, also a write that waits for
-/// room. The write-closed state wakes such a write: `EPOLLHUP` or
+/// connection with a broken pipe or a reset. This also holds for a write
+/// that waits for room. The write-closed state wakes such a write: `EPOLLHUP` or
 /// `EPOLLERR` on Linux, and `EV_EOF` of the write filter on macOS. The
 /// task of the connection then ends.
 ///
@@ -1362,7 +1362,7 @@ mod tests {
     /// The test takes about 12 seconds.
     ///
     /// Falsification: give the answer write a bound of 10 seconds again.
-    /// The task of the slow reader then ends before 12 seconds, and the
+    /// The task of the slow reader then ends before 12 seconds. The
     /// assertion that the write still waits goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn list_waits_for_a_late_reader() {

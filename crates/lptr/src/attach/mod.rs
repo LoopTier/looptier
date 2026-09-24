@@ -345,8 +345,8 @@ impl Signals {
 /// The loop never waits for a write. The messages for the Service wait
 /// in an [`Outbox`], and the writer task takes them one by one. The loop
 /// thus reads the keys, the events, the signals, and the timers also
-/// while the Service takes nothing. The keys that wait have no limit, so
-/// the loop always reads the local terminal and always sees the detach
+/// while the Service takes nothing. The keys that wait have no limit. The
+/// loop thus always reads the local terminal and always sees the detach
 /// key.
 #[allow(clippy::too_many_arguments)]
 async fn attach_loop(
@@ -655,10 +655,10 @@ mod tests {
     /// Keys of consecutive reads join into messages of at most one data
     /// bound, in order. A `resize` replaces the `resize` that waits last.
     /// A Target that sends `pause` without end adds one `continue` only.
-    /// A paste of 12 MiB in reads of 4096 bytes, with pauses and resizes
-    /// between the reads, keeps every byte in order. Each key message
-    /// holds one data bound at most, and the messages other than keys
-    /// stay few.
+    /// A paste of 12 MiB comes in reads of 4096 bytes, with pauses and
+    /// resizes between the reads. It keeps every byte in order. Each key
+    /// message holds one data bound at most, and the messages other than
+    /// keys stay few.
     ///
     /// Falsification: let `push` add every `continue`. The flood of pauses
     /// then leaves many messages, and the order assertion goes RED. Let

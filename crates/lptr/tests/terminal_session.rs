@@ -789,9 +789,10 @@ async fn end_of_input_detaches() {
 /// whole way of the keys to a pane holds.
 const PASTE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The paste of [`detach_returns_behind_an_unread_paste`]: more than the
-/// way of the keys to a pane, and more than the earlier limit of 8 MiB on
-/// the keys that wait in the client.
+/// The paste of [`detach_returns_behind_an_unread_paste`].
+///
+/// It is more than the way of the keys to a pane holds. It is also more
+/// than the earlier limit of 8 MiB on the keys that wait in the client.
 const LARGE_PASTE_BYTES: usize = 12 * 1024 * 1024;
 
 /// A detach returns within one second also behind a paste that the pane
@@ -801,7 +802,7 @@ const LARGE_PASTE_BYTES: usize = 12 * 1024 * 1024;
 /// nothing reads the keys. The client gets a paste of 12 MiB and then the
 /// detach key. The paste fills the way to the pane, and the `detach`
 /// message waits behind it. The keys that wait in the client have no
-/// limit, so the client reads the whole paste and the detach key. It
+/// limit. The client thus reads the whole paste and the detach key. It
 /// leaves within one second of the detach key. The exit code is 0, the
 /// return line shows, and the terminal is back in its mode.
 ///
