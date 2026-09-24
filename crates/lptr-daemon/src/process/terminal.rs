@@ -24,10 +24,11 @@ use lptr_cap_terminal::port::{
 };
 use lptr_cap_terminal::session_msg::{
     self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
-    ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg,
+    ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd,
 };
 use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
+use lptr_ipc::ProcessEnd;
 use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -415,6 +416,18 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
         let _ = sender.send(body).await;
     }
     sender.close().await;
+}
+
+/// Map the shell end of a stop answer to the end form of a reply.
+///
+/// The three forms map one to one, so a reply never names a form that
+/// the holder did not report.
+pub(crate) fn process_end(end: ShellEnd) -> ProcessEnd {
+    match end {
+        ShellEnd::Signal(number) => ProcessEnd::Signal { number },
+        ShellEnd::Code(code) => ProcessEnd::Exited { code },
+        ShellEnd::RunningPid(pid) => ProcessEnd::StillRunning { pid },
+    }
 }
 
 /// Send one error message on a stream.
@@ -1764,6 +1777,155 @@ mod tests {
             .await
             .expect("the relay must close the holder connection")
             .expect("the holder of the test must see the close");
+    }
+
+    /// Read the bodies of a stream until a message of one kind, with a
+    /// bound, and return that message. The credit of each body goes back.
+    async fn read_until(session: &mut FakeSession, kind: &str) -> SessionMsg {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let body = tokio::time::timeout(left, session.data.recv())
+                .await
+                .unwrap_or_else(|_| panic!("a {kind} message must come"))
+                .expect("the stream must stay open");
+            let charge = data_charge(body.len());
+            let _ = session.events.send(StreamEvent::Credit(charge)).await;
+            if let Ok(message) = session_msg::decode(&body)
+                && message.kind() == kind
+            {
+                return message;
+            }
+        }
+    }
+
+    /// A Controller cannot forge its identity, and cannot open the feed of
+    /// the registry mirror.
+    ///
+    /// A real holder runs in this process with one session. Controller P
+    /// attaches as a control client and names another Point in the
+    /// `controller` field. Controller Q shows the session: the client
+    /// carries the Device ID, the short ID, and the trust name of P. Q
+    /// then sends `watch` as its first message: that is no request, so the
+    /// Session closes with a protocol violation and no list comes. Q may
+    /// stop the session of another Controller, since a session belongs to
+    /// the Target: the stop answers signal 1, and P gets the end of the
+    /// session with the reason `stopped`.
+    ///
+    /// Falsification: let the relay pass the `controller` field of the
+    /// Controller through. The show then names the forged Point, and the
+    /// identity assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_controller_cannot_forge_or_watch() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let real = DeviceId::from_spki(&[7u8; 91]);
+        let other = DeviceId::from_spki(&[9u8; 91]);
+        let forged = ControllerInfo {
+            id: other.full(),
+            short_id: other.short(),
+            name: "forged".to_string(),
+        };
+
+        let (handle, mut attached) = stream(1);
+        service.serve(handle, real.clone(), "real".to_string());
+        let attach = SessionMsg::SessionAttach {
+            session: "load".to_string(),
+            cols: None,
+            rows: None,
+            control: true,
+            controller: Some(forged.clone()),
+        };
+        attached
+            .events
+            .send(StreamEvent::Data(body(&attach)))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut attached, "attached").await;
+
+        let (handle, mut showing) = stream(3);
+        service.serve(handle, other.clone(), "other".to_string());
+        let show = SessionMsg::SessionShow {
+            session: "load".to_string(),
+            controller: Some(forged.clone()),
+        };
+        showing
+            .events
+            .send(StreamEvent::Data(body(&show)))
+            .await
+            .expect("the request must reach the relay");
+        let SessionMsg::SessionInfo { clients, .. } =
+            read_until(&mut showing, "session_info").await
+        else {
+            panic!("the show must answer");
+        };
+        assert_eq!(clients.len(), 1, "one client is attached");
+        assert_eq!(
+            clients[0].controller,
+            ControllerInfo {
+                id: real.full(),
+                short_id: real.short(),
+                name: "real".to_string(),
+            },
+            "the holder names the authenticated peer"
+        );
+        assert_eq!(
+            clients[0].kind,
+            lptr_cap_terminal::session_msg::ClientKind::Control
+        );
+
+        let (handle, mut watching) = stream(5);
+        service.serve(handle, other.clone(), "other".to_string());
+        watching
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Watch {})))
+            .await
+            .expect("the message must reach the relay");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while watching.violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            watching.violations.load(Ordering::SeqCst),
+            1,
+            "a watch from a Controller breaks the protocol"
+        );
+        let quiet = tokio::time::timeout(Duration::from_millis(300), watching.data.recv()).await;
+        assert!(
+            matches!(quiet, Err(_) | Ok(None)),
+            "no list reaches the Controller: {quiet:?}"
+        );
+
+        let (handle, mut stopping) = stream(7);
+        service.serve(handle, other, "other".to_string());
+        let stop = SessionMsg::SessionStop {
+            session: "load".to_string(),
+            controller: None,
+        };
+        stopping
+            .events
+            .send(StreamEvent::Data(body(&stop)))
+            .await
+            .expect("the request must reach the relay");
+        match read_until(&mut stopping, "session_stopped").await {
+            SessionMsg::SessionStopped { shell_end, .. } => {
+                assert_eq!(shell_end, ShellEnd::Signal(libc::SIGHUP));
+            }
+            other => panic!("the stop must answer: {other:?}"),
+        }
+        match read_until(&mut attached, "session_exit").await {
+            SessionMsg::SessionExit { reason, .. } => {
+                assert_eq!(reason, lptr_cap_terminal::holder::REASON_STOPPED);
+            }
+            other => panic!("the attached client must get the end: {other:?}"),
+        }
+        stop_holder(stop_tx, holder).await;
     }
 
     /// The number of attached clients of one session, from a list of the

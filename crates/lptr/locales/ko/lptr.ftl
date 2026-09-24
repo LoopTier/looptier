@@ -309,6 +309,15 @@ msg-detached = detached from the terminal session { $name }
 msg-session-ended-code = the terminal session ended: its shell exited with code { $code }
 msg-session-ended-signal = the terminal session ended: its shell ended with signal { $signal }
 msg-session-stopped = the terminal session { $name } was stopped
+msg-session-ended-still-running = the terminal session ended: its shell still runs as process { $pid }
+label-session-id = Session ID
+label-shell = Shell
+label-created = Created
+label-attached = Attached
+label-creator = Creator
+label-client = Client
+kind-interactive = interactive
+kind-control = control
 
 # -- The process table --
 header-id = ID

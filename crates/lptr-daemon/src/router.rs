@@ -37,8 +37,9 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_PATHS => handle_paths(daemon, params).await,
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
         // CMD_TERMINAL_EXEC is handled inline in ipc_server (streaming reply).
-        // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, and CMD_TERMINAL_LIST are
-        // handled inline in ipc_server (one terminal stream each).
+        // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_LIST,
+        // CMD_TERMINAL_SHOW, and CMD_TERMINAL_STOP are handled inline in
+        // ipc_server (one terminal stream each).
         CMD_CONTROL_STATUS => handle_control_status(daemon, params),
         CMD_CONTROL_CANCEL => handle_control_cancel(daemon, params),
         CMD_CONTROL_LIST => handle_control_list(daemon),

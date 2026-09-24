@@ -485,6 +485,13 @@ pub const CMD_TERMINAL_NEW: &str = "terminal_new";
 pub const CMD_TERMINAL_ATTACH: &str = "terminal_attach";
 /// Command name: list the terminal sessions of a Point.
 pub const CMD_TERMINAL_LIST: &str = "terminal_list";
+/// Command name: show one terminal session of a Point with its clients.
+pub const CMD_TERMINAL_SHOW: &str = "terminal_show";
+/// Command name: stop one terminal session of a Point.
+///
+/// The Target closes the pty of the session. The reply names how the
+/// shell ended, or the process ID of a shell that still runs.
+pub const CMD_TERMINAL_STOP: &str = "terminal_stop";
 /// Command name: list the processes that the Service runs.
 pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
@@ -526,6 +533,8 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_TERMINAL_NEW,
     CMD_TERMINAL_ATTACH,
     CMD_TERMINAL_LIST,
+    CMD_TERMINAL_SHOW,
+    CMD_TERMINAL_STOP,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
@@ -1485,6 +1494,108 @@ pub struct TerminalSessionEntry {
     pub state: String,
 }
 
+/// Parameters for a command that names one terminal session of a Point.
+///
+/// `terminal_show` and `terminal_stop` take this body.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalSessionParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The session name or ID.
+    pub session: String,
+}
+
+/// The final reply of the `terminal_show` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalShowResult {
+    /// The terminal session, with the fields of a list row.
+    pub session: TerminalSessionEntry,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<TerminalClientEntry>,
+    /// The exec children of the session.
+    pub children: Vec<TerminalChildEntry>,
+}
+
+/// One attached client of a terminal session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalClientEntry {
+    /// The client ID that the session holder gave.
+    pub client: u32,
+    /// The short Device ID of the Controller of the client.
+    pub short_id: String,
+    /// The display name of that Controller on the Target.
+    pub name: String,
+    /// The attach time, in milliseconds since the Unix epoch.
+    pub attached: u64,
+    /// The kind of the client: `interactive` or `control`.
+    pub kind: String,
+}
+
+/// One exec child of a terminal session.
+///
+/// A child that runs carries neither `code` nor `signal`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalChildEntry {
+    /// The child ID (8 hex characters), also its process ID in the
+    /// registry.
+    pub id: String,
+    /// The handle of an asynchronous child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    /// The short Device ID of the Controller that started the child.
+    pub controller_short_id: String,
+    /// The display name of that Controller on the Target.
+    pub controller_name: String,
+    /// The command text.
+    pub command: String,
+    /// The working directory of the child.
+    pub cwd: String,
+    /// The process ID of the child.
+    pub pid: u32,
+    /// The exit code, when the child ended by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<i32>,
+    /// The signal number, when a signal ended the child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal: Option<i32>,
+}
+
+/// How a stopped process ended.
+///
+/// `process_stop` and `terminal_stop` name one of the three forms. The
+/// form is always true: no form stands in for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProcessEnd {
+    /// A signal with this number ended the process.
+    Signal {
+        /// The signal number.
+        number: i32,
+    },
+    /// The process ended by itself with this exit code.
+    Exited {
+        /// The exit code.
+        code: i32,
+    },
+    /// The terminal session ended, and its shell still runs.
+    ///
+    /// Only the stop of a terminal session gives this form: the shell
+    /// ignored the hang-up of its pty.
+    StillRunning {
+        /// The process ID of the shell.
+        pid: u32,
+    },
+}
+
+/// The final reply of the `terminal_stop` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalStopResult {
+    /// The ID of the session that ended.
+    pub session: String,
+    /// How the shell of the session ended.
+    pub end: ProcessEnd,
+}
+
 /// The final reply of the `terminal_exec` command.
 ///
 /// A command that ended on its own carries `code`. A command that a
@@ -2411,5 +2522,101 @@ mod tests {
         let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
         assert_eq!(back.id, "0a1b2c3d");
         assert_eq!(back.signal, 15);
+    }
+
+    /// The bodies of `terminal_show` and `terminal_stop` round-trip.
+    ///
+    /// The two kinds stand on the surface list. Each of the three forms
+    /// of a stop end keeps its form and its number. A running child
+    /// carries no end field.
+    ///
+    /// Falsification: give `ProcessEnd::StillRunning` the field name
+    /// `number`. The field assertion of the encoded form then goes RED.
+    #[test]
+    fn terminal_show_and_stop_round_trip() {
+        assert_eq!(CMD_TERMINAL_SHOW, "terminal_show");
+        assert_eq!(CMD_TERMINAL_STOP, "terminal_stop");
+        for kind in [CMD_TERMINAL_SHOW, CMD_TERMINAL_STOP] {
+            assert!(REQUEST_KINDS.contains(&kind), "the surface serves {kind}");
+        }
+        let params = TerminalSessionParams {
+            point: "abcdef012345".to_string(),
+            session: "build".to_string(),
+        };
+        let back: TerminalSessionParams =
+            decode_body(&encode_body(&params).expect("the params must encode"))
+                .expect("the params must decode");
+        assert_eq!(
+            (back.point.as_str(), back.session.as_str()),
+            ("abcdef012345", "build")
+        );
+
+        for (end, word, field) in [
+            (ProcessEnd::Signal { number: 1 }, "signal", "number"),
+            (ProcessEnd::Exited { code: 7 }, "exited", "code"),
+            (
+                ProcessEnd::StillRunning { pid: 4242 },
+                "still_running",
+                "pid",
+            ),
+        ] {
+            let result = TerminalStopResult {
+                session: "0a1b2c3d".to_string(),
+                end,
+            };
+            let body = encode_body(&result).expect("the result must encode");
+            let value: ciborium::Value =
+                ciborium::de::from_reader(body.as_slice()).expect("the body is CBOR");
+            let text = format!("{value:?}");
+            assert!(
+                text.contains(word) && text.contains(field),
+                "the form {word} with {field}: {text}"
+            );
+            let back: TerminalStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back.end, end);
+            assert_eq!(back.session, "0a1b2c3d");
+        }
+
+        let show = TerminalShowResult {
+            session: TerminalSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "build".to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/tmp".to_string(),
+                created: 1_700_000_000_000,
+                creator_short_id: "abcdef012345".to_string(),
+                creator_name: "desk".to_string(),
+                shell_pid: 4242,
+                attached: 1,
+                state: "running".to_string(),
+            },
+            clients: vec![TerminalClientEntry {
+                client: 3,
+                short_id: "abcdef012345".to_string(),
+                name: "desk".to_string(),
+                attached: 1_700_000_001_000,
+                kind: "control".to_string(),
+            }],
+            children: vec![TerminalChildEntry {
+                id: "11223344".to_string(),
+                handle: Some("build:1".to_string()),
+                controller_short_id: "abcdef012345".to_string(),
+                controller_name: "desk".to_string(),
+                command: "make".to_string(),
+                cwd: "/tmp".to_string(),
+                pid: 4343,
+                code: None,
+                signal: None,
+            }],
+        };
+        let body = encode_body(&show).expect("the result must encode");
+        let back: TerminalShowResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(back.session.name, "build");
+        assert_eq!(back.clients[0].kind, "control");
+        assert_eq!(back.children[0].handle.as_deref(), Some("build:1"));
+        assert_eq!(
+            back.children[0].code, None,
+            "a running child carries no end"
+        );
     }
 }

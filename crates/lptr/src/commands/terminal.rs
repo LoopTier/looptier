@@ -9,13 +9,15 @@
 //!
 //! `terminal new` creates a terminal session and prints its name.
 //! `terminal list` prints the terminal sessions of a Point as a table or
-//! as JSON. A name, a path, and a shell come from the Target, so each
-//! one stands in its visible form in the table.
+//! as JSON. `terminal show` prints one session with its attached clients,
+//! and `terminal stop` prints how the shell of a stopped session ended. A
+//! name, a path, and a shell come from the Target, so each one stands in
+//! its visible form in a human line.
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
 use lptr::output::print_line;
-use lptr::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
+use lptr::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr_ipc::*;
 use std::io::Write;
 use std::path::Path;
@@ -131,31 +133,169 @@ fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
 ///
 /// The keys stay stable, and each text is the exact text of the Target.
 pub fn print_session_list_json(result: &TerminalListResult) {
-    let sessions: Vec<serde_json::Value> = result
-        .sessions
-        .iter()
-        .map(|session| {
-            serde_json::json!({
-                "name": session.name,
-                "id": session.id,
-                "shell": session.shell,
-                "directory": session.start_dir,
-                "created_ms": session.created,
-                "creator": {
-                    "short_id": session.creator_short_id,
-                    "name": session.creator_name,
-                },
-                "shell_pid": session.shell_pid,
-                "attached": session.attached,
-                "state": session.state,
-            })
-        })
-        .collect();
+    let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
     let json = serde_json::json!({ "holder": result.holder, "sessions": sessions });
     println!(
         "{}",
         serde_json::to_string_pretty(&json).unwrap_or_default()
     );
+}
+
+/// The JSON value of one terminal session, with the keys of a list row.
+fn session_json(session: &TerminalSessionEntry) -> serde_json::Value {
+    serde_json::json!({
+        "name": session.name,
+        "id": session.id,
+        "shell": session.shell,
+        "directory": session.start_dir,
+        "created_ms": session.created,
+        "creator": {
+            "short_id": session.creator_short_id,
+            "name": session.creator_name,
+        },
+        "shell_pid": session.shell_pid,
+        "attached": session.attached,
+        "state": session.state,
+    })
+}
+
+/// A Controller for a human line: the short ID, then the visible name.
+///
+/// A Controller without a name shows the short ID alone.
+fn controller_text(short_id: &str, name: &str) -> String {
+    if name.is_empty() {
+        visible_one_line(short_id)
+    } else {
+        format!(
+            "{}{}{}",
+            visible_one_line(short_id),
+            " ".repeat(COLUMN_GAP),
+            visible_one_line(name)
+        )
+    }
+}
+
+/// Print one terminal session with its attached clients.
+///
+/// The lines hold every field of a list row, then the creator, the
+/// process ID of the shell, and one line per attached client: its
+/// Controller, its attach time, and its kind. Every text of the Target
+/// stands in its visible form.
+pub fn print_session_show(cat: &Catalog, result: &TerminalShowResult) {
+    for line in session_show_lines(cat, result) {
+        print_line(line);
+    }
+}
+
+/// Build the lines of one terminal session.
+fn session_show_lines(cat: &Catalog, result: &TerminalShowResult) -> Vec<String> {
+    let session = &result.session;
+    let field = |key: &str, value: String| format!("{}:  {value}", cat.get(key));
+    let state = match session.state.as_str() {
+        "running" => cat.process_state_word("running"),
+        other => visible_one_line(other),
+    };
+    let mut lines = vec![
+        field("label-name", visible(&session.name)),
+        field("label-session-id", visible(&session.id)),
+        field("label-shell", visible(&session.shell)),
+        field("label-directory", visible(&session.start_dir)),
+        field(
+            "label-created",
+            lptr_daemon::format_unix_time(session.created / 1000),
+        ),
+        field("label-attached", session.attached.to_string()),
+        field("label-state", state),
+        field(
+            "label-creator",
+            controller_text(&session.creator_short_id, &session.creator_name),
+        ),
+        field("label-pid", session.shell_pid.to_string()),
+    ];
+    for client in &result.clients {
+        let kind = match client.kind.as_str() {
+            "interactive" => cat.get("kind-interactive"),
+            "control" => cat.get("kind-control"),
+            other => visible_one_line(other),
+        };
+        let gap = " ".repeat(COLUMN_GAP);
+        lines.push(field(
+            "label-client",
+            format!(
+                "{}{gap}{}{gap}{kind}",
+                controller_text(&client.short_id, &client.name),
+                lptr_daemon::format_unix_time(client.attached / 1000),
+            ),
+        ));
+    }
+    lines
+}
+
+/// Print one terminal session as JSON.
+///
+/// The session carries the keys of a list row. The keys `clients` and
+/// `children` follow, with the exact texts of the Target.
+pub fn print_session_show_json(result: &TerminalShowResult) {
+    let mut json = session_json(&result.session);
+    let clients: Vec<serde_json::Value> = result
+        .clients
+        .iter()
+        .map(|client| {
+            serde_json::json!({
+                "client": client.client,
+                "short_id": client.short_id,
+                "name": client.name,
+                "attached_ms": client.attached,
+                "kind": client.kind,
+            })
+        })
+        .collect();
+    let children: Vec<serde_json::Value> = result
+        .children
+        .iter()
+        .map(|child| {
+            serde_json::json!({
+                "id": child.id,
+                "handle": child.handle,
+                "controller": {
+                    "short_id": child.controller_short_id,
+                    "name": child.controller_name,
+                },
+                "command": child.command,
+                "cwd": child.cwd,
+                "pid": child.pid,
+                "code": child.code,
+                "signal": child.signal,
+            })
+        })
+        .collect();
+    if let Some(object) = json.as_object_mut() {
+        object.insert("clients".to_string(), clients.into());
+        object.insert("children".to_string(), children.into());
+    }
+    print_line(serde_json::to_string_pretty(&json).unwrap_or_default());
+}
+
+/// Print how the shell of a stopped terminal session ended.
+///
+/// The line names the signal or the exit code of the shell. A shell that
+/// ignored the hang-up still runs, and the line names its process ID.
+pub fn print_session_stopped(cat: &Catalog, result: &TerminalStopResult) {
+    print_line(session_stopped_line(cat, result.end));
+}
+
+/// Build the line of a stopped terminal session.
+fn session_stopped_line(cat: &Catalog, end: ProcessEnd) -> String {
+    match end {
+        ProcessEnd::Signal { number } => {
+            cat.getn1("msg-session-ended-signal", "signal", i64::from(number))
+        }
+        ProcessEnd::Exited { code } => cat.getn1("msg-session-ended-code", "code", i64::from(code)),
+        // A process ID is a name, not a quantity. It stays one text.
+        ProcessEnd::StillRunning { pid } => {
+            cat.get1("msg-session-ended-still-running", "pid", &pid.to_string())
+        }
+    }
 }
 
 /// The exit code of a command that a signal ended.
@@ -290,5 +430,118 @@ fn report(cat: &Catalog, error: &ClientError) -> i32 {
     match error {
         ClientError::ServiceStopped => EXIT_CODE_STOPPED,
         _ => EXIT_CODE_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Load one message catalog for a case.
+    fn catalog(language: &str) -> Catalog {
+        Catalog::load(&[language.parse().expect("a valid language tag")])
+    }
+
+    /// The stop line names each of the three ends in its own form.
+    ///
+    /// Falsification: map `Exited` to the signal line in
+    /// `session_stopped_line`. The code assertion then goes RED.
+    #[test]
+    fn stop_line_names_each_end() {
+        let cat = catalog("en");
+        assert_eq!(
+            session_stopped_line(&cat, ProcessEnd::Signal { number: 1 }),
+            cat.getn1("msg-session-ended-signal", "signal", 1)
+        );
+        assert_eq!(
+            session_stopped_line(&cat, ProcessEnd::Exited { code: 7 }),
+            cat.getn1("msg-session-ended-code", "code", 7)
+        );
+        let running = session_stopped_line(&cat, ProcessEnd::StillRunning { pid: 1_234_567 });
+        assert_eq!(
+            running,
+            cat.get1("msg-session-ended-still-running", "pid", "1234567")
+        );
+        assert!(
+            running.contains("1234567"),
+            "the PID stays one number: {running}"
+        );
+    }
+
+    /// The show lines hold every field, and each text of the Target in
+    /// its visible form.
+    ///
+    /// The session name and a Controller name carry an escape sequence.
+    /// No line holds the escape character, and each line holds its label.
+    /// The client lines name the kind of each client from the catalog.
+    ///
+    /// Falsification: print `session.name` unchanged in
+    /// `session_show_lines`. The escape assertion then goes RED.
+    #[test]
+    fn show_lines_hold_every_field() {
+        let cat = catalog("en");
+        let result = TerminalShowResult {
+            session: TerminalSessionEntry {
+                id: "0a1b2c3d".to_string(),
+                name: "bad\u{1b}[31m".to_string(),
+                shell: "/bin/sh".to_string(),
+                start_dir: "/tmp".to_string(),
+                created: 1_700_000_000_000,
+                creator_short_id: "abcdef012345".to_string(),
+                creator_name: "desk".to_string(),
+                shell_pid: 4242,
+                attached: 2,
+                state: "running".to_string(),
+            },
+            clients: vec![
+                TerminalClientEntry {
+                    client: 1,
+                    short_id: "abcdef012345".to_string(),
+                    name: "desk\u{1b}]0;x\u{7}".to_string(),
+                    attached: 1_700_000_060_000,
+                    kind: "interactive".to_string(),
+                },
+                TerminalClientEntry {
+                    client: 2,
+                    short_id: "fedcba543210".to_string(),
+                    name: String::new(),
+                    attached: 1_700_000_120_000,
+                    kind: "control".to_string(),
+                },
+            ],
+            children: Vec::new(),
+        };
+        let lines = session_show_lines(&cat, &result);
+        assert!(
+            lines.iter().all(|line| !line.contains('\u{1b}')),
+            "{lines:?}"
+        );
+        for key in [
+            "label-name",
+            "label-session-id",
+            "label-shell",
+            "label-directory",
+            "label-created",
+            "label-attached",
+            "label-state",
+            "label-creator",
+            "label-pid",
+        ] {
+            let label = format!("{}:  ", cat.get(key));
+            assert!(
+                lines.iter().any(|line| line.starts_with(&label)),
+                "a line for {key}: {lines:?}"
+            );
+        }
+        assert!(lines.contains(&format!("{}:  4242", cat.get("label-pid"))));
+        assert!(lines.contains(&format!("{}:  2", cat.get("label-attached"))));
+        let clients: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with(&cat.get("label-client")))
+            .collect();
+        assert_eq!(clients.len(), 2, "one line per client");
+        assert!(clients[0].ends_with(&cat.get("kind-interactive")));
+        assert!(clients[1].ends_with(&cat.get("kind-control")));
+        assert!(clients[1].contains("fedcba543210"));
     }
 }

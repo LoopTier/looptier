@@ -227,6 +227,31 @@ enum TerminalAction {
         #[arg(long)]
         json: bool,
     },
+    /// Show one terminal session of a Point with its attached clients.
+    ///
+    /// Example: `lptr terminal show <point> build --json`.
+    Show {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name or ID.
+        session: String,
+        /// Print the output as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop one terminal session of a Point.
+    ///
+    /// The Point closes the terminal of the session, and its shell gets
+    /// SIGHUP. The command reports how the shell ended, or that it still
+    /// runs.
+    ///
+    /// Example: `lptr terminal stop <point> build`.
+    Stop {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The session name or ID.
+        session: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -553,6 +578,42 @@ fn main() {
                         } else {
                             commands::terminal::print_session_list(&cat, &result);
                         }
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::Show {
+                point,
+                session,
+                json,
+            } => {
+                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_SHOW,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalShowResult = decode_body(body)?;
+                        if json {
+                            commands::terminal::print_session_show_json(&result);
+                        } else {
+                            commands::terminal::print_session_show(&cat, &result);
+                        }
+                        Ok(())
+                    },
+                )
+            }
+            TerminalAction::Stop { point, session } => {
+                let params = encode_body(&TerminalSessionParams { point, session }).ok();
+                cmd_ipc_with_params(
+                    &cat,
+                    &data_dir,
+                    CMD_TERMINAL_STOP,
+                    params.as_deref().unwrap_or(&[]),
+                    |body| {
+                        let result: TerminalStopResult = decode_body(body)?;
+                        commands::terminal::print_session_stopped(&cat, &result);
                         Ok(())
                     },
                 )

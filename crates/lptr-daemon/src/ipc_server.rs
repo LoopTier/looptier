@@ -264,6 +264,8 @@ async fn handle_one_request(
             } else if cmd == CMD_TERMINAL_NEW
                 || cmd == CMD_TERMINAL_ATTACH
                 || cmd == CMD_TERMINAL_LIST
+                || cmd == CMD_TERMINAL_SHOW
+                || cmd == CMD_TERMINAL_STOP
             {
                 handle_terminal_session_flow(daemon, &cmd, &params, reader, &mut writer).await?;
             } else {
@@ -655,17 +657,23 @@ async fn open_terminal_stream(
 enum SessionFlow {
     /// A list: the sessions and their parts, then one final.
     List,
+    /// A show: the session, its clients and children in parts, then one
+    /// final.
+    Show,
+    /// A stop: the end of the shell, then one final.
+    Stop,
     /// A new session without an attach: the start, then one final.
     Start,
     /// An attach: every event goes to the client as one update.
     Attach,
 }
 
-/// Handle `terminal_new`, `terminal_attach`, and `terminal_list`.
+/// Handle `terminal_new`, `terminal_attach`, `terminal_list`,
+/// `terminal_show`, and `terminal_stop`.
 ///
 /// The flow builds one request of the session protocol, opens one
-/// terminal stream to the Point, and sends the request. A list and a
-/// start end with one final. An attach carries every message of the
+/// terminal stream to the Point, and sends the request. A list, a show,
+/// a stop, and a start end with one final. An attach carries every message of the
 /// Target to the client as one update, with the body unchanged. The
 /// inputs of the client go to the Target in the same way.
 async fn handle_terminal_session_flow(
@@ -695,6 +703,16 @@ async fn handle_terminal_session_flow(
     match flow {
         SessionFlow::List => {
             let reply = collect_list(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Show => {
+            let reply = collect_show(&mut handle).await;
+            handle.close().await;
+            timed_write_msg(writer, &reply).await
+        }
+        SessionFlow::Stop => {
+            let reply = read_stop(&mut handle).await;
             handle.close().await;
             timed_write_msg(writer, &reply).await
         }
@@ -767,6 +785,22 @@ fn session_request(
             let p: PointParams = decode_body(params).ok()?;
             let request = SessionMsg::SessionList { controller: None };
             Some((p.point, request, SessionFlow::List))
+        }
+        CMD_TERMINAL_SHOW => {
+            let p: TerminalSessionParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionShow {
+                session: p.session,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Show))
+        }
+        CMD_TERMINAL_STOP => {
+            let p: TerminalSessionParams = decode_body(params).ok()?;
+            let request = SessionMsg::SessionStop {
+                session: p.session,
+                controller: None,
+            };
+            Some((p.point, request, SessionFlow::Stop))
         }
         _ => None,
     }
@@ -866,6 +900,135 @@ fn session_entry(summary: lptr_cap_terminal::session_msg::SessionSummary) -> Ter
         shell_pid: summary.shell_pid,
         attached: summary.attached,
         state: summary.state,
+    }
+}
+
+/// Collect a show answer and its parts into one final.
+///
+/// The first message is `session_info`, and `session_info_more` parts
+/// follow until one carries `more: false`. An error first ends the flow
+/// with that error. Every other message breaks the order of the answer:
+/// the Session closes, and the client gets the lost Session.
+async fn collect_show(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let mut session = None;
+    let mut clients = Vec::new();
+    let mut children = Vec::new();
+    loop {
+        let (message, _) = match next_session_msg(handle).await {
+            Some(Ok(item)) => item,
+            _ => return exec_session_lost(),
+        };
+        let (part_clients, part_children, more) = match (message, session.is_some()) {
+            (
+                SessionMsg::SessionInfo {
+                    session: summary,
+                    clients,
+                    children,
+                    more,
+                },
+                false,
+            ) => {
+                session = Some(session_entry(summary));
+                (clients, children, more)
+            }
+            (
+                SessionMsg::SessionInfoMore {
+                    clients,
+                    children,
+                    more,
+                },
+                true,
+            ) => (clients, children, more),
+            (SessionMsg::Error { code, .. }, false) => {
+                return ServerMsg::err(terminal_error(&code));
+            }
+            _ => {
+                handle.report_violation().await;
+                return exec_session_lost();
+            }
+        };
+        clients.extend(part_clients.into_iter().map(client_entry));
+        children.extend(part_children.into_iter().map(child_entry));
+        if !more {
+            break;
+        }
+    }
+    let Some(session) = session else {
+        return exec_session_lost();
+    };
+    let result = TerminalShowResult {
+        session,
+        clients,
+        children,
+    };
+    match encode_body(&result) {
+        Ok(body) => ServerMsg::ok_result(body),
+        Err(_) => exec_session_lost(),
+    }
+}
+
+/// Map one attached client of a show answer to the entry of the reply.
+fn client_entry(info: lptr_cap_terminal::session_msg::ClientInfo) -> TerminalClientEntry {
+    use lptr_cap_terminal::session_msg::ClientKind;
+    TerminalClientEntry {
+        client: info.client,
+        short_id: info.controller.short_id,
+        name: info.controller.name,
+        attached: info.attached,
+        kind: match info.kind {
+            ClientKind::Interactive => "interactive",
+            ClientKind::Control => "control",
+        }
+        .to_string(),
+    }
+}
+
+/// Map one exec child of a show answer to the entry of the reply.
+fn child_entry(child: lptr_cap_terminal::session_msg::ChildSummary) -> TerminalChildEntry {
+    use lptr_cap_terminal::session_msg::ChildEnd;
+    let (code, signal) = match child.end {
+        Some(ChildEnd::Code(code)) => (Some(code), None),
+        Some(ChildEnd::Signal(signal)) => (None, Some(signal)),
+        None => (None, None),
+    };
+    TerminalChildEntry {
+        id: child.id,
+        handle: child.handle,
+        controller_short_id: child.controller.short_id,
+        controller_name: child.controller.name,
+        command: child.command,
+        cwd: child.cwd,
+        pid: child.pid,
+        code,
+        signal,
+    }
+}
+
+/// Read the answer of a stop.
+///
+/// The answer is one `session_stopped` or one error. Every other message
+/// breaks the order of the answer: the Session closes, and the client
+/// gets the lost Session.
+async fn read_stop(handle: &mut StreamHandle) -> ServerMsg {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    match next_session_msg(handle).await {
+        Some(Ok((SessionMsg::SessionStopped { session, shell_end }, _))) => {
+            let result = TerminalStopResult {
+                session,
+                end: crate::process::terminal::process_end(shell_end),
+            };
+            match encode_body(&result) {
+                Ok(body) => ServerMsg::ok_result(body),
+                Err(_) => exec_session_lost(),
+            }
+        }
+        Some(Ok((SessionMsg::Error { code, .. }, _))) => ServerMsg::err(terminal_error(&code)),
+        Some(Ok(_)) => {
+            handle.report_violation().await;
+            exec_session_lost()
+        }
+        _ => exec_session_lost(),
     }
 }
 
@@ -1046,7 +1209,7 @@ async fn relay_attach(
 ///
 /// The code crosses unchanged. A code that this build does not name gets
 /// the internal error with the word of an honest peer.
-fn terminal_error(code: &str) -> IpcError {
+pub(crate) fn terminal_error(code: &str) -> IpcError {
     use lptr_cap_terminal::session_msg as msg;
     let key = match code {
         msg::ERR_SESSION_NOT_FOUND => "error-session-not-found",
@@ -3867,5 +4030,207 @@ mod tests {
             peer_code_detail(&"a".repeat(MAX_PEER_CODE_LEN + 1)),
             UNREADABLE_PEER_CODE
         );
+    }
+
+    /// The Target end of one terminal stream, driven by a test.
+    struct TargetEnd {
+        /// The events that the flow reads from the Target.
+        events: tokio::sync::mpsc::Sender<StreamEvent>,
+        /// The number of protocol violations that the flow reported.
+        violations: Arc<AtomicUsize>,
+    }
+
+    /// Build one terminal stream: the handle of the flow and the Target end.
+    fn target_stream() -> (StreamHandle, TargetEnd) {
+        use crate::{StreamControl, StreamReceiver, StreamSender};
+        let (data, _data_rx) = tokio::sync::mpsc::channel(crate::STREAM_OUTBOUND_DEPTH);
+        let (control, mut control_rx) = tokio::sync::mpsc::channel(crate::STREAM_CONTROL_DEPTH);
+        let (events, rx) = tokio::sync::mpsc::channel(crate::STREAM_INBOUND_DEPTH);
+        let violations = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&violations);
+        tokio::spawn(async move {
+            while let Some(message) = control_rx.recv().await {
+                if matches!(message, StreamControl::Violation) {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let handle = StreamHandle {
+            id: 1,
+            sender: StreamSender { data, control },
+            receiver: StreamReceiver { rx },
+        };
+        (handle, TargetEnd { events, violations })
+    }
+
+    /// Send messages of the Target on a stream.
+    async fn target_says(end: &TargetEnd, messages: &[lptr_cap_terminal::session_msg::SessionMsg]) {
+        for message in messages {
+            let body =
+                lptr_cap_terminal::session_msg::encode(message).expect("the message must encode");
+            end.events
+                .send(StreamEvent::Data(body))
+                .await
+                .expect("the flow must take the message");
+        }
+    }
+
+    /// The number of violations of a stream, after the count task caught up.
+    ///
+    /// The flow reports a violation on the control channel, and a task of
+    /// the test counts it. The wait gives that task a bound to reach the
+    /// expected count.
+    async fn violations(end: &TargetEnd, expected: usize) -> usize {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while end.violations.load(Ordering::SeqCst) < expected
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        end.violations.load(Ordering::SeqCst)
+    }
+
+    /// The error code of a final, or nothing for a success.
+    fn final_code(reply: &ServerMsg) -> Option<String> {
+        match reply {
+            ServerMsg::Final {
+                error: Some(error), ..
+            } => Some(error.code.clone()),
+            _ => None,
+        }
+    }
+
+    /// The show and the stop of a Controller take the answers of the
+    /// Target in their order only.
+    ///
+    /// A hostile Target can send any message. A `session_info_more`
+    /// first, a list part inside a show, and a list answer to a stop each
+    /// break the order: the flow reports a protocol violation, and the
+    /// client gets the lost Session. A show in two parts gives one final
+    /// with the clients of both parts. A stop answer of each form gives
+    /// its form. An error first gives that error.
+    ///
+    /// Falsification: let `collect_show` take a `session_info_more` as
+    /// the first part. The first violation assertion goes RED.
+    #[tokio::test]
+    async fn show_and_stop_answers_keep_their_order() {
+        use lptr_cap_terminal::session_msg::{
+            ClientInfo, ClientKind, ControllerInfo, HolderState, SessionMsg, SessionSummary,
+            ShellEnd,
+        };
+        let who = ControllerInfo {
+            id: "full".to_string(),
+            short_id: "short".to_string(),
+            name: "desk".to_string(),
+        };
+        let summary = SessionSummary {
+            id: "0a1b2c3d".to_string(),
+            name: "build".to_string(),
+            shell: "/bin/sh".to_string(),
+            start_dir: "/tmp".to_string(),
+            created: 1,
+            creator: who.clone(),
+            shell_pid: 42,
+            attached: 2,
+            state: "running".to_string(),
+        };
+        let client = |client: u32, kind: ClientKind| ClientInfo {
+            client,
+            controller: who.clone(),
+            attached: 2,
+            kind,
+        };
+        let more_part = SessionMsg::SessionInfoMore {
+            clients: vec![client(2, ClientKind::Control)],
+            children: Vec::new(),
+            more: false,
+        };
+        let first_part = SessionMsg::SessionInfo {
+            session: summary.clone(),
+            clients: vec![client(1, ClientKind::Interactive)],
+            children: Vec::new(),
+            more: true,
+        };
+        let list = SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: Vec::new(),
+            more: false,
+        };
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, std::slice::from_ref(&more_part)).await;
+        let reply = collect_show(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a later part first");
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[first_part.clone(), list.clone()]).await;
+        let reply = collect_show(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a list part in a show");
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[first_part, more_part]).await;
+        let reply = collect_show(&mut handle).await;
+        let ServerMsg::Final {
+            ok: true,
+            result: Some(body),
+            ..
+        } = reply
+        else {
+            panic!("a show in two parts must pass: {reply:?}");
+        };
+        let shown: TerminalShowResult = decode_body(&body).expect("the result must decode");
+        assert_eq!(shown.session.name, "build");
+        let kinds: Vec<&str> = shown
+            .clients
+            .iter()
+            .map(|client| client.kind.as_str())
+            .collect();
+        assert_eq!(kinds, ["interactive", "control"]);
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
+
+        let (mut handle, end) = target_stream();
+        target_says(&end, &[list]).await;
+        let reply = read_stop(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some(ERR_SESSION_LOST));
+        assert_eq!(violations(&end, 1).await, 1, "a list answer to a stop");
+
+        for (shell_end, form) in [
+            (ShellEnd::Signal(1), ProcessEnd::Signal { number: 1 }),
+            (ShellEnd::Code(7), ProcessEnd::Exited { code: 7 }),
+            (
+                ShellEnd::RunningPid(42),
+                ProcessEnd::StillRunning { pid: 42 },
+            ),
+        ] {
+            let (mut handle, end) = target_stream();
+            let stopped = SessionMsg::SessionStopped {
+                session: "0a1b2c3d".to_string(),
+                shell_end,
+            };
+            target_says(&end, &[stopped]).await;
+            let reply = read_stop(&mut handle).await;
+            let ServerMsg::Final {
+                ok: true,
+                result: Some(body),
+                ..
+            } = reply
+            else {
+                panic!("a stop answer must pass: {reply:?}");
+            };
+            let stopped: TerminalStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(stopped.end, form);
+        }
+
+        let (mut handle, end) = target_stream();
+        let refused = SessionMsg::Error {
+            code: lptr_cap_terminal::session_msg::ERR_SESSION_NOT_FOUND.to_string(),
+            id: None,
+        };
+        target_says(&end, &[refused]).await;
+        let reply = read_stop(&mut handle).await;
+        assert_eq!(final_code(&reply).as_deref(), Some("session_not_found"));
+        assert_eq!(end.violations.load(Ordering::SeqCst), 0);
     }
 }
