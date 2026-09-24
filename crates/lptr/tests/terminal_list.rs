@@ -520,8 +520,9 @@ async fn stop_closes_the_pty() {
     wait_ready(&mut first, "trapped");
     let mut second = attach(&fixture, 1, "plain", "second");
     let deaf_pid = read_pid(&deaf_ready);
+    let mut left = ProcessGuard(vec![deaf_pid]);
     let child_pid = read_pid(&child_pid_file);
-    let _left = ProcessGuard(vec![deaf_pid, child_pid]);
+    left.0.push(child_pid);
     let list = json_of(&terminal(&fixture, 0, &["list", "--json"]).await);
     let plain_pid = pid_of(&row(&list, "plain")["shell_pid"]);
     let parent_pid = pid_of(&row(&list, "parent")["shell_pid"]);

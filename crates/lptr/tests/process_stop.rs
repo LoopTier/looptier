@@ -798,6 +798,18 @@ async fn run_in(dir: &Path, arguments: &[&str]) -> Output {
     .await
 }
 
+/// Ends the process group of a shell that a case leaves behind.
+///
+/// The drop runs on every path, also after a failed assertion. The shell
+/// of a pane leads its own session, so its group is its own.
+struct GroupGuard(i32);
+
+impl Drop for GroupGuard {
+    fn drop(&mut self) {
+        common::holders::send_signal(-self.0, libc::SIGKILL);
+    }
+}
+
 /// The `processes` array of a JSON process list that passed.
 fn process_rows(output: &Output) -> Vec<serde_json::Value> {
     assert_eq!(output.code, 0, "the list must pass: {}", output.stderr);
@@ -923,6 +935,7 @@ async fn session_entry_results() {
     }
     let (deaf_id, deaf_pid) = session("deaf");
     let deaf_pid = i32::try_from(deaf_pid).expect("the pid must fit");
+    let left = GroupGuard(deaf_pid);
     let shown = run_in(target_dir.path(), &["process", "show", &deaf_id, "--json"]).await;
     assert_eq!(shown.code, 0, "the show must pass: {}", shown.stderr);
     let shown: serde_json::Value =
@@ -974,7 +987,7 @@ async fn session_entry_results() {
     );
 
     // The case ends the shell that it left behind, with its group.
-    send_signal(-deaf_pid, libc::SIGKILL);
+    drop(left);
     assert!(
         wait_until(Duration::from_secs(10), || !alive(deaf_pid)),
         "the case leaves no shell behind"

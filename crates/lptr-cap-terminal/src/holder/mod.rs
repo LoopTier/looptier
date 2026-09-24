@@ -2078,6 +2078,20 @@ mod tests {
         (id, summary.shell_pid)
     }
 
+    /// Ends the process group of a shell that a case leaves behind.
+    ///
+    /// The drop runs on every path, also after a failed assertion. Each
+    /// shell of a pane leads its own session, so its group is its own.
+    struct GroupGuard(u32);
+
+    impl Drop for GroupGuard {
+        fn drop(&mut self) {
+            if let Ok(group) = i32::try_from(self.0) {
+                let _ = crate::spawn::signal_group(group, libc::SIGKILL);
+            }
+        }
+    }
+
     /// Report whether one process runs, and is no zombie.
     fn runs(pid: u32) -> bool {
         let Ok(pid) = i32::try_from(pid) else {
@@ -2108,9 +2122,9 @@ mod tests {
     /// `session_exit` with the reason `stopped`. No session stays in the
     /// list, and the log holds no SIGTERM line.
     ///
-    /// Falsification: let `Pane::close` send SIGTERM to the shell before
-    /// it drops the master end. The first shell then ends by signal 15
-    /// and the log holds lines, so the assertions go RED.
+    /// Falsification: let the close branch of `pane::run` send SIGTERM to
+    /// the shell before it drops the master end. Each script then writes
+    /// its line, and the log assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_reports_the_shell_end() {
         let holder = Holder::for_tests();
@@ -2127,6 +2141,7 @@ mod tests {
         .await;
         let (deaf, deaf_pid) =
             start_script(&holder, dir.path(), "deaf", &format!("{term}\ntrap '' HUP")).await;
+        let _left = GroupGuard(deaf_pid);
         let mut client = TestClient::attach(&holder, &plain, false, (80, 24)).await;
 
         let started = tokio::time::Instant::now();
@@ -2166,9 +2181,7 @@ mod tests {
             "a second stop names no session: {answers:?}"
         );
         // The case ends the shell that it left behind, with its group.
-        // The shell leads its own session, so its group is its own.
-        let group = i32::try_from(deaf_pid).expect("the pid fits");
-        let _ = crate::spawn::signal_group(group, libc::SIGKILL);
+        drop(_left);
         assert!(
             wait_until(Duration::from_secs(5), || !runs(deaf_pid)).await,
             "the case leaves no shell behind"
