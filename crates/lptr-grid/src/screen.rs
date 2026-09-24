@@ -694,6 +694,9 @@ impl Screen {
 
     /// Scrolls the scroll region down one row. Nothing goes into the
     /// history. In a pane of one row, the row becomes empty.
+    ///
+    /// DECSTBM refuses a region of one row. Thus `top == bottom` holds only
+    /// in a pane of one row, where `top` is 0.
     fn scroll_region_down(&mut self, bg: Color) {
         let (top, bottom) = (self.top, self.bottom);
         if bottom >= self.lines.len() || top > bottom {
@@ -701,9 +704,6 @@ impl Screen {
         }
         if top == bottom {
             self.lines[top] = Line::blank(self.cols, bg);
-            if top > 0 {
-                self.lines[top - 1].wrapped = false;
-            }
             return;
         }
         self.move_lines(top + 1, top, bottom - top, bg);
