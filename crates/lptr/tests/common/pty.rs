@@ -5,7 +5,8 @@
 //! standard input, output, and error, and as its controlling terminal.
 //! It reads the master end and feeds every byte into a pane grid. The
 //! screen of that grid is the screen that a person would see. The keys of
-//! the test go into the master end.
+//! the test go into the master end. A test can also give the keys a
+//! second pty of their own, and hang that pty up.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -30,6 +31,9 @@ pub struct PtyClient {
     master: File,
     /// The slave end, kept open for the terminal settings.
     slave: OwnedFd,
+    /// The master end of the key pty, when the keys have a pty of their
+    /// own. The keys then go in here.
+    input: Option<File>,
     /// The command.
     child: Option<Child>,
     /// The bytes that the reader thread took from the master end.
@@ -70,35 +74,55 @@ impl PtyClient {
         cols: u16,
         rows: u16,
     ) -> Self {
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let mut size = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: the two numbers and the size are live locals of the
-        // shapes that `openpty` writes and reads. Null names are allowed.
-        let answer = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut::<libc::termios>(),
-                std::ptr::from_mut(&mut size),
-            )
-        };
-        assert_eq!(answer, 0, "the pty must open");
-        // SAFETY: `openpty` succeeded, so both numbers name open
-        // descriptors that nothing else owns.
-        let (master, slave) = unsafe {
-            (
-                OwnedFd::from_raw_fd(master_fd),
-                OwnedFd::from_raw_fd(slave_fd),
-            )
-        };
+        Self::spawn_inner(data_dir, args, env, (cols, rows), false)
+    }
+
+    /// Start `lptr` as [`PtyClient::spawn`] does, with the keys on a pty
+    /// of their own.
+    ///
+    /// The standard input is the slave end of a second pty. The standard
+    /// output and error stay on the pty of the screen, which also stays
+    /// the controlling terminal. The keys of the test go into the second
+    /// pty. [`PtyClient::hang_up_input`] closes its master end.
+    pub fn spawn_with_input_pty(
+        data_dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        cols: u16,
+        rows: u16,
+    ) -> Self {
+        Self::spawn_inner(data_dir, args, env, (cols, rows), true)
+    }
+
+    /// Start `lptr` on a new pty, with or without a key pty of its own.
+    fn spawn_inner(
+        data_dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+        (cols, rows): (u16, u16),
+        own_input: bool,
+    ) -> Self {
+        let (master, slave) = open_pty(Some((cols, rows)));
+        // Only this process may hold the master end of the key pty. Its
+        // close then hangs the pty up.
+        let input = own_input.then(|| {
+            let (input_master, input_slave) = open_pty(None);
+            // SAFETY: `fcntl` takes a number and two flags and touches no
+            // memory. The number names an open descriptor of this value.
+            let answer =
+                unsafe { libc::fcntl(input_master.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_ne!(answer, -1, "the key pty must stay in this process");
+            (input_master, input_slave)
+        });
         let stdio = || Stdio::from(slave.try_clone().expect("the slave end must copy"));
+        let stdin = match &input {
+            Some((_, input_slave)) => Stdio::from(
+                input_slave
+                    .try_clone()
+                    .expect("the slave end of the key pty must copy"),
+            ),
+            None => stdio(),
+        };
         let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
         command
             .args(args)
@@ -107,7 +131,7 @@ impl PtyClient {
             .env("LANG", "C")
             .env("TERM", "xterm-256color")
             .env_remove("LPTR_DETACH_KEYS")
-            .stdin(stdio())
+            .stdin(stdin)
             .stdout(stdio())
             .stderr(stdio());
         for (key, value) in env {
@@ -115,19 +139,22 @@ impl PtyClient {
         }
         // SAFETY: the hook runs in the child between the fork and the
         // exec. `setsid` and `ioctl` are async-signal-safe, and the hook
-        // allocates nothing.
+        // allocates nothing. The standard output is the pty of the
+        // screen, so that pty becomes the controlling terminal.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
-                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                if libc::ioctl(1, libc::TIOCSCTTY as _, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
                 Ok(())
             });
         }
         let child = command.spawn().expect("the lptr binary must start");
+        // The command holds its own copy of the slave end of the key pty.
+        let input = input.map(|(input_master, _)| File::from(input_master));
         let master = File::from(master);
         let mut reader = master.try_clone().expect("the master end must copy");
         let (bytes_tx, bytes) = mpsc::channel();
@@ -147,6 +174,7 @@ impl PtyClient {
         Self {
             master,
             slave,
+            input,
             child: Some(child),
             bytes,
             screen: PaneGrid::new(cols, rows, 1000),
@@ -157,26 +185,7 @@ impl PtyClient {
 
     /// The settings of a pty before any command ran on it.
     pub fn modes_of_new_pty() -> Modes {
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        // SAFETY: as in `spawn`, with a null size.
-        let answer = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut::<libc::termios>(),
-                std::ptr::null_mut::<libc::winsize>(),
-            )
-        };
-        assert_eq!(answer, 0, "the pty must open");
-        // SAFETY: both numbers name open descriptors that nothing owns.
-        let (_master, slave) = unsafe {
-            (
-                OwnedFd::from_raw_fd(master_fd),
-                OwnedFd::from_raw_fd(slave_fd),
-            )
-        };
+        let (_master, slave) = open_pty(None);
         modes_of(&slave)
     }
 
@@ -187,8 +196,22 @@ impl PtyClient {
 
     /// Type bytes into the terminal.
     pub fn type_bytes(&mut self, bytes: &[u8]) {
-        self.master.write_all(bytes).expect("the keys must go in");
-        self.master.flush().expect("the keys must go in");
+        let keys = self.input.as_mut().unwrap_or(&mut self.master);
+        keys.write_all(bytes).expect("the keys must go in");
+        keys.flush().expect("the keys must go in");
+    }
+
+    /// Hang up the key pty of [`PtyClient::spawn_with_input_pty`].
+    ///
+    /// The call closes the master end of that pty, and the kernel hangs
+    /// the pty up. The command then reads the end of its input. The pty is
+    /// no controlling terminal, so no SIGHUP comes.
+    pub fn hang_up_input(&mut self) {
+        let input = self
+            .input
+            .take()
+            .expect("the keys must have a pty of their own");
+        drop(input);
     }
 
     /// Type bytes into the terminal on a thread of their own.
@@ -197,7 +220,8 @@ impl PtyClient {
     /// on meanwhile. The channel gives the time at which the last byte went
     /// in. A write that fails sends nothing.
     pub fn type_in_background(&self, bytes: Vec<u8>) -> mpsc::Receiver<Instant> {
-        let mut master = self.master.try_clone().expect("the master end must copy");
+        let keys = self.input.as_ref().unwrap_or(&self.master);
+        let mut master = keys.try_clone().expect("the master end must copy");
         let (done_tx, done) = mpsc::channel();
         std::thread::spawn(move || {
             if master.write_all(&bytes).is_ok() && master.flush().is_ok() {
@@ -351,6 +375,45 @@ impl Drop for PtyClient {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+/// Open a new pty and return its master and slave ends.
+///
+/// `size` is the number of columns and rows. Without it the pty gets the
+/// size of the system default.
+fn open_pty(size: Option<(u16, u16)>) -> (OwnedFd, OwnedFd) {
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut size = size.map(|(cols, rows)| libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    });
+    let size_ptr = size
+        .as_mut()
+        .map_or(std::ptr::null_mut(), std::ptr::from_mut);
+    // SAFETY: the two numbers and the size are live locals of the shapes
+    // that `openpty` writes and reads. Null names and a null size are
+    // allowed.
+    let answer = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut::<libc::termios>(),
+            size_ptr,
+        )
+    };
+    assert_eq!(answer, 0, "the pty must open");
+    // SAFETY: `openpty` succeeded, so both numbers name open descriptors
+    // that nothing else owns.
+    unsafe {
+        (
+            OwnedFd::from_raw_fd(master_fd),
+            OwnedFd::from_raw_fd(slave_fd),
+        )
     }
 }
 

@@ -413,7 +413,8 @@ async fn attach_loop(
             chunk = keys.recv(), if keys_open => {
                 let routed = match chunk {
                     Some(chunk) => input.feed(&replica.mouse_view(), &chunk),
-                    // The local terminal closed: the client leaves.
+                    // The local terminal hung up. The client leaves as
+                    // at the detach key.
                     None => {
                         keys_open = false;
                         Routed { detach: true, ..Routed::default() }
@@ -600,7 +601,9 @@ fn ring(bells: u32) {
 /// Read the keys of the local terminal on a thread of their own.
 ///
 /// The thread reads the standard input until its end. The channel closes
-/// then.
+/// then. In raw mode a terminal gives no end of input: `ctrl-d` is one
+/// more key. The input ends when the terminal hangs up. A read then fails
+/// with EIO on Linux and gives 0 bytes on macOS. The thread ends at both.
 fn read_keys() -> mpsc::Receiver<Vec<u8>> {
     let (keys_tx, keys_rx) = mpsc::channel(16);
     std::thread::spawn(move || {

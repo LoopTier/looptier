@@ -704,6 +704,87 @@ async fn detach_key_returns() {
     }
 }
 
+/// The end of the local terminal input detaches the client.
+///
+/// In raw mode a terminal gives no end of input: `ctrl-d` is one more
+/// key. The input ends only when the terminal hangs up. A read then fails
+/// with EIO on Linux and gives 0 bytes on macOS. The client takes both as
+/// the end of its input.
+///
+/// The client reads its keys from a pty of its own and draws on the pty
+/// of the screen. The test closes the master end of the key pty. That pty
+/// is no controlling terminal, so no SIGHUP comes. The end of the input
+/// alone thus ends the attach. The client leaves within one second with
+/// the exit code 0. The screen shows the return line, the alternate
+/// screen is gone, and the cursor shows. Within one second of the exit,
+/// the holder counts no attached client, and the session runs on. The key
+/// pty is gone, so the test reads no settings of it.
+///
+/// Falsification: let the end of the input give no detach in the attach
+/// loop. The client then stays attached, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn end_of_input_detaches() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    let name = "hangup";
+    let started = new_detached(&fixture, &["--name", name, "--shell", "/bin/sh"]).await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let prefix = fixture.target_prefix();
+    let mut shell = PtyClient::spawn_with_input_pty(
+        fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, name],
+        &[],
+        80,
+        24,
+    );
+    wait_ready(&mut shell, "joined");
+    assert_eq!(holder_attached(&fixture, name).await, Some(1));
+
+    let hung_up = Instant::now();
+    shell.hang_up_input();
+    let status = shell
+        .wait_exit(Duration::from_secs(5))
+        .expect("the client must end at the end of its input");
+    let took = hung_up.elapsed();
+    assert!(
+        took < Duration::from_secs(1),
+        "the client left after {took:?}"
+    );
+    assert_eq!(status.code(), Some(0), "the end of the input is a detach");
+    let screen = shell.screen_text();
+    assert!(
+        screen.contains(&cat.get1("msg-detached", "name", name)),
+        "the return line: {screen}"
+    );
+    assert_eq!(
+        shell.screen_modes() & lptr_grid::mode::ALTERNATE_SCREEN,
+        0,
+        "the alternate screen is gone"
+    );
+    assert!(shell.cursor_visible(), "the cursor shows");
+
+    let left = Instant::now();
+    let deadline = left + Duration::from_secs(5);
+    while holder_attached(&fixture, name).await != Some(0) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = left.elapsed();
+    assert_eq!(
+        holder_attached(&fixture, name).await,
+        Some(0),
+        "the client must leave the Target"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the client left the Target after {took:?}"
+    );
+    let list = list_json(&fixture).await;
+    assert_eq!(list["sessions"][0]["name"], name, "the session runs on");
+}
+
 /// The paste of [`leaving_behind_a_paste_frees_the_target`]: more than the
 /// whole way of the keys to a pane holds.
 const PASTE_BYTES: usize = 4 * 1024 * 1024;
