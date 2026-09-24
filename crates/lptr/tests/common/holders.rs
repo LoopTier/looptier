@@ -141,3 +141,30 @@ pub fn lock_is_free(data_dir: &Path) -> bool {
         Err(std::fs::TryLockError::Error(error)) => panic!("the lock probe failed: {error}"),
     }
 }
+
+#[allow(dead_code)]
+/// Ends the process groups whose leaders wrote their IDs to files.
+///
+/// A case that starts a program on purpose to outlive a stop makes the
+/// program write its process ID to a file at its start. The case creates
+/// this guard before it starts the program. The drop runs on every path,
+/// also after a failed assertion. It reads each file that exists and ends
+/// the group of that process and the process itself. A missing file means
+/// that the program never started.
+pub struct PidFileGuard(pub Vec<PathBuf>);
+
+impl Drop for PidFileGuard {
+    fn drop(&mut self) {
+        for file in &self.0 {
+            let Some(pid) = std::fs::read_to_string(file)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok())
+                .filter(|pid| *pid > 1)
+            else {
+                continue;
+            };
+            send_signal(-pid, libc::SIGKILL);
+            send_signal(pid, libc::SIGKILL);
+        }
+    }
+}

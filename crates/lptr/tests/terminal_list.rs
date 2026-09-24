@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::holders::{HolderGuard, alive, holder_pids, send_signal, wait_until};
+use common::holders::{HolderGuard, PidFileGuard, alive, holder_pids, wait_until};
 use common::pty::{PTY_BOUND, PtyClient};
 use common::services::{Fixture, Output, controller_name};
 use lptr::client::{open_connection, read_server_msg, send_request};
@@ -435,20 +435,6 @@ fn session_of(pid: i32) -> i32 {
     unsafe { libc::getsid(pid) }
 }
 
-/// Ends the processes that a case left behind on purpose.
-struct ProcessGuard(Vec<i32>);
-
-impl Drop for ProcessGuard {
-    fn drop(&mut self) {
-        for pid in &self.0 {
-            // Each process leads its own group, so the group holds its
-            // children too.
-            send_signal(-*pid, libc::SIGKILL);
-            send_signal(*pid, libc::SIGKILL);
-        }
-    }
-}
-
 /// A stop closes the pty only, as tmux does.
 ///
 /// (a) A normal shell with two clients logs SIGTERM. The stop returns
@@ -459,9 +445,9 @@ impl Drop for ProcessGuard {
 /// the child runs on in its own session. The log of each program holds
 /// no SIGTERM, and each end names no SIGKILL: the holder sent neither.
 ///
-/// Falsification: let `Pane::close` send SIGKILL to the shell before it
-/// drops the master end. Case (b) then reports a signal and its shell is
-/// gone, so the running assertion goes RED.
+/// Falsification: let the close branch of `pane::run` send SIGKILL to
+/// the shell before it drops the master end. The stop of (a) then names
+/// signal 9, and its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_closes_the_pty() {
     let fixture = Fixture::start(2).await;
@@ -477,6 +463,9 @@ async fn stop_closes_the_pty() {
     ];
     let term_trap = |log: &Path| format!("trap 'echo TERM $$ >> \"{}\"' TERM", log.display());
     let deaf_ready = work.path().join("deaf.ready");
+    let child_pid_file = work.path().join("child.pid");
+    // The two programs that outlive the stop end with the case.
+    let _left = PidFileGuard(vec![deaf_ready.clone(), child_pid_file.clone()]);
     let deaf = script(
         work.path(),
         "deaf-shell",
@@ -486,7 +475,6 @@ async fn stop_closes_the_pty() {
             deaf_ready.display()
         ),
     );
-    let child_pid_file = work.path().join("child.pid");
     let helper = std::env::current_exe().expect("the test binary must have a path");
     let parent = script(
         work.path(),
@@ -520,9 +508,7 @@ async fn stop_closes_the_pty() {
     wait_ready(&mut first, "trapped");
     let mut second = attach(&fixture, 1, "plain", "second");
     let deaf_pid = read_pid(&deaf_ready);
-    let mut left = ProcessGuard(vec![deaf_pid]);
     let child_pid = read_pid(&child_pid_file);
-    left.0.push(child_pid);
     let list = json_of(&terminal(&fixture, 0, &["list", "--json"]).await);
     let plain_pid = pid_of(&row(&list, "plain")["shell_pid"]);
     let parent_pid = pid_of(&row(&list, "parent")["shell_pid"]);
@@ -697,9 +683,9 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 /// holder. With a running session `real`, each of the three gives the
 /// same answer, and `real` runs on with its shell.
 ///
-/// Falsification: let `answer_without_holder` answer an empty show. The
-/// show without a holder then exits with code 0, and its assertion goes
-/// RED.
+/// Falsification: let `answer_without_holder` answer `holder_unavailable`
+/// in place of `session_not_found` when no holder runs. The show without
+/// a holder then prints another line, and its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_session() {
     let fixture = Fixture::start(1).await;
