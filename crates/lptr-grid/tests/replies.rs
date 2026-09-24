@@ -14,8 +14,8 @@ fn device_attributes() {
     assert_eq!(reply(&mut grid, b"\x1b[c"), b"\x1b[?1;2c");
     assert_eq!(reply(&mut grid, b"\x1b[0c"), b"\x1b[?1;2c");
     assert_eq!(reply(&mut grid, b"\x1b[1c"), b"");
-    assert_eq!(reply(&mut grid, b"\x1b[>c"), b"\x1b[>84;0;0c");
-    assert_eq!(reply(&mut grid, b"\x1b[>0c"), b"\x1b[>84;0;0c");
+    assert_eq!(reply(&mut grid, b"\x1b[>c"), b"\x1b[>76;0;0c");
+    assert_eq!(reply(&mut grid, b"\x1b[>0c"), b"\x1b[>76;0;0c");
 }
 
 #[test]
