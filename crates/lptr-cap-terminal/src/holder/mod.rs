@@ -37,13 +37,14 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 
 use crate::config::TerminalConfig;
 use crate::session_msg::{
-    ControllerInfo, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState,
-    SessionMsg, SessionMsgError, SessionSummary, check_pane_size, split_sessions,
+    ControllerInfo, ERR_CONTROL_CLIENT, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED,
+    ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError, SessionSummary,
+    check_pane_size, split_sessions,
 };
 use crate::spawn::{LoginShell, SpawnError, check_cwd, login_shell, service_uid};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts};
@@ -240,11 +241,11 @@ impl Holder {
             attached: 0,
             state: STATE_RUNNING.to_string(),
         };
-        let (commands_tx, commands_rx) = mpsc::channel(pane::COMMAND_DEPTH);
+        let (handle, inbox) = pane::channels();
         table.insert(SessionEntry {
             summary,
             pane_id,
-            pane: commands_tx,
+            pane: handle,
         });
         drop(table);
         let holder = Arc::downgrade(self);
@@ -254,7 +255,7 @@ impl Holder {
             pane: pane_id,
             scrollback_lines: self.scrollback_lines(),
         };
-        tokio::spawn(pane::run(pane, facts, commands_rx, move || {
+        tokio::spawn(pane::run(pane, facts, inbox, move || {
             remove_session(&holder, &leaving);
         }));
         Ok(Started {
@@ -506,8 +507,10 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 name: started.name,
                 pane: started.pane,
             };
+            // The creator joins with the size of its request, so that size
+            // comes back when a later client leaves.
             if send(&mut stream, &answer).await && attach {
-                attach_client(&holder, stream, &started.session, false, None).await;
+                attach_client(&holder, stream, &started.session, false, Some((cols, rows))).await;
             }
         }
         SessionMsg::SessionAttach {
@@ -541,11 +544,14 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 
 /// Serve one attached client until it leaves or the session ends.
 ///
-/// The client gets `attached`, then the events of the pane task. The
-/// events are a snapshot, output, sizes, and the end of the session. A writer task
-/// sends the events in order, and it never holds the pane. The messages
-/// of the client become commands of the pane task. A message out of
-/// order, and the end of the connection, end the attach.
+/// The pane task puts `attached` in the queue of the client when it takes
+/// the client, then the events of the pane. The events are a snapshot,
+/// output, sizes, and the end of the session. A pane that ended gives
+/// the end of the session at once. A writer task sends the events in
+/// order, and it never holds the pane. The keys of an interactive client
+/// go to the key channel of the pane. The other messages become commands
+/// of the pane task. A message out of order, and the end of the
+/// connection, end the attach.
 async fn attach_client(
     holder: &Arc<Holder>,
     stream: UnixStream,
@@ -569,20 +575,27 @@ async fn attach_client(
     };
     let client = holder.next_client();
     let queue = ClientQueue::new();
-    queue.push_msg(&SessionMsg::Attached {
-        session: id.to_string(),
-        name,
-        pane: pane_id,
-        client,
-    });
+    let (ack, taken) = oneshot::channel();
     let attach = PaneCmd::Attach {
         id: client,
         control,
         size,
         queue: Arc::clone(&queue),
+        attached: Box::new(SessionMsg::Attached {
+            session: id.to_string(),
+            name,
+            pane: pane_id,
+            client,
+        }),
+        ack,
     };
-    if pane.send(attach).await.is_err() {
-        // The pane task ended between the lookup and the attach.
+    let accepted = pane.commands.send(attach).await.is_ok() && taken.await.is_ok();
+    if !accepted {
+        // The pane task is gone. The client gets the end of the session.
+        queue.push_msg(&SessionMsg::SessionExit {
+            session: id.to_string(),
+            reason: REASON_STOPPED.to_string(),
+        });
         queue.close();
     }
     let mut writer_task = tokio::spawn(write_queue(Arc::clone(&queue), writer));
@@ -593,7 +606,17 @@ async fn attach_client(
             _ = &mut writer_task => break,
             message = socket::read_msg(&mut reader) => {
                 let command = match message {
-                    Ok(SessionMsg::Input { data, .. }) => PaneCmd::Input { id: client, data },
+                    Ok(SessionMsg::Input { data, .. }) => {
+                        if control {
+                            queue.push_msg(&error(ERR_CONTROL_CLIENT));
+                        } else {
+                            // A full key channel holds this client until
+                            // the shell reads. A pane that ended takes no
+                            // keys, and its writer then ends the attach.
+                            let _ = pane.keys.send(data).await;
+                        }
+                        continue;
+                    }
                     Ok(SessionMsg::Resize { cols, rows }) => PaneCmd::Resize { id: client, cols, rows },
                     Ok(SessionMsg::Scrollback { id: request, start, count, .. }) => {
                         PaneCmd::Scrollback { id: client, request, start, count }
@@ -606,12 +629,12 @@ async fn attach_client(
                     // A message out of order, and the end of the
                     // connection, end the attach without an answer.
                     _ => {
-                        let _ = pane.send(PaneCmd::Leave { id: client, reason: None }).await;
+                        let _ = pane.commands.send(PaneCmd::Leave { id: client, reason: None }).await;
                         writer_task.abort();
                         break;
                     }
                 };
-                if pane.send(command).await.is_err() {
+                if pane.commands.send(command).await.is_err() {
                     // The pane task is gone. Its last events are in the
                     // queue, and the writer sends them.
                     queue.close();
@@ -787,16 +810,7 @@ mod tests {
             control: bool,
             size: (u16, u16),
         ) -> Self {
-            let dir = tempfile::tempdir().expect("the directory must open");
-            let path = dir.path().join("client.sock");
-            let listener = UnixListener::bind(&path).expect("the socket must bind");
-            let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
-            let (server, _) = accepted.expect("the accept must pass");
-            tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
-            let mut stream = client.expect("the connect must pass");
-            socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
-                .await
-                .expect("the hello must pass");
+            let mut stream = Self::connect(holder).await;
             let request = SessionMsg::SessionAttach {
                 session: session.to_string(),
                 cols: Some(size.0),
@@ -808,6 +822,45 @@ mod tests {
                 .await
                 .expect("the request must go out");
             let mut client = Self { stream };
+            assert!(matches!(client.next().await, SessionMsg::Attached { .. }));
+            client
+        }
+
+        /// Open one connection to a holder, after the `hello` exchange.
+        async fn connect(holder: &Arc<Holder>) -> UnixStream {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let path = dir.path().join("client.sock");
+            let listener = UnixListener::bind(&path).expect("the socket must bind");
+            let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+            let (server, _) = accepted.expect("the accept must pass");
+            tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
+            let mut stream = client.expect("the connect must pass");
+            socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
+                .await
+                .expect("the hello must pass");
+            stream
+        }
+
+        /// Create a session of `/bin/sh` and attach to it as its creator.
+        async fn create(holder: &Arc<Holder>, name: &str, size: (u16, u16)) -> Self {
+            let mut stream = Self::connect(holder).await;
+            let request = SessionMsg::SessionNew {
+                name: Some(name.to_string()),
+                cwd: Some(std::env::temp_dir().display().to_string()),
+                shell: Some("/bin/sh".to_string()),
+                cols: size.0,
+                rows: size.1,
+                attach: true,
+                controller: None,
+            };
+            socket::write_msg(&mut stream, &request)
+                .await
+                .expect("the request must go out");
+            let mut client = Self { stream };
+            assert!(matches!(
+                client.next().await,
+                SessionMsg::SessionStarted { .. }
+            ));
             assert!(matches!(client.next().await, SessionMsg::Attached { .. }));
             client
         }
@@ -1030,5 +1083,86 @@ mod tests {
             })
             .await;
         holder.close_all().await;
+    }
+
+    /// The creator of a session keeps its size.
+    ///
+    /// The creator attaches at 80 by 24 with its `session_new`. Client B
+    /// then attaches at 100 by 30 and sets the size. When B leaves, the
+    /// size of the creator comes back: the creator gets `resized` to 80 by
+    /// 24.
+    ///
+    /// Falsification: let the creator join without its size. The pane then
+    /// keeps 100 by 30 after B leaves, and the wait for `resized` goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn creator_size_returns() {
+        let holder = Holder::for_tests();
+        let mut creator = TestClient::create(&holder, "made", (80, 24)).await;
+        assert!(matches!(
+            creator.until("snapshot").await,
+            SessionMsg::Snapshot {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        let id = holder.list()[0].id.clone();
+        let mut second = TestClient::attach(&holder, &id, false, (100, 30)).await;
+        second.until("snapshot").await;
+        assert!(matches!(
+            creator.until("resized").await,
+            SessionMsg::Resized {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        second.send(&SessionMsg::Detach {}).await;
+        second.until("detached").await;
+        assert!(matches!(
+            creator.until("resized").await,
+            SessionMsg::Resized {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        holder.close_all().await;
+    }
+
+    /// A program that sends queries and reads no keys never stops the
+    /// commands of the pane.
+    ///
+    /// The shell puts the pty in raw mode, sends DA1 queries without end,
+    /// and reads nothing. In raw mode a full pty input takes no more bytes,
+    /// so the answers wait in the pane. A second client still attaches and gets
+    /// its snapshot. The first client still detaches, and the close of the
+    /// holder still ends the pane.
+    ///
+    /// Falsification: poll the commands only below the bound of the pty
+    /// input again. The attach of the second client then gets no snapshot,
+    /// and its wait goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn query_flood_keeps_commands() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "queries");
+        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        first.until("snapshot").await;
+        first
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"stty raw -echo; while :; do printf '\\033[c'; done\r".to_vec(),
+            })
+            .await;
+        // The answers fill the pty input, and then the store of the pane.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let mut second = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        second.until("snapshot").await;
+        first.send(&SessionMsg::Detach {}).await;
+        first.until("detached").await;
+        tokio::time::timeout(Duration::from_secs(10), holder.close_all())
+            .await
+            .expect("the close must end");
+        assert_eq!(holder.session_count(), 0, "the pane ended");
     }
 }

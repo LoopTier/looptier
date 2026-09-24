@@ -35,19 +35,58 @@ use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
 use crate::session_msg::{
-    self, Cursor, ERR_CONTROL_CLIENT, MAX_DATA_BYTES, SessionMsg, SizeTooLarge, SnapshotHead,
-    check_pane_size, split_scrollback, split_snapshot,
+    self, Cursor, MAX_DATA_BYTES, SessionMsg, SizeTooLarge, SnapshotHead, check_pane_size,
+    split_scrollback, split_snapshot,
 };
 
-/// The keys that wait for the pty before the pane takes no more.
+/// The bytes for the pty input at which the pane waits for the shell.
 ///
-/// A client that sends keys faster than the shell reads them fills this
-/// queue. The pane then takes no command until the shell reads, so the
-/// back pressure reaches the client.
+/// The keys of the clients and the answers of the grid wait here. At the
+/// bound the pane takes no keys and reads no output until the shell reads
+/// its input. A client that types faster than the shell reads then meets
+/// back pressure. A program that sends queries and reads no answer stops
+/// at its next write, as with a real terminal. The store thus holds at
+/// most the bound plus the answers of one read. The commands of the pane
+/// never wait for this bound.
 const INPUT_QUEUE_LIMIT: usize = 64 * 1024;
 
 /// The depth of the command channel of one pane.
 pub(crate) const COMMAND_DEPTH: usize = 16;
+
+/// The depth of the key channel of one pane.
+pub(crate) const KEY_DEPTH: usize = 16;
+
+/// The senders of one pane task.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneHandle {
+    /// The commands. The task takes a command at any time.
+    pub commands: mpsc::Sender<PaneCmd>,
+    /// The keys for the shell. The task takes them while the pty input
+    /// has room.
+    pub keys: mpsc::Sender<Vec<u8>>,
+}
+
+/// The receivers of one pane task.
+#[derive(Debug)]
+pub(crate) struct PaneInbox {
+    /// The commands.
+    commands: mpsc::Receiver<PaneCmd>,
+    /// The keys for the shell.
+    keys: mpsc::Receiver<Vec<u8>>,
+}
+
+/// Build the channels of one pane task.
+pub(crate) fn channels() -> (PaneHandle, PaneInbox) {
+    let (commands, command_rx) = mpsc::channel(COMMAND_DEPTH);
+    let (keys, key_rx) = mpsc::channel(KEY_DEPTH);
+    (
+        PaneHandle { commands, keys },
+        PaneInbox {
+            commands: command_rx,
+            keys: key_rx,
+        },
+    )
+}
 
 /// One pane: the master end of a pty and the shell in it.
 #[derive(Debug)]
@@ -74,18 +113,20 @@ pub struct PaneIo {
 impl Pane {
     /// Start a shell in a new pty.
     ///
-    /// The size check comes first, then the shell check, then the pty,
-    /// then the shell. A failure starts no process and leaves no
-    /// descriptor open.
+    /// The size check comes first, then the shell check, then the pty and
+    /// its registration with the reactor, then the shell. A failure starts
+    /// no process and leaves no descriptor open.
     pub fn start(shell: &Path, cwd: &Path, cols: u16, rows: u16) -> Result<Self, StartError> {
         check_pane_size(cols, rows)?;
         pty::check_shell(shell)?;
         let opened = pty::open_pty(cols, rows)?;
+        // The registration comes before the shell. A failed registration
+        // then leaves no process behind.
+        let master = register(opened.master)?;
         let child = pty::spawn_shell(shell, cwd, opened.slave)?;
         let shell_pid = child
             .id()
             .ok_or_else(|| StartError::ResourceExhausted(io::Error::other("no shell pid")))?;
-        let master = AsyncFd::new(opened.master).map_err(StartError::PtyUnavailable)?;
         Ok(Self {
             io: PaneIo { master, cols, rows },
             child,
@@ -139,6 +180,17 @@ impl Pane {
     fn into_parts(self) -> (PaneIo, tokio::process::Child) {
         (self.io, self.child)
     }
+}
+
+/// Register the master end of a pty with the reactor of the runtime.
+fn register(master: OwnedFd) -> Result<AsyncFd<OwnedFd>, StartError> {
+    #[cfg(test)]
+    if let Some(errno) = pty::tests::take_fault(pty::tests::Step::Register) {
+        return Err(StartError::PtyUnavailable(io::Error::from_raw_os_error(
+            errno,
+        )));
+    }
+    AsyncFd::new(master).map_err(StartError::PtyUnavailable)
 }
 
 impl PaneIo {
@@ -351,7 +403,11 @@ impl ClientQueue {
 /// A command for the task of one pane.
 #[derive(Debug)]
 pub(crate) enum PaneCmd {
-    /// A client attaches. Its queue already holds `attached`.
+    /// A client attaches.
+    ///
+    /// The task puts `attached` first in the queue, then the events of the
+    /// pane. It answers on `ack` when it took the client. After the end of
+    /// the pane the client gets the end of the session instead.
     Attach {
         /// The client ID.
         id: u32,
@@ -361,6 +417,10 @@ pub(crate) enum PaneCmd {
         size: Option<(u16, u16)>,
         /// The event queue of the client.
         queue: Arc<ClientQueue>,
+        /// The `attached` message of the client.
+        attached: Box<SessionMsg>,
+        /// The answer after the task took the client.
+        ack: oneshot::Sender<()>,
     },
     /// A client leaves. With a reason, it gets `detached` first.
     Leave {
@@ -368,13 +428,6 @@ pub(crate) enum PaneCmd {
         id: u32,
         /// The reason word of the `detached` event.
         reason: Option<&'static str>,
-    },
-    /// Keys of a client for the shell.
-    Input {
-        /// The client ID.
-        id: u32,
-        /// The key bytes.
-        data: Vec<u8>,
     },
     /// A new size of a client terminal.
     Resize {
@@ -469,12 +522,11 @@ struct PaneTask {
 ///
 /// The task calls `on_end` when the pane leaves. That is after the last
 /// events of the clients, and before it reaps a shell after a close.
-pub(crate) async fn run(
-    pane: Pane,
-    facts: PaneFacts,
-    mut commands: mpsc::Receiver<PaneCmd>,
-    on_end: impl FnOnce(),
-) {
+pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: impl FnOnce()) {
+    let PaneInbox {
+        mut commands,
+        mut keys,
+    } = inbox;
     let (io, mut child) = pane.into_parts();
     let (cols, rows) = io.size();
     let grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
@@ -489,11 +541,14 @@ pub(crate) async fn run(
     };
     let mut buf = vec![0u8; MAX_DATA_BYTES];
     let mut output_open = true;
+    let mut keys_open = true;
     let mut check = tokio::time::interval(PAUSE_CHECK);
     let end = loop {
         let mut had_output = false;
+        // At the bound the shell must read first. Commands never wait.
+        let room = task.input.len() < INPUT_QUEUE_LIMIT;
         tokio::select! {
-            read = task.io.read(&mut buf), if output_open => match read {
+            read = task.io.read(&mut buf), if output_open && room => match read {
                 Ok(read) if read > 0 => {
                     task.output(&buf[..read]);
                     had_output = true;
@@ -520,22 +575,31 @@ pub(crate) async fn run(
                 };
             }
             _ = check.tick(), if !task.clients.is_empty() => task.check_backlogs(),
-            command = commands.recv(), if task.input.len() < INPUT_QUEUE_LIMIT => {
+            data = keys.recv(), if keys_open && room => match data {
+                Some(data) => task.input.extend_from_slice(&data),
+                None => keys_open = false,
+            },
+            command = commands.recv() => {
                 match command {
                     Some(PaneCmd::Close { done }) => {
-                        task.close_clients();
+                        task.end_clients(PaneEnd::Closed);
+                        let facts = task.facts.clone();
                         drop(task);
+                        drop(keys);
                         on_end();
                         let _ = done.send(());
                         // The shell ends on its own time after the hang
-                        // up. The task reaps it.
-                        let _ = child.wait().await;
+                        // up. A task of its own reaps it.
+                        tokio::spawn(async move {
+                            let _ = child.wait().await;
+                        });
+                        serve_after_end(&facts, PaneEnd::Closed, commands).await;
                         return;
                     }
                     Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
                     None => {
-                        task.close_clients();
+                        task.end_clients(PaneEnd::Closed);
                         drop(task);
                         on_end();
                         let _ = child.wait().await;
@@ -564,8 +628,60 @@ pub(crate) async fn run(
     }
     task.flush_pending();
     task.end_clients(end);
+    let facts = task.facts.clone();
     drop(task);
+    drop(keys);
     on_end();
+    serve_after_end(&facts, end, commands).await;
+}
+
+/// Serve the commands that come after the end of a pane.
+///
+/// An attach that waited in the channel gets `attached` and then the end
+/// of the session, and its queue closes. A close gets its answer. Every
+/// other command goes nowhere. The call ends when every sender is gone:
+/// the table left the session, and each attached client left.
+async fn serve_after_end(facts: &PaneFacts, end: PaneEnd, mut commands: mpsc::Receiver<PaneCmd>) {
+    while let Some(command) = commands.recv().await {
+        match command {
+            PaneCmd::Attach {
+                queue,
+                attached,
+                ack,
+                ..
+            } => {
+                queue.push_msg(&attached);
+                push_end(&queue, facts, end);
+                queue.close();
+                let _ = ack.send(());
+            }
+            PaneCmd::Close { done } => {
+                let _ = done.send(());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Put the end of a pane in one queue: the exit of the shell, when it
+/// exited, and `session_exit`.
+fn push_end(queue: &ClientQueue, facts: &PaneFacts, end: PaneEnd) {
+    let (code, signal, reason) = match end {
+        PaneEnd::Code(code) => (Some(code), None, super::REASON_SHELL_EXIT),
+        PaneEnd::Signal(signal) => (None, Some(signal), super::REASON_SHELL_EXIT),
+        PaneEnd::Closed => (None, None, super::REASON_STOPPED),
+    };
+    if end != PaneEnd::Closed {
+        queue.push_msg(&SessionMsg::PaneExit {
+            pane: facts.pane,
+            code,
+            signal,
+        });
+    }
+    queue.push_msg(&SessionMsg::SessionExit {
+        session: facts.session.clone(),
+        reason: reason.to_string(),
+    });
 }
 
 impl PaneTask {
@@ -629,7 +745,10 @@ impl PaneTask {
                 control,
                 size,
                 queue,
+                attached,
+                ack,
             } => {
+                queue.push_msg(&attached);
                 self.clients.push(ClientSlot {
                     id,
                     control,
@@ -641,6 +760,7 @@ impl PaneTask {
                 self.next_order += 1;
                 self.apply_size(Some(id));
                 self.send_snapshot(&queue);
+                let _ = ack.send(());
             }
             PaneCmd::Leave { id, reason } => {
                 if let Some(index) = self.clients.iter().position(|client| client.id == id) {
@@ -654,13 +774,6 @@ impl PaneTask {
                     self.apply_size(None);
                 }
             }
-            PaneCmd::Input { id, data } => match self.client(id) {
-                Some(client) if client.control => {
-                    client.queue.push_msg(&error(ERR_CONTROL_CLIENT, None));
-                }
-                Some(_) => self.input.extend_from_slice(&data),
-                None => {}
-            },
             PaneCmd::Resize { id, cols, rows } => {
                 let Some(index) = self.clients.iter().position(|client| client.id == id) else {
                     return;
@@ -773,45 +886,13 @@ impl PaneTask {
         }
     }
 
-    /// Tell every client that the holder closed the pty, and close the
-    /// queues.
-    fn close_clients(&mut self) {
-        let exit = SessionMsg::SessionExit {
-            session: self.facts.session.clone(),
-            reason: super::REASON_STOPPED.to_string(),
-        };
-        for client in self.clients.drain(..) {
-            client.queue.push_msg(&exit);
-            client.queue.close();
-        }
-    }
-
-    /// Tell every client how the shell ended, and close the queues.
+    /// Tell every client how the pane ended, and close the queues.
+    ///
+    /// A shell that ended gives its exit and `session_exit`. A pty that the
+    /// holder closed gives `session_exit` alone.
     fn end_clients(&mut self, end: PaneEnd) {
-        let (code, signal) = match end {
-            PaneEnd::Code(code) => (Some(code), None),
-            PaneEnd::Signal(signal) => (None, Some(signal)),
-            PaneEnd::Closed => (None, None),
-        };
-        let pane_exit = SessionMsg::PaneExit {
-            pane: self.facts.pane,
-            code,
-            signal,
-        };
-        let reason = if end == PaneEnd::Closed {
-            super::REASON_STOPPED
-        } else {
-            super::REASON_SHELL_EXIT
-        };
-        let exit = SessionMsg::SessionExit {
-            session: self.facts.session.clone(),
-            reason: reason.to_string(),
-        };
         for client in self.clients.drain(..) {
-            if end != PaneEnd::Closed {
-                client.queue.push_msg(&pane_exit);
-            }
-            client.queue.push_msg(&exit);
+            push_end(&client.queue, &self.facts, end);
             client.queue.close();
         }
     }
@@ -1062,5 +1143,99 @@ mod tests {
             .await
             .expect("the shell must end after the hang up")
             .expect("the wait must pass");
+    }
+
+    /// The attach command of one interactive client of 80 by 24.
+    fn late_attach(queue: Arc<ClientQueue>) -> PaneCmd {
+        PaneCmd::Attach {
+            id: 1,
+            control: false,
+            size: Some((80, 24)),
+            queue,
+            attached: Box::new(SessionMsg::Attached {
+                session: "late".to_string(),
+                name: "late".to_string(),
+                pane: 1,
+                client: 1,
+            }),
+            ack: oneshot::channel().0,
+        }
+    }
+
+    /// A client whose attach waits when the shell ends gets the end of the
+    /// session.
+    ///
+    /// The shell exits before the task of the pane starts, and an attach
+    /// waits in the command channel. The task then sees both at once. In
+    /// every run the client gets `session_exit`, and its queue closes.
+    ///
+    /// Falsification: let the task end without the attach commands that
+    /// wait. A run where the end comes first then leaves the queue open,
+    /// and its wait goes RED.
+    #[tokio::test]
+    async fn late_attach_gets_the_end() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let pane = Pane::start(Path::new("/usr/bin/true"), dir.path(), 80, 24)
+                .expect("the pane must start");
+            // The shell ends at once. The task sees its end at the start.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (handle, inbox) = channels();
+            let queue = ClientQueue::new();
+            handle
+                .commands
+                .send(late_attach(Arc::clone(&queue)))
+                .await
+                .expect("the attach must wait in the channel");
+            let facts = PaneFacts {
+                session: "late".to_string(),
+                pane: 1,
+                scrollback_lines: 100,
+            };
+            let task = tokio::spawn(run(pane, facts, inbox, || {}));
+            let mut kinds = Vec::new();
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(body) = queue.next().await {
+                    if let Ok(message) = session_msg::decode(&body) {
+                        kinds.push(message.kind());
+                    }
+                }
+            })
+            .await;
+            assert!(
+                closed.is_ok(),
+                "round {round}: the queue must close: {kinds:?}"
+            );
+            assert!(
+                kinds.contains(&"session_exit"),
+                "round {round}: the end of the session: {kinds:?}"
+            );
+            drop(handle);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task must end")
+                .expect("the task must not panic");
+        }
+    }
+
+    /// A failed registration of the pty starts no shell.
+    ///
+    /// The test hook fails the registration of the master end with the
+    /// reactor. The start then gives `pty_unavailable`, and the count of
+    /// started shells of this thread stays the same.
+    ///
+    /// Falsification: register the master end after the start of the
+    /// shell. The count then grows by one, and its assertion goes RED.
+    #[tokio::test]
+    async fn failed_registration_starts_no_shell() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let before = pty::tests::spawn_count();
+        pty::tests::inject_fault(pty::tests::Step::Register, libc::ENOSPC);
+        let started = Pane::start(Path::new("/bin/sh"), dir.path(), 80, 24);
+        assert!(
+            matches!(started, Err(StartError::PtyUnavailable(_))),
+            "the start must fail: {started:?}"
+        );
+        assert_eq!(pty::tests::spawn_count(), before, "no shell started");
     }
 }

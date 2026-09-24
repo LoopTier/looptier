@@ -195,7 +195,10 @@ pub(crate) fn spawn_shell(
     }
     // The command owns the three slave handles, and it drops them after
     // the start. The holder then keeps no slave end.
-    command.spawn().map_err(spawn_error)
+    let child = command.spawn().map_err(spawn_error)?;
+    #[cfg(test)]
+    tests::count_spawn();
+    Ok(child)
 }
 
 /// Set one flag of a descriptor.
@@ -245,11 +248,25 @@ pub(crate) mod tests {
         OpenPty,
         /// The start of the shell.
         Spawn,
+        /// The registration of the master end with the reactor.
+        Register,
     }
 
     thread_local! {
         /// The next fault of this thread: the step and its error number.
         static FAULT: Cell<Option<(Step, i32)>> = const { Cell::new(None) };
+        /// The number of shells that this thread started.
+        static SPAWNS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Count one shell that this thread started.
+    pub(crate) fn count_spawn() {
+        SPAWNS.with(|spawns| spawns.set(spawns.get() + 1));
+    }
+
+    /// The number of shells that this thread started.
+    pub(crate) fn spawn_count() -> usize {
+        SPAWNS.with(Cell::get)
     }
 
     /// Fail the next run of one step on this thread.
@@ -258,7 +275,7 @@ pub(crate) mod tests {
     }
 
     /// Take the fault of one step, when a test set it.
-    pub(super) fn take_fault(step: Step) -> Option<i32> {
+    pub(crate) fn take_fault(step: Step) -> Option<i32> {
         FAULT.with(|fault| match fault.get() {
             Some((wanted, errno)) if wanted == step => {
                 fault.set(None);
