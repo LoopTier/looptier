@@ -14,6 +14,7 @@
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
+use lptr::output::print_line;
 use lptr::text::{COLUMN_GAP, pad_to, visible_one_line, width_of};
 use lptr_ipc::*;
 use std::io::Write;
@@ -49,9 +50,10 @@ pub fn parse_detach_keys(text: &str) -> Result<String, String> {
 
 /// Print the name of a new terminal session.
 ///
-/// The name comes from the Target, so it stands in its visible form.
+/// The name comes from the Target, so it stands in its visible form. A
+/// failed write of the line is ignored.
 pub fn print_started(result: &TerminalNewResult) {
-    println!("{}", visible_one_line(&result.name));
+    print_line(visible_one_line(&result.name));
 }
 
 /// Print the terminal sessions of a Point as a table.

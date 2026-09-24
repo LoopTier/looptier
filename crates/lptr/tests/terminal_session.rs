@@ -785,6 +785,86 @@ async fn end_of_input_detaches() {
     assert_eq!(list["sessions"][0]["name"], name, "the session runs on");
 }
 
+/// A hangup of the one terminal of a client that gets no SIGHUP detaches
+/// the client without a panic.
+///
+/// The standard input, output, and error of the client share one pty. The
+/// pty is not the controlling terminal of the client. This is the case of
+/// a client that is not the session leader, under a shell that forwards no
+/// SIGHUP. The test closes the master end, and the kernel hangs the pty
+/// up. No SIGHUP comes. The read of the keys ends, and the client takes
+/// the detach path. Its return line then goes to a terminal that refuses
+/// every write. The client ignores the failed write. It ends within one
+/// second with the exit code 0 of the detach path. A panic gives the code
+/// 101. No output of the client holds panic text. The panic message of a
+/// failed write would go to the dead pty. The exit code is thus the
+/// visible sign of a panic. Within one second of the exit, the holder
+/// counts no attached client, and the session runs on.
+///
+/// Falsification: print the return line of the detach with `eprintln!`.
+/// The failed write then panics, and the exit code assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hangup_without_sighup_detaches() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let name = "nosighup";
+    let started = new_detached(&fixture, &["--name", name, "--shell", "/bin/sh"]).await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let prefix = fixture.target_prefix();
+    let mut shell = PtyClient::spawn_without_control(
+        fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, name],
+        &[],
+        80,
+        24,
+    );
+    wait_ready(&mut shell, "joined");
+    assert_eq!(holder_attached(&fixture, name).await, Some(1));
+
+    let hung_up = Instant::now();
+    shell.hang_up();
+    let status = shell
+        .wait_exit(Duration::from_secs(5))
+        .expect("the client must end at the hangup");
+    let took = hung_up.elapsed();
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        None,
+        "no signal ends the client"
+    );
+    assert_ne!(status.code(), Some(101), "the client must not panic");
+    assert_eq!(status.code(), Some(0), "the hangup is a detach");
+    assert!(
+        took < Duration::from_secs(1),
+        "the client left after {took:?}"
+    );
+    let output = shell.raw_text();
+    assert!(
+        !output.contains("panicked") && !output.contains("RUST_BACKTRACE"),
+        "no panic text: {output}"
+    );
+
+    let left = Instant::now();
+    let deadline = left + Duration::from_secs(5);
+    while holder_attached(&fixture, name).await != Some(0) && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let took = left.elapsed();
+    assert_eq!(
+        holder_attached(&fixture, name).await,
+        Some(0),
+        "the client must leave the Target"
+    );
+    assert!(
+        took < Duration::from_secs(1),
+        "the client left the Target after {took:?}"
+    );
+    let list = list_json(&fixture).await;
+    assert_eq!(list["sessions"][0]["name"], name, "the session runs on");
+}
+
 /// The paste of [`leaving_behind_a_paste_frees_the_target`]: more than the
 /// whole way of the keys to a pane holds.
 const PASTE_BYTES: usize = 4 * 1024 * 1024;

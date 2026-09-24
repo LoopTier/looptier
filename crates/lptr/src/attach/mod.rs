@@ -11,6 +11,10 @@
 //! on an error. It restores the local terminal on every path. A detach
 //! and the end of the session give the exit code 0. A lost Session and a
 //! lost holder give 1, and a stopped Service gives 3.
+//!
+//! Each line of the client goes through [`crate::output`]. A terminal
+//! that hung up refuses the line, and the client ignores the failed
+//! write. The exit code thus stays the code of the path.
 
 pub mod keys;
 pub mod mouse;
@@ -33,6 +37,7 @@ use tokio::time::Instant;
 
 use crate::client::{self, ClientError};
 use crate::i18n::Catalog;
+use crate::output::eprint_line;
 use crate::text::visible_one_line;
 use keys::{DETACH_KEYS_VAR, DetachKeys, KeyInput, KeyRouter, Matcher, Routed};
 use raw::RawMode;
@@ -111,11 +116,11 @@ pub async fn run(
     detach_keys: Option<String>,
 ) -> i32 {
     if !raw::is_terminal(0) || !raw::is_terminal(1) {
-        eprintln!(
+        eprint_line(format_args!(
             "{}: {}",
             cat.error_prefix(),
             cat.get("error-not-a-terminal")
-        );
+        ));
         return EXIT_CODE_ERROR;
     }
     let (keys_text, keys) = match pick_keys(cat, data_dir, detach_keys) {
@@ -192,7 +197,7 @@ pub async fn run(
             cat.get2("msg-attach-hint", "name", &shown_name, "keys", &keys_text)
         }
     };
-    eprintln!("{hint}");
+    eprint_line(&hint);
     // The handlers exist before raw mode. A signal then always ends the
     // loop, and the guard restores the terminal.
     let mut signals = match Signals::new() {
@@ -224,7 +229,7 @@ pub async fn run(
     drop(raw_mode);
     match outcome {
         Outcome::Detached => {
-            eprintln!("{}", cat.get1("msg-detached", "name", &shown_name));
+            eprint_line(cat.get1("msg-detached", "name", &shown_name));
             0
         }
         Outcome::ShellEnded { code, signal } => {
@@ -238,11 +243,11 @@ pub async fn run(
                     i64::from(code.unwrap_or(0)),
                 ),
             };
-            eprintln!("{line}");
+            eprint_line(line);
             0
         }
         Outcome::Stopped => {
-            eprintln!("{}", cat.get1("msg-session-stopped", "name", &shown_name));
+            eprint_line(cat.get1("msg-session-stopped", "name", &shown_name));
             0
         }
         Outcome::Failed(error) => report(cat, &error),
@@ -265,7 +270,7 @@ fn pick_keys(
         match TerminalConfig::load(data_dir) {
             Ok(config) => config.detach_keys,
             Err(lptr_cap_terminal::config::ConfigError::Invalid { path, key }) => {
-                eprintln!(
+                eprint_line(format_args!(
                     "{}: {}",
                     cat.error_prefix(),
                     cat.get2(
@@ -275,11 +280,11 @@ fn pick_keys(
                         "key",
                         key
                     )
-                );
+                ));
                 return Err(EXIT_CODE_ERROR);
             }
             Err(error) => {
-                eprintln!("{}: {error}", cat.error_prefix());
+                eprint_line(format_args!("{}: {error}", cat.error_prefix()));
                 return Err(EXIT_CODE_ERROR);
             }
         }
@@ -304,7 +309,7 @@ fn pick_keys(
             } else {
                 cat.get1("error-detach-keys-invalid", "keys", &visible_one_line(text))
             };
-            eprintln!("{}: {line}", cat.error_prefix());
+            eprint_line(format_args!("{}: {line}", cat.error_prefix()));
             Err(EXIT_CODE_ERROR)
         }
     }
@@ -639,7 +644,11 @@ fn stream_error(error: ClientError) -> ClientError {
 /// A Service that stops under the attach gives the stopped code. Every
 /// other failure gives the error code.
 fn report(cat: &Catalog, error: &ClientError) -> i32 {
-    eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(error));
+    eprint_line(format_args!(
+        "{}: {}",
+        cat.error_prefix(),
+        cat.render_client_error(error)
+    ));
     match error {
         ClientError::ServiceStopped => EXIT_CODE_STOPPED,
         _ => EXIT_CODE_ERROR,
