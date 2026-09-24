@@ -91,17 +91,18 @@ fn height_and_width_rules() {
 }
 
 #[test]
-fn a_resize_keeps_the_scrollback_under_the_budget() {
+fn a_resize_keeps_the_scrollback() {
     let mut grid = PaneGrid::new(80, 24, 10_000);
     for n in 0..3_000 {
         grid.feed(format!("\x1b[38;2;1;2;3mline {n}\r\n").as_bytes());
     }
-    assert!(grid.history_len() > 2_900);
-    // A large pane needs a large reserve for its rows, so the scrollback
-    // gives up its oldest lines.
+    let before = grid.history_len();
+    assert_eq!(before, 3_000 - 23);
+    // The budget bounds the scrollback alone, so a large pane keeps it.
+    // The taller screen takes back 176 rows.
     grid.resize(500, 200);
-    assert!(grid.memory_bytes() < lptr_grid::MEMORY_BUDGET_BYTES);
-    assert!(grid.history_len() > 0);
+    assert_eq!(grid.history_len(), before - 176);
+    assert!(grid.history_bytes() < lptr_grid::MEMORY_BUDGET_BYTES);
 }
 
 #[test]

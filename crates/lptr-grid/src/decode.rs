@@ -26,6 +26,10 @@ use crate::screen::{Charset, Screen};
 /// OSC string keeps its first bytes; the parser drops the rest.
 pub(crate) const OSC_MAX: usize = 4096;
 
+/// The most parameters of an OSC string that the parser records: the
+/// `MAX_OSC_PARAMS` of `vte` 0.15.0. A `;` past them has no effect.
+const OSC_PARAMS: usize = 16;
+
 /// The most header bytes of an escape sequence. A longer sequence has no
 /// effect, as tmux drops a sequence with more than 63 parameter bytes.
 const SEQ_MAX: usize = 64;
@@ -64,6 +68,8 @@ pub(crate) struct Decoder {
     pending: Vec<u8>,
     /// The OSC body bytes in `pending` that count against `OSC_MAX`.
     osc_len: usize,
+    /// The `;` bytes in `pending` that count against `OSC_PARAMS`.
+    osc_params: usize,
     /// The open sequence is a DCS string in its body.
     dcs_body: bool,
     /// A copy of the bytes that the parser holds. They start a UTF-8
@@ -79,6 +85,7 @@ impl Decoder {
             flags: Flags::default(),
             pending: Vec::new(),
             osc_len: 0,
+            osc_params: 0,
             dcs_body: false,
             partial: Vec::new(),
         }
@@ -116,6 +123,11 @@ impl Decoder {
         }
     }
 
+    /// The bytes that the buffers of the decoder hold.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.pending.capacity() + self.partial.capacity()
+    }
+
     /// The bytes that bring a new parser into the state of this one.
     pub(crate) fn tail(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -146,6 +158,7 @@ impl Decoder {
         self.pending.clear();
         self.pending.push(ESC);
         self.osc_len = 0;
+        self.osc_params = 0;
         self.dcs_body = false;
         self.flags.swallow = false;
         self.flags.discard = false;
@@ -184,13 +197,20 @@ impl Decoder {
                     self.pending.push(byte);
                 }
             }
+            // The record takes the bytes that the parser keeps. The body
+            // bytes stop at `OSC_MAX`. The `;` bytes stop at `OSC_PARAMS`.
+            // Thus the record of an open OSC string has a bound.
             Some(b']') => {
                 let ignored = matches!(byte, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f);
-                if !ignored && self.osc_len < OSC_MAX {
+                if ignored || self.osc_len >= OSC_MAX {
+                    return;
+                }
+                if byte != b';' {
                     self.pending.push(byte);
-                    if byte != b';' {
-                        self.osc_len += 1;
-                    }
+                    self.osc_len += 1;
+                } else if self.osc_params < OSC_PARAMS {
+                    self.pending.push(byte);
+                    self.osc_params += 1;
                 }
             }
             // The parser ignores the body of SOS, PM, and APC.

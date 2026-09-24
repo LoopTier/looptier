@@ -6,9 +6,9 @@
 //! differences that the method comments name.
 
 use crate::cell::{Cell, Color, Glyph, Style};
-use crate::grid::{History, Line, line_bound};
+use crate::grid::{History, LINE_BYTES, Line};
+use crate::mode;
 use crate::width::{self, VS16, ZWJ};
-use crate::{MEMORY_BUDGET_BYTES, mode};
 
 // The mode bits of the screen. The public bits of `crate::mode` share
 // their values, so a snapshot copies them with one mask.
@@ -338,12 +338,12 @@ impl Screen {
     pub(crate) fn new(cols: usize, rows: usize, history_limit: usize) -> Screen {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let mut screen = Screen {
+        Screen {
             cols,
             rows,
             lines: (0..rows).map(|_| Line::new()).collect(),
             saved_primary: None,
-            history: History::new(history_limit, 0),
+            history: History::new(history_limit),
             cx: 0,
             cy: 0,
             pen: Pen::default(),
@@ -358,41 +358,24 @@ impl Screen {
             titles: Vec::new(),
             path: String::new(),
             last: None,
+        }
+    }
+
+    /// The bytes that the buffers of the screen hold. These buffers are the
+    /// rows of both screens, the history, the tab stops, and the titles.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let rows = |lines: &Vec<Line>| {
+            lines.capacity() * LINE_BYTES + lines.iter().map(Line::heap_bytes).sum::<usize>()
         };
-        screen.update_budget();
-        screen
-    }
-
-    /// Sets the byte budget of the history.
-    ///
-    /// The visible rows of both screens get a fixed reserve at the most
-    /// bytes that they can take. The history gets the rest of the pane
-    /// budget. The pane then stays under the budget when the reserve alone
-    /// fits in it.
-    fn update_budget(&mut self) {
-        let widest = self
-            .lines
-            .iter()
-            .chain(self.saved_primary.iter().flatten())
-            .map(Line::len)
-            .max()
-            .unwrap_or(0)
-            .max(self.cols);
-        let reserve = 2 * self.rows * line_bound(widest);
-        self.history
-            .set_budget(MEMORY_BUDGET_BYTES.saturating_sub(reserve));
-    }
-
-    /// The bytes of the pane in the cell encoding: the rows of both
-    /// screens and the history.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        let rows: usize = self
-            .lines
-            .iter()
-            .chain(self.saved_primary.iter().flatten())
-            .map(Line::encoded_bytes)
-            .sum();
-        rows + self.history.bytes()
+        let titles = self.titles.capacity() * std::mem::size_of::<String>()
+            + self.titles.iter().map(String::capacity).sum::<usize>();
+        rows(&self.lines)
+            + self.saved_primary.as_ref().map_or(0, rows)
+            + self.history.heap_bytes()
+            + self.tabs.capacity()
+            + self.title.capacity()
+            + self.path.capacity()
+            + titles
     }
 
     /// Tells if the alternate screen is on.
@@ -1370,7 +1353,6 @@ impl Screen {
             *x = (*x).min(self.cols - 1);
             *y = (*y).min(self.rows - 1);
         }
-        self.update_budget();
     }
 }
 

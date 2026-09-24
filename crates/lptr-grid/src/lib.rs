@@ -143,12 +143,12 @@ pub const DEFAULT_SCROLLBACK_LINES: usize = 5000;
 /// The most scrollback lines of a pane. A larger value counts as this one.
 pub const MAX_SCROLLBACK_LINES: usize = 10_000;
 
-/// The memory budget of one pane. It counts the rows of both screens and
-/// the scrollback in bytes of the cell encoding.
+/// The byte budget of the scrollback of one pane, counted in bytes of the
+/// cell encoding.
 ///
-/// The visible rows get a fixed reserve at the most bytes that they can
-/// take. The scrollback gets the rest. The pane stays under the budget when
-/// the reserve alone is under it, which holds for every usual pane size.
+/// At the budget, the scrollback drops its oldest ten percent. The visible
+/// screens do not count against the budget; the holder bounds them by the
+/// size of the pane.
 pub const MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bytes that a grid answers to the queries of a program.
@@ -289,10 +289,15 @@ impl PaneGrid {
             .collect()
     }
 
-    /// The memory of the pane in bytes of the cell encoding: the rows of
-    /// both screens and the scrollback.
+    /// The memory that the pane holds, in bytes.
+    ///
+    /// The count covers the fixed parts of the grid and the capacities of
+    /// its buffers. These buffers are the rows of both screens, the
+    /// scrollback, the tab stops, the titles, and the decoder buffers. The
+    /// overhead of the allocator is not in it. The scrollback part stays
+    /// under [`MEMORY_BUDGET_BYTES`]; the visible rows can use more.
     pub fn memory_bytes(&self) -> usize {
-        self.screen.memory_bytes()
+        std::mem::size_of::<PaneGrid>() + self.screen.heap_bytes() + self.decoder.heap_bytes()
     }
 }
 
