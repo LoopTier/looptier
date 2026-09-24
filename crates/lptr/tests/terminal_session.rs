@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use std::time::{Duration, Instant};
 
-use common::holders::{HolderGuard, holder_pids};
+use common::holders::{HolderGuard, children_of, holder_pids};
 use common::pty::{PTY_BOUND, PtyClient};
 use common::services::{Fixture, Output};
 use lptr::client::{open_connection, read_server_msg, send_request};
@@ -50,7 +50,8 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 /// 65 characters are usage errors, exit code 2. A missing directory, an
 /// unreadable directory, and a missing shell give `cwd_missing`,
 /// `cwd_unreadable`, and `shell_invalid`, exit code 1. No refusal leaves
-/// a session or a registry entry.
+/// a session, a registry entry, or a process: the only child of the
+/// holder stays the shell of `build`.
 ///
 /// Falsification: let `SessionTable::pick_name` accept a name in use. The
 /// second start then passes, and its exit code assertion goes RED.
@@ -83,7 +84,18 @@ async fn new_options() {
         fixture.controllers[0].short_id(),
         "the Target names the real Controller"
     );
-    assert!(sessions[0]["shell_pid"].as_u64().unwrap_or(0) > 0);
+    let build_shell = sessions[0]["shell_pid"]
+        .as_i64()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .unwrap_or(0);
+    assert!(build_shell > 0);
+    let holder = holder_pids(fixture.target.dir());
+    assert_eq!(holder.len(), 1, "one holder runs");
+    assert_eq!(
+        children_of(holder[0]),
+        vec![build_shell],
+        "the holder has one child: the shell of the session"
+    );
 
     let again = new_detached(&fixture, &["--name", "build"]).await;
     assert_eq!(again.code, 1, "a name in use fails: {}", again.stderr);
@@ -135,6 +147,11 @@ async fn new_options() {
         fixture.target.daemon().processes().len(),
         0,
         "no refusal leaves a registry entry"
+    );
+    assert_eq!(
+        children_of(holder[0]),
+        vec![build_shell],
+        "no refusal leaves a process"
     );
 }
 
@@ -735,6 +752,17 @@ async fn shell_exit_ends_session() {
     let cat = english();
     let mut first = new_shell(&fixture, "ending", &[]);
     let mut second = attach(&fixture, "ending", &[], &[]);
+    let before = list_json(&fixture).await;
+    let sessions = before["sessions"]
+        .as_array()
+        .expect("the list holds sessions");
+    assert_eq!(sessions.len(), 1, "the session is in the list first");
+    assert_eq!(sessions[0]["name"], "ending");
+    let shell = sessions[0]["shell_pid"]
+        .as_i64()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .expect("the list names the shell");
+    assert!(common::holders::alive(shell), "the shell runs first");
     first.type_bytes(b"exit 4\r");
     let line = cat.getn1("msg-session-ended-code", "code", 4);
     for client in [&mut first, &mut second] {
@@ -747,6 +775,10 @@ async fn shell_exit_ends_session() {
         .expect("the list holds sessions")
         .len();
     assert_eq!(names, 0, "the session left the list");
+    assert!(
+        common::holders::wait_until(PTY_BOUND, || !common::holders::alive(shell)),
+        "the shell process is gone"
+    );
     let processes = fixture.controller_run(0, &["process", "list"]).await;
     assert_eq!(processes.code, 0);
     let target_processes = fixture.target_run(&["process", "list", "--json"]).await;

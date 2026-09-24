@@ -62,6 +62,24 @@ pub fn holder_pids(data_dir: &Path) -> Vec<i32> {
 }
 
 #[allow(dead_code)]
+/// Return the process IDs of the children of one process.
+pub fn children_of(pid: i32) -> Vec<i32> {
+    let output = Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .output()
+        .expect("ps must run");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let child: i32 = fields.next()?.parse().ok()?;
+            let parent: i32 = fields.next()?.parse().ok()?;
+            (parent == pid).then_some(child)
+        })
+        .collect()
+}
+
+#[allow(dead_code)]
 /// Return the parent process ID of one process, when it runs.
 pub fn parent_of(pid: i32) -> Option<i32> {
     let output = Command::new("ps")

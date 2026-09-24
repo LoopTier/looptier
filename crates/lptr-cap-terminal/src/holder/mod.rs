@@ -96,6 +96,13 @@ pub const REASON_DETACH: &str = "detach";
 #[cfg(feature = "test-util")]
 pub const PADDING_SESSIONS_VAR: &str = "LPTR_TEST_HOLDER_PADDING_SESSIONS";
 
+/// The variable that sets the protocol range of the holder, as `min-max`.
+///
+/// A test build reads it. A test then runs a holder of another protocol
+/// range against the Service. A release build never reads it.
+#[cfg(feature = "test-util")]
+pub const PROTOCOL_RANGE_VAR: &str = "LPTR_TEST_HOLDER_PROTOCOL_RANGE";
+
 /// The state of one session holder.
 #[derive(Debug)]
 pub struct Holder {
@@ -310,6 +317,20 @@ fn remove_session(holder: &Weak<Holder>, id: &str) {
     }
 }
 
+/// The protocol range that this holder offers in the `hello` exchange.
+///
+/// A test build takes the range of the test variable when it holds one.
+fn holder_protocol() -> VersionRange {
+    #[cfg(feature = "test-util")]
+    if let Some((min, max)) = std::env::var(PROTOCOL_RANGE_VAR).ok().and_then(|value| {
+        let (min, max) = value.split_once('-')?;
+        Some((min.parse().ok()?, max.parse().ok()?))
+    }) {
+        return VersionRange { min, max };
+    }
+    socket::HOLDER_PROTOCOL
+}
+
 /// Add the synthetic sessions of the test variable to a list.
 #[cfg(feature = "test-util")]
 fn add_padding(list: &mut Vec<SessionSummary>) {
@@ -457,7 +478,7 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         return;
     }
     let mut stream = stream;
-    if socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
+    if socket::exchange_hello(&mut stream, holder_protocol())
         .await
         .is_err()
     {

@@ -226,6 +226,69 @@ impl Write for LogSink {
     }
 }
 
+/// A holder of another protocol range makes the list ask for a restart.
+///
+/// A test build of the holder offers the range 2 to 2 and runs for the
+/// data directory of the Target. The Service offers 1 to 1, so the
+/// ranges do not meet. `terminal list` prints the `needs_restart` line
+/// and exits with code 0. `terminal new -d` prints the `holder_version`
+/// line and exits with code 1. The holder runs on, and the Service starts
+/// no second one.
+///
+/// Falsification: in `answer_without_holder` of `process/terminal.rs`,
+/// map a version refusal to the absent holder. The list then prints the
+/// line of no session, and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn range_mismatch_needs_restart() {
+    let fixture = Fixture::start(1).await;
+    let data_dir = fixture.target.dir().to_path_buf();
+    let _guard = HolderGuard {
+        data_dir: data_dir.clone(),
+    };
+    let mut holder = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("holder")
+        .env(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR, "2-2")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("the holder must start");
+    let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+    assert!(
+        wait_until(WAIT_BOUND, || socket.exists()),
+        "the holder must bind its socket"
+    );
+    let prefix = fixture.target_prefix();
+    let list = fixture
+        .controller_run(0, &["terminal", "list", &prefix])
+        .await;
+    assert_eq!(list.code, 0, "the list passes: {}", list.stderr);
+    assert_eq!(
+        list.stdout_text().trim(),
+        english().get("msg-terminal-holder-needs-restart"),
+        "the list asks for a restart"
+    );
+    let started = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d"])
+        .await;
+    assert_eq!(started.code, 1, "a start fails with code 1");
+    assert!(
+        squash(&started.stderr).contains(&squash(&english().get("error-holder-version"))),
+        "the start prints the holder_version line: {}",
+        started.stderr
+    );
+    let pid = i32::try_from(holder.id()).expect("the process ID must fit");
+    assert_eq!(
+        holder_pids(&data_dir),
+        vec![pid],
+        "the holder runs on, and no second one starts"
+    );
+    let _ = holder.kill();
+    let _ = holder.wait();
+}
+
 /// A holder that cannot start gives `holder_unavailable`.
 ///
 /// The Target starts `/usr/bin/false` in place of the holder binary. That
