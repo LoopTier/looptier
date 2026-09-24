@@ -13,7 +13,12 @@
 //! - `session_new` starts a shell in a new pty, and with `attach` the
 //!   attach flow follows;
 //! - `session_attach` joins a running terminal session;
-//! - `session_list` answers the list of the terminal sessions.
+//! - `session_list` answers the list of the terminal sessions;
+//! - `session_show` answers one terminal session with its clients;
+//! - `session_stop` closes the pty of one terminal session and reports
+//!   how its shell ended;
+//! - `watch` gives the list and then every start and end of a session,
+//!   for the registry mirror of the Service.
 //!
 //! A request that this holder does not serve closes the connection. The
 //! attach flow carries keys, sizes, the screen output, the snapshots, and
@@ -42,9 +47,9 @@ use tokio::task::JoinSet;
 
 use crate::config::TerminalConfig;
 use crate::session_msg::{
-    ControllerInfo, ERR_CONTROL_CLIENT, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED,
-    ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError, SessionSummary,
-    check_pane_size, split_sessions,
+    ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT, ERR_HOLDER_VERSION,
+    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError,
+    SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{LoginShell, SpawnError, check_cwd, login_shell, service_uid};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
@@ -75,6 +80,13 @@ const SHUTDOWN_BOUND: Duration = Duration::from_secs(1);
 
 /// The bound for the close of every pty at the end of the holder.
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
+
+/// The wait of a stop for the end of the shell, after the pty closed.
+///
+/// A shell that ends within this time gives its code or its signal. A
+/// shell that runs on, because it ignores SIGHUP, gives its process ID.
+/// The holder sends no signal in that time.
+pub const STOP_WAIT: Duration = Duration::from_secs(5);
 
 /// The state word of a running terminal session.
 pub const STATE_RUNNING: &str = "running";
@@ -179,6 +191,8 @@ struct Registration {
     pane_id: u32,
     /// The channels of the pane task.
     pane: PaneHandle,
+    /// The client ID. The holder never gives it twice while it runs.
+    client: u32,
 }
 
 impl Drop for Registration {
@@ -186,7 +200,7 @@ impl Drop for Registration {
         if let Some(entry) = self.holder.table().get_mut(&self.session)
             && entry.pane_id == self.pane_id
         {
-            entry.summary.attached = entry.summary.attached.saturating_sub(1);
+            entry.leave(self.client);
         }
     }
 }
@@ -283,33 +297,47 @@ impl Holder {
         let pane =
             Pane::start(&shell, &cwd, request.cols, request.rows).map_err(|error| error.code())?;
         let pane_id = table.next_pane_id();
+        let created = now_millis();
         let summary = SessionSummary {
             id: id.clone(),
             name: name.clone(),
             shell: shell.display().to_string(),
             start_dir: cwd.display().to_string(),
-            created: now_millis(),
-            creator: request.creator,
+            created,
+            creator: request.creator.clone(),
             shell_pid: pane.shell_pid(),
-            attached: u32::from(attach),
+            attached: 0,
             state: STATE_RUNNING.to_string(),
         };
         let (handle, inbox) = pane::channels();
-        let creator = attach.then(|| handle.clone());
-        table.insert(SessionEntry {
+        let mut entry = SessionEntry {
             summary,
             pane_id,
             pane: handle,
+            clients: Vec::new(),
+        };
+        // The creator attaches as an interactive client.
+        let creator = attach.then(|| {
+            let client = self.next_client();
+            entry.join(ClientInfo {
+                client,
+                controller: request.creator,
+                attached: created,
+                kind: ClientKind::Interactive,
+            });
+            (client, entry.pane.clone())
         });
+        table.insert(entry);
         drop(table);
-        // The count of the creator went into the entry above. The guard
-        // takes it down again, so it comes after the lock.
-        let registration = creator.map(|pane| Registration {
+        // The creator counts in the entry above. The guard takes it out
+        // again, so it comes after the lock.
+        let registration = creator.map(|(client, pane)| Registration {
             holder: Arc::clone(self),
             session: id.clone(),
             name: name.clone(),
             pane_id,
             pane,
+            client,
         });
         let holder = Arc::downgrade(self);
         let leaving = id.clone();
@@ -332,19 +360,31 @@ impl Holder {
     /// Register one client of the session that a selector names.
     ///
     /// The selector is an ID or a name. One lock of the table finds the
-    /// session and counts the client. A shell that ends in between thus
-    /// cannot take the session away. The answer is nothing when no
-    /// session matches.
-    fn register(self: &Arc<Self>, selector: &str) -> Option<Registration> {
+    /// session and counts the client with its Controller and its kind. A
+    /// shell that ends in between thus cannot take the session away. The
+    /// answer is nothing when no session matches.
+    fn register(
+        self: &Arc<Self>,
+        selector: &str,
+        controller: ControllerInfo,
+        kind: ClientKind,
+    ) -> Option<Registration> {
         let mut table = self.table();
         let entry = table.find_mut(selector)?;
-        entry.summary.attached = entry.summary.attached.saturating_add(1);
+        let client = self.next_client();
+        entry.join(ClientInfo {
+            client,
+            controller,
+            attached: now_millis(),
+            kind,
+        });
         let registration = Registration {
             holder: Arc::clone(self),
             session: entry.summary.id.clone(),
             name: entry.summary.name.clone(),
             pane_id: entry.pane_id,
             pane: entry.pane.clone(),
+            client,
         };
         // The lock ends before the guard can drop.
         drop(table);
@@ -360,6 +400,56 @@ impl Holder {
         list
     }
 
+    /// The session that a selector names, with its attached clients.
+    ///
+    /// The selector is an ID or a name. One lock of the table reads both,
+    /// so the clients match the `attached` count of the summary.
+    pub(crate) fn show(&self, selector: &str) -> Option<(SessionSummary, Vec<ClientInfo>)> {
+        let mut table = self.table();
+        let entry = table.find_mut(selector)?;
+        Some((entry.summary.clone(), entry.clients.clone()))
+    }
+
+    /// Stop the session that a selector names, as tmux does.
+    ///
+    /// The pane closes the master end of its pty and nothing more. The
+    /// kernel then sends SIGHUP to the shell. The holder sends no signal.
+    /// The session leaves the table before the answer. The call then
+    /// waits up to [`STOP_WAIT`] for the shell. A shell that ended gives
+    /// its code or its signal, and a shell that runs on gives its process
+    /// ID. A session whose shell had ended before the stop gives the end
+    /// of that shell.
+    ///
+    /// The answer is the session ID and the shell end, or the error code
+    /// `session_not_found`.
+    pub(crate) async fn stop_session(
+        &self,
+        selector: &str,
+    ) -> Result<(String, ShellEnd), &'static str> {
+        let (id, shell_pid, commands) = {
+            let mut table = self.table();
+            let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
+            (
+                entry.summary.id.clone(),
+                entry.summary.shell_pid,
+                entry.pane.commands.clone(),
+            )
+        };
+        let (done, closed) = oneshot::channel();
+        // A pane task that is gone took its session away with it.
+        if commands.send(PaneCmd::Close { done }).await.is_err() {
+            return Err(ERR_SESSION_NOT_FOUND);
+        }
+        let Ok(mut shell) = closed.await else {
+            return Err(ERR_SESSION_NOT_FOUND);
+        };
+        let ended = tokio::time::timeout(STOP_WAIT, shell.wait_for(Option::is_some))
+            .await
+            .ok()
+            .and_then(|seen| seen.ok().and_then(|end| *end));
+        Ok((id, ended.unwrap_or(ShellEnd::RunningPid(shell_pid))))
+    }
+
     /// Close every pty and wait for the panes, with a bound.
     ///
     /// The kernel hangs up each pty, so each shell gets SIGHUP. The holder
@@ -373,6 +463,7 @@ impl Holder {
                 waits.push(done_rx);
             }
         }
+        // The holder ends after the close alone. It waits for no shell.
         let _ = tokio::time::timeout(CLOSE_BOUND, async {
             for wait in waits {
                 let _ = wait.await;
@@ -623,7 +714,7 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             cols,
             rows,
             control,
-            ..
+            controller,
         } => {
             let size = cols.zip(rows);
             if let Some((cols, rows)) = size
@@ -632,15 +723,68 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
                 send(&mut stream, &error(refused.code())).await;
                 return;
             }
-            match holder.register(&session) {
+            let kind = if control {
+                ClientKind::Control
+            } else {
+                ClientKind::Interactive
+            };
+            let controller = controller.unwrap_or_else(unknown_controller);
+            match holder.register(&session, controller, kind) {
                 Some(client) => attach_client(client, stream, control, size).await,
                 None => {
                     send(&mut stream, &error(ERR_SESSION_NOT_FOUND)).await;
                 }
             }
         }
+        SessionMsg::SessionShow { session, .. } => {
+            let Some((summary, clients)) = holder.show(&session) else {
+                send(&mut stream, &error(ERR_SESSION_NOT_FOUND)).await;
+                return;
+            };
+            // The exec children of a session come with the exec of the
+            // holder. Until then a session holds none.
+            let Ok(parts) = split_session_info(summary, clients, Vec::new()) else {
+                return;
+            };
+            for part in parts {
+                if !send(&mut stream, &part).await {
+                    return;
+                }
+            }
+        }
+        SessionMsg::SessionStop { session, .. } => {
+            let answer = match holder.stop_session(&session).await {
+                Ok((session, shell_end)) => SessionMsg::SessionStopped { session, shell_end },
+                Err(code) => error(code),
+            };
+            send(&mut stream, &answer).await;
+        }
+        SessionMsg::Watch {} => serve_watch(&holder, stream).await,
         _ => {}
     }
+}
+
+/// Serve the watch feed of the registry mirror on one connection.
+///
+/// The feed starts with the list of every session, split as a list
+/// answer. A `session_added` or `session_removed` event then follows
+/// each change of the table, in order. The peer sends nothing after its
+/// `watch`: a message, or the end of the connection, ends the feed. A
+/// peer that falls behind by [`table::WATCH_BACKLOG`] events loses the
+/// feed after the events that wait.
+async fn serve_watch(holder: &Holder, stream: UnixStream) {
+    let queue = ClientQueue::new();
+    let Ok(watcher) = holder.table().watch(Arc::clone(&queue)) else {
+        return;
+    };
+    let (mut reader, writer) = stream.into_split();
+    let mut writer_task = tokio::spawn(write_queue(Arc::clone(&queue), writer));
+    tokio::select! {
+        _ = &mut writer_task => {}
+        _ = socket::read_msg(&mut reader) => writer_task.abort(),
+    }
+    holder.table().unwatch(watcher);
+    queue.close();
 }
 
 /// Serve one attached client until it leaves or the session ends.
@@ -663,7 +807,7 @@ async fn attach_client(
 ) {
     let pane = &registration.pane;
     let (mut reader, writer) = stream.into_split();
-    let client = registration.holder.next_client();
+    let client = registration.client;
     let queue = ClientQueue::new();
     let (ack, taken) = oneshot::channel();
     let attach = PaneCmd::Attach {
@@ -1314,6 +1458,7 @@ mod tests {
                 },
                 pane_id,
                 pane,
+                clients: Vec::new(),
             });
         }
     }
@@ -1730,5 +1875,461 @@ mod tests {
             .await
             .expect("the close must end");
         assert_eq!(holder.session_count(), 0, "the pane ended");
+    }
+
+    /// A Controller of a test, with a name of its own.
+    fn controller(name: &str) -> ControllerInfo {
+        ControllerInfo {
+            id: format!("{name}-full-id"),
+            short_id: format!("{name}-short"),
+            name: name.to_string(),
+        }
+    }
+
+    /// Attach one client with a Controller and a kind, and read `attached`.
+    async fn attach_as(
+        holder: &Arc<Holder>,
+        session: &str,
+        control: bool,
+        who: ControllerInfo,
+    ) -> TestClient {
+        let mut stream = TestClient::connect(holder).await;
+        let request = SessionMsg::SessionAttach {
+            session: session.to_string(),
+            cols: Some(80),
+            rows: Some(24),
+            control,
+            controller: Some(who),
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        let mut client = TestClient { stream };
+        assert!(matches!(client.next().await, SessionMsg::Attached { .. }));
+        client
+    }
+
+    /// Send one request on a new connection and read every answer up to
+    /// the close of the connection.
+    async fn ask(holder: &Arc<Holder>, request: &SessionMsg) -> Vec<SessionMsg> {
+        let mut stream = TestClient::connect(holder).await;
+        socket::write_msg(&mut stream, request)
+            .await
+            .expect("the request must go out");
+        let mut answers = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while let Ok(answer) = tokio::time::timeout_at(deadline, socket::read_msg(&mut stream))
+            .await
+            .expect("the holder must close the connection after its answer")
+        {
+            answers.push(answer);
+        }
+        answers
+    }
+
+    /// Show one session and return its summary and its clients.
+    async fn show(holder: &Arc<Holder>, selector: &str) -> (SessionSummary, Vec<ClientInfo>) {
+        let request = SessionMsg::SessionShow {
+            session: selector.to_string(),
+            controller: None,
+        };
+        match ask(holder, &request).await.as_slice() {
+            [
+                SessionMsg::SessionInfo {
+                    session,
+                    clients,
+                    children,
+                    more: false,
+                },
+            ] => {
+                assert!(children.is_empty(), "no session holds an exec child yet");
+                (session.clone(), clients.clone())
+            }
+            other => panic!("the show must answer one part: {other:?}"),
+        }
+    }
+
+    /// Show names the session, its creator, and each attached client with
+    /// its Controller and its kind.
+    ///
+    /// The session starts with the Controller `maker`. Client A attaches
+    /// as an interactive client of `alice`, and client B as a control
+    /// client of `bob`. The show by name and the show by ID both list the
+    /// two clients in the order of their attach, and `attached` is 2. The
+    /// client IDs are the IDs of the `attached` answers. After A detaches,
+    /// the show lists B alone. A selector that names nothing gives
+    /// `session_not_found` and nothing else.
+    ///
+    /// Falsification: let `register` drop the Controller of the request
+    /// and keep the unknown one. The Controller assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn show_lists_the_clients() {
+        let holder = Holder::for_tests();
+        let mut request = NewSession::for_tests(Some("shown"));
+        request.creator = controller("maker");
+        let id = holder
+            .create_session(request)
+            .expect("the session must start")
+            .session;
+        let mut first = attach_as(&holder, "shown", false, controller("alice")).await;
+        let second = attach_as(&holder, &id, true, controller("bob")).await;
+
+        for selector in ["shown", id.as_str()] {
+            let (summary, clients) = show(&holder, selector).await;
+            assert_eq!(summary.id, id);
+            assert_eq!(summary.name, "shown");
+            assert_eq!(
+                summary.creator,
+                controller("maker"),
+                "the show names the creator"
+            );
+            assert!(summary.shell_pid > 0, "the show names the shell PID");
+            assert_eq!(summary.attached, 2, "two clients count");
+            let seen: Vec<(ControllerInfo, ClientKind)> = clients
+                .iter()
+                .map(|client| (client.controller.clone(), client.kind))
+                .collect();
+            assert_eq!(
+                seen,
+                vec![
+                    (controller("alice"), ClientKind::Interactive),
+                    (controller("bob"), ClientKind::Control),
+                ],
+                "each client with its Controller and its kind"
+            );
+            assert!(
+                clients[0].client < clients[1].client,
+                "client IDs follow the attach"
+            );
+            assert!(
+                clients
+                    .iter()
+                    .all(|client| client.attached >= summary.created)
+            );
+        }
+
+        first.send(&SessionMsg::Detach {}).await;
+        first.until("detached").await;
+        drop(first);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (summary, clients) = show(&holder, "shown").await;
+            if summary.attached == 1 {
+                assert_eq!(clients.len(), 1);
+                assert_eq!(clients[0].controller, controller("bob"));
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "client A must leave"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        drop(second);
+
+        let request = SessionMsg::SessionShow {
+            session: "nothing".to_string(),
+            controller: None,
+        };
+        let answers = ask(&holder, &request).await;
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [SessionMsg::Error { code, .. }] if code == ERR_SESSION_NOT_FOUND
+            ),
+            "an unknown selector: {answers:?}"
+        );
+        holder.close_all().await;
+    }
+
+    /// Write a shell script for a pane of a test and return its path.
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("the script must be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        path
+    }
+
+    /// Start one session of a shell script and wait for its ready mark.
+    async fn start_script(
+        holder: &Arc<Holder>,
+        dir: &Path,
+        name: &str,
+        body: &str,
+    ) -> (String, u32) {
+        let ready = dir.join(format!("{name}.ready"));
+        let body = format!(
+            "{body}\necho ready > '{}'\nwhile :; do sleep 1; done",
+            ready.display()
+        );
+        let mut request = NewSession::for_tests(Some(name));
+        request.shell = Some(script(dir, name, &body).display().to_string());
+        let id = holder
+            .create_session(request)
+            .expect("the session must start")
+            .session;
+        assert!(
+            wait_until(Duration::from_secs(10), || ready.exists()).await,
+            "the shell {name} must start"
+        );
+        let (summary, _) = show(holder, &id).await;
+        (id, summary.shell_pid)
+    }
+
+    /// Report whether one process runs, and is no zombie.
+    fn runs(pid: u32) -> bool {
+        let Ok(pid) = i32::try_from(pid) else {
+            return false;
+        };
+        let state = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok();
+        match state {
+            // On Linux the third field of the stat line is the state.
+            Some(stat) => stat
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next())
+                .is_some_and(|state| state != "Z"),
+            // SAFETY: `kill` with signal 0 takes two numbers and sends
+            // nothing.
+            None => (unsafe { libc::kill(pid, 0) }) == 0,
+        }
+    }
+
+    /// A stop closes the pty only and reports how each shell ended.
+    ///
+    /// Three sessions run a shell script each. The first keeps the
+    /// default action of SIGHUP, the second exits with code 7 on SIGHUP,
+    /// and the third ignores SIGHUP. Each script writes a line to a log
+    /// when SIGTERM comes. A client is attached to the first session.
+    /// The three stops run at once. The first gives signal 1, the second
+    /// code 7, and the third its own process ID after the wait of
+    /// [`STOP_WAIT`]. That shell still runs. The attached client gets
+    /// `session_exit` with the reason `stopped`. No session stays in the
+    /// list, and the log holds no SIGTERM line.
+    ///
+    /// Falsification: let `Pane::close` send SIGTERM to the shell before
+    /// it drops the master end. The first shell then ends by signal 15
+    /// and the log holds lines, so the assertions go RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_reports_the_shell_end() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let log = dir.path().join("signals.log");
+        let term = format!("trap 'echo TERM $$ >> \"{}\"' TERM", log.display());
+        let (plain, _) = start_script(&holder, dir.path(), "plain", &term).await;
+        let (coded, _) = start_script(
+            &holder,
+            dir.path(),
+            "coded",
+            &format!("{term}\ntrap 'exit 7' HUP"),
+        )
+        .await;
+        let (deaf, deaf_pid) =
+            start_script(&holder, dir.path(), "deaf", &format!("{term}\ntrap '' HUP")).await;
+        let mut client = TestClient::attach(&holder, &plain, false, (80, 24)).await;
+
+        let started = tokio::time::Instant::now();
+        let (first, second, third) = tokio::join!(
+            holder.stop_session("plain"),
+            holder.stop_session(&coded),
+            holder.stop_session("deaf"),
+        );
+        let took = started.elapsed();
+        assert_eq!(first, Ok((plain.clone(), ShellEnd::Signal(libc::SIGHUP))));
+        assert_eq!(second, Ok((coded, ShellEnd::Code(7))));
+        assert_eq!(third, Ok((deaf, ShellEnd::RunningPid(deaf_pid))));
+        assert!(took >= STOP_WAIT, "the stop waits for a shell that runs on");
+        assert!(runs(deaf_pid), "the shell that ignores SIGHUP runs on");
+        match client.until("session_exit").await {
+            SessionMsg::SessionExit { session, reason } => {
+                assert_eq!(session, plain);
+                assert_eq!(reason, REASON_STOPPED);
+            }
+            other => panic!("the client must get the end: {other:?}"),
+        }
+        assert_eq!(holder.session_count(), 0, "every stopped session left");
+        assert!(
+            std::fs::read_to_string(&log).unwrap_or_default().is_empty(),
+            "the holder sent no SIGTERM"
+        );
+        let request = SessionMsg::SessionStop {
+            session: "plain".to_string(),
+            controller: None,
+        };
+        let answers = ask(&holder, &request).await;
+        assert!(
+            matches!(
+                answers.as_slice(),
+                [SessionMsg::Error { code, .. }] if code == ERR_SESSION_NOT_FOUND
+            ),
+            "a second stop names no session: {answers:?}"
+        );
+        // The case ends the shell that it left behind, with its group.
+        // The shell leads its own session, so its group is its own.
+        let group = i32::try_from(deaf_pid).expect("the pid fits");
+        let _ = crate::spawn::signal_group(group, libc::SIGKILL);
+        assert!(
+            wait_until(Duration::from_secs(5), || !runs(deaf_pid)).await,
+            "the case leaves no shell behind"
+        );
+    }
+
+    /// A stop of a session whose shell ended reports that end, or names
+    /// no session. It never reports a running shell.
+    ///
+    /// The shell exits with code 3 at once. The stop then meets the
+    /// session in one of two states: the session left the table, or the
+    /// pane still ends its clients. The first gives `session_not_found`.
+    /// The second gives code 3 at once. The case runs 20 rounds, and
+    /// each stop answers within one second.
+    ///
+    /// Falsification: let `serve_after_end` answer a close with a watch
+    /// that never gets a value. A round in the second state then waits
+    /// the whole stop wait and reports the shell PID, so it goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_after_the_shell_end() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let shell = script(dir.path(), "quick", "exit 3");
+        for round in 0..20u64 {
+            let name = format!("quick-{round}");
+            let mut request = NewSession::for_tests(Some(name.as_str()));
+            request.shell = Some(shell.display().to_string());
+            let id = holder
+                .create_session(request)
+                .expect("the session must start")
+                .session;
+            tokio::time::sleep(Duration::from_millis(round % 5 * 20)).await;
+            let started = tokio::time::Instant::now();
+            let stopped = holder.stop_session(&id).await;
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "round {round}: the stop answers at once"
+            );
+            match stopped {
+                Ok((stopped_id, end)) => {
+                    assert_eq!(stopped_id, id);
+                    assert_eq!(
+                        end,
+                        ShellEnd::Code(3),
+                        "round {round}: the end of the shell"
+                    );
+                }
+                Err(code) => assert_eq!(code, ERR_SESSION_NOT_FOUND, "round {round}"),
+            }
+        }
+        assert!(
+            wait_until(Duration::from_secs(5), || holder.session_count() == 0).await,
+            "no session stays"
+        );
+    }
+
+    /// Read the next message of a watch feed, or nothing within a pause.
+    async fn feed_next(stream: &mut UnixStream, pause: Duration) -> Option<SessionMsg> {
+        match tokio::time::timeout(pause, socket::read_msg(stream)).await {
+            Ok(Ok(message)) => Some(message),
+            Ok(Err(error)) => panic!("the feed must stay open: {error}"),
+            Err(_) => None,
+        }
+    }
+
+    /// The watch feed gives the list, then each start and end in order.
+    ///
+    /// Session `early` runs before the watch. The feed starts with a list
+    /// that holds it. The start of `late` gives `session_added` with the
+    /// whole summary. The stop of `early` gives `session_removed`, and the
+    /// shell end of `late` gives the next one. An attach gives no event.
+    /// A second watcher that starts later gets a list of the sessions at
+    /// its start. The close of a feed takes its watcher out of the table.
+    ///
+    /// Falsification: let `SessionTable::remove` skip the announce. The
+    /// feed then gets no `session_removed`, and its wait goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn watch_feeds_every_change() {
+        let holder = Holder::for_tests();
+        let early = start(&holder, "early");
+        let mut feed = TestClient::connect(&holder).await;
+        socket::write_msg(&mut feed, &SessionMsg::Watch {})
+            .await
+            .expect("the watch must go out");
+        let pause = Duration::from_secs(10);
+        match feed_next(&mut feed, pause).await {
+            Some(SessionMsg::Sessions {
+                holder: HolderState::Running,
+                list,
+                more: false,
+            }) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].id, early);
+            }
+            other => panic!("the feed starts with the list: {other:?}"),
+        }
+
+        let late = start(&holder, "late");
+        match feed_next(&mut feed, pause).await {
+            Some(SessionMsg::SessionAdded { session }) => {
+                assert_eq!(session.id, late);
+                assert_eq!(session.name, "late");
+                assert!(session.shell_pid > 0);
+            }
+            other => panic!("the start gives session_added: {other:?}"),
+        }
+        let mut client = TestClient::attach(&holder, &late, false, (80, 24)).await;
+        client.until("snapshot").await;
+        assert_eq!(
+            feed_next(&mut feed, Duration::from_millis(300)).await,
+            None,
+            "an attach gives no event"
+        );
+
+        let mut second = TestClient::connect(&holder).await;
+        socket::write_msg(&mut second, &SessionMsg::Watch {})
+            .await
+            .expect("the watch must go out");
+        match feed_next(&mut second, pause).await {
+            Some(SessionMsg::Sessions { list, .. }) => {
+                let ids: Vec<&str> = list.iter().map(|summary| summary.id.as_str()).collect();
+                assert_eq!(ids, vec![early.as_str(), late.as_str()]);
+            }
+            other => panic!("a later watcher gets the list: {other:?}"),
+        }
+        drop(second);
+
+        holder
+            .stop_session(&early)
+            .await
+            .expect("the stop must pass");
+        assert_eq!(
+            feed_next(&mut feed, pause).await,
+            Some(SessionMsg::SessionRemoved {
+                session: early.clone()
+            }),
+            "the stop gives session_removed"
+        );
+        client
+            .send(&SessionMsg::Input {
+                pane: 2,
+                data: b"exit 5\r".to_vec(),
+            })
+            .await;
+        assert_eq!(
+            feed_next(&mut feed, pause).await,
+            Some(SessionMsg::SessionRemoved { session: late }),
+            "the shell end gives session_removed"
+        );
+        assert!(
+            wait_until(Duration::from_secs(5), || holder.table().watcher_count()
+                == 1)
+            .await,
+            "the closed feed left the table"
+        );
+        drop(feed);
+        assert!(
+            wait_until(Duration::from_secs(5), || holder.table().watcher_count()
+                == 0)
+            .await,
+            "the last feed left the table"
+        );
     }
 }

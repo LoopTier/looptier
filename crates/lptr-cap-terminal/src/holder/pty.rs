@@ -286,19 +286,41 @@ pub(crate) mod tests {
     }
 
     /// A failed pty open and a failed fork map to their codes, and no
-    /// session remains.
+    /// session and no registry entry remain.
     ///
     /// The test hook fails one step of the start. A pty that did not open
     /// gives `pty_unavailable`, a full descriptor table and a failed fork
     /// give `resource_exhausted`. After each failure the session table
     /// is empty, and a later start works.
     ///
+    /// The Service fills its registry with the terminal sessions from the
+    /// watch feed of the holder alone: the list at the start of a feed,
+    /// then `session_added` and `session_removed`. A feed runs through the
+    /// whole case. It gets no event for a failed start. A new feed after
+    /// the failures lists no session. The start without a fault gives one
+    /// `session_added` with the ID of that session.
+    ///
     /// Falsification: map every open failure to `PtyUnavailable` in
     /// `open_error`. The full-table case then gives the wrong code, and
-    /// its assertion goes RED.
+    /// its assertion goes RED. Insert the entry before the pane start in
+    /// `start_session`: the feed then gets an event for a failed start.
     #[tokio::test]
     async fn open_failure_maps_codes() {
+        use crate::holder::pane::ClientQueue;
+        use crate::session_msg::{SessionMsg, decode};
+        use std::sync::Arc;
+
         let holder = crate::holder::Holder::for_tests();
+        let feed = ClientQueue::new();
+        holder
+            .table()
+            .watch(Arc::clone(&feed))
+            .expect("the feed must start");
+        let first = feed.next().await.expect("the feed starts with the list");
+        assert!(
+            matches!(decode(&first), Ok(SessionMsg::Sessions { list, more: false, .. }) if list.is_empty()),
+            "the list of the feed is empty"
+        );
         let cases = [
             (Step::OpenPty, libc::ENXIO, ERR_PTY_UNAVAILABLE),
             (Step::OpenPty, libc::EMFILE, ERR_RESOURCE_EXHAUSTED),
@@ -316,7 +338,21 @@ pub(crate) mod tests {
                 0,
                 "no session may remain after {step:?}"
             );
+            assert_eq!(feed.len(), 0, "the feed gets no event after {step:?}");
         }
+        let fresh = ClientQueue::new();
+        holder
+            .table()
+            .watch(Arc::clone(&fresh))
+            .expect("the feed must start");
+        let listed = fresh
+            .next()
+            .await
+            .expect("the new feed starts with the list");
+        assert!(
+            matches!(decode(&listed), Ok(SessionMsg::Sessions { list, more: false, .. }) if list.is_empty()),
+            "a new feed lists no session after the failures"
+        );
 
         // The hook is spent, so the next start works.
         let started = holder
@@ -324,6 +360,12 @@ pub(crate) mod tests {
             .expect("a start without a fault must pass");
         assert_eq!(holder.session_count(), 1);
         assert_eq!(started.name, "0");
+        let added = feed.next().await.expect("the start gives one event");
+        assert!(
+            matches!(decode(&added), Ok(SessionMsg::SessionAdded { session }) if session.id == started.session),
+            "the start gives session_added"
+        );
+        assert_eq!(feed.len(), 0, "the start gives one event only");
         holder.close_all().await;
         assert_eq!(holder.session_count(), 0);
     }

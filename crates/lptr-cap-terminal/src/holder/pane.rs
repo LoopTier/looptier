@@ -18,7 +18,9 @@
 //! until `continue`, and then a snapshot.
 //!
 //! A close drops the master end, and the kernel then hangs up the pty: the
-//! shell gets SIGHUP. The holder itself sends no signal to the shell.
+//! shell gets SIGHUP. The holder itself sends no signal to the shell. The
+//! answer of a close carries a watch of the shell end, so a stop can report
+//! how the shell ended.
 
 use std::collections::VecDeque;
 use std::io;
@@ -30,14 +32,20 @@ use std::time::Duration;
 
 use lptr_grid::PaneGrid;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
 use crate::session_msg::{
-    self, Cursor, MAX_DATA_BYTES, SessionMsg, SizeTooLarge, SnapshotHead, check_pane_size,
-    split_scrollback, split_snapshot,
+    self, Cursor, MAX_DATA_BYTES, SessionMsg, ShellEnd, SizeTooLarge, SnapshotHead,
+    check_pane_size, split_scrollback, split_snapshot,
 };
+
+/// A watch of the end of the shell of one pane.
+///
+/// The value is nothing while the shell runs. It becomes the code or the
+/// signal of the shell when the holder reaps it.
+pub(crate) type ShellWatch = watch::Receiver<Option<ShellEnd>>;
 
 /// The bytes for the pty input at which the pane waits for the shell.
 ///
@@ -358,6 +366,11 @@ impl ClientQueue {
         self.ready.notify_one();
     }
 
+    /// The number of events that wait.
+    pub(crate) fn len(&self) -> usize {
+        self.state().items.len()
+    }
+
     /// Add one message, encoded here.
     pub(crate) fn push_msg(&self, msg: &SessionMsg) {
         if let Some(body) = encode(msg) {
@@ -460,9 +473,13 @@ pub(crate) enum PaneCmd {
         id: u32,
     },
     /// Close the pty.
+    ///
+    /// The answer comes after the close, when the session left the table.
+    /// It carries the watch of the shell end. A pane whose shell already
+    /// ended answers with the end of that shell.
     Close {
         /// The answer after the close.
-        done: oneshot::Sender<()>,
+        done: oneshot::Sender<ShellWatch>,
     },
 }
 
@@ -533,6 +550,7 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
         mut keys,
     } = inbox;
     let (io, mut child) = pane.into_parts();
+    let (shell_end, shell_watch) = watch::channel(None);
     let (cols, rows) = io.size();
     let grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
     let mut task = PaneTask {
@@ -575,7 +593,10 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
             }
             status = child.wait() => {
                 break match status {
-                    Ok(status) => status_end(status),
+                    Ok(status) => {
+                        shell_end.send_replace(shell_end_of(status));
+                        status_end(status)
+                    }
                     Err(_) => PaneEnd::Closed,
                 };
             }
@@ -592,13 +613,17 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
                         drop(task);
                         drop(keys);
                         on_end();
-                        let _ = done.send(());
+                        let _ = done.send(shell_watch.clone());
                         // The shell ends on its own time after the hang
-                        // up. A task of its own reaps it.
+                        // up. A task of its own reaps it and tells the
+                        // watch. A shell that ignores SIGHUP keeps the
+                        // task, and nothing else.
                         tokio::spawn(async move {
-                            let _ = child.wait().await;
+                            if let Ok(status) = child.wait().await {
+                                shell_end.send_replace(shell_end_of(status));
+                            }
                         });
-                        serve_after_end(&facts, PaneEnd::Closed, commands).await;
+                        serve_after_end(&facts, PaneEnd::Closed, commands, &shell_watch).await;
                         return;
                     }
                     Some(command) => task.command(command),
@@ -639,16 +664,22 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
     drop(task);
     drop(keys);
     on_end();
-    serve_after_end(&facts, end, commands).await;
+    serve_after_end(&facts, end, commands, &shell_watch).await;
 }
 
 /// Serve the commands that come after the end of a pane.
 ///
 /// An attach that waited in the channel gets `attached` and then the end
-/// of the session, and its queue closes. A close gets its answer. Every
-/// other command goes nowhere. The call ends when every sender is gone:
-/// the table left the session, and each attached client left.
-async fn serve_after_end(facts: &PaneFacts, end: PaneEnd, mut commands: mpsc::Receiver<PaneCmd>) {
+/// of the session, and its queue closes. A close gets the watch of the
+/// shell end: a stop of a session that just ended thus reports that end.
+/// Every other command goes nowhere. The call ends when every sender is
+/// gone: the table left the session, and each attached client left.
+async fn serve_after_end(
+    facts: &PaneFacts,
+    end: PaneEnd,
+    mut commands: mpsc::Receiver<PaneCmd>,
+    shell: &ShellWatch,
+) {
     while let Some(command) = commands.recv().await {
         match command {
             PaneCmd::Attach {
@@ -663,7 +694,7 @@ async fn serve_after_end(facts: &PaneFacts, end: PaneEnd, mut commands: mpsc::Re
                 let _ = ack.send(());
             }
             PaneCmd::Close { done } => {
-                let _ = done.send(());
+                let _ = done.send(shell.clone());
             }
             _ => {}
         }
@@ -824,10 +855,9 @@ impl PaneTask {
                     self.send_snapshot(&queue);
                 }
             }
-            // The loop of the task handles the close.
-            PaneCmd::Close { done } => {
-                let _ = done.send(());
-            }
+            // The loop of the task handles the close, so no close comes
+            // here. The answer drops, and the caller reads a gone pane.
+            PaneCmd::Close { .. } => {}
         }
     }
 
@@ -964,6 +994,19 @@ pub(crate) fn utf8_cut(bytes: &[u8], max: usize) -> usize {
         max
     } else {
         cut
+    }
+}
+
+/// Map the exit status of a shell to the form of a stop answer.
+///
+/// A status without a code and without a signal cannot come from a POSIX
+/// system. It gives nothing, and the watch then waits on.
+fn shell_end_of(status: ExitStatus) -> Option<ShellEnd> {
+    use std::os::unix::process::ExitStatusExt;
+    match (status.code(), status.signal()) {
+        (Some(code), _) => Some(ShellEnd::Code(code)),
+        (None, Some(signal)) => Some(ShellEnd::Signal(signal)),
+        (None, None) => None,
     }
 }
 
@@ -1217,6 +1260,57 @@ mod tests {
                 kinds.contains(&"session_exit"),
                 "round {round}: the end of the session: {kinds:?}"
             );
+            drop(handle);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .expect("the task must end")
+                .expect("the task must not panic");
+        }
+    }
+
+    /// A close that meets a shell that already ended answers with that
+    /// end at once.
+    ///
+    /// The shell exits with code 1 before the task of the pane starts, and
+    /// a close waits in the command channel. The task sees both at once.
+    /// It takes the close first, or it ends the pane first and then serves
+    /// the close after the end. In every round the answer comes, and its
+    /// watch holds code 1 within one second. It never waits for a running
+    /// shell.
+    ///
+    /// Falsification: let `serve_after_end` answer a close with a watch
+    /// of its own that gets no value. The rounds that end the pane first
+    /// then read no end, and the assertion goes RED.
+    #[tokio::test]
+    async fn close_after_the_shell_end() {
+        for round in 0..20 {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let pane = Pane::start(Path::new("/usr/bin/false"), dir.path(), 80, 24)
+                .expect("the pane must start");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (handle, inbox) = channels();
+            let (done, answer) = oneshot::channel();
+            handle
+                .commands
+                .send(PaneCmd::Close { done })
+                .await
+                .expect("the close must wait in the channel");
+            let facts = PaneFacts {
+                session: "ended".to_string(),
+                pane: 1,
+                scrollback_lines: 100,
+            };
+            let task = tokio::spawn(run(pane, facts, inbox, || {}));
+            let mut shell = tokio::time::timeout(Duration::from_secs(5), answer)
+                .await
+                .expect("the close must be answered")
+                .expect("the pane must answer the close");
+            let end = tokio::time::timeout(Duration::from_secs(1), shell.wait_for(Option::is_some))
+                .await
+                .unwrap_or_else(|_| panic!("round {round}: the end must be known at once"))
+                .map(|end| *end)
+                .unwrap_or(None);
+            assert_eq!(end, Some(ShellEnd::Code(1)), "round {round}");
             drop(handle);
             tokio::time::timeout(Duration::from_secs(5), task)
                 .await

@@ -5,13 +5,30 @@
 //! is 8 hex characters and unique while the holder runs. A pane ID is a
 //! number that the holder never gives twice. A name without a request
 //! is the first free number from 0, as tmux does.
+//!
+//! The table also holds the watchers of the registry mirror. Each change
+//! of the table reaches every watcher under the lock of the table. The
+//! events of a watcher thus keep the order of the changes, and a new
+//! watcher gets the list and then every later change.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::holder::pane::{PaneCmd, PaneHandle};
-use crate::session_msg::{ERR_NAME_IN_USE, SessionSummary};
+use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
+use crate::session_msg::{
+    self, ClientInfo, ERR_NAME_IN_USE, HolderState, SessionMsg, SessionMsgError, SessionSummary,
+    split_sessions,
+};
+
+/// The number of events that may wait for one watcher.
+///
+/// The Service reads its feed at once, and an event comes only at the
+/// start or the end of a session. A watcher that falls this far behind
+/// loses its feed: the holder closes it after the events that wait. The
+/// Service then connects again and reads the whole list.
+pub(crate) const WATCH_BACKLOG: usize = 1024;
 
 /// The number of random draws for one free session ID.
 const ID_ATTEMPTS: usize = 16;
@@ -28,6 +45,38 @@ pub(crate) struct SessionEntry {
     pub pane_id: u32,
     /// The channels of the pane task.
     pub pane: PaneHandle,
+    /// The attached clients, in the order of their attach.
+    pub clients: Vec<ClientInfo>,
+}
+
+impl SessionEntry {
+    /// Count one attached client.
+    ///
+    /// The `attached` field of the summary follows the list of clients.
+    pub fn join(&mut self, client: ClientInfo) {
+        self.clients.push(client);
+        self.summary.attached = count_of(self.clients.len());
+    }
+
+    /// Remove one attached client by its client ID.
+    pub fn leave(&mut self, client: u32) {
+        self.clients.retain(|info| info.client != client);
+        self.summary.attached = count_of(self.clients.len());
+    }
+}
+
+/// Narrow a number of clients to the width of the protocol.
+fn count_of(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
+}
+
+/// One watcher of the registry mirror.
+#[derive(Debug)]
+struct Watcher {
+    /// The watcher ID.
+    id: u64,
+    /// The events that wait for the writer of the watcher.
+    queue: Arc<ClientQueue>,
 }
 
 /// The terminal sessions of one holder.
@@ -37,6 +86,10 @@ pub(crate) struct SessionTable {
     sessions: BTreeMap<String, SessionEntry>,
     /// The last pane ID that the table gave.
     last_pane: u32,
+    /// The watchers of the registry mirror.
+    watchers: Vec<Watcher>,
+    /// The last watcher ID that the table gave.
+    last_watcher: u64,
 }
 
 impl SessionTable {
@@ -95,14 +148,70 @@ impl SessionTable {
         self.last_pane
     }
 
-    /// Add one session.
+    /// Add one session, and tell every watcher.
     pub fn insert(&mut self, entry: SessionEntry) {
+        let added = SessionMsg::SessionAdded {
+            session: entry.summary.clone(),
+        };
         self.sessions.insert(entry.summary.id.clone(), entry);
+        self.announce(&added);
     }
 
-    /// Remove one session by ID.
+    /// Remove one session by ID, and tell every watcher.
     pub fn remove(&mut self, id: &str) -> Option<SessionEntry> {
-        self.sessions.remove(id)
+        let entry = self.sessions.remove(id)?;
+        self.announce(&SessionMsg::SessionRemoved {
+            session: entry.summary.id.clone(),
+        });
+        Some(entry)
+    }
+
+    /// Add one watcher of the registry mirror.
+    ///
+    /// The queue gets the list of every session first, in the order of
+    /// creation, split as a list answer. Every later change of the table
+    /// follows it. The list and the registration happen under one lock,
+    /// so no change falls between them. The answer is the watcher ID.
+    pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
+        for part in split_sessions(HolderState::Running, self.summaries())? {
+            queue.push_msg(&part);
+        }
+        self.last_watcher = self.last_watcher.wrapping_add(1);
+        self.watchers.push(Watcher {
+            id: self.last_watcher,
+            queue,
+        });
+        Ok(self.last_watcher)
+    }
+
+    /// The number of watchers, for a test.
+    #[cfg(test)]
+    pub fn watcher_count(&self) -> usize {
+        self.watchers.len()
+    }
+
+    /// Remove one watcher. A watcher that left before is no error.
+    pub fn unwatch(&mut self, id: u64) {
+        self.watchers.retain(|watcher| watcher.id != id);
+    }
+
+    /// Put one event in the queue of every watcher.
+    ///
+    /// A watcher with [`WATCH_BACKLOG`] waiting events loses its feed:
+    /// its queue closes, and it leaves the table.
+    fn announce(&mut self, event: &SessionMsg) {
+        let Ok(body) = session_msg::encode(event) else {
+            return;
+        };
+        let body: Arc<[u8]> = Arc::from(body);
+        self.watchers.retain(|watcher| {
+            if watcher.queue.len() >= WATCH_BACKLOG {
+                watcher.queue.close();
+                return false;
+            }
+            watcher.queue.push(Arc::clone(&body));
+            true
+        });
     }
 
     /// Find one session by ID, then by name, for a change.
@@ -168,6 +277,7 @@ mod tests {
             },
             pane_id,
             pane,
+            clients: Vec::new(),
         });
         id
     }
@@ -232,5 +342,55 @@ mod tests {
             Some("1".to_string()),
             "an ID finds its session"
         );
+    }
+
+    /// A watcher that reads nothing loses its feed at the backlog bound.
+    ///
+    /// Watcher A reads nothing. Watcher B takes each event at once. The
+    /// table then gets [`WATCH_BACKLOG`] changes and one more. A holds
+    /// the list and every event up to the bound, and its queue closes:
+    /// its writer ends after the events that wait. A leaves the table. B
+    /// keeps its feed and gets every change.
+    ///
+    /// Falsification: drop the bound check of `announce`. The queue of A
+    /// then stays open and grows, and the close assertion goes RED.
+    #[tokio::test]
+    async fn slow_watcher_loses_its_feed() {
+        let mut table = SessionTable::new();
+        add(&mut table, "first");
+        let slow = ClientQueue::new();
+        let quick = ClientQueue::new();
+        table
+            .watch(Arc::clone(&slow))
+            .expect("the watch must start");
+        table
+            .watch(Arc::clone(&quick))
+            .expect("the watch must start");
+        assert_eq!(slow.len(), 1, "the list comes first");
+        assert!(quick.next().await.is_some(), "the list comes first");
+
+        let mut ids = Vec::new();
+        for index in 0..=WATCH_BACKLOG {
+            let id = add(&mut table, &format!("s{index}"));
+            assert!(quick.next().await.is_some(), "B takes every event");
+            ids.push(id);
+        }
+        assert_eq!(table.watcher_count(), 1, "A left the table");
+        assert_eq!(
+            slow.len(),
+            WATCH_BACKLOG,
+            "A holds the events up to the bound"
+        );
+        for _ in 0..WATCH_BACKLOG {
+            assert!(slow.next().await.is_some());
+        }
+        assert!(slow.next().await.is_none(), "the queue of A is closed");
+
+        table.remove(&ids[0]).expect("the session must leave");
+        let removed = quick.next().await.expect("B gets the end");
+        assert!(matches!(
+            session_msg::decode(&removed),
+            Ok(SessionMsg::SessionRemoved { session }) if session == ids[0]
+        ));
     }
 }
