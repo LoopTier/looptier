@@ -247,13 +247,6 @@ pub enum ResizeError {
 /// The age of the oldest unsent event that pauses a client.
 pub const PAUSE_AFTER: Duration = Duration::from_secs(5);
 
-/// The backlog of one client that pauses it at once, in bytes.
-///
-/// A stalled client of a pane that writes fast holds much output within
-/// [`PAUSE_AFTER`]. This bound keeps the memory of the holder from that
-/// backlog.
-pub const PAUSE_BYTES: usize = 64 * 1024 * 1024;
-
 /// How often the task checks the backlog of each client.
 const PAUSE_CHECK: Duration = Duration::from_millis(250);
 
@@ -281,8 +274,6 @@ pub(crate) struct ClientQueue {
 struct QueueState {
     /// The encoded events with the time they came.
     items: VecDeque<(Instant, Arc<[u8]>)>,
-    /// The bytes of the events.
-    bytes: usize,
     /// Whether the pane closed the queue.
     closed: bool,
 }
@@ -305,7 +296,6 @@ impl ClientQueue {
             if state.closed {
                 return;
             }
-            state.bytes += body.len();
             state.items.push_back((Instant::now(), body));
         }
         self.ready.notify_one();
@@ -319,20 +309,19 @@ impl ClientQueue {
     }
 
     /// Report whether the backlog of the queue pauses its client.
+    ///
+    /// The age of the oldest event is the only bound, as in tmux. The
+    /// size of the backlog does not count.
     fn over_bound(&self, now: Instant) -> bool {
-        let state = self.state();
-        let old = state
+        self.state()
             .items
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) > PAUSE_AFTER);
-        old || state.bytes > PAUSE_BYTES
+            .is_some_and(|(at, _)| now.duration_since(*at) > PAUSE_AFTER)
     }
 
     /// Drop every event that waits.
     fn drop_backlog(&self) {
-        let mut state = self.state();
-        state.items.clear();
-        state.bytes = 0;
+        self.state().items.clear();
     }
 
     /// Close the queue. The writer ends after the events that wait.
@@ -348,7 +337,6 @@ impl ClientQueue {
             {
                 let mut state = self.state();
                 if let Some((_, body)) = state.items.pop_front() {
-                    state.bytes -= body.len();
                     return Some(body);
                 }
                 if state.closed {
