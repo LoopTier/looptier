@@ -555,7 +555,9 @@ impl History {
         self.lines.len()
     }
 
-    /// The bytes of all lines: the count that the budget bounds.
+    /// The bytes of all lines: the count that the budget bounds. Only the
+    /// test view reads it.
+    #[cfg(feature = "test-util")]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
     }
