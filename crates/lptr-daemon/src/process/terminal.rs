@@ -233,7 +233,7 @@ impl TerminalService {
                         let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
                         let admitted = matches!(
                             session_msg::decode(&body),
-                            Ok(message) if is_client_message(&message)
+                            Ok(message) if flow.admits(&message)
                         );
                         if !admitted {
                             sender.report_violation().await;
@@ -367,19 +367,6 @@ fn error_msg(code: &str) -> SessionMsg {
     }
 }
 
-/// Report whether a message may come from a Controller after its request.
-fn is_client_message(message: &SessionMsg) -> bool {
-    matches!(
-        message,
-        SessionMsg::Input { .. }
-            | SessionMsg::Resize { .. }
-            | SessionMsg::Scrollback { .. }
-            | SessionMsg::Continue {}
-            | SessionMsg::Detach {}
-            | SessionMsg::ExecStop {}
-    )
-}
-
 /// Report whether a body is the start message of the earlier exec form.
 fn is_exec_start(body: &[u8]) -> bool {
     matches!(
@@ -412,14 +399,34 @@ fn controller_of(peer: &DeviceId, name: &str) -> ControllerInfo {
 /// The flow ends with the last message of its request. A holder that
 /// closes the connection after that end is no fault. A holder that
 /// closes it before that end is lost.
+///
+/// The flow also decides which messages of the Controller it takes. An
+/// attach takes `input`, `resize`, `scrollback`, `continue`, and `detach`
+/// after `attached`. A streamed exec takes `exec_stop` after
+/// `exec_started`. At any other time the Controller sends nothing.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Flow {
+    /// The Controller messages that the operation of the request has.
+    operation: Operation,
     /// Whether the request carries an attach flow or a streamed exec.
     streams: bool,
     /// Whether the stream part of the flow started.
     streaming: bool,
+    /// Whether the Controller may send the messages of the operation.
+    open: bool,
     /// Whether the last message of the flow went out.
     pub(crate) finished: bool,
+}
+
+/// The kind of Controller messages that one operation has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Operation {
+    /// An attach: keys, sizes, scrollback, `continue`, and `detach`.
+    Attach,
+    /// A streamed exec: `exec_stop`.
+    Exec,
+    /// A request with an answer alone.
+    Answer,
 }
 
 impl Flow {
@@ -432,10 +439,38 @@ impl Flow {
                 | SessionMsg::ExecStart { .. }
                 | SessionMsg::ExecResult { .. }
         );
+        let operation = match request {
+            SessionMsg::SessionAttach { .. } | SessionMsg::SessionNew { attach: true, .. } => {
+                Operation::Attach
+            }
+            SessionMsg::ExecStart { .. } => Operation::Exec,
+            _ => Operation::Answer,
+        };
         Self {
+            operation,
             streams,
             streaming: false,
+            open: false,
             finished: false,
+        }
+    }
+
+    /// Report whether the flow admits one message of the Controller now.
+    pub(crate) fn admits(&self, message: &SessionMsg) -> bool {
+        if !self.open || self.finished {
+            return false;
+        }
+        match self.operation {
+            Operation::Attach => matches!(
+                message,
+                SessionMsg::Input { .. }
+                    | SessionMsg::Resize { .. }
+                    | SessionMsg::Scrollback { .. }
+                    | SessionMsg::Continue {}
+                    | SessionMsg::Detach {}
+            ),
+            Operation::Exec => matches!(message, SessionMsg::ExecStop {}),
+            Operation::Answer => false,
         }
     }
 
@@ -455,7 +490,14 @@ impl Flow {
                 self.streaming = self.streams;
                 self.finished = !self.streams;
             }
-            SessionMsg::Attached { .. } | SessionMsg::ExecStarted { .. } => self.streaming = true,
+            SessionMsg::Attached { .. } => {
+                self.streaming = true;
+                self.open = self.operation == Operation::Attach;
+            }
+            SessionMsg::ExecStarted { .. } => {
+                self.streaming = true;
+                self.open = self.operation == Operation::Exec;
+            }
             // An error before the stream part ends the flow. A lost holder
             // ends it at any time. Another error during an attach, such as
             // a refused size, keeps the attach.
@@ -645,6 +687,8 @@ mod tests {
         data: mpsc::Receiver<Vec<u8>>,
         /// The events of the Controller for the relay.
         events: mpsc::Sender<StreamEvent>,
+        /// The number of protocol violations that the relay reported.
+        violations: Arc<AtomicU64>,
     }
 
     /// Build one stream: the handle for the relay and the session end.
@@ -655,7 +699,15 @@ mod tests {
         let (data_tx, data_rx) = mpsc::channel(STREAM_OUTBOUND_DEPTH);
         let (control_tx, mut control_rx) = mpsc::channel::<StreamControl>(STREAM_CONTROL_DEPTH);
         let (event_tx, event_rx) = mpsc::channel(STREAM_INBOUND_DEPTH);
-        tokio::spawn(async move { while control_rx.recv().await.is_some() {} });
+        let violations = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&violations);
+        tokio::spawn(async move {
+            while let Some(control) = control_rx.recv().await {
+                if matches!(control, StreamControl::Violation) {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
         let handle = StreamHandle {
             id,
             sender: StreamSender {
@@ -667,6 +719,7 @@ mod tests {
         let session = FakeSession {
             data: data_rx,
             events: event_tx,
+            violations,
         };
         (handle, session)
     }
@@ -841,5 +894,263 @@ mod tests {
     /// Encode one message of the session protocol.
     fn body_of(msg: &SessionMsg) -> Vec<u8> {
         body(msg)
+    }
+
+    /// A flow admits the messages of the Controller by its operation and
+    /// its state.
+    ///
+    /// An attach admits `input`, `resize`, `scrollback`, `continue`, and
+    /// `detach` after `attached`, and nothing before it or after its end.
+    /// A streamed exec admits `exec_stop` after `exec_started`. A list, a
+    /// show, a stop, and a start without an attach admit nothing.
+    ///
+    /// Falsification: let `admits` take every client message at any time.
+    /// The `input` after a list is then admitted, and its assertion goes
+    /// RED.
+    #[test]
+    fn flow_admits_by_operation_and_state() {
+        let keys = SessionMsg::Input {
+            pane: 1,
+            data: b"x".to_vec(),
+        };
+        let attach_messages = [
+            keys.clone(),
+            SessionMsg::Resize { cols: 80, rows: 24 },
+            SessionMsg::Scrollback {
+                id: 1,
+                pane: 1,
+                start: 0,
+                count: 1,
+            },
+            SessionMsg::Continue {},
+            SessionMsg::Detach {},
+        ];
+        let attached = SessionMsg::Attached {
+            session: "abcd1234".to_string(),
+            name: "0".to_string(),
+            pane: 1,
+            client: 1,
+        };
+
+        let list = Flow::new(&SessionMsg::SessionList { controller: None });
+        assert!(!list.admits(&keys), "a list takes no keys");
+        assert!(!list.admits(&SessionMsg::Detach {}));
+
+        let request = session_msg::decode(&attach()).expect("the request must decode");
+        let mut flow = Flow::new(&request);
+        for message in &attach_messages {
+            assert!(!flow.admits(message), "before attached: {message:?}");
+        }
+        flow.observe(&attached);
+        for message in &attach_messages {
+            assert!(flow.admits(message), "during the attach: {message:?}");
+        }
+        assert!(
+            !flow.admits(&SessionMsg::ExecStop {}),
+            "no exec in an attach"
+        );
+        flow.observe(&SessionMsg::Detached {
+            reason: "detach".to_string(),
+        });
+        assert!(!flow.admits(&keys), "after the end");
+
+        let mut created = Flow::new(&SessionMsg::SessionNew {
+            name: None,
+            cwd: None,
+            shell: None,
+            cols: 80,
+            rows: 24,
+            attach: true,
+            controller: None,
+        });
+        created.observe(&SessionMsg::SessionStarted {
+            session: "abcd1234".to_string(),
+            name: "0".to_string(),
+            pane: 1,
+        });
+        assert!(!created.admits(&keys), "started but not attached");
+        created.observe(&attached);
+        assert!(created.admits(&keys));
+
+        let mut detached_new = Flow::new(&SessionMsg::SessionNew {
+            name: None,
+            cwd: None,
+            shell: None,
+            cols: 80,
+            rows: 24,
+            attach: false,
+            controller: None,
+        });
+        detached_new.observe(&attached);
+        assert!(!detached_new.admits(&keys), "a start without an attach");
+
+        let mut exec = Flow::new(&SessionMsg::ExecStart {
+            session: None,
+            run_async: false,
+            words: vec!["true".to_string()],
+            cwd: None,
+            controller: None,
+        });
+        assert!(
+            !exec.admits(&SessionMsg::ExecStop {}),
+            "before exec_started"
+        );
+        exec.observe(&SessionMsg::ExecStarted {
+            id: "p1".to_string(),
+            handle: None,
+        });
+        assert!(exec.admits(&SessionMsg::ExecStop {}));
+        assert!(!exec.admits(&keys), "an exec takes no attach message");
+    }
+
+    /// The relay closes the Session for a message that its flow does not
+    /// admit.
+    ///
+    /// A real holder runs in this process with one session. Keys right
+    /// after a list request, and `exec_stop` during an attach, each give a
+    /// protocol violation. Keys and a detach during an attach give none,
+    /// and the attach ends with `detached`.
+    ///
+    /// Falsification: let the relay check only that a message is a
+    /// Controller message. The keys after the list then pass, and the
+    /// first violation assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relay_refuses_messages_out_of_the_flow() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let holder_dir = data_dir.clone();
+        let holder = tokio::spawn(async move {
+            lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the holder must bind its socket");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut setup = connect(&data_dir).await.expect("the holder must answer");
+        setup
+            .send(&SessionMsg::SessionNew {
+                name: Some("load".to_string()),
+                cwd: Some(tmp.path().display().to_string()),
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+            })
+            .await
+            .expect("the request must go out");
+        assert!(matches!(
+            setup.recv().await,
+            Ok(SessionMsg::SessionStarted { .. })
+        ));
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let peer = DeviceId::from_spki(&[7u8; 91]);
+        let violated = |session: &FakeSession| session.violations.load(Ordering::SeqCst);
+        let wait_violation = |session: &FakeSession| {
+            let violations = Arc::clone(&session.violations);
+            async move {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                violations.load(Ordering::SeqCst)
+            }
+        };
+        let keys = body(&SessionMsg::Input {
+            pane: 1,
+            data: b"true\r".to_vec(),
+        });
+
+        // Keys right after a list.
+        let (handle, listing) = stream(1);
+        service.serve(handle, peer.clone(), "list".to_string());
+        let list = body(&SessionMsg::SessionList { controller: None });
+        listing
+            .events
+            .send(StreamEvent::Data(list))
+            .await
+            .expect("the request must reach the relay");
+        listing
+            .events
+            .send(StreamEvent::Data(keys.clone()))
+            .await
+            .expect("the keys must reach the relay");
+        assert_eq!(wait_violation(&listing).await, 1, "keys after a list");
+
+        // `exec_stop` during an attach.
+        let (handle, mut attaching) = stream(3);
+        service.serve(handle, peer.clone(), "attach".to_string());
+        attaching
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut attaching, "attached").await;
+        attaching
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::ExecStop {})))
+            .await
+            .expect("the message must reach the relay");
+        assert_eq!(
+            wait_violation(&attaching).await,
+            1,
+            "exec_stop in an attach"
+        );
+
+        // Keys and a detach during an attach.
+        let (handle, mut typing) = stream(5);
+        service.serve(handle, peer, "typing".to_string());
+        typing
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut typing, "attached").await;
+        typing
+            .events
+            .send(StreamEvent::Data(keys))
+            .await
+            .expect("the keys must reach the relay");
+        typing
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Detach {})))
+            .await
+            .expect("the detach must reach the relay");
+        wait_for(&mut typing, "detached").await;
+        assert_eq!(violated(&typing), 0, "an attach takes keys and a detach");
+
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(10), holder)
+            .await
+            .expect("the holder must stop")
+            .expect("the holder task must end")
+            .expect("the holder must end in order");
+    }
+
+    /// Read the bodies of a stream until a message of one kind, with a
+    /// bound. The credit of each body goes back.
+    async fn wait_for(session: &mut FakeSession, kind: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let body = tokio::time::timeout(left, session.data.recv())
+                .await
+                .unwrap_or_else(|_| panic!("a {kind} message must come"))
+                .expect("the stream must stay open");
+            let charge = data_charge(body.len());
+            let _ = session.events.send(StreamEvent::Credit(charge)).await;
+            if matches!(session_msg::decode(&body), Ok(message) if message.kind() == kind) {
+                return;
+            }
+        }
     }
 }
