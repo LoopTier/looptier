@@ -825,6 +825,11 @@ enum Way {
     UserCancels,
     /// The target closes the stream while its owner decides.
     TargetCloses,
+    /// The target sends `link_cancel` while its owner decides.
+    TargetSendsCancel,
+    /// The target sends `link_cancel` while the person at the dialer of
+    /// a grant flow picks.
+    TargetSendsCancelAtPick,
     /// The person at the dialer of a grant flow picks no card.
     PickWindowEnds,
     /// The person at the dialer of a grant flow picks a wrong card.
@@ -853,7 +858,10 @@ impl Way {
     /// The kind of the flow.
     fn kind(self) -> LinkKind {
         match self {
-            Way::PickWindowEnds | Way::DialerWrongPick | Way::GrantLinked => LinkKind::Grant,
+            Way::PickWindowEnds
+            | Way::DialerWrongPick
+            | Way::GrantLinked
+            | Way::TargetSendsCancelAtPick => LinkKind::Grant,
             _ => LinkKind::Control,
         }
     }
@@ -872,6 +880,9 @@ impl Way {
             // timeout error.
             Way::PickWindowEnds => (FlowEnd::Expired, true),
             Way::WrongPick | Way::DialerWrongPick => (FlowEnd::Failed, false),
+            // The protocol gives the target no cancel, so the dialer
+            // ends the flow as a failure.
+            Way::TargetSendsCancel | Way::TargetSendsCancelAtPick => (FlowEnd::Failed, false),
             Way::OwnerDenies | Way::TargetDenies => (FlowEnd::Denied, false),
             Way::Linked | Way::GrantLinked => (FlowEnd::Linked, false),
         }
@@ -913,6 +924,11 @@ async fn drive_way_peer(io: DuplexStream, local: DeviceId, way: Way) -> Option<S
             let mut script = Script::answer(io, &local, kind).await?;
             match way {
                 Way::TargetCloses => return None,
+                Way::TargetSendsCancel => script.send(&LinkMsg::LinkCancel {}).await?,
+                Way::TargetSendsCancelAtPick => {
+                    script.send(&LinkMsg::VerifyStart {}).await?;
+                    script.send(&LinkMsg::LinkCancel {}).await?;
+                }
                 Way::TargetDenies => script.send(&LinkMsg::LinkDeny { reason: None }).await?,
                 Way::PickWindowEnds => script.send(&LinkMsg::VerifyStart {}).await?,
                 Way::DialerWrongPick => {
@@ -1027,8 +1043,11 @@ async fn run_way(way: Way) -> Option<FlowEnd> {
 /// close the stream after a correct pick, before its `link_ack`. The
 /// owner never answers, or the person picks a wrong card. The owner
 /// denies, or the flow links. At the initiator the user cancels, or the
-/// target closes the stream. The person picks no card, or picks a wrong
-/// card. The target denies, or the flow links.
+/// target closes the stream. The target can also send `link_cancel`,
+/// while its owner decides or while the person at a grant dialer picks.
+/// The person picks no card, or picks a wrong card. The target denies,
+/// or the flow links. A cancel of the target is a failed flow: the
+/// protocol gives that end no cancel.
 ///
 /// Each result names its end: cancelled by the requester, closed by
 /// the peer, expired, failed, denied, or linked. A close of the stream
@@ -1038,7 +1057,9 @@ async fn run_way(way: Way) -> Option<FlowEnd> {
 ///
 /// Falsification: name a closed stream as the cancel of the requester
 /// in `read_failure_end` of `lptr-trust/src/wire.rs`. The rows of a
-/// closed stream then go RED.
+/// closed stream then go RED. Name the cancel of the target as the
+/// cancel of the requester in `run_initiator_flow`. That row then goes
+/// RED too.
 #[tokio::test(start_paused = true)]
 async fn flow_end_names_the_way() {
     let (lines, _guard) = capture();
@@ -1052,6 +1073,8 @@ async fn flow_end_names_the_way() {
         Way::Linked,
         Way::UserCancels,
         Way::TargetCloses,
+        Way::TargetSendsCancel,
+        Way::TargetSendsCancelAtPick,
         Way::PickWindowEnds,
         Way::DialerWrongPick,
         Way::TargetDenies,
