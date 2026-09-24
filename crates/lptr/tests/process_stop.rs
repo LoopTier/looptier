@@ -787,3 +787,196 @@ async fn lan_service_stop_leaves_no_child() {
     assert_ne!(first.code, 0, "the first command line reports the end");
     assert_ne!(second.code, 0, "the second command line reports the end");
 }
+
+/// Run one `lptr` command against a data directory and collect the output.
+async fn run_in(dir: &Path, arguments: &[&str]) -> Output {
+    let mut command = Fixture::command(dir, "C");
+    command.args(arguments);
+    wait_for_output(Guard::new(
+        command.spawn().expect("the lptr binary must start"),
+    ))
+    .await
+}
+
+/// The `processes` array of a JSON process list that passed.
+fn process_rows(output: &Output) -> Vec<serde_json::Value> {
+    assert_eq!(output.code, 0, "the list must pass: {}", output.stderr);
+    let json: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the list must be JSON");
+    json["processes"]
+        .as_array()
+        .expect("the list holds processes")
+        .clone()
+}
+
+/// The terminal sessions of the holder stand in the registry, and the
+/// stop of each names how its shell ended.
+///
+/// The Target is a real `lptr service run` process without local
+/// discovery. The Controller starts three sessions: a normal shell, a
+/// shell that exits with code 7 on SIGHUP, and a shell that ignores
+/// SIGHUP. `process list` on the Target shows one entry of the terminal
+/// kind per session: its ID is the session ID, and it names the creator,
+/// the shell PID, the shell as the command, and the start directory. It
+/// holds no `session` field. `process show` gives the same entry. After a
+/// stop and a start of the Service the list holds the same rows. `process
+/// stop` of each entry then names signal 1, the own code 7, and the shell
+/// that still runs as process N. No line names signal 15. The sessions
+/// leave the list, and the shell of the third one runs on.
+///
+/// Falsification: let `ProcessRegistry::rows` leave the mirror out. The
+/// list then holds no entry, and the first count assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn session_entry_results() {
+    use common::holders::{HolderGuard, alive, send_signal, wait_until};
+    use common::seeded::{Markers, identity_id, write_trust_named};
+
+    let english = catalog("en");
+    let mut controller = Service::start();
+    controller.serve_ipc();
+    let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    let _guard = HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
+    common::write_identity(target_dir.path());
+    write_trust_named(
+        target_dir.path(),
+        &[(
+            controller.dir(),
+            Markers {
+                grant: Some(1_789_000_000),
+                link: None,
+            },
+            "desk",
+        )],
+    );
+    let mut target = common::ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    controller.seed_peer_process(target_dir.path(), "target", target.port);
+    let (target_id, _) = identity_id(target_dir.path());
+    let prefix = target_id[..12].to_string();
+
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let cwd = work.path().display().to_string();
+    let shell = |name: &str, body: &str| {
+        use std::os::unix::fs::PermissionsExt;
+        let path = work.path().join(name);
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\n{body}\nwhile :; do sleep 1; done\n"),
+        )
+        .expect("the script must be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        path.display().to_string()
+    };
+    let coded = shell("coded-shell", "trap 'exit 7' HUP");
+    let deaf = shell("deaf-shell", "trap '' HUP");
+    let sessions = [("plain", "/bin/sh"), ("coded", &coded), ("deaf", &deaf)];
+    for (name, shell) in sessions {
+        let started = run_in(
+            controller.dir(),
+            &[
+                "terminal", "new", &prefix, "-d", "--name", name, "--shell", shell, "--cwd", &cwd,
+            ],
+        )
+        .await;
+        assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    }
+    let listed = run_in(controller.dir(), &["terminal", "list", &prefix, "--json"]).await;
+    assert_eq!(listed.code, 0, "the list must pass: {}", listed.stderr);
+    let listed: serde_json::Value =
+        serde_json::from_slice(&listed.stdout).expect("the list must be JSON");
+    let session = |name: &str| -> (String, i64) {
+        let row = listed["sessions"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|row| row["name"] == name))
+            .unwrap_or_else(|| panic!("the session {name} must run"));
+        (
+            row["id"].as_str().unwrap_or_default().to_string(),
+            row["shell_pid"].as_i64().unwrap_or_default(),
+        )
+    };
+
+    let rows = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert_eq!(rows.len(), 3, "one entry per session: {rows:?}");
+    for (index, (name, shell)) in sessions.iter().enumerate() {
+        let (id, pid) = session(name);
+        let row = &rows[index];
+        assert_eq!(row["id"], id.as_str(), "the entry ID is the session ID");
+        assert_eq!(row["kind"], "terminal");
+        assert_eq!(
+            row["controller_short_id"],
+            controller.short_id(),
+            "the creator"
+        );
+        assert_eq!(row["controller_name"], "desk", "the name of the creator");
+        assert_eq!(row["pid"], pid, "the shell PID");
+        assert_eq!(row["command"], *shell, "the shell is the command");
+        assert_eq!(row["cwd"], cwd.as_str(), "the start directory");
+        assert_eq!(row["state"], "running");
+        assert!(
+            row["session"].is_null(),
+            "a session entry holds no session field"
+        );
+    }
+    let (deaf_id, deaf_pid) = session("deaf");
+    let deaf_pid = i32::try_from(deaf_pid).expect("the pid must fit");
+    let shown = run_in(target_dir.path(), &["process", "show", &deaf_id, "--json"]).await;
+    assert_eq!(shown.code, 0, "the show must pass: {}", shown.stderr);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&shown.stdout).expect("the show must be JSON");
+    assert_eq!(shown, rows[2], "the show gives the entry of the list");
+
+    // The stop of the Service: SIGINT, as Ctrl-C sends it.
+    send_signal(target.pid(), libc::SIGINT);
+    assert!(
+        target.wait(Duration::from_secs(20)).is_some(),
+        "the Service must stop on SIGINT"
+    );
+    let _target_again = common::ServiceProcess::builder(target_dir.path())
+        .without_local_discovery()
+        .start();
+    let again = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert_eq!(again, rows, "the same rows after the restart");
+
+    let stops = [
+        (
+            "plain",
+            english.msg_process_stopped(&session("plain").0, 1, "SIGHUP"),
+        ),
+        ("coded", english.msg_process_exited(&session("coded").0, 7)),
+        (
+            "deaf",
+            english.msg_process_still_running(&deaf_id, deaf_pid.unsigned_abs()),
+        ),
+    ];
+    for (name, line) in stops {
+        let stopped = run_in(target_dir.path(), &["process", "stop", &session(name).0]).await;
+        assert_eq!(
+            stopped.code, 0,
+            "the stop of {name} must pass: {}",
+            stopped.stderr
+        );
+        let text = stopped.stdout_text();
+        assert_eq!(text.trim_end(), line, "the stop of {name} names its end");
+        assert!(
+            !text.contains(SIGTERM_NAME),
+            "no fallback to signal 15: {text}"
+        );
+    }
+    assert!(alive(deaf_pid), "the shell that ignores SIGHUP runs on");
+    let after = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+    assert!(
+        after.is_empty(),
+        "the stopped sessions leave the list: {after:?}"
+    );
+
+    // The case ends the shell that it left behind, with its group.
+    send_signal(-deaf_pid, libc::SIGKILL);
+    assert!(
+        wait_until(Duration::from_secs(10), || !alive(deaf_pid)),
+        "the case leaves no shell behind"
+    );
+}

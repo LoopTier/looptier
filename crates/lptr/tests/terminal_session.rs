@@ -51,7 +51,8 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 /// unreadable directory, and a missing shell give `cwd_missing`,
 /// `cwd_unreadable`, and `shell_invalid`, exit code 1. No refusal leaves
 /// a session, a registry entry, or a process: the only child of the
-/// holder stays the shell of `build`.
+/// holder stays the shell of `build`, and the process list of the Target
+/// holds the entry of `build` alone.
 ///
 /// Falsification: let `SessionTable::pick_name` accept a name in use. The
 /// second start then passes, and its exit code assertion goes RED.
@@ -143,11 +144,22 @@ async fn new_options() {
         .filter_map(|session| session["name"].as_str())
         .collect();
     assert_eq!(names, vec!["build"], "no refusal leaves a session");
+    let build_id = list["sessions"][0]["id"].clone();
+    let processes = fixture.target_run(&["process", "list", "--json"]).await;
     assert_eq!(
-        fixture.target.daemon().processes().len(),
-        0,
-        "no refusal leaves a registry entry"
+        processes.code, 0,
+        "the list must pass: {}",
+        processes.stderr
     );
+    let processes: serde_json::Value =
+        serde_json::from_slice(&processes.stdout).expect("the list must be JSON");
+    let ids: Vec<&serde_json::Value> = processes["processes"]
+        .as_array()
+        .expect("the list holds processes")
+        .iter()
+        .map(|row| &row["id"])
+        .collect();
+    assert_eq!(ids, vec![&build_id], "no refusal leaves a registry entry");
     assert_eq!(
         children_of(holder[0]),
         vec![build_shell],
@@ -1046,9 +1058,10 @@ async fn reattach_shows_time_away() {
 
 /// The exit of the shell ends the terminal session.
 ///
-/// Two clients attach. The shell of one exits with code 4. Both clients
-/// print the end line and exit with code 0. The list no longer shows the
-/// session, and the process list shows no process.
+/// Two clients attach. The process list of the Target shows the session
+/// as one entry with its shell PID. The shell of one exits with code 4.
+/// Both clients print the end line and exit with code 0. The list no
+/// longer shows the session, and the process list shows no process.
 ///
 /// Falsification: let the pane task close the queues of the clients
 /// without `session_exit`. The relay then reports `holder_lost` at the
@@ -1073,6 +1086,20 @@ async fn shell_exit_ends_session() {
         .and_then(|pid| i32::try_from(pid).ok())
         .expect("the list names the shell");
     assert!(common::holders::alive(shell), "the shell runs first");
+    let before = fixture.target_run(&["process", "list", "--json"]).await;
+    let before: serde_json::Value =
+        serde_json::from_slice(&before.stdout).expect("the list must be JSON");
+    let rows = before["processes"]
+        .as_array()
+        .expect("the list holds processes");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the registry holds the session first: {before}"
+    );
+    assert_eq!(rows[0]["id"], sessions[0]["id"], "the entry is the session");
+    assert_eq!(rows[0]["kind"], "terminal");
+    assert_eq!(rows[0]["pid"], shell, "the entry names the shell");
     first.type_bytes(b"exit 4\r");
     let line = cat.getn1("msg-session-ended-code", "code", 4);
     for client in [&mut first, &mut second] {
