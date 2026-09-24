@@ -42,7 +42,8 @@
 //! - In origin mode, a restored cursor stays above the region bottom.
 //! - Any ESC ends a DCS string, as in the `vte` parser.
 //! - A resize ends the repeat state of REP.
-//! - In a pane of one row, a line feed at the bottom scrolls the row away.
+//! - In a pane of one row, a line feed at the bottom scrolls the row away,
+//!   also with no scrollback. RI and SD at the top make the row empty.
 //! - The grid keeps the new-line mode (LNM, mode 20).
 //!
 //! # The wrap sequence
@@ -164,12 +165,13 @@ pub const DEFAULT_SCROLLBACK_LINES: usize = 5000;
 /// The most scrollback lines of a pane. A larger value counts as this one.
 pub const MAX_SCROLLBACK_LINES: usize = 10_000;
 
-/// The byte budget of the scrollback of one pane, counted in bytes of the
-/// cell encoding.
+/// The byte budget of the scrollback lines of one pane.
 ///
-/// At the budget, the scrollback drops its oldest ten percent. The visible
-/// screens do not count against the budget; the holder bounds them by the
-/// size of the pane.
+/// The budget counts each scrollback line with the capacity of its
+/// buffers. At the budget, the scrollback drops its oldest ten percent.
+/// The visible screens do not count against the budget; the holder bounds
+/// them by the size of the pane. The free slots of the list of scrollback
+/// lines do not count either. The line cap bounds them.
 pub const MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
 /// What a grid reports after a feed: the answers to the queries of a
@@ -357,7 +359,7 @@ impl PaneGrid {
     /// The count covers the fixed parts of the grid and the capacities of
     /// its buffers. These buffers are the rows of both screens, the
     /// scrollback, the tab stops, the titles, and the decoder buffers. The
-    /// overhead of the allocator is not in it. The scrollback part stays
+    /// overhead of the allocator is not in it. The scrollback lines stay
     /// under [`MEMORY_BUDGET_BYTES`]; the visible rows can use more.
     pub fn memory_bytes(&self) -> usize {
         std::mem::size_of::<PaneGrid>() + self.screen.heap_bytes() + self.decoder.heap_bytes()
