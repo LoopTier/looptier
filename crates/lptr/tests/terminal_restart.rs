@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use common::ServiceProcess;
 use common::holders::{HolderGuard, alive, holder_pids, send_signal, wait_until};
+use common::pty::{PTY_BOUND, PtyClient};
 use common::seeded::{Markers, write_trust};
 use common::services::{Fixture, Service};
 use common::write_identity;
@@ -28,6 +29,12 @@ fn english() -> Catalog {
     Catalog::load(&["en".parse().expect("a valid language tag")])
 }
 
+/// A text without its white space, so a line that the screen wrapped
+/// still matches.
+fn squash(text: &str) -> String {
+    text.split_whitespace().collect()
+}
+
 /// Write a shell script that counts once in each fifth of a second.
 ///
 /// The script writes the count into `counter`. The holder runs it as the
@@ -35,7 +42,7 @@ fn english() -> Catalog {
 fn counting_shell(dir: &Path, counter: &Path) -> PathBuf {
     let path = dir.join("count-shell");
     let script = format!(
-        "#!/bin/sh\nn=0\nwhile :; do n=$((n+1)); echo $n > \"{}\"; sleep 0.2; done\n",
+        "#!/bin/sh\nn=0\nwhile :; do n=$((n+1)); echo $n > \"{}\"; echo count $n; sleep 0.2; done\n",
         counter.display()
     );
     std::fs::write(&path, script).expect("the script must be written");
@@ -65,14 +72,15 @@ fn count_passes(counter: &Path, value: u64) -> bool {
 ///
 /// A client attaches to a session over the whole path. The path holds the
 /// CLI socket of the Controller, the Session, the Target relay, and the
-/// holder. The
-/// holder then dies by SIGKILL. The client gets the error `holder_lost`
-/// as the final reply. A list then shows no session. The next
-/// `terminal new -d` starts a new holder with another process ID.
+/// holder. A `terminal attach` client on a pty attaches too. The holder
+/// then dies by SIGKILL. The first client gets the error `holder_lost` as
+/// the final reply. The attach client prints the `holder_lost` line and
+/// exits with code 1. A list then shows no session. The next `terminal
+/// new -d` starts a new holder with another process ID.
 ///
 /// Falsification: in `relay` of `process/terminal.rs`, drop the
-/// `holder_lost` error at the end of the holder connection. The client then gets the lost Session, and
-/// the code assertion goes RED.
+/// `holder_lost` error at the end of the holder connection. The client
+/// then gets the lost Session, and the code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn holder_death_is_reported() {
     let fixture = Fixture::start(1).await;
@@ -112,11 +120,44 @@ async fn holder_death_is_reported() {
         other => panic!("the attach must pass, got {other:?}"),
     }
 
+    let mut attached = PtyClient::spawn(
+        fixture.controllers[0].dir(),
+        &["terminal", "attach", &prefix, "keep"],
+        &[],
+        80,
+        24,
+    );
+    attached.type_bytes(b"echo joined-$((6*7))\r");
+    assert!(
+        attached.wait_text("joined-42", PTY_BOUND),
+        "the attach client joins"
+    );
+
     send_signal(first_holder[0], libc::SIGKILL);
-    match read_server_msg(&mut reader)
-        .await
-        .expect("an answer must come")
-    {
+    let status = attached
+        .wait_exit(PTY_BOUND)
+        .expect("the attach client must end");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a lost holder gives the exit code 1"
+    );
+    assert!(
+        squash(&attached.screen_text()).contains(&squash(&english().get("error-holder-lost"))),
+        "the attach client prints the holder_lost line: {}",
+        attached.screen_text()
+    );
+    // The first client skips the events of the pane up to its final reply.
+    let last = loop {
+        match read_server_msg(&mut reader)
+            .await
+            .expect("an answer must come")
+        {
+            ServerMsg::Update { .. } => continue,
+            other => break other,
+        }
+    };
+    match last {
         ServerMsg::Final {
             ok: false,
             error: Some(error),
@@ -158,10 +199,11 @@ async fn holder_death_is_reported() {
 /// A terminal session survives a stop and a start of the Service.
 ///
 /// The Target runs as its own `lptr service run` process. A session runs
-/// a shell that counts. SIGINT stops the Service. The holder keeps its
-/// process ID and the shell keeps counting. After the new start of the
-/// Service, a list shows the session again within 5 seconds, with the
-/// same shell.
+/// a shell that counts, and a client is attached. SIGINT stops the
+/// Service. The client reports the lost Session and exits with code 1.
+/// The holder keeps its process ID and the shell keeps counting. After
+/// the new start of the Service, a list shows the session again within 5
+/// seconds. A new attach within 5 seconds shows the counter with no gap.
 ///
 /// Falsification: set `kill_on_drop(true)` on the holder start in
 /// `client::start`. The stop of the Service then drops the child handle
@@ -220,12 +262,34 @@ async fn session_survives_service_restart() {
     assert!(count_passes(&counter, 0), "the shell counts");
     let holder = holder_pids(target_dir.path());
     assert_eq!(holder.len(), 1, "one holder runs");
+    let mut attached = PtyClient::spawn(
+        controller.dir(),
+        &["terminal", "attach", &prefix, "count"],
+        &[],
+        80,
+        24,
+    );
+    assert!(
+        attached.wait_text("count ", PTY_BOUND),
+        "the client shows the counter"
+    );
 
     // The stop of the Service: SIGINT, as Ctrl-C sends it.
     send_signal(target.pid(), libc::SIGINT);
     assert!(
         target.wait(WAIT_BOUND).is_some(),
         "the Service must stop on SIGINT"
+    );
+    let status = attached.wait_exit(PTY_BOUND).expect("the client must end");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "a lost Session gives the exit code 1"
+    );
+    assert!(
+        squash(&attached.screen_text()).contains(&squash(&english().get("error-session-lost"))),
+        "the client reports the lost Session: {}",
+        attached.screen_text()
     );
     let at_stop = count(&counter);
     assert!(count_passes(&counter, at_stop + 2), "the shell counts on");
@@ -260,6 +324,38 @@ async fn session_survives_service_restart() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     assert!(shown, "the list shows the session within 5 seconds");
+    let mut again = PtyClient::spawn(
+        controller.dir(),
+        &["terminal", "attach", &prefix, "count"],
+        &[],
+        80,
+        24,
+    );
+    let counts = |state: &lptr_grid::testing::State| -> Vec<u64> {
+        (0..state.rows)
+            .filter_map(|row| state.text(row).strip_prefix("count ")?.trim().parse().ok())
+            .collect()
+    };
+    assert!(
+        again.wait_screen(PTY_BOUND, |state| counts(state).len() >= 20),
+        "the new attach shows the counter: {}",
+        again.screen_text()
+    );
+    assert!(
+        back.elapsed() < Duration::from_secs(5),
+        "the attach within 5 seconds"
+    );
+    let shown_counts = counts(&again.state());
+    assert!(
+        shown_counts.windows(2).all(|two| two[1] == two[0] + 1),
+        "the counter has no gap: {shown_counts:?}"
+    );
+    assert!(
+        shown_counts.last().copied().unwrap_or(0) > at_stop,
+        "the counter went on across the stop"
+    );
+    again.type_bytes(b"\x1cd");
+    assert_eq!(again.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
     assert_eq!(
         holder_pids(target_dir.path()),
         holder,

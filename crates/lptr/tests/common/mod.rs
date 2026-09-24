@@ -3,6 +3,7 @@
 pub mod headscale;
 pub mod holders;
 pub mod link;
+pub mod pty;
 pub mod seeded;
 pub mod services;
 
