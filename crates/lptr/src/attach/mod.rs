@@ -370,8 +370,8 @@ async fn attach_loop(
                     send(writer, &SessionMsg::Detach {}).await;
                     return Outcome::Detached;
                 };
-                // The keys of one read go out together, so a mouse report
-                // that the matcher split stays whole for the translation.
+                // The keys of one read go out together. A mouse report that
+                // the matcher split thus stays whole for the translation.
                 let mut outgoing = Vec::new();
                 let mut detach = false;
                 for action in matcher.feed(&chunk) {

@@ -955,8 +955,8 @@ fn wait_lines(path: &std::path::Path, count: usize) -> Vec<String> {
 /// then attaches at 100 by 30. The last interactive attach owns the size,
 /// so A keeps it. The view program fills the pane with a pattern.
 ///
-/// - The cursor at column 90 and row 28 gives B at 60 by 20 the columns
-///   40 to 99 and the rows 10 to 29: the far-edge rule of tmux.
+/// - B at 60 by 20 with the cursor at column 90 and row 28 shows the
+///   columns 40 to 99 and the rows 10 to 29. That is the far-edge rule.
 /// - The cursor at column 50 and row 10 fits in B at 60 by 20. The view
 ///   then starts at the top left. With a pane of less than two views,
 ///   the tmux rule never centers the cursor.
@@ -966,8 +966,8 @@ fn wait_lines(path: &std::path::Path, count: usize) -> Vec<String> {
 /// - The cursor style of the pane reaches both B terminals. After the
 ///   detach they have the default style again.
 /// - A mouse click of B reaches the pane at the local cell plus the view
-///   offset, in the SGR and in the X10 form. A click outside the pane
-///   goes nowhere.
+///   offset. The case sends the SGR form and the X10 form. A click
+///   outside the pane goes nowhere.
 ///
 /// Falsification: in `translate` of `attach/mouse.rs`, skip the offset.
 /// The SGR click then reaches the pane at the local cell, and the report

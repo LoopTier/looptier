@@ -244,8 +244,8 @@ fn parse_utf8(bytes: &[u8]) -> Parsed {
 
 /// Move one report into the pane, and encode it again.
 ///
-/// The answer is nothing for a report outside the pane, and for one that
-/// the form cannot hold after the move.
+/// The answer is nothing for a report outside the pane. It is also
+/// nothing when the form cannot hold the report after the move.
 fn translate(report: Report, view: &MouseView, encoding: MouseEncoding) -> Option<Vec<u8>> {
     if report.col == 0 || report.row == 0 {
         return None;

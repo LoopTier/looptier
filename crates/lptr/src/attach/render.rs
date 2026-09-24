@@ -185,9 +185,9 @@ impl Replica {
 ///
 /// 1. The offset is 0 while the cursor fits in the view.
 /// 2. When the cursor is within one view of the far edge, the view ends
-///    at that edge: the offset is the pane size minus the view size.
-/// 3. Else the cursor column is in the center of the view, and the cursor
-///    row is the last row of the view.
+///    at that edge. The offset is then the pane size minus the view size.
+/// 3. Else the cursor column is in the center of the view. The cursor row
+///    is the last row of the view.
 ///
 /// A hidden cursor gives the top-left part.
 pub fn view_offset(
@@ -210,7 +210,7 @@ pub fn view_offset(
 
 /// The offset of a view on one axis.
 ///
-/// `at` is the cursor, `pane` and `view` are sizes, and `inner` is the
+/// `at` is the cursor, and `pane` and `view` are sizes. `inner` is the
 /// offset when the cursor is far from both edges.
 fn axis_offset(at: u16, pane: u16, view: u16, inner: u16) -> u16 {
     if at < view {
@@ -653,9 +653,9 @@ mod tests {
 
     /// A frame clips the pane to the view of a local terminal.
     ///
-    /// Every cell of a 100 by 30 pane holds a character of a pattern. The
-    /// cursor at column 90 and row 28 gives a 60 by 20 terminal the
-    /// columns 40 to 99 and the rows 10 to 29. The cursor at column 50
+    /// Every cell of a 100 by 30 pane holds a character of a pattern. A
+    /// 60 by 20 terminal and the cursor at column 90 and row 28 give the
+    /// view of the columns 40 to 99. The rows are 10 to 29. The cursor at column 50
     /// and row 10 fits, so the view starts at the top left. A hidden
     /// cursor gives the top-left part too. A 140 by 40 terminal shows the
     /// pane at the top left. The text of an earlier frame outside the
@@ -771,7 +771,7 @@ mod tests {
     }
 
     /// Check that a local screen shows the 100 by 30 pattern pane at an
-    /// offset, and blank cells outside the pane.
+    /// offset. The cells outside the pane must be blank.
     fn assert_view(screen: &PaneGrid, offset: (u16, u16)) {
         let (cols, rows) = screen.size();
         for row in 0..rows {
