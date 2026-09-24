@@ -1,0 +1,301 @@
+//! The pane grid of LoopTier: one terminal screen with its scrollback.
+//!
+//! A session holder feeds the bytes of a pseudo-terminal into a
+//! [`PaneGrid`]. The grid parses them with the `vte` parser and keeps the
+//! screen state: the rows, the cursor, the pen, the modes, and the
+//! scrollback. The holder writes the [`Replies`] of [`PaneGrid::feed`] back
+//! to the pseudo-terminal. A client that attaches later gets a
+//! [`Snapshot`]. The bytes of the snapshot rebuild the same state in a new
+//! grid of the same size. The client then feeds the next output into that
+//! grid, and the two grids stay equal.
+//!
+//! # Design reference
+//!
+//! The design follows the tmux terminal multiplexer: the grid (`grid.c`,
+//! `grid-view.c`), the screen (`screen.c`), the screen writer
+//! (`screen-write.c`), and the input parser (`input.c`). tmux is under the
+//! ISC license. This crate copies no tmux code; it takes the ideas only:
+//!
+//! - The cell encoding: a five-byte compact cell for plain text, and an
+//!   extended cell for wide text, clusters, direct colors, and the other
+//!   rare attributes.
+//! - A wrap flag on each line.
+//! - The scrollback with a line cap that drops the oldest ten percent at
+//!   the cap. This crate adds a byte budget with the same rule.
+//! - The rules for wide characters, combining marks, the pending wrap, the
+//!   scroll region, the alternate screen, and a change of the height.
+//!
+//! The grid does not reflow text on a width change. It keeps the cells past
+//! the new width and cuts them on read.
+//!
+//! # Differences from tmux
+//!
+//! A snapshot must rebuild every state exactly, so a few rules differ from
+//! tmux. The comments of the code give the details.
+//!
+//! - A flag, a skin-tone modifier, or a character after a zero width
+//!   joiner joins a cell only right after the print of that cell.
+//! - A join that widens a cell needs room for the second column.
+//! - An erase, an insert, or a delete that cuts a wide character clears
+//!   both of its columns.
+//! - ICH and IL with a large count clear all the cells or rows they move.
+//! - In origin mode, a restored cursor stays above the region bottom.
+//! - Any ESC ends a DCS string, as in the `vte` parser.
+//! - A resize ends the repeat state of REP.
+//!
+//! # Mode bits
+//!
+//! [`Snapshot::modes`] is a bit set. The constants of the [`mode`] module
+//! name the bits:
+//!
+//! | Bit | Constant | Mode |
+//! | --- | --- | --- |
+//! | 0 | [`mode::CURSOR_VISIBLE`] | the cursor is visible (DECTCEM, `?25`) |
+//! | 1 | [`mode::INSERT`] | insert mode (IRM, `4`) |
+//! | 2 | [`mode::APPLICATION_CURSOR_KEYS`] | application cursor keys (DECCKM, `?1`) |
+//! | 3 | [`mode::APPLICATION_KEYPAD`] | application keypad (DECKPAM, `ESC =`) |
+//! | 4 | [`mode::AUTOWRAP`] | automatic wrap (DECAWM, `?7`) |
+//! | 5 | [`mode::MOUSE_NORMAL`] | mouse press reports (`?1000`) |
+//! | 6 | [`mode::MOUSE_BUTTON_EVENT`] | mouse press and drag reports (`?1002`) |
+//! | 7 | [`mode::MOUSE_ANY_EVENT`] | mouse reports of all motion (`?1003`) |
+//! | 8 | [`mode::MOUSE_UTF8`] | UTF-8 mouse coordinates (`?1005`) |
+//! | 9 | [`mode::MOUSE_SGR`] | SGR mouse reports (`?1006`) |
+//! | 10 | [`mode::CURSOR_BLINKING`] | the cursor blinks (`?12`, DECSCUSR) |
+//! | 12 | [`mode::BRACKETED_PASTE`] | bracketed paste (`?2004`) |
+//! | 13 | [`mode::FOCUS_EVENTS`] | focus reports (`?1004`) |
+//! | 14 | [`mode::ORIGIN`] | origin mode (DECOM, `?6`) |
+//! | 15 | [`mode::SYNCHRONIZED_OUTPUT`] | synchronized output (`?2026`) |
+//! | 16 | [`mode::ALTERNATE_SCREEN`] | the alternate screen is on (`?47`, `?1047`, `?1049`) |
+//!
+//! Bit 11 and bits 17 to 31 are not in use. At most one of the three mouse
+//! tracking bits is set.
+
+mod cell;
+mod decode;
+mod grid;
+mod replies;
+mod screen;
+mod snapshot;
+#[cfg(feature = "test-util")]
+pub mod testing;
+mod width;
+
+use decode::Decoder;
+use screen::Screen;
+
+/// The bits of [`Snapshot::modes`]. The crate documentation lists them.
+pub mod mode {
+    /// The cursor is visible (DECTCEM, private mode 25).
+    pub const CURSOR_VISIBLE: u32 = 1 << 0;
+    /// Insert mode (IRM, mode 4).
+    pub const INSERT: u32 = 1 << 1;
+    /// The cursor keys send the application form (DECCKM, private mode 1).
+    pub const APPLICATION_CURSOR_KEYS: u32 = 1 << 2;
+    /// The keypad sends the application form (DECKPAM, `ESC =`).
+    pub const APPLICATION_KEYPAD: u32 = 1 << 3;
+    /// Text wraps at the right margin (DECAWM, private mode 7).
+    pub const AUTOWRAP: u32 = 1 << 4;
+    /// Mouse reports of button presses and releases (private mode 1000).
+    pub const MOUSE_NORMAL: u32 = 1 << 5;
+    /// Also mouse reports of motion with a button down (private mode 1002).
+    pub const MOUSE_BUTTON_EVENT: u32 = 1 << 6;
+    /// Also mouse reports of all motion (private mode 1003).
+    pub const MOUSE_ANY_EVENT: u32 = 1 << 7;
+    /// Mouse reports use UTF-8 coordinates (private mode 1005).
+    pub const MOUSE_UTF8: u32 = 1 << 8;
+    /// Mouse reports use the SGR form (private mode 1006).
+    pub const MOUSE_SGR: u32 = 1 << 9;
+    /// The cursor blinks (private mode 12, or DECSCUSR).
+    pub const CURSOR_BLINKING: u32 = 1 << 10;
+    /// A paste comes between bracket marks (private mode 2004).
+    pub const BRACKETED_PASTE: u32 = 1 << 12;
+    /// The program wants focus reports (private mode 1004).
+    pub const FOCUS_EVENTS: u32 = 1 << 13;
+    /// Cursor rows count from the top of the scroll region (DECOM,
+    /// private mode 6).
+    pub const ORIGIN: u32 = 1 << 14;
+    /// The program holds its output for one frame (private mode 2026).
+    pub const SYNCHRONIZED_OUTPUT: u32 = 1 << 15;
+    /// The alternate screen is on (private mode 47, 1047, or 1049).
+    pub const ALTERNATE_SCREEN: u32 = 1 << 16;
+
+    /// Every bit that a screen mode sets.
+    pub(crate) const SCREEN_BITS: u32 = CURSOR_VISIBLE
+        | INSERT
+        | APPLICATION_CURSOR_KEYS
+        | APPLICATION_KEYPAD
+        | AUTOWRAP
+        | MOUSE_NORMAL
+        | MOUSE_BUTTON_EVENT
+        | MOUSE_ANY_EVENT
+        | MOUSE_UTF8
+        | MOUSE_SGR
+        | CURSOR_BLINKING
+        | BRACKETED_PASTE
+        | FOCUS_EVENTS
+        | ORIGIN
+        | SYNCHRONIZED_OUTPUT;
+}
+
+/// The default number of scrollback lines of a pane.
+pub const DEFAULT_SCROLLBACK_LINES: usize = 5000;
+
+/// The most scrollback lines of a pane. A larger value counts as this one.
+pub const MAX_SCROLLBACK_LINES: usize = 10_000;
+
+/// The memory budget of one pane. It counts the rows of both screens and
+/// the scrollback in bytes of the cell encoding.
+///
+/// The visible rows get a fixed reserve at the most bytes that they can
+/// take. The scrollback gets the rest. The pane stays under the budget when
+/// the reserve alone is under it, which holds for every usual pane size.
+pub const MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes that a grid answers to the queries of a program.
+///
+/// The holder writes these bytes to the pseudo-terminal. A client grid
+/// ignores them: only the holder answers a query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Replies {
+    bytes: Vec<u8>,
+}
+
+impl Replies {
+    /// The reply bytes in the order of the queries.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Tells if no query came.
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Takes the reply bytes.
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
+    }
+}
+
+/// The cursor position, counted from 0 at the top left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cursor {
+    /// The column. It can equal the width: the next character then wraps
+    /// to the next row first.
+    pub col: u16,
+    /// The row.
+    pub row: u16,
+}
+
+/// The state of a grid for a client that attaches.
+///
+/// Feed [`Snapshot::data`] into a new grid of the same size. The new grid
+/// then has the same rows, cursor, pen, and modes. The scroll region, the
+/// tab stops, the saved cursors, and both screens are also the same. The
+/// scrollback is not in the snapshot; a client fetches it with
+/// [`PaneGrid::scrollback`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    /// The width in cells.
+    pub cols: u16,
+    /// The height in rows.
+    pub rows: u16,
+    /// The cursor position.
+    pub cursor: Cursor,
+    /// The modes as a bit set of the [`mode`] constants. The data sets
+    /// the same modes; this field serves a client without a grid.
+    pub modes: u32,
+    /// The escape sequences that rebuild the state.
+    pub data: Vec<u8>,
+}
+
+/// One terminal screen with its scrollback.
+///
+/// The grid holds no I/O. The holder feeds it the bytes of the
+/// pseudo-terminal; a client feeds it a snapshot and the output events.
+pub struct PaneGrid {
+    decoder: Decoder,
+    screen: Screen,
+}
+
+impl PaneGrid {
+    /// Makes an empty grid of `cols` by `rows` cells.
+    ///
+    /// A size of 0 counts as 1. `scrollback_lines` is the line cap of the
+    /// scrollback. A cap of 0 turns the scrollback off. A value above
+    /// [`MAX_SCROLLBACK_LINES`] counts as that maximum.
+    pub fn new(cols: u16, rows: u16, scrollback_lines: usize) -> PaneGrid {
+        PaneGrid {
+            decoder: Decoder::new(),
+            screen: Screen::new(
+                usize::from(cols),
+                usize::from(rows),
+                scrollback_lines.min(MAX_SCROLLBACK_LINES),
+            ),
+        }
+    }
+
+    /// Parses bytes of the pseudo-terminal and changes the state.
+    ///
+    /// The bytes can end anywhere, also inside a character or inside an
+    /// escape sequence. The next call goes on from there. Returns the
+    /// answers to the queries in the bytes.
+    pub fn feed(&mut self, bytes: &[u8]) -> Replies {
+        let mut replies = Vec::new();
+        self.decoder.feed(&mut self.screen, bytes, &mut replies);
+        Replies { bytes: replies }
+    }
+
+    /// Changes the size, with no reflow.
+    ///
+    /// A lower screen moves its top rows into the scrollback; a taller
+    /// screen takes them back. A narrower screen keeps the cells past the
+    /// new width and cuts them on read. Every line keeps its wrap flag.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.screen.resize(usize::from(cols), usize::from(rows));
+    }
+
+    /// Takes a snapshot of the state.
+    pub fn snapshot(&self) -> Snapshot {
+        let screen = &self.screen;
+        let mut modes = screen.modes & mode::SCREEN_BITS;
+        if screen.alternate_on() {
+            modes |= mode::ALTERNATE_SCREEN;
+        }
+        Snapshot {
+            cols: to_u16(screen.cols),
+            rows: to_u16(screen.rows),
+            cursor: Cursor {
+                col: to_u16(screen.cx),
+                row: to_u16(screen.cy),
+            },
+            modes,
+            data: snapshot::encode(screen, &self.decoder.tail()),
+        }
+    }
+
+    /// Returns scrollback lines as colored text, oldest first.
+    ///
+    /// Line 0 is the oldest line that the scrollback keeps. The result
+    /// holds the lines from `start` on, at most `count` of them. A range
+    /// past the end of the scrollback is cut to it. Each line starts and
+    /// ends in the default style.
+    pub fn scrollback(&self, start: usize, count: usize) -> Vec<Vec<u8>> {
+        let history = &self.screen.history;
+        let end = start.saturating_add(count).min(history.len());
+        (start..end)
+            .filter_map(|i| history.get(i))
+            .map(snapshot::history_line)
+            .collect()
+    }
+
+    /// The memory of the pane in bytes of the cell encoding: the rows of
+    /// both screens and the scrollback.
+    pub fn memory_bytes(&self) -> usize {
+        self.screen.memory_bytes()
+    }
+}
+
+fn to_u16(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
+}

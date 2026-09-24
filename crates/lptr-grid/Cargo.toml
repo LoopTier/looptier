@@ -1,0 +1,28 @@
+[package]
+name = "lptr-grid"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "LoopTier pane grid: a terminal screen with its scrollback and a snapshot encoder, on the vte parser."
+
+[features]
+# The integration tests compare two grids field by field. The view of
+# the inner state lives behind this feature.
+test-util = []
+
+[lints]
+workspace = true
+
+[dependencies]
+# The escape-sequence parser. Without the default `std` feature, the
+# parser keeps an OSC string in a fixed buffer. A string without an end
+# then cannot grow without bound.
+vte = { version = "=0.15.0", default-features = false }
+# The width of a character in cells. The grid calls only the width of
+# the non-CJK context, so the CJK tables stay out.
+unicode-width = { version = "0.2.2", default-features = false }
+
+[dev-dependencies]
+# The integration tests read the inner state through the test view.
+lptr-grid = { path = ".", features = ["test-util"] }
