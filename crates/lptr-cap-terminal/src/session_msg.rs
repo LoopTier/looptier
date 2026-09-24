@@ -912,18 +912,29 @@ pub fn encode(msg: &SessionMsg) -> Result<Vec<u8>, SessionMsgError> {
 /// Decode one message from a CBOR body.
 ///
 /// The body comes from the peer. The call checks the length of the body
-/// before it reads, and it checks every field bound after it reads. A
+/// before it reads, and it checks every field bound after it reads. The
+/// body holds exactly one CBOR value: a byte after it fails the decode. A
 /// body that fails a check is a protocol violation of the peer.
 pub fn decode(body: &[u8]) -> Result<SessionMsg, SessionMsgError> {
     if body.len() > MAX_BODY_BYTES {
         return Err(SessionMsgError::BodyTooLong { len: body.len() });
     }
+    let mut reader = std::io::Cursor::new(body);
     let msg: SessionMsg =
-        ciborium::de::from_reader_with_recursion_limit(body, CBOR_RECURSION_LIMIT).map_err(
+        ciborium::de::from_reader_with_recursion_limit(&mut reader, CBOR_RECURSION_LIMIT).map_err(
             |error| SessionMsgError::Decode {
                 detail: error.to_string(),
             },
         )?;
+    let read = usize::try_from(reader.position()).unwrap_or(usize::MAX);
+    if read != body.len() {
+        return Err(SessionMsgError::Decode {
+            detail: format!(
+                "{} bytes follow the message",
+                body.len().saturating_sub(read)
+            ),
+        });
+    }
     msg.check()?;
     Ok(msg)
 }

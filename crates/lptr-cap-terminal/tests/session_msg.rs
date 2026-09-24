@@ -861,6 +861,38 @@ fn hello_range_and_descriptor_rules() {
     }
 }
 
+/// A body holds exactly one message and nothing after it.
+///
+/// Every sample message decodes alone. The same body with one more byte,
+/// and a body with two whole messages, fail the decode.
+///
+/// Falsification: let `decode` skip the check that it read the whole
+/// body. The body with one more byte then decodes, and its assertion goes
+/// RED.
+#[test]
+fn trailing_bytes_rejected() {
+    for msg in every_message() {
+        let body = encode(&msg).expect("the sample must encode");
+        assert_eq!(decode(&body).expect("the sample must decode"), msg);
+        let mut longer = body.clone();
+        longer.push(0x00);
+        assert!(
+            matches!(decode(&longer), Err(SessionMsgError::Decode { .. })),
+            "one byte after {}",
+            type_of(&body)
+        );
+        let mut twice = body.clone();
+        twice.extend_from_slice(&body);
+        if twice.len() <= MAX_BODY_BYTES {
+            assert!(
+                matches!(decode(&twice), Err(SessionMsgError::Decode { .. })),
+                "two messages of {}",
+                type_of(&body)
+            );
+        }
+    }
+}
+
 /// Hostile bodies fail the decode.
 ///
 /// The cases cover an unknown type, a missing type, and a missing field.
