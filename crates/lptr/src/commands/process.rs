@@ -197,11 +197,11 @@ pub fn print_process_show_json(process: &ProcessInfo) {
 
 /// Print the line of the process that the stop ended.
 ///
-/// The line names the process and one of three ends. A signal comes with
-/// its number and its name; a number outside the table of the Service
-/// keeps the word of an unknown signal. An own exit code comes with the
-/// code. A terminal session whose shell still runs names the process ID
-/// of that shell.
+/// The line names the process and one of three ends. A signal comes with its
+/// number and its name. A number outside the table of the Service keeps the
+/// word of an unknown signal. An own exit code comes with the code. A
+/// terminal session whose shell still runs names the process ID of that
+/// shell.
 pub fn print_process_stopped(cat: &Catalog, result: &ProcessStopResult) {
     print_line(process_stopped_line(cat, result));
 }

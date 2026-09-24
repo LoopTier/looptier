@@ -1952,13 +1952,13 @@ mod tests {
     /// Show names the session, its creator, and each attached client with
     /// its Controller and its kind.
     ///
-    /// The session starts with the Controller `maker`. Client A attaches
-    /// as an interactive client of `alice`, and client B as a control
-    /// client of `bob`. The show by name and the show by ID both list the
-    /// two clients in the order of their attach, and `attached` is 2. The
-    /// client IDs are the IDs of the `attached` answers. After A detaches,
-    /// the show lists B alone. A selector that names nothing gives
-    /// `session_not_found` and nothing else.
+    /// The session starts with the Controller `maker`. Client A attaches as
+    /// an interactive client of `alice`, and client B as a control client of
+    /// `bob`. The show by name and the show by ID both list the two clients
+    /// in the order of their attach. `attached` is 2. The client IDs are the
+    /// IDs of the `attached` answers. After A detaches, the show lists B
+    /// alone. A selector that names nothing gives `session_not_found` and
+    /// nothing else.
     ///
     /// Falsification: let `register` drop the Controller of the request
     /// and keep the unknown one. The Controller assertion goes RED.
@@ -2112,15 +2112,15 @@ mod tests {
 
     /// A stop closes the pty only and reports how each shell ended.
     ///
-    /// Three sessions run a shell script each. The first keeps the
-    /// default action of SIGHUP, the second exits with code 7 on SIGHUP,
-    /// and the third ignores SIGHUP. Each script writes a line to a log
-    /// when SIGTERM comes. A client is attached to the first session.
-    /// The three stops run at once. The first gives signal 1, the second
-    /// code 7, and the third its own process ID after the wait of
-    /// [`STOP_WAIT`]. That shell still runs. The attached client gets
-    /// `session_exit` with the reason `stopped`. No session stays in the
-    /// list, and the log holds no SIGTERM line.
+    /// Three sessions run a shell script each. The first keeps the default
+    /// action of SIGHUP. The second exits with code 7 on SIGHUP. The third
+    /// ignores SIGHUP. Each script writes a line to a log when SIGTERM comes.
+    /// A client is attached to the first session. The three stops run at
+    /// once. The first gives signal 1, and the second gives code 7. The third
+    /// gives its own process ID after the wait of [`STOP_WAIT`]. That shell
+    /// still runs. The attached client gets `session_exit` with the reason
+    /// `stopped`. No session stays in the list, and the log holds no SIGTERM
+    /// line.
     ///
     /// Falsification: let the close branch of `pane::run` send SIGTERM to
     /// the shell before it drops the master end. Each script then writes
@@ -2191,11 +2191,11 @@ mod tests {
     /// A stop of a session whose shell ended reports that end, or names
     /// no session. It never reports a running shell.
     ///
-    /// The shell exits with code 3 at once. The stop then meets the
-    /// session in one of two states: the session left the table, or the
-    /// pane still ends its clients. The first gives `session_not_found`.
-    /// The second gives code 3 at once. The case runs 20 rounds, and
-    /// each stop answers within one second.
+    /// The shell exits with code 3 at once. The stop then meets the session
+    /// in one of two states. Either the session left the table, or the pane
+    /// still ends its clients. The first gives `session_not_found`. The
+    /// second gives code 3 at once. The case runs 20 rounds, and each stop
+    /// answers within one second.
     ///
     /// Falsification: let the task that reaps the shell after a close
     /// keep the watch and send no end (`pane::run`). A round that closes

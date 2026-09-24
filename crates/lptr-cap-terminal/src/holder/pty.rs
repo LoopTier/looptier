@@ -294,10 +294,10 @@ pub(crate) mod tests {
     /// is empty, and a later start works.
     ///
     /// The Service fills its registry with the terminal sessions from the
-    /// watch feed of the holder alone: the list at the start of a feed,
+    /// watch feed of the holder alone. The feed gives the list at its start,
     /// then `session_added` and `session_removed`. A feed runs through the
-    /// whole case. It gets no event for a failed start. A new feed after
-    /// the failures lists no session. The start without a fault gives one
+    /// whole case. It gets no event for a failed start. A new feed after the
+    /// failures lists no session. The start without a fault gives one
     /// `session_added` with the ID of that session.
     ///
     /// Falsification: map every open failure to `PtyUnavailable` in

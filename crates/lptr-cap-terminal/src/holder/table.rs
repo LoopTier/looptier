@@ -24,10 +24,10 @@ use crate::session_msg::{
 
 /// The number of events that may wait for one watcher.
 ///
-/// The Service reads its feed at once, and an event comes only at the
-/// start or the end of a session. A watcher that falls this far behind
-/// loses its feed: the holder closes it after the events that wait. The
-/// Service then connects again and reads the whole list.
+/// The Service reads its feed at once. An event comes only at the start or
+/// the end of a session. A watcher that falls this far behind loses its feed:
+/// the holder closes it after the events that wait. The Service then connects
+/// again and reads the whole list.
 pub(crate) const WATCH_BACKLOG: usize = 1024;
 
 /// The number of random draws for one free session ID.
@@ -346,11 +346,11 @@ mod tests {
 
     /// A watcher that reads nothing loses its feed at the backlog bound.
     ///
-    /// Watcher A reads nothing. Watcher B takes each event at once. The
-    /// table then gets [`WATCH_BACKLOG`] changes and one more. A holds
-    /// the list and every event up to the bound, and its queue closes:
-    /// its writer ends after the events that wait. A leaves the table. B
-    /// keeps its feed and gets every change.
+    /// Watcher A reads nothing. Watcher B takes each event at once. The table
+    /// then gets [`WATCH_BACKLOG`] changes and one more. A holds the list and
+    /// every event up to the bound. Its queue closes, so its writer ends
+    /// after the events that wait. A leaves the table. B keeps its feed and
+    /// gets every change.
     ///
     /// Falsification: drop the bound check of `announce`. The queue of A
     /// then stays open and grows, and the close assertion goes RED.

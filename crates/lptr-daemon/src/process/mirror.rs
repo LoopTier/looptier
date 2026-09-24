@@ -189,9 +189,9 @@ async fn run_feed(mut connection: HolderConnection, processes: Arc<ProcessRegist
 
 /// The registry entry of one terminal session.
 ///
-/// The entry names the session by its ID, the creator, the creation
-/// time, the start directory, the shell as the command text, and the
-/// process ID of the shell.
+/// The entry names the session by its ID. It also names the creator, the
+/// creation time, and the start directory. The shell is the command text, and
+/// the process ID is the one of the shell.
 pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
     HolderEntry {
         id: summary.id.clone(),

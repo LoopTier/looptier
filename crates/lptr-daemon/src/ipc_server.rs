@@ -4103,12 +4103,12 @@ mod tests {
     /// The show and the stop of a Controller take the answers of the
     /// Target in their order only.
     ///
-    /// A hostile Target can send any message. A `session_info_more`
-    /// first, a list part inside a show, and a list answer to a stop each
-    /// break the order: the flow reports a protocol violation, and the
-    /// client gets the lost Session. A show in two parts gives one final
-    /// with the clients of both parts. A stop answer of each form gives
-    /// its form. An error first gives that error.
+    /// A hostile Target can send any message. A `session_info_more` as the
+    /// first part breaks the order. A list part inside a show and a list
+    /// answer to a stop break it too. For each, the flow reports a protocol
+    /// violation, and the client gets the lost Session. A show in two parts
+    /// gives one final with the clients of both parts. A stop answer of each
+    /// form gives its form. An error first gives that error.
     ///
     /// Falsification: let `collect_show` take a `session_info_more` as
     /// the first part. The first violation assertion goes RED.

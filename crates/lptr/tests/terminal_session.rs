@@ -56,7 +56,7 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 ///
 /// Falsification: let `SessionTable::pick_name` accept a name in use. The
 /// second start then passes, and its exit code assertion goes RED. Let
-/// `ProcessRegistry::rows` leave the mirror of the holder out: the process
+/// `ProcessRegistry::rows` leave the mirror of the holder out. The process
 /// list then misses `build`, and the registry assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_options() {

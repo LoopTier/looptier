@@ -177,10 +177,10 @@ fn controller_text(short_id: &str, name: &str) -> String {
 
 /// Print one terminal session with its attached clients.
 ///
-/// The lines hold every field of a list row, then the creator, the
-/// process ID of the shell, and one line per attached client: its
-/// Controller, its attach time, and its kind. Every text of the Target
-/// stands in its visible form.
+/// The lines hold every field of a list row, then the creator and the process
+/// ID of the shell. One line per attached client follows with its Controller,
+/// its attach time, and its kind. Every text of the Target stands in its
+/// visible form.
 pub fn print_session_show(cat: &Catalog, result: &TerminalShowResult) {
     for line in session_show_lines(cat, result) {
         print_line(line);

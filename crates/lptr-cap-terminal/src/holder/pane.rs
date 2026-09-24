@@ -669,11 +669,11 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
 
 /// Serve the commands that come after the end of a pane.
 ///
-/// An attach that waited in the channel gets `attached` and then the end
-/// of the session, and its queue closes. A close gets the watch of the
-/// shell end: a stop of a session that just ended thus reports that end.
-/// Every other command goes nowhere. The call ends when every sender is
-/// gone: the table left the session, and each attached client left.
+/// An attach that waited in the channel gets `attached` and then the end of
+/// the session, and its queue closes. A close gets the watch of the shell
+/// end. A stop of a session that just ended thus reports that end. Every
+/// other command goes nowhere. The call ends when every sender is gone: the
+/// table left the session, and each attached client left.
 async fn serve_after_end(
     facts: &PaneFacts,
     end: PaneEnd,
@@ -1271,12 +1271,11 @@ mod tests {
     /// A close that meets a shell that already ended answers with that
     /// end at once.
     ///
-    /// The shell exits with code 1 before the task of the pane starts, and
-    /// a close waits in the command channel. The task sees both at once.
-    /// It takes the close first, or it ends the pane first and then serves
-    /// the close after the end. In every round the answer comes, and its
-    /// watch holds code 1 within one second. It never waits for a running
-    /// shell.
+    /// The shell exits with code 1 before the task of the pane starts. A
+    /// close waits in the command channel. The task sees both at once. It
+    /// takes the close first, or it ends the pane first and then serves the
+    /// close after the end. In every round the answer comes, and its watch
+    /// holds code 1 within one second. It never waits for a running shell.
     ///
     /// Falsification: let `serve_after_end` answer a close with a watch
     /// of its own that gets no value. The rounds that end the pane first

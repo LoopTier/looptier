@@ -1923,13 +1923,13 @@ mod tests {
     ///
     /// A real holder runs in this process with one session. Controller P
     /// attaches as a control client and names another Point in the
-    /// `controller` field. Controller Q shows the session: the client
-    /// carries the Device ID, the short ID, and the trust name of P. Q
-    /// then sends `watch` as its first message: that is no request, so the
-    /// Session closes with a protocol violation and no list comes. Q may
-    /// stop the session of another Controller, since a session belongs to
-    /// the Target: the stop answers signal 1, and P gets the end of the
-    /// session with the reason `stopped`.
+    /// `controller` field. Controller Q shows the session: the client carries
+    /// the Device ID, the short ID, and the trust name of P. Q then sends
+    /// `watch` as its first message. That is no request, so the Session
+    /// closes with a protocol violation. No list comes. Q may stop the
+    /// session of another Controller, since a session belongs to the Target.
+    /// The stop answers signal 1, and P gets the end of the session with the
+    /// reason `stopped`.
     ///
     /// Falsification: let the relay pass the `controller` field of the
     /// Controller through. The show then names the forged Point, and the

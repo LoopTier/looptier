@@ -414,11 +414,11 @@ struct Ranked<T> {
 
 /// The table of the running processes of the Service.
 ///
-/// The table holds plain data behind two locks: one for the processes of
-/// the Service, one for the mirror of the holder. Every call takes a
-/// lock, changes one entry, and releases it. No call awaits while it
-/// holds a lock. A call that takes both takes the lock of the Service
-/// entries first.
+/// The table holds plain data behind two locks. One lock covers the processes
+/// of the Service, and one covers the mirror of the holder. Every call takes
+/// a lock, changes one entry, and releases it. No call awaits while it holds
+/// a lock. A call that takes both takes the lock of the Service entries
+/// first.
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     /// The entries, keyed by the registry ID.
@@ -631,10 +631,11 @@ impl ProcessRegistry {
     /// A terminal session of the mirror ends through `holder`: the holder
     /// closes its pty and reports how the shell ended.
     ///
-    /// The answer is one of three ends, and each one is true: the signal
-    /// that ended the process, the own exit code of the process, or the
-    /// process ID of a shell that still runs after the stop of its
-    /// session. The call never puts one end in place of another.
+    /// The answer is one of three ends, and each one is true. The first is
+    /// the signal that ended the process. The second is the own exit code of
+    /// the process. The third is the process ID of a shell that still runs
+    /// after the stop of its session. The call never puts one end in place of
+    /// another.
     ///
     /// An identifier that no entry holds gives the not-found error, and
     /// the call then signals nothing. An entry that left without a
@@ -1594,12 +1595,12 @@ mod tests {
     /// The stop answers one of three ends, and each one is true.
     ///
     /// A process of the Service that a signal ends gives that signal. A
-    /// process that ends by itself at the instant of the ask gives its
-    /// own code, not a signal. A terminal session of the holder gives the
-    /// answer of the holder: the signal of its shell, the own code of its
-    /// shell, or the process ID of a shell that still runs. The shell end
-    /// of a stop answer maps to these three ends one to one. No answer is
-    /// the first signal of the end path in place of another end.
+    /// process that ends by itself at the instant of the ask gives its own
+    /// code, not a signal. A terminal session of the holder gives the answer
+    /// of the holder. That answer is the signal or the own code of its shell.
+    /// A shell that still runs gives its process ID. The shell end of a stop
+    /// answer maps to these three ends one to one. No answer is the first
+    /// signal of the end path in place of another end.
     ///
     /// The errors stay errors. An unknown ID gives the not-found error,
     /// and the holder is not asked. A session that the holder no longer
@@ -1703,15 +1704,15 @@ mod tests {
         registry.remove(&id);
     }
 
-    /// The rows hold the Service and the mirror in start order, and the
-    /// mirror stays at a revoke and at the stop of the Service.
+    /// The rows hold the Service and the mirror in start order. The mirror
+    /// stays at a revoke and at the stop of the Service.
     ///
-    /// Entry A of the Service comes first, session S of the mirror
-    /// second, entry B third. The rows keep that order, and the agent
-    /// kind keeps none of them. A replace keeps the rank of S and puts
-    /// the new session T last. The count, the length, the end of a
-    /// Controller, and the end of every process cover A and B alone: a
-    /// terminal session of the holder outlives a revoke and the Service.
+    /// Entry A of the Service comes first, session S of the mirror second,
+    /// entry B third. The rows keep that order, and the agent kind keeps none
+    /// of them. A replace keeps the rank of S and puts the new session T
+    /// last. The count, the length, the end of a Controller, and the end of
+    /// every process cover A and B alone. A terminal session of the holder
+    /// outlives a revoke and the Service.
     ///
     /// Falsification: let `end_all_by` also clear the mirror. The rows
     /// after the stop then miss S, and the last assertion goes RED.

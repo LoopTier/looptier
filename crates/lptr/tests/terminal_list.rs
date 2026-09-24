@@ -176,16 +176,16 @@ async fn attach_control(fixture: &Fixture, controller: usize, name: &str) -> Con
 /// The list and the show name every field, the creator, and the clients.
 ///
 /// Controller 0 starts `alpha` in one directory, and Controller 1 starts
-/// `beta` in another. Controller 0 attaches an interactive client to
-/// `alpha`, and Controller 1 a control client. The table has the columns
-/// NAME, ID, SHELL, DIRECTORY, CREATED, ATTACHED, and STATE, and each row
-/// holds the fields of its session: `alpha` has 2 attached clients, `beta`
-/// none. The JSON rows hold stable keys and name the creator. The show of
-/// `alpha` names every field of its row, the creator, the shell PID, and
-/// both clients with their Controller, their attach time, and their kind.
-/// Its JSON adds `clients` and `children` to the keys of a row. After the
-/// stop of both sessions the list prints the catalog line and exits with
-/// code 0, and its JSON holds no session.
+/// `beta` in another. Controller 0 attaches an interactive client to `alpha`,
+/// and Controller 1 a control client. The table has the columns NAME, ID,
+/// SHELL, DIRECTORY, CREATED, ATTACHED, and STATE. Each row holds the fields
+/// of its session. `alpha` has 2 attached clients, and `beta` has none. The
+/// JSON rows hold stable keys and name the creator. The show of `alpha` names
+/// every field of its row, the creator, and the shell PID. It names both
+/// clients with their Controller, their attach time, and their kind. Its JSON
+/// adds `clients` and `children` to the keys of a row. After the stop of both
+/// sessions the list prints the catalog line and exits with code 0. Its JSON
+/// then holds no session.
 ///
 /// Falsification: let the holder count no client in `Registration`
 /// (`SessionEntry::join` pushes nothing). The show then lists no client,
@@ -437,13 +437,13 @@ fn session_of(pid: i32) -> i32 {
 
 /// A stop closes the pty only, as tmux does.
 ///
-/// (a) A normal shell with two clients logs SIGTERM. The stop returns
-/// within 5 seconds and names signal 1. Both clients print the stopped
-/// line and exit with code 0. The shell is gone. (b) A shell that runs
-/// `trap '' HUP` runs on: the stop names it as process N, and N runs.
-/// (c) A shell that started a child with `setsid` ends by signal 1, and
-/// the child runs on in its own session. The log of each program holds
-/// no SIGTERM, and each end names no SIGKILL: the holder sent neither.
+/// (a) A normal shell with two clients logs SIGTERM. The stop returns within
+/// 5 seconds and names signal 1. Both clients print the stopped line and exit
+/// with code 0. The shell is gone. (b) A shell that runs `trap '' HUP` runs
+/// on: the stop names it as process N, and N runs. (c) A shell that started a
+/// child with `setsid` ends by signal 1. The child runs on in its own
+/// session. The log of each program holds no SIGTERM, and each end names no
+/// SIGKILL: the holder sent neither.
 ///
 /// Falsification: let the close branch of `pane::run` send SIGKILL to
 /// the shell before it drops the master end. The stop of (a) then names
@@ -642,8 +642,8 @@ fn setsid_child() {
     }
 }
 
-/// Run `show`, `stop`, and `attach` of an unknown name, and check that
-/// each prints the not-found line and exits with code 1.
+/// Run `show`, `stop`, and `attach` of an unknown name. Check that each
+/// prints the not-found line and exits with code 1.
 async fn check_unknown(fixture: &Fixture, line: &str) {
     for command in ["show", "stop"] {
         let output = terminal(fixture, 0, &[command, "nosuch"]).await;
@@ -679,9 +679,9 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 /// A name that no session holds gives `session_not_found`.
 ///
 /// Without a holder, `show`, `stop`, and `attach` of an unknown name each
-/// print the not-found line and exit with code 1, and none starts a
-/// holder. With a running session `real`, each of the three gives the
-/// same answer, and `real` runs on with its shell.
+/// print the not-found line and exit with code 1. None of them starts a
+/// holder. With a running session `real`, each of the three gives the same
+/// answer, and `real` runs on with its shell.
 ///
 /// Falsification: let `answer_without_holder` answer `holder_unavailable`
 /// in place of `session_not_found` when no holder runs. The show without

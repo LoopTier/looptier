@@ -812,17 +812,17 @@ fn process_rows(output: &Output) -> Vec<serde_json::Value> {
 /// The terminal sessions of the holder stand in the registry, and the
 /// stop of each names how its shell ended.
 ///
-/// The Target is a real `lptr service run` process without local
-/// discovery. The Controller starts three sessions: a normal shell, a
-/// shell that exits with code 7 on SIGHUP, and a shell that ignores
-/// SIGHUP. `process list` on the Target shows one entry of the terminal
-/// kind per session: its ID is the session ID, and it names the creator,
-/// the shell PID, the shell as the command, and the start directory. It
-/// holds no `session` field. `process show` gives the same entry. After a
+/// The Target is a real `lptr service run` process without local discovery.
+/// The Controller starts three sessions. The first runs a normal shell, and
+/// the second a shell that exits with code 7 on SIGHUP. The third runs a
+/// shell that ignores SIGHUP. `process list` on the Target shows one entry of
+/// the terminal kind per session. Its ID is the session ID. It names the
+/// creator, the shell PID, the shell as the command, and the start directory.
+/// It holds no `session` field. `process show` gives the same entry. After a
 /// stop and a start of the Service the list holds the same rows. `process
-/// stop` of each entry then names signal 1, the own code 7, and the shell
-/// that still runs as process N. No line names signal 15. The sessions
-/// leave the list, and the shell of the third one runs on.
+/// stop` of each entry then names its end. The ends are signal 1, the own
+/// code 7, and the shell that still runs as process N. No line names signal
+/// 15. The sessions leave the list, and the shell of the third one runs on.
 ///
 /// Falsification: let `ProcessRegistry::rows` leave the mirror out. The
 /// list then holds no entry, and the first count assertion goes RED.

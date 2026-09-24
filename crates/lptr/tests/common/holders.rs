@@ -145,12 +145,12 @@ pub fn lock_is_free(data_dir: &Path) -> bool {
 #[allow(dead_code)]
 /// Ends the process groups whose leaders wrote their IDs to files.
 ///
-/// A case that starts a program on purpose to outlive a stop makes the
-/// program write its process ID to a file at its start. The case creates
-/// this guard before it starts the program. The drop runs on every path,
-/// also after a failed assertion. It reads each file that exists and ends
-/// the group of that process and the process itself. A missing file means
-/// that the program never started.
+/// Some programs of a case outlive a stop on purpose. Such a program writes
+/// its process ID to a file at its start. The case creates this guard before
+/// it starts the program. The drop runs on every path, also after a failed
+/// assertion. It reads each file that exists and ends the group of that
+/// process and the process itself. A missing file means that the program
+/// never started.
 pub struct PidFileGuard(pub Vec<PathBuf>);
 
 impl Drop for PidFileGuard {

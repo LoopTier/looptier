@@ -1005,11 +1005,11 @@ fn process_not_found() -> ServerMsg {
 
 /// Handle the `process_list` command.
 ///
-/// The list holds the entries of the registry in start order: the
-/// processes of the Service and the terminal sessions of the holder. A
-/// kind word keeps the entries of that kind alone. A word that no entry
-/// carries gives the empty list. The reserved agent word is such a
-/// word in this release.
+/// The list holds the entries of the registry in start order. They are the
+/// processes of the Service and the terminal sessions of the holder. A kind
+/// word keeps the entries of that kind alone. A word that no entry carries
+/// gives the empty list. The reserved agent word is such a word in this
+/// release.
 ///
 /// The handler reads the local registry of this Service. It brings the
 /// mirror of the local holder up to date first, and it never starts a
@@ -1055,10 +1055,10 @@ async fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// Handle the `process_stop` command.
 ///
-/// The argument is the full process ID. The Service ends the process
-/// group of an entry of its own, and the holder closes the pty of a
-/// terminal session. The reply names one of three ends: the signal,
-/// the own exit code, or the process ID of a shell that still runs.
+/// The argument is the full process ID. The Service ends the process group of
+/// an entry of its own, and the holder closes the pty of a terminal session.
+/// The reply names one of three ends. It is the signal, the own exit code, or
+/// the process ID of a shell that still runs.
 ///
 /// An ID that no entry holds gives the not-found error, and an entry
 /// that already left gives the same error. The Service then signals

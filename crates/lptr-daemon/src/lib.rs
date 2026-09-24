@@ -1924,11 +1924,11 @@ impl Daemon {
 
     /// End one process of the registry and wait for its end.
     ///
-    /// The identifier names one entry. A process of the Service ends by
-    /// the end path of its group: SIGTERM, then SIGKILL after the grace.
-    /// A terminal session of the holder ends by the close of its pty.
-    /// The answer names one of three ends: the signal, the own exit
-    /// code, or the process ID of a shell that still runs.
+    /// The identifier names one entry. A process of the Service ends by the
+    /// end path of its group: SIGTERM, then SIGKILL after the grace. A
+    /// terminal session of the holder ends by the close of its pty. The
+    /// answer names one of three ends. It is the signal, the own exit code,
+    /// or the process ID of a shell that still runs.
     ///
     /// An identifier that no entry holds gives the not-found error, and
     /// nothing changes. The ask of the end records one deadline. The
