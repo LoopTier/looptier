@@ -6,9 +6,9 @@
 //! differences that the method comments name.
 
 use crate::cell::{Cell, Color, Glyph, Style};
-use crate::grid::{History, Line, line_bound};
+use crate::grid::{History, LINE_BYTES, Line};
+use crate::mode;
 use crate::width::{self, VS16, ZWJ};
-use crate::{MEMORY_BUDGET_BYTES, mode};
 
 // The mode bits of the screen. The public bits of `crate::mode` share
 // their values, so a snapshot copies them with one mask.
@@ -43,6 +43,8 @@ pub(crate) const MODE_FOCUS: u32 = mode::FOCUS_EVENTS;
 pub(crate) const MODE_ORIGIN: u32 = mode::ORIGIN;
 /// Synchronized output (private mode 2026).
 pub(crate) const MODE_SYNC: u32 = mode::SYNCHRONIZED_OUTPUT;
+/// New-line mode (LNM, mode 20): a line feed also returns to column 0.
+pub(crate) const MODE_NEW_LINE: u32 = mode::NEW_LINE;
 /// A program set the blink state (private mode 12). This bit is not
 /// public; a client reads the blink state from `MODE_BLINKING`.
 pub(crate) const MODE_BLINKING_SET: u32 = 1 << 31;
@@ -143,9 +145,9 @@ enum Combine {
 /// A zero-width character joins any cell; VS16 also widens it. The other
 /// joins need `fresh`: the last action was the print that wrote or
 /// extended `base`. A skin-tone modifier joins a cell two columns wide. A
-/// regional indicator joins one other regional indicator and widens the
-/// pair to a flag. Any other character joins a cell that ends with a zero
-/// width joiner. An ASCII character never joins.
+/// regional indicator joins a cell that holds one other regional indicator.
+/// The two make a flag two columns wide. Any other character joins a cell
+/// that ends with a zero width joiner. An ASCII character never joins.
 ///
 /// tmux has no `fresh` rule. Without it, a snapshot could join two cells
 /// that a program wrote with a cursor move between them. The snapshot
@@ -164,8 +166,8 @@ pub(crate) fn joins(base: &Cell, c: char, w: u8, fresh: bool) -> Option<bool> {
         return (base.width == 2).then_some(false);
     }
     if width::is_regional(c) {
-        let pair = base.width == 1 && base.glyph.single().is_some_and(width::is_regional);
-        return pair.then_some(true);
+        let flag = base.width == 1 && base.glyph.single().is_some_and(width::is_regional);
+        return flag.then_some(true);
     }
     (base.glyph.last() == Some(ZWJ)).then_some(false)
 }
@@ -175,46 +177,58 @@ pub(crate) fn default_tabs(cols: usize) -> Vec<bool> {
     (0..cols).map(|x| x > 0 && x % 8 == 0).collect()
 }
 
-/// Translates a character of the DEC special graphics set to Unicode.
+/// The DEC special graphics set: the glyphs of the codes 0o137 to 0o176.
 ///
-/// The table is the VT100 line-drawing set. Characters outside 0x5F to
-/// 0x7E do not change.
+/// The source is table 3-9, "Special Graphics Characters", in chapter 3 of
+/// the DEC VT100 User Guide (EK-VT100-UG). Entry `n` is the glyph of the
+/// code 0o137 + `n`. Each comment gives the octal code and the glyph name
+/// of that table. Then it gives the name of the Unicode character. The
+/// Unicode name matches the glyph name. Unicode encodes the four scan lines
+/// of the set as U+23BA to U+23BD.
+const DEC_SPECIAL: [char; 32] = [
+    ' ',        // 137 Blank: SPACE
+    '\u{25C6}', // 140 Diamond: BLACK DIAMOND
+    '\u{2592}', // 141 Checkerboard (error indicator): MEDIUM SHADE
+    '\u{2409}', // 142 Horizontal tab: SYMBOL FOR HORIZONTAL TABULATION
+    '\u{240C}', // 143 Form Feed: SYMBOL FOR FORM FEED
+    '\u{240D}', // 144 Carriage return: SYMBOL FOR CARRIAGE RETURN
+    '\u{240A}', // 145 Line feed: SYMBOL FOR LINE FEED
+    '\u{00B0}', // 146 Degree symbol: DEGREE SIGN
+    '\u{00B1}', // 147 Plus/minus: PLUS-MINUS SIGN
+    '\u{2424}', // 150 New line: SYMBOL FOR NEWLINE
+    '\u{240B}', // 151 Vertical tab: SYMBOL FOR VERTICAL TABULATION
+    '\u{2518}', // 152 Lower-right corner: BOX DRAWINGS LIGHT UP AND LEFT
+    '\u{2510}', // 153 Upper-right corner: BOX DRAWINGS LIGHT DOWN AND LEFT
+    '\u{250C}', // 154 Upper-left corner: BOX DRAWINGS LIGHT DOWN AND RIGHT
+    '\u{2514}', // 155 Lower-left corner: BOX DRAWINGS LIGHT UP AND RIGHT
+    '\u{253C}', // 156 Crossing lines: BOX DRAWINGS LIGHT VERTICAL AND HORIZONTAL
+    '\u{23BA}', // 157 Horizontal line - Scan 1: HORIZONTAL SCAN LINE-1
+    '\u{23BB}', // 160 Horizontal line - Scan 3: HORIZONTAL SCAN LINE-3
+    '\u{2500}', // 161 Horizontal line - Scan 5: BOX DRAWINGS LIGHT HORIZONTAL
+    '\u{23BC}', // 162 Horizontal line - Scan 7: HORIZONTAL SCAN LINE-7
+    '\u{23BD}', // 163 Horizontal line - Scan 9: HORIZONTAL SCAN LINE-9
+    '\u{251C}', // 164 Left "T": BOX DRAWINGS LIGHT VERTICAL AND RIGHT
+    '\u{2524}', // 165 Right "T": BOX DRAWINGS LIGHT VERTICAL AND LEFT
+    '\u{2534}', // 166 Bottom "T": BOX DRAWINGS LIGHT UP AND HORIZONTAL
+    '\u{252C}', // 167 Top "T": BOX DRAWINGS LIGHT DOWN AND HORIZONTAL
+    '\u{2502}', // 170 Vertical bar: BOX DRAWINGS LIGHT VERTICAL
+    '\u{2264}', // 171 Less than or equal to: LESS-THAN OR EQUAL TO
+    '\u{2265}', // 172 Greater than or equal to: GREATER-THAN OR EQUAL TO
+    '\u{03C0}', // 173 Pi: GREEK SMALL LETTER PI
+    '\u{2260}', // 174 Not equal to: NOT EQUAL TO
+    '\u{00A3}', // 175 UK pound sign: POUND SIGN
+    '\u{00B7}', // 176 Centered dot: MIDDLE DOT
+];
+
+/// Translates a character with the DEC special graphics set. A character
+/// outside the codes of [`DEC_SPECIAL`] does not change.
 pub(crate) fn dec_special(c: char) -> char {
-    match c {
-        '_' => ' ',
-        '`' => '\u{25C6}',
-        'a' => '\u{2592}',
-        'b' => '\u{2409}',
-        'c' => '\u{240C}',
-        'd' => '\u{240D}',
-        'e' => '\u{240A}',
-        'f' => '\u{00B0}',
-        'g' => '\u{00B1}',
-        'h' => '\u{2424}',
-        'i' => '\u{240B}',
-        'j' => '\u{2518}',
-        'k' => '\u{2510}',
-        'l' => '\u{250C}',
-        'm' => '\u{2514}',
-        'n' => '\u{253C}',
-        'o' => '\u{23BA}',
-        'p' => '\u{23BB}',
-        'q' => '\u{2500}',
-        'r' => '\u{23BC}',
-        's' => '\u{23BD}',
-        't' => '\u{251C}',
-        'u' => '\u{2524}',
-        'v' => '\u{2534}',
-        'w' => '\u{252C}',
-        'x' => '\u{2502}',
-        'y' => '\u{2264}',
-        'z' => '\u{2265}',
-        '{' => '\u{03C0}',
-        '|' => '\u{2260}',
-        '}' => '\u{00A3}',
-        '~' => '\u{00B7}',
-        other => other,
-    }
+    let index = u32::from(c).wrapping_sub(0o137);
+    usize::try_from(index)
+        .ok()
+        .and_then(|i| DEC_SPECIAL.get(i))
+        .copied()
+        .unwrap_or(c)
 }
 
 /// Changes the height of a set of rows.
@@ -326,12 +340,12 @@ impl Screen {
     pub(crate) fn new(cols: usize, rows: usize, history_limit: usize) -> Screen {
         let cols = cols.max(1);
         let rows = rows.max(1);
-        let mut screen = Screen {
+        Screen {
             cols,
             rows,
             lines: (0..rows).map(|_| Line::new()).collect(),
             saved_primary: None,
-            history: History::new(history_limit, 0),
+            history: History::new(history_limit),
             cx: 0,
             cy: 0,
             pen: Pen::default(),
@@ -346,41 +360,24 @@ impl Screen {
             titles: Vec::new(),
             path: String::new(),
             last: None,
+        }
+    }
+
+    /// The bytes that the buffers of the screen hold. These buffers are the
+    /// rows of both screens, the history, the tab stops, and the titles.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let rows = |lines: &Vec<Line>| {
+            lines.capacity() * LINE_BYTES + lines.iter().map(Line::heap_bytes).sum::<usize>()
         };
-        screen.update_budget();
-        screen
-    }
-
-    /// Sets the byte budget of the history.
-    ///
-    /// The visible rows of both screens get a fixed reserve at the most
-    /// bytes that they can take. The history gets the rest of the pane
-    /// budget. The pane then stays under the budget when the reserve alone
-    /// fits in it.
-    fn update_budget(&mut self) {
-        let widest = self
-            .lines
-            .iter()
-            .chain(self.saved_primary.iter().flatten())
-            .map(Line::len)
-            .max()
-            .unwrap_or(0)
-            .max(self.cols);
-        let reserve = 2 * self.rows * line_bound(widest);
-        self.history
-            .set_budget(MEMORY_BUDGET_BYTES.saturating_sub(reserve));
-    }
-
-    /// The bytes of the pane in the cell encoding: the rows of both
-    /// screens and the history.
-    pub(crate) fn memory_bytes(&self) -> usize {
-        let rows: usize = self
-            .lines
-            .iter()
-            .chain(self.saved_primary.iter().flatten())
-            .map(Line::encoded_bytes)
-            .sum();
-        rows + self.history.bytes()
+        let titles = self.titles.capacity() * std::mem::size_of::<String>()
+            + self.titles.iter().map(String::capacity).sum::<usize>();
+        rows(&self.lines)
+            + self.saved_primary.as_ref().map_or(0, rows)
+            + self.history.heap_bytes()
+            + self.tabs.capacity()
+            + self.title.capacity()
+            + self.path.capacity()
+            + titles
     }
 
     /// Tells if the alternate screen is on.
@@ -681,7 +678,7 @@ impl Screen {
     /// cap, so a client grid can use any cap.
     fn scroll_region_up(&mut self, bg: Color) {
         let (top, bottom) = (self.top, self.bottom);
-        if bottom >= self.lines.len() || top >= bottom {
+        if bottom >= self.lines.len() || top > bottom {
             return;
         }
         let line = self.lines.remove(top);
@@ -696,10 +693,17 @@ impl Screen {
     }
 
     /// Scrolls the scroll region down one row. Nothing goes into the
-    /// history.
+    /// history. In a pane of one row, the row becomes empty.
+    ///
+    /// DECSTBM refuses a region of one row. Thus `top == bottom` holds only
+    /// in a pane of one row, where `top` is 0.
     fn scroll_region_down(&mut self, bg: Color) {
         let (top, bottom) = (self.top, self.bottom);
-        if bottom >= self.lines.len() || top >= bottom {
+        if bottom >= self.lines.len() || top > bottom {
+            return;
+        }
+        if top == bottom {
+            self.lines[top] = Line::blank(self.cols, bg);
             return;
         }
         self.move_lines(top + 1, top, bottom - top, bg);
@@ -1098,10 +1102,29 @@ impl Screen {
     // Modes
     // ----------------------------------------------------------------
 
-    /// SM and RM: the ANSI modes. Only IRM (4) is kept.
+    /// SM and RM: the ANSI modes IRM (4) and LNM (20).
     pub(crate) fn set_ansi_mode(&mut self, mode: u16, on: bool) {
-        if mode == 4 {
-            self.set_flag(MODE_INSERT, on);
+        match mode {
+            4 => self.set_flag(MODE_INSERT, on),
+            20 => self.set_flag(MODE_NEW_LINE, on),
+            _ => {}
+        }
+    }
+
+    /// LF, VT, and FF: a line feed, and in new-line mode a return to
+    /// column 0 too.
+    pub(crate) fn new_line(&mut self, bg: Color) {
+        self.linefeed(false, bg);
+        if self.has(MODE_NEW_LINE) {
+            self.carriage_return();
+        }
+    }
+
+    /// The private wrap sequence: sets the wrap flag of the row `row`,
+    /// counted from 1. Other numbers have no effect.
+    pub(crate) fn mark_wrapped(&mut self, row: usize) {
+        if let Some(line) = row.checked_sub(1).and_then(|y| self.lines.get_mut(y)) {
+            line.wrapped = true;
         }
     }
 
@@ -1358,6 +1381,38 @@ impl Screen {
             *x = (*x).min(self.cols - 1);
             *y = (*y).min(self.rows - 1);
         }
-        self.update_budget();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::dec_special;
+
+    #[test]
+    fn dec_special_graphics_follow_the_vt100_table() {
+        // The codes and the names of table 3-9 of the VT100 User Guide.
+        let cases = [
+            ('^', '^'),        // 136 is outside the set.
+            ('_', ' '),        // 137 Blank
+            ('`', '\u{25C6}'), // 140 Diamond
+            ('a', '\u{2592}'), // 141 Checkerboard
+            ('h', '\u{2424}'), // 150 New line
+            ('j', '\u{2518}'), // 152 Lower-right corner
+            ('n', '\u{253C}'), // 156 Crossing lines
+            ('o', '\u{23BA}'), // 157 Horizontal line - Scan 1
+            ('q', '\u{2500}'), // 161 Horizontal line - Scan 5
+            ('s', '\u{23BD}'), // 163 Horizontal line - Scan 9
+            ('t', '\u{251C}'), // 164 Left "T"
+            ('w', '\u{252C}'), // 167 Top "T"
+            ('x', '\u{2502}'), // 170 Vertical bar
+            ('}', '\u{00A3}'), // 175 UK pound sign
+            ('~', '\u{00B7}'), // 176 Centered dot
+            ('\u{7f}', '\u{7f}'),
+            ('A', 'A'),
+            ('\u{2500}', '\u{2500}'),
+        ];
+        for (code, glyph) in cases {
+            assert_eq!(dec_special(code), glyph, "U+{:04X}", u32::from(code));
+        }
     }
 }

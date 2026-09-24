@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::mem::size_of;
 
+use crate::MEMORY_BUDGET_BYTES;
 use crate::cell::{Cell, Color, Glyph, MAX_GLYPH, Style};
 
 /// The compact entry points to an extended cell.
@@ -70,7 +71,11 @@ impl Compact {
 /// cluster reference with the `CLUSTER` bit. Bits 24 to 29 of a reference
 /// hold the length. Bits 0 to 23 hold the offset into the cluster bytes
 /// of the line.
+///
+/// `repr(C)` keeps the field order, so the layout is stable. The fields
+/// are four `u32` words, one `u16`, and one `u8`: 20 bytes with the padding.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Extended {
     text: u32,
     fg: u32,
@@ -86,14 +91,6 @@ pub(crate) const COMPACT_BYTES: usize = size_of::<Compact>();
 pub(crate) const EXTENDED_BYTES: usize = size_of::<Extended>();
 /// The bytes of a line without its cells.
 pub(crate) const LINE_BYTES: usize = size_of::<Line>();
-
-/// The most bytes that one visible line of `cols` cells can take.
-///
-/// A line keeps at most one extended cell and one cluster per cell. The
-/// bound thus holds for every visible line.
-pub(crate) fn line_bound(cols: usize) -> usize {
-    LINE_BYTES + cols * (COMPACT_BYTES + EXTENDED_BYTES + MAX_GLYPH) + MAX_GLYPH
-}
 
 fn color_byte(color: Color) -> Option<(u8, bool)> {
     match color {
@@ -462,8 +459,8 @@ impl Line {
     /// Erases the halves of wide characters that lost their other half.
     ///
     /// A wide character keeps its padding cells right after it. An erase or
-    /// a move of cells can cut that pair. The rest of the pair then becomes
-    /// an empty cell.
+    /// a move of cells can cut a character from its padding. The part that
+    /// stays then becomes an empty cell.
     pub(crate) fn repair_wide(&mut self) {
         let len = self.cells.len();
         let mut x = 0;
@@ -508,23 +505,29 @@ impl Line {
         self.clusters.shrink_to_fit();
     }
 
-    /// The bytes of the line in the cell encoding.
-    pub(crate) fn encoded_bytes(&self) -> usize {
-        LINE_BYTES
-            + self.cells.len() * COMPACT_BYTES
-            + self.extended.len() * EXTENDED_BYTES
-            + self.clusters.len()
+    /// The bytes that the buffers of the line hold: their capacities in
+    /// the cell encoding.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.cells.capacity() * COMPACT_BYTES
+            + self.extended.capacity() * EXTENDED_BYTES
+            + self.clusters.capacity()
+    }
+
+    /// The bytes of the line: the line itself and its buffers.
+    pub(crate) fn bytes(&self) -> usize {
+        LINE_BYTES + self.heap_bytes()
     }
 }
 
 /// The scrollback: the lines that left the top of the screen.
 ///
-/// Two caps bound it: a line count and a byte budget. At either cap the
-/// history drops its oldest ten percent, as tmux does.
+/// Two caps bound it: a line count and the byte budget
+/// [`MEMORY_BUDGET_BYTES`]. At either cap the history drops its oldest ten
+/// percent, as tmux does.
 pub(crate) struct History {
     lines: VecDeque<Line>,
     limit: usize,
-    budget: usize,
+    /// The bytes of the lines: each line and its buffers.
     bytes: usize,
     /// The number of the newest lines that came from scrolling. A taller
     /// screen takes lines back from the history only up to this count.
@@ -532,12 +535,11 @@ pub(crate) struct History {
 }
 
 impl History {
-    /// A history of at most `limit` lines and `budget` bytes.
-    pub(crate) fn new(limit: usize, budget: usize) -> History {
+    /// A history of at most `limit` lines.
+    pub(crate) fn new(limit: usize) -> History {
         History {
             lines: VecDeque::new(),
             limit,
-            budget,
             bytes: 0,
             scrolled: 0,
         }
@@ -553,9 +555,15 @@ impl History {
         self.lines.len()
     }
 
-    /// The bytes of all lines in the cell encoding.
+    /// The bytes of all lines: the count that the budget bounds.
     pub(crate) fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// The bytes that the history holds: its line buffer and the buffers
+    /// of its lines.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.lines.capacity() * LINE_BYTES + self.bytes - self.lines.len() * LINE_BYTES
     }
 
     /// The line at `index`; index 0 is the oldest line.
@@ -569,14 +577,14 @@ impl History {
             return;
         }
         line.prepare_for_history();
-        let bytes = line.encoded_bytes();
-        if bytes > self.budget {
+        let bytes = line.bytes();
+        if bytes > MEMORY_BUDGET_BYTES {
             return;
         }
         if self.lines.len() >= self.limit {
             self.drop_oldest((self.limit / 10).max(1));
         }
-        while self.bytes + bytes > self.budget && !self.lines.is_empty() {
+        while self.bytes + bytes > MEMORY_BUDGET_BYTES && !self.lines.is_empty() {
             self.drop_oldest((self.lines.len() / 10).max(1));
         }
         self.bytes += bytes;
@@ -592,7 +600,7 @@ impl History {
     /// the count of scrolled lines.
     pub(crate) fn pop_newest(&mut self) -> Option<Line> {
         let line = self.lines.pop_back()?;
-        self.bytes = self.bytes.saturating_sub(line.encoded_bytes());
+        self.bytes = self.bytes.saturating_sub(line.bytes());
         Some(line)
     }
 
@@ -603,18 +611,10 @@ impl History {
         self.scrolled = 0;
     }
 
-    /// Sets the byte budget and trims the history to it.
-    pub(crate) fn set_budget(&mut self, budget: usize) {
-        self.budget = budget;
-        while self.bytes > self.budget && !self.lines.is_empty() {
-            self.drop_oldest((self.lines.len() / 10).max(1));
-        }
-    }
-
     fn drop_oldest(&mut self, n: usize) {
         for _ in 0..n {
             match self.lines.pop_front() {
-                Some(line) => self.bytes = self.bytes.saturating_sub(line.encoded_bytes()),
+                Some(line) => self.bytes = self.bytes.saturating_sub(line.bytes()),
                 None => break,
             }
         }
@@ -639,7 +639,9 @@ mod tests {
     #[test]
     fn encoding_sizes() {
         assert_eq!(COMPACT_BYTES, 5);
+        assert_eq!(std::mem::align_of::<Compact>(), 1);
         assert_eq!(EXTENDED_BYTES, 20);
+        assert_eq!(std::mem::align_of::<Extended>(), 4);
     }
 
     #[test]
@@ -689,7 +691,7 @@ mod tests {
 
     #[test]
     fn history_line_cap_drops_ten_percent() {
-        let mut history = History::new(100, usize::MAX);
+        let mut history = History::new(100);
         for _ in 0..100 {
             history.push(Line::new());
         }

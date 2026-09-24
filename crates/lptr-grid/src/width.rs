@@ -46,10 +46,10 @@ fn override_width(c: char) -> Option<u8> {
         '\u{17D8}' => Some(1),
         // The emoji modifier bases with the text presentation (property
         // Emoji_Modifier_Base of the Unicode emoji data 17.0). The table
-        // gives 1. A skin-tone modifier joins such a base, and the pair
-        // takes two cells. With two cells for the base alone, the next
-        // character keeps its column when a modifier joins the base. tmux
-        // also gives two cells to several of these characters.
+        // gives 1. A skin-tone modifier joins such a base, and the two
+        // take two cells together. With two cells for the base alone, the
+        // next character keeps its column when a modifier joins the base.
+        // tmux also gives two cells to several of these characters.
         //
         // U+261D WHITE UP POINTING INDEX.
         // U+26F9 PERSON WITH BALL.

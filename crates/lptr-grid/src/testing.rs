@@ -325,6 +325,11 @@ impl PaneGrid {
         self.screen.history.len()
     }
 
+    /// The bytes of the scrollback that the budget bounds.
+    pub fn history_bytes(&self) -> usize {
+        self.screen.history.bytes()
+    }
+
     /// The count of the newest scrollback lines that a taller screen can
     /// take back.
     pub fn history_scrolled(&self) -> usize {

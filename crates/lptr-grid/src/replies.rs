@@ -1,14 +1,13 @@
 //! The answers to the queries of a program: DA1, DA2, DSR, CPR, DECRQM,
 //! XTVERSION, and the text area size.
 //!
-//! The holder writes these bytes to the pseudo-terminal. The answers have
-//! the forms of the tmux answers, because the grid follows the tmux screen
-//! model.
+//! The holder writes these bytes to the pseudo-terminal. No other
+//! terminal answers for the pane.
 
 use crate::screen::{
     CursorShape, MODE_APP_CURSOR, MODE_BLINKING, MODE_BLINKING_SET, MODE_CURSOR, MODE_FOCUS,
     MODE_INSERT, MODE_MOUSE_ANY, MODE_MOUSE_BUTTON, MODE_MOUSE_SGR, MODE_MOUSE_STANDARD,
-    MODE_MOUSE_UTF8, MODE_ORIGIN, MODE_PASTE, MODE_SYNC, MODE_WRAP, Screen,
+    MODE_MOUSE_UTF8, MODE_NEW_LINE, MODE_ORIGIN, MODE_PASTE, MODE_SYNC, MODE_WRAP, Screen,
 };
 
 /// Writes `n` in decimal.
@@ -32,9 +31,9 @@ pub(crate) fn primary_attributes(out: &mut Vec<u8>) {
     out.extend_from_slice(b"\x1b[?1;2c");
 }
 
-/// DA2: the terminal type of tmux, version 0.
+/// DA2: the LoopTier terminal ID 76 (the letter L), version 0.
 pub(crate) fn secondary_attributes(out: &mut Vec<u8>) {
-    out.extend_from_slice(b"\x1b[>84;0;0c");
+    out.extend_from_slice(b"\x1b[>76;0;0c");
 }
 
 /// DSR 5: the terminal is in order.
@@ -44,7 +43,7 @@ pub(crate) fn status(out: &mut Vec<u8>) {
 
 /// DSR 6 (CPR): the cursor row and column, counted from 1.
 ///
-/// As in tmux, the column of a pending wrap is one past the last column.
+/// The column of a pending wrap is one past the last column.
 pub(crate) fn cursor_position(out: &mut Vec<u8>, screen: &Screen) {
     out.extend_from_slice(b"\x1b[");
     push_num(out, screen.cy + 1);
@@ -91,6 +90,7 @@ pub(crate) fn ansi_mode(out: &mut Vec<u8>, screen: &Screen, mode: u16) {
     }
     let state = match mode {
         4 => flag_state(screen, MODE_INSERT),
+        20 => flag_state(screen, MODE_NEW_LINE),
         _ => 0,
     };
     mode_report(out, false, usize::from(mode), state);

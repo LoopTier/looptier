@@ -94,10 +94,11 @@ fn byte_budget() {
         let (r, g, b) = (n % 256, n / 256 % 256, 7);
         grid.feed(format!("\x1b[38;2;{r};{g};{b};48;2;{b};{g};{r}m{text}\r\n").as_bytes());
     }
-    let memory = grid.memory_bytes();
+    // The budget bounds the scrollback. The visible rows do not count.
+    let history = grid.history_bytes();
     assert!(
-        memory < MEMORY_BUDGET_BYTES,
-        "the pane takes {memory} bytes"
+        history < MEMORY_BUDGET_BYTES,
+        "the scrollback takes {history} bytes"
     );
     let len = grid.history_len();
     assert!(len < 5000, "the budget binds first: {len} lines");
@@ -107,11 +108,22 @@ fn byte_budget() {
         std::slice::from_ref(&text)
     );
 
+    // The report holds the real allocation: the scrollback, the visible
+    // rows, and the buffers of the decoder.
+    let before = grid.memory_bytes();
+    assert!(before > history);
+    grid.feed(b"\x1b]2;");
+    grid.feed(&[b'x'; 4000]);
+    assert!(
+        grid.memory_bytes() >= before + 4000,
+        "an open string near its limit shows in the report"
+    );
+
     // Plain text of the same pane stays at the line cap.
     let mut grid = PaneGrid::new(200, 50, DEFAULT_SCROLLBACK_LINES);
     for _ in 0..6_000 {
         grid.feed(format!("{text}\r\n").as_bytes());
     }
     assert!(grid.history_len() > 4500);
-    assert!(grid.memory_bytes() < MEMORY_BUDGET_BYTES);
+    assert!(grid.history_bytes() < MEMORY_BUDGET_BYTES);
 }

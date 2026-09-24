@@ -179,7 +179,8 @@ fn erase_and_scroll() -> Stream {
 /// a cell after a zero width joiner are written apart. A mark joins an old
 /// cell under another pen. Widening joins meet the margin. A cut character
 /// follows a bad lead byte. Long sequences are dropped. DECRC restores a
-/// row below the region in origin mode.
+/// row below the region in origin mode. An OSC string holds many `;`
+/// bytes, new-line mode moves the cursor, and the wrap sequence marks rows.
 fn joins_and_cuts() -> Stream {
     let mut b: Vec<u8> = Vec::new();
     let mut push = |bytes: &[u8]| b.extend_from_slice(bytes);
@@ -197,6 +198,8 @@ fn joins_and_cuts() -> Stream {
     push(b"0ok");
     push(b"\x1b[?6h\x1b[r\x1b[5;1H\x1b7\x1b[1;3r\x1b8x\x1b[?6l\x1b[r");
     push("\x1b[6;6H\u{1F44D}\u{1F3FD}\x1b[6;9H\u{1F3FD}".as_bytes());
+    push(b"\x1b]2;a;b;c;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;;end\x07\x07");
+    push(b"\x1b[20h\x1b[3;1Hnew\nline\x0bmode\x1b[20l\x1b[=2;5z");
     Stream {
         name: "joins and cuts",
         cols: 12,

@@ -74,21 +74,52 @@ fn an_escape_ends_a_dcs_string() {
     assert_eq!(state.text(0), "after");
 }
 
+/// The most bytes of the record of an open OSC string: ESC, `]`, 4096
+/// body bytes, and 16 `;` bytes.
+const OPEN_OSC_MAX: usize = 2 + 4096 + 16;
+
 #[test]
 fn a_string_without_an_end_stays_bounded() {
     let mut grid = PaneGrid::new(10, 3, 0);
+    let before = grid.memory_bytes();
     grid.feed(b"\x1b]2;");
-    let long = vec![b'a'; 1 << 20];
-    grid.feed(&long);
+    for _ in 0..1024 {
+        grid.feed(&[b';'; 1024]);
+    }
+    grid.feed(&vec![b'a'; 1 << 20]);
     let tail = grid.state().parser_tail;
     assert!(
-        tail.len() <= 4096 + 4,
+        tail.len() <= OPEN_OSC_MAX,
         "the open string keeps {} bytes",
         tail.len()
     );
+    assert!(
+        grid.memory_bytes() < before + 3 * OPEN_OSC_MAX,
+        "the open string holds {} bytes",
+        grid.memory_bytes() - before
+    );
+    grid.feed(b"\x07after");
+    assert_eq!(grid.state().text(0), "after");
+
+    let mut grid = PaneGrid::new(10, 3, 0);
+    grid.feed(b"\x1b]2;");
+    grid.feed(&vec![b'a'; 1 << 20]);
     grid.feed(b"\x07after");
     let state = grid.state();
     assert!(state.title.len() <= 4096);
     assert!(state.title.starts_with("aaaa"));
     assert_eq!(state.text(0), "after");
+}
+
+#[test]
+fn semicolons_in_an_open_string_stay_bounded() {
+    let mut grid = PaneGrid::new(10, 3, 0);
+    grid.feed(b"\x1b]");
+    for _ in 0..100_000 {
+        grid.feed(b";;;;;;;;;;");
+    }
+    let tail = grid.state().parser_tail;
+    assert_eq!(tail.len(), 2 + 16, "the record keeps 16 semicolons");
+    grid.feed(b"\x07ok");
+    assert_eq!(grid.state().text(0), "ok");
 }

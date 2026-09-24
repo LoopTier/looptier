@@ -17,7 +17,7 @@ fn a_new_grid_shows_the_cursor_and_wraps() {
 fn input_modes() {
     let mut grid = PaneGrid::new(10, 3, 0);
     let base = mode::CURSOR_VISIBLE | mode::AUTOWRAP;
-    let cases: [(&[u8], u32); 12] = [
+    let cases: [(&[u8], u32); 13] = [
         (b"\x1b[?1h", mode::APPLICATION_CURSOR_KEYS),
         (b"\x1b=", mode::APPLICATION_KEYPAD),
         (b"\x1b[?1000h", mode::MOUSE_NORMAL),
@@ -29,6 +29,7 @@ fn input_modes() {
         (b"\x1b[?2004h", mode::BRACKETED_PASTE),
         (b"\x1b[?2026h", mode::SYNCHRONIZED_OUTPUT),
         (b"\x1b[4h", mode::INSERT),
+        (b"\x1b[20h", mode::NEW_LINE),
         (b"\x1b[?1049h", mode::ALTERNATE_SCREEN),
     ];
     for (sequence, bit) in cases {
@@ -116,4 +117,40 @@ fn a_reset_restores_the_initial_state() {
         1,
         "the reset keeps the old rows in the scrollback"
     );
+}
+
+#[test]
+fn new_line_mode_returns_to_column_zero() {
+    let mut grid = PaneGrid::new(10, 5, 0);
+    grid.feed(b"\x1b[20hab\ncd\x0bef\x0cgh");
+    let state = grid.state();
+    assert_eq!(state.text(1), "cd", "LF returns to column 0");
+    assert_eq!(state.text(2), "ef", "VT returns to column 0");
+    assert_eq!(state.text(3), "gh", "FF returns to column 0");
+    assert_eq!(state.cursor, (2, 3));
+    grid.feed(b"\x1bDi");
+    assert_eq!(
+        grid.state().text(4),
+        "  i",
+        "IND is not a line feed of the mode"
+    );
+    grid.feed(b"\x1b[20l\x1b[1;1Hx\ny");
+    assert_eq!(
+        grid.state().text(1),
+        "cy",
+        "without the mode, LF keeps the column"
+    );
+    assert_eq!(modes(&grid) & mode::NEW_LINE, 0);
+}
+
+#[test]
+fn a_snapshot_keeps_the_new_line_mode() {
+    let mut grid = PaneGrid::new(10, 3, 0);
+    grid.feed(b"\x1b[20hab");
+    let mut client = lptr_grid::testing::replay(&grid, 0);
+    assert_eq!(client.state(), grid.state());
+    client.feed(b"\ncd");
+    grid.feed(b"\ncd");
+    assert_eq!(client.state().text(1), "cd");
+    assert_eq!(client.state(), grid.state());
 }

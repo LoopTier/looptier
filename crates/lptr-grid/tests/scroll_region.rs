@@ -43,6 +43,27 @@ fn the_rows_do_not_depend_on_the_scrollback_cap() {
     assert_eq!(without.history_len(), 0);
 }
 
+/// In a pane of one row, the region is that row. A line feed moves the
+/// row into the scrollback. RI and SD make the row empty.
+#[test]
+fn a_pane_of_one_row_scrolls_its_row() {
+    let mut grid = PaneGrid::new(6, 1, 100);
+    grid.feed(b"abc\n");
+    assert_eq!(rows(&grid), [""], "LF at the bottom");
+    assert_eq!(grid.history_len(), 1);
+    let line = grid.scrollback(0, 1);
+    assert_eq!(
+        line.iter().map(|l| strip_escapes(l)).collect::<Vec<_>>(),
+        ["abc"]
+    );
+    grid.feed(b"\rrow\x1bM");
+    assert_eq!(rows(&grid), [""], "RI at the top");
+    grid.feed(b"\rrow\x1b[T");
+    assert_eq!(rows(&grid), [""], "SD");
+    assert_eq!(grid.history_len(), 1, "RI and SD keep the scrollback");
+    assert_eq!(grid.state().cursor, (3, 0));
+}
+
 #[test]
 fn reverse_index_at_the_region_top_scrolls_down() {
     let mut grid = numbered(6, 100);

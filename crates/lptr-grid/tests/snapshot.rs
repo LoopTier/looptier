@@ -57,6 +57,36 @@ fn split_snapshot_rebuilds_the_grid() {
     assert_same(&holder.state(), &client.state(), "split snapshot");
 }
 
+/// Panes of one and two rows whose last row wrapped. Each case gives the
+/// size, the bytes, and a height for a resize after the bytes.
+fn small_panes_rebuild_the_last_wrap_flag() {
+    let cases: [(u16, &[u8], Option<u16>); 4] = [
+        // IL at the top moves the wrapped row down to the last row.
+        (2, b"0123456789ab\x1b[1;1H\x1b[L", None),
+        // A lower pane drops the row below the cursor and keeps the
+        // wrapped row.
+        (2, b"0123456789ab\x1b[1;1H", Some(1)),
+        // The private wrap sequence marks the row itself.
+        (1, b"x\x1b[=1z", None),
+        // A wrap in a pane of one row scrolls the wrapped row away.
+        (1, b"0123456789ab", None),
+    ];
+    for (n, (rows, bytes, height)) in cases.into_iter().enumerate() {
+        let mut holder = PaneGrid::new(10, rows, 100);
+        holder.feed(bytes);
+        if let Some(height) = height {
+            holder.resize(10, height);
+        }
+        let state = holder.state();
+        let last = state.screen.last().map(|row| row.wrapped);
+        assert_eq!(last, Some(n < 3), "case {n}: the wrap flag of the last row");
+        let mut client = replay(&holder, 0);
+        let context = format!("small pane case {n}");
+        assert_same(&holder.state(), &client.state(), &context);
+        continue_both(&mut holder, &mut client, b"\r\nmore text here", &context);
+    }
+}
+
 #[test]
 fn round_trip() {
     for stream in streams::all() {
@@ -67,18 +97,32 @@ fn round_trip() {
         assert_same(&holder.state(), &client.state(), stream.name);
 
         // The snapshot at every cut, then the rest of the stream on both
-        // sides. The client grid has no scrollback, as a client may.
-        for cut in 0..=stream.bytes.len() {
-            let (head, rest) = stream.bytes.split_at(cut);
-            let mut holder = PaneGrid::new(stream.cols, stream.rows, 1000);
-            holder.feed(head);
-            let mut client = replay(&holder, 0);
-            let context = format!("{} cut at {cut}", stream.name);
-            assert_same(&holder.state(), &client.state(), &context);
-            continue_both(&mut holder, &mut client, rest, &context);
+        // sides. The client grid has no scrollback, as a client may. The
+        // stream also runs in panes of one and two rows.
+        for rows in [stream.rows, 1, 2] {
+            for cut in 0..=stream.bytes.len() {
+                let (head, rest) = stream.bytes.split_at(cut);
+                let mut holder = PaneGrid::new(stream.cols, rows, 1000);
+                holder.feed(head);
+                let mut client = replay(&holder, 0);
+                let context = format!("{} with {rows} rows, cut at {cut}", stream.name);
+                assert_same(&holder.state(), &client.state(), &context);
+                continue_both(&mut holder, &mut client, rest, &context);
+            }
         }
     }
+    small_panes_rebuild_the_last_wrap_flag();
     split_snapshot_rebuilds_the_grid();
+}
+
+#[test]
+fn the_wrap_sequence_marks_rows() {
+    let mut grid = PaneGrid::new(10, 4, 0);
+    let replies = grid.feed(b"\x1b[=1;3;9;0z");
+    assert!(replies.is_empty());
+    let wrapped: Vec<bool> = grid.state().screen.iter().map(|row| row.wrapped).collect();
+    assert_eq!(wrapped, [true, false, true, false]);
+    assert_eq!(grid.state().text(0), "", "the sequence prints nothing");
 }
 
 #[test]

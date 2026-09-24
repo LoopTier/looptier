@@ -15,6 +15,7 @@
 
 use vte::{Params, Parser, Perform};
 
+use crate::Replies;
 use crate::cell::{
     ALL_UNDERLINES, BLINK, BOLD, Color, DIM, HIDDEN, ITALIC, OVERLINE, REVERSE, STRIKE, Style,
     UNDERLINE, UNDERLINE_CURLY, UNDERLINE_DASHED, UNDERLINE_DOTTED, UNDERLINE_DOUBLE,
@@ -25,6 +26,10 @@ use crate::screen::{Charset, Screen};
 /// The bound of the OSC string buffer of the parser, in bytes. A longer
 /// OSC string keeps its first bytes; the parser drops the rest.
 pub(crate) const OSC_MAX: usize = 4096;
+
+/// The most parameters of an OSC string that the parser records: the
+/// `MAX_OSC_PARAMS` of `vte` 0.15.0. A `;` past them has no effect.
+const OSC_PARAMS: usize = 16;
 
 /// The most header bytes of an escape sequence. A longer sequence has no
 /// effect, as tmux drops a sequence with more than 63 parameter bytes.
@@ -64,6 +69,8 @@ pub(crate) struct Decoder {
     pending: Vec<u8>,
     /// The OSC body bytes in `pending` that count against `OSC_MAX`.
     osc_len: usize,
+    /// The `;` bytes in `pending` that count against `OSC_PARAMS`.
+    osc_params: usize,
     /// The open sequence is a DCS string in its body.
     dcs_body: bool,
     /// A copy of the bytes that the parser holds. They start a UTF-8
@@ -79,14 +86,15 @@ impl Decoder {
             flags: Flags::default(),
             pending: Vec::new(),
             osc_len: 0,
+            osc_params: 0,
             dcs_body: false,
             partial: Vec::new(),
         }
     }
 
     /// Parses `bytes` and applies them to `screen`. The answers to queries
-    /// go into `replies`.
-    pub(crate) fn feed(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Vec<u8>) {
+    /// and the bells go into `replies`.
+    pub(crate) fn feed(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Replies) {
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.pending.is_empty() {
@@ -116,6 +124,11 @@ impl Decoder {
         }
     }
 
+    /// The bytes that the buffers of the decoder hold.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.pending.capacity() + self.partial.capacity()
+    }
+
     /// The bytes that bring a new parser into the state of this one.
     pub(crate) fn tail(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -127,7 +140,7 @@ impl Decoder {
         out
     }
 
-    fn advance(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Vec<u8>) -> Signals {
+    fn advance(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Replies) -> Signals {
         let mut performer = Performer {
             screen,
             flags: &mut self.flags,
@@ -139,13 +152,14 @@ impl Decoder {
     }
 
     /// Feeds an ESC byte. It starts a new sequence in every parser state.
-    fn begin(&mut self, screen: &mut Screen, replies: &mut Vec<u8>) {
+    fn begin(&mut self, screen: &mut Screen, replies: &mut Replies) {
         self.advance(screen, &[ESC], replies);
         // The ESC also ends a cut character in the parser.
         self.partial.clear();
         self.pending.clear();
         self.pending.push(ESC);
         self.osc_len = 0;
+        self.osc_params = 0;
         self.dcs_body = false;
         self.flags.swallow = false;
         self.flags.discard = false;
@@ -184,13 +198,20 @@ impl Decoder {
                     self.pending.push(byte);
                 }
             }
+            // The record takes the bytes that the parser keeps. The body
+            // bytes stop at `OSC_MAX`. The `;` bytes stop at `OSC_PARAMS`.
+            // Thus the record of an open OSC string has a bound.
             Some(b']') => {
                 let ignored = matches!(byte, 0x00..=0x06 | 0x08..=0x17 | 0x19 | 0x1c..=0x1f);
-                if !ignored && self.osc_len < OSC_MAX {
+                if ignored || self.osc_len >= OSC_MAX {
+                    return;
+                }
+                if byte != b';' {
                     self.pending.push(byte);
-                    if byte != b';' {
-                        self.osc_len += 1;
-                    }
+                    self.osc_len += 1;
+                } else if self.osc_params < OSC_PARAMS {
+                    self.pending.push(byte);
+                    self.osc_params += 1;
                 }
             }
             // The parser ignores the body of SOS, PM, and APC.
@@ -232,7 +253,7 @@ impl Decoder {
     /// Handles one byte of a dropped sequence. The parser gets the control
     /// characters, which it executes or ignores as usual, and the byte that
     /// ends the sequence. The other bytes go away.
-    fn discard(&mut self, screen: &mut Screen, byte: u8, replies: &mut Vec<u8>) {
+    fn discard(&mut self, screen: &mut Screen, byte: u8, replies: &mut Replies) {
         let kind = self.pending.get(1).copied();
         let ends = match byte {
             0x18 | 0x1a => true,
@@ -347,7 +368,7 @@ impl<'a> Args<'a> {
 struct Performer<'a> {
     screen: &'a mut Screen,
     flags: &'a mut Flags,
-    replies: &'a mut Vec<u8>,
+    replies: &'a mut Replies,
     signals: Signals,
 }
 
@@ -379,9 +400,10 @@ impl Perform for Performer<'_> {
         self.screen.clear_last();
         let bg = self.screen.pen.style.bg;
         match byte {
+            0x07 => self.replies.bells = self.replies.bells.saturating_add(1),
             0x08 => self.screen.backspace(),
             0x09 => self.screen.tab(),
-            0x0a..=0x0c => self.screen.linefeed(false, bg),
+            0x0a..=0x0c => self.screen.new_line(bg),
             0x0d => self.screen.carriage_return(),
             0x0e => self.screen.shift(true),
             0x0f => self.screen.shift(false),
@@ -454,7 +476,7 @@ impl Performer<'_> {
     fn csi(&mut self, args: &Args<'_>, intermediates: &[u8], action: char) {
         let bg = self.screen.pen.style.bg;
         let screen = &mut *self.screen;
-        let out = &mut *self.replies;
+        let out = &mut self.replies.bytes;
         match (intermediates, action) {
             ([], '@') => {
                 if let Some(n) = args.count(0) {
@@ -619,6 +641,14 @@ impl Performer<'_> {
             ([b'?', b'$'], 'p') => {
                 if let Some(m) = args.number(0) {
                     replies::private_mode(out, screen, m);
+                }
+            }
+            // The private wrap sequence of a snapshot (see the crate doc).
+            ([b'='], 'z') => {
+                for i in 0..args.len {
+                    if let Arg::Num(row) = args.get(i) {
+                        screen.mark_wrapped(usize::from(row));
+                    }
                 }
             }
             ([b' '], 'q') => {

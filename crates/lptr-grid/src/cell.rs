@@ -120,32 +120,43 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-/// SGR 1.
-pub(crate) const BOLD: u16 = 0x0001;
-/// SGR 2.
-pub(crate) const DIM: u16 = 0x0002;
-/// SGR 3.
-pub(crate) const ITALIC: u16 = 0x0004;
-/// SGR 4: the single underline.
-pub(crate) const UNDERLINE: u16 = 0x0008;
-/// SGR 5 and 6.
-pub(crate) const BLINK: u16 = 0x0010;
-/// SGR 7.
-pub(crate) const REVERSE: u16 = 0x0020;
-/// SGR 8.
-pub(crate) const HIDDEN: u16 = 0x0040;
-/// SGR 9.
-pub(crate) const STRIKE: u16 = 0x0080;
-/// SGR 21 or 4:2.
-pub(crate) const UNDERLINE_DOUBLE: u16 = 0x0100;
-/// SGR 4:3.
-pub(crate) const UNDERLINE_CURLY: u16 = 0x0200;
-/// SGR 4:4.
-pub(crate) const UNDERLINE_DOTTED: u16 = 0x0400;
-/// SGR 4:5.
-pub(crate) const UNDERLINE_DASHED: u16 = 0x0800;
-/// SGR 53.
-pub(crate) const OVERLINE: u16 = 0x1000;
+/// The attribute bits of a cell, as [`Cell::attrs`] gives them.
+///
+/// At most one of the underline bits is set.
+pub mod attr {
+    /// Bold (SGR 1).
+    pub const BOLD: u16 = 0x0001;
+    /// Faint (SGR 2).
+    pub const DIM: u16 = 0x0002;
+    /// Italic (SGR 3).
+    pub const ITALIC: u16 = 0x0004;
+    /// A single underline (SGR 4).
+    pub const UNDERLINE: u16 = 0x0008;
+    /// Blink (SGR 5 and 6).
+    pub const BLINK: u16 = 0x0010;
+    /// Reverse video (SGR 7).
+    pub const REVERSE: u16 = 0x0020;
+    /// Hidden text (SGR 8).
+    pub const HIDDEN: u16 = 0x0040;
+    /// Crossed-out text (SGR 9).
+    pub const STRIKE: u16 = 0x0080;
+    /// A double underline (SGR 21 or 4:2).
+    pub const UNDERLINE_DOUBLE: u16 = 0x0100;
+    /// A curly underline (SGR 4:3).
+    pub const UNDERLINE_CURLY: u16 = 0x0200;
+    /// A dotted underline (SGR 4:4).
+    pub const UNDERLINE_DOTTED: u16 = 0x0400;
+    /// A dashed underline (SGR 4:5).
+    pub const UNDERLINE_DASHED: u16 = 0x0800;
+    /// An overline (SGR 53).
+    pub const OVERLINE: u16 = 0x1000;
+}
+
+pub(crate) use attr::{
+    BLINK, BOLD, DIM, HIDDEN, ITALIC, OVERLINE, REVERSE, STRIKE, UNDERLINE, UNDERLINE_CURLY,
+    UNDERLINE_DASHED, UNDERLINE_DOTTED, UNDERLINE_DOUBLE,
+};
+
 /// Every underline style. At most one of them is set.
 pub(crate) const ALL_UNDERLINES: u16 =
     UNDERLINE | UNDERLINE_DOUBLE | UNDERLINE_CURLY | UNDERLINE_DOTTED | UNDERLINE_DASHED;
@@ -174,9 +185,12 @@ impl Style {
     }
 }
 
-/// One cell in its working form.
+/// One cell: its text, its width, and its style.
+///
+/// [`PaneGrid::cells`](crate::PaneGrid::cells) gives cells for a client
+/// that draws the pane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) struct Cell {
+pub struct Cell {
     /// The text of the cell.
     pub(crate) glyph: Glyph,
     /// The number of columns: 1 or 2, and 0 for a padding cell.
@@ -219,5 +233,43 @@ impl Cell {
     /// Tells if the cell is empty and in the default style.
     pub(crate) fn is_default(&self) -> bool {
         *self == Cell::DEFAULT
+    }
+
+    /// The text: one character, or a base character with its marks. An
+    /// empty cell and a padding cell give a space.
+    pub fn text(&self) -> &str {
+        self.glyph.as_str()
+    }
+
+    /// The columns of the cell: 1 or 2, and 0 for the second column of a
+    /// wide character.
+    pub fn width(&self) -> u8 {
+        self.width
+    }
+
+    /// Tells if the cell is the second column of a wide character. A client
+    /// draws nothing for it, except where a part of the pane starts.
+    pub fn is_padding(&self) -> bool {
+        self.padding
+    }
+
+    /// The attribute bits of the [`attr`] module.
+    pub fn attrs(&self) -> u16 {
+        self.style.attr
+    }
+
+    /// The text color.
+    pub fn fg(&self) -> Color {
+        self.style.fg
+    }
+
+    /// The background color.
+    pub fn bg(&self) -> Color {
+        self.style.bg
+    }
+
+    /// The underline color.
+    pub fn underline_color(&self) -> Color {
+        self.style.us
     }
 }
