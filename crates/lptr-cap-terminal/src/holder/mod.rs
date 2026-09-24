@@ -566,7 +566,7 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 /// Serve one attached client until it leaves or the session ends.
 ///
 /// The pane task puts `attached` in the queue of the client when it takes
-/// the client, then the events of the pane. The events are a snapshot,
+/// the client. The events of the pane follow. The events are a snapshot,
 /// output, sizes, and the end of the session. A pane that ended gives
 /// the end of the session at once. A writer task sends the events in
 /// order, and it never holds the pane. The keys of an interactive client

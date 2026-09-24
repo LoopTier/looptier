@@ -160,7 +160,7 @@ impl Matcher {
     /// Release a cut start of a key form that no read completed.
     ///
     /// The cut bytes do not go on with the sequence, so the mismatch rule
-    /// applies: they go to the pane after the held keys.
+    /// applies. They go to the pane after the held keys.
     pub fn flush(&mut self) -> Vec<KeyAction> {
         if self.cut.is_empty() {
             return Vec::new();
@@ -268,8 +268,8 @@ pub struct Routed {
 /// The way of the keys of the local terminal to the pane.
 ///
 /// The detach matcher reads the keys first. The keys of one read then go
-/// out together, so a mouse report that the matcher split stays whole for
-/// the translation. After the detach no key goes out: the client waits
+/// out together. A mouse report that the matcher split thus stays whole
+/// for the translation. After the detach no key goes out: the client waits
 /// only for the answer of the detach.
 #[derive(Debug)]
 pub struct KeyRouter {

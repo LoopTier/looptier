@@ -124,9 +124,9 @@ pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
 /// holder lock lets one of them run, and the other exits at once.
 ///
 /// A started process that ends while no socket answers gets one more
-/// start. That covers the handover from a holder that just stopped: the
-/// new holder can meet the lock of the old one and exit, and the old one
-/// then lets the lock go. When no holder answers within the bound, the
+/// start. That covers the handover from a holder that just stopped. The
+/// new holder can meet the lock of the old one and exit. The old one then
+/// lets the lock go. When no holder answers within the bound, the
 /// error names the exit of the last started process, if it ended.
 pub async fn connect_or_start(
     data_dir: &Path,

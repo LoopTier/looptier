@@ -113,8 +113,8 @@ pub struct PaneIo {
 impl Pane {
     /// Start a shell in a new pty.
     ///
-    /// The size check comes first, then the shell check, then the pty and
-    /// its registration with the reactor, then the shell. A failure starts
+    /// The size check comes first, then the shell check. The pty and its
+    /// registration with the reactor follow, and the shell comes last. A failure starts
     /// no process and leaves no descriptor open.
     pub fn start(shell: &Path, cwd: &Path, cols: u16, rows: u16) -> Result<Self, StartError> {
         check_pane_size(cols, rows)?;

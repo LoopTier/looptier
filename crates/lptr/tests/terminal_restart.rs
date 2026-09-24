@@ -228,7 +228,7 @@ impl Write for LogSink {
 
 /// A holder of another protocol range makes the list ask for a restart.
 ///
-/// A test build of the holder offers the range 2 to 2 and runs for the
+/// A test build of the holder offers the range 2 to 2. It runs for the
 /// data directory of the Target. The Service offers 1 to 1, so the
 /// ranges do not meet. `terminal list` prints the `needs_restart` line
 /// and exits with code 0. `terminal new -d` prints the `holder_version`

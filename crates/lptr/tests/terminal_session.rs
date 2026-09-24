@@ -584,7 +584,7 @@ fn stays_attached(client: &mut PtyClient, keys: &[u8]) -> bool {
 /// bytes. `CSI 92;5u` then `d` detaches. The flag, the variable, and the
 /// config key choose the sequence in that order, and `none` never
 /// detaches. SIGTERM, SIGINT, SIGHUP, and SIGQUIT each end a client
-/// through its handler, and the terminal is then back in its mode.
+/// through its handler. The terminal is then back in its mode.
 ///
 /// Falsification: drop the `CSI <code>;5u` form of the matcher. That
 /// case then stays attached, and its assertion goes RED.
@@ -677,9 +677,9 @@ async fn detach_key_returns() {
     );
     drop(shell);
 
-    // Each signal that ends a client runs its handler: the client exits
-    // with the error code, not by the signal, and the terminal is back in
-    // its mode.
+    // Each signal that ends a client runs its handler. The client exits
+    // with the error code, not by the signal. The terminal is then back
+    // in its mode.
     for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
         let mut shell = attach(&fixture, name, &[], &[]);
         // SAFETY: `kill` takes two numbers. The process is the child of
