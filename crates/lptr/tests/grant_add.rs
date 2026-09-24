@@ -864,7 +864,7 @@ fn wait_for_no_request(dialer: &Path, peer: &Path, deadline: Instant, flow: &str
 /// counter of the dialer then stays at zero, and the case goes RED.
 #[test]
 #[ignore = "requires a running DNS-SD daemon; included in the VM acceptance run"]
-fn vanished_client_counts_a_failure() {
+fn lan_vanished_client_counts_a_failure() {
     let tmp_dialer = TempDir::new().expect("the data directory must exist");
     let tmp_peer = TempDir::new().expect("the data directory must exist");
     let _dialer = ServiceProcess::start(tmp_dialer.path());
