@@ -48,7 +48,12 @@ use crate::session_msg::{
 /// at its next write, as with a real terminal. The store thus holds at
 /// most the bound plus the answers of one read. The commands of the pane
 /// never wait for this bound.
-const INPUT_QUEUE_LIMIT: usize = 64 * 1024;
+pub(crate) const INPUT_QUEUE_LIMIT: usize = 64 * 1024;
+
+/// The largest pty input store of any pane of this process, for a test.
+#[cfg(test)]
+pub(crate) static INPUT_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// The depth of the command channel of one pane.
 pub(crate) const COMMAND_DEPTH: usize = 16;
@@ -608,6 +613,8 @@ pub(crate) async fn run(pane: Pane, facts: PaneFacts, inbox: PaneInbox, on_end: 
                 }
             }
         }
+        #[cfg(test)]
+        INPUT_PEAK.fetch_max(task.input.len(), std::sync::atomic::Ordering::Relaxed);
         // A shell that writes without a pause keeps the pty ready at
         // every turn. The yield lets the writers of the clients run: a
         // task that this task woke waits on the same worker.

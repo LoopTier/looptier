@@ -1156,7 +1156,8 @@ mod tests {
     ///
     /// The shell puts the pty in raw mode, sends DA1 queries without end,
     /// and reads nothing. In raw mode a full pty input takes no more bytes,
-    /// so the answers wait in the pane. A second client still attaches and gets
+    /// so the answers wait in the pane. That store reaches its bound and
+    /// stays within the bound and the answers of one read. A second client still attaches and gets
     /// its snapshot. The first client still detaches, and the close of the
     /// holder still ends the pane.
     ///
@@ -1177,6 +1178,15 @@ mod tests {
             .await;
         // The answers fill the pty input, and then the store of the pane.
         tokio::time::sleep(Duration::from_secs(3)).await;
+        let peak = pane::INPUT_PEAK.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            peak >= pane::INPUT_QUEUE_LIMIT,
+            "the answers reach the bound: {peak}"
+        );
+        assert!(
+            peak <= pane::INPUT_QUEUE_LIMIT + 4 * crate::session_msg::MAX_DATA_BYTES,
+            "the store holds the bound and the answers of one read: {peak}"
+        );
         let mut second = TestClient::attach(&holder, &id, false, (80, 24)).await;
         second.until("snapshot").await;
         first.send(&SessionMsg::Detach {}).await;
