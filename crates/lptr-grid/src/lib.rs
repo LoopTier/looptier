@@ -151,13 +151,15 @@ pub const MAX_SCROLLBACK_LINES: usize = 10_000;
 /// size of the pane.
 pub const MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
-/// The bytes that a grid answers to the queries of a program.
+/// What a grid reports after a feed: the answers to the queries of a
+/// program, and the bells.
 ///
-/// The holder writes these bytes to the pseudo-terminal. A client grid
+/// The holder writes the bytes to the pseudo-terminal. A client grid
 /// ignores them: only the holder answers a query.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Replies {
-    bytes: Vec<u8>,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) bells: u32,
 }
 
 impl Replies {
@@ -166,7 +168,7 @@ impl Replies {
         &self.bytes
     }
 
-    /// Tells if no query came.
+    /// Tells if no reply bytes came. A bell is not a reply byte.
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
@@ -174,6 +176,12 @@ impl Replies {
     /// Takes the reply bytes.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
+    }
+
+    /// The number of bells (BEL, 0x07) in the fed bytes. A BEL that ends
+    /// an OSC string is not a bell.
+    pub fn bells(&self) -> u32 {
+        self.bells
     }
 }
 
@@ -239,11 +247,11 @@ impl PaneGrid {
     ///
     /// The bytes can end anywhere, also inside a character or inside an
     /// escape sequence. The next call goes on from there. Returns the
-    /// answers to the queries in the bytes.
+    /// answers to the queries in the bytes and the count of bells.
     pub fn feed(&mut self, bytes: &[u8]) -> Replies {
-        let mut replies = Vec::new();
+        let mut replies = Replies::default();
         self.decoder.feed(&mut self.screen, bytes, &mut replies);
-        Replies { bytes: replies }
+        replies
     }
 
     /// Changes the size, with no reflow.

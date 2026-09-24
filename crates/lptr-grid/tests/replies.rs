@@ -87,3 +87,33 @@ fn a_snapshot_asks_nothing() {
     assert!(client.feed(&data).is_empty());
     assert_eq!(replay(&grid, 0).state(), grid.state());
 }
+
+#[test]
+fn bells_are_counted() {
+    let mut grid = PaneGrid::new(10, 3, 0);
+    let one = grid.feed(b"\x07");
+    assert_eq!(one.bells(), 1);
+    assert!(one.is_empty(), "a bell is not a reply byte");
+    assert_eq!(grid.feed(b"a\x07\x07b\x07").bells(), 3);
+    assert_eq!(grid.feed(b"no bell").bells(), 0);
+    assert_eq!(
+        grid.feed(b"\x1b[1\x07m").bells(),
+        1,
+        "a bell inside a CSI sequence rings"
+    );
+
+    // A BEL that ends an OSC string is not a bell.
+    let replies = grid.feed(b"\x1b]2;title\x07");
+    assert_eq!(replies.bells(), 0);
+    assert_eq!(grid.state().title, "title");
+    assert_eq!(grid.feed(b"\x1b]2;cut").bells(), 0);
+    assert_eq!(
+        grid.feed(b" off\x07\x07").bells(),
+        1,
+        "the first BEL ends the string"
+    );
+    assert_eq!(grid.state().title, "cut off");
+
+    // The name of ESC k takes control characters as its own.
+    assert_eq!(grid.feed(b"\x1bkname\x07\x1b\\").bells(), 0);
+}

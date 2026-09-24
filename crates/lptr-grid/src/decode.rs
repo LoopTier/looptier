@@ -15,6 +15,7 @@
 
 use vte::{Params, Parser, Perform};
 
+use crate::Replies;
 use crate::cell::{
     ALL_UNDERLINES, BLINK, BOLD, Color, DIM, HIDDEN, ITALIC, OVERLINE, REVERSE, STRIKE, Style,
     UNDERLINE, UNDERLINE_CURLY, UNDERLINE_DASHED, UNDERLINE_DOTTED, UNDERLINE_DOUBLE,
@@ -92,8 +93,8 @@ impl Decoder {
     }
 
     /// Parses `bytes` and applies them to `screen`. The answers to queries
-    /// go into `replies`.
-    pub(crate) fn feed(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Vec<u8>) {
+    /// and the bells go into `replies`.
+    pub(crate) fn feed(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Replies) {
         let mut rest = bytes;
         while !rest.is_empty() {
             if self.pending.is_empty() {
@@ -139,7 +140,7 @@ impl Decoder {
         out
     }
 
-    fn advance(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Vec<u8>) -> Signals {
+    fn advance(&mut self, screen: &mut Screen, bytes: &[u8], replies: &mut Replies) -> Signals {
         let mut performer = Performer {
             screen,
             flags: &mut self.flags,
@@ -151,7 +152,7 @@ impl Decoder {
     }
 
     /// Feeds an ESC byte. It starts a new sequence in every parser state.
-    fn begin(&mut self, screen: &mut Screen, replies: &mut Vec<u8>) {
+    fn begin(&mut self, screen: &mut Screen, replies: &mut Replies) {
         self.advance(screen, &[ESC], replies);
         // The ESC also ends a cut character in the parser.
         self.partial.clear();
@@ -252,7 +253,7 @@ impl Decoder {
     /// Handles one byte of a dropped sequence. The parser gets the control
     /// characters, which it executes or ignores as usual, and the byte that
     /// ends the sequence. The other bytes go away.
-    fn discard(&mut self, screen: &mut Screen, byte: u8, replies: &mut Vec<u8>) {
+    fn discard(&mut self, screen: &mut Screen, byte: u8, replies: &mut Replies) {
         let kind = self.pending.get(1).copied();
         let ends = match byte {
             0x18 | 0x1a => true,
@@ -367,7 +368,7 @@ impl<'a> Args<'a> {
 struct Performer<'a> {
     screen: &'a mut Screen,
     flags: &'a mut Flags,
-    replies: &'a mut Vec<u8>,
+    replies: &'a mut Replies,
     signals: Signals,
 }
 
@@ -399,6 +400,7 @@ impl Perform for Performer<'_> {
         self.screen.clear_last();
         let bg = self.screen.pen.style.bg;
         match byte {
+            0x07 => self.replies.bells = self.replies.bells.saturating_add(1),
             0x08 => self.screen.backspace(),
             0x09 => self.screen.tab(),
             0x0a..=0x0c => self.screen.linefeed(false, bg),
@@ -474,7 +476,7 @@ impl Performer<'_> {
     fn csi(&mut self, args: &Args<'_>, intermediates: &[u8], action: char) {
         let bg = self.screen.pen.style.bg;
         let screen = &mut *self.screen;
-        let out = &mut *self.replies;
+        let out = &mut self.replies.bytes;
         match (intermediates, action) {
             ([], '@') => {
                 if let Some(n) = args.count(0) {
