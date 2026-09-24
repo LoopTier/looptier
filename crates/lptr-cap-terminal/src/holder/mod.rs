@@ -56,13 +56,13 @@ use table::{SessionEntry, SessionTable};
 /// The value equals the pre-request bound of the IPC socket of the
 /// Service. The Service sends its request at once, so a connection
 /// without a request is a stalled peer.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The bound of one answer write.
 ///
-/// A peer that reads nothing loses the connection after this time. The
-/// other connections of the holder do not wait for it.
-pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// This bound stays because nothing waits for the holder before the
+/// request. No Controller can hold the request back with its credit. The
+/// bound thus frees only the task of a stalled peer. After the request,
+/// no wait of a connection has a time bound. An answer write waits as long
+/// as the peer takes the bytes, and a gone peer fails it.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The pause after a failed accept.
 ///
@@ -787,14 +787,24 @@ fn error(code: &str) -> SessionMsg {
     }
 }
 
-/// Send one message on a whole connection, with the write bound.
+/// Send one answer on a whole connection.
 ///
-/// The answer is false when the write failed or passed the bound.
+/// The write has no time bound. A Service reads the answer only while its
+/// stream holds credit. A Controller that holds back its credit on a long
+/// list thus holds the write. A bound would close the connection of a live
+/// holder, and the Service would report `holder_lost`.
+///
+/// A peer that reads slowly holds only the task of its own connection.
+/// The other connections go on, and the write holds no lock of the table.
+/// A gone peer ends the write. The kernel fails a write to a closed
+/// connection with a broken pipe or a reset, also a write that waits for
+/// room. The write-closed state wakes such a write: `EPOLLHUP` or
+/// `EPOLLERR` on Linux, and `EV_EOF` of the write filter on macOS. The
+/// task of the connection then ends.
+///
+/// The answer is false when the write failed.
 async fn send(stream: &mut UnixStream, msg: &SessionMsg) -> bool {
-    matches!(
-        tokio::time::timeout(WRITE_TIMEOUT, socket::write_msg(stream, msg)).await,
-        Ok(Ok(()))
-    )
+    socket::write_msg(stream, msg).await.is_ok()
 }
 
 /// Why the holder or its client failed.
@@ -938,17 +948,24 @@ mod tests {
 
         /// Open one connection to a holder, after the `hello` exchange.
         async fn connect(holder: &Arc<Holder>) -> UnixStream {
+            Self::connect_task(holder).await.0
+        }
+
+        /// Open one connection to a holder, after the `hello` exchange.
+        ///
+        /// The answer also holds the task that serves the holder end.
+        async fn connect_task(holder: &Arc<Holder>) -> (UnixStream, tokio::task::JoinHandle<()>) {
             let dir = tempfile::tempdir().expect("the directory must open");
             let path = dir.path().join("client.sock");
             let listener = UnixListener::bind(&path).expect("the socket must bind");
             let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
             let (server, _) = accepted.expect("the accept must pass");
-            tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
+            let task = tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
             let mut stream = client.expect("the connect must pass");
             socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
                 .await
                 .expect("the hello must pass");
-            stream
+            (stream, task)
         }
 
         /// Create a session of `/bin/sh` and attach to it as its creator.
@@ -1267,6 +1284,174 @@ mod tests {
             wait_until(Duration::from_secs(5), || holder.session_count() == 0).await,
             "the close ends the pane"
         );
+    }
+
+    /// The number of sessions of a long list.
+    ///
+    /// Their list takes many messages and far more than the buffer of a
+    /// local socket. The write of the answer thus waits for the reader.
+    const LISTED: usize = 12_000;
+
+    /// Add sessions whose pane is no process, for a list.
+    ///
+    /// The sessions get the names `listed-0` and up, in order.
+    fn add_listed(holder: &Holder, count: usize) {
+        let mut table = holder.table();
+        for index in 0..count {
+            let pane_id = table.next_pane_id();
+            let (pane, _) = pane::channels();
+            table.insert(SessionEntry {
+                summary: SessionSummary {
+                    id: format!("{index:08x}"),
+                    name: format!("listed-{index}"),
+                    shell: "/bin/sh".to_string(),
+                    start_dir: "/".to_string(),
+                    created: 0,
+                    creator: unknown_controller(),
+                    shell_pid: 1,
+                    attached: 0,
+                    state: STATE_RUNNING.to_string(),
+                },
+                pane_id,
+                pane,
+            });
+        }
+    }
+
+    /// Ask for the list on a connection and read every part of it.
+    ///
+    /// The answer is the names of the sessions and the number of messages.
+    /// A message out of place fails the test.
+    async fn read_list(stream: &mut UnixStream) -> (Vec<String>, usize) {
+        let mut names = Vec::new();
+        let mut messages = 0usize;
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(20), socket::read_msg(stream))
+                .await
+                .expect("the next part must come")
+                .expect("the connection must stay open until the last part");
+            messages += 1;
+            let (list, more) = match message {
+                SessionMsg::Sessions { holder, list, more } if messages == 1 => {
+                    assert_eq!(holder, HolderState::Running);
+                    (list, more)
+                }
+                SessionMsg::SessionsMore { list, more } if messages > 1 => (list, more),
+                other => panic!("part {messages} of the list: {}", other.kind()),
+            };
+            names.extend(list.into_iter().map(|summary| summary.name));
+            if !more {
+                return (names, messages);
+            }
+        }
+    }
+
+    /// A long list waits for a reader that reads late, with no time bound.
+    ///
+    /// The table holds [`LISTED`] sessions, so the list takes many
+    /// messages and more than the buffer of the socket. A slow reader asks
+    /// for the list and reads nothing for 12 seconds. That is longer than
+    /// the earlier answer bound of 10 seconds. In that time a second reader
+    /// gets the whole list: the slow reader holds no other connection. At
+    /// 12 seconds the write to the slow reader still waits. The slow reader
+    /// then reads on and gets every part, and the last part ends the list.
+    /// The list holds every session once, in order. The holder then closes
+    /// the connection. The Service thus reads no early end, and it reports
+    /// no `holder_lost`.
+    ///
+    /// The test takes about 12 seconds.
+    ///
+    /// Falsification: give the answer write a bound of 10 seconds again.
+    /// The task of the slow reader then ends before 12 seconds, and the
+    /// assertion that the write still waits goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_waits_for_a_late_reader() {
+        let holder = Holder::for_tests();
+        add_listed(&holder, LISTED);
+        let parts = split_sessions(HolderState::Running, holder.list())
+            .expect("the list must split")
+            .len();
+        assert!(parts > 1, "the list takes more than one message");
+        let expected: Vec<String> = (0..LISTED).map(|index| format!("listed-{index}")).collect();
+
+        let (mut slow, task) = TestClient::connect_task(&holder).await;
+        let request = SessionMsg::SessionList { controller: None };
+        socket::write_msg(&mut slow, &request)
+            .await
+            .expect("the request must go out");
+        let asked = tokio::time::Instant::now();
+
+        let mut quick = TestClient::connect(&holder).await;
+        socket::write_msg(&mut quick, &request)
+            .await
+            .expect("the request must go out");
+        let (names, _) = read_list(&mut quick).await;
+        assert!(names == expected, "a second reader gets the whole list");
+
+        tokio::time::sleep_until(asked + Duration::from_secs(12)).await;
+        assert!(
+            !task.is_finished(),
+            "the write to the slow reader still waits"
+        );
+        let (names, messages) = read_list(&mut slow).await;
+        assert_eq!(messages, parts, "every part comes");
+        assert_eq!(names.len(), LISTED);
+        assert!(
+            names == expected,
+            "the list holds every session once, in order"
+        );
+        let end = tokio::time::timeout(Duration::from_secs(5), socket::read_msg(&mut slow))
+            .await
+            .expect("the holder must close the connection after the list");
+        assert!(
+            matches!(end, Err(HolderError::Closed)),
+            "the connection ends after the last part: {end:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("the task must end after the list")
+            .expect("the task must end in order");
+    }
+
+    /// The task of a connection ends when its reader leaves during a
+    /// waiting answer.
+    ///
+    /// The table holds [`LISTED`] sessions. The reader asks for the list
+    /// and reads nothing, so the write of the holder waits. The reader then
+    /// closes its connection. The write fails, and the task of the
+    /// connection ends within one second. No task of a gone peer stays.
+    /// The holder then serves a new reader.
+    ///
+    /// Falsification: let `send` wait without end after a failed write.
+    /// The task then stays, and the one-second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn answer_ends_when_the_reader_leaves() {
+        let holder = Holder::for_tests();
+        add_listed(&holder, LISTED);
+        let (mut stream, task) = TestClient::connect_task(&holder).await;
+        let request = SessionMsg::SessionList { controller: None };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        tokio::time::timeout(Duration::from_secs(5), stream.readable())
+            .await
+            .expect("the holder must start the answer")
+            .expect("the connection must stay open");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!task.is_finished(), "the write of the holder waits");
+
+        drop(stream);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("the task must end within one second of the close")
+            .expect("the task must end in order");
+
+        let mut again = TestClient::connect(&holder).await;
+        socket::write_msg(&mut again, &request)
+            .await
+            .expect("the request must go out");
+        let (names, _) = read_list(&mut again).await;
+        assert_eq!(names.len(), LISTED, "the holder serves a new reader");
     }
 
     /// Start one session of `/bin/sh` for a test.

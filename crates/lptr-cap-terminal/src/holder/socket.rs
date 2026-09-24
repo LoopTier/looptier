@@ -46,6 +46,10 @@ pub const BUILD: &str = env!("CARGO_PKG_VERSION");
 ///
 /// Both ends send their `hello` at once, so a live peer answers in far
 /// less time. A peer that stays silent loses the connection.
+///
+/// This bound stays because the exchange comes before any request. No
+/// Controller can hold it back with its credit, so only a stalled peer
+/// passes the bound.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A range of holder protocol versions, both ends included.
