@@ -505,8 +505,8 @@ mod tests {
         // The second key of `ctrl-a,ctrl-q` has a form of its own. A cut of
         // it waits too. A cut that no read completes sends the held keys
         // and itself; a completed one detaches.
-        let pair = || Matcher::new(DetachKeys::Sequence(vec![0x01, 0x11]));
-        let mut matcher = pair();
+        let two_keys = || Matcher::new(DetachKeys::Sequence(vec![0x01, 0x11]));
+        let mut matcher = two_keys();
         assert_eq!(matcher.feed(b"\x01"), vec![KeyAction::ShowHint]);
         assert_eq!(matcher.feed(b"\x1b[11"), Vec::<KeyAction>::new());
         assert_eq!(
@@ -517,7 +517,7 @@ mod tests {
             ]
         );
         assert!(!matcher.pending());
-        let mut matcher = pair();
+        let mut matcher = two_keys();
         assert_eq!(matcher.feed(b"\x01\x1b[11"), vec![KeyAction::ShowHint]);
         assert_eq!(
             matcher.feed(b"3;5u"),
