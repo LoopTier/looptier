@@ -1,25 +1,43 @@
-//! The pane: one pty and the shell in it.
+//! The pane: one pty, the shell in it, and its pane grid.
 //!
 //! A [`Pane`] owns the master end of the pty and the shell child. It
 //! reads the output of the shell, writes keys to the shell, sets the
-//! size, and closes the pty. The pane grid joins it in a later step; this
-//! module holds no grid.
+//! size, and closes the pty.
 //!
-//! One task owns each pane: [`run`]. The rest of the holder reaches the
-//! task through [`PaneCmd`] messages, so the master end has one owner. A
-//! close drops the master end, and the kernel then hangs up the pty: the
+//! One task owns each pane: [`run`]. The task feeds the output of the
+//! shell into the pane grid and writes the answers of the grid back to
+//! the pty, so the holder answers the queries of a program. It sends the
+//! output to every attached client as `output` events, cut on UTF-8
+//! edges. It sends a snapshot at an attach, after a `continue`, and after
+//! each size change. The rest of the holder reaches the task through
+//! [`PaneCmd`] messages, so the master end has one owner.
+//!
+//! The task never waits for a client. Each client has its own queue and
+//! its own writer. A client whose oldest unsent event is older than
+//! [`PAUSE_AFTER`] loses its backlog and gets `pause`; it gets no output
+//! until `continue`, and then a snapshot.
+//!
+//! A close drops the master end, and the kernel then hangs up the pty: the
 //! shell gets SIGHUP. The holder itself sends no signal to the shell.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 use std::process::ExitStatus;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
+use lptr_grid::PaneGrid;
 use tokio::io::unix::AsyncFd;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::time::Instant;
 
 use crate::holder::pty::{self, StartError};
-use crate::session_msg::{MAX_DATA_BYTES, SizeTooLarge, check_pane_size};
+use crate::session_msg::{
+    self, Cursor, ERR_CONTROL_CLIENT, MAX_DATA_BYTES, SessionMsg, SizeTooLarge, SnapshotHead,
+    check_pane_size, split_scrollback, split_snapshot,
+};
 
 /// The keys that wait for the pty before the pane takes no more.
 ///
@@ -226,19 +244,174 @@ pub enum ResizeError {
     Io(#[source] io::Error),
 }
 
+/// The age of the oldest unsent event that pauses a client.
+pub const PAUSE_AFTER: Duration = Duration::from_secs(5);
+
+/// The backlog of one client that pauses it at once, in bytes.
+///
+/// A stalled client of a pane that writes fast holds much output within
+/// [`PAUSE_AFTER`]. This bound keeps the memory of the holder from that
+/// backlog.
+pub const PAUSE_BYTES: usize = 64 * 1024 * 1024;
+
+/// How often the task checks the backlog of each client.
+const PAUSE_CHECK: Duration = Duration::from_millis(250);
+
+/// The bound of the read of the last output after the shell ended.
+const DRAIN_BOUND: Duration = Duration::from_millis(500);
+
+/// The wait for more output in the read of the last output.
+const DRAIN_STEP: Duration = Duration::from_millis(50);
+
+/// The events of one attached client that wait for its writer.
+///
+/// The pane task adds events and never waits. The writer of the client
+/// takes them in order. A queue that the pane closes ends the writer after
+/// the last event.
+#[derive(Debug, Default)]
+pub(crate) struct ClientQueue {
+    /// The events and the state of the queue.
+    state: Mutex<QueueState>,
+    /// The wake-up of the writer.
+    ready: Notify,
+}
+
+/// The inner state of a [`ClientQueue`].
+#[derive(Debug, Default)]
+struct QueueState {
+    /// The encoded events with the time they came.
+    items: VecDeque<(Instant, Arc<[u8]>)>,
+    /// The bytes of the events.
+    bytes: usize,
+    /// Whether the pane closed the queue.
+    closed: bool,
+}
+
+impl ClientQueue {
+    /// Build an empty queue.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    /// Take the lock of the queue.
+    fn state(&self) -> MutexGuard<'_, QueueState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Add one encoded event. A closed queue takes none.
+    pub(crate) fn push(&self, body: Arc<[u8]>) {
+        {
+            let mut state = self.state();
+            if state.closed {
+                return;
+            }
+            state.bytes += body.len();
+            state.items.push_back((Instant::now(), body));
+        }
+        self.ready.notify_one();
+    }
+
+    /// Add one message, encoded here.
+    pub(crate) fn push_msg(&self, msg: &SessionMsg) {
+        if let Some(body) = encode(msg) {
+            self.push(body);
+        }
+    }
+
+    /// Report whether the backlog of the queue pauses its client.
+    fn over_bound(&self, now: Instant) -> bool {
+        let state = self.state();
+        let old = state
+            .items
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) > PAUSE_AFTER);
+        old || state.bytes > PAUSE_BYTES
+    }
+
+    /// Drop every event that waits.
+    fn drop_backlog(&self) {
+        let mut state = self.state();
+        state.items.clear();
+        state.bytes = 0;
+    }
+
+    /// Close the queue. The writer ends after the events that wait.
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+        self.ready.notify_one();
+    }
+
+    /// Take the next event, or nothing after the close and the last event.
+    pub(crate) async fn next(&self) -> Option<Arc<[u8]>> {
+        loop {
+            let ready = self.ready.notified();
+            {
+                let mut state = self.state();
+                if let Some((_, body)) = state.items.pop_front() {
+                    state.bytes -= body.len();
+                    return Some(body);
+                }
+                if state.closed {
+                    return None;
+                }
+            }
+            ready.await;
+        }
+    }
+}
+
 /// A command for the task of one pane.
 #[derive(Debug)]
 pub(crate) enum PaneCmd {
-    /// Keys for the shell.
-    Input(Vec<u8>),
-    /// A new size.
+    /// A client attaches. Its queue already holds `attached`.
+    Attach {
+        /// The client ID.
+        id: u32,
+        /// Whether the client is a control client.
+        control: bool,
+        /// The size of the client terminal.
+        size: Option<(u16, u16)>,
+        /// The event queue of the client.
+        queue: Arc<ClientQueue>,
+    },
+    /// A client leaves. With a reason, it gets `detached` first.
+    Leave {
+        /// The client ID.
+        id: u32,
+        /// The reason word of the `detached` event.
+        reason: Option<&'static str>,
+    },
+    /// Keys of a client for the shell.
+    Input {
+        /// The client ID.
+        id: u32,
+        /// The key bytes.
+        data: Vec<u8>,
+    },
+    /// A new size of a client terminal.
     Resize {
+        /// The client ID.
+        id: u32,
         /// The number of columns.
         cols: u16,
         /// The number of rows.
         rows: u16,
-        /// The answer of the resize.
-        reply: oneshot::Sender<Result<(), SizeTooLarge>>,
+    },
+    /// A scrollback fetch of a client.
+    Scrollback {
+        /// The client ID.
+        id: u32,
+        /// The request ID of the fetch.
+        request: u32,
+        /// The first line, counted from zero at the oldest line.
+        start: u32,
+        /// The number of lines.
+        count: u32,
+    },
+    /// A paused client resumes.
+    Continue {
+        /// The client ID.
+        id: u32,
     },
     /// Close the pty.
     Close {
@@ -258,39 +431,98 @@ pub(crate) enum PaneEnd {
     Closed,
 }
 
+/// The fixed facts of one pane task.
+#[derive(Debug, Clone)]
+pub(crate) struct PaneFacts {
+    /// The session ID.
+    pub session: String,
+    /// The pane ID.
+    pub pane: u32,
+    /// The scrollback cap of the grid, in lines.
+    pub scrollback_lines: usize,
+}
+
+/// One attached client of a pane.
+#[derive(Debug)]
+struct ClientSlot {
+    /// The client ID.
+    id: u32,
+    /// Whether the client is a control client.
+    control: bool,
+    /// The event queue of the client.
+    queue: Arc<ClientQueue>,
+    /// Whether the client is paused.
+    paused: bool,
+    /// The size of the client terminal, for an interactive client.
+    size: Option<(u16, u16)>,
+    /// The order of the attach. A later attach has a larger number.
+    order: u64,
+}
+
+/// The state of one pane task.
+struct PaneTask {
+    /// The fixed facts of the pane.
+    facts: PaneFacts,
+    /// The pty end and the size.
+    io: PaneIo,
+    /// The pane grid.
+    grid: PaneGrid,
+    /// The output that waits for the rest of a UTF-8 character.
+    pending: Vec<u8>,
+    /// The keys and the answers of the grid that wait for the pty.
+    input: Vec<u8>,
+    /// The attached clients.
+    clients: Vec<ClientSlot>,
+    /// The order of the next attach.
+    next_order: u64,
+}
+
 /// Run the task of one pane until the shell ends or the holder closes it.
 ///
-/// The task reads the output of the shell, writes the keys of the
-/// clients, and applies each resize. It publishes the end of the pane on
-/// `ended` and then calls `on_end`. After a close it still reaps the
-/// shell.
+/// The task calls `on_end` when the pane leaves. That is after the last
+/// events of the clients, and before it reaps a shell after a close.
 pub(crate) async fn run(
     pane: Pane,
+    facts: PaneFacts,
     mut commands: mpsc::Receiver<PaneCmd>,
-    ended: watch::Sender<Option<PaneEnd>>,
     on_end: impl FnOnce(),
 ) {
-    let (mut io, mut child) = pane.into_parts();
+    let (io, mut child) = pane.into_parts();
+    let (cols, rows) = io.size();
+    let grid = PaneGrid::new(cols, rows, facts.scrollback_lines);
+    let mut task = PaneTask {
+        facts,
+        io,
+        grid,
+        pending: Vec::new(),
+        input: Vec::new(),
+        clients: Vec::new(),
+        next_order: 0,
+    };
     let mut buf = vec![0u8; MAX_DATA_BYTES];
     let mut output_open = true;
-    let mut input: Vec<u8> = Vec::new();
+    let mut check = tokio::time::interval(PAUSE_CHECK);
     let end = loop {
+        let mut had_output = false;
         tokio::select! {
-            read = io.read(&mut buf), if output_open => {
-                match read {
-                    // The output ended. The shell end follows.
-                    Ok(0) | Err(_) => output_open = false,
-                    // The pane grid of the next step reads these bytes.
-                    Ok(_) => {}
+            read = task.io.read(&mut buf), if output_open => match read {
+                Ok(read) if read > 0 => {
+                    task.output(&buf[..read]);
+                    had_output = true;
                 }
-            }
-            written = io.write_some(&input), if !input.is_empty() => {
+                // The output ended. The shell end follows.
+                _ => {
+                    output_open = false;
+                    task.flush_pending();
+                }
+            },
+            written = task.io.write_some(&task.input), if !task.input.is_empty() => {
                 match written {
                     Ok(count) => {
-                        input.drain(..count.min(input.len()));
+                        task.input.drain(..count.min(task.input.len()));
                     }
                     // A pty that takes no keys drops them.
-                    Err(_) => input.clear(),
+                    Err(_) => task.input.clear(),
                 }
             }
             status = child.wait() => {
@@ -299,23 +531,12 @@ pub(crate) async fn run(
                     Err(_) => PaneEnd::Closed,
                 };
             }
-            command = commands.recv(), if input.len() < INPUT_QUEUE_LIMIT => {
+            _ = check.tick(), if !task.clients.is_empty() => task.check_backlogs(),
+            command = commands.recv(), if task.input.len() < INPUT_QUEUE_LIMIT => {
                 match command {
-                    Some(PaneCmd::Input(data)) => input.extend_from_slice(&data),
-                    Some(PaneCmd::Resize { cols, rows, reply }) => {
-                        let answer = match io.resize(cols, rows) {
-                            Ok(()) => Ok(()),
-                            Err(ResizeError::Size(refused)) => Err(refused),
-                            // A pty that refuses a legal size keeps its old
-                            // size. The client reads the size of the pane
-                            // in its events.
-                            Err(ResizeError::Io(_)) => Ok(()),
-                        };
-                        let _ = reply.send(answer);
-                    }
                     Some(PaneCmd::Close { done }) => {
-                        drop(io);
-                        let _ = ended.send(Some(PaneEnd::Closed));
+                        task.close_clients();
+                        drop(task);
                         on_end();
                         let _ = done.send(());
                         // The shell ends on its own time after the hang
@@ -323,10 +544,11 @@ pub(crate) async fn run(
                         let _ = child.wait().await;
                         return;
                     }
+                    Some(command) => task.command(command),
                     // Every sender is gone: the session left the table.
                     None => {
-                        drop(io);
-                        let _ = ended.send(Some(PaneEnd::Closed));
+                        task.close_clients();
+                        drop(task);
                         on_end();
                         let _ = child.wait().await;
                         return;
@@ -334,10 +556,339 @@ pub(crate) async fn run(
                 }
             }
         }
+        // A shell that writes without a pause keeps the pty ready at
+        // every turn. The yield lets the writers of the clients run: a
+        // task that this task woke waits on the same worker.
+        if had_output {
+            tokio::task::yield_now().await;
+        }
     };
-    drop(io);
-    let _ = ended.send(Some(end));
+    // The shell ended. The output that it wrote last still reaches the
+    // clients, within a bound. A background job can hold the pty open.
+    if output_open {
+        let deadline = Instant::now() + DRAIN_BOUND;
+        while Instant::now() < deadline {
+            match tokio::time::timeout(DRAIN_STEP, task.io.read(&mut buf)).await {
+                Ok(Ok(read)) if read > 0 => task.output(&buf[..read]),
+                _ => break,
+            }
+        }
+    }
+    task.flush_pending();
+    task.end_clients(end);
+    drop(task);
     on_end();
+}
+
+impl PaneTask {
+    /// Feed output of the shell into the grid and to the clients.
+    fn output(&mut self, bytes: &[u8]) {
+        let replies = self.grid.feed(bytes);
+        self.input.extend_from_slice(replies.as_bytes());
+        self.pending.extend_from_slice(bytes);
+        let ready = self.pending.len() - incomplete_tail(&self.pending);
+        self.send_output(ready);
+    }
+
+    /// Send the output that waits, also a cut last character.
+    fn flush_pending(&mut self) {
+        self.send_output(self.pending.len());
+    }
+
+    /// Send the first `ready` bytes of the pending output as events.
+    ///
+    /// Each event holds at most [`MAX_DATA_BYTES`] and ends on a UTF-8
+    /// edge. A paused client gets none of them.
+    fn send_output(&mut self, ready: usize) {
+        let mut start = 0;
+        while start < ready {
+            let end = start + utf8_cut(&self.pending[start..ready], MAX_DATA_BYTES);
+            let event = SessionMsg::Output {
+                pane: self.facts.pane,
+                data: self.pending[start..end].to_vec(),
+            };
+            if let Some(body) = encode(&event) {
+                for client in self.clients.iter().filter(|client| !client.paused) {
+                    client.queue.push(Arc::clone(&body));
+                }
+            }
+            start = end;
+        }
+        self.pending.drain(..ready);
+        self.check_backlogs();
+    }
+
+    /// Pause every client whose backlog passed a bound.
+    fn check_backlogs(&mut self) {
+        let now = Instant::now();
+        let pause = SessionMsg::Pause {
+            pane: self.facts.pane,
+        };
+        for client in self.clients.iter_mut().filter(|client| !client.paused) {
+            if client.queue.over_bound(now) {
+                client.queue.drop_backlog();
+                client.queue.push_msg(&pause);
+                client.paused = true;
+            }
+        }
+    }
+
+    /// Act on one command of the holder.
+    fn command(&mut self, command: PaneCmd) {
+        match command {
+            PaneCmd::Attach {
+                id,
+                control,
+                size,
+                queue,
+            } => {
+                self.clients.push(ClientSlot {
+                    id,
+                    control,
+                    queue: Arc::clone(&queue),
+                    paused: false,
+                    size: if control { None } else { size },
+                    order: self.next_order,
+                });
+                self.next_order += 1;
+                self.apply_size(Some(id));
+                self.send_snapshot(&queue);
+            }
+            PaneCmd::Leave { id, reason } => {
+                if let Some(index) = self.clients.iter().position(|client| client.id == id) {
+                    let client = self.clients.remove(index);
+                    if let Some(reason) = reason {
+                        client.queue.push_msg(&SessionMsg::Detached {
+                            reason: reason.to_string(),
+                        });
+                    }
+                    client.queue.close();
+                    self.apply_size(None);
+                }
+            }
+            PaneCmd::Input { id, data } => match self.client(id) {
+                Some(client) if client.control => {
+                    client.queue.push_msg(&error(ERR_CONTROL_CLIENT, None));
+                }
+                Some(_) => self.input.extend_from_slice(&data),
+                None => {}
+            },
+            PaneCmd::Resize { id, cols, rows } => {
+                let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+                    return;
+                };
+                // A control client never sets the size.
+                if self.clients[index].control {
+                    return;
+                }
+                if let Err(refused) = check_pane_size(cols, rows) {
+                    self.clients[index]
+                        .queue
+                        .push_msg(&error(refused.code(), None));
+                    return;
+                }
+                self.clients[index].size = Some((cols, rows));
+                self.apply_size(None);
+            }
+            PaneCmd::Scrollback {
+                id,
+                request,
+                start,
+                count,
+            } => {
+                let Some(client) = self.client(id) else {
+                    return;
+                };
+                let lines = self.grid.scrollback(usize_of(start), usize_of(count));
+                if let Ok(parts) = split_scrollback(request, self.facts.pane, lines) {
+                    for part in &parts {
+                        client.queue.push_msg(part);
+                    }
+                }
+            }
+            PaneCmd::Continue { id } => {
+                let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+                    return;
+                };
+                if self.clients[index].paused {
+                    self.clients[index].paused = false;
+                    let queue = Arc::clone(&self.clients[index].queue);
+                    self.send_snapshot(&queue);
+                }
+            }
+            // The loop of the task handles the close.
+            PaneCmd::Close { done } => {
+                let _ = done.send(());
+            }
+        }
+    }
+
+    /// Find one client by ID.
+    fn client(&self, id: u32) -> Option<&ClientSlot> {
+        self.clients.iter().find(|client| client.id == id)
+    }
+
+    /// Apply the size rule.
+    ///
+    /// The most recently attached interactive client with a size sets the
+    /// size of the pane. A change reaches the pty and the grid. Every
+    /// client but `skip` then gets `resized` and a snapshot.
+    fn apply_size(&mut self, skip: Option<u32>) {
+        let wanted = self
+            .clients
+            .iter()
+            .filter(|client| !client.control)
+            .filter_map(|client| client.size.map(|size| (client.order, size)))
+            .max_by_key(|(order, _)| *order)
+            .map(|(_, size)| size);
+        let Some((cols, rows)) = wanted else {
+            return;
+        };
+        if (cols, rows) == self.io.size() || self.io.resize(cols, rows).is_err() {
+            return;
+        }
+        self.grid.resize(cols, rows);
+        let resized = SessionMsg::Resized {
+            pane: self.facts.pane,
+            cols,
+            rows,
+        };
+        let queues: Vec<Arc<ClientQueue>> = self
+            .clients
+            .iter()
+            .filter(|client| !client.paused && Some(client.id) != skip)
+            .map(|client| Arc::clone(&client.queue))
+            .collect();
+        for queue in queues {
+            queue.push_msg(&resized);
+            self.send_snapshot(&queue);
+        }
+    }
+
+    /// Send a snapshot of the grid to one client.
+    fn send_snapshot(&self, queue: &ClientQueue) {
+        let snapshot = self.grid.snapshot();
+        let head = SnapshotHead {
+            pane: self.facts.pane,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursor: Cursor {
+                col: snapshot.cursor.col,
+                row: snapshot.cursor.row,
+            },
+            modes: snapshot.modes,
+        };
+        if let Ok(parts) = split_snapshot(&head, &snapshot.data) {
+            for part in &parts {
+                queue.push_msg(part);
+            }
+        }
+    }
+
+    /// Tell every client that the holder closed the pty, and close the
+    /// queues.
+    fn close_clients(&mut self) {
+        let exit = SessionMsg::SessionExit {
+            session: self.facts.session.clone(),
+            reason: super::REASON_STOPPED.to_string(),
+        };
+        for client in self.clients.drain(..) {
+            client.queue.push_msg(&exit);
+            client.queue.close();
+        }
+    }
+
+    /// Tell every client how the shell ended, and close the queues.
+    fn end_clients(&mut self, end: PaneEnd) {
+        let (code, signal) = match end {
+            PaneEnd::Code(code) => (Some(code), None),
+            PaneEnd::Signal(signal) => (None, Some(signal)),
+            PaneEnd::Closed => (None, None),
+        };
+        let pane_exit = SessionMsg::PaneExit {
+            pane: self.facts.pane,
+            code,
+            signal,
+        };
+        let reason = if end == PaneEnd::Closed {
+            super::REASON_STOPPED
+        } else {
+            super::REASON_SHELL_EXIT
+        };
+        let exit = SessionMsg::SessionExit {
+            session: self.facts.session.clone(),
+            reason: reason.to_string(),
+        };
+        for client in self.clients.drain(..) {
+            if end != PaneEnd::Closed {
+                client.queue.push_msg(&pane_exit);
+            }
+            client.queue.push_msg(&exit);
+            client.queue.close();
+        }
+    }
+}
+
+/// Encode one message for the queues.
+fn encode(msg: &SessionMsg) -> Option<Arc<[u8]>> {
+    session_msg::encode(msg).ok().map(Arc::from)
+}
+
+/// Build an error message.
+fn error(code: &str, id: Option<u32>) -> SessionMsg {
+    SessionMsg::Error {
+        code: code.to_string(),
+        id,
+    }
+}
+
+/// Widen a count of the wire.
+fn usize_of(value: u32) -> usize {
+    usize::try_from(value).unwrap_or(usize::MAX)
+}
+
+/// The length of the cut UTF-8 character at the end of the bytes.
+///
+/// The answer is 0 when the bytes end on a character edge. Bytes that are
+/// no UTF-8 count as whole units, so the answer is at most 3.
+pub(crate) fn incomplete_tail(bytes: &[u8]) -> usize {
+    for back in 1..=bytes.len().min(3) {
+        let byte = bytes[bytes.len() - back];
+        if byte & 0xC0 == 0x80 {
+            continue;
+        }
+        let need = match byte {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { back } else { 0 };
+    }
+    0
+}
+
+/// The length of the longest start of the bytes, at most `max`, that ends
+/// on a UTF-8 character edge.
+///
+/// Bytes that are no UTF-8 give a cut at `max`. The answer is at least 1
+/// for bytes that are not empty.
+pub(crate) fn utf8_cut(bytes: &[u8], max: usize) -> usize {
+    if bytes.len() <= max {
+        return bytes.len();
+    }
+    let mut cut = max;
+    for _ in 0..3 {
+        if cut == 0 || bytes[cut] & 0xC0 != 0x80 {
+            break;
+        }
+        cut -= 1;
+    }
+    if cut == 0 || bytes[cut] & 0xC0 == 0x80 {
+        max
+    } else {
+        cut
+    }
 }
 
 /// Map the exit status of a shell.
@@ -404,6 +955,31 @@ mod tests {
             let written = pane.write_some(rest).await.expect("the write must pass");
             rest = &rest[written..];
         }
+    }
+
+    /// Output cuts keep UTF-8 characters whole.
+    ///
+    /// A cut at the bound moves back to the start of a character. A cut
+    /// character at the end of a read waits for its rest. Bytes that are
+    /// no UTF-8 cut at the bound.
+    ///
+    /// Falsification: let `utf8_cut` answer `max` at every bound. The cut
+    /// inside the character then goes RED.
+    #[test]
+    fn utf8_edges() {
+        let text = "ab漢字".as_bytes();
+        assert_eq!(utf8_cut(text, 100), text.len());
+        assert_eq!(utf8_cut(text, 3), 2, "the cut moves back before 漢");
+        assert_eq!(utf8_cut(text, 5), 5, "the cut after 漢 stays");
+        assert_eq!(utf8_cut(text, 4), 2);
+        assert_eq!(utf8_cut(&[0x80; 8], 4), 4, "bytes that are no UTF-8");
+        assert_eq!(incomplete_tail(b"ab"), 0);
+        assert_eq!(incomplete_tail(&text[..3]), 1, "the first byte of 漢 waits");
+        assert_eq!(incomplete_tail(&text[..4]), 2);
+        assert_eq!(incomplete_tail(&text[..5]), 0);
+        assert_eq!(incomplete_tail("✓".as_bytes()), 0);
+        assert_eq!(incomplete_tail(&[0xF0, 0x9F, 0x98]), 3, "a cut emoji waits");
+        assert_eq!(incomplete_tail(&[0x80, 0x80, 0x80, 0x80]), 0);
     }
 
     /// Sizes outside the limits give `size_too_large`, and a refused

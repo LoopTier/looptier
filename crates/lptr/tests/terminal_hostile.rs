@@ -93,11 +93,22 @@ async fn real_sessions(fixture: &Fixture) -> Vec<String> {
         .collect()
 }
 
-/// Read the next message of an attach stream as a session message.
+/// Read the next message of an attach stream that is no screen event.
+///
+/// The pane sends snapshots and output at any time. The test reads the
+/// answers to its own messages.
 async fn next_event(reader: &mut tokio::net::unix::OwnedReadHalf) -> SessionMsg {
-    match read_server_msg(reader).await.expect("an answer must come") {
-        ServerMsg::Update { body } => decode(&body).expect("the update must decode"),
-        other => panic!("an update must come, got {other:?}"),
+    loop {
+        let event = match read_server_msg(reader).await.expect("an answer must come") {
+            ServerMsg::Update { body } => decode(&body).expect("the update must decode"),
+            other => panic!("an update must come, got {other:?}"),
+        };
+        match event {
+            SessionMsg::Snapshot { .. }
+            | SessionMsg::SnapshotMore { .. }
+            | SessionMsg::Output { .. } => {}
+            other => return other,
+        }
     }
 }
 

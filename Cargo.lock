@@ -3209,6 +3209,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "lptr-cap-terminal",
+ "lptr-grid",
  "lptr-ipc",
  "lptr-proto",
  "serde",
@@ -3216,6 +3217,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "toml 1.1.4+spec-1.1.0",
 ]
 
 [[package]]

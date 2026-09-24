@@ -626,3 +626,217 @@ fn status_word(end: Option<ExecEnd>) -> String {
         None => "no process".to_string(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{STREAM_CONTROL_DEPTH, STREAM_INBOUND_DEPTH, STREAM_OUTBOUND_DEPTH, StreamControl};
+    use lptr_cap_terminal::session_msg::{MAX_DATA_BYTES, encode};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::oneshot;
+    use tokio::time::Instant;
+
+    /// The session end of one stream, driven by the test.
+    struct FakeSession {
+        /// The bodies that the relay sends to the Controller.
+        data: mpsc::Receiver<Vec<u8>>,
+        /// The events of the Controller for the relay.
+        events: mpsc::Sender<StreamEvent>,
+    }
+
+    /// Build one stream: the handle for the relay and the session end.
+    ///
+    /// A task takes the control messages of the relay, so a credit report
+    /// never holds the relay.
+    fn stream(id: u32) -> (StreamHandle, FakeSession) {
+        let (data_tx, data_rx) = mpsc::channel(STREAM_OUTBOUND_DEPTH);
+        let (control_tx, mut control_rx) = mpsc::channel::<StreamControl>(STREAM_CONTROL_DEPTH);
+        let (event_tx, event_rx) = mpsc::channel(STREAM_INBOUND_DEPTH);
+        tokio::spawn(async move { while control_rx.recv().await.is_some() {} });
+        let handle = StreamHandle {
+            id,
+            sender: StreamSender {
+                data: data_tx,
+                control: control_tx,
+            },
+            receiver: StreamReceiver { rx: event_rx },
+        };
+        let session = FakeSession {
+            data: data_rx,
+            events: event_tx,
+        };
+        (handle, session)
+    }
+
+    /// Encode one message of the session protocol.
+    fn body(msg: &SessionMsg) -> Vec<u8> {
+        encode(msg).expect("the message must encode")
+    }
+
+    /// The attach request of a client of 80 by 24.
+    fn attach() -> Vec<u8> {
+        body(&SessionMsg::SessionAttach {
+            session: "load".to_string(),
+            cols: Some(80),
+            rows: Some(24),
+            control: false,
+            controller: None,
+        })
+    }
+
+    /// A stream without credit stops the reads of its holder connection,
+    /// and the other stream and the pane go on.
+    ///
+    /// A real holder runs in this process with one session. Stream A
+    /// attaches and never returns credit. Stream B attaches, returns the
+    /// credit of each message, and runs a command that writes 4 MB of
+    /// UTF-8 text. B reads the whole output up to its end mark, so the
+    /// pane and B go on. A carries at most the start window of 1 MiB. Each
+    /// output event on B holds at most 32 768 bytes and ends on a UTF-8
+    /// edge.
+    ///
+    /// Falsification: let `read_holder` take no credit before a read. A
+    /// then carries the whole output, and the window assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_respects_credit() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let holder_dir = data_dir.clone();
+        let holder = tokio::spawn(async move {
+            lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the holder must bind its socket");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let mut setup = connect(&data_dir).await.expect("the holder must answer");
+        setup
+            .send(&SessionMsg::SessionNew {
+                name: Some("load".to_string()),
+                cwd: Some(tmp.path().display().to_string()),
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+            })
+            .await
+            .expect("the request must go out");
+        assert!(matches!(
+            setup.recv().await,
+            Ok(SessionMsg::SessionStarted { .. })
+        ));
+
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let peer = DeviceId::from_spki(&[7u8; 91]);
+
+        // Stream A: the Controller takes every body and returns no credit.
+        let (handle_a, mut stalled) = stream(1);
+        service.serve(handle_a, peer.clone(), "stalled".to_string());
+        stalled
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        let carried = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&carried);
+        let drain = tokio::spawn(async move {
+            while let Some(body) = stalled.data.recv().await {
+                counter.fetch_add(u64::from(data_charge(body.len())), Ordering::SeqCst);
+            }
+        });
+
+        // Stream B: the Controller returns the credit of each body.
+        let (handle_b, mut reading) = stream(3);
+        service.serve(handle_b, peer, "reading".to_string());
+        reading
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        let mut output = Vec::new();
+        let mut typed = false;
+        let mut events = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while !String::from_utf8_lossy(&output).contains("END-42") {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let body = tokio::time::timeout(left, reading.data.recv())
+                .await
+                .expect("stream B must go on")
+                .expect("stream B must stay open");
+            let charge = data_charge(body.len());
+            match session_msg::decode(&body).expect("each body must decode") {
+                SessionMsg::Snapshot { .. } if !typed => {
+                    typed = true;
+                    let command = "yes 'text é 漢字 ✓' | head -n 200000; echo END-$((6*7))\r";
+                    let input = SessionMsg::Input {
+                        pane: 1,
+                        data: command.as_bytes().to_vec(),
+                    };
+                    reading
+                        .events
+                        .send(StreamEvent::Data(body_of(&input)))
+                        .await
+                        .expect("the keys must reach the relay");
+                }
+                SessionMsg::Output { data, .. } => {
+                    events += 1;
+                    assert!(
+                        data.len() <= MAX_DATA_BYTES,
+                        "an event of {} bytes",
+                        data.len()
+                    );
+                    assert!(
+                        std::str::from_utf8(&data).is_ok(),
+                        "each event ends on a UTF-8 edge"
+                    );
+                    output.extend_from_slice(&data);
+                }
+                _ => {}
+            }
+            reading
+                .events
+                .send(StreamEvent::Credit(charge))
+                .await
+                .expect("the credit must reach the relay");
+        }
+        assert!(output.len() > 4_000_000, "the pane wrote the whole command");
+        assert!(events > 100, "the output came in many events");
+
+        // Stream A carried the start window at most, and nearly all of it.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let window = u64::from(INITIAL_STREAM_CREDIT);
+        let carried = carried.load(Ordering::SeqCst);
+        assert!(
+            carried <= window,
+            "stream A carried {carried} bytes of credit"
+        );
+        assert!(
+            carried > window - 2 * u64::from(data_charge(MAX_BODY_BYTES)),
+            "stream A read up to its window: {carried}"
+        );
+
+        let _ = reading.events.send(StreamEvent::Closed).await;
+        drain.abort();
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(10), holder)
+            .await
+            .expect("the holder must stop")
+            .expect("the holder task must end")
+            .expect("the holder must end in order");
+    }
+
+    /// Encode one message of the session protocol.
+    fn body_of(msg: &SessionMsg) -> Vec<u8> {
+        body(msg)
+    }
+}

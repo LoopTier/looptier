@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 
-use crate::holder::pane::{PaneCmd, PaneEnd};
+use crate::holder::pane::PaneCmd;
 use crate::session_msg::{ERR_NAME_IN_USE, SessionSummary};
 
 /// The number of random draws for one free session ID.
@@ -28,8 +28,6 @@ pub(crate) struct SessionEntry {
     pub pane_id: u32,
     /// The command channel of the pane task.
     pub pane: mpsc::Sender<PaneCmd>,
-    /// The end of the pane, once the pane task publishes it.
-    pub ended: watch::Receiver<Option<PaneEnd>>,
 }
 
 /// The terminal sessions of one holder.
@@ -151,7 +149,6 @@ mod tests {
         let id = table.free_id().expect("a free ID must come");
         let pane_id = table.next_pane_id();
         let (pane, _) = mpsc::channel(1);
-        let (_, ended) = watch::channel(None);
         table.insert(SessionEntry {
             summary: SessionSummary {
                 id: id.clone(),
@@ -170,7 +167,6 @@ mod tests {
             },
             pane_id,
             pane,
-            ended,
         });
         id
     }

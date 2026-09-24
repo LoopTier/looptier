@@ -15,6 +15,7 @@
 //! connects the Service to it.
 
 pub mod client;
+pub mod config;
 pub mod holder;
 pub mod port;
 pub mod provider;

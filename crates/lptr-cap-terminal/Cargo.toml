@@ -18,6 +18,11 @@ workspace = true
 # The exec messages ride one CBOR body per DATA frame. The frame bound
 # of the protocol crate is the bound of one body.
 ciborium = "0.2.2"
+# The pane grid of the holder: the screen, the scrollback, and the
+# snapshot of each pane.
+lptr-grid = { path = "../lptr-grid" }
+# The config file of a data directory is a TOML document.
+toml = "1.1.4"
 # The holder draws the session IDs from the random source of the
 # system. The Service registry uses the same crate.
 getrandom = "0.4"

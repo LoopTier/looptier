@@ -27,6 +27,7 @@ pub mod pty;
 pub mod socket;
 pub mod table;
 
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -36,16 +37,16 @@ use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::signal::unix::{SignalKind, signal};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
 
+use crate::config::TerminalConfig;
 use crate::session_msg::{
-    ControllerInfo, ERR_CONTROL_CLIENT, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED,
-    ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError, SessionSummary,
-    check_pane_size, split_sessions,
+    ControllerInfo, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState,
+    SessionMsg, SessionMsgError, SessionSummary, check_pane_size, split_sessions,
 };
 use crate::spawn::{LoginShell, SpawnError, check_cwd, login_shell, service_uid};
-use pane::{Pane, PaneCmd, PaneEnd};
+use pane::{ClientQueue, Pane, PaneCmd, PaneFacts};
 use socket::{HolderLock, VersionRange};
 use table::{SessionEntry, SessionTable};
 
@@ -86,9 +87,6 @@ pub const REASON_STOPPED: &str = "stopped";
 /// The reason word of a client that asked to leave.
 pub const REASON_DETACH: &str = "detach";
 
-/// The depth of the message channel of one attached client.
-const CLIENT_DEPTH: usize = 8;
-
 /// The variable that adds synthetic sessions to a list answer.
 ///
 /// A test build reads it. A test then reaches a list answer larger than
@@ -104,6 +102,8 @@ pub struct Holder {
     table: Mutex<SessionTable>,
     /// The login shell and the home of the holder user.
     user: LoginShell,
+    /// The data directory, whose config file sets the scrollback cap.
+    data_dir: Option<PathBuf>,
     /// The last client ID that the holder gave.
     last_client: AtomicU32,
 }
@@ -153,23 +153,41 @@ pub(crate) struct Started {
 
 impl Holder {
     /// Build the state of a holder for one user.
-    pub fn new(user: LoginShell) -> Arc<Self> {
+    ///
+    /// Without a data directory every pane gets the default scrollback
+    /// cap.
+    pub fn new(user: LoginShell, data_dir: Option<PathBuf>) -> Arc<Self> {
         Arc::new(Self {
             table: Mutex::new(SessionTable::new()),
             user,
+            data_dir,
             last_client: AtomicU32::new(0),
         })
     }
 
-    /// Build the state of a holder for the user of this process.
-    pub fn for_this_user() -> Arc<Self> {
-        Self::new(login_shell(service_uid()))
+    /// Build the state of a holder of one data directory for the user of
+    /// this process.
+    pub fn for_this_user(data_dir: &Path) -> Arc<Self> {
+        Self::new(login_shell(service_uid()), Some(data_dir.to_path_buf()))
     }
 
     /// Build the state of a holder for a test.
     #[cfg(test)]
     pub(crate) fn for_tests() -> Arc<Self> {
-        Self::for_this_user()
+        Self::new(login_shell(service_uid()), None)
+    }
+
+    /// The scrollback cap of a new pane.
+    ///
+    /// The config file of the data directory sets it. A file that does
+    /// not load gives the default: the holder has no terminal to report
+    /// it on.
+    fn scrollback_lines(&self) -> usize {
+        self.data_dir
+            .as_deref()
+            .and_then(|dir| TerminalConfig::load(dir).ok())
+            .unwrap_or_default()
+            .scrollback_lines
     }
 
     /// Take the lock of the table.
@@ -223,17 +241,20 @@ impl Holder {
             state: STATE_RUNNING.to_string(),
         };
         let (commands_tx, commands_rx) = mpsc::channel(pane::COMMAND_DEPTH);
-        let (ended_tx, ended_rx) = watch::channel(None);
         table.insert(SessionEntry {
             summary,
             pane_id,
             pane: commands_tx,
-            ended: ended_rx,
         });
         drop(table);
         let holder = Arc::downgrade(self);
         let leaving = id.clone();
-        tokio::spawn(pane::run(pane, commands_rx, ended_tx, move || {
+        let facts = PaneFacts {
+            session: id.clone(),
+            pane: pane_id,
+            scrollback_lines: self.scrollback_lines(),
+        };
+        tokio::spawn(pane::run(pane, facts, commands_rx, move || {
             remove_session(&holder, &leaving);
         }));
         Ok(Started {
@@ -340,10 +361,6 @@ fn now_millis() -> u64 {
 ///
 /// The call builds its own runtime, so the caller runs it outside one.
 pub fn run(data_dir: &Path) -> Result<(), HolderError> {
-    socket::ensure_data_dir(data_dir)?;
-    let Some(lock) = socket::take_lock(data_dir)? else {
-        return Ok(());
-    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -351,38 +368,64 @@ pub fn run(data_dir: &Path) -> Result<(), HolderError> {
             context: "build the holder runtime".to_string(),
             source,
         })?;
-    let holder = Holder::for_this_user();
-    let result = runtime.block_on(serve(data_dir, &lock, Arc::clone(&holder), service_uid()));
+    let result = runtime.block_on(async {
+        // The signal handlers exist before the socket. A signal that
+        // comes after the bind therefore always ends the holder in order.
+        let mut terminate = signal(SignalKind::terminate()).map_err(|source| HolderError::Io {
+            context: "listen for SIGTERM".to_string(),
+            source,
+        })?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|source| HolderError::Io {
+            context: "listen for SIGINT".to_string(),
+            source,
+        })?;
+        let stop = async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        };
+        serve_until(data_dir, stop).await
+    });
     runtime.shutdown_timeout(SHUTDOWN_BOUND);
+    result
+}
+
+/// Serve the holder of one data directory inside the running runtime.
+///
+/// The call takes the holder lock, binds the socket, and serves until
+/// `stop` ends. It then closes every pty and removes the socket file. A
+/// held lock makes the call return at once without an error. A test runs
+/// a holder in its own process this way.
+pub async fn serve_until(
+    data_dir: &Path,
+    stop: impl Future<Output = ()>,
+) -> Result<(), HolderError> {
+    socket::ensure_data_dir(data_dir)?;
+    let Some(lock) = socket::take_lock(data_dir)? else {
+        return Ok(());
+    };
+    let holder = Holder::for_this_user(data_dir);
+    let result = serve(data_dir, &lock, holder, service_uid(), stop).await;
     socket::remove_socket(data_dir);
     drop(lock);
     result
 }
 
-/// Accept connections until SIGTERM or SIGINT, then close every pty.
-///
-/// The signal handlers exist before the socket. A signal that comes
-/// after the bind therefore always ends the loop in order.
+/// Accept connections until `stop` ends, then close every pty.
 async fn serve(
     data_dir: &Path,
     lock: &HolderLock,
     holder: Arc<Holder>,
     expected_uid: u32,
+    stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
-    let mut terminate = signal(SignalKind::terminate()).map_err(|source| HolderError::Io {
-        context: "listen for SIGTERM".to_string(),
-        source,
-    })?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(|source| HolderError::Io {
-        context: "listen for SIGINT".to_string(),
-        source,
-    })?;
     let listener = socket::bind(data_dir, lock)?;
     let mut connections = JoinSet::new();
+    tokio::pin!(stop);
     loop {
         tokio::select! {
-            _ = terminate.recv() => break,
-            _ = interrupt.recv() => break,
+            _ = &mut stop => break,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _)) => {
                     connections.spawn(serve_connection(Arc::clone(&holder), stream, expected_uid));
@@ -498,13 +541,11 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 
 /// Serve one attached client until it leaves or the session ends.
 ///
-/// The client gets `attached` first. Keys go to the pane, and a control
-/// client gets `control_client` for keys. A resize of an interactive
-/// client reaches the pty, or the refusal `size_too_large` keeps the old
-/// size. At the end of the session the client gets `pane_exit` for a
-/// shell that ended, then `session_exit`. A `detach` gives `detached`.
-///
-/// The output events and the snapshot come with the pane grid.
+/// The client gets `attached`, then the events of the pane task. The
+/// events are a snapshot, output, sizes, and the end of the session. A writer task
+/// sends the events in order, and it never holds the pane. The messages
+/// of the client become commands of the pane task. A message out of
+/// order, and the end of the connection, end the attach.
 async fn attach_client(
     holder: &Arc<Holder>,
     stream: UnixStream,
@@ -516,181 +557,85 @@ async fn attach_client(
         entry.summary.attached = entry.summary.attached.saturating_add(1);
         (
             entry.pane.clone(),
-            entry.ended.clone(),
             entry.summary.name.clone(),
             entry.pane_id,
         )
     });
-    let (reader, mut writer) = stream.into_split();
-    let Some((pane, mut ended, name, pane_id)) = registered else {
+    let (mut reader, writer) = stream.into_split();
+    let Some((pane, name, pane_id)) = registered else {
+        let mut writer = writer;
         write(&mut writer, &error(ERR_SESSION_NOT_FOUND)).await;
         return;
     };
-    // An interactive client sets the size of the pane at its attach.
-    if !control && let Some((cols, rows)) = size {
-        let _ = resize(&pane, cols, rows).await;
-    }
-    let attached = SessionMsg::Attached {
+    let client = holder.next_client();
+    let queue = ClientQueue::new();
+    queue.push_msg(&SessionMsg::Attached {
         session: id.to_string(),
         name,
         pane: pane_id,
-        client: holder.next_client(),
+        client,
+    });
+    let attach = PaneCmd::Attach {
+        id: client,
+        control,
+        size,
+        queue: Arc::clone(&queue),
     };
-    if write(&mut writer, &attached).await {
-        client_loop(&pane, &mut ended, reader, &mut writer, id, pane_id, control).await;
+    if pane.send(attach).await.is_err() {
+        // The pane task ended between the lookup and the attach.
+        queue.close();
+    }
+    let mut writer_task = tokio::spawn(write_queue(Arc::clone(&queue), writer));
+    loop {
+        tokio::select! {
+            // The pane closed the queue, and the writer sent the last
+            // event. A frame that the reader held is no longer needed.
+            _ = &mut writer_task => break,
+            message = socket::read_msg(&mut reader) => {
+                let command = match message {
+                    Ok(SessionMsg::Input { data, .. }) => PaneCmd::Input { id: client, data },
+                    Ok(SessionMsg::Resize { cols, rows }) => PaneCmd::Resize { id: client, cols, rows },
+                    Ok(SessionMsg::Scrollback { id: request, start, count, .. }) => {
+                        PaneCmd::Scrollback { id: client, request, start, count }
+                    }
+                    Ok(SessionMsg::Continue {}) => PaneCmd::Continue { id: client },
+                    Ok(SessionMsg::Detach {}) => PaneCmd::Leave {
+                        id: client,
+                        reason: Some(REASON_DETACH),
+                    },
+                    // A message out of order, and the end of the
+                    // connection, end the attach without an answer.
+                    _ => {
+                        let _ = pane.send(PaneCmd::Leave { id: client, reason: None }).await;
+                        writer_task.abort();
+                        break;
+                    }
+                };
+                if pane.send(command).await.is_err() {
+                    // The pane task is gone. Its last events are in the
+                    // queue, and the writer sends them.
+                    queue.close();
+                }
+            }
+        }
     }
     if let Some(entry) = holder.table().get_mut(id) {
         entry.summary.attached = entry.summary.attached.saturating_sub(1);
     }
 }
 
-/// The message loop of one attached client.
-async fn client_loop(
-    pane: &mpsc::Sender<PaneCmd>,
-    ended: &mut watch::Receiver<Option<PaneEnd>>,
-    reader: tokio::net::unix::OwnedReadHalf,
-    writer: &mut OwnedWriteHalf,
-    id: &str,
-    pane_id: u32,
-    control: bool,
-) {
-    // The reader task keeps every frame whole: a read never stops in the
-    // middle of a frame for another event.
-    let (messages_tx, mut messages) = mpsc::channel(CLIENT_DEPTH);
-    let reader_task = tokio::spawn(async move {
-        let mut reader = reader;
-        while let Ok(message) = socket::read_msg(&mut reader).await {
-            if messages_tx.send(message).await.is_err() {
-                return;
-            }
-        }
-    });
-    loop {
-        tokio::select! {
-            // The guard of the watch value ends inside this future, so no
-            // guard lives across an await of the loop.
-            end = async { ended.wait_for(Option::is_some).await.ok().and_then(|end| *end) } => {
-                session_end(writer, id, pane_id, end).await;
-                break;
-            }
-            message = messages.recv() => {
-                let Some(message) = message else { break };
-                if !client_message(pane, writer, pane_id, control, message).await {
-                    break;
-                }
-            }
-        }
-    }
-    reader_task.abort();
-}
-
-/// Act on one message of an attached client.
+/// Send the events of one client queue on its connection, in order.
 ///
-/// The answer is false when the attach ends.
-async fn client_message(
-    pane: &mpsc::Sender<PaneCmd>,
-    writer: &mut OwnedWriteHalf,
-    pane_id: u32,
-    control: bool,
-    message: SessionMsg,
-) -> bool {
-    match message {
-        SessionMsg::Input { data, .. } => {
-            if control {
-                return write(writer, &error(ERR_CONTROL_CLIENT)).await;
-            }
-            pane.send(PaneCmd::Input(data)).await.is_ok()
+/// The write carries no bound. A slow client meets the pause rule of the
+/// pane, and no client leaves for slowness.
+async fn write_queue(queue: Arc<ClientQueue>, mut writer: OwnedWriteHalf) {
+    use tokio::io::AsyncWriteExt;
+    while let Some(body) = queue.next().await {
+        if lptr_ipc::write_frame(&mut writer, &body).await.is_err() || writer.flush().await.is_err()
+        {
+            return;
         }
-        SessionMsg::Resize { cols, rows } => {
-            // A control client never sets the size.
-            if control {
-                return true;
-            }
-            match resize(pane, cols, rows).await {
-                Some(Ok(())) => {
-                    write(
-                        writer,
-                        &SessionMsg::Resized {
-                            pane: pane_id,
-                            cols,
-                            rows,
-                        },
-                    )
-                    .await
-                }
-                Some(Err(code)) => write(writer, &error(code)).await,
-                None => false,
-            }
-        }
-        SessionMsg::Scrollback { id, .. } => {
-            // The pane keeps no history before the pane grid joins it.
-            let answer = SessionMsg::ScrollbackLines {
-                id,
-                pane: pane_id,
-                lines: Vec::new(),
-                more: false,
-            };
-            write(writer, &answer).await
-        }
-        // No client is paused before the pane grid joins the pane.
-        SessionMsg::Continue {} => true,
-        SessionMsg::Detach {} => {
-            let answer = SessionMsg::Detached {
-                reason: REASON_DETACH.to_string(),
-            };
-            write(writer, &answer).await;
-            false
-        }
-        // Every other message is out of order. The connection closes.
-        _ => false,
     }
-}
-
-/// Ask the pane for a new size.
-///
-/// The answer is nothing when the pane task is gone.
-async fn resize(
-    pane: &mpsc::Sender<PaneCmd>,
-    cols: u16,
-    rows: u16,
-) -> Option<Result<(), &'static str>> {
-    let (reply_tx, reply_rx) = oneshot::channel();
-    pane.send(PaneCmd::Resize {
-        cols,
-        rows,
-        reply: reply_tx,
-    })
-    .await
-    .ok()?;
-    let answer = reply_rx.await.ok()?;
-    Some(answer.map_err(|refused| refused.code()))
-}
-
-/// Tell an attached client that its session ended.
-async fn session_end(writer: &mut OwnedWriteHalf, id: &str, pane_id: u32, end: Option<PaneEnd>) {
-    let (exit, reason) = match end {
-        Some(PaneEnd::Code(code)) => (Some((Some(code), None)), REASON_SHELL_EXIT),
-        Some(PaneEnd::Signal(signal)) => (Some((None, Some(signal))), REASON_SHELL_EXIT),
-        Some(PaneEnd::Closed) | None => (None, REASON_STOPPED),
-    };
-    if let Some((code, signal)) = exit
-        && !write(
-            writer,
-            &SessionMsg::PaneExit {
-                pane: pane_id,
-                code,
-                signal,
-            },
-        )
-        .await
-    {
-        return;
-    }
-    let exit = SessionMsg::SessionExit {
-        session: id.to_string(),
-        reason: reason.to_string(),
-    };
-    write(writer, &exit).await;
 }
 
 /// Build an error message of one code.
@@ -806,5 +751,255 @@ impl HolderError {
             Self::Version { .. } => Some(ERR_HOLDER_VERSION),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_msg::ERR_CONTROL_CLIENT;
+    use std::time::Duration;
+    use tokio::net::UnixListener;
+
+    /// One attached client of a test, on a local connection.
+    struct TestClient {
+        /// The connection.
+        stream: UnixStream,
+    }
+
+    impl TestClient {
+        /// Attach one client to the session `id` of a holder.
+        async fn attach(
+            holder: &Arc<Holder>,
+            session: &str,
+            control: bool,
+            size: (u16, u16),
+        ) -> Self {
+            let dir = tempfile::tempdir().expect("the directory must open");
+            let path = dir.path().join("client.sock");
+            let listener = UnixListener::bind(&path).expect("the socket must bind");
+            let (client, accepted) = tokio::join!(UnixStream::connect(&path), listener.accept());
+            let (server, _) = accepted.expect("the accept must pass");
+            tokio::spawn(serve_connection(Arc::clone(holder), server, service_uid()));
+            let mut stream = client.expect("the connect must pass");
+            socket::exchange_hello(&mut stream, socket::HOLDER_PROTOCOL)
+                .await
+                .expect("the hello must pass");
+            let request = SessionMsg::SessionAttach {
+                session: session.to_string(),
+                cols: Some(size.0),
+                rows: Some(size.1),
+                control,
+                controller: None,
+            };
+            socket::write_msg(&mut stream, &request)
+                .await
+                .expect("the request must go out");
+            let mut client = Self { stream };
+            assert!(matches!(client.next().await, SessionMsg::Attached { .. }));
+            client
+        }
+
+        /// Read the next message, with a bound.
+        async fn next(&mut self) -> SessionMsg {
+            tokio::time::timeout(Duration::from_secs(20), socket::read_msg(&mut self.stream))
+                .await
+                .expect("a message must come")
+                .expect("the connection must stay open")
+        }
+
+        /// Read messages until one of a kind, and return it.
+        async fn until(&mut self, kind: &str) -> SessionMsg {
+            loop {
+                let message = self.next().await;
+                if message.kind() == kind {
+                    return message;
+                }
+            }
+        }
+
+        /// Send one message.
+        async fn send(&mut self, msg: &SessionMsg) {
+            socket::write_msg(&mut self.stream, msg)
+                .await
+                .expect("the message must go out");
+        }
+    }
+
+    /// Start one session of `/bin/sh` for a test.
+    fn start(holder: &Arc<Holder>, name: &str) -> String {
+        holder
+            .create_session(NewSession::for_tests(Some(name)))
+            .expect("the session must start")
+            .session
+    }
+
+    /// The most recent interactive client sets the size.
+    ///
+    /// Client A attaches at 80 by 24, then B at 100 by 30. A then gets
+    /// `resized` to 100 by 30 and a snapshot. A control client never sets
+    /// the size, and its keys give `control_client`. When B leaves, A sets
+    /// the size again. A resize of A reaches the pty.
+    ///
+    /// Falsification: let `apply_size` pick the oldest client. The attach
+    /// of B then changes nothing, and the first `resized` assertion goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn latest_interactive_client_sets_the_size() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "sized");
+        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        assert!(matches!(
+            first.until("snapshot").await,
+            SessionMsg::Snapshot {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+
+        let mut second = TestClient::attach(&holder, &id, false, (100, 30)).await;
+        assert!(matches!(
+            second.until("snapshot").await,
+            SessionMsg::Snapshot {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        assert!(matches!(
+            first.until("resized").await,
+            SessionMsg::Resized {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        assert!(matches!(
+            first.until("snapshot").await,
+            SessionMsg::Snapshot {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+
+        let mut control = TestClient::attach(&holder, &id, true, (50, 10)).await;
+        assert!(matches!(
+            control.until("snapshot").await,
+            SessionMsg::Snapshot {
+                cols: 100,
+                rows: 30,
+                ..
+            }
+        ));
+        control
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"x".to_vec(),
+            })
+            .await;
+        match control.until("error").await {
+            SessionMsg::Error { code, .. } => assert_eq!(code, ERR_CONTROL_CLIENT),
+            other => panic!("expected the refusal, got {other:?}"),
+        }
+
+        second.send(&SessionMsg::Detach {}).await;
+        assert!(matches!(
+            second.until("detached").await,
+            SessionMsg::Detached { .. }
+        ));
+        assert!(matches!(
+            first.until("resized").await,
+            SessionMsg::Resized {
+                cols: 80,
+                rows: 24,
+                ..
+            }
+        ));
+        assert!(
+            matches!(
+                control.until("resized").await,
+                SessionMsg::Resized {
+                    cols: 80,
+                    rows: 24,
+                    ..
+                }
+            ),
+            "every client gets the size change"
+        );
+
+        first
+            .send(&SessionMsg::Resize {
+                cols: 120,
+                rows: 40,
+            })
+            .await;
+        assert!(matches!(
+            first.until("resized").await,
+            SessionMsg::Resized {
+                cols: 120,
+                rows: 40,
+                ..
+            }
+        ));
+        assert!(matches!(
+            control.until("resized").await,
+            SessionMsg::Resized {
+                cols: 120,
+                rows: 40,
+                ..
+            }
+        ));
+        holder.close_all().await;
+    }
+
+    /// A client that reads nothing is paused, and the pane goes on.
+    ///
+    /// A stalled client meets a pane that writes without end. After the
+    /// pause bound it gets `pause` and no more output. A second client
+    /// reads output all the time. After `continue` the stalled client
+    /// gets a snapshot.
+    ///
+    /// Falsification: drop the check of `check_backlogs`. The stalled
+    /// client then never gets `pause`, and the wait for it goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_client_is_paused() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "flood");
+        let mut reading = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut stalled = TestClient::attach(&holder, &id, true, (80, 24)).await;
+        reading.until("snapshot").await;
+        reading
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"yes flood\r".to_vec(),
+            })
+            .await;
+        // The reading client keeps reading while the other one stalls.
+        let stall = tokio::time::Instant::now() + pane::PAUSE_AFTER + Duration::from_secs(2);
+        let mut read_bytes = 0usize;
+        while tokio::time::Instant::now() < stall {
+            if let SessionMsg::Output { data, .. } = reading.next().await {
+                read_bytes += data.len();
+            }
+        }
+        assert!(
+            read_bytes > 1_000_000,
+            "the pane goes on: {read_bytes} bytes"
+        );
+        match stalled.until("pause").await {
+            SessionMsg::Pause { pane } => assert_eq!(pane, 1),
+            other => panic!("expected the pause, got {other:?}"),
+        }
+        stalled.send(&SessionMsg::Continue {}).await;
+        stalled.until("snapshot").await;
+        reading
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: vec![0x03],
+            })
+            .await;
+        holder.close_all().await;
     }
 }
