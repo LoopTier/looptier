@@ -6,7 +6,9 @@
 //! the end of a Session, and at its own stop.
 //!
 //! The registry lives in memory. No file holds it, and nothing survives
-//! the Service.
+//! the Service. The processes of the session holder outlive the Service:
+//! the registry mirrors them, and a new Service reads them again from the
+//! holder.
 
 pub mod registry;
 pub mod terminal;
@@ -22,8 +24,11 @@ pub mod terminal;
 /// a process therefore keep one bound.
 pub(crate) const PROCESS_END_DEADLINE: std::time::Duration = lptr_cap_terminal::spawn::END_BOUND;
 
+pub mod mirror;
+
 pub use registry::{
-    EndSignal, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry, ProcessError,
-    ProcessKind, ProcessNotFound, ProcessRegistry, ProcessState,
+    EndSignal, HolderEntry, MAX_PROCESSES, MAX_PROCESSES_PER_CONTROLLER, ProcessEntry,
+    ProcessError, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
+    ProcessStopError,
 };
 pub use terminal::TerminalService;

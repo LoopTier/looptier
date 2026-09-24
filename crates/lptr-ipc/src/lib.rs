@@ -1667,6 +1667,11 @@ pub struct ProcessInfo {
     /// The process ID of the operating system, after the spawn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
+    /// The ID of the terminal session of an exec child.
+    ///
+    /// The field is absent for every other entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 /// The result of the `process_list` command.
@@ -1681,8 +1686,8 @@ pub struct ProcessListResult {
 pub struct ProcessStopResult {
     /// The process ID of the entry that the command ended.
     pub id: String,
-    /// The number of the signal that ended the process.
-    pub signal: i32,
+    /// How the process ended.
+    pub end: ProcessEnd,
 }
 
 // ---------------------------------------------------------------------------
@@ -2496,6 +2501,7 @@ mod tests {
                     command: "echo \"a\nb\"".to_string(),
                     cwd: "/tmp".to_string(),
                     pid: Some(4242),
+                    session: Some("0a0b0c0d".to_string()),
                 }],
             })
             .expect("the result must encode"),
@@ -2513,15 +2519,26 @@ mod tests {
         );
         assert_eq!(entry.cwd, "/tmp");
         assert_eq!(entry.pid, Some(4242));
+        assert_eq!(
+            entry.session.as_deref(),
+            Some("0a0b0c0d"),
+            "the session field"
+        );
 
-        let stopped = ProcessStopResult {
-            id: "0a1b2c3d".to_string(),
-            signal: 15,
-        };
-        let body = encode_body(&stopped).expect("the result must encode");
-        let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
-        assert_eq!(back.id, "0a1b2c3d");
-        assert_eq!(back.signal, 15);
+        for end in [
+            ProcessEnd::Signal { number: 9 },
+            ProcessEnd::Exited { code: 0 },
+            ProcessEnd::StillRunning { pid: 77 },
+        ] {
+            let stopped = ProcessStopResult {
+                id: "0a1b2c3d".to_string(),
+                end,
+            };
+            let body = encode_body(&stopped).expect("the result must encode");
+            let back: ProcessStopResult = decode_body(&body).expect("the result must decode");
+            assert_eq!(back.id, "0a1b2c3d");
+            assert_eq!(back.end, end, "the end keeps its form");
+        }
     }
 
     /// The bodies of `terminal_show` and `terminal_stop` round-trip.

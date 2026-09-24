@@ -6,13 +6,20 @@
 //!
 //! One Controller can ask for many processes. The table therefore
 //! carries a bound for the Service and a bound for one Controller.
+//!
+//! The table also mirrors the processes of the session holder: one entry
+//! per terminal session. The holder owns them, so no bound, no revoke,
+//! and no stop of the Service reaches them. Only `process stop` does,
+//! through the holder.
 
 use lptr_identity::DeviceId;
-use lptr_ipc::ProcessInfo;
+use lptr_ipc::{ProcessEnd, ProcessInfo};
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 use tokio::sync::Notify;
 
 /// The largest number of processes of the Service.
@@ -36,18 +43,12 @@ pub const PROCESS_ID_LEN: usize = 8;
 /// retry covers it.
 const ID_ATTEMPTS: usize = 8;
 
-/// The number that stands for no signal.
+/// The wait of a stop past the deadline of the end.
 ///
-/// No signal of the system carries the number zero. The value
-/// therefore marks a process that ended with its own exit code.
-const NO_SIGNAL: i32 = 0;
-
-/// The first signal that the end of a process group sends.
-///
-/// The owner of the process sends it at the ask, and it sends the
-/// second signal after the grace. A stop that finds no exit signal
-/// reports this number, because the end path always sends it.
-const FIRST_END_SIGNAL: i32 = libc::SIGTERM;
+/// The owner of a process drops its entry at the deadline of the end at
+/// the latest. Every step of the owner after the ask carries that
+/// deadline. The grace covers the turn of the owner task after it.
+const STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// What one registered process serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -121,8 +122,8 @@ impl ProcessState {
 /// deadline of that ask.
 ///
 /// The value also carries the end of the process. The owner writes the
-/// number of the exit signal into it. A caller of the stop reads that
-/// number after the entry left the table.
+/// exit status into it: the signal, or the own exit code. A caller of the
+/// stop reads that end after the entry left the table.
 #[derive(Debug, Default)]
 pub struct EndSignal {
     /// When the end of the process is due, after the ask.
@@ -131,11 +132,11 @@ pub struct EndSignal {
     deadline: Mutex<Option<tokio::time::Instant>>,
     /// The wake-up of the waiting owner.
     notify: Notify,
-    /// The number of the signal that ended the process.
+    /// How the process ended.
     ///
-    /// The owner writes it with the exit status. [`NO_SIGNAL`] stands
-    /// for a process that ended with its own exit code.
-    ended_with: AtomicI32,
+    /// The owner writes it with the exit status. The value stays nothing
+    /// for an entry that left without a process.
+    ended: Mutex<Option<ProcessEnd>>,
 }
 
 impl EndSignal {
@@ -173,24 +174,20 @@ impl EndSignal {
         self.deadline().is_some()
     }
 
-    /// Record the signal that ended the process.
+    /// Record how the process ended.
     ///
     /// The owner calls it with the exit status of the process. `None`
-    /// stands for a process that ended with its own exit code.
-    pub(crate) fn record_end(&self, signal: Option<i32>) {
-        self.ended_with
-            .store(signal.unwrap_or(NO_SIGNAL), Ordering::SeqCst);
+    /// stands for an entry that leaves without a process.
+    pub(crate) fn record_end(&self, end: Option<ProcessEnd>) {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner) = end;
     }
 
-    /// The number of the signal that ended the process.
+    /// How the process ended.
     ///
-    /// The answer is `None` before the exit status. A process that
-    /// ended with its own exit code answers `None` too.
-    pub(crate) fn ended_with(&self) -> Option<i32> {
-        match self.ended_with.load(Ordering::SeqCst) {
-            NO_SIGNAL => None,
-            signal => Some(signal),
-        }
+    /// The answer is `None` before the exit status, and for an entry
+    /// that left without a process.
+    pub(crate) fn ended(&self) -> Option<ProcessEnd> {
+        *self.ended.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wait until the end is asked for.
@@ -254,8 +251,117 @@ impl ProcessEntry {
             command: self.command.clone(),
             cwd: self.cwd.to_string_lossy().into_owned(),
             pid: self.pid,
+            session: None,
         }
     }
+}
+
+/// One process that the session holder owns, as the registry mirrors it.
+///
+/// The Service reads these entries from the watch feed of the holder. The
+/// holder, not the Service, owns such a process. A revoke, the end of a
+/// Session, and the stop of the Service leave it alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HolderEntry {
+    /// The registry ID: the session ID, or the ID of an exec child.
+    pub id: String,
+    /// The full Device ID of the Controller that started the process.
+    pub controller_id: String,
+    /// The short Device ID of that Controller.
+    pub controller_short_id: String,
+    /// The display name of that Controller at the start.
+    pub controller_name: String,
+    /// The start time in unix seconds.
+    pub started_at: u64,
+    /// The working directory: the start directory of a session.
+    pub cwd: String,
+    /// The command text: the shell of a session.
+    pub command: String,
+    /// The process ID: the shell of a session.
+    pub pid: u32,
+    /// The session ID of an exec child. A session entry holds none.
+    pub session: Option<String>,
+}
+
+impl HolderEntry {
+    /// Build the reply form of this entry.
+    ///
+    /// The holder keeps no state word apart from `running`: an entry
+    /// leaves the mirror when its process leaves the holder.
+    pub fn to_info(&self) -> ProcessInfo {
+        ProcessInfo {
+            id: self.id.clone(),
+            kind: ProcessKind::Terminal.as_str().to_string(),
+            controller_short_id: self.controller_short_id.clone(),
+            controller_name: self.controller_name.clone(),
+            started: crate::format_unix_time(self.started_at),
+            state: ProcessState::Running.as_str().to_string(),
+            command: self.command.clone(),
+            cwd: self.cwd.clone(),
+            pid: Some(self.pid),
+            session: self.session.clone(),
+        }
+    }
+}
+
+/// One row of the registry: a process of the Service or of the holder.
+#[derive(Debug, Clone)]
+pub enum ProcessRow {
+    /// A process that the Service runs.
+    Service(ProcessEntry),
+    /// A process that the session holder runs.
+    Holder(HolderEntry),
+}
+
+impl ProcessRow {
+    /// The registry ID of the row.
+    pub fn id(&self) -> &str {
+        match self {
+            ProcessRow::Service(entry) => &entry.id,
+            ProcessRow::Holder(entry) => &entry.id,
+        }
+    }
+}
+
+/// The stop of a process that the session holder owns.
+///
+/// The terminal capability of the Service asks the holder. A unit case
+/// answers for the holder.
+pub(crate) trait HolderStop {
+    /// Stop the terminal session of one ID and report how its shell
+    /// ended.
+    fn stop_session(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<ProcessEnd, ProcessStopError>> + Send;
+}
+
+/// Why a stop gave no end.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProcessStopError {
+    /// No process holds the identifier.
+    #[error(transparent)]
+    NotFound(#[from] ProcessNotFound),
+
+    /// The session holder did not serve the stop.
+    ///
+    /// The code is an error code of the session protocol, such as
+    /// `holder_lost`.
+    #[error("the session holder did not serve the stop: {code}")]
+    Holder {
+        /// The error code of the session protocol.
+        code: String,
+    },
+
+    /// The end of the process stayed unknown past the bound of its stop.
+    ///
+    /// The owner of a process drops its entry at the deadline of the
+    /// end. This error means that the owner broke that rule.
+    #[error("the end of the process {id} stayed unknown past its bound")]
+    Unconfirmed {
+        /// The identifier of the process.
+        id: String,
+    },
 }
 
 /// Why the registry refused a new entry.
@@ -299,26 +405,32 @@ pub struct ProcessNotFound {
 /// entry holds whole seconds only. Two processes of one second
 /// therefore keep their order here.
 #[derive(Debug, Clone)]
-struct Ranked {
+struct Ranked<T> {
     /// The rank of the registration.
     rank: u64,
     /// The entry itself.
-    entry: ProcessEntry,
+    entry: T,
 }
 
 /// The table of the running processes of the Service.
 ///
-/// The table holds plain data behind one lock. Every call takes the
+/// The table holds plain data behind two locks: one for the processes of
+/// the Service, one for the mirror of the holder. Every call takes a
 /// lock, changes one entry, and releases it. No call awaits while it
-/// holds the lock.
+/// holds a lock. A call that takes both takes the lock of the Service
+/// entries first.
 #[derive(Debug, Default)]
 pub struct ProcessRegistry {
     /// The entries, keyed by the registry ID.
-    entries: Mutex<HashMap<String, Ranked>>,
-    /// The rank of the next registration.
+    entries: Mutex<HashMap<String, Ranked<ProcessEntry>>>,
+    /// The mirror of the session holder, keyed by the registry ID.
+    mirrored: Mutex<HashMap<String, Ranked<HolderEntry>>>,
+    /// The rank of the next registration, in both tables.
     next_rank: AtomicU64,
     /// The wake-up of a caller that waits for an entry to leave.
     left: Notify,
+    /// The wake-up of a caller that waits for a change of the mirror.
+    mirror_changed: Notify,
 }
 
 impl ProcessRegistry {
@@ -333,8 +445,16 @@ impl ProcessRegistry {
     /// holds plain data, and every call writes one entry. The recovery
     /// therefore keeps the registry usable, so no process stays without
     /// an entry.
-    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, Ranked>> {
+    fn table(&self) -> std::sync::MutexGuard<'_, HashMap<String, Ranked<ProcessEntry>>> {
         self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Take the mirror of the holder.
+    ///
+    /// A poisoned lock keeps the mirror, as [`ProcessRegistry::table`]
+    /// does.
+    fn mirror(&self) -> std::sync::MutexGuard<'_, HashMap<String, Ranked<HolderEntry>>> {
+        self.mirrored.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Register one process before its spawn.
@@ -361,7 +481,8 @@ impl ProcessRegistry {
         if for_controller >= MAX_PROCESSES_PER_CONTROLLER {
             return Err(ProcessError::ControllerFull);
         }
-        let id = free_id(&table)?;
+        // An ID of the mirror stays free too, so one ID names one row.
+        let id = free_id(&table, &self.mirror())?;
         let entry = ProcessEntry {
             id: id.clone(),
             kind,
@@ -429,11 +550,11 @@ impl ProcessRegistry {
 
     /// Drop one entry and record the end of its process.
     ///
-    /// `signal` is the number of the signal that ended the process. A
-    /// process that ended with its own exit code gives `None`. A
-    /// caller of [`ProcessRegistry::stop`] reads that number.
-    pub(crate) fn remove_ended(&self, id: &str, signal: Option<i32>) -> Option<ProcessEntry> {
-        self.remove_ended_after(id, signal, || {})
+    /// `end` is the signal or the own exit code of the process. An entry
+    /// that leaves without a process gives `None`. A caller of
+    /// [`ProcessRegistry::stop`] reads that end.
+    pub(crate) fn remove_ended(&self, id: &str, end: Option<ProcessEnd>) -> Option<ProcessEntry> {
+        self.remove_ended_after(id, end, || {})
     }
 
     /// Drop one entry, record the end, and then run one call.
@@ -445,16 +566,16 @@ impl ProcessRegistry {
     fn remove_ended_after(
         &self,
         id: &str,
-        signal: Option<i32>,
+        end: Option<ProcessEnd>,
         between: impl FnOnce(),
     ) -> Option<ProcessEntry> {
         let entry = {
             let mut table = self.table();
             // The record of the end stands before the entry leaves the
             // table. Both steps hold one lock. A caller that misses
-            // the entry therefore reads the signal of its end.
+            // the entry therefore reads its end.
             if let Some(ranked) = table.get(id) {
-                ranked.entry.end.record_end(signal);
+                ranked.entry.end.record_end(end);
             }
             table.remove(id).map(|ranked| ranked.entry)
         };
@@ -495,43 +616,61 @@ impl ProcessRegistry {
         self.wait_while(deadline, || !self.is_empty()).await
     }
 
-    /// End one process and wait for its exit.
+    /// End one process and wait for its end.
     ///
-    /// The call records the ask of the end with
+    /// A process of the Service ends through the ask of
     /// [`ProcessRegistry::finish`], the call of a revoke. The owner of
     /// the process then ends the process group: SIGTERM at the ask,
-    /// SIGKILL one step before the deadline. This call adds no path
-    /// of its own.
-    ///
-    /// The first ask of an end records its deadline. This call reads
-    /// that deadline, so a stop behind another end adds no second
-    /// bound.
-    ///
-    /// The entry stands while the process group of the command holds
-    /// the output. A shell that already ended therefore keeps its
+    /// SIGKILL one step before the deadline. This call adds no path of
+    /// its own. The first ask of an end records its deadline. This call
+    /// reads that deadline, so a stop behind another end adds no second
+    /// bound. The entry stands while the process group of the command
+    /// holds the output. A shell that already ended therefore keeps its
     /// entry, and this call waits for the group of that command.
     ///
-    /// The answer is the number of the signal that ended the process.
-    /// A process that ended with its own exit code reports the first
-    /// signal of the end path.
+    /// A terminal session of the mirror ends through `holder`: the holder
+    /// closes its pty and reports how the shell ended.
     ///
-    /// An identifier that no entry holds gives the error, and the call
-    /// then signals nothing. An entry that stays past the deadline
-    /// reports the first signal too, so the caller waits no longer.
-    pub(crate) async fn stop(&self, id: &str) -> Result<i32, ProcessNotFound> {
-        let Some(entry) = self.get(id) else {
-            return Err(ProcessNotFound { id: id.to_string() });
-        };
-        // The signal of the entry outlives the table. The end of the
-        // process writes the exit signal into it.
-        let end = Arc::clone(&entry.end);
+    /// The answer is one of three ends, and each one is true: the signal
+    /// that ended the process, the own exit code of the process, or the
+    /// process ID of a shell that still runs after the stop of its
+    /// session. The call never puts one end in place of another.
+    ///
+    /// An identifier that no entry holds gives the not-found error, and
+    /// the call then signals nothing. An entry that left without a
+    /// process gives the same error. An entry of the Service that stays
+    /// past its deadline and a grace gives [`ProcessStopError::Unconfirmed`].
+    pub(crate) async fn stop<H: HolderStop>(
+        &self,
+        id: &str,
+        holder: &H,
+    ) -> Result<ProcessEnd, ProcessStopError> {
+        if let Some(entry) = self.get(id) {
+            return self.stop_owned(entry).await;
+        }
+        if self.mirror_get(id).is_some() {
+            return holder.stop_session(id).await;
+        }
+        Err(ProcessNotFound { id: id.to_string() }.into())
+    }
+
+    /// End one process of the Service and read its end.
+    async fn stop_owned(&self, entry: ProcessEntry) -> Result<ProcessEnd, ProcessStopError> {
+        let id = entry.id.as_str();
         // An entry that left the table between the two calls needs no
-        // wait. Its process ended, and its signal stands.
+        // wait. Its process ended, and its end stands.
         if let Some(deadline) = self.finish(id) {
-            self.wait_while(deadline, || self.table().contains_key(id))
+            self.wait_while(deadline + STOP_GRACE, || self.table().contains_key(id))
                 .await;
         }
-        Ok(end.ended_with().unwrap_or(FIRST_END_SIGNAL))
+        match entry.end.ended() {
+            Some(end) => Ok(end),
+            None if self.table().contains_key(id) => {
+                Err(ProcessStopError::Unconfirmed { id: id.to_string() })
+            }
+            // The entry left without a process: nothing ran to stop.
+            None => Err(ProcessNotFound { id: id.to_string() }.into()),
+        }
     }
 
     /// Wait while a condition of the table holds.
@@ -558,13 +697,14 @@ impl ProcessRegistry {
         self.table().get(id).map(|ranked| ranked.entry.clone())
     }
 
-    /// Return the entries of one kind, in start order.
+    /// Return the entries of the Service of one kind, in start order.
     ///
     /// `kind` of `None` keeps every entry. The rows come in the order
     /// of the registrations, so the process that started first comes
-    /// first.
+    /// first. The mirror of the holder is not in this list;
+    /// [`ProcessRegistry::rows`] holds both.
     pub fn list(&self, kind: Option<ProcessKind>) -> Vec<ProcessEntry> {
-        let mut ranked: Vec<Ranked> = self
+        let mut ranked: Vec<Ranked<ProcessEntry>> = self
             .table()
             .values()
             .filter(|ranked| kind.is_none_or(|wanted| ranked.entry.kind == wanted))
@@ -574,7 +714,123 @@ impl ProcessRegistry {
         ranked.into_iter().map(|ranked| ranked.entry).collect()
     }
 
+    /// Return every row of one kind, in start order: the entries of the
+    /// Service and the mirror of the holder.
+    ///
+    /// A process of the holder is of the terminal kind. `kind` of `None`
+    /// keeps every row.
+    pub fn rows(&self, kind: Option<ProcessKind>) -> Vec<ProcessRow> {
+        let mut rows: Vec<(u64, ProcessRow)> = self
+            .table()
+            .values()
+            .filter(|ranked| kind.is_none_or(|wanted| ranked.entry.kind == wanted))
+            .map(|ranked| (ranked.rank, ProcessRow::Service(ranked.entry.clone())))
+            .collect();
+        if kind.is_none_or(|wanted| wanted == ProcessKind::Terminal) {
+            rows.extend(
+                self.mirror()
+                    .values()
+                    .map(|ranked| (ranked.rank, ProcessRow::Holder(ranked.entry.clone()))),
+            );
+        }
+        rows.sort_by_key(|(rank, _)| *rank);
+        rows.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// Return the row of one ID: an entry of the Service, or of the
+    /// mirror of the holder.
+    pub fn row(&self, id: &str) -> Option<ProcessRow> {
+        if let Some(entry) = self.get(id) {
+            return Some(ProcessRow::Service(entry));
+        }
+        self.mirror_get(id).map(ProcessRow::Holder)
+    }
+
+    /// Replace the whole mirror of the holder.
+    ///
+    /// The Service calls this with the list at the start of a watch
+    /// feed. An entry that stays keeps its rank. A new entry takes the
+    /// next rank, in the order of the list.
+    pub fn mirror_replace(&self, entries: Vec<HolderEntry>) {
+        {
+            let mut mirror = self.mirror();
+            let mut next: HashMap<String, Ranked<HolderEntry>> = HashMap::new();
+            for entry in entries {
+                let rank = mirror
+                    .get(&entry.id)
+                    .map(|ranked| ranked.rank)
+                    .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
+                next.insert(entry.id.clone(), Ranked { rank, entry });
+            }
+            *mirror = next;
+        }
+        self.mirror_changed.notify_waiters();
+    }
+
+    /// Add one entry to the mirror of the holder.
+    ///
+    /// An entry of that ID keeps its rank and takes the new fields.
+    pub fn mirror_add(&self, entry: HolderEntry) {
+        {
+            let mut mirror = self.mirror();
+            let rank = mirror
+                .get(&entry.id)
+                .map(|ranked| ranked.rank)
+                .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::SeqCst));
+            mirror.insert(entry.id.clone(), Ranked { rank, entry });
+        }
+        self.mirror_changed.notify_waiters();
+    }
+
+    /// Remove one entry from the mirror of the holder.
+    ///
+    /// The answer is true when the mirror held the entry.
+    pub fn mirror_remove(&self, id: &str) -> bool {
+        let removed = self.mirror().remove(id).is_some();
+        self.mirror_changed.notify_waiters();
+        removed
+    }
+
+    /// Empty the mirror of the holder.
+    ///
+    /// The Service calls this when no holder runs, and when its feed
+    /// ends. A holder that ended took its sessions with it.
+    pub fn mirror_clear(&self) {
+        self.mirror().clear();
+        self.mirror_changed.notify_waiters();
+    }
+
+    /// Return one entry of the mirror of the holder.
+    pub fn mirror_get(&self, id: &str) -> Option<HolderEntry> {
+        self.mirror().get(id).map(|ranked| ranked.entry.clone())
+    }
+
+    /// Wait until the mirror holds an ID, or no longer holds it.
+    ///
+    /// The call returns true when the mirror reached that state, and
+    /// false at the deadline. It registers the wake-up before it reads
+    /// the mirror, so a change in between reaches the waiter.
+    pub(crate) async fn wait_mirror(
+        &self,
+        id: &str,
+        present: bool,
+        deadline: tokio::time::Instant,
+    ) -> bool {
+        loop {
+            let waiting = self.mirror_changed.notified();
+            if self.mirror().contains_key(id) == present {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, waiting).await.is_err() {
+                return self.mirror().contains_key(id) == present;
+            }
+        }
+    }
+
     /// Return the number of processes of one Controller.
+    ///
+    /// The count covers the processes of the Service alone: a revoke and
+    /// the end of a Session end them. The mirror of the holder stays.
     pub fn count_for(&self, controller: &DeviceId) -> usize {
         self.table()
             .values()
@@ -661,12 +917,18 @@ impl ProcessRegistry {
         table.len()
     }
 
-    /// Return the number of entries.
+    /// Return the number of entries of the Service.
+    ///
+    /// The count leaves the mirror of the holder out. The stop of the
+    /// Service waits for these entries alone.
     pub fn len(&self) -> usize {
         self.table().len()
     }
 
-    /// Return true when no process runs.
+    /// Return true when no process of the Service runs.
+    ///
+    /// The mirror of the holder does not count: the holder outlives the
+    /// Service.
     pub fn is_empty(&self) -> bool {
         self.table().is_empty()
     }
@@ -675,15 +937,19 @@ impl ProcessRegistry {
 /// Build one identifier that no entry holds.
 ///
 /// The identifier carries four random bytes as lowercase hex. The form
-/// is the form of the link request ID.
-fn free_id(table: &HashMap<String, Ranked>) -> Result<String, ProcessError> {
+/// is the form of the link request ID. No entry of the Service and no
+/// entry of the mirror holds it.
+fn free_id(
+    table: &HashMap<String, Ranked<ProcessEntry>>,
+    mirror: &HashMap<String, Ranked<HolderEntry>>,
+) -> Result<String, ProcessError> {
     for _ in 0..ID_ATTEMPTS {
         let mut bytes = [0u8; PROCESS_ID_LEN / 2];
         getrandom::fill(&mut bytes).map_err(|error| ProcessError::NoRandom {
             detail: error.to_string(),
         })?;
         let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        if !table.contains_key(&id) {
+        if !table.contains_key(&id) && !mirror.contains_key(&id) {
             return Ok(id);
         }
     }
@@ -1260,68 +1526,256 @@ mod tests {
         assert_eq!(other.state, "starting");
     }
 
-    /// The stop answers the signal that ended the process.
+    /// A holder of a unit case: one answer per session ID.
+    #[derive(Default)]
+    struct FakeHolder {
+        /// The answer of each session ID.
+        answers: Mutex<HashMap<String, Result<ProcessEnd, ProcessStopError>>>,
+        /// The IDs that the registry asked for, in order.
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl FakeHolder {
+        /// Set the answer of one session ID.
+        fn answer(&self, id: &str, answer: Result<ProcessEnd, ProcessStopError>) {
+            self.answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_string(), answer);
+        }
+
+        /// The IDs that the registry asked for.
+        fn asked(&self) -> Vec<String> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl HolderStop for FakeHolder {
+        async fn stop_session(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+            self.asked
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(id.to_string());
+            self.answers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(id)
+                .unwrap_or_else(|| Err(ProcessNotFound { id: id.to_string() }.into()))
+        }
+    }
+
+    /// One terminal session of the mirror.
+    fn session_row(id: &str, controller: &DeviceId) -> HolderEntry {
+        HolderEntry {
+            id: id.to_string(),
+            controller_id: controller.full(),
+            controller_short_id: controller.short(),
+            controller_name: "desk".to_string(),
+            started_at: 1_700_000_000,
+            cwd: "/tmp".to_string(),
+            command: "/bin/sh".to_string(),
+            pid: 4242,
+            session: None,
+        }
+    }
+
+    /// Let the owner of one entry end it at the ask with one end.
+    fn owner_ends(registry: &Arc<ProcessRegistry>, entry: ProcessEntry, end: Option<ProcessEnd>) {
+        let owner = Arc::clone(registry);
+        tokio::spawn(async move {
+            entry.end.wait().await;
+            owner.remove_ended(&entry.id, end);
+        });
+    }
+
+    /// The stop answers one of three ends, and each one is true.
     ///
-    /// The stop raises the end signal of the entry. The owner of the
-    /// process ends the process group and drops the entry with the
-    /// exit status. The stop then answers the number of that status.
+    /// A process of the Service that a signal ends gives that signal. A
+    /// process that ends by itself at the instant of the ask gives its
+    /// own code, not a signal. A terminal session of the holder gives the
+    /// answer of the holder: the signal of its shell, the own code of its
+    /// shell, or the process ID of a shell that still runs. The shell end
+    /// of a stop answer maps to these three ends one to one. No answer is
+    /// the first signal of the end path in place of another end.
     ///
-    /// A process that ended with its own exit code answers the first
-    /// signal of the end path. An identifier that no entry holds
-    /// answers the error, and an entry that already left answers it
-    /// too.
+    /// The errors stay errors. An unknown ID gives the not-found error,
+    /// and the holder is not asked. A session that the holder no longer
+    /// holds gives the same error. An entry that leaves without a process
+    /// gives it too. An entry whose owner holds it past the deadline and
+    /// the grace gives the unconfirmed error.
     ///
-    /// Falsification: answer `FIRST_END_SIGNAL` in every case in
-    /// `stop`. The assertion on the second signal then goes RED.
+    /// Falsification: answer `Signal { number: 15 }` for an end without a
+    /// signal in `stop_owned`, as the earlier fallback did. The own code
+    /// assertion goes RED.
     #[tokio::test]
-    async fn stop_answers_the_signal_of_the_end() {
+    async fn three_stop_results() {
+        use lptr_cap_terminal::session_msg::ShellEnd;
         let registry = Arc::new(ProcessRegistry::new());
         let controller = test_id(91);
+        let holder = FakeHolder::default();
 
-        // The owner of the process reads the ask and drops the entry
-        // with the exit status of the second signal.
         let killed = register(&registry, &controller);
-        let owner = Arc::clone(&registry);
         let id = killed.id.clone();
-        tokio::spawn(async move {
-            killed.end.wait().await;
-            owner.remove_ended(&id, Some(9));
-        });
+        owner_ends(&registry, killed, Some(ProcessEnd::Signal { number: 9 }));
         assert_eq!(
-            registry.stop(&killed.id).await,
-            Ok(9),
-            "the stop answers the signal of the exit status"
+            registry.stop(&id, &holder).await,
+            Ok(ProcessEnd::Signal { number: 9 }),
+            "a signal names its number"
         );
-        assert!(registry.get(&killed.id).is_none(), "the entry must leave");
+        assert!(registry.get(&id).is_none(), "the entry must leave");
 
-        // A process that ends with its own exit code answers the first
-        // signal of the end path.
         let quiet = register(&registry, &controller);
-        let owner = Arc::clone(&registry);
         let id = quiet.id.clone();
-        tokio::spawn(async move {
-            quiet.end.wait().await;
-            owner.remove_ended(&id, None);
-        });
+        owner_ends(&registry, quiet, Some(ProcessEnd::Exited { code: 3 }));
         assert_eq!(
-            registry.stop(&quiet.id).await,
-            Ok(FIRST_END_SIGNAL),
-            "the stop answers the first signal of the end path"
+            registry.stop(&id, &holder).await,
+            Ok(ProcessEnd::Exited { code: 3 }),
+            "an exit at the instant of the ask names its own code"
         );
 
-        // An identifier of no entry answers the error.
+        for (session, answer) in [
+            ("5e551010", ProcessEnd::Signal { number: 1 }),
+            ("5e551020", ProcessEnd::Exited { code: 7 }),
+            ("5e551030", ProcessEnd::StillRunning { pid: 4242 }),
+        ] {
+            registry.mirror_add(session_row(session, &controller));
+            holder.answer(session, Ok(answer));
+            assert_eq!(
+                registry.stop(session, &holder).await,
+                Ok(answer),
+                "the session {session} gives the answer of the holder"
+            );
+        }
+        for (shell_end, end) in [
+            (ShellEnd::Signal(1), ProcessEnd::Signal { number: 1 }),
+            (ShellEnd::Code(7), ProcessEnd::Exited { code: 7 }),
+            (
+                ShellEnd::RunningPid(4242),
+                ProcessEnd::StillRunning { pid: 4242 },
+            ),
+        ] {
+            assert_eq!(crate::process::terminal::process_end(shell_end), end);
+        }
+
+        registry.mirror_add(session_row("5e551040", &controller));
         assert_eq!(
-            registry.stop("00000000").await,
+            registry.stop("5e551040", &holder).await,
+            Err(ProcessNotFound {
+                id: "5e551040".to_string()
+            }
+            .into()),
+            "a session that just ended names no process"
+        );
+        assert_eq!(
+            registry.stop("00000000", &holder).await,
             Err(ProcessNotFound {
                 id: "00000000".to_string()
-            }),
+            }
+            .into()),
             "an unknown identifier answers the error"
         );
-        assert_eq!(
-            registry.stop(&quiet.id).await,
-            Err(ProcessNotFound { id: quiet.id }),
-            "an entry that left answers the error"
+        assert!(
+            !holder.asked().contains(&"00000000".to_string()),
+            "an unknown identifier reaches no holder"
         );
+
+        let unborn = register(&registry, &controller);
+        let id = unborn.id.clone();
+        owner_ends(&registry, unborn, None);
+        assert_eq!(
+            registry.stop(&id, &holder).await,
+            Err(ProcessNotFound { id: id.clone() }.into()),
+            "an entry that left without a process names no process"
+        );
+
+        let held = register(&registry, &controller);
+        let id = held.id.clone();
+        held.end
+            .ask_by(tokio::time::Instant::now() + std::time::Duration::from_millis(100));
+        assert_eq!(
+            registry.stop(&id, &holder).await,
+            Err(ProcessStopError::Unconfirmed { id: id.clone() }),
+            "an owner past its deadline gives no end"
+        );
+        registry.remove(&id);
+    }
+
+    /// The rows hold the Service and the mirror in start order, and the
+    /// mirror stays at a revoke and at the stop of the Service.
+    ///
+    /// Entry A of the Service comes first, session S of the mirror
+    /// second, entry B third. The rows keep that order, and the agent
+    /// kind keeps none of them. A replace keeps the rank of S and puts
+    /// the new session T last. The count, the length, the end of a
+    /// Controller, and the end of every process cover A and B alone: a
+    /// terminal session of the holder outlives a revoke and the Service.
+    ///
+    /// Falsification: let `end_all_by` also clear the mirror. The rows
+    /// after the stop then miss S, and the last assertion goes RED.
+    #[test]
+    fn rows_hold_the_mirror_in_start_order() {
+        let registry = ProcessRegistry::new();
+        let controller = test_id(95);
+        let a = register(&registry, &controller);
+        registry.mirror_add(session_row("5e55a001", &controller));
+        let b = register(&registry, &controller);
+        let ids = |kind| {
+            registry
+                .rows(kind)
+                .iter()
+                .map(|row| row.id().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(None),
+            vec![a.id.clone(), "5e55a001".to_string(), b.id.clone()]
+        );
+        assert_eq!(ids(Some(ProcessKind::Terminal)).len(), 3);
+        assert!(ids(Some(ProcessKind::Agent)).is_empty());
+
+        registry.mirror_replace(vec![
+            session_row("5e55a002", &controller),
+            session_row("5e55a001", &controller),
+        ]);
+        assert_eq!(
+            ids(None),
+            vec![
+                a.id.clone(),
+                "5e55a001".to_string(),
+                b.id.clone(),
+                "5e55a002".to_string()
+            ],
+            "a session that stays keeps its place"
+        );
+        let info = match registry.row("5e55a001") {
+            Some(ProcessRow::Holder(entry)) => entry.to_info(),
+            other => panic!("the row of the session: {other:?}"),
+        };
+        assert_eq!(info.kind, "terminal");
+        assert_eq!(info.controller_short_id, controller.short());
+        assert_eq!(info.pid, Some(4242));
+        assert_eq!(info.command, "/bin/sh");
+        assert_eq!(info.state, "running");
+        assert_eq!(info.session, None, "a session entry holds no session field");
+
+        assert_eq!(registry.len(), 2, "the length counts the Service");
+        assert_eq!(registry.count_for(&controller), 2);
+        assert_eq!(registry.end_for(&controller), 2, "a revoke asks A and B");
+        assert_eq!(registry.end_all(), 2, "a stop asks A and B");
+        assert!(
+            registry.mirror_get("5e55a001").is_some() && registry.mirror_get("5e55a002").is_some(),
+            "the mirror stays"
+        );
+        assert!(registry.mirror_remove("5e55a002"));
+        assert!(
+            !registry.mirror_remove("5e55a002"),
+            "a second remove finds nothing"
+        );
+        registry.mirror_clear();
+        assert_eq!(ids(None), vec![a.id, b.id]);
     }
 
     /// The end of a process stands when its entry leaves the table.
@@ -1333,8 +1787,8 @@ mod tests {
     /// path.
     ///
     /// Falsification: record the end after the block of the table
-    /// lock in `remove_ended_after`. The reader then finds no signal,
-    /// and the case goes RED.
+    /// lock in `remove_ended_after`. The reader then finds no end, and
+    /// the case goes RED.
     #[test]
     fn the_end_stands_when_the_entry_leaves_the_table() {
         let registry = ProcessRegistry::new();
@@ -1346,16 +1800,17 @@ mod tests {
 
         // The reader stands between the removal and the wake-up. A
         // stop of another caller reads the two values there.
-        let mut read: Option<(bool, Option<i32>)> = None;
-        let gone = registry.remove_ended_after(&id, Some(9), || {
-            read = Some((registry.get(&id).is_some(), end.ended_with()));
+        let mut read: Option<(bool, Option<ProcessEnd>)> = None;
+        let signal = ProcessEnd::Signal { number: 9 };
+        let gone = registry.remove_ended_after(&id, Some(signal), || {
+            read = Some((registry.get(&id).is_some(), end.ended()));
         });
 
         assert_eq!(gone.map(|entry| entry.id), Some(id), "the removal answers");
         assert_eq!(
             read,
-            Some((false, Some(9))),
-            "a reader that misses the entry reads the signal of the end"
+            Some((false, Some(signal))),
+            "a reader that misses the entry reads the end"
         );
     }
 

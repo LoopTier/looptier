@@ -338,3 +338,6 @@ label-command = 명령
 label-directory = 작업 디렉터리
 label-pid = PID
 msg-process-stopped = 프로세스 { $id }이(가) 시그널 { $number } ({ $name })로 종료되었습니다
+msg-process-exited = the process { $id } ended by itself with code { $code }
+msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
+label-session = Session

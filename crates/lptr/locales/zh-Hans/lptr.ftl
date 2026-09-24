@@ -330,3 +330,6 @@ label-command = 命令
 label-directory = 工作目录
 label-pid = PID
 msg-process-stopped = 进程 { $id } 因信号 { $number }（{ $name }）而结束
+msg-process-exited = the process { $id } ended by itself with code { $code }
+msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
+label-session = Session

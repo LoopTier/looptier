@@ -6,6 +6,11 @@
 //! to one connection of the session holder. It starts the holder when a
 //! request needs one. The Service owns no pty.
 //!
+//! The Service mirrors the terminal sessions of the holder in its process
+//! registry (see [`crate::process::mirror`]). The relay waits for the
+//! mirror at the start and at the end of a session. A Controller that
+//! reads the start or the end then finds the registry in the same state.
+//!
 //! The stream of the earlier exec form still reaches the provider of the
 //! capability crate. That provider owns the messages, the spawn, and the
 //! end of a process group. It reaches the Session and the registry of
@@ -33,7 +38,8 @@ use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 
-use crate::process::registry::{ProcessKind, ProcessRegistry};
+use crate::process::mirror::HolderMirror;
+use crate::process::registry::{HolderStop, ProcessKind, ProcessRegistry, ProcessStopError};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
 
 /// The bound of the write of the request to the holder.
@@ -71,6 +77,8 @@ pub struct TerminalService {
     data_dir: PathBuf,
     /// The binary that runs the session holder.
     holder_exe: Mutex<Option<PathBuf>>,
+    /// The mirror of the holder in the process registry.
+    mirror: Arc<HolderMirror>,
 }
 
 impl TerminalService {
@@ -80,11 +88,13 @@ impl TerminalService {
     /// Service reads it once at its start. The session holder runs from
     /// the binary of this process, in `data_dir`.
     pub fn new(processes: Arc<ProcessRegistry>, data_dir: PathBuf) -> Self {
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
         Self {
             provider: TerminalProvider::for_service_user(),
             processes,
             data_dir,
             holder_exe: Mutex::new(std::env::current_exe().ok()),
+            mirror,
         }
     }
 
@@ -111,6 +121,17 @@ impl TerminalService {
     /// The process registry that this capability writes.
     pub fn processes(&self) -> &Arc<ProcessRegistry> {
         &self.processes
+    }
+
+    /// Bring the mirror of the holder up to date before a read of the
+    /// registry.
+    ///
+    /// A running feed keeps the mirror, and the call returns at once.
+    /// Without one, the call reads the list of a running holder. It
+    /// never starts a holder. After a restart of the Service the first
+    /// call thus rebuilds the mirror.
+    pub async fn refresh_mirror(&self) {
+        self.mirror.ensure().await;
     }
 
     /// Serve one gated stream of a peer.
@@ -213,6 +234,12 @@ impl TerminalService {
                 return;
             }
         };
+        // A holder answers, so the mirror can follow it. The start of a
+        // feed runs beside the flow: a stalled holder holds no request.
+        let mirror = Arc::clone(&self.mirror);
+        tokio::spawn(async move {
+            mirror.ensure().await;
+        });
         let mut flow = Flow::new(&request);
         let (holder_read, mut holder_write) = connection.into_stream().into_split();
         let sent = tokio::time::timeout(
@@ -250,6 +277,18 @@ impl TerminalService {
                         break;
                     };
                     flow.observe(&message);
+                    // The registry shows a start or an end before the
+                    // Controller reads it.
+                    match &message {
+                        SessionMsg::SessionStarted { session, .. } => {
+                            self.mirror.settle(session, true).await;
+                        }
+                        SessionMsg::SessionStopped { session, .. }
+                        | SessionMsg::SessionExit { session, .. } => {
+                            self.mirror.settle(session, false).await;
+                        }
+                        _ => {}
+                    }
                     if sender.send(body).await.is_err() {
                         break;
                     }
@@ -593,6 +632,49 @@ impl Provider for TerminalService {
     }
 }
 
+impl HolderStop for TerminalService {
+    /// Stop one terminal session through the holder.
+    ///
+    /// The Service connects to the running holder and sends
+    /// `session_stop` with the session ID. It sets no Controller: the
+    /// owner of the Point asks on the local host. The holder closes the
+    /// pty and reports how the shell ended. The mirror then drops the
+    /// session before the answer.
+    ///
+    /// No holder, and a session that the holder no longer holds, give
+    /// the not-found error: the session is gone. Every other fault of
+    /// the holder gives its error code.
+    async fn stop_session(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+        let not_found = || ProcessStopError::from(crate::ProcessNotFound { id: id.to_string() });
+        let holder = |code: &str| ProcessStopError::Holder {
+            code: code.to_string(),
+        };
+        let mut connection = match connect(&self.data_dir).await {
+            Ok(connection) => connection,
+            Err(HolderError::NotRunning { .. }) => return Err(not_found()),
+            Err(error) => return Err(holder(error.code().unwrap_or(ERR_HOLDER_UNAVAILABLE))),
+        };
+        let request = SessionMsg::SessionStop {
+            session: id.to_string(),
+            controller: None,
+        };
+        if connection.send(&request).await.is_err() {
+            return Err(holder(ERR_HOLDER_LOST));
+        }
+        match connection.recv().await {
+            Ok(SessionMsg::SessionStopped { session, shell_end }) => {
+                self.mirror.settle(&session, false).await;
+                Ok(process_end(shell_end))
+            }
+            Ok(SessionMsg::Error { code, .. }) if code == ERR_SESSION_NOT_FOUND => Err(not_found()),
+            Ok(SessionMsg::Error { code, .. }) => Err(ProcessStopError::Holder { code }),
+            // A holder that ends, or that answers out of order, is lost to
+            // this request.
+            _ => Err(holder(ERR_HOLDER_LOST)),
+        }
+    }
+}
+
 /// The event port over one handed-out stream of a Session.
 struct HandleEvents {
     /// The events that the Service read before the provider took the
@@ -690,10 +772,13 @@ impl ProcessPort for RegistryPort {
     }
 
     fn remove(&self, id: &str, end: Option<ExecEnd>) {
-        // The entry carries the signal of its end out of the table. A
-        // caller that stopped this process reads that number.
-        self.processes
-            .remove_ended(id, end.and_then(ExecEnd::signal));
+        // The entry carries its end out of the table. A caller that
+        // stopped this process reads it.
+        let recorded = end.map(|end| match end {
+            ExecEnd::Code(code) => ProcessEnd::Exited { code },
+            ExecEnd::Signal(number) => ProcessEnd::Signal { number },
+        });
+        self.processes.remove_ended(id, recorded);
         // The log line of the end. It holds the exit status alone.
         tracing::debug!(
             peer = %self.peer.short(),

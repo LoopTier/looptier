@@ -10,6 +10,7 @@ mod common;
 use common::exec::{ExecFixture, STEP};
 use lptr_cap_terminal::spawn::{END_BOUND, group_lives};
 use lptr_daemon::ProcessEntry;
+use lptr_ipc::ProcessEnd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -148,7 +149,9 @@ async fn stop_delivers_signal_to_controller_exec() {
 
     assert_eq!(
         answer,
-        Ok(SIGTERM_NUMBER),
+        Ok(ProcessEnd::Signal {
+            number: SIGTERM_NUMBER
+        }),
         "the stop answers the signal that ended the process"
     );
     assert!(
@@ -181,8 +184,8 @@ async fn stop_delivers_signal_to_controller_exec() {
 /// a command line takes no part in it. The answer of the stop
 /// therefore stands against the end bound itself, with no margin.
 ///
-/// Falsification: pass `Some(15)` to `remove_ended` in
-/// `RegistryPort::remove` (`src/process/terminal.rs`). The stop then
+/// Falsification: pass the end `Signal { number: 15 }` to
+/// `remove_ended` in `RegistryPort::remove` (`src/process/terminal.rs`). The stop then
 /// answers the first signal and the case goes RED.
 ///
 /// Second falsification: wait one more second before the answer of
@@ -219,7 +222,9 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
 
     assert_eq!(
         answer,
-        Ok(SIGKILL_NUMBER),
+        Ok(ProcessEnd::Signal {
+            number: SIGKILL_NUMBER
+        }),
         "the stop answers the second signal"
     );
     assert!(
@@ -254,10 +259,12 @@ async fn stop_trapped_process_sigkill_after_five_seconds() {
 ///
 /// The list of this Point holds that entry while the group lives.
 /// The stop of the entry answers after the second signal ended the
-/// group. The Controller reads the code of the shell.
+/// group. The stop and the Controller both read the own code of the
+/// shell: no signal ended the shell.
 ///
-/// Falsification: answer `Err(ProcessNotFound)` for an end without a
-/// signal in `ProcessRegistry::stop` (`src/process/registry.rs`). The
+/// Falsification: answer `Signal { number: 15 }` for an end without a
+/// signal in `ProcessRegistry::stop_owned`
+/// (`src/process/registry.rs`), the fallback before the three ends. The
 /// answer of the stop then goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stop_ends_the_group_of_an_ended_shell() {
@@ -308,8 +315,8 @@ async fn stop_ends_the_group_of_an_ended_shell() {
 
     assert_eq!(
         answer,
-        Ok(SIGTERM_NUMBER),
-        "the shell ended with its own code, so the stop names the first signal"
+        Ok(ProcessEnd::Exited { code: 0 }),
+        "the shell ended with its own code, so the stop names that code"
     );
     assert!(
         took < END_BOUND,

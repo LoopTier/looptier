@@ -13,7 +13,8 @@ pub mod router;
 pub mod session_lifecycle;
 
 pub use process::{
-    ProcessEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessState, TerminalService,
+    HolderEntry, ProcessEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow,
+    ProcessState, ProcessStopError, TerminalService,
 };
 pub use session_lifecycle::{AdmissionError, SessionRequest};
 
@@ -22,7 +23,7 @@ use lptr_identity::keystore::{
 };
 use lptr_identity::{DeviceId, DeviceSigner};
 use lptr_ipc::{
-    IpcError, LinkDirection, ProcessInfo, SelfInfo, ServiceInfoResult, StatusDiscovery,
+    IpcError, LinkDirection, ProcessEnd, ProcessInfo, SelfInfo, ServiceInfoResult, StatusDiscovery,
     StatusLinks, StatusPoint, StatusRequests, StatusResult, StatusService, TransportErrorInfo,
     TransportErrorKind,
 };
@@ -1921,24 +1922,42 @@ impl Daemon {
         asked
     }
 
-    /// End one process of the registry and wait for its exit.
+    /// End one process of the registry and wait for its end.
     ///
-    /// The identifier names one entry. The call runs the end path of
-    /// this feature: SIGTERM, then SIGKILL after the grace. It returns
-    /// the number of the signal that ended the process.
+    /// The identifier names one entry. A process of the Service ends by
+    /// the end path of its group: SIGTERM, then SIGKILL after the grace.
+    /// A terminal session of the holder ends by the close of its pty.
+    /// The answer names one of three ends: the signal, the own exit
+    /// code, or the process ID of a shell that still runs.
     ///
-    /// An identifier that no entry holds gives the error, and nothing
-    /// changes. The ask of the end records one deadline. The wait
-    /// reads that deadline, so a process that keeps every signal holds
-    /// the caller no longer.
-    pub async fn stop_process(&self, id: &str) -> Result<i32, ProcessNotFound> {
-        let signal = self.processes.stop(id).await?;
-        if self.processes.get(id).is_some() {
-            tracing::warn!(process = %id, "a process stayed past the end bound of the stop");
-        } else {
-            tracing::debug!(process = %id, signal, "the service ended a process");
+    /// An identifier that no entry holds gives the not-found error, and
+    /// nothing changes. The ask of the end records one deadline. The
+    /// wait reads that deadline, so a process that keeps every signal
+    /// holds the caller no longer.
+    pub async fn stop_process(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+        let end = self.processes.stop(id, self.terminal.as_ref()).await;
+        match &end {
+            Ok(end) => {
+                tracing::debug!(process = %id, end = ?end, "the service ended a process");
+            }
+            Err(ProcessStopError::Unconfirmed { .. }) => {
+                tracing::warn!(process = %id, "a process stayed past the end bound of the stop");
+            }
+            Err(_) => {}
         }
-        Ok(signal)
+        end
+    }
+
+    /// Build the reply form of one row of the registry.
+    ///
+    /// A process of the Service takes the name of its Controller from
+    /// the trust store, as [`Daemon::process_info`] does. A process of
+    /// the holder keeps the name that the holder recorded at its start.
+    pub fn row_info(&self, row: &ProcessRow) -> ProcessInfo {
+        match row {
+            ProcessRow::Service(entry) => self.process_info(entry),
+            ProcessRow::Holder(entry) => entry.to_info(),
+        }
     }
 
     /// Return the shared failure counter.

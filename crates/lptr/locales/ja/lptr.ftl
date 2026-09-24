@@ -330,3 +330,6 @@ label-command = コマンド
 label-directory = 作業ディレクトリ
 label-pid = PID
 msg-process-stopped = プロセス { $id } はシグナル { $number }（{ $name }）で終了しました
+msg-process-exited = the process { $id } ended by itself with code { $code }
+msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
+label-session = Session

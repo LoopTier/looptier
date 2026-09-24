@@ -273,8 +273,8 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
 /// second signal five seconds later. The line of the stop names that
 /// signal, and the Controller reports 137.
 ///
-/// Falsification: pass `Some(15)` to `remove_ended` in
-/// `RegistryPort::remove` (`lptr-daemon/src/process/terminal.rs`). The
+/// Falsification: pass the end `Signal { number: 15 }` to
+/// `remove_ended` in `RegistryPort::remove` (`lptr-daemon/src/process/terminal.rs`). The
 /// line then names the first signal and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stop_trapped_controller_exits_137() {
@@ -509,8 +509,10 @@ async fn lan_stop_from_other_same_user_process_works() {
 
     assert_eq!(result.id, id, "the reply names the process");
     assert_eq!(
-        i64::from(result.signal),
-        SIGTERM_NUMBER,
+        result.end,
+        lptr_ipc::ProcessEnd::Signal {
+            number: SIGTERM_NUMBER as i32
+        },
         "the reply carries the number of the first signal"
     );
     assert!(

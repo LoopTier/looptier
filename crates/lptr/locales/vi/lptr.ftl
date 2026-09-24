@@ -337,3 +337,6 @@ label-command = Lệnh
 label-directory = Thư mục
 label-pid = PID
 msg-process-stopped = tiến trình { $id } đã kết thúc bởi tín hiệu { $number } ({ $name })
+msg-process-exited = the process { $id } ended by itself with code { $code }
+msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
+label-session = Session

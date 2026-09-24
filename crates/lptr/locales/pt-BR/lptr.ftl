@@ -337,3 +337,6 @@ label-command = Comando
 label-directory = Diretório
 label-pid = PID
 msg-process-stopped = o processo { $id } terminou com o sinal { $number } ({ $name })
+msg-process-exited = the process { $id } ended by itself with code { $code }
+msg-process-still-running = the terminal session { $id } ended, and its shell still runs as process { $pid }
+label-session = Session
