@@ -32,8 +32,9 @@ const FRAME_START: &[u8] = b"\x1b[?2026h\x1b[?25l\x1b[?7l";
 /// The end of a frame.
 const FRAME_END: &[u8] = b"\x1b[?2026l";
 
-/// The reset of a whole redraw: the default pen, the ASCII character
-/// sets, the whole screen as the scroll region, and an empty screen.
+/// The reset of a whole redraw. It sets the default pen and the ASCII
+/// character sets. The scroll region becomes the whole screen, and the
+/// screen becomes empty.
 const FULL_RESET: &[u8] = b"\x1b[0m\x1b(B\x1b)B\x0f\x1b[r\x1b[?6l\x1b[4l\x1b[H\x1b[2J";
 
 /// The input modes of the pane that the local terminal takes over, with
@@ -155,8 +156,10 @@ impl Replica {
     }
 }
 
-/// The part of a pane that a local terminal shows: the pane column and
-/// the pane row at its top left.
+/// The part of a pane that a local terminal shows.
+///
+/// The answer is the pane column and the pane row at the top left of
+/// that part.
 ///
 /// `pane` and `local` are sizes in columns and rows. A hidden cursor
 /// gives the top-left part.
@@ -379,8 +382,8 @@ fn push_sgr(out: &mut Vec<u8>, pen: &Pen) {
 /// Add the parameters of one color to an SGR sequence.
 ///
 /// `basic` and `bright` are the first codes of the eight colors of each
-/// group, or 0 where the group has no codes of its own. `extended` is the
-/// code of the palette and direct forms.
+/// group. The value 0 means that the group has no codes of its own.
+/// `extended` is the code of the palette and direct forms.
 fn push_color(text: &mut String, color: Color, basic: u8, bright: u8, extended: u8) {
     let part = match color {
         Color::Default => return,
@@ -565,12 +568,12 @@ mod tests {
 
     /// A frame clips the pane to the view of a local terminal.
     ///
-    /// A 100 by 30 pane with the cursor at column 90 and row 28 shows, on
-    /// a 60 by 20 terminal, the columns 60 to 99 and the rows 9 to 28.
-    /// Past the pane edge the row is blank. With a hidden cursor the
+    /// The pane is 100 by 30, and the cursor is at column 90 and row 28.
+    /// A 60 by 20 terminal shows the columns 60 to 119 and the rows 9 to
+    /// 28. Past the pane edge the row is blank. With a hidden cursor the
     /// terminal shows the top-left part. A 140 by 40 terminal shows the
-    /// pane at the top left, and the text of an earlier frame outside
-    /// the pane goes away.
+    /// pane at the top left. The text of an earlier frame outside the
+    /// pane goes away.
     ///
     /// Falsification: let the frame read the cells from column 0 always.
     /// The clipped rows then differ, and the first assertion goes RED.

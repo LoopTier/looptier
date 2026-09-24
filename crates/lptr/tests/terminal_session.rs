@@ -811,7 +811,7 @@ fn wait_view(client: &mut PtyClient, rows: &[(usize, String)], cursor: Option<(u
 /// attaches at 100 by 30. A is the most recent attach, and B sends no
 /// resize, so A keeps the size. The pane draws text at the corners and
 /// puts the cursor at column 90 and row 28, counted from 0. B at 60 by
-/// 20 shows the columns 60 to 119 and the rows 9 to 28: the cursor
+/// 20 shows the columns 60 to 119 and the rows 9 to 28. The cursor
 /// column is in the center, and the cursor is on the last row. Past the
 /// pane edge the row is blank. With a hidden cursor, B at 60 by 20 shows
 /// the top-left part. B at 140 by 40 shows the pane at the top left. The

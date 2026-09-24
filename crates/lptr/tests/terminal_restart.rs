@@ -234,8 +234,8 @@ impl Write for LogSink {
 /// line of the Target names the cause: the exit of the started process.
 /// No holder runs after the attempt.
 ///
-/// Every task of the Services runs on the thread of the test, so the log
-/// capture of that thread holds the lines of the Target.
+/// Every task of the Services runs on the thread of the test. The log
+/// capture of that thread thus holds the lines of the Target.
 ///
 /// Falsification: in `answer_without_holder` of `process/terminal.rs`,
 /// answer `holder_lost` for a failed start again. The stderr assertion
