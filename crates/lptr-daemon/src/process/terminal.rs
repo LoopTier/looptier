@@ -35,11 +35,18 @@ use tokio::sync::mpsc::error::TrySendError;
 use crate::process::registry::{ProcessKind, ProcessRegistry};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
 
-/// The bound of one write to the holder.
+/// The bound of the write of the request to the holder.
 ///
-/// The holder reads its connections at once. A write that passes this
-/// bound meets a stalled holder, and the relay then ends.
-const HOLDER_WRITE_BOUND: Duration = Duration::from_secs(10);
+/// The holder reads the request right after the `hello` exchange, under
+/// its own bound of that read. A write of the request that passes this
+/// bound thus meets a stalled holder, and the relay answers
+/// `holder_lost`.
+///
+/// This is the only write bound of the relay. The later writes carry the
+/// messages of the Controller. They wait without a time bound. The holder
+/// reads no message of a client while its keys wait for room in the pane.
+/// The `hello` exchange keeps its own bound in the socket module.
+const REQUEST_WRITE_BOUND: Duration = Duration::from_secs(10);
 
 /// The longest part of a command that a log line holds.
 ///
@@ -179,7 +186,16 @@ impl TerminalService {
     /// The end of the stream then closes the holder connection at once,
     /// and the holder lets the client go.
     ///
-    /// A holder that ends before the flow ends gives `holder_lost`.
+    /// A write to the holder waits without a time bound. A pane that
+    /// reads no keys holds the keys of a paste. The holder then reads
+    /// nothing more of this client. The credit of the stream carries that
+    /// back pressure to the Controller, and the attach stays.
+    ///
+    /// A holder that ends before the flow ends gives `holder_lost`. The
+    /// relay sees that end in two ways. The reader reads the end of the
+    /// holder connection, or a write to the holder fails. A write that
+    /// waits fails too when the holder connection ends. The relay thus
+    /// sees the end also while the stream holds no credit for the reader.
     async fn relay(
         &self,
         sender: StreamSender,
@@ -199,7 +215,7 @@ impl TerminalService {
         let mut flow = Flow::new(&request);
         let (holder_read, mut holder_write) = connection.into_stream().into_split();
         let sent = tokio::time::timeout(
-            HOLDER_WRITE_BOUND,
+            REQUEST_WRITE_BOUND,
             lptr_cap_terminal::holder::socket::write_msg(&mut holder_write, &request),
         )
         .await;
@@ -215,7 +231,9 @@ impl TerminalService {
         let reader = tokio::spawn(read_holder(holder_read, Arc::clone(&window), holder_tx));
         // The credit bounds the bodies that wait for the holder: each one
         // gives its credit back only after its write. A Controller that
-        // keeps its credit thus never fills this channel.
+        // keeps its credit thus never fills this channel. A write waits
+        // without a time bound, so this bound alone holds the bodies of a
+        // Controller over its credit.
         let (to_holder, bodies) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
         let mut writer = tokio::spawn(write_holder(holder_write, bodies, sender.clone()));
         loop {
@@ -239,7 +257,8 @@ impl TerminalService {
                         break;
                     }
                 }
-                // A write to the holder failed or passed its bound.
+                // A write to the holder failed: the holder connection
+                // ended.
                 _ = &mut writer => {
                     send_error(&sender, ERR_HOLDER_LOST).await;
                     sender.close().await;
@@ -326,11 +345,17 @@ async fn read_holder(
 
 /// Write the admitted bodies of the Controller to the holder, in order.
 ///
-/// Each write has the bound [`HOLDER_WRITE_BOUND`]. After a write the
-/// body left this Service. The Controller may then send that much again,
-/// so the task gives the credit back. The task ends at a failed write,
-/// and when the relay drops the channel. Its end drops the write half of
-/// the holder connection.
+/// A write has no time bound. The holder reads no message of a client
+/// while its keys wait for room in the pane. A write can thus wait as
+/// long as the shell reads no keys. The body keeps its credit in that
+/// time, so the Controller meets the back pressure.
+///
+/// After a write the body left this Service. The Controller may then
+/// send that much again, so the task gives the credit back. The task
+/// ends at a failed write, and when the relay drops the channel. A write
+/// that waits fails when the holder connection ends. The kernel then
+/// ends it with a broken pipe or a reset. Its end drops the write half
+/// of the holder connection.
 async fn write_holder(
     mut writer: tokio::net::unix::OwnedWriteHalf,
     mut bodies: mpsc::Receiver<Vec<u8>>,
@@ -338,9 +363,7 @@ async fn write_holder(
 ) {
     while let Some(body) = bodies.recv().await {
         let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-        let written =
-            tokio::time::timeout(HOLDER_WRITE_BOUND, write_body(&mut writer, &body)).await;
-        if !matches!(written, Ok(true)) {
+        if !write_body(&mut writer, &body).await {
             return;
         }
         let _ = sender.grant_credit(taken).await;
@@ -1212,7 +1235,7 @@ mod tests {
     ///
     /// Falsification: write each body to the holder inside the loop of
     /// the relay again. The relay then reads the end of the stream only
-    /// after the write bound, and the one-second assertion goes RED.
+    /// after the write ends, and the one-second assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn stream_end_closes_the_holder_connection() {
         let tmp = tempfile::tempdir().expect("the directory must open");
@@ -1327,6 +1350,420 @@ mod tests {
             .expect("the holder must stop")
             .expect("the holder task must end")
             .expect("the holder must end in order");
+    }
+
+    /// Run a real holder in this process and wait for its socket.
+    ///
+    /// The answer is the stop signal and the task of the holder.
+    async fn run_holder(
+        data_dir: &Path,
+    ) -> (
+        oneshot::Sender<()>,
+        tokio::task::JoinHandle<Result<(), HolderError>>,
+    ) {
+        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let holder_dir = data_dir.to_path_buf();
+        let holder = tokio::spawn(async move {
+            lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+                let _ = stop_rx.await;
+            })
+            .await
+        });
+        let socket = lptr_cap_terminal::holder::socket::socket_path(data_dir);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !socket.exists() {
+            assert!(Instant::now() < deadline, "the holder must bind its socket");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        (stop_tx, holder)
+    }
+
+    /// Start the session `load` of `/bin/sh` without an attach.
+    async fn new_load_session(data_dir: &Path, cwd: &Path) {
+        let mut setup = connect(data_dir).await.expect("the holder must answer");
+        setup
+            .send(&SessionMsg::SessionNew {
+                name: Some("load".to_string()),
+                cwd: Some(cwd.display().to_string()),
+                shell: Some("/bin/sh".to_string()),
+                cols: 80,
+                rows: 24,
+                attach: false,
+                controller: None,
+            })
+            .await
+            .expect("the request must go out");
+        assert!(matches!(
+            setup.recv().await,
+            Ok(SessionMsg::SessionStarted { .. })
+        ));
+    }
+
+    /// Stop a holder of [`run_holder`] and wait for its end.
+    async fn stop_holder(
+        stop_tx: oneshot::Sender<()>,
+        holder: tokio::task::JoinHandle<Result<(), HolderError>>,
+    ) {
+        let _ = stop_tx.send(());
+        tokio::time::timeout(Duration::from_secs(10), holder)
+            .await
+            .expect("the holder must stop")
+            .expect("the holder task must end")
+            .expect("the holder must end in order");
+    }
+
+    /// Send keys of [`MAX_DATA_BYTES`] bytes until a write to the holder
+    /// waits.
+    ///
+    /// Each body gives its credit back after its write to the holder. A
+    /// body whose credit does not come back within 500 ms waits in the
+    /// write. The answer is the keys that the Controller sent and the
+    /// time at which the waiting body went out. The keys follow the
+    /// letters `a` to `z` in turn, so a lost or moved byte shows.
+    async fn send_until_a_write_waits(controller: &FakeSession) -> (Vec<u8>, Instant) {
+        let mut sent = Vec::new();
+        for _ in 0..256 {
+            let data = paste_part(sent.len());
+            let before = controller.granted.load(Ordering::SeqCst);
+            let started = Instant::now();
+            controller
+                .events
+                .send(StreamEvent::Data(body(&SessionMsg::Input {
+                    pane: 1,
+                    data: data.clone(),
+                })))
+                .await
+                .expect("the keys must reach the relay");
+            sent.extend_from_slice(&data);
+            let deadline = started + Duration::from_millis(500);
+            while controller.granted.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            if controller.granted.load(Ordering::SeqCst) == before {
+                return (sent, started);
+            }
+        }
+        panic!("a write to the holder must wait");
+    }
+
+    /// The keys of one input message that follow `offset` bytes of a
+    /// paste.
+    fn paste_part(offset: usize) -> Vec<u8> {
+        (offset..offset + MAX_DATA_BYTES)
+            .map(|index| b'a' + u8::try_from(index % 26).unwrap_or(0))
+            .collect()
+    }
+
+    /// A paste waits for a pane that reads its keys late, with no time
+    /// bound.
+    ///
+    /// A real holder runs in this process. The shell puts the pty in raw
+    /// mode and reads no keys until a gate file exists. The Controller
+    /// attaches and sends keys until a write to the holder waits. It then
+    /// sends four more bodies inside its credit, so they wait in the relay.
+    /// The test opens the gate 11 seconds after the waiting write started.
+    /// That is longer than the earlier write bound of 10 seconds. No error
+    /// comes in that time, and the stream stays open. The shell then
+    /// copies each key into a file. The file holds every byte of the
+    /// paste, in order. The attach stays: a detach then gives `detached`,
+    /// and no protocol violation comes.
+    ///
+    /// The test takes about 12 seconds.
+    ///
+    /// Falsification: give each write to the holder a bound of 10 seconds
+    /// again. The relay then sends `holder_lost` before the gate opens, and
+    /// the assertion of no error goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn paste_waits_for_a_late_reader() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let gate = tmp.path().join("gate");
+        let copy = tmp.path().join("copy");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let (handle, mut controller) = stream(1);
+        service.serve(handle, DeviceId::from_spki(&[7u8; 91]), "late".to_string());
+        controller
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut controller, "snapshot").await;
+        let late = format!(
+            "stty raw -echo; printf 'late-%d' $((6*7)); \
+             while [ ! -e '{}' ]; do sleep 0.1; done; exec cat > '{}'\r",
+            gate.display(),
+            copy.display()
+        );
+        controller
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Input {
+                pane: 1,
+                data: late.into_bytes(),
+            })))
+            .await
+            .expect("the keys must reach the relay");
+        wait_for_output(&mut controller, "late-42").await;
+
+        let (mut paste, waiting) = send_until_a_write_waits(&controller).await;
+        for _ in 0..4 {
+            let data = paste_part(paste.len());
+            controller
+                .events
+                .send(StreamEvent::Data(body(&SessionMsg::Input {
+                    pane: 1,
+                    data: data.clone(),
+                })))
+                .await
+                .expect("the keys must reach the relay");
+            paste.extend_from_slice(&data);
+        }
+
+        // The pane reads nothing for longer than the earlier bound. Every
+        // body of the relay in that time is checked, and its credit goes
+        // back.
+        let open_at = waiting + Duration::from_secs(11);
+        while let Ok(item) = tokio::time::timeout_at(open_at, controller.data.recv()).await {
+            let body = item.expect("the stream must stay open while the paste waits");
+            let charge = data_charge(body.len());
+            let _ = controller.events.send(StreamEvent::Credit(charge)).await;
+            if let Ok(SessionMsg::Error { code, .. }) = session_msg::decode(&body) {
+                panic!("no error while the paste waits, got {code}");
+            }
+        }
+        std::fs::write(&gate, b"").expect("the gate must open");
+
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let copied = loop {
+            let copied = std::fs::read(&copy).unwrap_or_default();
+            if copied.len() >= paste.len() || Instant::now() >= deadline {
+                break copied;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        assert_eq!(copied.len(), paste.len(), "every byte reaches the pane");
+        let moved = copied
+            .iter()
+            .zip(&paste)
+            .position(|(got, sent)| got != sent);
+        assert_eq!(moved, None, "the bytes reach the pane in order");
+
+        controller
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Detach {})))
+            .await
+            .expect("the detach must reach the relay");
+        wait_for(&mut controller, "detached").await;
+        assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
+        stop_holder(stop_tx, holder).await;
+    }
+
+    /// A holder of the test that answers one attach and then reads
+    /// nothing.
+    ///
+    /// The task binds the holder socket of the data directory and takes
+    /// one connection. It runs the `hello` exchange, reads the request,
+    /// and answers `attached`. It then sends `outputs` output messages of
+    /// [`MAX_DATA_BYTES`] bytes and reads no byte. The receiver fires when
+    /// the relay closes the connection. An abort of the task closes the
+    /// connection, as the death of the holder process does.
+    fn silent_holder(
+        data_dir: &Path,
+        outputs: usize,
+    ) -> (tokio::task::JoinHandle<()>, oneshot::Receiver<()>) {
+        use lptr_cap_terminal::holder::socket;
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        let (closed_tx, closed_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let (mut connection, _) = listener.accept().await.expect("the relay must connect");
+            socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                .await
+                .expect("the hello must pass");
+            socket::read_msg(&mut connection)
+                .await
+                .expect("the request must come");
+            let attached = SessionMsg::Attached {
+                session: "abcd1234".to_string(),
+                name: "load".to_string(),
+                pane: 1,
+                client: 1,
+            };
+            socket::write_msg(&mut connection, &attached)
+                .await
+                .expect("the answer must go out");
+            let output = SessionMsg::Output {
+                pane: 1,
+                data: vec![b'o'; MAX_DATA_BYTES],
+            };
+            for _ in 0..outputs {
+                socket::write_msg(&mut connection, &output)
+                    .await
+                    .expect("the output must go out");
+            }
+            socket::peer_closed(&connection).await;
+            let _ = closed_tx.send(());
+        });
+        (task, closed_rx)
+    }
+
+    /// The end of the holder connection gives `holder_lost` while a write
+    /// waits and the reader has no credit.
+    ///
+    /// A holder of the test answers the attach and sends 40 output
+    /// messages of 32 768 bytes. The Controller reads them and gives no
+    /// credit back. The reader of the relay thus stops within its window
+    /// of 1 MiB. The holder reads no keys. The Controller sends keys until a
+    /// write to the holder waits. The holder then ends its connection, as
+    /// a holder process that dies does. Only the write can see that end.
+    /// Within one second the Controller gets `holder_lost`, and the stream
+    /// ends.
+    ///
+    /// Falsification: let `write_holder` wait forever after a failed write
+    /// in place of its end. The relay then never sees the end, and the
+    /// one-second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn holder_end_during_a_waiting_write() {
+        const OUTPUTS: usize = 40;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (fake, _closed) = silent_holder(&data_dir, OUTPUTS);
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let (handle, mut controller) = stream(1);
+        service.serve(handle, DeviceId::from_spki(&[7u8; 91]), "held".to_string());
+        controller
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+
+        // The Controller reads each body and gives no credit back.
+        let mut outputs = 0usize;
+        let mut attached = false;
+        while let Ok(item) =
+            tokio::time::timeout(Duration::from_millis(500), controller.data.recv()).await
+        {
+            let body = item.expect("the stream must stay open");
+            match session_msg::decode(&body).expect("each body must decode") {
+                SessionMsg::Attached { .. } => attached = true,
+                SessionMsg::Output { .. } => outputs += 1,
+                other => panic!("an unexpected message: {other:?}"),
+            }
+        }
+        assert!(attached, "the attach must pass");
+        assert!(
+            outputs > 20 && outputs < OUTPUTS,
+            "the reader stops within its window: {outputs} outputs"
+        );
+
+        send_until_a_write_waits(&controller).await;
+        fake.abort();
+        let ended = Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(1), controller.data.recv())
+            .await
+            .expect("an answer must come within one second")
+            .expect("the error must come before the end of the stream");
+        assert!(
+            matches!(
+                session_msg::decode(&error),
+                Ok(SessionMsg::Error { ref code, .. }) if code == ERR_HOLDER_LOST
+            ),
+            "the Controller gets holder_lost"
+        );
+        let left = Duration::from_secs(1).saturating_sub(ended.elapsed());
+        let end = tokio::time::timeout(left, controller.data.recv())
+            .await
+            .expect("the stream must end within one second");
+        assert!(end.is_none(), "no message after holder_lost: {end:?}");
+        assert_eq!(controller.violations.load(Ordering::SeqCst), 0);
+    }
+
+    /// A Controller over its credit breaks the protocol, also while a
+    /// write to the holder waits.
+    ///
+    /// A holder of the test answers the attach and then reads nothing.
+    /// The Controller sends keys until a write to the holder waits. The
+    /// writer then holds that body, and each later body waits in the
+    /// channel of the writer. The Controller then sends small bodies that
+    /// its credit does not cover. The channel takes the bodies of one
+    /// window: one less than [`STREAM_INBOUND_DEPTH`] gives no violation.
+    /// Two more give one violation. The relay then ends, and the holder of
+    /// the test reads the end of its connection within one second.
+    ///
+    /// Falsification: let the relay drop a body that finds the channel
+    /// full, with no violation. The violation assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn controller_over_its_credit_is_refused() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (_fake, closed) = silent_holder(&data_dir, 0);
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let (handle, mut controller) = stream(1);
+        service.serve(handle, DeviceId::from_spki(&[7u8; 91]), "flood".to_string());
+        controller
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut controller, "attached").await;
+        send_until_a_write_waits(&controller).await;
+
+        let key = body(&SessionMsg::Input {
+            pane: 1,
+            data: b"k".to_vec(),
+        });
+        let send_keys = |count: usize| {
+            let events = controller.events.clone();
+            let key = key.clone();
+            async move {
+                for _ in 0..count {
+                    // A relay that ended takes no more events.
+                    if events.send(StreamEvent::Data(key.clone())).await.is_err() {
+                        return;
+                    }
+                }
+                // The relay took every event when the channel is empty.
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !events.is_closed()
+                    && events.capacity() < events.max_capacity()
+                    && Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+        };
+        send_keys(STREAM_INBOUND_DEPTH - 1).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            controller.violations.load(Ordering::SeqCst),
+            0,
+            "the channel takes the bodies of one window"
+        );
+        send_keys(2).await;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while controller.violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            controller.violations.load(Ordering::SeqCst),
+            1,
+            "a body past the window breaks the protocol"
+        );
+        tokio::time::timeout(Duration::from_secs(1), closed)
+            .await
+            .expect("the relay must close the holder connection")
+            .expect("the holder of the test must see the close");
     }
 
     /// The number of attached clients of one session, from a list of the

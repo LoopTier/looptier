@@ -738,11 +738,17 @@ async fn attach_client(
 
 /// Put the keys of one message in the key channel of a pane.
 ///
-/// A full channel holds the client until the shell reads. The wait also
-/// watches the connection of the client. When the client closes it, the
-/// wait ends, and the keys of this message go nowhere. The pane never
-/// took them. Keys that the channel took stay in it for the shell. A pane
-/// that ended takes no keys, and its writer then ends the attach.
+/// A full channel holds the client until the shell reads. The holder
+/// reads no message of this client in that time, and the wait has no
+/// time bound. The Service writes to the holder without a time bound
+/// too. The credit of the stream thus carries this back pressure to the
+/// Controller.
+///
+/// The wait also watches the connection of the client. When the client
+/// closes it, the wait ends, and the keys of this message go nowhere.
+/// The pane never took them. Keys that the channel took stay in it for
+/// the shell. A pane that ended takes no keys, and its writer then ends
+/// the attach.
 ///
 /// The answer is false when the client closed its connection.
 async fn offer_keys(
