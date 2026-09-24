@@ -679,7 +679,7 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 /// A name that no session holds gives `session_not_found`.
 ///
 /// Without a holder, `show`, `stop`, and `attach` of an unknown name each
-/// print the not-found line and exit with code 1. None of them starts a
+/// print the not-found line. Each exits with code 1. None of them starts a
 /// holder. With a running session `real`, each of the three gives the same
 /// answer, and `real` runs on with its shell.
 ///
