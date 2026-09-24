@@ -60,7 +60,7 @@ impl Rng {
 /// Makes a random chunk. The alphabet leans on escape-sequence bytes, so
 /// the parser reaches its rare states.
 fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
-    const PIECES: [&[u8]; 48] = [
+    const PIECES: [&[u8]; 53] = [
         b"\x1b[",
         b"\x1b]",
         b"\x1bP",
@@ -109,6 +109,11 @@ fn chunk(rng: &mut Rng, len: usize) -> Vec<u8> {
         b"\x1b[20h",
         b"\x1b[20l",
         b"\x07",
+        b"\x1b[2 q",
+        b"\x1b[5 q",
+        b"\x1b[0 q",
+        b"\x1b[?12h",
+        b"\x1b[?12l",
     ];
     let mut out = Vec::with_capacity(len);
     while out.len() < len {
