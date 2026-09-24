@@ -55,7 +55,9 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 /// holds the entry of `build` alone.
 ///
 /// Falsification: let `SessionTable::pick_name` accept a name in use. The
-/// second start then passes, and its exit code assertion goes RED.
+/// second start then passes, and its exit code assertion goes RED. Let
+/// `ProcessRegistry::rows` leave the mirror of the holder out: the process
+/// list then misses `build`, and the registry assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn new_options() {
     let fixture = Fixture::start(1).await;
@@ -1066,6 +1068,9 @@ async fn reattach_shows_time_away() {
 /// Falsification: let the pane task close the queues of the clients
 /// without `session_exit`. The relay then reports `holder_lost` at the
 /// end of the holder connection, and the exit code assertion goes RED.
+/// Let `ProcessRegistry::rows` leave the mirror out: the entry before the
+/// exit is missing. Let the feed of the mirror pass over
+/// `session_removed`: the entry stays after the exit. Each goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_exit_ends_session() {
     let fixture = Fixture::start(1).await;
