@@ -554,7 +554,8 @@ pub enum SessionMsg {
         rows: u16,
         /// The cursor.
         cursor: Cursor,
-        /// The mode bits of the pane grid.
+        /// The mode bits of the pane grid. The constants of
+        /// [`lptr_grid::mode`] name them.
         modes: u32,
         /// The bytes that rebuild the grid, or the first part of them.
         #[serde(with = "strict_bytes")]
@@ -1010,7 +1011,8 @@ pub struct SnapshotHead {
     pub rows: u16,
     /// The cursor.
     pub cursor: Cursor,
-    /// The mode bits of the pane grid.
+    /// The mode bits of the pane grid. The constants of
+    /// [`lptr_grid::mode`] name them.
     pub modes: u32,
 }
 

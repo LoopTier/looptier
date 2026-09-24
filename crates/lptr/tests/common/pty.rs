@@ -15,8 +15,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use lptr_grid::PaneGrid;
 use lptr_grid::testing::State;
+use lptr_grid::{Cursor, PaneGrid, mode};
 
 /// The bound of one wait of the harness.
 #[allow(dead_code)]
@@ -37,6 +37,8 @@ pub struct PtyClient {
     screen: PaneGrid,
     /// Every byte of the output.
     raw: Vec<u8>,
+    /// The bells of the output.
+    bells: u32,
 }
 
 /// The settings of a terminal that a test compares.
@@ -148,6 +150,7 @@ impl PtyClient {
             bytes,
             screen: PaneGrid::new(cols, rows, 1000),
             raw: Vec::new(),
+            bells: 0,
         }
     }
 
@@ -190,9 +193,33 @@ impl PtyClient {
     /// Feed every byte that came so far into the screen.
     pub fn pump(&mut self) {
         while let Ok(chunk) = self.bytes.try_recv() {
-            let _ = self.screen.feed(&chunk);
-            self.raw.extend_from_slice(&chunk);
+            self.take(&chunk);
         }
+    }
+
+    /// Feed one chunk of the output into the screen.
+    fn take(&mut self, chunk: &[u8]) {
+        let replies = self.screen.feed(chunk);
+        self.bells = self.bells.saturating_add(replies.bells());
+        self.raw.extend_from_slice(chunk);
+    }
+
+    /// The cursor of the screen now.
+    pub fn screen_cursor(&mut self) -> Cursor {
+        self.pump();
+        self.screen.cursor()
+    }
+
+    /// Report whether the screen shows its cursor now.
+    pub fn cursor_visible(&mut self) -> bool {
+        self.pump();
+        self.screen.modes() & mode::CURSOR_VISIBLE != 0
+    }
+
+    /// The number of bells that the output held so far.
+    pub fn bells(&mut self) -> u32 {
+        self.pump();
+        self.bells
     }
 
     /// The state of the screen now.
@@ -235,8 +262,7 @@ impl PtyClient {
                 return false;
             }
             if let Ok(chunk) = self.bytes.recv_timeout(left.min(Duration::from_millis(20))) {
-                let _ = self.screen.feed(&chunk);
-                self.raw.extend_from_slice(&chunk);
+                self.take(&chunk);
             }
         }
     }

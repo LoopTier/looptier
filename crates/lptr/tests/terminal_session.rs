@@ -344,6 +344,9 @@ fn curses_program() {
     let _ = std::io::Write::write_all(&mut out, b"\x1b[6n");
     let _ = std::io::Write::flush(&mut out);
     let position = read_answer(b'R');
+    let _ = std::io::Write::write_all(&mut out, b"\x1b[>c");
+    let _ = std::io::Write::flush(&mut out);
+    let secondary = read_answer(b'c');
     // Every later answer arrives within half a second.
     let mut late = raw;
     late.c_cc[libc::VMIN] = 0;
@@ -357,7 +360,7 @@ fn curses_program() {
     unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) };
     std::fs::write(
         &log,
-        format!("DA1 {primary:?}\nCPR {position:?}\nLATE {extra:?}\n"),
+        format!("DA1 {primary:?}\nCPR {position:?}\nDA2 {secondary:?}\nLATE {extra:?}\n"),
     )
     .expect("the log must be written");
     let mut keys = String::new();
@@ -391,11 +394,12 @@ fn wait_frame(client: &mut PtyClient, frame: usize, keys: &str) -> bool {
 /// A full-screen program draws, answers keys, and comes back whole.
 ///
 /// The test program runs in a pane: the alternate screen, cursor moves,
-/// colors, and a DA1 and a CPR query. The screen of the client matches
-/// each frame of the program after each key, with the colors. The
-/// program gets exactly one DA1 answer and one CPR answer, both from the
-/// holder. After a detach and a new attach the screen of the program is
-/// the same, cell for cell.
+/// colors, and a DA1, a CPR, and a DA2 query. The screen of the client
+/// matches each frame of the program after each key, with the colors.
+/// The program gets exactly one DA1 answer and one CPR answer, both from
+/// the holder. The DA2 answer is `ESC [ > 76 ; 0 ; 0 c`. After a detach
+/// and a new attach the screen of the program is the same, cell for
+/// cell.
 ///
 /// Falsification: in `PaneTask::output`, drop the answers of the grid
 /// (the extend of `input`). The program then waits for its first answer,
@@ -435,9 +439,10 @@ async fn full_screen_program_draws() {
     assert_eq!(
         answers,
         format!(
-            "DA1 {:?}\nCPR {:?}\nLATE {:?}\n",
+            "DA1 {:?}\nCPR {:?}\nDA2 {:?}\nLATE {:?}\n",
             b"\x1b[?1;2c".to_vec(),
             b"\x1b[1;1R".to_vec(),
+            b"\x1b[>76;0;0c".to_vec(),
             Vec::<u8>::new()
         ),
         "exactly one answer of each query, from the holder"
@@ -779,6 +784,152 @@ async fn echo_latency() {
         "the 95th percentile is {p95:?}"
     );
     shell.type_bytes(b"\x15");
+    shell.type_bytes(DETACH);
+    assert_eq!(shell.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
+}
+
+/// Wait until the rows of a screen equal a list of texts.
+///
+/// Each row that the list does not name is empty. The cursor must stand
+/// at `cursor` (column, row) and have the given visibility.
+fn wait_view(client: &mut PtyClient, rows: &[(usize, String)], cursor: Option<(u16, u16)>) -> bool {
+    let shown = client.wait_screen(PTY_BOUND, |state| {
+        (0..state.rows).all(|row| {
+            let expected = rows
+                .iter()
+                .find(|(at, _)| *at == row)
+                .map_or("", |(_, text)| text.as_str());
+            state.text(row) == expected
+        }) && cursor.is_none_or(|(col, row)| state.cursor == (usize::from(col), usize::from(row)))
+    });
+    shown && client.cursor_visible() == cursor.is_some()
+}
+
+/// A client of another size shows the part of the pane that it can.
+///
+/// Client B attaches at 60 by 20 and again at 140 by 40. Client A then
+/// attaches at 100 by 30. A is the most recent attach, and B sends no
+/// resize, so A keeps the size. The pane draws text at the corners and
+/// puts the cursor at column 90 and row 28, counted from 0. B at 60 by
+/// 20 shows the columns 60 to 119 and the rows 9 to 28: the cursor
+/// column is in the center, and the cursor is on the last row. Past the
+/// pane edge the row is blank. With a hidden cursor, B at 60 by 20 shows
+/// the top-left part. B at 140 by 40 shows the pane at the top left. The
+/// cells outside the pane are blank, also where an earlier frame drew
+/// text.
+///
+/// Falsification: in `view_offset` of `attach/render.rs`, return the
+/// top-left part for a visible cursor too. The view of B at 60 by 20 then
+/// stays at the top left, and its wait goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn other_size_view() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal", "new", &prefix, "-d", "--name", "view", "--shell", "/bin/sh",
+            ],
+        )
+        .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let dir = fixture.controllers[0].dir();
+    let args = ["terminal", "attach", prefix.as_str(), "view"];
+    let mut small = PtyClient::spawn(dir, &args, &[], 60, 20);
+    wait_ready(&mut small, "small");
+    let mut large = PtyClient::spawn(dir, &args, &[], 140, 40);
+    wait_ready(&mut large, "large");
+    // While the pane is 140 by 40, text lands outside the later pane.
+    large.type_bytes(b"printf '\\033[35;120H%s\\033[1;1H' ST$((6*7))ALE\r");
+    assert!(
+        large.wait_screen(PTY_BOUND, |state| state.text(34).contains("ST42ALE")),
+        "the text outside the later pane: {}",
+        large.screen_text()
+    );
+    let mut owner = PtyClient::spawn(dir, &args, &[], 100, 30);
+    wait_ready(&mut owner, "owner");
+
+    owner.type_bytes(
+        b"stty -echo; printf '\\033[2J\\033[1;1HTL\\033[30;100HZ\\033[29;87H%s\\033[29;100HE\\033[29;91H' M$((6*7))K; read x; printf '\\033[?25l'; read x; printf '\\033[?25h'; stty echo\r",
+    );
+    let marked = |left: usize| format!("{}M42K{}E", " ".repeat(left), " ".repeat(9));
+    assert!(
+        wait_view(
+            &mut owner,
+            &[
+                (0, "TL".to_string()),
+                (28, marked(86)),
+                (29, format!("{}Z", " ".repeat(99)))
+            ],
+            Some((90, 28)),
+        ),
+        "the owner shows the whole pane: {}",
+        owner.screen_text()
+    );
+    assert!(
+        wait_view(&mut small, &[(19, marked(26))], Some((30, 19))),
+        "the small client shows the part around the cursor: {}",
+        small.screen_text()
+    );
+    let large_rows = [
+        (0, "TL".to_string()),
+        (28, marked(86)),
+        (29, format!("{}Z", " ".repeat(99))),
+    ];
+    assert!(
+        wait_view(&mut large, &large_rows, Some((90, 28))),
+        "the large client shows the pane at the top left: {}",
+        large.screen_text()
+    );
+
+    // The cursor goes out of sight.
+    owner.type_bytes(b"\r");
+    assert!(
+        wait_view(&mut small, &[(0, "TL".to_string())], None),
+        "the small client shows the top-left part: {}",
+        small.screen_text()
+    );
+    assert!(
+        wait_view(&mut large, &large_rows, None),
+        "the large client keeps the pane at the top left: {}",
+        large.screen_text()
+    );
+
+    owner.type_bytes(b"\r");
+    for client in [&mut small, &mut large, &mut owner] {
+        client.type_bytes(DETACH);
+        assert_eq!(client.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
+    }
+}
+
+/// Each bell of the pane rings the local terminal once.
+///
+/// The shell prints three bells and a title that ends with a BEL. The
+/// terminal of the client gets three bells: the end of a title is no
+/// bell.
+///
+/// Falsification: in `ring` of `attach/mod.rs`, write one bell for any
+/// number. The terminal then gets one bell, and the count assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bells_ring_the_terminal() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let mut shell = new_shell(&fixture, "bells", &[]);
+    assert_eq!(shell.bells(), 0, "no bell before the test");
+    shell.type_bytes(b"printf '\\007\\007\\033]2;title\\007\\007'; echo rung-$((6*7))\r");
+    assert!(
+        shell.wait_text("rung-42", PTY_BOUND),
+        "the shell must answer: {}",
+        shell.screen_text()
+    );
+    assert_eq!(shell.bells(), 3, "one bell for each bell of the pane");
     shell.type_bytes(DETACH);
     assert_eq!(shell.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
 }

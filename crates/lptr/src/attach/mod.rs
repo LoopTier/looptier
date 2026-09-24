@@ -3,7 +3,8 @@
 //! The client puts the local terminal in raw mode, keeps a replica of the
 //! pane grid, and draws each change from that replica. The keys of the
 //! local terminal go to the pane, except the detach key sequence. A
-//! change of the local terminal size goes to the pane as a resize.
+//! change of the local terminal size goes to the pane as a resize. Each
+//! bell of the pane output rings the local terminal once.
 //!
 //! The client ends on a detach, at the end of the terminal session, and
 //! on an error. It restores the local terminal on every path. A detach
@@ -198,7 +199,7 @@ pub async fn run(
         Matcher::new(keys),
         &pending_hint,
         pane,
-        rows,
+        (cols, rows),
     )
     .await;
     drop(raw_mode);
@@ -299,7 +300,7 @@ async fn attach_loop(
     mut matcher: Matcher,
     pending_hint: &str,
     pane: u32,
-    rows: u16,
+    size: (u16, u16),
 ) -> Outcome {
     let mut keys = read_keys();
     let (Ok(mut resized), Ok(mut terminate), Ok(mut hangup)) = (
@@ -311,7 +312,7 @@ async fn attach_loop(
             "the signal handlers did not start".to_string(),
         ));
     };
-    let mut rows = rows;
+    let mut size = size;
     let mut exit: (Option<i32>, Option<i32>) = (None, None);
     let mut detach_at: Option<Instant> = None;
     let mut last_frame = Instant::now();
@@ -352,7 +353,10 @@ async fn attach_loop(
                         return Outcome::Stopped;
                     }
                     Ok(SessionMsg::Detached { .. }) => return Outcome::Detached,
-                    Ok(other) => replica.take(&other),
+                    Ok(other) => {
+                        replica.take(&other);
+                        ring(replica.take_bells());
+                    }
                     Err(error) => return Outcome::Failed(ClientError::Protocol(error.to_string())),
                 }
             }
@@ -378,8 +382,8 @@ async fn attach_loop(
                 }
             }
             _ = resized.recv() => {
-                if let Some((cols, new_rows)) = raw::terminal_size(1) {
-                    rows = new_rows;
+                if let Some((cols, rows)) = raw::terminal_size(1) {
+                    size = (cols, rows);
                     send(writer, &SessionMsg::Resize { cols, rows }).await;
                     redraw = true;
                 }
@@ -393,12 +397,20 @@ async fn attach_loop(
         let quiet = server.is_empty();
         if (replica.dirty() || redraw) && (quiet || last_frame.elapsed() >= FRAME_INTERVAL) {
             let hint = matcher.pending().then_some(pending_hint);
-            if let Some(frame) = replica.frame(hint, rows) {
+            if let Some(frame) = replica.frame(hint, size) {
                 let _ = raw::write_all(&frame);
                 last_frame = Instant::now();
                 redraw = false;
             }
         }
+    }
+}
+
+/// Ring the local terminal once for each bell.
+fn ring(bells: u32) {
+    if bells > 0 {
+        let bells = usize::try_from(bells).unwrap_or(usize::MAX);
+        let _ = raw::write_all(&vec![0x07; bells]);
     }
 }
 
