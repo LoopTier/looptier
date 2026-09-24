@@ -4,13 +4,13 @@
 //! reads the output of the shell, writes keys to the shell, sets the
 //! size, and closes the pty.
 //!
-//! One task owns each pane: [`run`]. The task feeds the output of the
+//! One task owns each pane: `run`. The task feeds the output of the
 //! shell into the pane grid and writes the answers of the grid back to
 //! the pty, so the holder answers the queries of a program. It sends the
 //! output to every attached client as `output` events, cut on UTF-8
 //! edges. It sends a snapshot at an attach, after a `continue`, and after
 //! each size change. The rest of the holder reaches the task through
-//! [`PaneCmd`] messages, so the master end has one owner.
+//! `PaneCmd` messages, so the master end has one owner.
 //!
 //! The task never waits for a client. Each client has its own queue and
 //! its own writer. A client whose oldest unsent event is older than

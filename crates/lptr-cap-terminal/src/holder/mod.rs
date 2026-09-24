@@ -16,8 +16,8 @@
 //! - `session_list` answers the list of the terminal sessions.
 //!
 //! A request that this holder does not serve closes the connection. The
-//! attach flow carries keys, sizes, and the end of the session. The pane
-//! grid adds the screen output and the snapshot in a later step. The
+//! attach flow carries keys, sizes, the screen output, the snapshots, and
+//! the end of the session. The pane task in [`pane`] owns the screen. The
 //! holder stays resident with zero terminal sessions. It ends on SIGTERM
 //! or SIGINT: it closes every pty first. No state of the holder is
 //! written to a file.
@@ -809,9 +809,16 @@ mod tests {
         }
 
         /// Read messages until one of a kind, and return it.
+        ///
+        /// The whole search has one bound. A flood of other messages thus
+        /// fails the test and never stops it.
         async fn until(&mut self, kind: &str) -> SessionMsg {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
             loop {
-                let message = self.next().await;
+                let message = tokio::time::timeout_at(deadline, socket::read_msg(&mut self.stream))
+                    .await
+                    .unwrap_or_else(|_| panic!("a {kind} message must come"))
+                    .expect("the connection must stay open");
                 if message.kind() == kind {
                     return message;
                 }
@@ -842,8 +849,8 @@ mod tests {
     /// the size again. A resize of A reaches the pty.
     ///
     /// Falsification: let `apply_size` pick the oldest client. The attach
-    /// of B then changes nothing, and the first `resized` assertion goes
-    /// RED.
+    /// of B then changes nothing. The snapshot of B shows 80 by 24, and
+    /// its assertion goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn latest_interactive_client_sets_the_size() {
         let holder = Holder::for_tests();
@@ -962,7 +969,8 @@ mod tests {
     /// gets a snapshot.
     ///
     /// Falsification: drop the check of `check_backlogs`. The stalled
-    /// client then never gets `pause`, and the wait for it goes RED.
+    /// client then never gets `pause`, and the bounded wait for it goes
+    /// RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stalled_client_is_paused() {
         let holder = Holder::for_tests();
@@ -992,8 +1000,17 @@ mod tests {
             SessionMsg::Pause { pane } => assert_eq!(pane, 1),
             other => panic!("expected the pause, got {other:?}"),
         }
+        let quiet = tokio::time::timeout(
+            Duration::from_millis(500),
+            socket::read_msg(&mut stalled.stream),
+        )
+        .await;
+        assert!(quiet.is_err(), "a paused client gets nothing: {quiet:?}");
         stalled.send(&SessionMsg::Continue {}).await;
-        stalled.until("snapshot").await;
+        assert!(
+            matches!(stalled.next().await, SessionMsg::Snapshot { .. }),
+            "the snapshot comes first after continue"
+        );
         reading
             .send(&SessionMsg::Input {
                 pane: 1,

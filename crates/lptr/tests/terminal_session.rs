@@ -674,8 +674,8 @@ async fn detach_key_returns() {
 /// Five seconds later a new attach shows the echo without a new command.
 ///
 /// Falsification: let the holder send no snapshot at an attach (drop the
-/// `send_snapshot` call of the attach command). The new screen then stays
-/// empty, and the assertion goes RED.
+/// `send_snapshot` call of the attach command). The client then has no
+/// replica and draws nothing. The first wait for the shell goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn reattach_shows_time_away() {
     let fixture = Fixture::start(1).await;
@@ -705,8 +705,8 @@ async fn reattach_shows_time_away() {
 /// session, and the process list shows no process.
 ///
 /// Falsification: let the pane task close the queues of the clients
-/// without `session_exit`. The clients then report a lost Session, and
-/// the exit code assertion goes RED.
+/// without `session_exit`. The relay then reports `holder_lost` at the
+/// end of the holder connection, and the exit code assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shell_exit_ends_session() {
     let fixture = Fixture::start(1).await;
