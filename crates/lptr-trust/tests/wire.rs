@@ -14,7 +14,7 @@ use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
-use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS};
+use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS, RequestState};
 use lptr_trust::wire::{
     self, FlowEnd, LINK_NONCE_LEN, LinkMsg, LinkNonce, READ_TIMEOUT_SECS, ResponderDecision,
 };
@@ -1082,6 +1082,175 @@ async fn flow_end_names_the_way() {
     assert!(
         failures.is_empty(),
         "every flow must name its true end:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The archived state of a pending end
+// ---------------------------------------------------------------------------
+
+/// The archived state of one request, and the state of the most recent
+/// request.
+///
+/// `control status` reads the second value when it gets no request ID.
+type Archived = (Option<RequestState>, Option<RequestState>);
+
+/// Read the archived state of one request of a manager.
+fn archived(stores: &Stores, created: &Arc<Mutex<Option<String>>>) -> Archived {
+    let manager = stores.manager.lock().expect("the manager lock must hold");
+    let own = held_id(created).and_then(|id| manager.find(&id).map(|request| request.state));
+    let recent = manager.current_or_recent().map(|request| request.state);
+    (own, recent)
+}
+
+/// Run a responder whose owner denies, or never answers.
+///
+/// The dialer asks for control and then sends nothing. Without an
+/// answer of the owner the pending window ends the request.
+async fn responder_pending_end(owner_denies: bool) -> Archived {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let target = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::dial(peer_io, &target, LinkKind::Control).await?;
+        script.expect(is_info).await?;
+        Some(script)
+    });
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let decision = async move {
+        if owner_denies {
+            ResponderDecision::Deny
+        } else {
+            std::future::pending().await
+        }
+    };
+    let _ = wire::run_responder(
+        &mut io,
+        outcome_with(&peer, Some(MATERIAL)),
+        "Local",
+        &stores.manager,
+        decision,
+        |_id, _cards, _true_index| std::future::pending::<Option<usize>>(),
+        move |id: &str| {
+            if let Ok(mut held) = holder.lock() {
+                *held = Some(id.to_string());
+            }
+        },
+    )
+    .await;
+    script.abort();
+    let _ = script.await;
+    archived(&stores, &created)
+}
+
+/// Run an initiator whose target answers the request with a deny.
+///
+/// `reason` is the reason of the deny. The timeout reason names the
+/// end of the pending window at the target.
+async fn initiator_pending_end(kind: LinkKind, reason: Option<&'static str>) -> Archived {
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let dialer = local.id.clone();
+    let script = tokio::spawn(async move {
+        let mut script = Script::answer(peer_io, &dialer, kind).await?;
+        script
+            .send(&LinkMsg::LinkDeny {
+                reason: reason.map(str::to_string),
+            })
+            .await?;
+        Some(script)
+    });
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let _ = wire::run_initiator(
+        &mut io,
+        outcome_with(&peer, Some(MATERIAL)),
+        &peer.id,
+        "Local",
+        kind,
+        &stores.manager,
+        cancel_rx,
+        move |id: &str| {
+            if let Ok(mut held) = holder.lock() {
+                *held = Some(id.to_string());
+            }
+        },
+        |_, _| {},
+    )
+    .await;
+    script.abort();
+    let _ = script.await;
+    archived(&stores, &created)
+}
+
+/// A pending expiry is archived as an expiry, and a deny as a deny.
+///
+/// The responder waits for its owner. The owner never answers, so the
+/// pending window ends the request. The manager then archives the
+/// expired state, and the most recent request reads the same state.
+/// `control status` reads that state. An owner that denies gives the
+/// denied state.
+///
+/// The initiator reads the deny of the target. The timeout reason names
+/// the end of the pending window at the target. The initiator therefore
+/// archives the expired state too. That holds for both kinds. A deny with
+/// no reason gives the denied state.
+///
+/// Falsification: deny the request at the end of the pending window in
+/// `respond` of `lptr-trust/src/wire.rs`. The first row then reads the
+/// denied state, and the case goes RED. Deny the request on the timeout
+/// reason in `run_initiator_flow`. The two rows of the initiator expiry
+/// then go RED.
+#[tokio::test(start_paused = true)]
+async fn a_pending_expiry_is_archived_as_expired() {
+    let expired = Some(RequestState::Expired);
+    let denied = Some(RequestState::Denied);
+    let rows = [
+        (
+            "the responder at the end of its pending window",
+            responder_pending_end(false).await,
+            expired,
+        ),
+        (
+            "the responder whose owner denies",
+            responder_pending_end(true).await,
+            denied,
+        ),
+        (
+            "the control initiator at the expiry of the target",
+            initiator_pending_end(LinkKind::Control, Some(wire::REASON_TIMEOUT)).await,
+            expired,
+        ),
+        (
+            "the grant initiator at the expiry of the target",
+            initiator_pending_end(LinkKind::Grant, Some(wire::REASON_TIMEOUT)).await,
+            expired,
+        ),
+        (
+            "the control initiator at the deny of the target",
+            initiator_pending_end(LinkKind::Control, None).await,
+            denied,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (name, (own, recent), wanted) in rows {
+        if own != wanted || recent != wanted {
+            failures.push(format!(
+                "{name}: the request reads {own:?} and the most recent request {recent:?}, \
+                 not {wanted:?}"
+            ));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "every pending end must reach the archive as its true state:\n{}",
         failures.join("\n")
     );
 }

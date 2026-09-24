@@ -1232,30 +1232,23 @@ where
     };
 
     if resolved != PendingEnd::Answered(ResponderDecision::Allow) {
-        // The IPC handler may have already transitioned the state.
-        // A failed deny leaves the request to the guard. The lock guard
-        // is scoped to this block and dropped before the next await
-        // point.
-        {
-            let denied = manager.lock().map(|mut m| m.deny(&request_id).is_ok());
-            match denied {
-                Ok(true) => guard.disarm(),
-                Ok(false) => {}
-                Err(_) => {
-                    return Err(TrustError::Io {
-                        context: "lock link manager".to_string(),
-                        source: std::io::Error::other("poisoned"),
-                    }
-                    .into());
-                }
-            }
-        }
+        // The end of the pending window archives the request as expired.
+        // A deny of the owner archives it as denied. The IPC handler may
+        // have already transitioned the state. A failed transition then
+        // leaves the request to the guard.
+        //
         // A deny by the person carries no reason. The end of the
         // pending window carries the timeout reason, so the dialer
         // reports an expiry and not a deny.
         let (reason, end) = match resolved {
-            PendingEnd::Expired => (Some(REASON_TIMEOUT.to_string()), FlowEnd::Expired),
-            PendingEnd::Answered(_) => (None, FlowEnd::Denied),
+            PendingEnd::Expired => {
+                guard.settle(|m, id| m.expire(id));
+                (Some(REASON_TIMEOUT.to_string()), FlowEnd::Expired)
+            }
+            PendingEnd::Answered(_) => {
+                guard.settle(|m, id| m.deny(id));
+                (None, FlowEnd::Denied)
+            }
         };
         send_link_msg(
             stream,
@@ -2749,10 +2742,17 @@ where
             // A deny is not a verification failure. Set the state to
             // Denied without bumping the cooldown counter. The reason
             // reaches the caller, so it can name the existing link.
-            guard.settle(|m, id| m.deny_outbound(id));
-            // The pending window of the peer ran out. No person denied
-            // the offer, so the grant flow reports the expiry.
+            //
+            // A deny with the timeout reason names the end of the
+            // pending window of the peer. No person denied the offer, so
+            // the request is archived as expired. The grant flow reports
+            // the expiry to its client.
             let expired = is_timeout(reason.as_deref());
+            if expired {
+                guard.settle(|m, id| m.expire(id));
+            } else {
+                guard.settle(|m, id| m.deny_outbound(id));
+            }
             if expired && let Some(expiry) = grant_expiry(kind) {
                 return Err(FlowError::new(FlowEnd::Expired, expiry));
             }
