@@ -956,7 +956,7 @@ fn wait_lines(path: &std::path::Path, count: usize) -> Vec<String> {
 /// so A keeps it. The view program fills the pane with a pattern.
 ///
 /// - The cursor is at column 90 and row 28. B at 60 by 20 then shows the
-///   columns 40 to 99 and the rows 10 to 29: the far-edge rule.
+///   columns 40 to 99 and the rows 10 to 29. That is the far-edge rule.
 /// - The cursor at column 50 and row 10 fits in B at 60 by 20. The view
 ///   then starts at the top left. With a pane of less than two views,
 ///   the tmux rule never centers the cursor.
