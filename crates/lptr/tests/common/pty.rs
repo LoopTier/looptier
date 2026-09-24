@@ -191,6 +191,22 @@ impl PtyClient {
         self.master.flush().expect("the keys must go in");
     }
 
+    /// Type bytes into the terminal on a thread of their own.
+    ///
+    /// The write waits while the command reads nothing, and the test goes
+    /// on meanwhile. The channel gives the time at which the last byte went
+    /// in. A write that fails sends nothing.
+    pub fn type_in_background(&self, bytes: Vec<u8>) -> mpsc::Receiver<Instant> {
+        let mut master = self.master.try_clone().expect("the master end must copy");
+        let (done_tx, done) = mpsc::channel();
+        std::thread::spawn(move || {
+            if master.write_all(&bytes).is_ok() && master.flush().is_ok() {
+                let _ = done_tx.send(Instant::now());
+            }
+        });
+        done
+    }
+
     /// Feed every byte that came so far into the screen.
     pub fn pump(&mut self) {
         while let Ok(chunk) = self.bytes.try_recv() {

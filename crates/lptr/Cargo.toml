@@ -85,6 +85,8 @@ lptr-proto = { path = "../lptr-proto" }
 sha2 = "0.11.0"
 socket2 = "0.6.5"
 tempfile = "3"
+# The key tests run the release timer of the attach on paused time.
+tokio = { version = "1", features = ["test-util"] }
 toml = "1.1.4"
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

@@ -17,6 +17,7 @@ pub mod mouse;
 pub mod raw;
 pub mod render;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::time::Duration;
 
@@ -33,7 +34,7 @@ use tokio::time::Instant;
 use crate::client::{self, ClientError};
 use crate::i18n::Catalog;
 use crate::text::visible_one_line;
-use keys::{CUT_BOUND, DETACH_KEYS_VAR, DetachKeys, KeyRouter, Matcher, Routed};
+use keys::{DETACH_KEYS_VAR, DetachKeys, KeyInput, KeyRouter, Matcher, Routed};
 use raw::RawMode;
 use render::Replica;
 
@@ -46,8 +47,19 @@ pub const DEFAULT_ROWS: u16 = 24;
 /// The bound of the wait for the answer to a detach.
 ///
 /// A detach returns to the local shell within one second. The client
-/// leaves after this bound even without the answer.
+/// sends `detach` and waits this long for `detached`. It then leaves
+/// without the answer: it closes its connection, restores the terminal,
+/// and prints the return line. A pane that reads no keys can hold the
+/// detach behind a paste, so the answer may never come.
 const DETACH_BOUND: Duration = Duration::from_millis(500);
+
+/// The largest number of key bytes that wait for the Service.
+///
+/// The loop of the attach reads the local keys while earlier keys wait.
+/// A detach key after a paste that the pane does not read thus still
+/// counts. Past this bound the loop reads no more keys until the Service
+/// takes some. ssh does the same at the end of its window.
+const KEY_BACKLOG_LIMIT: usize = 8 * 1024 * 1024;
 
 /// The longest time between two frames while output streams in.
 const FRAME_INTERVAL: Duration = Duration::from_millis(30);
@@ -200,17 +212,23 @@ pub async fn run(
         Err(error) => return report(cat, &ClientError::Io(error)),
     };
     let pending_hint = cat.get1("msg-detach-pending", "keys", &keys_text);
+    // The writer task owns the connection to the Service from here on.
+    // The end of the loop stops it, so the connection closes before the
+    // terminal comes back.
+    let (to_writer, messages) = mpsc::channel(1);
+    let writer_task = WriterTask(tokio::spawn(write_messages(messages, writer)));
     let outcome = attach_loop(
         &mut server,
-        &mut writer,
+        to_writer,
         &mut replica,
         &mut signals,
-        KeyRouter::new(Matcher::new(keys)),
+        KeyInput::new(KeyRouter::new(Matcher::new(keys))),
         &pending_hint,
         pane,
         (cols, rows),
     )
     .await;
+    drop(writer_task);
     drop(raw_mode);
     match outcome {
         Outcome::Detached => {
@@ -331,33 +349,33 @@ impl Signals {
 }
 
 /// The loop of one attach, in raw mode.
+///
+/// The loop never waits for a write. The messages for the Service wait
+/// in an [`Outbox`], and the writer task takes them one by one. The loop
+/// thus reads the keys, the events, the signals, and the timers also
+/// while the Service takes nothing.
 #[allow(clippy::too_many_arguments)]
 async fn attach_loop(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+    to_writer: mpsc::Sender<SessionMsg>,
     replica: &mut Replica,
     signals: &mut Signals,
-    mut router: KeyRouter,
+    mut input: KeyInput,
     pending_hint: &str,
     pane: u32,
     size: (u16, u16),
 ) -> Outcome {
     let mut keys = read_keys();
+    let mut keys_open = true;
+    let mut outbox = Outbox::default();
     let mut size = size;
     let mut exit: (Option<i32>, Option<i32>) = (None, None);
     let mut detach_at: Option<Instant> = None;
-    let mut cut_at: Option<Instant> = None;
     let mut last_frame = Instant::now();
     let mut redraw = false;
     loop {
         let detach_wait = async {
             match detach_at {
-                Some(at) => tokio::time::sleep_until(at).await,
-                None => std::future::pending().await,
-            }
-        };
-        let cut_wait = async {
-            match cut_at {
                 Some(at) => tokio::time::sleep_until(at).await,
                 None => std::future::pending().await,
             }
@@ -381,7 +399,7 @@ async fn attach_loop(
                     Ok(SessionMsg::Pause { .. }) => {
                         // This client reads again, so it asks for a new
                         // snapshot at once.
-                        send(writer, &SessionMsg::Continue {}).await;
+                        outbox.push(SessionMsg::Continue {});
                     }
                     Ok(SessionMsg::PaneExit { code, signal, .. }) => exit = (code, signal),
                     Ok(SessionMsg::SessionExit { reason, .. }) => {
@@ -398,25 +416,35 @@ async fn attach_loop(
                     Err(error) => return Outcome::Failed(ClientError::Protocol(error.to_string())),
                 }
             }
-            chunk = keys.recv() => {
-                let Some(chunk) = chunk else {
+            chunk = keys.recv(), if keys_open && outbox.takes_keys() => {
+                let routed = match chunk {
+                    Some(chunk) => input.feed(&replica.mouse_view(), &chunk),
                     // The local terminal closed: the client leaves.
-                    send(writer, &SessionMsg::Detach {}).await;
-                    return Outcome::Detached;
+                    None => {
+                        keys_open = false;
+                        Routed { detach: true, ..Routed::default() }
+                    }
                 };
-                let routed = router.feed(&replica.mouse_view(), &chunk);
-                cut_at = router.has_cut().then(|| Instant::now() + CUT_BOUND);
-                deliver(writer, pane, routed, &mut redraw, &mut detach_at).await;
+                deliver(&mut outbox, pane, routed, &mut redraw, &mut detach_at);
             }
-            _ = cut_wait => {
-                let routed = router.flush(&replica.mouse_view());
-                cut_at = None;
-                deliver(writer, pane, routed, &mut redraw, &mut detach_at).await;
+            _ = input.cut_due() => {
+                let routed = input.release(&replica.mouse_view());
+                deliver(&mut outbox, pane, routed, &mut redraw, &mut detach_at);
             }
+            permit = to_writer.reserve(), if !outbox.is_empty() => match permit {
+                Ok(permit) => {
+                    if let Some(message) = outbox.pop() {
+                        permit.send(message);
+                    }
+                }
+                // The writer task ended: the connection failed. The reply
+                // stream reports the end, and no message goes out.
+                Err(_) => outbox.clear(),
+            },
             _ = signals.resized.recv() => {
                 if let Some((cols, rows)) = raw::terminal_size(1) {
                     size = (cols, rows);
-                    send(writer, &SessionMsg::Resize { cols, rows }).await;
+                    outbox.push(SessionMsg::Resize { cols, rows });
                     redraw = true;
                 }
             }
@@ -424,13 +452,14 @@ async fn attach_loop(
             _ = signals.hangup.recv() => return Outcome::Signaled,
             _ = signals.interrupt.recv() => return Outcome::Signaled,
             _ = signals.quit.recv() => return Outcome::Signaled,
+            // No `detached` came in time. The client leaves without it.
             _ = detach_wait => return Outcome::Detached,
         }
         // Draw when the events of the moment are in, or at the frame
         // interval while output streams in.
         let quiet = server.is_empty();
         if (replica.dirty() || redraw) && (quiet || last_frame.elapsed() >= FRAME_INTERVAL) {
-            let hint = router.pending().then_some(pending_hint);
+            let hint = input.pending().then_some(pending_hint);
             if let Some(frame) = replica.frame(hint, size) {
                 let _ = raw::write_all(&frame);
                 last_frame = Instant::now();
@@ -440,28 +469,136 @@ async fn attach_loop(
     }
 }
 
-/// Send the keys of one routed read, and the detach when it came.
-async fn deliver(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+/// Put the keys of one routed read in the outbox, and the detach when it
+/// came.
+///
+/// The bound of the wait for `detached` starts with the first detach.
+fn deliver(
+    outbox: &mut Outbox,
     pane: u32,
     routed: Routed,
     redraw: &mut bool,
     detach_at: &mut Option<Instant>,
 ) {
-    for part in routed.send.chunks(session_msg::MAX_DATA_BYTES) {
-        send(
-            writer,
-            &SessionMsg::Input {
-                pane,
-                data: part.to_vec(),
-            },
-        )
-        .await;
-    }
+    outbox.push_keys(pane, &routed.send);
     *redraw |= routed.redraw;
-    if routed.detach {
-        send(writer, &SessionMsg::Detach {}).await;
+    if routed.detach && detach_at.is_none() {
+        outbox.push(SessionMsg::Detach {});
         *detach_at = Some(Instant::now() + DETACH_BOUND);
+    }
+}
+
+/// The messages of the client that wait for the writer task, in order.
+///
+/// The keys of consecutive reads join into `input` messages of at most
+/// [`session_msg::MAX_DATA_BYTES`]. A `resize` replaces a `resize` that
+/// waits last, and a `continue` never waits twice. The number of
+/// messages thus stays bounded by the key bytes, which
+/// [`KEY_BACKLOG_LIMIT`] bounds. A Target that sends `pause` without end
+/// adds no message.
+#[derive(Debug, Default)]
+struct Outbox {
+    /// The messages, oldest first.
+    waiting: VecDeque<SessionMsg>,
+    /// The key bytes in `waiting`.
+    key_bytes: usize,
+}
+
+impl Outbox {
+    /// Add the keys of one read.
+    fn push_keys(&mut self, pane: u32, mut keys: &[u8]) {
+        while !keys.is_empty() {
+            if let Some(SessionMsg::Input { pane: last, data }) = self.waiting.back_mut()
+                && *last == pane
+                && data.len() < session_msg::MAX_DATA_BYTES
+            {
+                let taken = keys.len().min(session_msg::MAX_DATA_BYTES - data.len());
+                data.extend_from_slice(&keys[..taken]);
+                self.key_bytes += taken;
+                keys = &keys[taken..];
+                continue;
+            }
+            let taken = keys.len().min(session_msg::MAX_DATA_BYTES);
+            self.waiting.push_back(SessionMsg::Input {
+                pane,
+                data: keys[..taken].to_vec(),
+            });
+            self.key_bytes += taken;
+            keys = &keys[taken..];
+        }
+    }
+
+    /// Add one message that carries no keys.
+    fn push(&mut self, message: SessionMsg) {
+        if matches!(message, SessionMsg::Resize { .. })
+            && let Some(last @ SessionMsg::Resize { .. }) = self.waiting.back_mut()
+        {
+            *last = message;
+            return;
+        }
+        if matches!(message, SessionMsg::Continue {})
+            && self
+                .waiting
+                .iter()
+                .any(|waiting| matches!(waiting, SessionMsg::Continue {}))
+        {
+            return;
+        }
+        self.waiting.push_back(message);
+    }
+
+    /// Report whether the loop may read more keys.
+    fn takes_keys(&self) -> bool {
+        self.key_bytes < KEY_BACKLOG_LIMIT
+    }
+
+    /// Report whether no message waits.
+    fn is_empty(&self) -> bool {
+        self.waiting.is_empty()
+    }
+
+    /// Take the oldest message.
+    fn pop(&mut self) -> Option<SessionMsg> {
+        let message = self.waiting.pop_front()?;
+        if let SessionMsg::Input { data, .. } = &message {
+            self.key_bytes = self.key_bytes.saturating_sub(data.len());
+        }
+        Some(message)
+    }
+
+    /// Drop every message that waits.
+    fn clear(&mut self) {
+        self.waiting.clear();
+        self.key_bytes = 0;
+    }
+}
+
+/// The writer task of one attach. The task stops when the value drops.
+struct WriterTask(tokio::task::JoinHandle<()>);
+
+impl Drop for WriterTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send the messages of the loop to the Service, in order.
+///
+/// A write waits while the Service takes nothing, and the loop of the
+/// attach goes on meanwhile. A failed write ends the task: the reply
+/// stream then reports the end. The end of the task drops the connection
+/// half, so the Service reads the close.
+async fn write_messages(
+    mut messages: mpsc::Receiver<SessionMsg>,
+    mut writer: tokio::net::unix::OwnedWriteHalf,
+) {
+    while let Some(message) = messages.recv().await {
+        let Ok(body) = session_msg::encode(&message) else {
+            continue;
+        };
+        if client::send_input(&mut writer, body).await.is_err() {
+            return;
+        }
     }
 }
 
@@ -499,15 +636,6 @@ fn read_keys() -> mpsc::Receiver<Vec<u8>> {
     keys_rx
 }
 
-/// Send one message of the session protocol to the Service.
-///
-/// A failed send ends nothing here: the reply stream reports the end.
-async fn send(writer: &mut tokio::net::unix::OwnedWriteHalf, msg: &SessionMsg) {
-    if let Ok(body) = session_msg::encode(msg) {
-        let _ = client::send_input(writer, body).await;
-    }
-}
-
 /// Map a failed read of the reply stream.
 fn stream_error(error: ClientError) -> ClientError {
     match error {
@@ -525,5 +653,70 @@ fn report(cat: &Catalog, error: &ClientError) -> i32 {
     match error {
         ClientError::ServiceStopped => EXIT_CODE_STOPPED,
         _ => EXIT_CODE_ERROR,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The outbox keeps the order of the messages and stays bounded.
+    ///
+    /// Keys of consecutive reads join into messages of at most one data
+    /// bound, in order. A `resize` replaces the `resize` that waits last.
+    /// A Target that sends `pause` without end adds one `continue` only.
+    /// The count of key bytes stops the reads at [`KEY_BACKLOG_LIMIT`], and
+    /// each message that goes out gives its bytes back.
+    ///
+    /// Falsification: let `push` add every `continue`. The flood of pauses
+    /// then leaves many messages, and the count assertion goes RED.
+    #[test]
+    fn outbox_stays_bounded() {
+        let mut outbox = Outbox::default();
+        outbox.push_keys(1, b"ls");
+        outbox.push_keys(1, b" -l\r");
+        outbox.push(SessionMsg::Resize { cols: 80, rows: 24 });
+        outbox.push(SessionMsg::Resize { cols: 90, rows: 30 });
+        for _ in 0..10_000 {
+            outbox.push(SessionMsg::Continue {});
+        }
+        outbox.push_keys(1, b"x");
+        outbox.push(SessionMsg::Detach {});
+        let mut sent = Vec::new();
+        while let Some(message) = outbox.pop() {
+            sent.push(message);
+        }
+        assert_eq!(
+            sent,
+            vec![
+                SessionMsg::Input {
+                    pane: 1,
+                    data: b"ls -l\r".to_vec()
+                },
+                SessionMsg::Resize { cols: 90, rows: 30 },
+                SessionMsg::Continue {},
+                SessionMsg::Input {
+                    pane: 1,
+                    data: b"x".to_vec()
+                },
+                SessionMsg::Detach {},
+            ]
+        );
+        assert!(outbox.is_empty());
+
+        let paste = vec![b'p'; session_msg::MAX_DATA_BYTES + 10];
+        while outbox.takes_keys() {
+            outbox.push_keys(1, &paste);
+        }
+        assert!(outbox.key_bytes >= KEY_BACKLOG_LIMIT);
+        assert!(outbox.key_bytes < KEY_BACKLOG_LIMIT + paste.len());
+        let first = outbox.pop();
+        assert!(
+            matches!(&first, Some(SessionMsg::Input { data, .. }) if data.len() == session_msg::MAX_DATA_BYTES),
+            "a key message holds one data bound at most"
+        );
+        while outbox.pop().is_some() {}
+        assert_eq!(outbox.key_bytes, 0, "every key byte went out");
+        assert!(outbox.takes_keys());
     }
 }

@@ -704,6 +704,62 @@ async fn detach_key_returns() {
     }
 }
 
+/// The paste of [`detach_returns_behind_an_unread_paste`]: more than the
+/// whole way of the keys to a pane holds.
+const PASTE_BYTES: usize = 4 * 1024 * 1024;
+
+/// A detach returns within one second also behind a paste that the pane
+/// never reads.
+///
+/// The shell puts the pty of the pane in raw mode and runs `sleep`, so
+/// nothing reads the keys. The client gets a paste of 4 MiB and then the
+/// detach key. The paste fills the way to the pane, and the `detach`
+/// message waits behind it. The client still reads the whole paste, and
+/// it leaves within one second of the detach key. The exit code is 0,
+/// the return line shows, and the terminal is back in its mode.
+///
+/// Falsification: drop the bounded wait for `detached` (the `detach_wait`
+/// branch of the attach loop). The client then waits for an answer that
+/// never comes, and the exit assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn detach_returns_behind_an_unread_paste() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    let name = "paste";
+    let mut shell = new_shell(&fixture, name, &[]);
+    shell.type_bytes(b"stty raw -echo; printf 'stuck-%d' $((6*7)); exec sleep 1000\r");
+    assert!(
+        shell.wait_text("stuck-42", PTY_BOUND),
+        "the pane must stop reading: {}",
+        shell.screen_text()
+    );
+    let modes = PtyClient::modes_of_new_pty();
+    let mut keys = vec![b'p'; PASTE_BYTES];
+    keys.extend_from_slice(DETACH);
+    let typed = shell.type_in_background(keys);
+    let pressed = typed
+        .recv_timeout(PTY_BOUND)
+        .expect("the client must read the whole paste and the detach key");
+    let status = shell
+        .wait_exit(Duration::from_secs(5))
+        .expect("the client must end without the answer");
+    assert!(
+        pressed.elapsed() < Duration::from_secs(1),
+        "the detach took {:?}",
+        pressed.elapsed()
+    );
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(shell.modes(), modes, "the terminal is back in its mode");
+    let screen = shell.screen_text();
+    assert!(
+        screen.contains(&cat.get1("msg-detached", "name", name)),
+        "the return line: {screen}"
+    );
+}
+
 /// A new attach shows the output of the time away.
 ///
 /// The client runs `sleep 3` and then an echo, and detaches at once.

@@ -18,6 +18,8 @@
 
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use super::mouse::{MouseTranslator, MouseView};
 
 /// The longest time that the matcher holds a cut start of a key form.
@@ -333,6 +335,58 @@ impl KeyRouter {
     }
 }
 
+/// The key router of one attach with the release timer of a cut key form.
+///
+/// A read that ends in a cut start of a key form sets the timer to
+/// [`CUT_BOUND`]. The loop of the attach waits for [`KeyInput::cut_due`],
+/// and [`KeyInput::release`] then sends the cut bytes. Every later read
+/// sets the timer again, or turns it off.
+#[derive(Debug)]
+pub struct KeyInput {
+    /// The router of the keys.
+    router: KeyRouter,
+    /// The time of the release, while a cut start waits.
+    cut_at: Option<Instant>,
+}
+
+impl KeyInput {
+    /// Build the key input of one attach.
+    pub fn new(router: KeyRouter) -> Self {
+        Self {
+            router,
+            cut_at: None,
+        }
+    }
+
+    /// Report whether the start of the detach sequence is held.
+    pub fn pending(&self) -> bool {
+        self.router.pending()
+    }
+
+    /// Route the keys of one read, and set the release timer.
+    pub fn feed(&mut self, view: &MouseView, keys: &[u8]) -> Routed {
+        let routed = self.router.feed(view, keys);
+        self.cut_at = self.router.has_cut().then(|| Instant::now() + CUT_BOUND);
+        routed
+    }
+
+    /// Wait until the release of a cut start is due.
+    ///
+    /// Without a cut start the wait never ends. The call is cancel safe.
+    pub async fn cut_due(&self) {
+        match self.cut_at {
+            Some(at) => tokio::time::sleep_until(at).await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Release the cut start of a key form, and turn the timer off.
+    pub fn release(&mut self, view: &MouseView) -> Routed {
+        self.cut_at = None;
+        self.router.flush(view)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -544,5 +598,46 @@ mod tests {
         assert_eq!(router.feed(&view, b"echo late\r"), Routed::default());
         assert_eq!(router.feed(&view, b"\x1b["), Routed::default());
         assert_eq!(router.flush(&view), Routed::default());
+    }
+
+    /// The release timer sends a cut key form at the bound, and only then.
+    ///
+    /// The time of the runtime is paused. A read of `ESC [` sets the
+    /// timer. The release is not due 1 millisecond before [`CUT_BOUND`],
+    /// and it is due at the bound. It then sends both bytes to the pane,
+    /// and the timer is off. A read that completes the form before the
+    /// bound detaches, and no release follows.
+    ///
+    /// Falsification: let `KeyInput::feed` set no timer. The release then
+    /// never comes, and the wait at the bound goes RED.
+    #[tokio::test(start_paused = true)]
+    async fn cut_form_release_timer() {
+        let view = MouseView::default();
+        let default = || {
+            KeyInput::new(KeyRouter::new(Matcher::new(DetachKeys::Sequence(vec![
+                0x1c, b'd',
+            ]))))
+        };
+        let mut input = default();
+        let fed = Instant::now();
+        assert_eq!(input.feed(&view, b"\x1b["), Routed::default());
+        let early =
+            tokio::time::timeout(CUT_BOUND - Duration::from_millis(1), input.cut_due()).await;
+        assert!(early.is_err(), "the release is not due before the bound");
+        tokio::time::timeout(Duration::from_millis(2), input.cut_due())
+            .await
+            .expect("the release is due at the bound");
+        assert!(fed.elapsed() >= CUT_BOUND, "due after {:?}", fed.elapsed());
+        assert_eq!(input.release(&view).send, b"\x1b[".to_vec());
+        let again = tokio::time::timeout(Duration::from_secs(1), input.cut_due()).await;
+        assert!(again.is_err(), "the timer is off after the release");
+
+        let mut input = default();
+        assert_eq!(input.feed(&view, b"\x1b[92"), Routed::default());
+        let routed = input.feed(&view, b";5ud");
+        assert!(routed.detach, "the whole form detaches");
+        assert!(routed.send.is_empty(), "no byte of the form goes out");
+        let late = tokio::time::timeout(Duration::from_secs(1), input.cut_due()).await;
+        assert!(late.is_err(), "no release after the whole form");
     }
 }
