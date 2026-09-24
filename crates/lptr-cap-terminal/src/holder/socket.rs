@@ -14,11 +14,13 @@
 use std::fmt;
 use std::fs::{self, File};
 use std::io;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::{UnixListener, UnixStream};
 
 use crate::holder::HolderError;
@@ -192,6 +194,76 @@ pub fn check_peer(stream: &UnixStream, expected_uid: u32) -> Result<(), HolderEr
         });
     }
     Ok(())
+}
+
+/// A watch of the peer close of one local connection.
+///
+/// The watch reads no byte. The messages that wait in the socket thus
+/// keep their order for the reader. It watches a copy of the
+/// descriptor, which the reactor registers on its own. The readiness of
+/// the copy is thus apart from the readiness of the connection. A clear
+/// on the copy therefore never stalls a read of the connection.
+///
+/// The holder watches a client while its keys wait for room. The Service
+/// watches its local client while a message waits for the credit of the
+/// Target.
+#[derive(Debug)]
+pub struct CloseWatch {
+    /// The registered copy of the descriptor. A copy that the reactor
+    /// did not take gives no watch.
+    copy: Option<AsyncFd<OwnedFd>>,
+}
+
+impl CloseWatch {
+    /// Watch the peer close of one connection.
+    ///
+    /// The call runs inside a runtime with the I/O driver. A copy that
+    /// the system or the reactor refuses gives a watch that never ends.
+    /// The caller then waits as it did without the watch.
+    pub fn new(connection: &UnixStream) -> Self {
+        let copy = connection
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|copy| AsyncFd::with_interest(copy, Interest::READABLE))
+            .ok();
+        Self { copy }
+    }
+
+    /// Wait until the peer closes its end of the connection.
+    ///
+    /// A socket with unread messages is readable at once. The wait then
+    /// clears that state on the copy alone, and it waits for the next
+    /// change of the socket. New data wakes it once more. The close of
+    /// the peer sets the read-closed state and ends the wait. The wait
+    /// is cancel safe, and a later call watches on.
+    ///
+    /// The read-closed state comes from `EPOLLRDHUP` or `EPOLLHUP` on
+    /// Linux, and from `EV_EOF` of the read filter on macOS.
+    pub async fn closed(&self) {
+        let Some(copy) = &self.copy else {
+            return std::future::pending().await;
+        };
+        loop {
+            let Ok(mut guard) = copy.readable().await else {
+                return std::future::pending().await;
+            };
+            if guard.ready().is_read_closed() {
+                return;
+            }
+            // Nothing reads through the copy. The clear only makes the
+            // copy wait for the next change of the socket.
+            guard.clear_ready();
+        }
+    }
+}
+
+/// Wait until the peer closes its end of a connection.
+///
+/// The call sets up a [`CloseWatch`] at its first poll and waits on it.
+/// A caller that polls it only when it must wait thus never copies the
+/// descriptor on the fast path.
+pub async fn peer_closed(connection: &UnixStream) {
+    CloseWatch::new(connection).closed().await;
 }
 
 /// Read one message of the session protocol.

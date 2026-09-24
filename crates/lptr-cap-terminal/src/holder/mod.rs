@@ -755,45 +755,7 @@ async fn offer_keys(
         // watch of the connection.
         biased;
         _ = keys.send(data) => true,
-        () = peer_closed(connection) => false,
-    }
-}
-
-/// Wait until the peer closes its end of a connection.
-///
-/// The wait reads no byte, so the messages that wait in the socket keep
-/// their order. It watches a copy of the descriptor, which the reactor
-/// registers on its own. The readiness of the copy is thus apart from the
-/// readiness of the connection. A socket with unread messages is readable
-/// at once. The wait then clears that state on the copy alone. It waits
-/// for the next change of the socket. New data wakes it once more. The
-/// close of the peer sets the read-closed state and ends the wait.
-///
-/// The read-closed state comes from `EPOLLRDHUP` or `EPOLLHUP` on Linux,
-/// and from `EV_EOF` of the read filter on macOS. A copy that the reactor
-/// does not take gives no watch. The wait then never ends, and the client
-/// waits for room as before.
-async fn peer_closed(connection: &UnixStream) {
-    use std::os::fd::AsFd;
-    use tokio::io::Interest;
-    use tokio::io::unix::AsyncFd;
-    let watch = connection
-        .as_fd()
-        .try_clone_to_owned()
-        .and_then(|copy| AsyncFd::with_interest(copy, Interest::READABLE));
-    let Ok(watch) = watch else {
-        return std::future::pending().await;
-    };
-    loop {
-        let Ok(mut guard) = watch.readable().await else {
-            return std::future::pending().await;
-        };
-        if guard.ready().is_read_closed() {
-            return;
-        }
-        // Nothing reads through the copy. The clear only makes the copy
-        // wait for the next change of the socket.
-        guard.clear_ready();
+        () = socket::peer_closed(connection) => false,
     }
 }
 
