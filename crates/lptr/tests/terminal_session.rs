@@ -788,39 +788,190 @@ async fn echo_latency() {
     assert_eq!(shell.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
 }
 
-/// Wait until the rows of a screen equal a list of texts.
+/// The variable that turns this test binary into the view program.
+const VIEW_LOG: &str = "LPTR_TEST_VIEW_LOG";
+
+/// The signs of the pattern of the view program.
+const SIGNS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+/// The text of one row of the pattern. No two nearby cells match.
+fn pattern_row(row: usize, cols: usize) -> String {
+    (0..cols)
+        .map(|col| char::from(SIGNS[(col + 11 * row) % SIGNS.len()]))
+        .collect()
+}
+
+/// Read one byte of the standard input, or nothing at its end.
+fn read_byte() -> Option<u8> {
+    let mut byte = [0u8; 1];
+    match std::io::Read::read(&mut std::io::stdin(), &mut byte) {
+        Ok(1) => Some(byte[0]),
+        _ => None,
+    }
+}
+
+/// The view program: a full-screen program that the view case drives.
 ///
-/// Each row that the list does not name is empty. The cursor must stand
-/// at `cursor` (column, row) and have the given visibility.
-fn wait_view(client: &mut PtyClient, rows: &[(usize, String)], cursor: Option<(u16, u16)>) -> bool {
+/// It runs only when the variable names a log file. It fills the pane
+/// with the pattern on the alternate screen. Each key then runs one
+/// command:
+///
+/// - `a` and `b` move the cursor to column 90 and row 28, or to column 50
+///   and row 10.
+/// - `h` and `s` hide and show the cursor.
+/// - `u` sets the cursor style of a steady underline.
+/// - `m` turns on the mouse reports in the SGR form, and `x` goes back
+///   to the X10 form.
+/// - ESC starts a mouse report. The program writes each report to the
+///   log, one line each.
+/// - `q` ends the program.
+#[test]
+fn view_program() {
+    let Some(log) = std::env::var_os(VIEW_LOG) else {
+        return;
+    };
+    // SAFETY: `termios` holds plain numbers and arrays. A zeroed value of
+    // that shape is valid, and `tcgetattr` writes every field.
+    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+    // SAFETY: `saved` is a live local of the shape that `tcgetattr` writes.
+    assert_eq!(unsafe { libc::tcgetattr(0, &mut saved) }, 0);
+    let mut raw = saved;
+    // SAFETY: `raw` is a live local of the shape that `cfmakeraw` changes.
+    unsafe { libc::cfmakeraw(&mut raw) };
+    // SAFETY: `raw` is a live local of the shape that `tcsetattr` reads.
+    assert_eq!(unsafe { libc::tcsetattr(0, libc::TCSANOW, &raw) }, 0);
+    // SAFETY: `winsize` holds four plain numbers. A zeroed value of that
+    // shape is valid, and TIOCGWINSZ writes every field.
+    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
+    // SAFETY: `size` is a live local of the shape that TIOCGWINSZ writes.
+    assert_eq!(
+        unsafe { libc::ioctl(0, libc::TIOCGWINSZ as _, &mut size) },
+        0
+    );
+
+    let mut screen = b"\x1b[?1049h\x1b[H\x1b[2J".to_vec();
+    for row in 0..usize::from(size.ws_row) {
+        screen.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+        screen.extend_from_slice(pattern_row(row, usize::from(size.ws_col)).as_bytes());
+    }
+    screen.extend_from_slice(b"\x1b[1;1H");
+    let mut out = std::io::stdout();
+    let _ = std::io::Write::write_all(&mut out, &screen);
+    let _ = std::io::Write::flush(&mut out);
+    let mut reports = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+        .expect("the log must open");
+
+    while let Some(key) = read_byte() {
+        let answer: &[u8] = match key {
+            b'a' => b"\x1b[29;91H",
+            b'b' => b"\x1b[11;51H",
+            b'h' => b"\x1b[?25l",
+            b's' => b"\x1b[?25h",
+            b'u' => b"\x1b[4 q",
+            b'm' => b"\x1b[?1000h\x1b[?1006h",
+            b'x' => b"\x1b[?1006l",
+            b'q' => break,
+            0x1b => {
+                let mut report = vec![0x1b];
+                report.extend(read_byte());
+                match read_byte() {
+                    Some(b'<') => {
+                        report.push(b'<');
+                        while let Some(byte) = read_byte() {
+                            report.push(byte);
+                            if matches!(byte, b'M' | b'm') {
+                                break;
+                            }
+                        }
+                    }
+                    Some(b'M') => {
+                        report.push(b'M');
+                        for _ in 0..3 {
+                            report.extend(read_byte());
+                        }
+                    }
+                    other => report.extend(other),
+                }
+                let _ = std::io::Write::write_all(&mut reports, format!("{report:?}\n").as_bytes());
+                b""
+            }
+            _ => b"",
+        };
+        let _ = std::io::Write::write_all(&mut out, answer);
+        let _ = std::io::Write::flush(&mut out);
+    }
+    let _ = std::io::Write::write_all(
+        &mut out,
+        b"\x1b[?1000l\x1b[?1006l\x1b[0 q\x1b[?25h\x1b[?1049l",
+    );
+    let _ = std::io::Write::flush(&mut out);
+    // SAFETY: `saved` holds the settings of the start.
+    unsafe { libc::tcsetattr(0, libc::TCSANOW, &saved) };
+}
+
+/// Wait until a screen shows the 100 by 30 pattern pane at an offset.
+///
+/// The cells outside the pane must be blank. With a cursor, the screen
+/// cursor must stand at that place (column, row) and be visible. Without
+/// one, the screen cursor must be hidden.
+fn wait_view(client: &mut PtyClient, offset: (usize, usize), cursor: Option<(u16, u16)>) -> bool {
     let shown = client.wait_screen(PTY_BOUND, |state| {
         (0..state.rows).all(|row| {
-            let expected = rows
-                .iter()
-                .find(|(at, _)| *at == row)
-                .map_or("", |(_, text)| text.as_str());
+            let pane_row = offset.1 + row;
+            let expected = if pane_row < 30 {
+                let end = (offset.0 + state.cols).min(100);
+                pattern_row(pane_row, 100)[offset.0..end].to_string()
+            } else {
+                String::new()
+            };
             state.text(row) == expected
         }) && cursor.is_none_or(|(col, row)| state.cursor == (usize::from(col), usize::from(row)))
     });
     shown && client.cursor_visible() == cursor.is_some()
 }
 
+/// Wait until a log file holds a number of lines, and return them.
+fn wait_lines(path: &std::path::Path, count: usize) -> Vec<String> {
+    let deadline = Instant::now() + PTY_BOUND;
+    loop {
+        let lines: Vec<String> = std::fs::read_to_string(path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        if lines.len() >= count || Instant::now() >= deadline {
+            return lines;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// A client of another size shows the part of the pane that it can.
 ///
-/// Client B attaches at 60 by 20 and again at 140 by 40. Client A then
-/// attaches at 100 by 30. A is the most recent attach, and B sends no
-/// resize, so A keeps the size. The pane draws text at the corners and
-/// puts the cursor at column 90 and row 28, counted from 0. B at 60 by
-/// 20 shows the columns 60 to 119 and the rows 9 to 28. The cursor
-/// column is in the center, and the cursor is on the last row. Past the
-/// pane edge the row is blank. With a hidden cursor, B at 60 by 20 shows
-/// the top-left part. B at 140 by 40 shows the pane at the top left. The
-/// cells outside the pane are blank, also where an earlier frame drew
-/// text.
+/// Client B attaches at 60 by 20, and a second B at 140 by 40. Client A
+/// then attaches at 100 by 30. The last interactive attach owns the size,
+/// so A keeps it. The view program fills the pane with a pattern.
 ///
-/// Falsification: in `view_offset` of `attach/render.rs`, return the
-/// top-left part for a visible cursor too. The view of B at 60 by 20 then
-/// stays at the top left, and its wait goes RED.
+/// - The cursor at column 90 and row 28 gives B at 60 by 20 the columns
+///   40 to 99 and the rows 10 to 29: the far-edge rule of tmux.
+/// - The cursor at column 50 and row 10 fits in B at 60 by 20. The view
+///   then starts at the top left. With a pane of less than two views,
+///   the tmux rule never centers the cursor.
+/// - A hidden cursor gives the top-left part.
+/// - B at 140 by 40 shows the pane at the top left. The cells outside the
+///   pane are blank, also where an earlier frame drew text.
+/// - The cursor style of the pane reaches both B terminals. After the
+///   detach they have the default style again.
+/// - A mouse click of B reaches the pane at the local cell plus the view
+///   offset, in the SGR and in the X10 form. A click outside the pane
+///   goes nowhere.
+///
+/// Falsification: in `translate` of `attach/mouse.rs`, skip the offset.
+/// The SGR click then reaches the pane at the local cell, and the report
+/// assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn other_size_view() {
     let fixture = Fixture::start(1).await;
@@ -853,56 +1004,119 @@ async fn other_size_view() {
     let mut owner = PtyClient::spawn(dir, &args, &[], 100, 30);
     wait_ready(&mut owner, "owner");
 
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let log = work.path().join("reports");
+    let exe = std::env::current_exe().expect("the test binary must have a path");
     owner.type_bytes(
-        b"stty -echo; printf '\\033[2J\\033[1;1HTL\\033[30;100HZ\\033[29;87H%s\\033[29;100HE\\033[29;91H' M$((6*7))K; read x; printf '\\033[?25l'; read x; printf '\\033[?25h'; stty echo\r",
+        format!(
+            "{VIEW_LOG}={} {} --exact view_program --nocapture --test-threads 1\r",
+            log.display(),
+            exe.display()
+        )
+        .as_bytes(),
     );
-    let marked = |left: usize| format!("{}M42K{}E", " ".repeat(left), " ".repeat(9));
     assert!(
-        wait_view(
-            &mut owner,
-            &[
-                (0, "TL".to_string()),
-                (28, marked(86)),
-                (29, format!("{}Z", " ".repeat(99)))
-            ],
-            Some((90, 28)),
-        ),
+        wait_view(&mut owner, (0, 0), Some((0, 0))),
         "the owner shows the whole pane: {}",
         owner.screen_text()
     );
-    assert!(
-        wait_view(&mut small, &[(19, marked(26))], Some((30, 19))),
-        "the small client shows the part around the cursor: {}",
-        small.screen_text()
-    );
-    let large_rows = [
-        (0, "TL".to_string()),
-        (28, marked(86)),
-        (29, format!("{}Z", " ".repeat(99))),
-    ];
-    assert!(
-        wait_view(&mut large, &large_rows, Some((90, 28))),
-        "the large client shows the pane at the top left: {}",
-        large.screen_text()
-    );
 
-    // The cursor goes out of sight.
-    owner.type_bytes(b"\r");
+    owner.type_bytes(b"a");
     assert!(
-        wait_view(&mut small, &[(0, "TL".to_string())], None),
-        "the small client shows the top-left part: {}",
+        wait_view(&mut small, (40, 10), Some((50, 18))),
+        "B at 60 by 20 ends at the far edges: {}",
         small.screen_text()
     );
     assert!(
-        wait_view(&mut large, &large_rows, None),
-        "the large client keeps the pane at the top left: {}",
+        wait_view(&mut large, (0, 0), Some((90, 28))),
+        "B at 140 by 40 shows the pane at the top left: {}",
         large.screen_text()
     );
+    owner.type_bytes(b"b");
+    assert!(
+        wait_view(&mut small, (0, 0), Some((50, 10))),
+        "the cursor fits in B at 60 by 20: {}",
+        small.screen_text()
+    );
+    owner.type_bytes(b"a");
+    assert!(wait_view(&mut small, (40, 10), Some((50, 18))));
+    owner.type_bytes(b"h");
+    assert!(
+        wait_view(&mut small, (0, 0), None),
+        "a hidden cursor gives the top-left part: {}",
+        small.screen_text()
+    );
+    assert!(
+        wait_view(&mut large, (0, 0), None),
+        "B at 140 by 40 hides the cursor: {}",
+        large.screen_text()
+    );
+    owner.type_bytes(b"s");
+    assert!(wait_view(&mut small, (40, 10), Some((50, 18))));
 
-    owner.type_bytes(b"\r");
+    owner.type_bytes(b"u");
+    for client in [&mut small, &mut large] {
+        assert!(
+            common::holders::wait_until(PTY_BOUND, || {
+                client.cursor_style() == lptr_grid::CursorStyle::SteadyUnderline
+            }),
+            "the cursor style of the pane reaches B"
+        );
+    }
+
+    let tracking = lptr_grid::mode::MOUSE_NORMAL;
+    let sgr = lptr_grid::mode::MOUSE_SGR;
+    owner.type_bytes(b"m");
+    for client in [&mut small, &mut large] {
+        assert!(
+            common::holders::wait_until(PTY_BOUND, || {
+                client.screen_modes() & (tracking | sgr) == tracking | sgr
+            }),
+            "B takes the SGR mouse mode"
+        );
+    }
+    small.type_bytes(b"\x1b[<0;5;3M\x1b[<0;5;3m");
+    assert_eq!(wait_lines(&log, 2).len(), 2, "two SGR reports");
+    owner.type_bytes(b"x");
+    for client in [&mut small, &mut large] {
+        assert!(
+            common::holders::wait_until(PTY_BOUND, || {
+                client.screen_modes() & (tracking | sgr) == tracking
+            }),
+            "B takes the X10 mouse mode"
+        );
+    }
+    small.type_bytes(&[0x1b, b'[', b'M', 32, 32 + 5, 32 + 3]);
+    assert_eq!(wait_lines(&log, 3).len(), 3, "the X10 report");
+    // Column 120 is outside the pane, so that click goes nowhere.
+    large.type_bytes(&[0x1b, b'[', b'M', 32, 32 + 120, 32 + 5]);
+    large.type_bytes(&[0x1b, b'[', b'M', 32, 32 + 10, 32 + 5]);
+    let reports = wait_lines(&log, 4);
+    let expected: Vec<String> = [
+        b"\x1b[<0;45;13M".to_vec(),
+        b"\x1b[<0;45;13m".to_vec(),
+        vec![0x1b, b'[', b'M', 32, 32 + 45, 32 + 13],
+        vec![0x1b, b'[', b'M', 32, 32 + 10, 32 + 5],
+    ]
+    .iter()
+    .map(|report| format!("{report:?}"))
+    .collect();
+    assert_eq!(
+        reports, expected,
+        "each click at the local cell plus the view offset"
+    );
+
+    owner.type_bytes(b"q");
     for client in [&mut small, &mut large, &mut owner] {
         client.type_bytes(DETACH);
         assert_eq!(client.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
+    }
+    for client in [&mut small, &mut large] {
+        assert_eq!(
+            client.cursor_style(),
+            lptr_grid::CursorStyle::Default,
+            "the detach restores the default cursor style"
+        );
     }
 }
 

@@ -4,7 +4,8 @@
 //! pane grid, and draws each change from that replica. The keys of the
 //! local terminal go to the pane, except the detach key sequence. A
 //! change of the local terminal size goes to the pane as a resize. Each
-//! bell of the pane output rings the local terminal once.
+//! bell of the pane output rings the local terminal once. A mouse report
+//! of the local terminal moves by the offset of the view first.
 //!
 //! The client ends on a detach, at the end of the terminal session, and
 //! on an error. It restores the local terminal on every path. A detach
@@ -12,6 +13,7 @@
 //! lost holder give 1, and a stopped Service gives 3.
 
 pub mod keys;
+pub mod mouse;
 pub mod raw;
 pub mod render;
 
@@ -32,6 +34,7 @@ use crate::client::{self, ClientError};
 use crate::i18n::Catalog;
 use crate::text::visible_one_line;
 use keys::{DETACH_KEYS_VAR, DetachKeys, KeyAction, Matcher};
+use mouse::MouseTranslator;
 use raw::RawMode;
 use render::Replica;
 
@@ -303,6 +306,7 @@ async fn attach_loop(
     size: (u16, u16),
 ) -> Outcome {
     let mut keys = read_keys();
+    let mut mouse = MouseTranslator::new();
     let (Ok(mut resized), Ok(mut terminate), Ok(mut hangup)) = (
         signal(SignalKind::window_change()),
         signal(SignalKind::terminate()),
@@ -366,19 +370,24 @@ async fn attach_loop(
                     send(writer, &SessionMsg::Detach {}).await;
                     return Outcome::Detached;
                 };
+                // The keys of one read go out together, so a mouse report
+                // that the matcher split stays whole for the translation.
+                let mut outgoing = Vec::new();
+                let mut detach = false;
                 for action in matcher.feed(&chunk) {
                     match action {
-                        KeyAction::Send(data) => {
-                            for part in data.chunks(session_msg::MAX_DATA_BYTES) {
-                                send(writer, &SessionMsg::Input { pane, data: part.to_vec() }).await;
-                            }
-                        }
+                        KeyAction::Send(data) => outgoing.extend_from_slice(&data),
                         KeyAction::ShowHint | KeyAction::HideHint => redraw = true,
-                        KeyAction::Detach => {
-                            send(writer, &SessionMsg::Detach {}).await;
-                            detach_at = Some(Instant::now() + DETACH_BOUND);
-                        }
+                        KeyAction::Detach => detach = true,
                     }
+                }
+                let outgoing = mouse.feed(&replica.mouse_view(), &outgoing);
+                for part in outgoing.chunks(session_msg::MAX_DATA_BYTES) {
+                    send(writer, &SessionMsg::Input { pane, data: part.to_vec() }).await;
+                }
+                if detach {
+                    send(writer, &SessionMsg::Detach {}).await;
+                    detach_at = Some(Instant::now() + DETACH_BOUND);
                 }
             }
             _ = resized.recv() => {

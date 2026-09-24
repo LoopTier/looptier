@@ -17,7 +17,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use lptr_grid::testing::State;
-use lptr_grid::{Cursor, PaneGrid, mode};
+use lptr_grid::{Cursor, CursorStyle, PaneGrid, mode};
 
 /// The bound of one wait of the harness.
 #[allow(dead_code)]
@@ -215,6 +215,18 @@ impl PtyClient {
     pub fn cursor_visible(&mut self) -> bool {
         self.pump();
         self.screen.modes() & mode::CURSOR_VISIBLE != 0
+    }
+
+    /// The mode bits of the screen now.
+    pub fn screen_modes(&mut self) -> u32 {
+        self.pump();
+        self.screen.modes()
+    }
+
+    /// The cursor style of the screen now.
+    pub fn cursor_style(&mut self) -> CursorStyle {
+        self.pump();
+        self.screen.cursor_style()
     }
 
     /// The number of bells that the output held so far.

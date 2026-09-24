@@ -14,15 +14,20 @@
 //! mode shows no half frame.
 //!
 //! When the pane and the local terminal have other sizes, the view rule
-//! of tmux applies. A smaller terminal shows the part of the pane that
-//! holds the cursor. On each axis the offset is 0 while the cursor fits.
-//! Else the cursor column is in the center, and the cursor row is the
-//! last row. With a hidden cursor the terminal shows the top-left part. A
-//! larger terminal shows the pane at the top left, and the rest stays
-//! blank.
+//! of tmux applies (`tty_window_offset1` in `tty.c`). A smaller terminal
+//! shows the part of the pane that holds the cursor. [`view_offset`]
+//! gives the rule for each axis. With a hidden cursor the terminal shows
+//! the top-left part. A larger terminal shows the pane at the top left,
+//! and the rest stays blank. The keys module of the attach translates
+//! the mouse reports of the local terminal by the same offset.
+//!
+//! The frame also gives the cursor style of the pane to the local
+//! terminal. The raw mode guard restores the default style at the end.
 
 use lptr_cap_terminal::session_msg::SessionMsg;
-use lptr_grid::{Cell, Color, Cursor, PaneGrid, attr, mode};
+use lptr_grid::{Cell, Color, Cursor, CursorStyle, PaneGrid, attr, mode};
+
+use super::mouse::{MouseEncoding, MouseView};
 
 /// The start of a frame. It opens the synchronized update, hides the
 /// cursor, and turns off the automatic wrap: each row starts with a
@@ -154,15 +159,37 @@ impl Replica {
         self.dirty = false;
         Some(self.painter.frame(grid, hint, size))
     }
+
+    /// The view that the local terminal shows now, for the translation
+    /// of its mouse reports.
+    ///
+    /// The facts come from the last frame: the offset, the pane size, and
+    /// the mouse modes of the local terminal. Before the first frame the
+    /// local terminal sends no mouse report.
+    pub fn mouse_view(&self) -> MouseView {
+        let modes = self.painter.modes.unwrap_or(0);
+        MouseView {
+            offset: self.painter.offset,
+            pane: self.painter.pane,
+            encoding: MouseEncoding::of_modes(modes),
+        }
+    }
 }
 
 /// The part of a pane that a local terminal shows.
 ///
 /// The answer is the pane column and the pane row at the top left of
-/// that part.
+/// that part. `pane` and `local` are sizes in columns and rows.
 ///
-/// `pane` and `local` are sizes in columns and rows. A hidden cursor
-/// gives the top-left part.
+/// The rule is the rule of tmux, on each axis:
+///
+/// 1. The offset is 0 while the cursor fits in the view.
+/// 2. When the cursor is within one view of the far edge, the view ends
+///    at that edge: the offset is the pane size minus the view size.
+/// 3. Else the cursor column is in the center of the view, and the cursor
+///    row is the last row of the view.
+///
+/// A hidden cursor gives the top-left part.
 pub fn view_offset(
     pane: (u16, u16),
     cursor: Cursor,
@@ -176,9 +203,23 @@ pub fn view_offset(
     let col = cursor.col.min(pane.0.saturating_sub(1));
     let row = cursor.row.min(pane.1.saturating_sub(1));
     let (cols, rows) = (local.0.max(1), local.1.max(1));
-    let x = if col < cols { 0 } else { col - cols / 2 };
-    let y = if row < rows { 0 } else { row - (rows - 1) };
+    let x = axis_offset(col, pane.0, cols, col.saturating_sub(cols / 2));
+    let y = axis_offset(row, pane.1, rows, row.saturating_sub(rows - 1));
     (x, y)
+}
+
+/// The offset of a view on one axis.
+///
+/// `at` is the cursor, `pane` and `view` are sizes, and `inner` is the
+/// offset when the cursor is far from both edges.
+fn axis_offset(at: u16, pane: u16, view: u16, inner: u16) -> u16 {
+    if at < view {
+        0
+    } else if at > pane.saturating_sub(view) {
+        pane.saturating_sub(view)
+    } else {
+        inner
+    }
 }
 
 /// One row of the local terminal as the last frame drew it.
@@ -201,6 +242,13 @@ struct Painter {
     /// The input modes that the local terminal has now, once a frame set
     /// them.
     modes: Option<u32>,
+    /// The cursor style that the local terminal has now, once a frame set
+    /// it.
+    style: Option<CursorStyle>,
+    /// The offset of the view of the last frame.
+    offset: (u16, u16),
+    /// The pane size of the last frame.
+    pane: (u16, u16),
     /// Whether the next frame draws every row.
     full: bool,
 }
@@ -214,6 +262,7 @@ impl Painter {
             out.extend_from_slice(FULL_RESET);
             self.shown.clear();
             self.modes = None;
+            self.style = None;
             self.full = false;
             self.size = (cols, rows);
         }
@@ -223,6 +272,8 @@ impl Painter {
         let visible = modes & mode::CURSOR_VISIBLE != 0;
         let cursor = grid.cursor();
         let (x, y) = view_offset(pane, cursor, visible, (cols, rows));
+        self.offset = (x, y);
+        self.pane = pane;
         let width = cols.min(pane.0.saturating_sub(x));
         for line in 0..rows {
             let row = match hint {
@@ -245,6 +296,18 @@ impl Painter {
             & PASSED_MODES
                 .iter()
                 .fold(mode::APPLICATION_KEYPAD, |all, m| all | m.0);
+        let style = grid.cursor_style();
+        if self.style != Some(style) {
+            out.extend_from_slice(format!("\x1b[{} q", style.decscusr()).as_bytes());
+            // DECSCUSR sets the blink too. The blink mode of the pane
+            // comes after it, so the local blink matches the pane.
+            let blinking = passed & mode::CURSOR_BLINKING != 0;
+            out.extend_from_slice(if blinking { b"\x1b[?12h" } else { b"\x1b[?12l" });
+            self.modes = self
+                .modes
+                .map(|known| (known & !mode::CURSOR_BLINKING) | (passed & mode::CURSOR_BLINKING));
+            self.style = Some(style);
+        }
         if self.modes != Some(passed) {
             write_modes(&mut out, self.modes, passed);
             self.modes = Some(passed);
@@ -447,27 +510,49 @@ mod tests {
 
     /// The part of the pane that a local terminal of another size shows.
     ///
-    /// The offset is 0 on an axis while the cursor fits. Else the cursor
-    /// column is in the center, and the cursor row is the last row. A
-    /// hidden cursor gives the top-left part, and so does a larger
-    /// terminal.
+    /// The cases follow the rule of tmux on each axis. The offset is 0
+    /// while the cursor fits. Within one view of the far edge, the view
+    /// ends at that edge. Else the cursor column is in the center, and the
+    /// cursor row is the last row. A hidden cursor gives the top-left
+    /// part, and so does a larger terminal.
     ///
-    /// Falsification: let a cursor past the width give the offset that
-    /// shows the right edge of the pane. The centered case goes RED.
+    /// Falsification: drop the far-edge branch of `axis_offset`. The
+    /// cursor at column 90 of a 100-column pane then gives the offset 60,
+    /// and the first case goes RED.
     #[test]
     fn view_follows_the_cursor() {
         let at = |col, row| Cursor { col, row };
-        assert_eq!(view_offset((100, 30), at(10, 5), true, (60, 20)), (0, 0));
-        assert_eq!(view_offset((100, 30), at(90, 28), true, (60, 20)), (60, 9));
+        // A pane of less than two views: the cursor fits, or the view
+        // ends at the far edge.
+        assert_eq!(view_offset((100, 30), at(90, 28), true, (60, 20)), (40, 10));
+        assert_eq!(view_offset((100, 30), at(50, 10), true, (60, 20)), (0, 0));
         assert_eq!(view_offset((100, 30), at(59, 19), true, (60, 20)), (0, 0));
-        assert_eq!(view_offset((100, 30), at(60, 20), true, (60, 20)), (30, 1));
+        assert_eq!(view_offset((100, 30), at(60, 20), true, (60, 20)), (40, 10));
+        // A pane of more than two views: the inner rule and both edges.
+        assert_eq!(
+            view_offset((200, 50), at(100, 30), true, (60, 20)),
+            (70, 11)
+        );
+        assert_eq!(
+            view_offset((200, 50), at(140, 30), true, (60, 20)),
+            (110, 11)
+        );
+        assert_eq!(
+            view_offset((200, 50), at(141, 31), true, (60, 20)),
+            (140, 30)
+        );
+        assert_eq!(
+            view_offset((200, 50), at(199, 49), true, (60, 20)),
+            (140, 30)
+        );
+        // A hidden cursor and a larger terminal.
         assert_eq!(view_offset((100, 30), at(90, 28), false, (60, 20)), (0, 0));
         assert_eq!(view_offset((100, 30), at(90, 28), true, (140, 40)), (0, 0));
         // A cursor at the pending wrap stands on the last column.
-        assert_eq!(view_offset((100, 30), at(100, 0), true, (60, 20)), (69, 0));
+        assert_eq!(view_offset((100, 30), at(100, 0), true, (60, 20)), (40, 0));
         // One axis fits and the other does not.
-        assert_eq!(view_offset((100, 30), at(90, 5), true, (140, 20)), (0, 0));
-        assert_eq!(view_offset((100, 30), at(90, 25), true, (140, 20)), (0, 6));
+        assert_eq!(view_offset((100, 30), at(90, 25), true, (140, 20)), (0, 10));
+        assert_eq!(view_offset((200, 50), at(90, 25), true, (60, 60)), (60, 0));
     }
 
     /// A frame draws the replica of the snapshot and its output.
@@ -568,58 +653,138 @@ mod tests {
 
     /// A frame clips the pane to the view of a local terminal.
     ///
-    /// The pane is 100 by 30, and the cursor is at column 90 and row 28.
-    /// A 60 by 20 terminal shows the columns 60 to 119 and the rows 9 to
-    /// 28. Past the pane edge the row is blank. With a hidden cursor the
-    /// terminal shows the top-left part. A 140 by 40 terminal shows the
+    /// Every cell of a 100 by 30 pane holds a character of a pattern. The
+    /// cursor at column 90 and row 28 gives a 60 by 20 terminal the
+    /// columns 40 to 99 and the rows 10 to 29. The cursor at column 50
+    /// and row 10 fits, so the view starts at the top left. A hidden
+    /// cursor gives the top-left part too. A 140 by 40 terminal shows the
     /// pane at the top left. The text of an earlier frame outside the
     /// pane goes away.
     ///
     /// Falsification: let the frame read the cells from column 0 always.
-    /// The clipped rows then differ, and the first assertion goes RED.
+    /// The clipped rows then differ, and the first view assertion goes
+    /// RED.
     #[test]
     fn frame_clips_to_the_view() {
         let mut source = PaneGrid::new(100, 30, 0);
-        let _ = source.feed(b"\x1b[1;1HTL\x1b[30;100HZ\x1b[29;85HCURSOR\x1b[29;100HE\x1b[29;91H");
+        let _ = source.feed(&pattern(100, 30));
+        let _ = source.feed(b"\x1b[29;91H");
         let mut replica = replica_of(&source);
+        let feed = |replica: &mut Replica, source: &mut PaneGrid, bytes: &[u8]| {
+            let _ = source.feed(bytes);
+            replica.take(&SessionMsg::Output {
+                pane: 1,
+                data: bytes.to_vec(),
+            });
+        };
+
         let mut small = PaneGrid::new(60, 20, 0);
         let _ = small.feed(&replica.frame(None, (60, 20)).expect("a frame"));
-        assert_eq!(
-            text_of(&small, 19),
-            format!("{}CURSOR{}E", " ".repeat(24), " ".repeat(9))
-        );
-        for row in 0..19 {
-            assert_eq!(text_of(&small, row), "", "row {row}");
-        }
-        assert_eq!(small.cursor(), Cursor { col: 30, row: 19 });
+        assert_view(&small, (40, 10));
+        assert_eq!(small.cursor(), Cursor { col: 50, row: 18 });
         assert_ne!(small.modes() & mode::CURSOR_VISIBLE, 0);
 
-        replica.take(&SessionMsg::Output {
-            pane: 1,
-            data: b"\x1b[?25l".to_vec(),
-        });
+        feed(&mut replica, &mut source, b"\x1b[11;51H");
         let _ = small.feed(&replica.frame(None, (60, 20)).expect("a frame"));
-        assert_eq!(text_of(&small, 0), "TL");
-        assert_eq!(text_of(&small, 19), "");
+        assert_view(&small, (0, 0));
+        assert_eq!(small.cursor(), Cursor { col: 50, row: 10 });
+
+        feed(&mut replica, &mut source, b"\x1b[29;91H\x1b[?25l");
+        let _ = small.feed(&replica.frame(None, (60, 20)).expect("a frame"));
+        assert_view(&small, (0, 0));
         assert_eq!(
             small.modes() & mode::CURSOR_VISIBLE,
             0,
             "the cursor stays hidden"
         );
 
+        feed(&mut replica, &mut source, b"\x1b[?25h");
         let mut large = PaneGrid::new(140, 40, 0);
         let _ = large.feed(b"\x1b[35;120HSTALE\x1b[5;130HOLD");
         let _ = large.feed(&replica.frame(None, (140, 40)).expect("a frame"));
-        assert_eq!(text_of(&large, 0), "TL");
-        assert_eq!(
-            text_of(&large, 28),
-            format!("{}CURSOR{}E", " ".repeat(84), " ".repeat(9))
-        );
-        assert_eq!(text_of(&large, 29), format!("{}Z", " ".repeat(99)));
-        for row in 30..40 {
-            assert_eq!(text_of(&large, row), "", "row {row}");
+        assert_view(&large, (0, 0));
+        assert_eq!(large.cursor(), Cursor { col: 90, row: 28 });
+    }
+
+    /// The frame gives the cursor style of the pane to the local terminal.
+    ///
+    /// The style goes out when it changes, and not again. The blink mode
+    /// of the pane follows it, so the local blink equals the blink of the
+    /// pane. A second grid that reads the output of the pane gives the
+    /// expected state.
+    ///
+    /// Falsification: let the frame never write the style. The local
+    /// style then stays the default, and the first style assertion goes
+    /// RED.
+    #[test]
+    fn frame_sets_the_cursor_style() {
+        let mut source = PaneGrid::new(20, 4, 0);
+        let mut replica = replica_of(&source);
+        let mut screen = PaneGrid::new(20, 4, 0);
+        let _ = screen.feed(&replica.frame(None, (20, 4)).expect("a frame"));
+        assert_eq!(screen.cursor_style(), CursorStyle::Default);
+        for bytes in [
+            b"\x1b[4 q".as_slice(),
+            b"\x1b[?12h",
+            b"\x1b[6 q",
+            b"\x1b[0 q",
+            b"\x1b[?12l",
+        ] {
+            let _ = source.feed(bytes);
+            replica.take(&SessionMsg::Output {
+                pane: 1,
+                data: bytes.to_vec(),
+            });
+            let frame = replica.frame(None, (20, 4)).expect("a frame");
+            let _ = screen.feed(&frame);
+            assert_eq!(screen.cursor_style(), source.cursor_style(), "{bytes:?}");
+            assert_eq!(
+                screen.modes() & mode::CURSOR_BLINKING,
+                source.modes() & mode::CURSOR_BLINKING,
+                "the blink after {bytes:?}"
+            );
+            let again = replica.frame(None, (20, 4)).expect("a frame");
+            assert!(
+                !String::from_utf8_lossy(&again).contains(" q"),
+                "an unchanged style is not written again"
+            );
         }
-        assert_eq!(text_of(&large, 4), "", "no text of an earlier frame");
+        assert_eq!(screen.cursor_style(), CursorStyle::Default);
+    }
+
+    /// The bytes that fill a grid with the pattern of the view tests.
+    fn pattern(cols: u16, rows: u16) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for row in 0..rows {
+            bytes.extend_from_slice(format!("\x1b[{};1H", row + 1).as_bytes());
+            bytes.extend_from_slice(pattern_row(row, cols).as_bytes());
+        }
+        bytes
+    }
+
+    /// The text of one row of the pattern. No two nearby cells match.
+    fn pattern_row(row: u16, cols: u16) -> String {
+        const SIGNS: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+        (0..usize::from(cols))
+            .map(|col| char::from(SIGNS[(col + 11 * usize::from(row)) % SIGNS.len()]))
+            .collect()
+    }
+
+    /// Check that a local screen shows the 100 by 30 pattern pane at an
+    /// offset, and blank cells outside the pane.
+    fn assert_view(screen: &PaneGrid, offset: (u16, u16)) {
+        let (cols, rows) = screen.size();
+        for row in 0..rows {
+            let pane_row = offset.1 + row;
+            let expected = if pane_row < 30 {
+                let start = usize::from(offset.0);
+                let end = (start + usize::from(cols)).min(100);
+                pattern_row(pane_row, 100)[start..end].to_string()
+            } else {
+                String::new()
+            };
+            assert_eq!(text_of(screen, row), expected, "row {row}");
+        }
     }
 
     /// The text of one row of a grid, without the blanks at its end.
