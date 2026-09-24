@@ -53,14 +53,6 @@ pub const DEFAULT_ROWS: u16 = 24;
 /// detach behind a paste, so the answer may never come.
 const DETACH_BOUND: Duration = Duration::from_millis(500);
 
-/// The largest number of key bytes that wait for the Service.
-///
-/// The loop of the attach reads the local keys while earlier keys wait.
-/// A detach key after a paste that the pane does not read thus still
-/// counts. Past this bound the loop reads no more keys until the Service
-/// takes some. ssh does the same at the end of its window.
-const KEY_BACKLOG_LIMIT: usize = 8 * 1024 * 1024;
-
 /// The longest time between two frames while output streams in.
 const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 
@@ -353,7 +345,9 @@ impl Signals {
 /// The loop never waits for a write. The messages for the Service wait
 /// in an [`Outbox`], and the writer task takes them one by one. The loop
 /// thus reads the keys, the events, the signals, and the timers also
-/// while the Service takes nothing.
+/// while the Service takes nothing. The keys that wait have no limit, so
+/// the loop always reads the local terminal and always sees the detach
+/// key.
 #[allow(clippy::too_many_arguments)]
 async fn attach_loop(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
@@ -416,7 +410,7 @@ async fn attach_loop(
                     Err(error) => return Outcome::Failed(ClientError::Protocol(error.to_string())),
                 }
             }
-            chunk = keys.recv(), if keys_open && outbox.takes_keys() => {
+            chunk = keys.recv(), if keys_open => {
                 let routed = match chunk {
                     Some(chunk) => input.feed(&replica.mouse_view(), &chunk),
                     // The local terminal closed: the client leaves.
@@ -492,16 +486,21 @@ fn deliver(
 ///
 /// The keys of consecutive reads join into `input` messages of at most
 /// [`session_msg::MAX_DATA_BYTES`]. A `resize` replaces a `resize` that
-/// waits last, and a `continue` never waits twice. The number of
-/// messages thus stays bounded by the key bytes, which
-/// [`KEY_BACKLOG_LIMIT`] bounds. A Target that sends `pause` without end
-/// adds no message.
+/// waits last, and a `continue` never waits twice. A Target that sends
+/// `pause` without end thus adds no message.
+///
+/// The keys that wait have no limit, as in tmux. The tmux server always
+/// reads the terminal of a client and keeps every key until the pane
+/// takes it. The attach loop thus always reads the local terminal, and
+/// it always sees the detach key. The attach refuses a standard input
+/// that is not a terminal. Only the keys that a person types or pastes
+/// can thus wait. The outbox holds each such key byte once, in messages
+/// of one data bound. A paste thus uses about its own size in memory
+/// until the Service takes it.
 #[derive(Debug, Default)]
 struct Outbox {
     /// The messages, oldest first.
     waiting: VecDeque<SessionMsg>,
-    /// The key bytes in `waiting`.
-    key_bytes: usize,
 }
 
 impl Outbox {
@@ -514,7 +513,6 @@ impl Outbox {
             {
                 let taken = keys.len().min(session_msg::MAX_DATA_BYTES - data.len());
                 data.extend_from_slice(&keys[..taken]);
-                self.key_bytes += taken;
                 keys = &keys[taken..];
                 continue;
             }
@@ -523,7 +521,6 @@ impl Outbox {
                 pane,
                 data: keys[..taken].to_vec(),
             });
-            self.key_bytes += taken;
             keys = &keys[taken..];
         }
     }
@@ -547,11 +544,6 @@ impl Outbox {
         self.waiting.push_back(message);
     }
 
-    /// Report whether the loop may read more keys.
-    fn takes_keys(&self) -> bool {
-        self.key_bytes < KEY_BACKLOG_LIMIT
-    }
-
     /// Report whether no message waits.
     fn is_empty(&self) -> bool {
         self.waiting.is_empty()
@@ -559,17 +551,12 @@ impl Outbox {
 
     /// Take the oldest message.
     fn pop(&mut self) -> Option<SessionMsg> {
-        let message = self.waiting.pop_front()?;
-        if let SessionMsg::Input { data, .. } = &message {
-            self.key_bytes = self.key_bytes.saturating_sub(data.len());
-        }
-        Some(message)
+        self.waiting.pop_front()
     }
 
     /// Drop every message that waits.
     fn clear(&mut self) {
         self.waiting.clear();
-        self.key_bytes = 0;
     }
 }
 
@@ -660,18 +647,22 @@ fn report(cat: &Catalog, error: &ClientError) -> i32 {
 mod tests {
     use super::*;
 
-    /// The outbox keeps the order of the messages and stays bounded.
+    /// The outbox keeps the order of the messages and every key.
     ///
     /// Keys of consecutive reads join into messages of at most one data
     /// bound, in order. A `resize` replaces the `resize` that waits last.
     /// A Target that sends `pause` without end adds one `continue` only.
-    /// The count of key bytes stops the reads at [`KEY_BACKLOG_LIMIT`], and
-    /// each message that goes out gives its bytes back.
+    /// A paste of 12 MiB in reads of 4096 bytes, with pauses and resizes
+    /// between the reads, keeps every byte in order. Each key message
+    /// holds one data bound at most, and the messages other than keys
+    /// stay few.
     ///
     /// Falsification: let `push` add every `continue`. The flood of pauses
-    /// then leaves many messages, and the count assertion goes RED.
+    /// then leaves many messages, and the order assertion goes RED. Let
+    /// `push_keys` drop the keys past 8 MiB, and the paste assertion goes
+    /// RED.
     #[test]
-    fn outbox_stays_bounded() {
+    fn outbox_keeps_every_key() {
         let mut outbox = Outbox::default();
         outbox.push_keys(1, b"ls");
         outbox.push_keys(1, b" -l\r");
@@ -704,19 +695,42 @@ mod tests {
         );
         assert!(outbox.is_empty());
 
-        let paste = vec![b'p'; session_msg::MAX_DATA_BYTES + 10];
-        while outbox.takes_keys() {
-            outbox.push_keys(1, &paste);
+        // A paste of 12 MiB, in the reads of a terminal. The bytes count
+        // up, so a lost or moved byte shows.
+        let paste: Vec<u8> = (0..12 * 1024 * 1024)
+            .map(|index: usize| u8::try_from(index % 251).unwrap_or(0))
+            .collect();
+        for (index, read) in paste.chunks(4096).enumerate() {
+            outbox.push_keys(1, read);
+            outbox.push(SessionMsg::Continue {});
+            if index % 64 == 0 {
+                outbox.push(SessionMsg::Resize { cols: 80, rows: 24 });
+            }
         }
-        assert!(outbox.key_bytes >= KEY_BACKLOG_LIMIT);
-        assert!(outbox.key_bytes < KEY_BACKLOG_LIMIT + paste.len());
-        let first = outbox.pop();
+        outbox.push(SessionMsg::Detach {});
+        let mut keys = Vec::with_capacity(paste.len());
+        let mut others = 0usize;
+        let mut last = None;
+        while let Some(message) = outbox.pop() {
+            match &message {
+                SessionMsg::Input { pane, data } => {
+                    assert_eq!(*pane, 1);
+                    assert!(
+                        data.len() <= session_msg::MAX_DATA_BYTES,
+                        "a key message holds one data bound at most"
+                    );
+                    keys.extend_from_slice(data);
+                }
+                _ => others += 1,
+            }
+            last = Some(message);
+        }
+        assert!(keys == paste, "every key of the paste waits, in order");
+        assert_eq!(last, Some(SessionMsg::Detach {}), "the detach comes last");
         assert!(
-            matches!(&first, Some(SessionMsg::Input { data, .. }) if data.len() == session_msg::MAX_DATA_BYTES),
-            "a key message holds one data bound at most"
+            others < 2 * paste.len() / session_msg::MAX_DATA_BYTES,
+            "the messages other than keys stay few: {others}"
         );
-        while outbox.pop().is_some() {}
-        assert_eq!(outbox.key_bytes, 0, "every key byte went out");
-        assert!(outbox.takes_keys());
+        assert!(outbox.is_empty());
     }
 }

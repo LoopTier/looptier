@@ -704,23 +704,31 @@ async fn detach_key_returns() {
     }
 }
 
-/// The paste of [`detach_returns_behind_an_unread_paste`]: more than the
+/// The paste of [`leaving_behind_a_paste_frees_the_target`]: more than the
 /// whole way of the keys to a pane holds.
 const PASTE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The paste of [`detach_returns_behind_an_unread_paste`]: more than the
+/// way of the keys to a pane, and more than the earlier limit of 8 MiB on
+/// the keys that wait in the client.
+const LARGE_PASTE_BYTES: usize = 12 * 1024 * 1024;
 
 /// A detach returns within one second also behind a paste that the pane
 /// never reads.
 ///
 /// The shell puts the pty of the pane in raw mode and runs `sleep`, so
-/// nothing reads the keys. The client gets a paste of 4 MiB and then the
+/// nothing reads the keys. The client gets a paste of 12 MiB and then the
 /// detach key. The paste fills the way to the pane, and the `detach`
-/// message waits behind it. The client still reads the whole paste, and
-/// it leaves within one second of the detach key. The exit code is 0,
-/// the return line shows, and the terminal is back in its mode.
+/// message waits behind it. The keys that wait in the client have no
+/// limit, so the client reads the whole paste and the detach key. It
+/// leaves within one second of the detach key. The exit code is 0, the
+/// return line shows, and the terminal is back in its mode.
 ///
 /// Falsification: drop the bounded wait for `detached` (the `detach_wait`
 /// branch of the attach loop). The client then waits for an answer that
-/// never comes, and the exit assertion goes RED.
+/// never comes, and the exit assertion goes RED. Let the attach loop read
+/// no keys while 8 MiB of keys wait. The client then never reads the
+/// detach key, and the assertion on the whole paste goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn detach_returns_behind_an_unread_paste() {
     let fixture = Fixture::start(1).await;
@@ -737,7 +745,7 @@ async fn detach_returns_behind_an_unread_paste() {
         shell.screen_text()
     );
     let modes = PtyClient::modes_of_new_pty();
-    let mut keys = vec![b'p'; PASTE_BYTES];
+    let mut keys = vec![b'p'; LARGE_PASTE_BYTES];
     keys.extend_from_slice(DETACH);
     let typed = shell.type_in_background(keys);
     let pressed = typed
