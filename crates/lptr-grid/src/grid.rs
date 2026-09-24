@@ -70,7 +70,11 @@ impl Compact {
 /// cluster reference with the `CLUSTER` bit. Bits 24 to 29 of a reference
 /// hold the length. Bits 0 to 23 hold the offset into the cluster bytes
 /// of the line.
+///
+/// `repr(C)` keeps the field order, so the layout is stable. The fields
+/// are four `u32` words, one `u16`, and one `u8`: 20 bytes with the padding.
 #[derive(Clone, Copy)]
+#[repr(C)]
 struct Extended {
     text: u32,
     fg: u32,
@@ -462,8 +466,8 @@ impl Line {
     /// Erases the halves of wide characters that lost their other half.
     ///
     /// A wide character keeps its padding cells right after it. An erase or
-    /// a move of cells can cut that pair. The rest of the pair then becomes
-    /// an empty cell.
+    /// a move of cells can cut a character from its padding. The part that
+    /// stays then becomes an empty cell.
     pub(crate) fn repair_wide(&mut self) {
         let len = self.cells.len();
         let mut x = 0;
@@ -639,7 +643,9 @@ mod tests {
     #[test]
     fn encoding_sizes() {
         assert_eq!(COMPACT_BYTES, 5);
+        assert_eq!(std::mem::align_of::<Compact>(), 1);
         assert_eq!(EXTENDED_BYTES, 20);
+        assert_eq!(std::mem::align_of::<Extended>(), 4);
     }
 
     #[test]

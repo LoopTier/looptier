@@ -335,8 +335,8 @@ fn final_print(screen: &Screen) -> Option<FinalPrint> {
         (None, Some(at)) => {
             let keep: String = chars[..at].iter().collect();
             let tail: String = chars[at..].iter().collect();
-            let pair = at == 2 && chars[..2].iter().all(|&c| width::is_regional(c));
-            let keep_width = if pair { 2 } else { first };
+            let flag = at == 2 && chars[..2].iter().all(|&c| width::is_regional(c));
+            let keep_width = if flag { 2 } else { first };
             let before = Cell {
                 glyph: Glyph::from_bytes(keep.as_bytes()),
                 width: u8::try_from(keep_width).ok()?,
