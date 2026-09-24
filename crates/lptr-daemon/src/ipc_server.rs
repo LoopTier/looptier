@@ -846,9 +846,9 @@ async fn handle_grant_allow_flow(
         Ok(Some(view)) => view,
         Ok(None) => {
             // The wire task exited before the view. Check why:
-            // a requester that left is not an error.
+            // a cancel of the requester is not an error.
             if let Ok(outcome) = handles.result_rx.await
-                && outcome.requester_left()
+                && outcome.cancelled_by_requester()
             {
                 return send_cancelled_final(writer, &ip.id).await;
             }
@@ -950,7 +950,7 @@ async fn handle_grant_allow_flow(
     // requester cancel from an internal failure.
     if handles.pick_tx.send(pick).is_err() {
         if let Ok(outcome) = handles.result_rx.await
-            && outcome.requester_left()
+            && outcome.cancelled_by_requester()
         {
             return send_cancelled_final(writer, &ip.id).await;
         }
@@ -973,9 +973,10 @@ async fn handle_grant_allow_flow(
         },
     };
 
-    // A requester that left gets a normal final, not an error. The CLI
-    // then prints it without the error prefix.
-    if wire_outcome.requester_left() {
+    // A cancel of the requester gets a normal final, not an error. The
+    // CLI then prints it without the error prefix. A closed stream of the
+    // requester reads as a failed link.
+    if wire_outcome.cancelled_by_requester() {
         return send_cancelled_final(writer, &ip.id).await;
     }
 
@@ -1073,7 +1074,7 @@ where
 
     let state = if outcome.linked {
         "linked"
-    } else if outcome.requester_left() {
+    } else if outcome.cancelled_by_requester() {
         "cancelled"
     } else {
         "failed"
@@ -3186,7 +3187,7 @@ mod tests {
     /// Falsification: drop `result_tx` before sending the outcome
     /// (so `result_rx` returns Err). Then the handler falls through
     /// to the generic error path. The assertion "the outcome must
-    /// report the requester that left" goes RED.
+    /// report the cancel of the requester" goes RED.
     #[tokio::test]
     async fn wire_exit_before_pick_delivers_cancel() {
         use crate::InboundDecisionRegistry;
@@ -3243,8 +3244,8 @@ mod tests {
         // The IPC handler reads the result. It must find the cancel.
         let wire_outcome = handles.result_rx.await.expect("result recv must succeed");
         assert!(
-            wire_outcome.requester_left(),
-            "the outcome must report the requester that left"
+            wire_outcome.cancelled_by_requester(),
+            "the outcome must report the cancel of the requester"
         );
     }
 

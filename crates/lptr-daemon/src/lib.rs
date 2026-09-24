@@ -270,17 +270,13 @@ pub struct ResponderOutcome {
 }
 
 impl ResponderOutcome {
-    /// Report whether the requester left the flow before its end.
+    /// Report whether the requester ended the flow with `link_cancel`.
     ///
-    /// A `link_cancel` of the requester and a close of its stream both
-    /// count. The command of this end reports both as the cancel of the
-    /// requester. The IPC reply of this version does the same.
-    pub fn requester_left(&self) -> bool {
-        matches!(
-            self.end,
-            lptr_trust::wire::FlowEnd::CancelledByRequester
-                | lptr_trust::wire::FlowEnd::ClosedByPeer
-        )
+    /// Only that end reads as a cancel at the command of this end. A
+    /// closed stream of the requester is a failed flow. The command then
+    /// reports the failure and exits with code 1.
+    pub fn cancelled_by_requester(&self) -> bool {
+        self.end == lptr_trust::wire::FlowEnd::CancelledByRequester
     }
 }
 

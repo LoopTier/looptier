@@ -810,6 +810,9 @@ enum Way {
     RequesterCancels,
     /// The dialer closes the stream in the verification.
     RequesterCloses,
+    /// The dialer closes the stream after a correct pick, before its
+    /// `link_ack`.
+    RequesterClosesAfterPick,
     /// The owner of the responder never answers.
     OwnerSilent,
     /// The person at the responder picks a wrong card.
@@ -838,6 +841,7 @@ impl Way {
         match self {
             Way::RequesterCancels
             | Way::RequesterCloses
+            | Way::RequesterClosesAfterPick
             | Way::OwnerSilent
             | Way::WrongPick
             | Way::OwnerDenies
@@ -859,7 +863,7 @@ impl Way {
     fn expected(self) -> (FlowEnd, bool) {
         match self {
             Way::RequesterCancels | Way::UserCancels => (FlowEnd::CancelledByRequester, false),
-            Way::RequesterCloses => (FlowEnd::ClosedByPeer, false),
+            Way::RequesterCloses | Way::RequesterClosesAfterPick => (FlowEnd::ClosedByPeer, false),
             // The dialer reads the close before the target answers. The
             // command reads that end as an error.
             Way::TargetCloses => (FlowEnd::ClosedByPeer, true),
@@ -885,6 +889,11 @@ async fn drive_way_peer(io: DuplexStream, local: DeviceId, way: Way) -> Option<S
                 Way::RequesterCancels => script.send(&LinkMsg::LinkCancel {}).await?,
                 Way::RequesterCloses => {
                     script.expect(is_start).await?;
+                    return None;
+                }
+                Way::RequesterClosesAfterPick => {
+                    script.expect(is_start).await?;
+                    script.expect(is_ok_result).await?;
                     return None;
                 }
                 Way::WrongPick => {
@@ -941,7 +950,7 @@ async fn run_way(way: Way) -> Option<FlowEnd> {
     // flow in its state.
     let pick = match way {
         Way::WrongPick | Way::DialerWrongPick => Some(1),
-        Way::Linked | Way::GrantLinked => Some(0),
+        Way::Linked | Way::GrantLinked | Way::RequesterClosesAfterPick => Some(0),
         _ => None,
     };
     let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
@@ -1013,21 +1022,22 @@ async fn run_way(way: Way) -> Option<FlowEnd> {
 
 /// The result and the log line name the true end of each flow.
 ///
-/// Each end of a flow runs six ways to its end. At the responder the
-/// dialer cancels, or the dialer closes the stream. The owner never
-/// answers, or the person picks a wrong card. The owner denies, or the
-/// flow links. At the initiator the user cancels, or the target closes
-/// the stream. The person picks no card, or picks a wrong card. The
-/// target denies, or the flow links.
+/// Each end of a flow runs its ways to the end. At the responder the
+/// dialer cancels, or the dialer closes the stream. The dialer can also
+/// close the stream after a correct pick, before its `link_ack`. The
+/// owner never answers, or the person picks a wrong card. The owner
+/// denies, or the flow links. At the initiator the user cancels, or the
+/// target closes the stream. The person picks no card, or picks a wrong
+/// card. The target denies, or the flow links.
 ///
 /// Each result names its end: cancelled by the requester, closed by
 /// the peer, expired, failed, denied, or linked. A close of the stream
-/// is no cancel of the requester. Two ends reach the command as an
-/// error, so their log line names the end alone. Each flow writes one
-/// log line with its role and its end.
+/// is no cancel of the requester, also after the pick. Two ends reach
+/// the command as an error, so their log line names the end alone.
+/// Each flow writes one log line with its role and its end.
 ///
 /// Falsification: name a closed stream as the cancel of the requester
-/// in `read_failure_end` of `lptr-trust/src/wire.rs`. The two rows of a
+/// in `read_failure_end` of `lptr-trust/src/wire.rs`. The rows of a
 /// closed stream then go RED.
 #[tokio::test(start_paused = true)]
 async fn flow_end_names_the_way() {
@@ -1035,6 +1045,7 @@ async fn flow_end_names_the_way() {
     let ways = [
         Way::RequesterCancels,
         Way::RequesterCloses,
+        Way::RequesterClosesAfterPick,
         Way::OwnerSilent,
         Way::WrongPick,
         Way::OwnerDenies,
