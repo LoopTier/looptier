@@ -1023,6 +1023,7 @@ fn terminal_error(code: &str) -> IpcError {
         msg::ERR_SIZE_TOO_LARGE => "error-size-too-large",
         msg::ERR_HOLDER_VERSION => "error-holder-version",
         msg::ERR_HOLDER_LOST => "error-holder-lost",
+        msg::ERR_HOLDER_UNAVAILABLE => "error-holder-unavailable",
         msg::ERR_CONTROL_CLIENT => "error-control-client",
         other => return exec_error(other),
     };

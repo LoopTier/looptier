@@ -691,6 +691,18 @@ pub enum HolderError {
         waited: Duration,
     },
 
+    /// The started process ended, and no holder answered inside the bound.
+    #[error(
+        "the started session holder ended ({status}), and no holder answered within {} ms",
+        waited.as_millis()
+    )]
+    StartExited {
+        /// The exit status of the started process.
+        status: std::process::ExitStatus,
+        /// The bound of the wait.
+        waited: Duration,
+    },
+
     /// The two holder protocol ranges do not meet.
     #[error("the holder protocol ranges do not meet: this end {ours}, the peer {peer}")]
     Version {

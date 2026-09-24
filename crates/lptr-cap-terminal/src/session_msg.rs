@@ -71,6 +71,8 @@ pub const ERR_RESULT_NOT_FOUND: &str = "result_not_found";
 pub const ERR_HOLDER_VERSION: &str = "holder_version";
 /// The error code of a holder that died.
 pub const ERR_HOLDER_LOST: &str = "holder_lost";
+/// The error code of a holder that did not start or does not answer.
+pub const ERR_HOLDER_UNAVAILABLE: &str = "holder_unavailable";
 /// The error code of a pane size outside the limits.
 pub const ERR_SIZE_TOO_LARGE: &str = "size_too_large";
 

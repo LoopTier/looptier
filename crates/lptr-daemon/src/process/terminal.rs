@@ -23,8 +23,8 @@ use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
 use lptr_cap_terminal::session_msg::{
-    self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_SESSION_NOT_FOUND, HolderState,
-    MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg,
+    self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
+    ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg,
 };
 use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
@@ -266,11 +266,7 @@ impl TerminalService {
     /// A request that creates a session starts the holder when none
     /// answers. Every other request only connects.
     async fn connect_holder(&self, request: &SessionMsg) -> Result<HolderConnection, HolderError> {
-        let starts = matches!(
-            request,
-            SessionMsg::SessionNew { .. } | SessionMsg::ExecStart { session: None, .. }
-        );
-        if !starts {
+        if !starts_holder(request) {
             return connect(&self.data_dir).await;
         }
         let Some(exe) = self.holder_exe() else {
@@ -278,13 +274,7 @@ impl TerminalService {
                 path: lptr_cap_terminal::holder::socket::socket_path(&self.data_dir),
             });
         };
-        let started = connect_or_start(&self.data_dir, &exe).await;
-        if let Err(error) = &started {
-            // The line names the fault of the start. It holds no field of
-            // the request.
-            tracing::warn!("session holder start failed: {error}");
-        }
-        started
+        connect_or_start(&self.data_dir, &exe).await
     }
 }
 
@@ -321,15 +311,25 @@ async fn write_body(writer: &mut tokio::net::unix::OwnedWriteHalf, body: &[u8]) 
     lptr_ipc::write_frame(writer, body).await.is_ok() && writer.flush().await.is_ok()
 }
 
+/// Report whether a request starts the holder when none answers.
+fn starts_holder(request: &SessionMsg) -> bool {
+    matches!(
+        request,
+        SessionMsg::SessionNew { .. } | SessionMsg::ExecStart { session: None, .. }
+    )
+}
+
 /// Answer a request that no holder serves.
 ///
 /// Without a holder, a list shows no session, and every other request
-/// names no session. A holder of another protocol range makes the list
-/// show `needs_restart`, and every other request gets `holder_version`.
-/// Every other fault gives `holder_lost`.
+/// that starts no holder names no session. A holder of another protocol
+/// range makes the list show `needs_restart`, and every other request
+/// gets `holder_version`. Every other fault gives `holder_unavailable`:
+/// the start failed, or the holder did not answer. One warn line then
+/// names the cause. It holds no field of the request.
 async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, error: &HolderError) {
     let state = match error {
-        HolderError::NotRunning { .. } => Some(HolderState::Absent),
+        HolderError::NotRunning { .. } if !starts_holder(request) => Some(HolderState::Absent),
         HolderError::Version { .. } => Some(HolderState::NeedsRestart),
         _ => None,
     };
@@ -339,9 +339,12 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
             list: Vec::new(),
             more: false,
         },
-        (_, Some(HolderState::Absent)) => error_msg(ERR_SESSION_NOT_FOUND),
         (_, Some(HolderState::NeedsRestart)) => error_msg(ERR_HOLDER_VERSION),
-        _ => error_msg(ERR_HOLDER_LOST),
+        (_, Some(_)) => error_msg(ERR_SESSION_NOT_FOUND),
+        (_, None) => {
+            tracing::warn!("session holder unavailable: {error}");
+            error_msg(ERR_HOLDER_UNAVAILABLE)
+        }
     };
     if let Ok(body) = session_msg::encode(&answer) {
         let _ = sender.send(body).await;

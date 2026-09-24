@@ -298,6 +298,7 @@ error-resource-exhausted = the target point has no free process or file descript
 error-size-too-large = the terminal size is outside the limits: 1 to 10000 columns and rows, and at most 16 MiB of cells
 error-holder-version = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
 error-holder-lost = the session holder of the target point ended, and its terminal sessions are gone
+error-holder-unavailable = the session holder of the target point did not start. The log of the Service on the target point names the cause.
 error-control-client = a control client sends no keys
 error-not-a-terminal = this command needs a terminal on its input and its output. Use `terminal new -d` to start a session without one.
 error-detach-keys-invalid = the detach key sequence "{ $keys }" is not valid. Use a comma list of keys, such as ctrl-\,d, or the value none.

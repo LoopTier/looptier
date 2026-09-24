@@ -7,7 +7,9 @@
 
 mod common;
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::ServiceProcess;
@@ -20,6 +22,8 @@ use lptr::client::{open_connection, read_server_msg, send_request};
 use lptr::i18n::Catalog;
 use lptr_cap_terminal::session_msg::{ERR_HOLDER_LOST, SessionMsg, decode};
 use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
+use tracing_subscriber::EnvFilter;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// The bound of every wait of these cases.
 const WAIT_BOUND: Duration = Duration::from_secs(20);
@@ -194,6 +198,101 @@ async fn holder_death_is_reported() {
     let second_holder = holder_pids(fixture.target.dir());
     assert_eq!(second_holder.len(), 1, "one new holder runs");
     assert_ne!(second_holder, first_holder, "the holder is new");
+}
+
+/// The log lines of the Services inside the test process.
+#[derive(Clone, Default)]
+struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// The captured log as text.
+    fn text(&self) -> String {
+        let bytes = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+}
+
+impl Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A holder that cannot start gives `holder_unavailable`.
+///
+/// The Target starts `/usr/bin/false` in place of the holder binary. That
+/// process exits at once, so no holder answers. `terminal new -d` then
+/// prints the `holder_unavailable` line and exits with code 1. One warn
+/// line of the Target names the cause: the exit of the started process.
+/// No holder runs after the attempt.
+///
+/// Every task of the Services runs on the thread of the test, so the log
+/// capture of that thread holds the lines of the Target.
+///
+/// Falsification: in `answer_without_holder` of `process/terminal.rs`,
+/// answer `holder_lost` for a failed start again. The stderr assertion
+/// then goes RED.
+#[tokio::test]
+async fn holder_start_failure() {
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    let _log = tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new("warn"))
+        .with_writer(move || writer.clone())
+        .with_target(false)
+        .with_ansi(false)
+        .finish()
+        .set_default();
+
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    fixture
+        .target
+        .daemon()
+        .terminal()
+        .set_holder_exe(PathBuf::from("/usr/bin/false"));
+    let prefix = fixture.target_prefix();
+    let started = fixture
+        .controller_run(0, &["terminal", "new", &prefix, "-d"])
+        .await;
+    assert_eq!(started.code, 1, "a failed start gives the exit code 1");
+    assert!(
+        squash(&started.stderr).contains(&squash(&english().get("error-holder-unavailable"))),
+        "the command prints the holder_unavailable line: {}",
+        started.stderr
+    );
+    assert!(started.stdout.is_empty(), "the command prints no name");
+
+    let log = sink.text();
+    let lines: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("session holder unavailable"))
+        .collect();
+    assert_eq!(lines.len(), 1, "one warn line: {log}");
+    assert!(
+        lines[0].contains("WARN"),
+        "the line is a warning: {}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("exit status: 1"),
+        "the line names the exit of the started process: {}",
+        lines[0]
+    );
+    assert!(
+        holder_pids(fixture.target.dir()).is_empty(),
+        "no holder runs"
+    );
 }
 
 /// A terminal session survives a stop and a start of the Service.

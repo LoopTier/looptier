@@ -8,10 +8,11 @@
 
 use std::io;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::net::UnixStream;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 use crate::holder::HolderError;
@@ -121,6 +122,9 @@ pub async fn connect(data_dir: &Path) -> Result<HolderConnection, HolderError> {
 /// <data-dir> holder`. It then connects again every 20 milliseconds until
 /// [`START_BOUND`] passes. Two callers can start two holders at once. The
 /// holder lock lets one of them run, and the other exits at once.
+///
+/// When no holder answers within the bound, the error names the exit of
+/// the started process, if it ended.
 pub async fn connect_or_start(
     data_dir: &Path,
     exe: &Path,
@@ -129,7 +133,7 @@ pub async fn connect_or_start(
         Err(HolderError::NotRunning { .. }) => {}
         other => return other,
     }
-    start(data_dir, exe)?;
+    let mut exited = start(data_dir, exe)?;
     let deadline = Instant::now() + START_BOUND;
     loop {
         match connect(data_dir).await {
@@ -137,8 +141,14 @@ pub async fn connect_or_start(
                 tokio::time::sleep(RETRY_STEP).await;
             }
             Err(HolderError::NotRunning { .. }) => {
-                return Err(HolderError::StartTimeout {
-                    waited: START_BOUND,
+                return Err(match exited.try_recv() {
+                    Ok(status) => HolderError::StartExited {
+                        status,
+                        waited: START_BOUND,
+                    },
+                    Err(_) => HolderError::StartTimeout {
+                        waited: START_BOUND,
+                    },
                 });
             }
             other => return other,
@@ -166,7 +176,9 @@ pub async fn connect_or_start(
 /// zombie stays while the Service runs. A double fork would give the same
 /// session with one more process. The command sets no process group:
 /// `setsid` fails in a process that already leads a group.
-fn start(data_dir: &Path, exe: &Path) -> Result<(), HolderError> {
+///
+/// The answer gives the exit status of the started process when it ends.
+fn start(data_dir: &Path, exe: &Path) -> Result<oneshot::Receiver<ExitStatus>, HolderError> {
     // The child runs in `/`, so a relative path would name another
     // directory there.
     let data_dir = std::path::absolute(data_dir).map_err(|source| HolderError::Io {
@@ -203,8 +215,11 @@ fn start(data_dir: &Path, exe: &Path) -> Result<(), HolderError> {
     // The task reaps the holder when it ends. A holder that lost the lock
     // ends at once. The winner runs on, and the task waits for it. The
     // task ends with the runtime, and the holder then runs on alone.
+    let (exit_tx, exited) = oneshot::channel();
     tokio::spawn(async move {
-        let _ = child.wait().await;
+        if let Ok(status) = child.wait().await {
+            let _ = exit_tx.send(status);
+        }
     });
-    Ok(())
+    Ok(exited)
 }
