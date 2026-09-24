@@ -99,6 +99,8 @@ mod width;
 use decode::Decoder;
 use screen::Screen;
 
+pub use cell::{Cell, Color, attr};
+
 /// The bits of [`Snapshot::modes`]. The crate documentation lists them.
 pub mod mode {
     /// The cursor is visible (DECTCEM, private mode 25).
@@ -285,21 +287,54 @@ impl PaneGrid {
 
     /// Takes a snapshot of the state.
     pub fn snapshot(&self) -> Snapshot {
-        let screen = &self.screen;
-        let mut modes = screen.modes & mode::SCREEN_BITS;
-        if screen.alternate_on() {
+        let (cols, rows) = self.size();
+        Snapshot {
+            cols,
+            rows,
+            cursor: self.cursor(),
+            modes: self.modes(),
+            data: snapshot::encode(&self.screen, &self.decoder.tail()),
+        }
+    }
+
+    /// The size in cells: the columns and the rows.
+    pub fn size(&self) -> (u16, u16) {
+        (to_u16(self.screen.cols), to_u16(self.screen.rows))
+    }
+
+    /// The cursor position.
+    pub fn cursor(&self) -> Cursor {
+        Cursor {
+            col: to_u16(self.screen.cx),
+            row: to_u16(self.screen.cy),
+        }
+    }
+
+    /// The modes as a bit set of the [`mode`] constants.
+    pub fn modes(&self) -> u32 {
+        let mut modes = self.screen.modes & mode::SCREEN_BITS;
+        if self.screen.alternate_on() {
             modes |= mode::ALTERNATE_SCREEN;
         }
-        Snapshot {
-            cols: to_u16(screen.cols),
-            rows: to_u16(screen.rows),
-            cursor: Cursor {
-                col: to_u16(screen.cx),
-                row: to_u16(screen.cy),
-            },
-            modes,
-            data: snapshot::encode(screen, &self.decoder.tail()),
+        modes
+    }
+
+    /// Reads at most `count` visible cells of row `row`, from column `col`.
+    ///
+    /// A client draws a part of the pane with this view. A wide character
+    /// gives its cell and then a padding cell of width 0. A part that
+    /// starts on the second column of a wide character thus starts with a
+    /// padding cell. A row or a column past the screen gives no cells.
+    pub fn cells(&self, row: u16, col: u16, count: u16) -> Vec<Cell> {
+        let screen = &self.screen;
+        let (row, col) = (usize::from(row), usize::from(col));
+        if row >= screen.rows {
+            return Vec::new();
         }
+        let end = col.saturating_add(usize::from(count)).min(screen.cols);
+        (col..end)
+            .map(|x| screen.clipped_cell(&screen.lines, x, row))
+            .collect()
     }
 
     /// Returns scrollback lines as colored text, oldest first.
