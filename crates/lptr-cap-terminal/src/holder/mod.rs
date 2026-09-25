@@ -1805,11 +1805,11 @@ mod tests {
     /// control client, change nothing.
     ///
     /// Client A is interactive at 80 by 24, and client C is a control
-    /// client. Neither is paused. A and C each send `continue`: no client
-    /// gets a snapshot, as tmux ignores it for a pane that is not paused.
-    /// C then sends a resize of 0 by 0 and one of 100 by 30: no client gets
-    /// `resized` or an error, and the pty keeps 24 rows by 80 columns. Both
-    /// clients stay attached, and A still reaches the shell.
+    /// client. Neither is paused. A and C each send `continue`. No client
+    /// gets a snapshot: tmux ignores a continue for a pane that is not
+    /// paused. C then sends a resize of 0 by 0 and one of 100 by 30. No
+    /// client gets `resized` or an error. The pty keeps 24 rows by 80
+    /// columns. Both clients stay attached, and A still reaches the shell.
     ///
     /// Falsification: let `PaneCmd::Continue` send a snapshot to a client
     /// that is not paused. The first assertion then goes RED.

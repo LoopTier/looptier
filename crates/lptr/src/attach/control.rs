@@ -164,8 +164,8 @@ impl LineRenderer {
 
     /// Render one event as one line.
     ///
-    /// The answer is nothing while a split event waits for its last part,
-    /// and for a message that is no event of an attach.
+    /// The answer is nothing while a split event waits for its last part.
+    /// A message that is no event of an attach also gives nothing.
     pub fn event(&mut self, message: &SessionMsg, time_ms: u64) -> Option<String> {
         let mut fields = Map::new();
         let pane = match message {
@@ -522,7 +522,8 @@ fn read_requests() -> io::Result<mpsc::Receiver<RequestLine>> {
 /// The thread writes and flushes each line of the channel. A write waits
 /// while the reader of the output takes nothing, and the loop of the
 /// client goes on meanwhile. The answer channel gives the end of the
-/// thread: nothing after the last line, or the error of a failed write.
+/// thread. It holds nothing after the last line, or the error of a failed
+/// write.
 fn print_lines() -> io::Result<(mpsc::Sender<String>, oneshot::Receiver<io::Result<()>>)> {
     let (lines_tx, mut lines) = mpsc::channel::<String>(PRINT_DEPTH);
     let (end_tx, end) = oneshot::channel();
@@ -661,8 +662,8 @@ impl Control {
     /// The loop of one control client.
     ///
     /// The loop reads the Service only while no rendered line waits. A
-    /// reader of the output that takes nothing thus holds the Service, and
-    /// the credit of the stream holds the Target. The loop still reads the
+    /// reader of the output that takes nothing thus holds the Service. The
+    /// credit of the stream then holds the Target. The loop still reads the
     /// requests, so a `detach` and the end of the input always go out.
     async fn run(&mut self) -> Outcome {
         loop {
@@ -870,12 +871,13 @@ mod tests {
 
     /// Every line carries the common keys, and the bytes cross exactly.
     ///
-    /// The renderer takes `attached`, two outputs, a snapshot in two parts,
-    /// `resized`, `pause`, the snapshot after a `continue`, a scrollback
-    /// answer in two parts, `pane_exit`, `error`, `detached`, and
-    /// `session_exit`. Each line is one JSON object with `v` 1, a `seq`
-    /// that counts from 1, the time, the type, and the session ID. `pane`
-    /// is the pane ID, and null on an event of the whole session. UTF-8
+    /// The renderer takes `attached`, two outputs, and a snapshot in two
+    /// parts. It then takes `resized`, `pause`, and the snapshot after a
+    /// `continue`. A scrollback answer in two parts follows. The last events
+    /// are `pane_exit`, `error`, `detached`, and `session_exit`. Each line
+    /// is one JSON object. It has `v` 1, a `seq` that counts from 1, the
+    /// time, the type, and the session ID. `pane` is the pane ID, and null
+    /// on an event of the whole session. UTF-8
     /// output stands as text, and the bytes `ff fe` stand as base64. Each
     /// decodes to the exact bytes. The split parts give one line each. The
     /// snapshot after the pause echoes the ID of the `continue`, and

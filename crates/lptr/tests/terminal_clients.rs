@@ -389,8 +389,8 @@ impl Drop for ControlClient {
 /// 80 by 24 and logs each event that it receives. A control client
 /// attaches. A prints ASCII and UTF-8 text, then the bytes `ff fe`, then a
 /// marker. The control client prints one JSON object per line. Each line
-/// carries `v` 1, a `seq` that counts from 1, the time in Unix
-/// milliseconds, the type, the session ID, and `pane`. `pane` is the pane
+/// carries `v` 1 and a `seq` that counts from 1. It also carries the time
+/// in Unix milliseconds, the type, the session ID, and `pane`. `pane` is the pane
 /// ID, and null on an event of the whole session. The UTF-8 text stands as
 /// `utf8`, and the chunk with `ff fe` as `base64`. The output bytes of the
 /// control client, decoded, equal the last output bytes that the replica
@@ -516,8 +516,8 @@ async fn interactive_and_control_same_output() {
     assert!(!help.contains("--control"), "the flag is hidden: {help}");
 }
 
-/// Type a line that prints the size of the pty and the SIGWINCH count,
-/// and wait until the screen shows the expected line.
+/// Type a line that prints the size of the pty and the SIGWINCH count.
+/// Then wait until the screen shows the expected line.
 fn size_step(client: &mut PtyClient, tag: &str, expected: &str) {
     client.type_bytes(
         format!("printf '{tag}-%s-w%s\\n' \"$(stty size | tr ' ' x)\" \"$w\"\r").as_bytes(),
@@ -573,8 +573,8 @@ fn resizes(events: &[SessionMsg]) -> Vec<(u16, u16)> {
 /// control client attaches: still 24 80, and no SIGWINCH. B detaches: 30
 /// 100. A resizes its terminal to 120 by 40: 40 120, and the shell gets one
 /// more SIGWINCH. A gets `resized` and a snapshot of that size at each of
-/// the three changes, and nothing at the attach of the control client. The
-/// control client gets `resized` and a snapshot at the last two changes. B
+/// the three changes. A gets nothing at the attach of the control client.
+/// The control client gets `resized` and a snapshot at the last two changes. B
 /// gets its snapshot at 80 by 24 when it attaches.
 ///
 /// Falsification: let `apply_size` pick the oldest interactive client.
@@ -643,22 +643,22 @@ async fn latest_interactive_sets_size() {
     assert!(resizes(&b).is_empty(), "no size change while B is attached");
 }
 
-/// A paused control client never slows the shell or the other client,
-/// and an interactive client that stalls resumes by itself.
+/// A paused control client never slows the shell or the other client. An
+/// interactive client that stalls resumes by itself.
 ///
 /// Client A attaches on the pty harness and logs its events. A control
 /// client attaches, and its reader then stops. A runs `seq 1 2000000` and
 /// a marker. A shows the marker before the reader of the control client
 /// resumes, 10 seconds later. The output reaches A without a gap of 3
-/// seconds: a wait for the paused client would take the 5 seconds of the
+/// seconds. A wait for the paused client would take the 5 seconds of the
 /// pause bound. When the reader resumes, the control client prints
 /// `pause`. It still runs, `terminal show` still lists it, and it prints
 /// no output until `continue`. A `continue` request gives a snapshot that
 /// echoes its ID and shows the marker, and output follows it.
 ///
 /// Then the terminal of A stalls while A runs the output again with a new
-/// marker. A resumes when its terminal reads again, with no key: its log
-/// holds `pause`, then a snapshot, and its screen shows the new marker.
+/// marker. A resumes with no key when its terminal reads again. Its log
+/// holds `pause`, then a snapshot. Its screen shows the new marker.
 ///
 /// Falsification: let the pane read no pty output while a client holds
 /// more than 64 events (`pane::run`). A then waits for the paused client,

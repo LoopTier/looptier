@@ -73,7 +73,7 @@ const ATTACH_BOUND: Duration = Duration::from_secs(90);
 /// The variable that names the event log of a test build.
 ///
 /// A test build of the attach client appends each event that it receives
-/// to this file: one line per event, the base64 form of its message body.
+/// to this file. Each line is the base64 form of one message body.
 /// A test then compares the events of an interactive client with those of
 /// a control client. The log shares no code with the control client. A
 /// release build never reads the variable.
