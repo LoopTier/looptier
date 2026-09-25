@@ -216,6 +216,12 @@ enum TerminalAction {
         /// The detach key sequence in the docker format, or `none`.
         #[arg(long, value_parser = commands::terminal::parse_detach_keys)]
         detach_keys: Option<String>,
+        /// Read the session as data: one JSON line per event, and no keys.
+        ///
+        /// The flag serves programs. The help output hides it. A control
+        /// client has no detach key: the end of its input detaches.
+        #[arg(long, hide = true, conflicts_with = "detach_keys")]
+        control: bool,
     },
     /// List the terminal sessions of a Point.
     ///
@@ -524,7 +530,16 @@ fn main() {
             TerminalAction::Attach {
                 point,
                 session,
+                control: true,
+                ..
+            } => {
+                process::exit(cmd_terminal_control(&cat, &data_dir, point, session));
+            }
+            TerminalAction::Attach {
+                point,
+                session,
                 detach_keys,
+                control: false,
             } => {
                 let target = lptr::attach::Target::Existing { session };
                 process::exit(cmd_terminal_attach(
@@ -987,6 +1002,22 @@ fn cmd_terminal_attach(
         }
     };
     runtime.block_on(lptr::attach::run(cat, data_dir, point, target, detach_keys))
+}
+
+/// `terminal attach --control`: run one control client.
+fn cmd_terminal_control(cat: &Catalog, data_dir: &Path, point: String, session: String) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(lptr::attach::control::run(cat, data_dir, point, session))
 }
 
 /// Resolve the data directory.

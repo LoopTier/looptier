@@ -19,12 +19,27 @@ pub fn eprint_line(line: impl Display) {
     write_line(&mut io::stderr().lock(), line);
 }
 
+/// Write one line to the standard output and report a failed write.
+///
+/// A program that reads the output as data can go away. The control
+/// client of an attach then needs the failure, so it can end.
+pub fn try_print_line(line: impl Display) -> io::Result<()> {
+    write_line_checked(&mut io::stdout().lock(), line)
+}
+
 /// Write one line and a line break to a writer, then flush the writer.
 ///
 /// A failed write or flush is ignored.
 fn write_line(writer: &mut impl Write, line: impl Display) {
-    let _ = writeln!(writer, "{line}");
-    let _ = writer.flush();
+    let _ = write_line_checked(writer, line);
+}
+
+/// Write one line and a line break to a writer, then flush the writer.
+///
+/// The answer is the first failure of the write or the flush.
+fn write_line_checked(writer: &mut impl Write, line: impl Display) -> io::Result<()> {
+    writeln!(writer, "{line}")?;
+    writer.flush()
 }
 
 #[cfg(test)]
@@ -63,5 +78,25 @@ mod tests {
         let mut hung_up = HungUp { refused: 0 };
         write_line(&mut hung_up, "the return line");
         assert!(hung_up.refused > 0, "the line must go to the writer");
+    }
+
+    /// The checked form gives the line to the writer and reports the
+    /// failure of a writer that refuses it.
+    ///
+    /// Falsification: let `write_line_checked` drop the result of the
+    /// write. The failing writer then reports no error, and the test goes
+    /// RED.
+    #[test]
+    fn a_failed_checked_write_is_reported() {
+        let mut written = Vec::new();
+        write_line_checked(&mut written, "{\"v\":1}").expect("a buffer takes the line");
+        assert_eq!(written, b"{\"v\":1}\n");
+
+        let mut hung_up = HungUp { refused: 0 };
+        let failed = write_line_checked(&mut hung_up, "a line");
+        assert_eq!(
+            failed.map_err(|error| error.raw_os_error()),
+            Err(Some(libc::EIO))
+        );
     }
 }

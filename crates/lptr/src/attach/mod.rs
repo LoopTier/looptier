@@ -15,7 +15,11 @@
 //! Each line of the client goes through [`crate::output`]. A terminal
 //! that hung up refuses the line, and the client ignores the failed
 //! write. The exit code thus stays the code of the path.
+//!
+//! The hidden control client of [`control`] reads the same events and
+//! prints them as JSON lines.
 
+pub mod control;
 pub mod keys;
 pub mod mouse;
 pub mod raw;
@@ -65,6 +69,39 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(30);
 ///
 /// The Service may dial the Point and start the holder first.
 const ATTACH_BOUND: Duration = Duration::from_secs(90);
+
+/// The variable that names the event log of a test build.
+///
+/// A test build of the attach client appends each event that it receives
+/// to this file, as one JSON line of the control client. A test then
+/// compares the events of an interactive client with those of a control
+/// client. A release build never reads the variable.
+#[cfg(feature = "test-util")]
+pub const EVENT_LOG_VAR: &str = "LPTR_TEST_ATTACH_EVENT_LOG";
+
+/// The attach answer of the Target.
+struct Joined {
+    /// The session ID.
+    session: String,
+    /// The session name.
+    name: String,
+    /// The pane ID.
+    pane: u32,
+    /// The client ID.
+    client: u32,
+}
+
+impl Joined {
+    /// The `attached` message of this answer.
+    fn message(&self) -> SessionMsg {
+        SessionMsg::Attached {
+            session: self.session.clone(),
+            name: self.name.clone(),
+            pane: self.pane,
+            client: self.client,
+        }
+    }
+}
 
 /// The terminal session of one attach.
 #[derive(Debug, Clone)]
@@ -165,32 +202,22 @@ pub async fn run(
     }
     let mut server = client::spawn_server_reader(reader);
     let mut replica = Replica::new();
+    let mut log = EventLog::open();
 
     // The start of the attach: the session starts, then the client joins.
-    let deadline = Instant::now() + ATTACH_BOUND;
-    let (name, pane) = loop {
-        let message = match tokio::time::timeout_at(deadline, server.recv()).await {
-            Ok(message) => message,
-            Err(_) => return report(cat, &ClientError::NoReply(ATTACH_BOUND.as_secs())),
-        };
-        match message {
-            Some(Ok(ServerMsg::Update { body })) => match session_msg::decode(&body) {
-                Ok(SessionMsg::Attached { name, pane, .. }) => break (name, pane),
-                Ok(other) => replica.take(&other),
-                Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
-            },
-            Some(Ok(ServerMsg::Final {
-                error: Some(error), ..
-            })) => return report(cat, &ClientError::IpcError(error)),
-            Some(Ok(ServerMsg::Final { .. })) => {
-                return report(cat, &ClientError::Protocol("an empty reply".to_string()));
-            }
-            Some(Err(error)) => return report(cat, &stream_error(error)),
-            None => return report(cat, &ClientError::ServiceStopped),
-        }
+    let joined = match wait_attached(&mut server, |message| {
+        log.record(message);
+        replica.take(message);
+    })
+    .await
+    {
+        Ok(joined) => joined,
+        Err(error) => return report(cat, &error),
     };
+    log.record(&joined.message());
+    let pane = joined.pane;
 
-    let shown_name = visible_one_line(&name);
+    let shown_name = visible_one_line(&joined.name);
     let hint = match keys {
         DetachKeys::Off => cat.get1("msg-attach-hint-off", "name", &shown_name),
         DetachKeys::Sequence(_) => {
@@ -223,13 +250,67 @@ pub async fn run(
         &pending_hint,
         pane,
         (cols, rows),
+        &mut log,
     )
     .await;
     drop(writer_task);
     drop(raw_mode);
+    finish(cat, outcome, &shown_name)
+}
+
+/// Wait for the attach answer of the Target.
+///
+/// A new session answers `session_started` first. `early` takes each
+/// message before `attached`. The wait has the bound [`ATTACH_BOUND`]. A
+/// refusal of the Service or the Target gives its error.
+async fn wait_attached(
+    server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
+    mut early: impl FnMut(&SessionMsg),
+) -> Result<Joined, ClientError> {
+    let deadline = Instant::now() + ATTACH_BOUND;
+    loop {
+        let message = tokio::time::timeout_at(deadline, server.recv())
+            .await
+            .map_err(|_| ClientError::NoReply(ATTACH_BOUND.as_secs()))?;
+        match message {
+            Some(Ok(ServerMsg::Update { body })) => match session_msg::decode(&body) {
+                Ok(SessionMsg::Attached {
+                    session,
+                    name,
+                    pane,
+                    client,
+                }) => {
+                    return Ok(Joined {
+                        session,
+                        name,
+                        pane,
+                        client,
+                    });
+                }
+                Ok(other) => early(&other),
+                Err(error) => return Err(ClientError::Protocol(error.to_string())),
+            },
+            Some(Ok(ServerMsg::Final {
+                error: Some(error), ..
+            })) => return Err(ClientError::IpcError(error)),
+            Some(Ok(ServerMsg::Final { .. })) => {
+                return Err(ClientError::Protocol("an empty reply".to_string()));
+            }
+            Some(Err(error)) => return Err(stream_error(error)),
+            None => return Err(ClientError::ServiceStopped),
+        }
+    }
+}
+
+/// Print the last line of an attach and return its exit code.
+///
+/// A detach and the end of the session print their catalog line and give
+/// the code 0. A failure prints its error line. A signal prints nothing
+/// and gives the code 1.
+fn finish(cat: &Catalog, outcome: Outcome, shown_name: &str) -> i32 {
     match outcome {
         Outcome::Detached => {
-            eprint_line(cat.get1("msg-detached", "name", &shown_name));
+            eprint_line(cat.get1("msg-detached", "name", shown_name));
             0
         }
         Outcome::ShellEnded { code, signal } => {
@@ -247,7 +328,7 @@ pub async fn run(
             0
         }
         Outcome::Stopped => {
-            eprint_line(cat.get1("msg-session-stopped", "name", &shown_name));
+            eprint_line(cat.get1("msg-session-stopped", "name", shown_name));
             0
         }
         Outcome::Failed(error) => report(cat, &error),
@@ -322,6 +403,22 @@ fn pick_keys(
 struct Signals {
     /// A change of the local terminal size.
     resized: tokio::signal::unix::Signal,
+    /// The signals that end the client.
+    ends: EndSignals,
+}
+
+impl Signals {
+    /// Install the handlers of every signal of an attach.
+    fn new() -> std::io::Result<Self> {
+        Ok(Self {
+            resized: signal(SignalKind::window_change())?,
+            ends: EndSignals::new()?,
+        })
+    }
+}
+
+/// The signals that end an attach client.
+struct EndSignals {
     /// SIGTERM.
     terminate: tokio::signal::unix::Signal,
     /// SIGHUP.
@@ -332,16 +429,67 @@ struct Signals {
     quit: tokio::signal::unix::Signal,
 }
 
-impl Signals {
-    /// Install the handlers of every signal of an attach.
+impl EndSignals {
+    /// Install the handlers of the four signals.
     fn new() -> std::io::Result<Self> {
         Ok(Self {
-            resized: signal(SignalKind::window_change())?,
             terminate: signal(SignalKind::terminate())?,
             hangup: signal(SignalKind::hangup())?,
             interrupt: signal(SignalKind::interrupt())?,
             quit: signal(SignalKind::quit())?,
         })
+    }
+
+    /// Wait for a signal that ends the client: SIGTERM, SIGHUP, SIGINT,
+    /// or SIGQUIT.
+    async fn ended(&mut self) {
+        tokio::select! {
+            _ = self.terminate.recv() => {}
+            _ = self.hangup.recv() => {}
+            _ = self.interrupt.recv() => {}
+            _ = self.quit.recv() => {}
+        }
+    }
+}
+
+/// The event log of a test build.
+///
+/// A test build with [`EVENT_LOG_VAR`] set appends each event that the
+/// client receives to the file of the variable, as one control line. Every
+/// other build logs nothing. A failed write of the log is ignored.
+struct EventLog {
+    /// The open log file and the renderer of its lines.
+    #[cfg(feature = "test-util")]
+    inner: Option<(std::fs::File, control::LineRenderer)>,
+}
+
+impl EventLog {
+    /// Open the log that the variable names, when a test build has one.
+    fn open() -> Self {
+        Self {
+            #[cfg(feature = "test-util")]
+            inner: std::env::var_os(EVENT_LOG_VAR).and_then(|path| {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(path)
+                    .ok()?;
+                Some((file, control::LineRenderer::new()))
+            }),
+        }
+    }
+
+    /// Append one received event to the log.
+    fn record(&mut self, message: &SessionMsg) {
+        #[cfg(feature = "test-util")]
+        if let Some((file, renderer)) = self.inner.as_mut()
+            && let Some(line) = renderer.event(message, control::now_ms())
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
+        }
+        #[cfg(not(feature = "test-util"))]
+        let _ = message;
     }
 }
 
@@ -363,6 +511,7 @@ async fn attach_loop(
     pending_hint: &str,
     pane: u32,
     size: (u16, u16),
+    log: &mut EventLog,
 ) -> Outcome {
     let mut keys = read_keys();
     let mut keys_open = true;
@@ -394,7 +543,11 @@ async fn attach_loop(
                     // The Service ends the flow after the last event.
                     ServerMsg::Final { .. } => return Outcome::Detached,
                 };
-                match session_msg::decode(&body) {
+                let message = session_msg::decode(&body);
+                if let Ok(message) = &message {
+                    log.record(message);
+                }
+                match message {
                     Ok(SessionMsg::Pause { .. }) => {
                         // This client reads again, so it asks for a new
                         // snapshot at once.
@@ -448,10 +601,7 @@ async fn attach_loop(
                     redraw = true;
                 }
             }
-            _ = signals.terminate.recv() => return Outcome::Signaled,
-            _ = signals.hangup.recv() => return Outcome::Signaled,
-            _ = signals.interrupt.recv() => return Outcome::Signaled,
-            _ = signals.quit.recv() => return Outcome::Signaled,
+            () = signals.ends.ended() => return Outcome::Signaled,
             // No `detached` came in time. The client leaves without it.
             _ = detach_wait => return Outcome::Detached,
         }
