@@ -474,6 +474,7 @@ async fn interactive_and_control_same_output() {
             (started_ms..=ended_ms).contains(&time),
             "the time is Unix milliseconds: {line:?}"
         );
+        assert!(line["type"].is_string(), "the type word: {line:?}");
         assert_eq!(line["session"], id.as_str(), "the session ID: {line:?}");
         if SESSION_EVENTS.contains(&kind(line)) {
             assert!(line["pane"].is_null(), "{line:?}");
