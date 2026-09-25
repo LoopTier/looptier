@@ -493,7 +493,7 @@ async fn interactive_and_control_same_output() {
     assert_eq!(text["encoding"], "utf8", "valid UTF-8 stands as text");
     let binary = outputs
         .iter()
-        .find(|line| data_of(line).windows(2).any(|pair| pair == [0xff, 0xfe]))
+        .find(|line| data_of(line).windows(2).any(|bytes| bytes == [0xff, 0xfe]))
         .expect("an output line holds the bytes ff fe");
     assert_eq!(binary["encoding"], "base64", "bytes that are no UTF-8");
 
