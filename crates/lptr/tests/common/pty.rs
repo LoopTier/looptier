@@ -60,10 +60,18 @@ pub struct PtyClient {
     input: Option<File>,
     /// The command.
     child: Option<Child>,
-    /// The bytes that the reader thread took from the master end.
-    bytes: mpsc::Receiver<Vec<u8>>,
+    /// The bytes that the reader thread took from the master end, with
+    /// the time at which each chunk came.
+    bytes: mpsc::Receiver<(Instant, Vec<u8>)>,
     /// The stop flag of the reader thread.
     reader_stop: Arc<AtomicBool>,
+    /// The hold flag of the reader thread. While it is set, the thread
+    /// reads nothing, as a terminal that stalls.
+    reader_hold: Arc<AtomicBool>,
+    /// The time of the last chunk.
+    last_chunk: Option<Instant>,
+    /// The longest time between two chunks since the last reset.
+    longest_gap: Duration,
     /// The reader thread. It holds its own copy of the master end.
     reader: Option<JoinHandle<()>>,
     /// The screen of the terminal.
@@ -201,8 +209,10 @@ impl PtyClient {
         );
         let (bytes_tx, bytes) = mpsc::channel();
         let reader_stop = Arc::new(AtomicBool::new(false));
+        let reader_hold = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&reader_stop);
-        let reader = std::thread::spawn(move || read_master(reader, &stop, &bytes_tx));
+        let hold = Arc::clone(&reader_hold);
+        let reader = std::thread::spawn(move || read_master(reader, &stop, &hold, &bytes_tx));
         Self {
             master: Some(master),
             slave,
@@ -210,6 +220,9 @@ impl PtyClient {
             child: Some(child),
             bytes,
             reader_stop,
+            reader_hold,
+            last_chunk: None,
+            longest_gap: Duration::ZERO,
             reader: Some(reader),
             screen: PaneGrid::new(cols, rows, 1000),
             raw: Vec::new(),
@@ -299,13 +312,58 @@ impl PtyClient {
 
     /// Feed every byte that came so far into the screen.
     pub fn pump(&mut self) {
-        while let Ok(chunk) = self.bytes.try_recv() {
-            self.take(&chunk);
+        while let Ok((at, chunk)) = self.bytes.try_recv() {
+            self.take(at, &chunk);
         }
     }
 
+    /// Set the size of the terminal, as a person who resizes a window.
+    ///
+    /// The kernel sends SIGWINCH to the foreground process group of the
+    /// pty. The screen of the harness takes the new size too.
+    pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.pump();
+        let size = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `size` is a live local of the shape that TIOCSWINSZ
+        // reads. The descriptor is the open slave end of the pty.
+        let answer = unsafe { libc::ioctl(self.slave.as_raw_fd(), libc::TIOCSWINSZ as _, &size) };
+        assert_eq!(answer, 0, "the pty must take the size");
+        self.screen.resize(cols, rows);
+    }
+
+    /// Stop or resume the reads of the screen, as a terminal that stalls.
+    ///
+    /// While the reads stop, the pty fills, and a write of the command
+    /// waits. Nothing is lost: the bytes wait in the pty.
+    pub fn hold_reads(&self, held: bool) {
+        self.reader_hold.store(held, Ordering::Relaxed);
+    }
+
+    /// Start a new measure of the longest time between two chunks.
+    pub fn reset_gap(&mut self) {
+        self.pump();
+        self.last_chunk = None;
+        self.longest_gap = Duration::ZERO;
+    }
+
+    /// The longest time between two chunks of the output since the last
+    /// [`PtyClient::reset_gap`].
+    pub fn longest_gap(&mut self) -> Duration {
+        self.pump();
+        self.longest_gap
+    }
+
     /// Feed one chunk of the output into the screen.
-    fn take(&mut self, chunk: &[u8]) {
+    fn take(&mut self, at: Instant, chunk: &[u8]) {
+        if let Some(last) = self.last_chunk {
+            self.longest_gap = self.longest_gap.max(at.saturating_duration_since(last));
+        }
+        self.last_chunk = Some(at);
         let replies = self.screen.feed(chunk);
         self.bells = self.bells.saturating_add(replies.bells());
         self.raw.extend_from_slice(chunk);
@@ -380,8 +438,8 @@ impl PtyClient {
             if left.is_zero() {
                 return false;
             }
-            if let Ok(chunk) = self.bytes.recv_timeout(left.min(Duration::from_millis(20))) {
-                self.take(&chunk);
+            if let Ok((at, chunk)) = self.bytes.recv_timeout(left.min(Duration::from_millis(20))) {
+                self.take(at, &chunk);
             }
         }
     }
@@ -448,14 +506,24 @@ impl Drop for PtyClient {
 /// Read the master end until its end or until the stop flag is set.
 ///
 /// Each wait for output lasts at most [`READ_WAIT_US`], so the thread
-/// sees the flag in time. The wait uses `select`: on macOS, `poll` does
+/// sees the flag in time. While the hold flag is set, the thread reads
+/// nothing. Each chunk goes out with the time at which it came. The wait uses `select`: on macOS, `poll` does
 /// not support a terminal device. The end of the thread closes its copy
 /// of the master end. The caller checked that the descriptor is below
 /// `FD_SETSIZE`.
-fn read_master(mut master: File, stop: &AtomicBool, bytes: &mpsc::Sender<Vec<u8>>) {
+fn read_master(
+    mut master: File,
+    stop: &AtomicBool,
+    hold: &AtomicBool,
+    bytes: &mpsc::Sender<(Instant, Vec<u8>)>,
+) {
     let fd = master.as_raw_fd();
     let mut buf = [0u8; 8192];
     while !stop.load(Ordering::Relaxed) {
+        if hold.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
         // SAFETY: `fd_set` holds plain numbers. A zeroed value of that
         // shape is valid.
         let mut ready: libc::fd_set = unsafe { std::mem::zeroed() };
@@ -492,7 +560,7 @@ fn read_master(mut master: File, stop: &AtomicBool, bytes: &mpsc::Sender<Vec<u8>
         match master.read(&mut buf) {
             Ok(0) | Err(_) => return,
             Ok(read) => {
-                if bytes.send(buf[..read].to_vec()).is_err() {
+                if bytes.send((Instant::now(), buf[..read].to_vec())).is_err() {
                     return;
                 }
             }
