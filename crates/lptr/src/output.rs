@@ -83,9 +83,9 @@ mod tests {
     /// The checked form gives the line to the writer and reports the
     /// failure of a writer that refuses it.
     ///
-    /// Falsification: let `write_line_checked` drop the result of the
-    /// write. The failing writer then reports no error, and the test goes
-    /// RED.
+    /// Falsification: let `write_line_checked` ignore both results and
+    /// answer `Ok`. The failing writer then reports no error, and the test
+    /// goes RED.
     #[test]
     fn a_failed_checked_write_is_reported() {
         let mut written = Vec::new();

@@ -82,7 +82,7 @@ const REQUEST_DEPTH: usize = 16;
 const TYPE_ERROR: &str = "error";
 
 /// The time now, in milliseconds since the Unix epoch.
-pub(crate) fn now_ms() -> u64 {
+fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))

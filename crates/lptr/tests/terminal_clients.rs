@@ -4,8 +4,8 @@
 //! loopback address. The Target starts its session holder from the `lptr`
 //! binary of this build. A guard ends that holder at the end of each case.
 //! Interactive clients run on the pty harness. A test build of such a
-//! client logs each event that it receives, as a line of the control
-//! client. A control client runs `terminal attach --control` with pipes.
+//! client logs the body of each event that it receives. A control client
+//! runs `terminal attach --control` with pipes.
 //! No case advertises or browses on the local network.
 
 mod common;
@@ -23,6 +23,7 @@ use common::services::Fixture;
 use data_encoding::BASE64;
 use lptr::attach::EVENT_LOG_VAR;
 use lptr::i18n::Catalog;
+use lptr_cap_terminal::session_msg::{self, SessionMsg};
 use serde_json::{Map, Value};
 
 /// One line of the control client, parsed.
@@ -115,12 +116,30 @@ fn size_of(line: &Line) -> (u64, u64) {
     )
 }
 
-/// Read the lines of an event log.
-fn read_log(path: &Path) -> Vec<Line> {
+/// Read the events of an event log: one base64 message body per line.
+fn read_log(path: &Path) -> Vec<SessionMsg> {
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
-        .map(parse)
+        .map(|line| {
+            let body = BASE64
+                .decode(line.as_bytes())
+                .expect("each log line must be base64");
+            session_msg::decode(&body).expect("each log line must hold one message")
+        })
+        .collect()
+}
+
+/// The bytes of every `output` event of a log, joined.
+fn received_bytes(events: &[SessionMsg]) -> Vec<u8> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionMsg::Output { data, .. } => Some(data.as_slice()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
         .collect()
 }
 
@@ -382,8 +401,10 @@ impl Drop for ControlClient {
 /// help of `terminal attach`.
 ///
 /// Falsification: let the control client render every output as lossy
-/// UTF-8 text (`put_bytes`). The chunk with `ff fe` then stands as
-/// `utf8`, and the base64 assertion goes RED.
+/// UTF-8 text (`put_bytes`). The chunk with `ff fe` then loses those
+/// bytes, and the search for them goes RED. Let `put_bytes` write `#` for
+/// each `$` of the text. The markers stay, and the equality with the log
+/// of A goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interactive_and_control_same_output() {
     let fixture = Fixture::start(1).await;
@@ -477,7 +498,7 @@ async fn interactive_and_control_same_output() {
     assert_eq!(binary["encoding"], "base64", "bytes that are no UTF-8");
 
     detach(&mut interactive);
-    let received = output_bytes(&read_log(&log));
+    let received = received_bytes(&read_log(&log));
     let printed = output_bytes(&control.seen);
     assert!(
         received.ends_with(&printed),
@@ -519,18 +540,27 @@ fn wait_resized(control: &mut ControlClient, size: (u64, u64)) {
     }
 }
 
-/// The sizes of the `resized` lines of a log, each checked against the
+/// The sizes of the `resized` events of a log, each checked against the
 /// snapshot that follows it.
-fn resizes(lines: &[Line]) -> Vec<(u64, u64)> {
+fn resizes(events: &[SessionMsg]) -> Vec<(u16, u16)> {
     let mut sizes = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        if kind(line) != "resized" {
+    for (index, event) in events.iter().enumerate() {
+        let SessionMsg::Resized { cols, rows, .. } = event else {
             continue;
+        };
+        match events.get(index + 1) {
+            Some(SessionMsg::Snapshot {
+                cols: snapshot_cols,
+                rows: snapshot_rows,
+                ..
+            }) => assert_eq!(
+                (snapshot_cols, snapshot_rows),
+                (cols, rows),
+                "the snapshot has the size"
+            ),
+            other => panic!("a snapshot follows resized: {other:?}"),
         }
-        let next = lines.get(index + 1).expect("a snapshot follows");
-        assert_eq!(kind(next), "snapshot", "a snapshot follows resized");
-        assert_eq!(size_of(next), size_of(line), "the snapshot has the size");
-        sizes.push(size_of(line));
+        sizes.push((*cols, *rows));
     }
     sizes
 }
@@ -598,12 +628,18 @@ async fn latest_interactive_sets_size() {
         "A gets each change, and nothing at the control attach"
     );
     let b = read_log(&log_b);
-    assert_eq!(kind(&b[0]), "attached");
+    assert!(
+        matches!(b.first(), Some(SessionMsg::Attached { .. })),
+        "{b:?}"
+    );
     let snapshot = b
         .iter()
-        .find(|line| kind(line) == "snapshot")
+        .find_map(|event| match event {
+            SessionMsg::Snapshot { cols, rows, .. } => Some((*cols, *rows)),
+            _ => None,
+        })
         .expect("B gets a snapshot");
-    assert_eq!(size_of(snapshot), (80, 24), "B sets the size at its attach");
+    assert_eq!(snapshot, (80, 24), "B sets the size at its attach");
     assert!(resizes(&b).is_empty(), "no size change while B is attached");
 }
 
@@ -710,10 +746,12 @@ async fn paused_control_client() {
     let events = read_log(&log);
     let pause = events
         .iter()
-        .position(|line| kind(line) == "pause")
+        .position(|event| matches!(event, SessionMsg::Pause { .. }))
         .expect("the stalled terminal pauses A");
     assert!(
-        events[pause..].iter().any(|line| kind(line) == "snapshot"),
+        events[pause..]
+            .iter()
+            .any(|event| matches!(event, SessionMsg::Snapshot { .. })),
         "a snapshot follows the pause of A"
     );
     let after = control.until("output");

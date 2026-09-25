@@ -73,9 +73,10 @@ const ATTACH_BOUND: Duration = Duration::from_secs(90);
 /// The variable that names the event log of a test build.
 ///
 /// A test build of the attach client appends each event that it receives
-/// to this file, as one JSON line of the control client. A test then
-/// compares the events of an interactive client with those of a control
-/// client. A release build never reads the variable.
+/// to this file: one line per event, the base64 form of its message body.
+/// A test then compares the events of an interactive client with those of
+/// a control client. The log shares no code with the control client. A
+/// release build never reads the variable.
 #[cfg(feature = "test-util")]
 pub const EVENT_LOG_VAR: &str = "LPTR_TEST_ATTACH_EVENT_LOG";
 
@@ -455,12 +456,12 @@ impl EndSignals {
 /// The event log of a test build.
 ///
 /// A test build with [`EVENT_LOG_VAR`] set appends each event that the
-/// client receives to the file of the variable, as one control line. Every
-/// other build logs nothing. A failed write of the log is ignored.
+/// client receives to the file of the variable. Every other build logs
+/// nothing. A failed write of the log is ignored.
 struct EventLog {
-    /// The open log file and the renderer of its lines.
+    /// The open log file.
     #[cfg(feature = "test-util")]
-    inner: Option<(std::fs::File, control::LineRenderer)>,
+    file: Option<std::fs::File>,
 }
 
 impl EventLog {
@@ -468,25 +469,24 @@ impl EventLog {
     fn open() -> Self {
         Self {
             #[cfg(feature = "test-util")]
-            inner: std::env::var_os(EVENT_LOG_VAR).and_then(|path| {
-                let file = std::fs::OpenOptions::new()
+            file: std::env::var_os(EVENT_LOG_VAR).and_then(|path| {
+                std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
                     .open(path)
-                    .ok()?;
-                Some((file, control::LineRenderer::new()))
+                    .ok()
             }),
         }
     }
 
-    /// Append one received event to the log.
+    /// Append one received event to the log: the base64 form of its body.
     fn record(&mut self, message: &SessionMsg) {
         #[cfg(feature = "test-util")]
-        if let Some((file, renderer)) = self.inner.as_mut()
-            && let Some(line) = renderer.event(message, control::now_ms())
+        if let Some(file) = self.file.as_mut()
+            && let Ok(body) = session_msg::encode(message)
         {
             use std::io::Write;
-            let _ = writeln!(file, "{line}");
+            let _ = writeln!(file, "{}", data_encoding::BASE64.encode(&body));
         }
         #[cfg(not(feature = "test-util"))]
         let _ = message;
