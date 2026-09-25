@@ -2128,7 +2128,7 @@ mod tests {
                 .map(|row| row.id().to_string())
                 .collect()
         };
-        assert_eq!(rows(&processes), [good.clone()], "the row of good");
+        assert_eq!(rows(&processes), [good.as_str()], "the row of good");
 
         match start_through(&service, 3, "broken", &broken, tmp.path()).await {
             SessionMsg::Error { code, .. } => {
@@ -2142,13 +2142,13 @@ mod tests {
         };
         assert_eq!(
             rows(&processes),
-            [good.clone(), late.clone()],
+            [good.as_str(), late.as_str()],
             "a failed start leaves no row"
         );
         service.refresh_mirror().await;
         assert_eq!(
             rows(&processes),
-            [good, late],
+            [good.as_str(), late.as_str()],
             "the mirror keeps no row of it"
         );
         stop_holder(stop_tx, holder).await;
