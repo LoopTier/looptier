@@ -2047,6 +2047,113 @@ mod tests {
         stop_holder(stop_tx, holder).await;
     }
 
+    /// Relay one `session_new` without an attach, and read its first answer.
+    async fn start_through(
+        service: &Arc<TerminalService>,
+        stream_id: u32,
+        name: &str,
+        shell: &Path,
+        cwd: &Path,
+    ) -> SessionMsg {
+        let (handle, mut session) = stream(stream_id);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[7u8; 91]),
+            "controller".to_string(),
+        );
+        let request = SessionMsg::SessionNew {
+            name: Some(name.to_string()),
+            cwd: Some(cwd.display().to_string()),
+            shell: Some(shell.display().to_string()),
+            cols: 80,
+            rows: 24,
+            attach: false,
+            controller: None,
+        };
+        session
+            .events
+            .send(StreamEvent::Data(body(&request)))
+            .await
+            .expect("the request must reach the relay");
+        let answer = tokio::time::timeout(Duration::from_secs(20), session.data.recv())
+            .await
+            .expect("the relay must answer")
+            .expect("the stream must carry an answer");
+        assert_eq!(session.violations.load(Ordering::SeqCst), 0);
+        session_msg::decode(&answer).expect("the answer must decode")
+    }
+
+    /// A failed start of the holder leaves no row in the registry of the
+    /// Service.
+    ///
+    /// A real holder runs in this process. The Service relays the start of
+    /// session `good` of `/bin/sh`, and the registry holds its row. The
+    /// Service then relays the start of session `broken`. Its shell is a
+    /// script whose interpreter does not exist. The shell check passes, and
+    /// the holder opens the pty. The spawn of the shell then fails, so the
+    /// start answers `shell_invalid`. The start of session `late` follows.
+    /// The feed of the mirror carries every change in order, and the relay
+    /// answers `late` only after its row came. The registry then holds the
+    /// rows of `good` and `late` alone, also after a refresh of the mirror.
+    ///
+    /// Falsification: let `Holder::start_session` put an entry in the table
+    /// when the pane fails to start. The holder then announces `broken`,
+    /// and the row assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn failed_start_leaves_no_row() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        let processes = Arc::new(ProcessRegistry::new());
+        let service = Arc::new(TerminalService::new(
+            Arc::clone(&processes),
+            data_dir.clone(),
+        ));
+        let broken = tmp.path().join("broken-shell");
+        std::fs::write(&broken, "#!/nonexistent/interpreter\n")
+            .expect("the script must be written");
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must be executable");
+        let shell = Path::new("/bin/sh");
+
+        let good = match start_through(&service, 1, "good", shell, tmp.path()).await {
+            SessionMsg::SessionStarted { session, .. } => session,
+            other => panic!("the start of good must pass: {other:?}"),
+        };
+        let rows = |processes: &ProcessRegistry| -> Vec<String> {
+            processes
+                .rows(None)
+                .iter()
+                .map(|row| row.id().to_string())
+                .collect()
+        };
+        assert_eq!(rows(&processes), [good.clone()], "the row of good");
+
+        match start_through(&service, 3, "broken", &broken, tmp.path()).await {
+            SessionMsg::Error { code, .. } => {
+                assert_eq!(code, lptr_cap_terminal::session_msg::ERR_SHELL_INVALID);
+            }
+            other => panic!("the start of broken must fail: {other:?}"),
+        }
+        let late = match start_through(&service, 5, "late", shell, tmp.path()).await {
+            SessionMsg::SessionStarted { session, .. } => session,
+            other => panic!("the start of late must pass: {other:?}"),
+        };
+        assert_eq!(
+            rows(&processes),
+            [good.clone(), late.clone()],
+            "a failed start leaves no row"
+        );
+        service.refresh_mirror().await;
+        assert_eq!(
+            rows(&processes),
+            [good, late],
+            "the mirror keeps no row of it"
+        );
+        stop_holder(stop_tx, holder).await;
+    }
+
     /// The number of attached clients of one session, from a list of the
     /// holder.
     async fn attached_of(data_dir: &Path, name: &str) -> Option<u32> {
