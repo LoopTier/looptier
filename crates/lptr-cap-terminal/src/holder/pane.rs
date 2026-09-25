@@ -1195,6 +1195,50 @@ mod tests {
             .expect("the wait must pass");
     }
 
+    /// The pty of a pane marks its input as UTF-8 after the start, as tmux
+    /// does.
+    ///
+    /// The shell is a script that sleeps, so no program changes the
+    /// settings of the pty. The input flags of the pty hold `IUTF8`.
+    ///
+    /// Falsification: drop the call of `set_utf8_input` in the hook of
+    /// `spawn_shell`. The flag then stays clear, and the assertion goes RED.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[tokio::test]
+    async fn pane_input_is_utf8() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let shell = dir.path().join("sleeper");
+        std::fs::write(&shell, "#!/bin/sh\nexec sleep 60\n").expect("the script must be written");
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        let pane = Pane::start(&shell, dir.path(), 80, 24).expect("the pane must start");
+        // SAFETY: `termios` holds plain numbers and arrays. A zeroed value
+        // of that shape is valid, and `tcgetattr` writes every field.
+        let mut settings: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `settings` is a live local of the shape that `tcgetattr`
+        // writes. The descriptor is the open master end, whose settings
+        // are those of the pty.
+        let answer =
+            unsafe { libc::tcgetattr(pane.io.master.get_ref().as_raw_fd(), &mut settings) };
+        assert_eq!(answer, 0, "the settings must read");
+        assert_ne!(
+            settings.c_iflag & libc::IUTF8,
+            0,
+            "the pty input is UTF-8: {:#x}",
+            settings.c_iflag
+        );
+        let pid = i32::try_from(pane.shell_pid()).expect("the shell ID fits");
+        let mut child = pane.close();
+        // SAFETY: `kill` takes two numbers and touches no memory. The number
+        // names the shell that this test started.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        tokio::time::timeout(Duration::from_secs(10), child.wait())
+            .await
+            .expect("the shell must end")
+            .expect("the wait must pass");
+    }
+
     /// The attach command of one interactive client of 80 by 24.
     fn late_attach(queue: Arc<ClientQueue>) -> PaneCmd {
         PaneCmd::Attach {

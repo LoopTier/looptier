@@ -2,9 +2,10 @@
 //!
 //! The holder opens a new pty for each pane. The shell runs in a child
 //! that leads a new session, with the pty as its controlling terminal and
-//! as its standard input and outputs. The command is `<shell> -l`. The
-//! child keeps the environment of the holder, plus `TERM` and
-//! `COLORTERM`. No service manager takes part.
+//! as its standard input and outputs. The child marks the input of the
+//! pty as UTF-8, as tmux does. The command is `<shell> -l`. The child
+//! keeps the environment of the holder, plus `TERM` and `COLORTERM`. No
+//! service manager takes part.
 //!
 //! Every check runs before any process starts: the start directory, the
 //! shell, then the pty. A failure maps to one error code of the session
@@ -147,8 +148,9 @@ pub(crate) fn open_pty(cols: u16, rows: u16) -> Result<Opened, StartError> {
 /// Start `<shell> -l` on the slave end of a pty.
 ///
 /// The child calls `setsid` and makes the pty its controlling terminal.
-/// Its standard input and outputs are the slave end. The call closes the
-/// slave end of the holder after the start.
+/// It then marks the input of the pty as UTF-8. Its standard input and
+/// outputs are the slave end. The call closes the slave end of the holder
+/// after the start.
 ///
 /// The start uses the `Command` of the runtime with a hook before the
 /// exec. The standard library builds every argument before the fork. The
@@ -179,9 +181,10 @@ pub(crate) fn spawn_shell(
         .stderr(Stdio::from(slave));
     // SAFETY: the hook runs in the child, between the fork and the exec.
     // The standard input of the child is the slave end at this point. The
-    // hook calls `setsid` and `ioctl`, which POSIX names
-    // async-signal-safe. It then runs the descriptor sweep, whose own
-    // contract allows this place. It allocates nothing and takes no lock.
+    // hook calls `setsid`, `ioctl`, `tcgetattr`, and `tcsetattr`, which
+    // POSIX names async-signal-safe. It then runs the descriptor sweep,
+    // whose own contract allows this place. It allocates nothing and takes
+    // no lock.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -190,6 +193,7 @@ pub(crate) fn spawn_shell(
             if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
                 return Err(io::Error::last_os_error());
             }
+            set_utf8_input(0)?;
             sweep.run()
         });
     }
@@ -199,6 +203,42 @@ pub(crate) fn spawn_shell(
     #[cfg(test)]
     tests::count_spawn();
     Ok(child)
+}
+
+/// Mark the input of a terminal as UTF-8, as tmux does for each pane.
+///
+/// With `IUTF8` set, the line discipline of the kernel erases a whole
+/// UTF-8 character at a backspace in canonical mode. The child of a pane
+/// calls this function after the fork, on its standard input. It calls
+/// only `tcgetattr` and `tcsetattr`, which POSIX names async-signal-safe,
+/// and it allocates nothing.
+///
+/// tmux sets the flag only where the system defines it (`spawn.c`). This
+/// build sets it on Linux and Android. On every other system the function
+/// keeps the settings.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn set_utf8_input(fd: libc::c_int) -> io::Result<()> {
+    let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: `settings` is a live local of the shape that `tcgetattr`
+    // writes. The call writes the whole value when it passes.
+    if unsafe { libc::tcgetattr(fd, settings.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `tcgetattr` passed, so it wrote every field.
+    let mut settings = unsafe { settings.assume_init() };
+    settings.c_iflag |= libc::IUTF8;
+    // SAFETY: `settings` is a live local of the shape that `tcsetattr`
+    // reads.
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &settings) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Keep the settings of a terminal on every other system.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn set_utf8_input(_fd: libc::c_int) -> io::Result<()> {
+    Ok(())
 }
 
 /// Set one flag of a descriptor.
