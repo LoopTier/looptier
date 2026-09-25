@@ -1786,6 +1786,88 @@ mod tests {
         holder.close_all().await;
     }
 
+    /// Read the messages of a client for a time, and return their kinds.
+    ///
+    /// The pane may send output at any time, so the call reads until the
+    /// time passes and keeps every kind.
+    async fn kinds_for(client: &mut TestClient, time: Duration) -> Vec<&'static str> {
+        let deadline = tokio::time::Instant::now() + time;
+        let mut kinds = Vec::new();
+        while let Ok(read) =
+            tokio::time::timeout_at(deadline, socket::read_msg(&mut client.stream)).await
+        {
+            kinds.push(read.expect("the connection must stay open").kind());
+        }
+        kinds
+    }
+
+    /// A `continue` from a client that is not paused, and a resize from a
+    /// control client, change nothing.
+    ///
+    /// Client A is interactive at 80 by 24, and client C is a control
+    /// client. Neither is paused. A and C each send `continue`: no client
+    /// gets a snapshot, as tmux ignores it for a pane that is not paused.
+    /// C then sends a resize of 0 by 0 and one of 100 by 30: no client gets
+    /// `resized` or an error, and the pty keeps 24 rows by 80 columns. Both
+    /// clients stay attached, and A still reaches the shell.
+    ///
+    /// Falsification: let `PaneCmd::Continue` send a snapshot to a client
+    /// that is not paused. The first assertion then goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hostile_continue_and_control_resize_change_nothing() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "calm");
+        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        first.until("snapshot").await;
+        let mut control = TestClient::attach(&holder, &id, true, (80, 24)).await;
+        control.until("snapshot").await;
+
+        first.send(&SessionMsg::Continue {}).await;
+        control.send(&SessionMsg::Continue {}).await;
+        let (seen_first, seen_control) = tokio::join!(
+            kinds_for(&mut first, Duration::from_millis(500)),
+            kinds_for(&mut control, Duration::from_millis(500)),
+        );
+        assert!(
+            !seen_first.contains(&"snapshot") && !seen_control.contains(&"snapshot"),
+            "a continue without a pause gives no snapshot: {seen_first:?} {seen_control:?}"
+        );
+
+        for (cols, rows) in [(0, 0), (100, 30)] {
+            control.send(&SessionMsg::Resize { cols, rows }).await;
+        }
+        let (seen_first, seen_control) = tokio::join!(
+            kinds_for(&mut first, Duration::from_millis(500)),
+            kinds_for(&mut control, Duration::from_millis(500)),
+        );
+        for kinds in [&seen_first, &seen_control] {
+            assert!(
+                !kinds.contains(&"resized") && !kinds.contains(&"error"),
+                "a control client never sets the size: {kinds:?}"
+            );
+        }
+
+        first
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: b"stty size; echo calm-$((6*7))\r".to_vec(),
+            })
+            .await;
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("calm-42") {
+            if let SessionMsg::Output { data, .. } = first.next().await {
+                seen.extend_from_slice(&data);
+            }
+        }
+        assert!(
+            String::from_utf8_lossy(&seen).contains("24 80"),
+            "the pty keeps its size: {}",
+            String::from_utf8_lossy(&seen)
+        );
+        assert_eq!(attached(&holder, "calm"), Some(2), "both clients stay");
+        holder.close_all().await;
+    }
+
     /// The creator of a session keeps its size.
     ///
     /// The creator attaches at 80 by 24 with its `session_new`. Client B
