@@ -1593,18 +1593,26 @@ const SERVER_START_BOUND: std::time::Duration = std::time::Duration::from_secs(1
 struct ServerChild {
     /// The server process.
     child: std::process::Child,
+    /// The facts of the server for the fixture log.
+    tracked: common::fixture_log::Tracked,
 }
 
 impl ServerChild {
     /// Spawn one headscale server with the given configuration.
-    fn spawn(bin: &std::path::Path, config_path: &str) -> Self {
-        let child = Command::new(bin)
+    ///
+    /// The server listens on `port` of the loopback address.
+    fn spawn(bin: &std::path::Path, config_path: &str, port: u16) -> Self {
+        let mut command = Command::new(bin);
+        command
             .args(["serve", "--config", config_path])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the headscale server must start");
-        Self { child }
+            .stderr(Stdio::null());
+        let child = command.spawn().expect("the headscale server must start");
+        let tracked = common::fixture_log::Tracked::child(&command, &child)
+            .listen(format!("127.0.0.1:{port}"))
+            .config(std::path::Path::new(config_path));
+        tracked.log_start();
+        Self { child, tracked }
     }
 
     /// Report the end of the server, or `None` while it runs.
@@ -1613,13 +1621,15 @@ impl ServerChild {
     }
 }
 
-impl Drop for ServerChild {
-    fn drop(&mut self) {
+impl ServerChild {
+    /// End the server and reap it. The answer is the observed end.
+    fn stop(&mut self) -> common::fixture_log::End {
+        use common::fixture_log::End;
         // Check whether the process already exited before sending a
         // signal. This avoids killing a reused PID.
         match self.child.try_wait() {
-            Ok(Some(_)) => return,
-            Err(_) => return,
+            Ok(Some(status)) => return End::of(status),
+            Err(_) => return End::Unobserved,
             Ok(None) => {}
         }
         // Send SIGTERM for a clean shutdown.
@@ -1631,7 +1641,7 @@ impl Drop for ServerChild {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => return End::of(status),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         break;
@@ -1643,7 +1653,14 @@ impl Drop for ServerChild {
         }
         // SIGKILL as a fallback.
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        End::of_wait(self.child.wait())
+    }
+}
+
+impl Drop for ServerChild {
+    fn drop(&mut self) {
+        let end = self.stop();
+        self.tracked.log_stop(end);
     }
 }
 
@@ -1699,6 +1716,7 @@ impl HeadscaleFixture {
             cfg_path
                 .to_str()
                 .expect("the configuration path must be text"),
+            port,
         );
         // The guard holds the server. A panic of the deadline therefore
         // ends it and reaps it.

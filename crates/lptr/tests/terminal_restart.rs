@@ -370,16 +370,18 @@ async fn range_mismatch_needs_restart() {
     let _guard = HolderGuard {
         data_dir: data_dir.clone(),
     };
-    let mut holder = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+    let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
         .arg("--data-dir")
         .arg(&data_dir)
         .arg("holder")
         .env(lptr_cap_terminal::holder::PROTOCOL_RANGE_VAR, "2-2")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("the holder must start");
+        .stderr(std::process::Stdio::null());
+    let mut holder = command.spawn().expect("the holder must start");
+    let tracked = common::fixture_log::Tracked::child(&command, &holder);
+    tracked.log_start();
     let socket = lptr_cap_terminal::holder::socket::socket_path(&data_dir);
     assert!(
         wait_until(WAIT_BOUND, || socket.exists()),
@@ -411,7 +413,7 @@ async fn range_mismatch_needs_restart() {
         "the holder runs on, and no second one starts"
     );
     let _ = holder.kill();
-    let _ = holder.wait();
+    tracked.log_stop(common::fixture_log::End::of_wait(holder.wait()));
 }
 
 /// A holder that cannot start gives `holder_unavailable`.

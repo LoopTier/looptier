@@ -1,5 +1,6 @@
 //! Shared test helpers for `lptr` CLI tests.
 
+pub mod fixture_log;
 pub mod headscale;
 pub mod holders;
 pub mod link;
@@ -497,6 +498,16 @@ pub struct ServiceProcess {
     /// does not release inside that bound sets this flag. The next stop
     /// then returns at once, so the drop path starts no second wait.
     unreaped: bool,
+    /// The facts of the process for the fixture log, until its stop line.
+    tracked: Option<fixture_log::Tracked>,
+}
+
+/// End a service whose start failed, and log its start and its stop.
+fn abandon_start(child: &mut Child, tracked: &fixture_log::Tracked) {
+    let _ = child.kill();
+    let end = fixture_log::End::of_wait(child.wait());
+    tracked.log_start();
+    tracked.log_stop(end);
 }
 
 /// Every raw byte that one service wrote before it stopped.
@@ -644,6 +655,7 @@ impl ServiceProcess {
             cmd.env(key, value);
         }
         let mut child = cmd.spawn().expect("spawn must succeed");
+        let tracked = fixture_log::Tracked::child(&cmd, &child);
 
         let stdout = child.stdout.take().expect("stdout must be piped");
         let stderr = child.stderr.take().expect("stderr must be piped");
@@ -681,8 +693,7 @@ impl ServiceProcess {
         loop {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
-                let _ = child.kill();
-                let _ = child.wait();
+                abandon_start(&mut child, &tracked);
                 panic!("service did not print ready line within {timeout:?}");
             }
             match rx.recv_timeout(remaining) {
@@ -697,17 +708,19 @@ impl ServiceProcess {
                 }
                 Ok(_) => continue,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    abandon_start(&mut child, &tracked);
                     panic!("service did not print ready line within {timeout:?}");
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    abandon_start(&mut child, &tracked);
                     panic!("service stdout closed before ready line");
                 }
             }
         }
+        // The listener binds every IPv4 address on the port of the ready
+        // line.
+        let tracked = tracked.listen(format!("0.0.0.0:{port}"));
+        tracked.log_start();
 
         ServiceProcess {
             child,
@@ -721,6 +734,7 @@ impl ServiceProcess {
             stderr_reader: Some(stderr_reader),
             stdout_reader: Some(stdout_reader),
             unreaped: false,
+            tracked: Some(tracked),
         }
     }
 
@@ -812,14 +826,33 @@ impl ServiceProcess {
     ///
     /// Returns the status when the process exited by itself.
     /// `None` means that SIGKILL ended it or the reap failed.
+    ///
+    /// The first stop writes the stop line of the fixture log.
     fn stop_with_status(&mut self, bound: std::time::Duration) -> Option<std::process::ExitStatus> {
         if self.unreaped {
             return None;
         }
+        let (status, end) = self.stop_child(bound);
+        if let Some(tracked) = self.tracked.take() {
+            tracked.log_stop(end);
+        }
+        status
+    }
+
+    /// Stop the process and reap it, as [`Self::stop_with_status`] says.
+    ///
+    /// The answer also holds the end that the stop observed.
+    fn stop_child(
+        &mut self,
+        bound: std::time::Duration,
+    ) -> (Option<std::process::ExitStatus>, fixture_log::End) {
         match self.child.try_wait() {
-            Ok(Some(status)) => return Some(status), // already exited
-            Err(_) => return None,                   // cannot determine state
-            Ok(None) => {}                           // still running, continue to signal
+            // already exited
+            Ok(Some(status)) => return (Some(status), fixture_log::End::of(status)),
+            // cannot determine state
+            Err(_) => return (None, fixture_log::End::Unobserved),
+            // still running, continue to signal
+            Ok(None) => {}
         }
 
         let pid = self.child.id() as i32;
@@ -830,14 +863,17 @@ impl ServiceProcess {
             libc::kill(pid, libc::SIGTERM);
         }
         if let Some(status) = self.wait(bound) {
-            return Some(status);
+            return (Some(status), fixture_log::End::of(status));
         }
         // SIGKILL as a fallback. The reap carries its own bound.
         let _ = self.child.kill();
-        if self.wait(SERVICE_KILL_REAP_BOUND).is_none() {
-            self.unreaped = true;
+        match self.wait(SERVICE_KILL_REAP_BOUND) {
+            Some(status) => (None, fixture_log::End::of(status)),
+            None => {
+                self.unreaped = true;
+                (None, fixture_log::End::Unobserved)
+            }
         }
-        None
     }
 
     /// Wait for one line of the service log.

@@ -10,6 +10,8 @@
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use super::fixture_log::{End, Tracked};
+
 /// How long the fixture waits for the headscale server to listen.
 const START_BUDGET: Duration = Duration::from_secs(15);
 
@@ -60,6 +62,8 @@ pub struct HeadscaleFixture {
     pub key2: String,
     /// The state directory of the server.
     _dir: tempfile::TempDir,
+    /// The facts of the server for the fixture log.
+    tracked: Tracked,
 }
 
 #[allow(dead_code)]
@@ -103,22 +107,26 @@ impl HeadscaleFixture {
         );
         std::fs::write(&cfg_path, &config).expect("the fixture configuration must be written");
 
-        let mut child = Command::new(&hs_bin)
+        let mut command = Command::new(&hs_bin);
+        command
             .args([
                 "serve",
                 "--config",
                 cfg_path.to_str().expect("the path must be text"),
             ])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("the headscale server must start");
+            .stderr(Stdio::null());
+        let mut child = command.spawn().expect("the headscale server must start");
+        let tracked = Tracked::child(&command, &child)
+            .listen(format!("127.0.0.1:{port}"))
+            .config(&cfg_path);
+        tracked.log_start();
 
         let deadline = Instant::now() + START_BUDGET;
         loop {
             if Instant::now() > deadline {
                 let _ = child.kill();
-                let _ = child.wait();
+                tracked.log_stop(End::of_wait(child.wait()));
                 panic!("the headscale server did not listen inside {START_BUDGET:?}");
             }
             if std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok() {
@@ -137,6 +145,7 @@ impl HeadscaleFixture {
             key1: String::new(),
             key2: String::new(),
             _dir: dir,
+            tracked,
         };
 
         // The state directory is new, so the user cannot exist. Every
@@ -156,7 +165,7 @@ impl HeadscaleFixture {
 impl Drop for HeadscaleFixture {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.tracked.log_stop(End::of_wait(self.child.wait()));
     }
 }
 

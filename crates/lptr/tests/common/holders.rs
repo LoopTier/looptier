@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 use lptr_cap_terminal::holder::socket::lock_path;
 
+use super::fixture_log::{End, Settings, Tracked};
+
 #[allow(dead_code)]
 /// Ends every holder of one data directory at the drop.
 ///
@@ -18,13 +20,19 @@ use lptr_cap_terminal::holder::socket::lock_path;
 /// their arguments, so it also ends a holder whose start the test never
 /// saw. The data directory is unique to the test, so the guard never
 /// touches a process of another test.
+///
+/// When the fixture log is on, the guard writes a `start` line for each
+/// holder that it finds. After the end it writes a `stop` line for each.
+/// A holder is no child of the test, so the end is `not_a_child`.
 pub struct HolderGuard {
     /// The data directory of the holders.
     pub data_dir: PathBuf,
 }
 
-impl Drop for HolderGuard {
-    fn drop(&mut self) {
+#[allow(dead_code)]
+impl HolderGuard {
+    /// End every holder of the directory: SIGTERM, then SIGKILL.
+    fn end_holders(&self) {
         for pid in holder_pids(&self.data_dir) {
             send_signal(pid, libc::SIGTERM);
         }
@@ -39,6 +47,25 @@ impl Drop for HolderGuard {
         wait_until(Duration::from_secs(5), || {
             holder_pids(&self.data_dir).is_empty()
         });
+    }
+}
+
+impl Drop for HolderGuard {
+    fn drop(&mut self) {
+        let found: Vec<Tracked> = match Settings::from_env() {
+            Some(_) => holder_pids(&self.data_dir)
+                .into_iter()
+                .map(Tracked::found)
+                .collect(),
+            None => Vec::new(),
+        };
+        for holder in &found {
+            holder.log_start();
+        }
+        self.end_holders();
+        for holder in &found {
+            holder.log_stop(End::NotAChild);
+        }
     }
 }
 

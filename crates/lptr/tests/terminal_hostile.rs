@@ -32,9 +32,11 @@ const PADDING: usize = 2000;
 /// Start a holder for a data directory, with synthetic list entries.
 ///
 /// The test build of the holder reads the padding variable. The Target
-/// then finds this holder and starts none.
-fn start_padded_holder(data_dir: &Path) -> std::process::Child {
-    let child = Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+/// then finds this holder and starts none. The answer also holds the facts
+/// of the holder for the fixture log.
+fn start_padded_holder(data_dir: &Path) -> (std::process::Child, common::fixture_log::Tracked) {
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
         .arg("--data-dir")
         .arg(data_dir)
         .arg("holder")
@@ -44,15 +46,16 @@ fn start_padded_holder(data_dir: &Path) -> std::process::Child {
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("the holder must start");
+        .stderr(Stdio::null());
+    let child = command.spawn().expect("the holder must start");
+    let tracked = common::fixture_log::Tracked::child(&command, &child);
+    tracked.log_start();
     let socket = lptr_cap_terminal::holder::socket::socket_path(data_dir);
     assert!(
         wait_until(WAIT_BOUND, || socket.exists()),
         "the holder must bind its socket"
     );
-    child
+    (child, tracked)
 }
 
 /// Ask for a new session with a size, over the CLI socket.
@@ -165,7 +168,7 @@ async fn oversize_pane_refused() {
     let _guard = HolderGuard {
         data_dir: fixture.target.dir().to_path_buf(),
     };
-    let mut holder = start_padded_holder(fixture.target.dir());
+    let (mut holder, tracked) = start_padded_holder(fixture.target.dir());
 
     for (cols, rows) in [(0, 24), (10_001, 24), (4000, 1000)] {
         let refused = new_with_size(&fixture, "big", cols, rows).await;
@@ -333,5 +336,5 @@ async fn oversize_pane_refused() {
     );
 
     let _ = holder.kill();
-    let _ = holder.wait();
+    tracked.log_stop(common::fixture_log::End::of_wait(holder.wait()));
 }

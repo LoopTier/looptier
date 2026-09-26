@@ -179,14 +179,18 @@ struct HeadscaleGuard {
     child: std::process::Child,
     url: String,
     cfg: String,
+    /// The facts of the server for the fixture log.
+    tracked: common::fixture_log::Tracked,
 }
 
 #[cfg(feature = "net-tailscale")]
-impl Drop for HeadscaleGuard {
-    fn drop(&mut self) {
+impl HeadscaleGuard {
+    /// End the server and reap it. The answer is the observed end.
+    fn stop(&mut self) -> common::fixture_log::End {
+        use common::fixture_log::End;
         match self.child.try_wait() {
-            Ok(Some(_)) => return,
-            Err(_) => return,
+            Ok(Some(status)) => return End::of(status),
+            Err(_) => return End::Unobserved,
             Ok(None) => {}
         }
         let pid = self.child.id() as i32;
@@ -196,7 +200,7 @@ impl Drop for HeadscaleGuard {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         loop {
             match self.child.try_wait() {
-                Ok(Some(_)) => return,
+                Ok(Some(status)) => return End::of(status),
                 Ok(None) => {
                     if std::time::Instant::now() >= deadline {
                         break;
@@ -207,7 +211,15 @@ impl Drop for HeadscaleGuard {
             }
         }
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        End::of_wait(self.child.wait())
+    }
+}
+
+#[cfg(feature = "net-tailscale")]
+impl Drop for HeadscaleGuard {
+    fn drop(&mut self) {
+        let end = self.stop();
+        self.tracked.log_stop(end);
     }
 }
 
@@ -240,12 +252,24 @@ fn start_headscale(bin: &std::path::Path, dir: &std::path::Path) -> HeadscaleGua
         dk = dir.join("derp.key").display(),
     );
     std::fs::write(&cfg, &config).unwrap();
-    let child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(["serve", "--config", cfg.to_str().unwrap()])
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::null());
+    let child = command.spawn().unwrap();
+    let tracked = common::fixture_log::Tracked::child(&command, &child)
+        .listen(format!("127.0.0.1:{port}"))
+        .config(&cfg);
+    tracked.log_start();
+    // The guard owns the server from here on, so a failed start below
+    // ends it through the drop.
+    let guard = HeadscaleGuard {
+        child,
+        url,
+        cfg: cfg.to_string_lossy().into_owned(),
+        tracked,
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if std::time::Instant::now() > deadline {
@@ -256,11 +280,7 @@ fn start_headscale(bin: &std::path::Path, dir: &std::path::Path) -> HeadscaleGua
         }
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
-    HeadscaleGuard {
-        child,
-        url,
-        cfg: cfg.to_string_lossy().into_owned(),
-    }
+    guard
 }
 
 #[cfg(feature = "net-tailscale")]

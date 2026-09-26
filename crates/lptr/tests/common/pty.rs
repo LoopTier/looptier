@@ -60,6 +60,8 @@ pub struct PtyClient {
     input: Option<File>,
     /// The command.
     child: Option<Child>,
+    /// The facts of the command for the fixture log, until its stop line.
+    tracked: Option<super::fixture_log::Tracked>,
     /// The bytes that the reader thread took from the master end, with
     /// the time at which each chunk came.
     bytes: mpsc::Receiver<(Instant, Vec<u8>)>,
@@ -199,6 +201,8 @@ impl PtyClient {
             });
         }
         let child = command.spawn().expect("the lptr binary must start");
+        let tracked = super::fixture_log::Tracked::child(&command, &child);
+        tracked.log_start();
         // The command holds its own copy of the slave end of the key pty.
         let input = input.map(|(input_master, _)| File::from(input_master));
         let master = File::from(master);
@@ -218,6 +222,7 @@ impl PtyClient {
             slave,
             input,
             child: Some(child),
+            tracked: Some(tracked),
             bytes,
             reader_stop,
             reader_hold,
@@ -489,6 +494,9 @@ impl PtyClient {
             let child = self.child.as_mut()?;
             if let Ok(Some(status)) = child.try_wait() {
                 self.child = None;
+                if let Some(tracked) = self.tracked.take() {
+                    tracked.log_stop(super::fixture_log::End::of(status));
+                }
                 // The last output of the command is on its way.
                 std::thread::sleep(Duration::from_millis(100));
                 self.pump();
@@ -512,7 +520,10 @@ impl Drop for PtyClient {
         self.reader_stop.store(true, Ordering::Relaxed);
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            let end = super::fixture_log::End::of_wait(child.wait());
+            if let Some(tracked) = self.tracked.take() {
+                tracked.log_stop(end);
+            }
         }
     }
 }
