@@ -1991,7 +1991,11 @@ mod tests {
             let (input, expected) = colored_line(cols, background);
             assert!(expected.len() > crate::session_msg::MAX_BODY_BYTES);
             let path = dir.path().join(format!("line-{cols}.txt"));
-            std::fs::write(&path, &input).expect("the line file must write");
+            // The shell may print its first prompt after the typed command
+            // and before the output. The file thus starts on a new row, so
+            // the line fills one row from the first column.
+            let file = [b"\r\n".as_slice(), &input].concat();
+            std::fs::write(&path, file).expect("the line file must write");
             let holder = Holder::for_tests();
             let mut client = TestClient::create(&holder, "wide", (cols, rows)).await;
             let command = format!(
