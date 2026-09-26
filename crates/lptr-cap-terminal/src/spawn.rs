@@ -397,7 +397,16 @@ fn classify_cwd(error: &io::Error) -> CwdError {
 /// The path comes from the Controller. The check reads it as the
 /// Service user, so the answer is the answer that the child would get.
 pub fn check_cwd(path: &str) -> Result<PathBuf, CwdError> {
-    let path = PathBuf::from(path);
+    check_dir(Path::new(path))
+}
+
+/// Check a directory path before any process starts.
+///
+/// The check reads the path as the Service user, as [`check_cwd`] does.
+/// The path may hold bytes that are no UTF-8, such as the directory of a
+/// shell that the system reports.
+pub fn check_dir(path: &Path) -> Result<PathBuf, CwdError> {
+    let path = path.to_path_buf();
     match std::fs::metadata(&path) {
         Ok(entry) if entry.is_dir() => {}
         Ok(_) => return Err(CwdError::Missing),
@@ -568,7 +577,7 @@ pub struct GroupGuard {
 
 impl GroupGuard {
     /// Hold one started command.
-    fn new(child: Child, pgid: i32) -> Self {
+    pub(crate) fn new(child: Child, pgid: i32) -> Self {
         Self {
             child: Some(child),
             pgid,
@@ -922,6 +931,10 @@ pub(crate) unsafe fn reset_signals() -> io::Result<()> {
 /// the Service reaches the child, so no secret of the Service leaks
 /// through the environment.
 ///
+/// The child starts with the default action of each signal and an empty
+/// signal mask, as the child of a pane does. A Service that runs with
+/// SIGHUP or SIGTERM ignored thus passes nothing on.
+///
 /// The child inherits no descriptor of the Service above the standard
 /// three. Such a descriptor would give the command the lock file, the
 /// local socket, or a live connection. The kernel of Linux marks the
@@ -953,14 +966,18 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
         .process_group(0)
         .kill_on_drop(true);
     // SAFETY: the closure runs in the child, between the fork and the
-    // exec. It calls one range operation of the kernel, or `fcntl` in a
-    // loop. POSIX names `fcntl` async-signal-safe, and the range
+    // exec. It first runs the signal reset, whose contract allows this
+    // place. It then calls one range operation of the kernel, or `fcntl`
+    // in a loop. POSIX names `fcntl` async-signal-safe, and the range
     // operation is one system call. The closure allocates nothing, it
     // takes no lock, and it reads one number of the parent. The
     // standard input and the two outputs of the child carry the numbers
     // 0, 1, and 2 at this point. The work starts above them.
     unsafe {
-        command.pre_exec(move || sweep.run());
+        command.pre_exec(move || {
+            reset_signals()?;
+            sweep.run()
+        });
     }
     let mut child = command
         .spawn()
@@ -985,6 +1002,92 @@ pub fn spawn(request: &SpawnRequest) -> Result<Spawned, SpawnError> {
         pid,
         pgid,
     })
+}
+
+/// The first wait between two reads of the process group.
+///
+/// The relay reads the group once at the exit of the shell. Every
+/// later read follows this wait, and the wait grows to
+/// [`LAST_GROUP_SCAN`]. A command whose group ends at its first signal
+/// therefore ends inside one short wait.
+pub(crate) const FIRST_GROUP_SCAN: Duration = Duration::from_millis(50);
+
+/// The longest wait between two reads of the process group.
+pub(crate) const LAST_GROUP_SCAN: Duration = Duration::from_millis(250);
+
+/// The end sequence of one command.
+///
+/// The relay starts this sequence at the first trigger of the end. The
+/// value holds the deadline of that end. Two times follow from it: the
+/// second signal and the next read of the process group.
+#[derive(Debug)]
+pub(crate) struct EndState {
+    /// Whether the end sequence runs.
+    pub(crate) running: bool,
+    /// When the second signal of the group is due.
+    pub(crate) kill_at: Option<tokio::time::Instant>,
+    /// When the whole end of the command is due.
+    pub(crate) at: Option<tokio::time::Instant>,
+    /// When the next read of the process group is due.
+    pub(crate) scan_at: Option<tokio::time::Instant>,
+    /// The wait before the next read of the process group.
+    scan_step: Duration,
+}
+
+impl EndState {
+    /// Build the sequence of a command that runs.
+    pub(crate) fn new() -> Self {
+        Self {
+            running: false,
+            kill_at: None,
+            at: None,
+            scan_at: None,
+            scan_step: FIRST_GROUP_SCAN,
+        }
+    }
+
+    /// Start the end of one process group.
+    ///
+    /// The first signal asks the group to end. The deadline comes from
+    /// the registry of the Service, so every step keeps one bound. The
+    /// second signal follows one last step before that deadline.
+    ///
+    /// A sequence that runs keeps its first deadline.
+    pub(crate) fn begin(&mut self, pgid: i32, deadline: tokio::time::Instant) {
+        if self.running {
+            return;
+        }
+        self.running = true;
+        let _ = signal_group(pgid, libc::SIGTERM);
+        self.kill_at = Some(deadline.checked_sub(END_LAST_STEP).unwrap_or(deadline));
+        self.at = Some(deadline);
+    }
+
+    /// Send the second signal to the process group.
+    ///
+    /// The call runs at the last step. It sends nothing when no second
+    /// signal is due.
+    pub(crate) fn kill(&mut self, pgid: i32) {
+        if self.kill_at.take().is_some() {
+            let _ = signal_group(pgid, libc::SIGKILL);
+        }
+    }
+
+    /// Read the process group again after the first short wait.
+    pub(crate) fn first_scan(&mut self) {
+        self.scan_step = FIRST_GROUP_SCAN;
+        self.scan_again();
+    }
+
+    /// Read the process group again after the next wait.
+    ///
+    /// Each wait is longer than the one before it, to
+    /// [`LAST_GROUP_SCAN`]. A long end therefore reads the process
+    /// table of the operating system a bounded number of times.
+    pub(crate) fn scan_again(&mut self) {
+        self.scan_at = Some(tokio::time::Instant::now() + self.scan_step);
+        self.scan_step = (self.scan_step * 2).min(LAST_GROUP_SCAN);
+    }
 }
 
 /// Send one signal to a process group.

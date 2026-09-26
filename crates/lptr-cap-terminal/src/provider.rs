@@ -22,8 +22,8 @@ use crate::spawn::{
     CreditWindow, ExecEnd, LoginShell, OutputBlock, SpawnError, SpawnRequest, Spawned,
 };
 use crate::spawn::{
-    END_BOUND, END_LAST_STEP, GROUP_SCAN_AGE, group_member_lives, login_shell, read_pipe,
-    service_uid, signal_group, wait_leader_end,
+    END_BOUND, EndState, GROUP_SCAN_AGE, group_member_lives, login_shell, read_pipe, service_uid,
+    signal_group, wait_leader_end,
 };
 use crate::wire::{ExecMsg, FD_STDERR, FD_STDOUT, MAX_OUTPUT_BYTES, encode};
 
@@ -35,17 +35,6 @@ pub const CODE_SPAWN_FAILED: &str = "spawn_failed";
 /// The credit window bounds the bytes of the readers. This depth bounds
 /// the blocks that stand between a reader and the stream.
 const OUTPUT_DEPTH: usize = 2;
-
-/// The first wait between two reads of the process group.
-///
-/// The relay reads the group once at the exit of the shell. Every
-/// later read follows this wait, and the wait grows to
-/// [`LAST_GROUP_SCAN`]. A command whose group ends at its first signal
-/// therefore ends inside one short wait.
-const FIRST_GROUP_SCAN: Duration = Duration::from_millis(50);
-
-/// The longest wait between two reads of the process group.
-const LAST_GROUP_SCAN: Duration = Duration::from_millis(250);
 
 /// The terminal provider of one Service.
 ///
@@ -535,81 +524,6 @@ where
     RelayEnd {
         end: status,
         deadline: end.at,
-    }
-}
-
-/// The end sequence of one command.
-///
-/// The relay starts this sequence at the first trigger of the end. The
-/// value holds the deadline of that end. Two times follow from it: the
-/// second signal and the next read of the process group.
-#[derive(Debug)]
-struct EndState {
-    /// Whether the end sequence runs.
-    running: bool,
-    /// When the second signal of the group is due.
-    kill_at: Option<tokio::time::Instant>,
-    /// When the whole end of the command is due.
-    at: Option<tokio::time::Instant>,
-    /// When the next read of the process group is due.
-    scan_at: Option<tokio::time::Instant>,
-    /// The wait before the next read of the process group.
-    scan_step: Duration,
-}
-
-impl EndState {
-    /// Build the sequence of a command that runs.
-    fn new() -> Self {
-        Self {
-            running: false,
-            kill_at: None,
-            at: None,
-            scan_at: None,
-            scan_step: FIRST_GROUP_SCAN,
-        }
-    }
-
-    /// Start the end of one process group.
-    ///
-    /// The first signal asks the group to end. The deadline comes from
-    /// the registry of the Service, so every step keeps one bound. The
-    /// second signal follows one last step before that deadline.
-    ///
-    /// A sequence that runs keeps its first deadline.
-    fn begin(&mut self, pgid: i32, deadline: tokio::time::Instant) {
-        if self.running {
-            return;
-        }
-        self.running = true;
-        let _ = signal_group(pgid, libc::SIGTERM);
-        self.kill_at = Some(deadline.checked_sub(END_LAST_STEP).unwrap_or(deadline));
-        self.at = Some(deadline);
-    }
-
-    /// Send the second signal to the process group.
-    ///
-    /// The call runs at the last step. It sends nothing when no second
-    /// signal is due.
-    fn kill(&mut self, pgid: i32) {
-        if self.kill_at.take().is_some() {
-            let _ = signal_group(pgid, libc::SIGKILL);
-        }
-    }
-
-    /// Read the process group again after the first short wait.
-    fn first_scan(&mut self) {
-        self.scan_step = FIRST_GROUP_SCAN;
-        self.scan_again();
-    }
-
-    /// Read the process group again after the next wait.
-    ///
-    /// Each wait is longer than the one before it, to
-    /// [`LAST_GROUP_SCAN`]. A long end therefore reads the process
-    /// table of the operating system a bounded number of times.
-    fn scan_again(&mut self) {
-        self.scan_at = Some(tokio::time::Instant::now() + self.scan_step);
-        self.scan_step = (self.scan_step * 2).min(LAST_GROUP_SCAN);
     }
 }
 

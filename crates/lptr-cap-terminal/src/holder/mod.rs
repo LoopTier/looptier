@@ -17,8 +17,11 @@
 //! - `session_show` answers one terminal session with its clients;
 //! - `session_stop` closes the pty of one terminal session and reports
 //!   how its shell ended;
-//! - `watch` gives the list and then every start and end of a session,
-//!   for the registry mirror of the Service.
+//! - `exec_start` with a session runs one command as a child of the
+//!   holder, in the directory of the pane shell (see [`job`]);
+//! - `exec_result` reads the result of an asynchronous child once;
+//! - `watch` gives the list and then every start and end of a session
+//!   and of an exec child, for the registry mirror of the Service.
 //!
 //! A request that this holder does not serve closes the connection. The
 //! attach flow carries keys, sizes, the screen output, the snapshots, and
@@ -27,7 +30,9 @@
 //! or SIGINT: it closes every pty first. No state of the holder is
 //! written to a file.
 
+pub mod job;
 pub mod pane;
+pub mod procinfo;
 pub mod pty;
 pub mod socket;
 pub mod table;
@@ -47,14 +52,18 @@ use tokio::task::JoinSet;
 
 use crate::config::TerminalConfig;
 use crate::session_msg::{
-    ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT, ERR_HOLDER_VERSION,
-    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError,
-    SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
+    ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
+    ERR_CWD_UNREADABLE, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND,
+    HolderState, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, check_pane_size,
+    split_session_info, split_sessions,
 };
-use crate::spawn::{LoginShell, SpawnError, check_cwd, login_shell, service_uid};
+use crate::spawn::{
+    LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
+};
+use job::{ChildRequest, Job, ResultCell, StartedChild, StopSignal};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
 use socket::{HolderLock, VersionRange};
-use table::{SessionEntry, SessionTable};
+use table::{ChildEntry, SessionEntry, SessionTable};
 
 /// The bound for the first request after the `hello` exchange.
 ///
@@ -315,6 +324,8 @@ impl Holder {
             pane_id,
             pane: handle,
             clients: Vec::new(),
+            children: std::collections::BTreeMap::new(),
+            last_handle: 0,
         };
         // The creator attaches as an interactive client.
         let creator = attach.then(|| {
@@ -400,14 +411,114 @@ impl Holder {
         list
     }
 
-    /// The session that a selector names, with its attached clients.
+    /// The session that a selector names, with its clients and children.
     ///
     /// The selector is a name, or `$` and an ID. One lock of the table
-    /// reads both, so the clients match the `attached` count of the summary.
-    pub(crate) fn show(&self, selector: &str) -> Option<(SessionSummary, Vec<ClientInfo>)> {
+    /// reads all three, so the clients match the `attached` count of the
+    /// summary. The children come in the order of their start.
+    pub(crate) fn show(
+        &self,
+        selector: &str,
+    ) -> Option<(SessionSummary, Vec<ClientInfo>, Vec<ChildSummary>)> {
         let mut table = self.table();
         let entry = table.find_mut(selector)?;
-        Some((entry.summary.clone(), entry.clients.clone()))
+        let mut children: Vec<ChildSummary> = entry
+            .children
+            .values()
+            .map(|child| child.summary.clone())
+            .collect();
+        children.sort_by_key(|child| child.created);
+        Some((entry.summary.clone(), entry.clients.clone(), children))
+    }
+
+    /// Start one exec child in the session that a selector names.
+    ///
+    /// The checks run in this order: the session, the directory, the
+    /// start. The directory is the one that the Controller named, else the
+    /// current directory of the pane shell at this call. The child starts
+    /// outside the lock of the table. A session that ended in between ends
+    /// the child at once and gives `session_not_found`. The child then
+    /// enters its session with a new ID, and an asynchronous child gets
+    /// the next handle of the session.
+    ///
+    /// A failure gives the error code of the session protocol and leaves
+    /// no child.
+    pub(crate) fn start_child(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
+        let (session, shell_pid) = {
+            let mut table = self.table();
+            let entry = table
+                .find_mut(&request.selector)
+                .ok_or(ERR_SESSION_NOT_FOUND)?;
+            (entry.summary.id.clone(), entry.summary.shell_pid)
+        };
+        let cwd = match &request.cwd {
+            Some(cwd) => check_cwd(cwd).map_err(|error| error.code())?,
+            None => {
+                let current = procinfo::current_dir(shell_pid).map_err(|_| ERR_CWD_UNREADABLE)?;
+                check_dir(&current).map_err(|error| error.code())?
+            }
+        };
+        let command = join_words(&request.words);
+        let job = Job::start(&self.user.shell, &cwd, &command).map_err(|error| error.code())?;
+        let mut table = self.table();
+        let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
+        let Some(entry) = table.get_mut(&session) else {
+            // The drop of the child ends its group.
+            return Err(ERR_SESSION_NOT_FOUND);
+        };
+        let handle = request.run_async.then(|| {
+            entry.last_handle = entry.last_handle.saturating_add(1);
+            format!("{}:{}", entry.summary.name, entry.last_handle)
+        });
+        let stop = StopSignal::new();
+        let result = request.run_async.then(ResultCell::new);
+        let summary = ChildSummary {
+            id: id.clone(),
+            session: session.clone(),
+            handle: handle.clone(),
+            controller: request.controller,
+            command,
+            cwd: cwd.display().to_string(),
+            pid: job.pid(),
+            created: now_millis(),
+            end: None,
+        };
+        let child = ChildEntry {
+            summary,
+            stop: stop.clone(),
+            result: result.clone(),
+        };
+        if !table.add_child(&session, child) {
+            return Err(ERR_SESSION_NOT_FOUND);
+        }
+        Ok(StartedChild {
+            session,
+            id,
+            handle,
+            job,
+            stop,
+            result,
+        })
+    }
+
+    /// Record the end of one exec child.
+    pub(crate) fn child_ended(&self, session: &str, child: &str, end: ChildEnd) {
+        self.table().child_ended(session, child, end);
+    }
+
+    /// Find the result of an asynchronous child by its handle.
+    pub(crate) fn find_result(&self, handle: &str) -> Option<(String, String, Arc<ResultCell>)> {
+        self.table().find_result(handle)
+    }
+
+    /// Take one exec child out of its session, for the read of its result.
+    pub(crate) fn take_child(&self, session: &str, child: &str) -> Option<ChildEntry> {
+        self.table().take_child(session, child)
+    }
+
+    /// Put a child back after a read of its result failed.
+    pub(crate) fn restore_child(&self, session: &str, child: ChildEntry) {
+        self.table().restore_child(session, child);
     }
 
     /// Stop the session that a selector names, as tmux does.
@@ -737,13 +848,11 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             }
         }
         SessionMsg::SessionShow { session, .. } => {
-            let Some((summary, clients)) = holder.show(&session) else {
+            let Some((summary, clients, children)) = holder.show(&session) else {
                 send(&mut stream, &error(ERR_SESSION_NOT_FOUND)).await;
                 return;
             };
-            // The exec children of a session come with the exec of the
-            // holder. Until then a session holds none.
-            let Ok(parts) = split_session_info(summary, clients, Vec::new()) else {
+            let Ok(parts) = split_session_info(summary, clients, children) else {
                 return;
             };
             for part in parts {
@@ -759,6 +868,23 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             };
             send(&mut stream, &answer).await;
         }
+        SessionMsg::ExecStart {
+            session: Some(selector),
+            run_async,
+            words,
+            cwd,
+            controller,
+        } => {
+            let request = ChildRequest {
+                selector,
+                run_async,
+                words,
+                cwd,
+                controller: controller.unwrap_or_else(unknown_controller),
+            };
+            job::serve_exec(holder, stream, request).await;
+        }
+        SessionMsg::ExecResult { handle, .. } => job::serve_result(holder, stream, &handle).await,
         SessionMsg::Watch {} => serve_watch(&holder, stream).await,
         _ => {}
     }
@@ -1476,6 +1602,8 @@ mod tests {
                 pane_id,
                 pane,
                 clients: Vec::new(),
+                children: std::collections::BTreeMap::new(),
+                last_handle: 0,
             });
         }
     }

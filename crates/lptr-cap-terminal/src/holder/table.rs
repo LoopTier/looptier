@@ -16,10 +16,11 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
+use crate::holder::job::{ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::session_msg::{
-    self, ClientInfo, ERR_NAME_IN_USE, HolderState, ID_SELECTOR_PREFIX, SessionMsg,
-    SessionMsgError, SessionSummary, split_sessions,
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, HolderState, ID_SELECTOR_PREFIX,
+    SessionMsg, SessionMsgError, SessionSummary, split_handle, split_sessions,
 };
 
 /// The number of events that may wait for one watcher.
@@ -47,6 +48,26 @@ pub(crate) struct SessionEntry {
     pub pane: PaneHandle,
     /// The attached clients, in the order of their attach.
     pub clients: Vec<ClientInfo>,
+    /// The exec children, keyed by child ID.
+    pub children: BTreeMap<String, ChildEntry>,
+    /// The number of the last handle of the session. The next handle
+    /// takes the next number, so no number comes twice in the session.
+    pub last_handle: u64,
+}
+
+/// One exec child of a session.
+///
+/// A synchronous child leaves at its end. An asynchronous child stays
+/// with its end and its result until one read takes the result, or until
+/// the session ends.
+#[derive(Debug)]
+pub(crate) struct ChildEntry {
+    /// The fields that a show answer and the watch feed carry.
+    pub summary: ChildSummary,
+    /// The ask for the end of the child.
+    pub stop: StopSignal,
+    /// The result of an asynchronous child.
+    pub result: Option<Arc<ResultCell>>,
 }
 
 impl SessionEntry {
@@ -126,16 +147,22 @@ impl SessionTable {
             .any(|entry| entry.summary.name == name)
     }
 
-    /// Pick a free session ID.
+    /// Pick a free ID for a session or an exec child.
     ///
-    /// The ID holds four random bytes as lowercase hex. The answer is
-    /// nothing when no free ID came from the random source.
+    /// The ID holds four random bytes as lowercase hex. No session and no
+    /// child of the table holds it, so it names one registry entry. The
+    /// answer is nothing when no free ID came from the random source.
     pub fn free_id(&self) -> Option<String> {
         for _ in 0..ID_ATTEMPTS {
             let mut bytes = [0u8; SESSION_ID_LEN / 2];
             getrandom::fill(&mut bytes).ok()?;
             let id: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-            if !self.sessions.contains_key(&id) {
+            let taken = self.sessions.contains_key(&id)
+                || self
+                    .sessions
+                    .values()
+                    .any(|entry| entry.children.contains_key(&id));
+            if !taken {
                 return Some(id);
             }
         }
@@ -158,12 +185,110 @@ impl SessionTable {
     }
 
     /// Remove one session by ID, and tell every watcher.
+    ///
+    /// The children of the session end with it. Each one gets the ask for
+    /// its end, and each result goes. A child that still runs leaves the
+    /// watch feed before its session.
     pub fn remove(&mut self, id: &str) -> Option<SessionEntry> {
         let entry = self.sessions.remove(id)?;
+        for child in entry.children.values() {
+            child.stop.ask();
+            if let Some(result) = &child.result {
+                result.drop_result();
+            }
+            if child.summary.end.is_none() {
+                self.announce(&SessionMsg::ChildRemoved {
+                    id: child.summary.id.clone(),
+                });
+            }
+        }
         self.announce(&SessionMsg::SessionRemoved {
             session: entry.summary.id.clone(),
         });
         Some(entry)
+    }
+
+    /// Add one exec child to its session, and tell every watcher.
+    ///
+    /// The answer is false when the session is gone. The caller then ends
+    /// the child.
+    pub fn add_child(&mut self, session: &str, child: ChildEntry) -> bool {
+        let added = SessionMsg::ChildAdded {
+            child: child.summary.clone(),
+        };
+        let Some(entry) = self.sessions.get_mut(session) else {
+            return false;
+        };
+        entry.children.insert(child.summary.id.clone(), child);
+        self.announce(&added);
+        true
+    }
+
+    /// Record the end of one exec child, and tell every watcher.
+    ///
+    /// A synchronous child leaves its session. An asynchronous child stays
+    /// with its end until its result is read. A child that a read took,
+    /// or whose session ended, still leaves the watch feed. The feed
+    /// thus never keeps a child that ended.
+    pub fn child_ended(&mut self, session: &str, child: &str, end: ChildEnd) {
+        let Some(entry) = self.sessions.get_mut(session) else {
+            return;
+        };
+        match entry.children.get_mut(child) {
+            Some(kept) if kept.result.is_some() => kept.summary.end = Some(end),
+            Some(_) => {
+                entry.children.remove(child);
+            }
+            None => {}
+        }
+        self.announce(&SessionMsg::ChildRemoved {
+            id: child.to_string(),
+        });
+    }
+
+    /// Find the result of an asynchronous child by its handle.
+    ///
+    /// The handle is `<name>:<n>`, and its name names a session by the
+    /// name alone. The answer is the session ID, the child ID, and the
+    /// result. A handle without a result gives nothing.
+    pub fn find_result(&self, handle: &str) -> Option<(String, String, Arc<ResultCell>)> {
+        let (name, _) = split_handle(handle).ok()?;
+        let entry = self
+            .sessions
+            .values()
+            .find(|entry| entry.summary.name == name)?;
+        entry.children.values().find_map(|child| {
+            let result = child.result.as_ref()?;
+            (child.summary.handle.as_deref() == Some(handle)).then(|| {
+                (
+                    entry.summary.id.clone(),
+                    child.summary.id.clone(),
+                    Arc::clone(result),
+                )
+            })
+        })
+    }
+
+    /// Take one exec child out of its session, for the read of its result.
+    pub fn take_child(&mut self, session: &str, child: &str) -> Option<ChildEntry> {
+        self.sessions.get_mut(session)?.children.remove(child)
+    }
+
+    /// Put a child back after a read of its result failed.
+    ///
+    /// A session that ended in between keeps nothing: the result went with
+    /// it.
+    pub fn restore_child(&mut self, session: &str, child: ChildEntry) {
+        match self.sessions.get_mut(session) {
+            Some(entry) => {
+                entry.children.insert(child.summary.id.clone(), child);
+            }
+            None => {
+                if let Some(result) = &child.result {
+                    result.drop_result();
+                }
+            }
+        }
     }
 
     /// Add one watcher of the registry mirror.
@@ -283,6 +408,8 @@ mod tests {
             pane_id,
             pane,
             clients: Vec::new(),
+            children: BTreeMap::new(),
+            last_handle: 0,
         });
         id
     }

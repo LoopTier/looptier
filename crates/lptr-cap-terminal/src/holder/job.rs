@@ -1,0 +1,858 @@
+//! The exec children of the holder.
+//!
+//! A `terminal exec` runs its command as a child of the holder, as a tmux
+//! job does. The holder forks and runs `<shell> -c <text>`. The child
+//! reads the null device and writes its two outputs into pipes. It never
+//! gets a pty, so no program of a pane receives a byte from it. It leads a
+//! new process group, so the end of the child reaches every process that
+//! it starts. It starts with the default action of each signal and an
+//! empty signal mask, as the shell of a pane does.
+//!
+//! One rule ends a child on every path: SIGTERM to its group, then SIGKILL
+//! after [`END_GRACE`] to a group that still lives. The paths are the stop
+//! of the Controller, the end of its stream, the end of the terminal
+//! session, and the exit of the shell while its group still holds a
+//! member.
+//!
+//! The output of a synchronous child goes to its Controller as it comes.
+//! A Controller that reads slowly holds the pipe readers, so the child
+//! blocks on its pipe. The output of an asynchronous child stays in a
+//! [`ResultCell`] until one read or the end of its terminal session.
+
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::sync::{mpsc, watch};
+
+use crate::holder::pty::{PANE_COLORTERM, PANE_TERM};
+use crate::holder::{Holder, error, send, socket};
+use crate::session_msg::{
+    ChildEnd, ControllerInfo, ERR_RESOURCE_EXHAUSTED, ERR_RESULT_NOT_FOUND, ERR_SPAWN_FAILED,
+    MAX_DATA_BYTES, SessionMsg,
+};
+use crate::spawn::{
+    DescriptorSweep, END_BOUND, END_LAST_STEP, EndState, ExecEnd, GROUP_SCAN_AGE, GroupGuard,
+    SpawnError, group_member_lives, reset_signals, signal_group, wait_leader_end,
+};
+use crate::wire::{FD_STDERR, FD_STDOUT};
+
+#[cfg(doc)]
+use crate::spawn::END_GRACE;
+
+/// How many output blocks wait between the pipe readers and the job.
+///
+/// A block holds at most [`MAX_DATA_BYTES`]. The depth bounds the bytes
+/// that the readers take from the pipes before the job moves them on.
+const BLOCK_DEPTH: usize = 2;
+
+/// How many messages wait for the writer of a synchronous exec.
+///
+/// A Controller that reads slowly fills this channel. The job then holds
+/// its next block, and the pipe readers wait.
+const STREAM_DEPTH: usize = 2;
+
+/// Why a child did not start.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum JobError {
+    /// The start could not plan the close of the inherited descriptors.
+    #[error("the child cannot close the inherited descriptors: {0}")]
+    Sweep(#[source] SpawnError),
+
+    /// The operating system did not start the shell.
+    #[error("the shell of the child did not start: {0}")]
+    Start(#[source] io::Error),
+
+    /// The child started without a pipe or a process ID.
+    #[error("the child started without {0}")]
+    NoHandle(&'static str),
+}
+
+impl JobError {
+    /// The error code of the session protocol.
+    ///
+    /// A shell that the system cannot run gives `spawn_failed`. A lack of
+    /// processes, memory, or descriptors gives `resource_exhausted`.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Start(error) => match error.raw_os_error() {
+                Some(libc::ENOENT) | Some(libc::EACCES) | Some(libc::ENOEXEC)
+                | Some(libc::ENOTDIR) | Some(libc::ELOOP) => ERR_SPAWN_FAILED,
+                _ => ERR_RESOURCE_EXHAUSTED,
+            },
+            Self::NoHandle(_) => ERR_SPAWN_FAILED,
+            Self::Sweep(_) => ERR_RESOURCE_EXHAUSTED,
+        }
+    }
+}
+
+/// One started child and its process group.
+#[derive(Debug)]
+pub(crate) struct Job {
+    /// The shell of the child, unreaped until the end of its group.
+    guard: GroupGuard,
+    /// The standard output pipe.
+    stdout: ChildStdout,
+    /// The standard error pipe.
+    stderr: ChildStderr,
+    /// The process ID of the shell.
+    pid: u32,
+    /// The process group of the child. The shell leads it.
+    pgid: i32,
+}
+
+impl Job {
+    /// Start `<shell> -c <command>` in a directory.
+    ///
+    /// The child keeps the environment of the holder, plus `TERM` and
+    /// `COLORTERM` as a pane shell gets them. The environment is thus the
+    /// one that the shell of a pane started with. Its standard input is
+    /// the null device, and its two outputs are pipes. It leads a new
+    /// process group. The standard library builds every argument before
+    /// the fork.
+    pub(crate) fn start(shell: &Path, cwd: &Path, command: &str) -> Result<Self, JobError> {
+        let sweep = DescriptorSweep::plan().map_err(JobError::Sweep)?;
+        let mut child = Command::new(shell);
+        child
+            .arg("-c")
+            .arg(command)
+            .current_dir(cwd)
+            .env("TERM", PANE_TERM)
+            .env("COLORTERM", PANE_COLORTERM)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .kill_on_drop(true);
+        // SAFETY: the hook runs in the child, between the fork and the
+        // exec. It runs the signal reset and the descriptor sweep, whose
+        // own contracts allow this place. It allocates nothing and takes
+        // no lock. The process group is set before the hook runs.
+        unsafe {
+            child.pre_exec(move || {
+                reset_signals()?;
+                sweep.run()
+            });
+        }
+        let mut child = child.spawn().map_err(JobError::Start)?;
+        let stdout = child.stdout.take().ok_or(JobError::NoHandle("an output"))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or(JobError::NoHandle("an error output"))?;
+        let pid = child.id().ok_or(JobError::NoHandle("a process ID"))?;
+        let pgid = i32::try_from(pid).map_err(|_| JobError::NoHandle("a process ID that fits"))?;
+        Ok(Self {
+            guard: GroupGuard::new(child, pgid),
+            stdout,
+            stderr,
+            pid,
+            pgid,
+        })
+    }
+
+    /// The process ID of the shell of the child.
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+}
+
+/// The ask for the end of one child.
+///
+/// The Controller, the end of its stream, and the end of the terminal
+/// session each can ask. The first ask starts the end of the group.
+#[derive(Debug, Clone)]
+pub(crate) struct StopSignal(Arc<watch::Sender<bool>>);
+
+impl StopSignal {
+    /// Build a signal that nobody asked yet.
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(watch::channel(false).0))
+    }
+
+    /// Ask for the end of the child.
+    pub(crate) fn ask(&self) {
+        self.0.send_replace(true);
+    }
+
+    /// Read the asks from now on.
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.0.subscribe()
+    }
+}
+
+/// The state of the result of one asynchronous child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultState {
+    /// The child runs.
+    Running,
+    /// The child ended this way. Its output waits for one read.
+    Ended(ChildEnd),
+    /// The terminal session ended, and the result went with it.
+    Gone,
+}
+
+/// The output blocks of one child, in the order of the reads, each with
+/// its descriptor.
+type Blocks = Vec<(u8, Vec<u8>)>;
+
+/// The kept result of one asynchronous child.
+///
+/// The cell holds the whole output of the child, with no cap, by the
+/// ruling for the asynchronous form. Its memory is bounded by two events
+/// only. The one read of the result takes the output out, and the end of
+/// the terminal session drops it. A child that writes without an end
+/// grows the cell until one of the two comes.
+#[derive(Debug)]
+pub(crate) struct ResultCell {
+    /// The output blocks, in the order of the reads, with their
+    /// descriptor. The value is `None` after the end of the session.
+    blocks: Mutex<Option<Blocks>>,
+    /// The state of the result.
+    state: watch::Sender<ResultState>,
+}
+
+impl ResultCell {
+    /// Build the empty result of a child that runs.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            blocks: Mutex::new(Some(Vec::new())),
+            state: watch::channel(ResultState::Running).0,
+        })
+    }
+
+    /// Take the lock of the blocks.
+    ///
+    /// A poisoned lock means a panic while a call held it. The list stays
+    /// usable, so the recovery keeps it.
+    fn blocks(&self) -> std::sync::MutexGuard<'_, Option<Blocks>> {
+        self.blocks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep one block of output. A result that is gone keeps nothing.
+    fn push(&self, fd: u8, data: Vec<u8>) {
+        if let Some(blocks) = self.blocks().as_mut() {
+            blocks.push((fd, data));
+        }
+    }
+
+    /// Record the end of the child. A result that is gone stays gone.
+    pub(crate) fn finish(&self, end: ChildEnd) {
+        self.state.send_if_modified(|state| {
+            if *state == ResultState::Running {
+                *state = ResultState::Ended(end);
+                return true;
+            }
+            false
+        });
+    }
+
+    /// Drop the output at the end of the terminal session.
+    pub(crate) fn drop_result(&self) {
+        *self.blocks() = None;
+        self.state.send_replace(ResultState::Gone);
+    }
+
+    /// Read the state from now on.
+    fn subscribe(&self) -> watch::Receiver<ResultState> {
+        self.state.subscribe()
+    }
+
+    /// Take the output out for one read.
+    fn take_blocks(&self) -> Blocks {
+        self.blocks()
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Put the output of a read that failed back.
+    fn put_back(&self, taken: Blocks) {
+        if let Some(blocks) = self.blocks().as_mut() {
+            *blocks = taken;
+        }
+    }
+
+    /// The number of bytes that the cell keeps, for a test.
+    #[cfg(test)]
+    fn kept_bytes(&self) -> usize {
+        self.blocks()
+            .as_ref()
+            .map(|blocks| blocks.iter().map(|(_, data)| data.len()).sum())
+            .unwrap_or(0)
+    }
+}
+
+/// Where the output of one child goes.
+#[derive(Debug)]
+pub(crate) enum Output {
+    /// To the Controller of a synchronous exec, as `exec_output` messages.
+    ///
+    /// The channel is bounded. A Controller that reads slowly fills it,
+    /// and the pipe readers then wait.
+    Stream(mpsc::Sender<SessionMsg>),
+    /// Into the result of an asynchronous child.
+    Keep(Arc<ResultCell>),
+}
+
+/// Map the status of a shell to the end of a child.
+fn child_end(end: ExecEnd) -> ChildEnd {
+    match end {
+        ExecEnd::Code(code) => ChildEnd::Code(code),
+        ExecEnd::Signal(signal) => ChildEnd::Signal(signal),
+    }
+}
+
+/// Run one child until its process group ends, and return its end.
+///
+/// The loop carries the output of the child to `output`. It ends when
+/// the shell ended, no member of its group lives, and both pipes reached
+/// their end. An ask of `stop` starts the end of the group: SIGTERM, then
+/// SIGKILL one last step before [`END_BOUND`]. The exit of the shell
+/// while its group holds a member starts the same end. A stream that is
+/// gone starts it too, and the rest of the output goes nowhere.
+///
+/// The loop alone signals the group, and it reaps the shell only after
+/// its last signal. The operating system thus holds the process group ID
+/// until then, and no signal reaches the group of another owner.
+pub(crate) async fn run(job: Job, output: Output, stop: &StopSignal) -> ChildEnd {
+    let Job {
+        mut guard,
+        stdout,
+        stderr,
+        pid,
+        pgid,
+    } = job;
+    let (blocks_tx, mut blocks_rx) = mpsc::channel(BLOCK_DEPTH);
+    let readers = [
+        tokio::spawn(read_blocks(FD_STDOUT, stdout, blocks_tx.clone())),
+        tokio::spawn(read_blocks(FD_STDERR, stderr, blocks_tx)),
+    ];
+    let (stream, keep) = match output {
+        Output::Stream(sender) => (Some(sender), None),
+        Output::Keep(cell) => (None, Some(cell)),
+    };
+    let mut asked = stop.subscribe();
+    let leader = wait_leader_end(pid);
+    tokio::pin!(leader);
+    let mut leader_gone = false;
+    let mut group_gone = false;
+    let mut bound_passed = false;
+    let mut blocks_done = false;
+    let mut end = EndState::new();
+    // When the loop stops waiting for the ends of the pipes. A process
+    // that left the group can hold them, so the end of the group bounds
+    // the wait.
+    let mut drain_at: Option<tokio::time::Instant> = None;
+    // The message that waits for room in the stream.
+    let mut pending: Option<SessionMsg> = None;
+    // Whether the stream of the Controller is gone.
+    let mut stream_gone = false;
+
+    while !bound_passed && (!leader_gone || !group_gone || !blocks_done) {
+        // A deadline that never fires stands for a step that is not due.
+        let far = tokio::time::Instant::now() + END_BOUND + END_BOUND;
+        let kill_deadline = end.kill_at.unwrap_or(far);
+        let scan_deadline = end.scan_at.unwrap_or(far);
+        let bound_deadline = end.at.unwrap_or(far);
+        let drain_deadline = drain_at.unwrap_or(far);
+        tokio::select! {
+            () = &mut leader, if !leader_gone => {
+                leader_gone = true;
+                // A member that outlives the shell meets the end of the
+                // group. The read of this moment decides.
+                group_gone = !group_member_lives(pgid, pid, Duration::ZERO).await;
+                if group_gone {
+                    end.scan_at = None;
+                } else {
+                    end.begin(pgid, tokio::time::Instant::now() + END_BOUND);
+                    drain_at = drain_at.or(end.kill_at);
+                    end.first_scan();
+                }
+            }
+            () = wait_asked(&mut asked), if !end.running => {
+                end.begin(pgid, tokio::time::Instant::now() + END_BOUND);
+                drain_at = end.kill_at;
+            }
+            () = tokio::time::sleep_until(scan_deadline), if end.scan_at.is_some() => {
+                end.scan_at = None;
+                if group_member_lives(pgid, pid, GROUP_SCAN_AGE).await {
+                    end.scan_again();
+                } else {
+                    group_gone = true;
+                }
+            }
+            () = tokio::time::sleep_until(bound_deadline), if end.at.is_some() => {
+                bound_passed = true;
+            }
+            () = tokio::time::sleep_until(drain_deadline), if drain_at.is_some() => {
+                // A member of the group still holds the pipes. It meets
+                // the second signal here, and the rest of the output goes.
+                end.kill(pgid);
+                blocks_done = true;
+                drain_at = None;
+            }
+            () = tokio::time::sleep_until(kill_deadline), if end.kill_at.is_some() => {
+                end.kill(pgid);
+            }
+            permit = reserve(stream.as_ref()), if pending.is_some() => match permit {
+                Some(permit) => {
+                    if let Some(message) = pending.take() {
+                        permit.send(message);
+                    }
+                }
+                None => {
+                    // The Controller is gone. The child ends with it, and
+                    // the rest of its output goes nowhere.
+                    stream_gone = true;
+                    pending = None;
+                    end.begin(pgid, tokio::time::Instant::now() + END_BOUND);
+                    drain_at = drain_at.or(end.kill_at);
+                }
+            },
+            block = blocks_rx.recv(), if !blocks_done && pending.is_none() => match block {
+                Some((fd, data)) => {
+                    if let Some(cell) = &keep {
+                        cell.push(fd, data);
+                    } else if !stream_gone {
+                        pending = Some(SessionMsg::ExecOutput { fd, data });
+                    }
+                }
+                None => {
+                    blocks_done = true;
+                    drain_at = None;
+                }
+            },
+        }
+    }
+
+    for reader in readers {
+        reader.abort();
+    }
+    // A member can start after the last read of the group. The shell is
+    // unreaped, so this signal reaches the members of this child alone.
+    let _ = signal_group(pgid, libc::SIGKILL);
+    let status = if end.running {
+        tokio::time::timeout(END_LAST_STEP, guard.reap())
+            .await
+            .unwrap_or(ExecEnd::Code(1))
+    } else {
+        guard.reap().await
+    };
+    child_end(status)
+}
+
+/// Wait until somebody asks for the end of the child.
+///
+/// A signal whose every sender is gone asks too, so no child outlives its
+/// owners.
+async fn wait_asked(asked: &mut watch::Receiver<bool>) {
+    let _ = asked.wait_for(|asked| *asked).await;
+}
+
+/// Wait until a result leaves the running state, and read that state.
+///
+/// A cell that is gone gives [`ResultState::Gone`].
+async fn wait_result(state: &mut watch::Receiver<ResultState>) -> ResultState {
+    match state.wait_for(|state| *state != ResultState::Running).await {
+        Ok(state) => *state,
+        Err(_) => ResultState::Gone,
+    }
+}
+
+/// Wait for room in the stream, or forever without a stream.
+async fn reserve(
+    stream: Option<&mpsc::Sender<SessionMsg>>,
+) -> Option<mpsc::Permit<'_, SessionMsg>> {
+    match stream {
+        Some(sender) => sender.reserve().await.ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// Read one pipe of a child in blocks of at most [`MAX_DATA_BYTES`].
+///
+/// The reader ends at the end of the pipe, at a failed read, and when the
+/// job drops the receiver.
+async fn read_blocks<R>(fd: u8, mut pipe: R, blocks: mpsc::Sender<(u8, Vec<u8>)>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buffer = vec![0u8; MAX_DATA_BYTES];
+    loop {
+        let read = match pipe.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        if blocks.send((fd, buffer[..read].to_vec())).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// What an `exec_start` of a terminal session asks for.
+#[derive(Debug, Clone)]
+pub(crate) struct ChildRequest {
+    /// The selector of the session: a name, or `$` and an ID.
+    pub selector: String,
+    /// Whether the child runs on after the answer.
+    pub run_async: bool,
+    /// The words of the command.
+    pub words: Vec<String>,
+    /// The working directory that the Controller named.
+    pub cwd: Option<String>,
+    /// The Controller that asked.
+    pub controller: ControllerInfo,
+}
+
+/// A child that started, with what its flow needs.
+#[derive(Debug)]
+pub(crate) struct StartedChild {
+    /// The session ID.
+    pub session: String,
+    /// The child ID.
+    pub id: String,
+    /// The handle of an asynchronous child.
+    pub handle: Option<String>,
+    /// The child.
+    pub job: Job,
+    /// The ask for its end.
+    pub stop: StopSignal,
+    /// The result of an asynchronous child.
+    pub result: Option<Arc<ResultCell>>,
+}
+
+/// Serve one `exec_start` of a terminal session.
+///
+/// A child that did not start gives one `error`. A synchronous child gives
+/// `exec_started`, its output, and `exec_exit`. A message of the
+/// Controller ends the child: `exec_stop`, any other message, and the end
+/// of the connection. An asynchronous child gives `exec_queued` and runs
+/// on in its own task. The end of a child reaches the registry mirror
+/// before `exec_exit` leaves.
+pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, request: ChildRequest) {
+    let started = match holder.start_child(request) {
+        Ok(started) => started,
+        Err(code) => {
+            send(&mut stream, &error(code)).await;
+            return;
+        }
+    };
+    let StartedChild {
+        session,
+        id,
+        handle,
+        job,
+        stop,
+        result,
+    } = started;
+    if let (Some(handle), Some(cell)) = (handle, result) {
+        let task_holder = Arc::clone(&holder);
+        let task_session = session.clone();
+        let task_id = id.clone();
+        tokio::spawn(async move {
+            let end = run(job, Output::Keep(Arc::clone(&cell)), &stop).await;
+            // The registry mirror learns the end first. A reader that
+            // wakes at the end then finds the registry in its last state.
+            task_holder.child_ended(&task_session, &task_id, end);
+            cell.finish(end);
+        });
+        send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
+        return;
+    }
+    let (reader, writer) = stream.into_split();
+    let (messages, queue) = mpsc::channel(STREAM_DEPTH);
+    let writer_task = tokio::spawn(write_messages(queue, writer));
+    let watcher = tokio::spawn(watch_controller(reader, stop.clone()));
+    let _ = messages
+        .send(SessionMsg::ExecStarted {
+            id: id.clone(),
+            handle: None,
+        })
+        .await;
+    let end = run(job, Output::Stream(messages.clone()), &stop).await;
+    holder.child_ended(&session, &id, end);
+    let (code, signal) = match end {
+        ChildEnd::Code(code) => (Some(code), None),
+        ChildEnd::Signal(signal) => (None, Some(signal)),
+    };
+    let _ = messages.send(SessionMsg::ExecExit { code, signal }).await;
+    drop(messages);
+    watcher.abort();
+    // The writer sends the last messages, then the connection closes.
+    let _ = writer_task.await;
+}
+
+/// Send the messages of one synchronous exec on its connection, in order.
+///
+/// The write has no time bound: the Service reads the holder only while
+/// the stream holds credit. A failed write ends the task, and the job
+/// then reads the stream as gone.
+async fn write_messages(mut queue: mpsc::Receiver<SessionMsg>, mut writer: OwnedWriteHalf) {
+    while let Some(message) = queue.recv().await {
+        if socket::write_msg(&mut writer, &message).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Read the Controller of one synchronous exec.
+///
+/// `exec_stop` asks for the end of the child. Every other message, and the
+/// end of the connection, ask for it too: the stream of the child is gone
+/// or broken.
+async fn watch_controller(mut reader: OwnedReadHalf, stop: StopSignal) {
+    let _ = socket::read_msg(&mut reader).await;
+    stop.ask();
+}
+
+/// Serve one `exec_result`.
+///
+/// The read waits until the child ends. It then sends each output block
+/// as `exec_output`, in order, and one `exec_exit`. The holder deletes the
+/// result after the last write. A handle without a result gives
+/// `result_not_found`: a handle that never existed, a second read, a read
+/// that another read took first, and a handle whose terminal session
+/// ended.
+///
+/// The end of the connection during the wait changes nothing: the child
+/// and its result stay. A write that fails puts the result back, so a
+/// later read still gets it.
+pub(crate) async fn serve_result(holder: Arc<Holder>, mut stream: UnixStream, handle: &str) {
+    let Some((session, id, cell)) = holder.find_result(handle) else {
+        send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;
+        return;
+    };
+    let mut state = cell.subscribe();
+    let seen = tokio::select! {
+        seen = wait_result(&mut state) => seen,
+        () = socket::peer_closed(&stream) => return,
+    };
+    let ResultState::Ended(end) = seen else {
+        send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;
+        return;
+    };
+    // One lock of the table takes the child out. A second reader thus
+    // finds nothing from here on.
+    let Some(entry) = holder.take_child(&session, &id) else {
+        send(&mut stream, &error(ERR_RESULT_NOT_FOUND)).await;
+        return;
+    };
+    let blocks = cell.take_blocks();
+    if deliver(&mut stream, &blocks, end).await {
+        return;
+    }
+    cell.put_back(blocks);
+    holder.restore_child(&session, entry);
+}
+
+/// Write one kept result on a connection: the blocks, then the end.
+///
+/// The answer is false when a write failed.
+async fn deliver(stream: &mut UnixStream, blocks: &[(u8, Vec<u8>)], end: ChildEnd) -> bool {
+    for (fd, data) in blocks {
+        let message = SessionMsg::ExecOutput {
+            fd: *fd,
+            data: data.clone(),
+        };
+        if !send(stream, &message).await {
+            return false;
+        }
+    }
+    let (code, signal) = match end {
+        ChildEnd::Code(code) => (Some(code), None),
+        ChildEnd::Signal(signal) => (None, Some(signal)),
+    };
+    send(stream, &SessionMsg::ExecExit { code, signal }).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A signal of this process set to SIG_IGN until the drop.
+    struct Ignored {
+        /// The signal number.
+        signal: libc::c_int,
+        /// The action before the change.
+        old: libc::sigaction,
+    }
+
+    impl Ignored {
+        /// Set one signal of this process to SIG_IGN.
+        fn set(signal: libc::c_int) -> Self {
+            // SAFETY: `sigaction` holds a handler, a signal set, and plain
+            // numbers. A zeroed value of that shape is valid.
+            let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+            ignore.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: as above.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: both values are live locals of the shape that
+            // `sigaction` reads and writes.
+            let answer = unsafe { libc::sigaction(signal, &ignore, &mut old) };
+            assert_eq!(answer, 0, "the signal must take SIG_IGN");
+            Self { signal, old }
+        }
+    }
+
+    impl Drop for Ignored {
+        fn drop(&mut self) {
+            // SAFETY: `old` holds the action that `sigaction` wrote.
+            unsafe { libc::sigaction(self.signal, &self.old, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Run one child to its end and collect its output.
+    async fn run_to_end(command: &str, stop: &StopSignal) -> (Vec<u8>, Vec<u8>, ChildEnd) {
+        let dir = std::env::temp_dir();
+        let job = Job::start(Path::new("/bin/sh"), &dir, command).expect("the child must start");
+        let (sender, mut queue) = mpsc::channel(STREAM_DEPTH);
+        let collect = tokio::spawn(async move {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            while let Some(message) = queue.recv().await {
+                if let SessionMsg::ExecOutput { fd, data } = message {
+                    if fd == FD_STDOUT {
+                        out.extend_from_slice(&data);
+                    } else {
+                        err.extend_from_slice(&data);
+                    }
+                }
+            }
+            (out, err)
+        });
+        let end = run(job, Output::Stream(sender), stop).await;
+        let (out, err) = collect.await.expect("the collector must end");
+        (out, err, end)
+    }
+
+    /// The child starts with the default action of each signal and an
+    /// empty mask, also when the holder ignores SIGHUP and SIGTERM.
+    ///
+    /// The holder ignores SIGHUP and SIGTERM. A child reports the action
+    /// of both signals and the mask of SIGHUP: none is ignored or blocked.
+    /// A second child sleeps, and the stop asks for its end. SIGTERM ends
+    /// it at once, well before the SIGKILL of the fifth second.
+    ///
+    /// Falsification: drop `reset_signals` from the hook of `Job::start`.
+    /// The child then reports both signals ignored, and the stop needs
+    /// SIGKILL: both assertions go RED.
+    #[tokio::test]
+    async fn child_resets_its_signals() {
+        let _hangup = Ignored::set(libc::SIGHUP);
+        let _terminate = Ignored::set(libc::SIGTERM);
+        let report = "exec perl -e 'use POSIX qw(sigprocmask SIG_BLOCK SIGHUP); \
+            my $m = POSIX::SigSet->new; sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $m); \
+            printf(\"hup=%s term=%s blocked=%d\\n\", $SIG{HUP} // \"DEFAULT\", \
+            $SIG{TERM} // \"DEFAULT\", $m->ismember(SIGHUP) ? 1 : 0);'";
+        let (out, _, end) = run_to_end(report, &StopSignal::new()).await;
+        let out = String::from_utf8_lossy(&out);
+        assert_eq!(
+            out.trim(),
+            "hup=DEFAULT term=DEFAULT blocked=0",
+            "the child starts with the default actions: {out}"
+        );
+        assert_eq!(end, ChildEnd::Code(0));
+
+        let stop = StopSignal::new();
+        let asker = stop.clone();
+        let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            asker.ask();
+        });
+        let (_, _, end) = run_to_end("exec sleep 30", &stop).await;
+        assert_eq!(
+            end,
+            ChildEnd::Signal(libc::SIGTERM),
+            "SIGTERM ends the child"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "no SIGKILL was needed: {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The exit of the shell ends a member that it left in its group.
+    ///
+    /// The command starts a sleeper in the background and exits with 7.
+    /// The child ends with code 7 within the end bound, and the sleeper is
+    /// gone: no process of the group outlives the child.
+    ///
+    /// Falsification: let the leader arm of `run` treat the group as gone
+    /// without the read. The loop then waits for the pipes that the
+    /// sleeper holds, and the bound assertion goes RED.
+    #[tokio::test]
+    async fn shell_exit_ends_the_group() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let mark = dir.path().join("pid");
+        let command = format!("sleep 30 & echo $! > '{}'; exit 7", mark.display());
+        let started = tokio::time::Instant::now();
+        let (_, _, end) = run_to_end(&command, &StopSignal::new()).await;
+        assert_eq!(end, ChildEnd::Code(7));
+        assert!(
+            started.elapsed() < END_BOUND + Duration::from_secs(2),
+            "the end keeps its bound: {:?}",
+            started.elapsed()
+        );
+        let pid: i32 = std::fs::read_to_string(&mark)
+            .expect("the child must write the PID")
+            .trim()
+            .parse()
+            .expect("a PID");
+        // SAFETY: `kill` with signal 0 probes the process and touches no
+        // memory of this process.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!alive, "the sleeper of the group is gone");
+    }
+
+    /// An asynchronous child keeps its whole output, and the end of the
+    /// session drops it.
+    ///
+    /// A child writes 8 MiB and exits with 5. The cell keeps every byte
+    /// and records the code. A second child runs, and the end of its
+    /// session drops its result: the state is gone, and the cell keeps no
+    /// byte.
+    ///
+    /// Falsification: let `ResultCell::push` keep only the last block.
+    /// The byte count then goes RED.
+    #[tokio::test]
+    async fn result_keeps_the_whole_output() {
+        let dir = std::env::temp_dir();
+        let job = Job::start(
+            Path::new("/bin/sh"),
+            &dir,
+            "head -c 8388608 /dev/zero; exit 5",
+        )
+        .expect("the child must start");
+        let cell = ResultCell::new();
+        let end = run(job, Output::Keep(Arc::clone(&cell)), &StopSignal::new()).await;
+        cell.finish(end);
+        assert_eq!(end, ChildEnd::Code(5));
+        assert_eq!(cell.kept_bytes(), 8 * 1024 * 1024, "every byte stays");
+        assert_eq!(*cell.subscribe().borrow(), ResultState::Ended(end));
+
+        let job = Job::start(Path::new("/bin/sh"), &dir, "yes").expect("the child must start");
+        let cell = ResultCell::new();
+        let stop = StopSignal::new();
+        let task = tokio::spawn({
+            let cell = Arc::clone(&cell);
+            let stop = stop.clone();
+            async move { run(job, Output::Keep(cell), &stop).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        cell.drop_result();
+        stop.ask();
+        let end = task.await.expect("the job must end");
+        cell.finish(end);
+        assert_eq!(*cell.subscribe().borrow(), ResultState::Gone);
+        assert_eq!(cell.kept_bytes(), 0, "the result is gone");
+    }
+}

@@ -74,6 +74,8 @@ pub const ERR_RESOURCE_EXHAUSTED: &str = "resource_exhausted";
 pub const ERR_CONTROL_CLIENT: &str = "control_client";
 /// The error code of a handle without a result.
 pub const ERR_RESULT_NOT_FOUND: &str = "result_not_found";
+/// The error code of an exec child whose shell did not start.
+pub const ERR_SPAWN_FAILED: &str = "spawn_failed";
 /// The error code of two holder protocol ranges that do not meet.
 pub const ERR_HOLDER_VERSION: &str = "holder_version";
 /// The error code of a holder that died.
@@ -304,6 +306,8 @@ pub struct ChildSummary {
     pub cwd: String,
     /// The process ID of the child.
     pub pid: u32,
+    /// The start time, in milliseconds since the Unix epoch.
+    pub created: u64,
     /// How the child ended. The field is absent while the child runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<ChildEnd>,

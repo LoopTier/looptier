@@ -52,6 +52,7 @@ fn child(end: Option<ChildEnd>) -> ChildSummary {
         command: "make test".to_string(),
         cwd: "/src".to_string(),
         pid: 777,
+        created: 1_790_000_000_000,
         end,
     }
 }
