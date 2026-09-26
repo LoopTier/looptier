@@ -63,6 +63,12 @@ pub(crate) const INPUT_QUEUE_LIMIT: usize = 64 * 1024;
 pub(crate) static INPUT_PEAK: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// The most bytes that waited in the queue of any client of this process,
+/// for a test.
+#[cfg(test)]
+pub(crate) static QUEUE_PEAK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// The depth of the command channel of one pane.
 pub(crate) const COMMAND_DEPTH: usize = 16;
 
@@ -332,6 +338,8 @@ pub(crate) struct ClientQueue {
     state: Mutex<QueueState>,
     /// The wake-up of the writer.
     ready: Notify,
+    /// The wake-up of a wait for events to leave the queue.
+    taken: Notify,
 }
 
 /// The inner state of a [`ClientQueue`].
@@ -339,6 +347,12 @@ pub(crate) struct ClientQueue {
 struct QueueState {
     /// The encoded events with the time they came.
     items: VecDeque<(Instant, Arc<[u8]>)>,
+    /// The bytes of the events that wait.
+    bytes: usize,
+    /// The number of events that came in.
+    pushed: u64,
+    /// The number of events that left: sent or dropped.
+    left: u64,
     /// Whether the pane closed the queue.
     closed: bool,
 }
@@ -361,9 +375,34 @@ impl ClientQueue {
             if state.closed {
                 return;
             }
+            state.bytes += body.len();
+            state.pushed += 1;
             state.items.push_back((Instant::now(), body));
+            #[cfg(test)]
+            QUEUE_PEAK.fetch_max(state.bytes, std::sync::atomic::Ordering::Relaxed);
         }
         self.ready.notify_one();
+    }
+
+    /// The count of events that came in so far. A wait for this mark ends
+    /// when these events left the queue.
+    pub(crate) fn mark(&self) -> u64 {
+        self.state().pushed
+    }
+
+    /// Wait until the events up to `mark` left the queue, or the queue
+    /// closed.
+    pub(crate) async fn wait_taken(&self, mark: u64) {
+        loop {
+            let taken = self.taken.notified();
+            {
+                let state = self.state();
+                if state.left >= mark || state.closed {
+                    return;
+                }
+            }
+            taken.await;
+        }
     }
 
     /// The number of events that wait.
@@ -391,13 +430,20 @@ impl ClientQueue {
 
     /// Drop every event that waits.
     fn drop_backlog(&self) {
-        self.state().items.clear();
+        {
+            let mut state = self.state();
+            state.left += u64::try_from(state.items.len()).unwrap_or(u64::MAX);
+            state.items.clear();
+            state.bytes = 0;
+        }
+        self.taken.notify_one();
     }
 
     /// Close the queue. The writer ends after the events that wait.
     pub(crate) fn close(&self) {
         self.state().closed = true;
         self.ready.notify_one();
+        self.taken.notify_one();
     }
 
     /// Take the next event, or nothing after the close and the last event.
@@ -407,6 +453,10 @@ impl ClientQueue {
             {
                 let mut state = self.state();
                 if let Some((_, body)) = state.items.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(body.len());
+                    state.left += 1;
+                    drop(state);
+                    self.taken.notify_one();
                     return Some(body);
                 }
                 if state.closed {
@@ -458,6 +508,10 @@ pub(crate) enum PaneCmd {
         rows: u16,
     },
     /// A scrollback fetch of a client.
+    ///
+    /// The task puts the answer in the queue of the client. It then sends
+    /// the mark of the queue on `done`, so the caller can wait until the
+    /// answer left the queue. A client that left gets no answer.
     Scrollback {
         /// The client ID.
         id: u32,
@@ -467,6 +521,8 @@ pub(crate) enum PaneCmd {
         start: u32,
         /// The number of lines.
         count: u32,
+        /// The mark of the queue after the answer.
+        done: oneshot::Sender<u64>,
     },
     /// A paused client resumes.
     Continue {
@@ -839,16 +895,20 @@ impl PaneTask {
                 request,
                 start,
                 count,
+                done,
             } => {
                 let Some(client) = self.client(id) else {
                     return;
                 };
+                // A range past the scrollback is cut to it, so the answer
+                // holds at most the scrollback.
                 let lines = self.grid.scrollback(usize_of(start), usize_of(count));
                 if let Ok(parts) = split_scrollback(request, self.facts.pane, lines) {
                     for part in &parts {
                         client.queue.push_msg(part);
                     }
                 }
+                let _ = done.send(client.queue.mark());
             }
             PaneCmd::Continue { id } => {
                 let Some(index) = self.clients.iter().position(|client| client.id == id) else {

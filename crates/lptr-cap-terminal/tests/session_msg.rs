@@ -967,7 +967,8 @@ fn trailing_bytes_rejected() {
 /// Hostile bodies fail the decode.
 ///
 /// The cases cover an unknown type, a missing type, and a missing field.
-/// They cover a field of the wrong type and a number out of range. They
+/// They cover a field of the wrong type and a number out of range, also a
+/// negative start and a count past `u32` of a scrollback fetch. They
 /// also cover a body that is no map, a cut body, and a deep nest.
 ///
 /// Falsification: give the `pane` field of `Output` a serde default. The
@@ -1057,6 +1058,26 @@ fn hostile_bodies_rejected() {
             ])),
         ),
         (
+            "negative scrollback start",
+            raw(map(vec![
+                ("type", Value::Text("scrollback".to_string())),
+                ("id", Value::Integer(1.into())),
+                ("pane", Value::Integer(1.into())),
+                ("start", Value::Integer((-5).into())),
+                ("count", Value::Integer(100.into())),
+            ])),
+        ),
+        (
+            "scrollback count over u32",
+            raw(map(vec![
+                ("type", Value::Text("scrollback".to_string())),
+                ("id", Value::Integer(1.into())),
+                ("pane", Value::Integer(1.into())),
+                ("start", Value::Integer(0.into())),
+                ("count", Value::Integer(4_294_967_296_i64.into())),
+            ])),
+        ),
+        (
             "shell end with two keys",
             raw(map(vec![
                 ("type", Value::Text("session_stopped".to_string())),
@@ -1112,10 +1133,14 @@ fn hostile_bodies_rejected() {
 /// Each message fills at most one body, and the parts carry the bytes in
 /// order. Only the last part carries `more: false`. A snapshot that
 /// fits gives one message. The first part fills the body to within a
-/// few bytes, so the split wastes no frame.
+/// few bytes, so the split wastes no frame. The snapshot of a real pane
+/// grid of 200 by 50 cells in direct colors also splits. Its joined parts
+/// restore the same bytes and rebuild the same grid.
 ///
 /// Falsification: drop the `- 2` of `byte_room`. The largest part then
-/// passes the body bound, and the encode assertion goes RED.
+/// passes the body bound, and the encode assertion goes RED. Let each
+/// `snapshot_more` part lose its first byte. The joined bytes then
+/// differ, and the join assertions go RED.
 #[test]
 fn snapshot_split_fills_each_body() {
     let head = SnapshotHead {
@@ -1198,6 +1223,46 @@ fn snapshot_split_fills_each_body() {
     for part in &two {
         encode(part).expect("each part must fit");
     }
+
+    // The snapshot of a real grid, larger than one body.
+    let mut grid = lptr_grid::PaneGrid::new(200, 50, 0);
+    for y in 0..50u32 {
+        for x in 0..200u32 {
+            let letter = char::from(b'a' + u8::try_from(x % 26).unwrap_or(0));
+            let (r, g, b) = (x % 256, y * 5 % 256, (x + y) % 256);
+            grid.feed(format!("\x1b[38;2;{r};{g};{b}m{letter}").as_bytes());
+        }
+    }
+    let snapshot = grid.snapshot();
+    let head = SnapshotHead {
+        pane: 1,
+        cols: snapshot.cols,
+        rows: snapshot.rows,
+        cursor: Cursor {
+            col: snapshot.cursor.col,
+            row: snapshot.cursor.row,
+        },
+        modes: snapshot.modes,
+    };
+    let parts = split_snapshot(&head, &snapshot.data).expect("the split must pass");
+    assert!(parts.len() > 1, "the snapshot needs more than one body");
+    let joined: Vec<u8> = parts
+        .iter()
+        .flat_map(|part| match part {
+            SessionMsg::Snapshot { data, .. } | SessionMsg::SnapshotMore { data, .. } => {
+                data.clone()
+            }
+            other => panic!("unexpected part {other:?}"),
+        })
+        .collect();
+    assert_eq!(joined, snapshot.data, "the parts restore the same bytes");
+    let mut copy = lptr_grid::PaneGrid::new(snapshot.cols, snapshot.rows, 0);
+    copy.feed(&joined);
+    assert_eq!(
+        copy.snapshot(),
+        snapshot,
+        "the joined bytes rebuild the grid"
+    );
 }
 
 /// A scrollback answer larger than one body splits into

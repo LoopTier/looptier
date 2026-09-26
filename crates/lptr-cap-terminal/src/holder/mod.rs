@@ -796,9 +796,11 @@ async fn serve_watch(holder: &Holder, stream: UnixStream) {
 /// session. A pane that ended gives the end of the session at once. A
 /// writer task sends the events in order, and it never holds the pane.
 /// The keys of an interactive client go to the key channel of the pane.
-/// The other messages become commands of the pane task. A message out of
-/// order, and the end of the connection, end the attach. The end of the
-/// connection also ends it while keys wait for room in the key channel.
+/// The other messages become commands of the pane task. After a
+/// scrollback fetch, the next message waits until the answer left the
+/// queue. A message out of order, and the end of the connection, end the
+/// attach. The end of the connection also ends it while keys wait for
+/// room in the key channel.
 async fn attach_client(
     registration: Registration,
     stream: UnixStream,
@@ -839,6 +841,7 @@ async fn attach_client(
             // event. A frame that the reader held is no longer needed.
             _ = &mut writer_task => break,
             message = socket::read_msg(&mut reader) => {
+                let mut fetched = None;
                 let command = match message {
                     Ok(SessionMsg::Input { data, .. }) => {
                         if control {
@@ -854,7 +857,9 @@ async fn attach_client(
                     }
                     Ok(SessionMsg::Resize { cols, rows }) => PaneCmd::Resize { id: client, cols, rows },
                     Ok(SessionMsg::Scrollback { id: request, start, count, .. }) => {
-                        PaneCmd::Scrollback { id: client, request, start, count }
+                        let (done, mark) = oneshot::channel();
+                        fetched = Some(mark);
+                        PaneCmd::Scrollback { id: client, request, start, count, done }
                     }
                     Ok(SessionMsg::Continue {}) => PaneCmd::Continue { id: client },
                     Ok(SessionMsg::Detach {}) => PaneCmd::Leave {
@@ -874,6 +879,18 @@ async fn attach_client(
                 if silent_leave {
                     writer_task.abort();
                     break;
+                }
+                // The next message of the client waits until the answer
+                // of its fetch left the queue. A client thus holds at most
+                // one answer in the holder, and a flood of fetches waits
+                // in the connection.
+                if let Some(mark) = fetched
+                    && let Ok(mark) = mark.await
+                {
+                    tokio::select! {
+                        _ = &mut writer_task => break,
+                        () = queue.wait_taken(mark) => {}
+                    }
                 }
             }
         }
@@ -1799,6 +1816,131 @@ mod tests {
                 data: vec![0x03],
             })
             .await;
+        holder.close_all().await;
+    }
+
+    /// Read the whole answer of one scrollback fetch.
+    ///
+    /// Output may come before the answer. The parts of the answer follow
+    /// one another with no other message between them. The result holds
+    /// the lines, the number of parts, and the bytes of their bodies.
+    async fn read_answer(client: &mut TestClient, id: u32) -> (Vec<Vec<u8>>, usize, usize) {
+        let mut lines = Vec::new();
+        let (mut parts, mut bytes) = (0, 0);
+        loop {
+            let message = client.next().await;
+            let (got, part, more) = match &message {
+                SessionMsg::Output { .. } if parts == 0 => continue,
+                SessionMsg::ScrollbackLines {
+                    id, lines, more, ..
+                } if parts == 0 => (*id, lines, *more),
+                SessionMsg::ScrollbackMore { id, lines, more } if parts > 0 => (*id, lines, *more),
+                other => panic!("the answer {id} must come, got {other:?}"),
+            };
+            assert_eq!(got, id, "the answers come in the order of the fetches");
+            lines.extend(part.iter().cloned());
+            parts += 1;
+            bytes += crate::session_msg::encode(&message)
+                .expect("an answer must encode")
+                .len();
+            if !more {
+                return (lines, parts, bytes);
+            }
+        }
+    }
+
+    /// A flood of scrollback fetches holds at most one answer per client.
+    ///
+    /// Session `fetch` prints 3000 lines of 70 characters. A control
+    /// client fetches the whole scrollback with the largest count. The
+    /// answer is cut to the scrollback and takes more than one body. The
+    /// client then sends 40 fetches at once and reads nothing for one
+    /// second. Every fifth fetch starts at the largest start, and every
+    /// fifth one right past the last line. The client then reads 40
+    /// answers in order. A fetch past the end gives no lines; the others
+    /// give the whole scrollback again. During the flood the queues of the
+    /// holder never held more than two answers.
+    ///
+    /// Falsification: let `attach_client` take the next message without
+    /// the wait for the answer. The answers then wait in the queue at once,
+    /// and the peak assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scrollback_flood_holds_one_answer() {
+        const TEXT: &str = "0123456789012345678901234567890123456789012345678901234567890123456789";
+        let holder = Holder::for_tests();
+        let id = start(&holder, "fetch");
+        let selector = id_selector(&id);
+        let mut typist = TestClient::attach(&holder, &selector, false, (80, 24)).await;
+        typist.until("snapshot").await;
+        typist
+            .send(&SessionMsg::Input {
+                pane: 1,
+                data: format!("yes {TEXT} | head -n 3000; echo fin-$((6*7))\r").into_bytes(),
+            })
+            .await;
+        let mut seen = Vec::new();
+        while !String::from_utf8_lossy(&seen).contains("fin-42") {
+            if let SessionMsg::Output { data, .. } = typist.next().await {
+                seen.extend_from_slice(&data);
+            }
+        }
+
+        let mut control = TestClient::attach(&holder, &selector, true, (80, 24)).await;
+        control.until("snapshot").await;
+        control
+            .send(&SessionMsg::Scrollback {
+                id: 1,
+                pane: 1,
+                start: 0,
+                count: u32::MAX,
+            })
+            .await;
+        let (whole, parts, bytes) = read_answer(&mut control, 1).await;
+        assert!(parts > 1, "the answer takes {parts} bodies");
+        let printed = whole
+            .iter()
+            .filter(|line| line.as_slice() == TEXT.as_bytes())
+            .count();
+        // The prompt and the typed command take the first lines.
+        assert!(
+            printed >= 3000 - 24 && whole.len() <= printed + 4,
+            "the answer holds the scrollback: {printed} of {} lines",
+            whole.len()
+        );
+        assert_eq!(whole.last().map(Vec::as_slice), Some(TEXT.as_bytes()));
+
+        pane::QUEUE_PEAK.store(0, std::sync::atomic::Ordering::Relaxed);
+        let past = u32::try_from(whole.len()).expect("the line count fits");
+        for n in 0..40u32 {
+            let start = match n % 5 {
+                0 => u32::MAX,
+                1 => past,
+                _ => 0,
+            };
+            control
+                .send(&SessionMsg::Scrollback {
+                    id: 100 + n,
+                    pane: 1,
+                    start,
+                    count: u32::MAX,
+                })
+                .await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let peak = pane::QUEUE_PEAK.load(std::sync::atomic::Ordering::Relaxed);
+        for n in 0..40u32 {
+            let (lines, _, _) = read_answer(&mut control, 100 + n).await;
+            if n % 5 < 2 {
+                assert!(lines.is_empty(), "fetch {n} starts past the end");
+            } else {
+                assert_eq!(lines, whole, "fetch {n} gives the whole scrollback");
+            }
+        }
+        assert!(
+            peak < 2 * bytes,
+            "at most one answer waits: a peak of {peak} bytes for an answer of {bytes}"
+        );
+        assert_eq!(attached(&holder, "fetch"), Some(2), "both clients stay");
         holder.close_all().await;
     }
 
