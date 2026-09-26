@@ -16,7 +16,11 @@
 //! end of a process group. It reaches the Session and the registry of
 //! this Service through two ports. This module fills those ports and
 //! holds the two log lines of one exec.
-use std::collections::VecDeque;
+//!
+//! A revoke and a removal of a peer close every relayed flow of that
+//! peer at once (see [`TerminalService::close_flows_of`]). The holder then
+//! lets each client of the peer go, and every terminal session stays.
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -38,6 +42,7 @@ use lptr_ipc::ProcessEnd;
 use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::watch;
 
 use crate::process::mirror::HolderMirror;
 use crate::process::registry::{HolderStop, ProcessKind, ProcessRegistry, ProcessStopError};
@@ -80,6 +85,70 @@ pub struct TerminalService {
     holder_exe: Mutex<Option<PathBuf>>,
     /// The mirror of the holder in the process registry.
     mirror: Arc<HolderMirror>,
+    /// The open flows of each peer, for a revoke and a removal.
+    flows: Arc<Mutex<FlowTable>>,
+}
+
+/// The open flows of the relay, by peer.
+///
+/// Each terminal stream holds one entry from its hand-over until its
+/// end. The drop of the [`FlowEntry`] removes it, so the stream cap of a
+/// Session bounds the entries of one peer.
+#[derive(Debug, Default)]
+struct FlowTable {
+    /// The key of the next entry. No two entries share a key.
+    next: u64,
+    /// The close signal of each open flow, by peer and key.
+    open: HashMap<DeviceId, HashMap<u64, watch::Sender<bool>>>,
+}
+
+/// The entry of one open flow in the flow table.
+///
+/// The drop removes the entry. Every end of a flow therefore leaves the
+/// table, also a panic and an abort of the task of the flow.
+#[derive(Debug)]
+struct FlowEntry {
+    /// The table that holds the entry.
+    table: Arc<Mutex<FlowTable>>,
+    /// The peer of the flow.
+    peer: DeviceId,
+    /// The key of the entry.
+    key: u64,
+    /// The close signal of the flow.
+    closed: watch::Receiver<bool>,
+}
+
+impl FlowEntry {
+    /// Wait until a revoke or a removal closes the flow.
+    async fn closed(&self) {
+        crate::session_lifecycle::wait_for_cancel(self.closed.clone()).await;
+    }
+}
+
+impl Drop for FlowEntry {
+    fn drop(&mut self) {
+        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(flows) = table.open.get_mut(&self.peer) {
+            flows.remove(&self.key);
+            if flows.is_empty() {
+                table.open.remove(&self.peer);
+            }
+        }
+    }
+}
+
+/// A task that ends when the value drops.
+///
+/// The relay owns its reader and its writer this way. A relay that ends
+/// on any path, also by the drop of its future, closes the holder
+/// connection.
+#[derive(Debug)]
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl TerminalService {
@@ -96,6 +165,70 @@ impl TerminalService {
             data_dir,
             holder_exe: Mutex::new(std::env::current_exe().ok()),
             mirror,
+            flows: Arc::new(Mutex::new(FlowTable::default())),
+        }
+    }
+
+    /// Close every relayed flow of one peer at once.
+    ///
+    /// A grant revocation and a removal of the peer call this while they
+    /// hold the trust lock. The gate hands a stream over under the same
+    /// lock (see [`TerminalService::serve`]). The call therefore closes
+    /// every flow that the removed grant admitted.
+    ///
+    /// Each flow closes its stream and its holder connection. The holder
+    /// then lets that client go and frees the size rule. A streamed exec
+    /// in a terminal session ends with its connection. Every terminal
+    /// session stays, and so does every asynchronous child: its flow
+    /// ended at its start. The Controller reads the close of the stream,
+    /// and no later message of the peer reaches the holder.
+    ///
+    /// A stream of the earlier exec form leaves the table when its first
+    /// message arrives. The process registry ends such a command.
+    ///
+    /// The answer is the number of flows that the call closed.
+    pub fn close_flows_of(&self, peer: &DeviceId) -> usize {
+        let closed = self
+            .flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .open
+            .remove(peer)
+            .map(|flows| {
+                // The receivers keep the last value after the drop of
+                // the sender, so each flow still reads the close.
+                for signal in flows.values() {
+                    signal.send_replace(true);
+                }
+                flows.len()
+            })
+            .unwrap_or(0);
+        if closed > 0 {
+            tracing::debug!(
+                peer = %peer.short(),
+                flows = closed,
+                "the service closed the terminal flows of the peer"
+            );
+        }
+        closed
+    }
+
+    /// Enter one flow of a peer in the flow table.
+    fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
+        let (signal, closed) = watch::channel(false);
+        let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = table.next;
+        table.next = table.next.wrapping_add(1);
+        table
+            .open
+            .entry(peer.clone())
+            .or_default()
+            .insert(key, signal);
+        FlowEntry {
+            table: Arc::clone(&self.flows),
+            peer: peer.clone(),
+            key,
+            closed,
         }
     }
 
@@ -146,20 +279,42 @@ impl TerminalService {
     /// earlier exec form goes to the provider of the capability crate.
     /// Every other first message is a protocol violation, and the Session
     /// closes.
+    ///
+    /// The call enters the flow in the flow table before it returns. The
+    /// gate calls it under the trust lock, so a revoke of the peer finds
+    /// the flow (see [`TerminalService::close_flows_of`]). A closed flow
+    /// ends at once: before its first message, or during its relay. The
+    /// earlier exec form leaves the table at its first message.
     pub fn serve(self: &Arc<Self>, handle: StreamHandle, peer: DeviceId, name: String) {
         let service = Arc::clone(self);
+        let flow = self.open_flow(&peer);
         tokio::spawn(async move {
             // The two halves of the stream come apart here. The relay
             // then waits for a send and reads the stream at the same
             // time.
             let (sender, mut receiver) = handle.split();
             let mut early = VecDeque::new();
-            let first = loop {
-                match receiver.recv().await {
-                    Some(StreamEvent::Data(body)) => break body,
-                    Some(StreamEvent::Credit(bytes)) => early.push_back(ExecEvent::Credit(bytes)),
-                    Some(StreamEvent::Closed) | None => return,
+            let first = async {
+                loop {
+                    match receiver.recv().await {
+                        Some(StreamEvent::Data(body)) => break Some(body),
+                        Some(StreamEvent::Credit(bytes)) => {
+                            early.push_back(ExecEvent::Credit(bytes));
+                        }
+                        Some(StreamEvent::Closed) | None => break None,
+                    }
                 }
+            };
+            let first = tokio::select! {
+                biased;
+                () = flow.closed() => {
+                    sender.close().await;
+                    return;
+                }
+                first = first => first,
+            };
+            let Some(first) = first else {
+                return;
             };
             match session_msg::decode(&first) {
                 Ok(request) if request.is_request() => {
@@ -173,12 +328,21 @@ impl TerminalService {
                         })
                         .fold(0u32, u32::saturating_add);
                     let controller = controller_of(&peer, &name);
-                    service
-                        .relay(sender, receiver, request, controller, credit)
-                        .await;
+                    // A close drops the relay. Its reader and its writer
+                    // then end, and the holder connection closes. The
+                    // holder lets the client go, and the session stays.
+                    tokio::select! {
+                        biased;
+                        () = flow.closed() => sender.close().await,
+                        () = service.relay(sender.clone(), receiver, request, controller, credit) => {}
+                    }
                 }
                 Ok(_) => sender.report_violation().await,
                 Err(_) if is_exec_start(&first) => {
+                    // The process registry ends a command of this form at
+                    // a revoke. Its last message then still reaches the
+                    // Controller, so the flow leaves the table here.
+                    drop(flow);
                     early.push_back(ExecEvent::Data(first));
                     let registry = RegistryPort {
                         processes: Arc::clone(&service.processes),
@@ -257,14 +421,26 @@ impl TerminalService {
         let window = Arc::new(CreditWindow::new(INITIAL_STREAM_CREDIT));
         window.give(early_credit);
         let (holder_tx, mut holder_rx) = mpsc::channel(1);
-        let reader = tokio::spawn(read_holder(holder_read, Arc::clone(&window), holder_tx));
+        // The two halves of the holder connection drop with their tasks,
+        // also in a write that waits. The holder then reads the close. The
+        // guards end both tasks on every end of the relay, also at the
+        // drop of its future.
+        let _reader = AbortOnDrop(tokio::spawn(read_holder(
+            holder_read,
+            Arc::clone(&window),
+            holder_tx,
+        )));
         // The credit bounds the bodies that wait for the holder: each one
         // gives its credit back only after its write. A Controller that
         // keeps its credit thus never fills this channel. A write waits
         // without a time bound, so this bound alone holds the bodies of a
         // Controller over its credit.
         let (to_holder, bodies) = mpsc::channel(crate::STREAM_INBOUND_DEPTH);
-        let mut writer = tokio::spawn(write_holder(holder_write, bodies, sender.clone()));
+        let mut writer = AbortOnDrop(tokio::spawn(write_holder(
+            holder_write,
+            bodies,
+            sender.clone(),
+        )));
         loop {
             tokio::select! {
                 item = holder_rx.recv() => {
@@ -300,7 +476,7 @@ impl TerminalService {
                 }
                 // A write to the holder failed: the holder connection
                 // ended.
-                _ = &mut writer => {
+                _ = &mut writer.0 => {
                     send_error(&sender, ERR_HOLDER_LOST).await;
                     sender.close().await;
                     break;
@@ -334,10 +510,6 @@ impl TerminalService {
                 },
             }
         }
-        // The two halves of the holder connection drop with their tasks,
-        // also in a write that waits. The holder then reads the close.
-        writer.abort();
-        reader.abort();
     }
 
     /// Connect to the session holder for one request.
@@ -856,6 +1028,8 @@ mod tests {
         violations: Arc<AtomicU64>,
         /// The bytes that the relay gave back as credit.
         granted: Arc<AtomicU64>,
+        /// The number of closes that the relay asked for.
+        closes: Arc<AtomicU64>,
     }
 
     /// Build one stream: the handle for the relay and the session end.
@@ -868,8 +1042,10 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(STREAM_INBOUND_DEPTH);
         let violations = Arc::new(AtomicU64::new(0));
         let granted = Arc::new(AtomicU64::new(0));
+        let closes = Arc::new(AtomicU64::new(0));
         let counter = Arc::clone(&violations);
         let credit = Arc::clone(&granted);
+        let closed = Arc::clone(&closes);
         tokio::spawn(async move {
             while let Some(control) = control_rx.recv().await {
                 match control {
@@ -879,7 +1055,9 @@ mod tests {
                     StreamControl::Consumed(bytes) => {
                         credit.fetch_add(u64::from(bytes), Ordering::SeqCst);
                     }
-                    StreamControl::Close => {}
+                    StreamControl::Close => {
+                        closed.fetch_add(1, Ordering::SeqCst);
+                    }
                 }
             }
         });
@@ -896,6 +1074,7 @@ mod tests {
             events: event_tx,
             violations,
             granted,
+            closes,
         };
         (handle, session)
     }
@@ -1484,6 +1663,175 @@ mod tests {
             .expect("the holder must stop")
             .expect("the holder task must end")
             .expect("the holder must end in order");
+    }
+
+    /// A revoke closes every flow of the peer at once, and the peer then
+    /// types into no pane.
+    ///
+    /// A real holder runs in this process with the session `load`. The
+    /// revoked peer attaches on stream A and opens stream C with no
+    /// request yet. Another peer attaches on stream B. The close of the
+    /// flows of the revoked peer counts two flows. Within one second the
+    /// holder lists one client, and the session stays. Both streams of the
+    /// peer end, each with one close and no error message, so no
+    /// `holder_lost`. The peer then keeps sending: keys that create a
+    /// file on stream A, and a request on stream C. The Service takes
+    /// neither. Stream B still types into the pane, and the file of the
+    /// peer never appears. A second close of the peer finds no flow. The
+    /// close of the other peer ends stream B. The flow table is then
+    /// empty.
+    ///
+    /// Falsification: let `close_flows_of` send no close signal. Stream A
+    /// then stays attached, and the one-second assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn revoke_closes_the_flows_of_the_peer_only() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let revoked = DeviceId::from_spki(&[7u8; 91]);
+        let other = DeviceId::from_spki(&[8u8; 91]);
+
+        let (handle, mut attach_a) = stream(1);
+        service.serve(handle, revoked.clone(), "revoked".to_string());
+        attach_a
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut attach_a, "snapshot").await;
+        let (handle, mut attach_b) = stream(3);
+        service.serve(handle, other.clone(), "other".to_string());
+        attach_b
+            .events
+            .send(StreamEvent::Data(attach()))
+            .await
+            .expect("the request must reach the relay");
+        wait_for(&mut attach_b, "snapshot").await;
+        let (handle, mut idle_c) = stream(5);
+        service.serve(handle, revoked.clone(), "revoked".to_string());
+        assert_eq!(attached_of(&data_dir, "load").await, Some(2));
+
+        let closed_at = Instant::now();
+        assert_eq!(service.close_flows_of(&revoked), 2, "two flows of the peer");
+        let deadline = closed_at + Duration::from_secs(5);
+        while attached_of(&data_dir, "load").await != Some(1) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let took = closed_at.elapsed();
+        assert_eq!(
+            attached_of(&data_dir, "load").await,
+            Some(1),
+            "the client of the peer must leave, and the session must stay"
+        );
+        assert!(
+            took < Duration::from_secs(1),
+            "the client left after {took:?}"
+        );
+        for (label, session) in [("attach", &mut attach_a), ("idle", &mut idle_c)] {
+            let messages = drain_to_end(session).await;
+            assert!(
+                !messages
+                    .iter()
+                    .any(|message| matches!(message, SessionMsg::Error { .. })),
+                "the {label} stream ends with no error: {messages:?}"
+            );
+            assert_eq!(
+                session.closes.load(Ordering::SeqCst),
+                1,
+                "the {label} stream asks for one close"
+            );
+        }
+
+        // The hostile peer keeps sending on its streams.
+        let typed = tmp.path().join("typed-by-the-revoked-peer");
+        let keys = body(&SessionMsg::Input {
+            pane: 1,
+            data: format!("touch {}\r", typed.display()).into_bytes(),
+        });
+        assert!(
+            attach_a.events.send(StreamEvent::Data(keys)).await.is_err(),
+            "the Service must take no key of the peer"
+        );
+        assert!(
+            idle_c
+                .events
+                .send(StreamEvent::Data(attach()))
+                .await
+                .is_err(),
+            "the Service must take no request of the peer"
+        );
+        let proof = tmp.path().join("typed-by-the-other-peer");
+        attach_b
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::Input {
+                pane: 1,
+                data: format!("touch {}; echo other-$((6*7))\r", proof.display()).into_bytes(),
+            })))
+            .await
+            .expect("the keys must reach the relay");
+        wait_for_output(&mut attach_b, "other-42").await;
+        assert!(proof.exists(), "the pane runs the keys of the other peer");
+        assert!(
+            !typed.exists(),
+            "no key of the revoked peer reached the pane"
+        );
+        for session in [&attach_a, &attach_b, &idle_c] {
+            assert_eq!(session.violations.load(Ordering::SeqCst), 0);
+        }
+
+        assert_eq!(
+            service.close_flows_of(&revoked),
+            0,
+            "no flow of the peer is left"
+        );
+        assert_eq!(
+            service.close_flows_of(&other),
+            1,
+            "the flow of the other peer"
+        );
+        drain_to_end(&mut attach_b).await;
+        assert_eq!(attached_of(&data_dir, "load").await, Some(0));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let empty = || {
+            service
+                .flows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .open
+                .is_empty()
+        };
+        while !empty() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(empty(), "every flow leaves the table at its end");
+
+        stop_holder(stop_tx, holder).await;
+    }
+
+    /// Read the bodies of a stream until its end, with a bound.
+    ///
+    /// The answer holds every message that came. A stream that stays
+    /// open past ten seconds fails the test.
+    async fn drain_to_end(session: &mut FakeSession) -> Vec<SessionMsg> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut messages = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(left, session.data.recv()).await {
+                Ok(Some(body)) => {
+                    if let Ok(message) = session_msg::decode(&body) {
+                        messages.push(message);
+                    }
+                }
+                Ok(None) => return messages,
+                Err(_) => panic!("the stream must end: {messages:?}"),
+            }
+        }
     }
 
     /// Run a real holder in this process and wait for its socket.

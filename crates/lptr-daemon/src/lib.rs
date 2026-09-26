@@ -1047,18 +1047,32 @@ impl StreamGate {
     /// The gate admits a stream only when a provider serves it. A
     /// capability without a handler here closes its stream, and the
     /// Session stays open.
+    ///
+    /// The terminal capability takes the stream under the trust lock. A
+    /// grant revocation and a removal close the flows of the peer under
+    /// the same lock. The hand-over therefore comes before that close, and
+    /// the close reaches the flow. Or it comes after it, and the check here
+    /// finds no grant: the stream then closes, and no flow starts.
+    ///
+    /// Lock order: the trust store, then the flow table of the terminal
+    /// capability.
     fn serve(&self, capability: Capability, handle: StreamHandle, peer: &DeviceId) -> bool {
         match capability {
             Capability::Terminal => {
+                let Ok(store) = self.trust_store.lock() else {
+                    return false;
+                };
                 // The holder names the Controller by the record of this
                 // Service. The peer itself never names it.
-                let name = self
-                    .trust_store
-                    .lock()
-                    .ok()
-                    .and_then(|store| store.get(peer).map(|record| record.display_name.clone()))
-                    .unwrap_or_default();
+                let Some(record) = store
+                    .get(peer)
+                    .filter(|record| record.control_grant.is_some())
+                else {
+                    return false;
+                };
+                let name = record.display_name.clone();
                 self.terminal.serve(handle, peer.clone(), name);
+                drop(store);
                 true
             }
             _ => false,
@@ -3052,6 +3066,87 @@ pub const PING_PROBE_TIMEOUT_SECS: u64 = 5;
 /// that session reads the close.
 const SESSION_WRITE_STALL_SECS: u64 = 30;
 
+/// The silence after which a linked Session probes its peer.
+///
+/// A Session that received no frame for this long sends a PING. Each
+/// later PING follows after the same silence.
+const LIVENESS_IDLE: Duration = Duration::from_secs(15);
+
+/// The PINGs in a row without a PONG that close a linked Session.
+///
+/// The last of them gets the idle time for its answer too. A peer that
+/// goes silent thus leaves after four idle times: one of silence, and
+/// one for the answer of each PING.
+const LIVENESS_MISSES: u32 = 3;
+
+/// The liveness probe of one linked Session.
+///
+/// Every frame of the peer starts a new silence. The Session sends a
+/// PING when the silence reaches the idle time, and the PING starts a
+/// new silence too. A PONG to a PING of this Session sets the count of
+/// unanswered PINGs back to zero. A frame without a PONG does not: a
+/// peer that sends other frames is no silent peer, so it gets no PING
+/// while it sends. When the count stands at the limit and the silence
+/// passes again, the Session closes with the reason `peer_silent`.
+#[derive(Debug, Clone, Copy)]
+struct Liveness {
+    /// The silence before each step.
+    idle: Duration,
+    /// The count of unanswered PINGs that closes the Session.
+    limit: u32,
+    /// The start of the current silence: the last frame of the peer, or
+    /// the last PING of this end.
+    quiet_since: tokio::time::Instant,
+    /// The PINGs in a row that got no PONG.
+    unanswered: u32,
+}
+
+/// What the liveness probe asks for at its deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LivenessStep {
+    /// Send one PING.
+    Ping,
+    /// Close the Session: the peer is silent.
+    Close,
+}
+
+impl Liveness {
+    /// Start the probe of a Session at `now`.
+    fn new(now: tokio::time::Instant, idle: Duration, limit: u32) -> Self {
+        Self {
+            idle,
+            limit,
+            quiet_since: now,
+            unanswered: 0,
+        }
+    }
+
+    /// The time of the next step.
+    fn deadline(&self) -> tokio::time::Instant {
+        self.quiet_since + self.idle
+    }
+
+    /// Record one frame of the peer.
+    fn frame(&mut self, now: tokio::time::Instant) {
+        self.quiet_since = now;
+    }
+
+    /// Record one PONG to a PING of this Session.
+    fn pong(&mut self) {
+        self.unanswered = 0;
+    }
+
+    /// Take the step of a deadline that passed.
+    fn step(&mut self, now: tokio::time::Instant) -> LivenessStep {
+        if self.unanswered >= self.limit {
+            return LivenessStep::Close;
+        }
+        self.unanswered += 1;
+        self.quiet_since = now;
+        LivenessStep::Ping
+    }
+}
+
 /// The pending PONG waiters of one session, keyed by the wire token.
 type PongWaiters = HashMap<u64, tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>>;
 
@@ -3247,6 +3342,7 @@ enum SessionCloseReason {
     SessionRemoved,
     CommandChannelClosed,
     LockPoisoned,
+    PeerSilent,
 }
 
 impl SessionCloseReason {
@@ -3282,6 +3378,7 @@ impl SessionCloseReason {
             Self::SessionRemoved => "session_removed",
             Self::CommandChannelClosed => "command_channel_closed",
             Self::LockPoisoned => "lock_poisoned",
+            Self::PeerSilent => "peer_silent",
         }
     }
 }
@@ -4268,6 +4365,9 @@ where
     // other arms of the select below win from time to time, and each one
     // drops that future.
     let mut reader = FrameReader::new();
+    // The liveness probe of this Session. Only a linked Session runs this
+    // loop, so a link-only Session never sends a PING.
+    let mut liveness = Liveness::new(tokio::time::Instant::now(), LIVENESS_IDLE, LIVENESS_MISSES);
     // The process registry of the Service that admitted this Session.
     // A Session without a gate serves no capability, so it starts no
     // process.
@@ -4325,6 +4425,7 @@ where
                                 }
                             };
                             peer_frame_seen = true;
+                            liveness.frame(tokio::time::Instant::now());
 
                             // Dispatch the frame through the mux of this session.
                             let event = {
@@ -4374,6 +4475,10 @@ where
                                     }
                                 }
                                 Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
+                                    // The mux reports a PONG only for a
+                                    // PING of this end, so the peer
+                                    // answers.
+                                    liveness.pong();
                                     // Notify the waiting ping probe.
                                     if let Some(tx) = pong_waiters.remove(&ping_result.token) {
                                         let _ = tx.send(Ok(ping_result.rtt));
@@ -4561,6 +4666,39 @@ where
                                 }
                                 Ok(None) => {} // No event from this frame.
                                 Err(_) => break SessionCloseReason::ProtocolViolation,
+                            }
+                        }
+                        _ = tokio::time::sleep_until(liveness.deadline()) => {
+                            // The peer sent no frame for the idle time.
+                            if liveness.step(tokio::time::Instant::now()) == LivenessStep::Close {
+                                break SessionCloseReason::PeerSilent;
+                            }
+                            // The PING takes the next token of this
+                            // Session, so it never answers a waiting
+                            // probe. No caller waits for its PONG.
+                            let token = next_token;
+                            next_token = next_token.wrapping_add(1);
+                            let live = GatedSession {
+                                sessions: sessions.as_ref(),
+                                peer_id: &peer_id,
+                                session_id,
+                                gate: gate.as_ref(),
+                                write_stall,
+                            };
+                            let frame = match with_mux(&live, |mux| mux.build_ping(token)) {
+                                Ok(Ok(frame)) => frame,
+                                Ok(Err(_)) => break SessionCloseReason::ProtocolViolation,
+                                Err(reason) => break reason,
+                            };
+                            if let Err(reason) = write_session_frame(
+                                &mut stream,
+                                &mut key_update,
+                                &frame,
+                                write_stall,
+                            )
+                            .await
+                            {
+                                break reason;
                             }
                         }
                         _ = tokio::time::sleep_until(key_update_at) => {
@@ -5595,6 +5733,131 @@ mod tests {
             lptr_ipc::ERR_NO_PROVIDER,
             "the provider refusal carries the stable code"
         );
+    }
+
+    /// The probe of a silent peer: three PINGs, then the close.
+    ///
+    /// The first PING comes after 15 seconds of silence, and each next one
+    /// after 15 more. The fourth deadline, 60 seconds after the last frame
+    /// of the peer, closes the Session. No step comes before its deadline.
+    ///
+    /// Falsification: set the limit of the probe to 2. The third step then
+    /// closes, and the third PING assertion goes RED.
+    #[test]
+    fn liveness_pings_three_times_then_closes() {
+        let start = tokio::time::Instant::now();
+        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        assert_eq!(LIVENESS_IDLE, Duration::from_secs(15));
+        for count in 1..=3u64 {
+            assert_eq!(
+                probe.deadline(),
+                start + Duration::from_secs(15 * count),
+                "PING {count} after 15 seconds of silence"
+            );
+            let at = probe.deadline();
+            assert_eq!(probe.step(at), LivenessStep::Ping, "PING {count}");
+        }
+        assert_eq!(probe.deadline(), start + Duration::from_secs(60));
+        let at = probe.deadline();
+        assert_eq!(probe.step(at), LivenessStep::Close, "the close");
+    }
+
+    /// A peer that answers late keeps its Session, and so does a peer
+    /// that sends.
+    ///
+    /// Two PINGs go out with no answer. A late PONG then comes: the count
+    /// starts again, so three more PINGs go out before the close. A frame
+    /// without a PONG moves the deadline but keeps the count. A peer that
+    /// sends a frame within each idle time gets no PING at all.
+    ///
+    /// Falsification: let `Liveness::pong` keep the count. The late answer
+    /// then counts for nothing, and the step after it closes: its
+    /// assertion goes RED.
+    #[test]
+    fn liveness_counts_only_unanswered_pings_in_a_row() {
+        let start = tokio::time::Instant::now();
+        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        for _ in 0..2 {
+            let at = probe.deadline();
+            assert_eq!(probe.step(at), LivenessStep::Ping);
+        }
+        // The late PONG of one of the two PINGs, with its frame.
+        let answered = probe.deadline() - Duration::from_secs(1);
+        probe.frame(answered);
+        probe.pong();
+        assert_eq!(probe.deadline(), answered + LIVENESS_IDLE);
+        for count in 1..=3 {
+            let at = probe.deadline();
+            assert_eq!(probe.step(at), LivenessStep::Ping, "PING {count} again");
+        }
+        // A frame without a PONG: the next step waits, the count stays.
+        let sent = probe.deadline() - Duration::from_secs(2);
+        probe.frame(sent);
+        assert_eq!(probe.deadline(), sent + LIVENESS_IDLE);
+        let at = probe.deadline();
+        assert_eq!(probe.step(at), LivenessStep::Close);
+
+        // A peer that sends within each idle time meets no deadline.
+        let mut busy = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        let mut now = start;
+        for _ in 0..10 {
+            now += Duration::from_secs(14);
+            assert!(now < busy.deadline(), "no PING while the peer sends");
+            busy.frame(now);
+        }
+    }
+
+    /// The gate hands a terminal stream over only while the grant stands.
+    ///
+    /// The check of a stream and its hand-over are two steps, and a revoke
+    /// can come between them. A peer without a record, and a peer whose
+    /// grant went, get no flow: the hand-over fails, and a close of the
+    /// peer finds nothing. With the grant the flow starts, and a close of
+    /// the peer finds it.
+    ///
+    /// Falsification: drop the grant check of `StreamGate::serve`. The
+    /// hand-over after the revoke then passes, and its assertion goes RED.
+    #[tokio::test]
+    async fn the_gate_hands_over_no_stream_without_a_grant() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let daemon = Daemon::start(tmp.path().to_path_buf()).expect("daemon start");
+        let gate = daemon.stream_gate();
+        let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
+        let peer = DeviceId::from_spki(peer_pk.as_bytes());
+        let mut open = OpenStreams::new();
+
+        let handle = hand_out_stream(&mut open, 1);
+        assert!(
+            !gate.serve(Capability::Terminal, handle, &peer),
+            "a peer without a record gets no flow"
+        );
+        assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+
+        daemon
+            .trust_store()
+            .lock()
+            .expect("trust store lock")
+            .add_grant(&peer, &peer_pk, "granted", 100)
+            .expect("the grant must save");
+        let handle = hand_out_stream(&mut open, 3);
+        assert!(
+            gate.serve(Capability::Terminal, handle, &peer),
+            "a peer with a grant gets its flow"
+        );
+        assert_eq!(daemon.terminal().close_flows_of(&peer), 1);
+
+        daemon
+            .trust_store()
+            .lock()
+            .expect("trust store lock")
+            .remove_grant(&peer)
+            .expect("the grant must go");
+        let handle = hand_out_stream(&mut open, 5);
+        assert!(
+            !gate.serve(Capability::Terminal, handle, &peer),
+            "a peer whose grant went gets no flow"
+        );
+        assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
     }
 
     /// The Service registers the terminal provider at its start.

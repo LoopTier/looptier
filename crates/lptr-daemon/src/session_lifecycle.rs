@@ -1217,6 +1217,10 @@ impl Daemon {
             if trust.remove(&captured.peer)?.is_none() {
                 return Ok(false);
             }
+            // The record is gone, and the trust lock still stands. Every
+            // terminal flow of the peer closes now. Its terminal sessions
+            // stay in the holder.
+            self.terminal.close_flows_of(&captured.peer);
             cancel_captured(&mut manager, &captured.peer, &connections);
             captured
         };
@@ -1237,11 +1241,16 @@ impl Daemon {
     /// lock captures every connection of the peer: each linked Session,
     /// each waiting candidate, and each link-only flow.
     ///
-    /// The process hook then ends the processes of the peer, still
-    /// under both locks. The call cancels every connection after that
-    /// ask. It waits for the ends of those processes first. The last
-    /// message of every command therefore reaches the Controller
-    /// before the Session closes.
+    /// The terminal flows of the peer close first, still under both
+    /// locks: every attachment and every streamed exec in a terminal
+    /// session. The terminal sessions stay. The process hook then ends
+    /// the processes of the peer. The call cancels every connection
+    /// after that ask. It waits for the ends of those processes first.
+    /// The last message of every command therefore reaches the
+    /// Controller before the Session closes.
+    ///
+    /// Lock order: the link manager, the trust store, then the flow
+    /// table of the terminal capability and the process registry.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1292,6 +1301,12 @@ impl Daemon {
             // Both locks still stand, and the grant is gone. A failed
             // removal above therefore cancels nothing.
             //
+            // Every terminal flow of the peer closes at once: each
+            // attachment, and each streamed exec in a terminal session.
+            // No later key of the peer reaches a pane. The terminal
+            // sessions and their asynchronous children stay.
+            self.terminal.close_flows_of(&peer);
+
             // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
             // connections stay open until the processes of the peer
