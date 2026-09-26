@@ -3148,6 +3148,24 @@ impl Liveness {
     }
 }
 
+/// Take the next read of the peer: the read that waits, or a new one.
+///
+/// The frame reader keeps the bytes of a frame in progress, so the loop
+/// can drop this future on any turn.
+async fn next_read<S>(
+    waiting: &mut Option<Result<Vec<u8>, lptr_secure::SecureError>>,
+    reader: &mut lptr_secure::session::FrameReader,
+    stream: &mut S,
+) -> Result<Vec<u8>, lptr_secure::SecureError>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    match waiting.take() {
+        Some(read) => read,
+        None => reader.read_frame(stream).await,
+    }
+}
+
 /// The pending PONG waiters of one session, keyed by the wire token.
 type PongWaiters = HashMap<u64, tokio::sync::oneshot::Sender<Result<Duration, ProbeFailure>>>;
 
@@ -4366,6 +4384,9 @@ where
     // other arms of the select below win from time to time, and each one
     // drops that future.
     let mut reader = FrameReader::new();
+    // A read of the peer that the timer arm took without a wait. The read
+    // arm hands it on first, so the frame keeps its place in the order.
+    let mut waiting_read: Option<Result<Vec<u8>, lptr_secure::SecureError>> = None;
     // The liveness probe of this Session. Only a linked Session runs this
     // loop, so a link-only Session never sends a PING.
     let mut liveness = Liveness::new(tokio::time::Instant::now(), LIVENESS_IDLE, LIVENESS_IDLES);
@@ -4410,7 +4431,7 @@ where
                         deliver_stream_credit(&mut open_streams);
                     }
                     tokio::select! {
-                        read_result = reader.read_frame(&mut stream) => {
+                        read_result = next_read(&mut waiting_read, &mut reader, &mut stream) => {
                             let frame = match read_result {
                                 Ok(f) => f,
                                 // EOF, an I/O error, or an empty frame: the session ends.
@@ -4687,6 +4708,26 @@ where
                                 {
                                     break reason;
                                 }
+                                continue;
+                            }
+                            // A late wake can find this deadline and
+                            // frames of the peer that wait. The loop reads
+                            // one frame without a wait before it judges the
+                            // silence, and that frame starts a new silence.
+                            // The read arm then hands it on.
+                            if waiting_read.is_none()
+                                && let Ok(read) = tokio::time::timeout(
+                                    Duration::ZERO,
+                                    reader.read_frame(&mut stream),
+                                )
+                                .await
+                            {
+                                if read.is_ok() {
+                                    liveness.frame(tokio::time::Instant::now());
+                                }
+                                waiting_read = Some(read);
+                            }
+                            if waiting_read.is_some() {
                                 continue;
                             }
                             // The peer sent no frame for one more idle

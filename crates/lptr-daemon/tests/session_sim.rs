@@ -1615,6 +1615,49 @@ async fn a_command_inside_the_prefix_keeps_the_codec_in_step() {
     a_ping_survives_an_interrupted_read(1).await;
 }
 
+/// A late wake reads the frames that wait before it judges the silence.
+///
+/// The clock stands still. The peer stays silent for 44 seconds, so the
+/// session task sends its two PINGs. The peer then writes one PING. The
+/// clock jumps 2 seconds past the close of the silence before the session
+/// task runs again. The task then finds the frame and the passed deadline
+/// at the same time. It reads the frame first: the Session stays and
+/// answers the PING. The select picks among its ready arms at random, so
+/// the case runs 24 rounds.
+///
+/// Falsification: drop the read without a wait from the timer arm of
+/// `run_session` (lib.rs). The select then takes the timer arm in about
+/// one round of four. The Session closes with `peer_silent`, and the case
+/// goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_late_wake_reads_waiting_frames_first() {
+    for round in 0..24 {
+        let mut link = split_read_link().await;
+        tokio::time::sleep(Duration::from_secs(44)).await;
+        let ping = link
+            .peer_session
+            .mux_mut()
+            .build_ping(PEER_PING_TOKEN)
+            .expect("the ping frame must build");
+        lptr_secure::session::write_frame(&mut link.peer, &ping)
+            .await
+            .expect("the ping must go out");
+        // The session task has not run since the write. The jump passes
+        // the close of the silence at 45 seconds.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        settle().await;
+        assert!(
+            !link.cmd_tx.is_closed(),
+            "round {round}: the Session must stay"
+        );
+        let answered = tokio::time::timeout(Duration::from_secs(5), wait_for_pong(&mut link)).await;
+        assert!(
+            answered.is_ok(),
+            "round {round}: the Session answers the PING"
+        );
+    }
+}
+
 /// A command inside the body does not break the codec.
 ///
 /// The peer sends the whole prefix and one byte of the body. The command
