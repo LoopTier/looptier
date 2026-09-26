@@ -264,7 +264,7 @@ impl Drop for Service {
 
 /// One Target and the Controllers that control it.
 ///
-/// The guard of the session holder comes first, so it ends the holder
+/// The guard of the session holder comes first. It thus ends the holder
 /// before the data directory of the Target goes.
 #[allow(dead_code)]
 pub struct Fixture {

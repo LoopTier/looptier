@@ -613,8 +613,8 @@ mod tests {
     /// The session name and a Controller name carry an escape sequence.
     /// No line holds the escape character, and each line holds its label.
     /// The client lines name the kind of each client from the catalog. One
-    /// line per exec child names its ID, its handle, and its state: the
-    /// running word, or the line of its end.
+    /// line per exec child names its ID, its handle, and its state. The
+    /// state is the running word, or the line of its end.
     ///
     /// Falsification: print `session.name` unchanged in
     /// `session_show_lines`. The escape assertion then goes RED. Drop the

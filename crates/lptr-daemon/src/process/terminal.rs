@@ -210,7 +210,7 @@ impl TerminalService {
     /// holder.
     ///
     /// A streamed exec whose child runs asks the holder for the end of
-    /// the child first: the group rule, SIGTERM and then SIGKILL. It
+    /// the child first. The group rule ends it: SIGTERM, then SIGKILL. It
     /// carries the output and the end of the child to the Controller, and
     /// then it closes. The end bound of a process bounds that work.
     /// [`TerminalService::wait_flows_closed`] waits for those flows.

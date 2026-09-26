@@ -82,8 +82,8 @@ fn wait_pid(path: &Path) -> i32 {
 
 /// Check that nothing of a command remains on the Target.
 ///
-/// `terminal list` shows no session, `process list` shows no row, and
-/// `ps` shows no process of the child: its PID is gone, and the holder
+/// `terminal list` shows no session, and `process list` shows no row.
+/// `ps` shows no process of the child. Its PID is gone, and the holder
 /// has no child process.
 async fn assert_nothing_remains(fixture: &Fixture, pid: Option<i32>, step: &str) {
     assert!(
@@ -138,7 +138,7 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 ///
 /// `terminal exec -- echo hi; exit 3` prints `hi` and exits with 3. After
 /// it, `terminal list`, `process list`, and `ps` show nothing of it. The
-/// child runs in the login form: `HOME` is the home of the user, and no
+/// child runs in the login form. `HOME` is the home of the user, and no
 /// `TERM` of a pane reaches it. `--async` without `--session` is a usage
 /// error, exit code 2, and nothing starts.
 ///
