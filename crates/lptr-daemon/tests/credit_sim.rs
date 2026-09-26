@@ -1324,6 +1324,8 @@ impl ControllerFixture {
             point: self.peer_id.full(),
             words: vec![command.to_string()],
             cwd: None,
+            session: None,
+            run_async: false,
         })
         .expect("the parameters must encode");
         lptr_ipc::write_msg(

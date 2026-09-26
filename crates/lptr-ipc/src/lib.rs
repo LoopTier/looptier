@@ -492,6 +492,11 @@ pub const CMD_TERMINAL_SHOW: &str = "terminal_show";
 /// The Target closes the pty of the session. The reply names how the
 /// shell ended, or the process ID of a shell that still runs.
 pub const CMD_TERMINAL_STOP: &str = "terminal_stop";
+/// Command name: read the result of an asynchronous exec child once.
+///
+/// The reply is a stream, as for [`CMD_TERMINAL_EXEC`]: output updates,
+/// then the final with the exit status.
+pub const CMD_TERMINAL_RESULT: &str = "terminal_result";
 /// Command name: list the processes that the Service runs.
 pub const CMD_PROCESS_LIST: &str = "process_list";
 /// Command name: show one process that the Service runs.
@@ -535,6 +540,7 @@ pub const REQUEST_KINDS: &[&str] = &[
     CMD_TERMINAL_LIST,
     CMD_TERMINAL_SHOW,
     CMD_TERMINAL_STOP,
+    CMD_TERMINAL_RESULT,
     CMD_PROCESS_LIST,
     CMD_PROCESS_SHOW,
     CMD_PROCESS_STOP,
@@ -1377,6 +1383,23 @@ pub struct TerminalExecParams {
     /// The working directory on the Target, when the client names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// The selector of the terminal session that runs the command: a
+    /// name, or `$` and a session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    /// Whether the command runs on after the reply. Only a command in a
+    /// terminal session takes it.
+    #[serde(rename = "async", default)]
+    pub run_async: bool,
+}
+
+/// Parameters for the `terminal_result` command.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TerminalResultParams {
+    /// A prefix or full Device ID of the target Point.
+    pub point: String,
+    /// The handle of the asynchronous child: `<session>:<n>`.
+    pub handle: String,
 }
 
 /// An update of the `terminal_exec` reply stream.
@@ -1403,6 +1426,14 @@ pub enum TerminalExecUpdate {
         /// The bytes, unchanged. At most [`TERMINAL_OUTPUT_LIMIT`].
         #[serde(with = "serde_bytes")]
         data: Vec<u8>,
+    },
+    /// The Target started an asynchronous child. An empty final follows.
+    #[serde(rename = "queued")]
+    Queued {
+        /// The registry ID of the child (8 hex characters).
+        id: String,
+        /// The handle of the child: `<session>:<n>`.
+        handle: String,
     },
 }
 
@@ -2404,12 +2435,33 @@ mod tests {
             point: "abcdefghijkl".to_string(),
             words: vec!["echo".to_string(), "a  b".to_string()],
             cwd: Some("/tmp".to_string()),
+            session: Some("build".to_string()),
+            run_async: true,
         };
         let body = encode_body(&params).expect("the params must encode");
         let back: TerminalExecParams = decode_body(&body).expect("the params must decode");
         assert_eq!(back.point, params.point);
         assert_eq!(back.words, params.words);
         assert_eq!(back.cwd, params.cwd);
+        assert_eq!(back.session, params.session);
+        assert!(back.run_async, "the async flag crosses");
+        let old_form = encode_body(&TerminalResultParams {
+            point: "abcdefghijkl".to_string(),
+            handle: "build:1".to_string(),
+        })
+        .expect("the params must encode");
+        let result: TerminalResultParams = decode_body(&old_form).expect("the params must decode");
+        assert_eq!(result.handle, "build:1");
+        assert!(REQUEST_KINDS.contains(&CMD_TERMINAL_RESULT));
+        let queued = TerminalExecUpdate::Queued {
+            id: "0a1b2c3d".to_string(),
+            handle: "build:1".to_string(),
+        };
+        let body = encode_body(&queued).expect("the update must encode");
+        assert!(matches!(
+            decode_body::<TerminalExecUpdate>(&body),
+            Ok(TerminalExecUpdate::Queued { handle, .. }) if handle == "build:1"
+        ));
 
         let started = TerminalExecUpdate::Started {
             id: "0a1b2c3d".to_string(),

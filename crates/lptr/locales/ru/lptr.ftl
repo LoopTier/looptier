@@ -292,6 +292,7 @@ header-attached = ATTACHED
 msg-terminal-list-empty = no terminal session runs on the target point
 msg-terminal-holder-needs-restart = the session holder of the target point runs another version. Restart the holder to use its terminal sessions.
 error-session-not-found = no terminal session of that name or ID runs on the target point. For an ID, write '$' and the ID in shell quotes, such as '$3fa9c01b'.
+error-result-not-found = no result of that handle waits on the target point. A result is read once, and it ends with its terminal session.
 error-name-in-use = a terminal session of that name already runs on the target point
 error-shell-invalid = the shell does not exist on the target point, or it cannot run
 error-pty-unavailable = the target point could not open a terminal device

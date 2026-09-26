@@ -175,15 +175,46 @@ impl ProcessKindArg {
 #[derive(Subcommand)]
 enum TerminalAction {
     /// Run one command on a Point and print its output.
+    ///
+    /// Example: `lptr terminal exec <point> --session build -- make test`.
     Exec {
         /// The Point (prefix or full Device ID).
         point: String,
+        /// Run the command in this terminal session, in the directory of
+        /// its shell. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
+        #[arg(long, value_parser = commands::terminal::parse_session_selector)]
+        session: Option<String>,
+        /// Return at once and print the handle of the command. Read its
+        /// result later with `terminal result`. Needs `--session`.
+        #[arg(long = "async", requires = "session")]
+        run_async: bool,
         /// The working directory on the Point.
         #[arg(long)]
         cwd: Option<String>,
+        /// Print one JSON line per event.
+        #[arg(long)]
+        json: bool,
         /// The command, after the `--` separator.
         #[arg(last = true, allow_hyphen_values = true, num_args = 0..)]
         words: Vec<String>,
+    },
+    /// Read the result of an asynchronous command once.
+    ///
+    /// The command waits until the command on the Point ends. It prints
+    /// the output and exits with the code of that command.
+    ///
+    /// Example: `lptr terminal result <point> build:1`.
+    Result {
+        /// The Point (prefix or full Device ID).
+        point: String,
+        /// The handle that `terminal exec --async` printed, such as
+        /// `build:1`.
+        #[arg(value_parser = commands::terminal::parse_handle)]
+        handle: String,
+        /// Print one JSON line per event.
+        #[arg(long)]
+        json: bool,
     },
     /// Create a terminal session on a Point.
     ///
@@ -510,15 +541,36 @@ fn main() {
             NetworkAction::Add { kind } => cmd_network_add(&cat, &data_dir, kind),
         },
         Command::Terminal { action } => match action {
-            TerminalAction::Exec { point, cwd, words } => {
+            TerminalAction::Exec {
+                point,
+                session,
+                run_async,
+                cwd,
+                json,
+                words,
+            } => {
                 // A command without a word is a usage error. The Point
                 // reads no request at all.
                 if words.is_empty() {
                     eprintln!("{}: {}", cat.error_prefix(), cat.error_exec_no_words());
                     process::exit(lptr_ipc::EXIT_CODE_USAGE);
                 }
-                let code = cmd_terminal_exec(&cat, &data_dir, point, cwd, words);
-                process::exit(code);
+                let args = commands::terminal::ExecArgs {
+                    point,
+                    session,
+                    run_async,
+                    cwd,
+                    json,
+                    words,
+                };
+                process::exit(cmd_terminal_exec(&cat, &data_dir, args));
+            }
+            TerminalAction::Result {
+                point,
+                handle,
+                json,
+            } => {
+                process::exit(cmd_terminal_result(&cat, &data_dir, point, handle, json));
             }
             TerminalAction::New {
                 point,
@@ -962,12 +1014,31 @@ fn cmd_ipc_with_params(
 ///
 /// The exit code is the code of the command. A signal gives 128 plus
 /// its number. A failure of this command line gives its own code.
-fn cmd_terminal_exec(
+fn cmd_terminal_exec(cat: &Catalog, data_dir: &Path, args: commands::terminal::ExecArgs) -> i32 {
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!(
+                "{}: {}",
+                cat.error_prefix(),
+                cat.render_client_error(&ClientError::Io(error))
+            );
+            return lptr_ipc::EXIT_CODE_ERROR;
+        }
+    };
+    runtime.block_on(commands::terminal::run_exec(cat, data_dir, args))
+}
+
+/// Read the result of one handle and return the exit code of the CLI.
+///
+/// The exit code is the code of the command. A signal gives 128 plus
+/// its number, and Ctrl-C gives 130.
+fn cmd_terminal_result(
     cat: &Catalog,
     data_dir: &Path,
     point: String,
-    cwd: Option<String>,
-    words: Vec<String>,
+    handle: String,
+    json: bool,
 ) -> i32 {
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,
@@ -980,8 +1051,8 @@ fn cmd_terminal_exec(
             return lptr_ipc::EXIT_CODE_ERROR;
         }
     };
-    runtime.block_on(commands::terminal::run_exec(
-        cat, data_dir, point, cwd, words,
+    runtime.block_on(commands::terminal::run_result(
+        cat, data_dir, point, handle, json,
     ))
 }
 

@@ -389,8 +389,9 @@ impl LineRenderer {
 ///
 /// Bytes that are valid UTF-8 stand as the text. Every other byte string
 /// stands as standard base64. The decoded `data` is thus always the exact
-/// bytes.
-fn put_bytes(fields: &mut Map<String, Value>, data: &[u8]) {
+/// bytes. The JSON lines of `terminal exec` and `terminal result` use the
+/// same rule.
+pub fn put_bytes(fields: &mut Map<String, Value>, data: &[u8]) {
     let (text, encoding) = match std::str::from_utf8(data) {
         Ok(text) => (text.to_string(), ENCODING_UTF8),
         Err(_) => (BASE64.encode(data), ENCODING_BASE64),

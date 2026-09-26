@@ -5,7 +5,10 @@
 //! standard output of the Target goes to the standard output of this
 //! process, and the error output goes to the error output. Every line of
 //! the CLI itself comes from the message catalog and goes to the error
-//! output.
+//! output. With `--session` the command runs in a terminal session of the
+//! Point. With `--async` it runs on, and the command prints its handle
+//! alone. `terminal result` reads the result of that handle once. With
+//! `--json` both commands print one JSON line per event.
 //!
 //! `terminal new` creates a terminal session and prints its name.
 //! `terminal list` prints the terminal sessions of a Point as a table or
@@ -16,7 +19,7 @@
 
 use lptr::client::{self, ClientError, StreamEnd};
 use lptr::i18n::Catalog;
-use lptr::output::print_line;
+use lptr::output::{eprint_line, print_line};
 use lptr::text::{COLUMN_GAP, pad_to, visible, visible_one_line, width_of};
 use lptr_ipc::*;
 use std::io::Write;
@@ -38,6 +41,26 @@ const SESSION_COLUMNS: usize = 7;
 pub fn parse_session_name(name: &str) -> Result<String, String> {
     lptr_cap_terminal::session_msg::check_session_name(name)
         .map(|()| name.to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Check a session selector of the command line.
+///
+/// A selector is a session name, or `$` and a session ID. A selector that
+/// breaks a rule is a usage error, exit code 2. The Target checks the
+/// same rules again.
+pub fn parse_session_selector(selector: &str) -> Result<String, String> {
+    lptr_cap_terminal::session_msg::check_session_selector(selector)
+        .map(|()| selector.to_string())
+        .map_err(|error| error.to_string())
+}
+
+/// Check a handle of the command line: `<session>:<n>`.
+///
+/// A broken handle is a usage error, exit code 2.
+pub fn parse_handle(handle: &str) -> Result<String, String> {
+    lptr_cap_terminal::session_msg::split_handle(handle)
+        .map(|_| handle.to_string())
         .map_err(|error| error.to_string())
 }
 
@@ -135,10 +158,7 @@ fn session_table(cat: &Catalog, result: &TerminalListResult) -> String {
 pub fn print_session_list_json(result: &TerminalListResult) {
     let sessions: Vec<serde_json::Value> = result.sessions.iter().map(session_json).collect();
     let json = serde_json::json!({ "holder": result.holder, "sessions": sessions });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_default()
-    );
+    print_line(serde_json::to_string_pretty(&json).unwrap_or_default());
 }
 
 /// The JSON value of one terminal session, with the keys of a list row.
@@ -310,48 +330,104 @@ pub const SIGNAL_EXIT_BASE: i32 = 128;
 /// the code of that signal, the rule of a shell.
 const INTERRUPT_SIGNAL: i32 = 2;
 
+/// What `terminal exec` asks for.
+#[derive(Debug, Clone)]
+pub struct ExecArgs {
+    /// The Point (prefix or full Device ID).
+    pub point: String,
+    /// The selector of the terminal session that runs the command.
+    pub session: Option<String>,
+    /// Whether the command runs on after the reply.
+    pub run_async: bool,
+    /// The working directory on the Point.
+    pub cwd: Option<String>,
+    /// Whether the output is JSON lines.
+    pub json: bool,
+    /// The words of the command.
+    pub words: Vec<String>,
+}
+
 /// Run one command on a Point and return the exit code of the CLI.
 ///
 /// The call prints the output of the command as it arrives. It returns
 /// the exit code of the command, or the code of a failure of this
-/// command line.
-pub async fn run_exec(
-    cat: &Catalog,
-    data_dir: &Path,
-    point: String,
-    cwd: Option<String>,
-    words: Vec<String>,
-) -> i32 {
-    let params = match encode_body(&TerminalExecParams { point, words, cwd }) {
+/// command line. An asynchronous command prints its handle alone and
+/// returns 0.
+pub async fn run_exec(cat: &Catalog, data_dir: &Path, args: ExecArgs) -> i32 {
+    let json = args.json;
+    let params = TerminalExecParams {
+        point: args.point,
+        words: args.words,
+        cwd: args.cwd,
+        session: args.session,
+        run_async: args.run_async,
+    };
+    let params = match encode_body(&params) {
         Ok(params) => params,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
+    run_stream(cat, data_dir, CMD_TERMINAL_EXEC, &params, json).await
+}
+
+/// Read the result of one handle and return the exit code of the CLI.
+///
+/// The call waits until the child ends, with no deadline. It prints the
+/// output and returns the exit code of the child. Ctrl-C ends the wait
+/// alone and returns 130: the child and its result stay on the Point.
+pub async fn run_result(
+    cat: &Catalog,
+    data_dir: &Path,
+    point: String,
+    handle: String,
+    json: bool,
+) -> i32 {
+    let params = match encode_body(&TerminalResultParams { point, handle }) {
+        Ok(params) => params,
+        Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
+    };
+    run_stream(cat, data_dir, CMD_TERMINAL_RESULT, &params, json).await
+}
+
+/// Run one streamed command of the exec family and return its exit code.
+///
+/// A result read has no deadline for its first message: the end of the
+/// child can come after any time.
+async fn run_stream(cat: &Catalog, data_dir: &Path, cmd: &str, params: &[u8], json: bool) -> i32 {
     // The person ends the command with Ctrl-C. The task below turns
     // that signal into the stop input of the flow. The Service then
-    // asks the Target to end the process group.
+    // asks the Target to end the process group, or it ends the read.
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
     let interrupt = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             let _ = stop_tx.send(());
         }
     });
-    let end = client::call_stream(
-        data_dir,
-        CMD_TERMINAL_EXEC,
-        &params,
-        print_update,
-        Some(stop_rx),
-    )
-    .await;
+    let mut queued: Option<String> = None;
+    let on_update = |body: &[u8]| print_update(body, json, &mut queued);
+    let end = if cmd == CMD_TERMINAL_RESULT {
+        client::call_stream_unbounded(data_dir, cmd, params, on_update, Some(stop_rx)).await
+    } else {
+        client::call_stream(data_dir, cmd, params, on_update, Some(stop_rx)).await
+    };
     // The command ended on its own. The signal task needs no further
     // turn.
     interrupt.abort();
     match end {
-        Ok(StreamEnd::Final(Some(body))) => final_code(cat, &body),
-        Ok(StreamEnd::Final(None)) => report(
-            cat,
-            &ClientError::Protocol("a reply without a result".to_string()),
-        ),
+        Ok(StreamEnd::Final(Some(body))) => final_code(cat, &body, json),
+        Ok(StreamEnd::Final(None)) => match queued {
+            Some(handle) => {
+                if json {
+                    print_line(serde_json::json!({ "type": "queued", "handle": handle }));
+                } else {
+                    print_line(handle);
+                }
+                0
+            }
+            None => report(
+                cat,
+                &ClientError::Protocol("a reply without a result".to_string()),
+            ),
+        },
         // The person ended the command. The Controller prints no line
         // of its own and reports the code of the interrupt.
         Ok(StreamEnd::Stopped) => {
@@ -365,34 +441,66 @@ pub async fn run_exec(
 /// Print one update of the reply stream.
 ///
 /// A started update carries the identifier of the process alone. An
-/// output update carries the bytes of one descriptor.
-fn print_update(body: &[u8]) -> Result<(), ClientError> {
+/// output update carries the bytes of one descriptor: unchanged, or as
+/// one JSON line. A queued update carries the handle of an asynchronous
+/// child, which the final prints.
+fn print_update(body: &[u8], json: bool, queued: &mut Option<String>) -> Result<(), ClientError> {
     match decode_body::<TerminalExecUpdate>(body) {
         Ok(TerminalExecUpdate::Started { .. }) => Ok(()),
         Ok(TerminalExecUpdate::Output { fd, data }) => {
-            write_output(fd, &data);
+            if json {
+                print_line(output_line(fd, &data));
+            } else {
+                write_output(fd, &data);
+            }
+            Ok(())
+        }
+        Ok(TerminalExecUpdate::Queued { handle, .. }) => {
+            *queued = Some(handle);
             Ok(())
         }
         Err(error) => Err(ClientError::Protocol(error.to_string())),
     }
 }
 
+/// The JSON line of one output block: `type`, `fd`, `data`, `encoding`.
+///
+/// The bytes follow the rule of the control client: UTF-8 text, else
+/// standard base64.
+fn output_line(fd: u8, data: &[u8]) -> serde_json::Value {
+    let mut fields = serde_json::Map::new();
+    fields.insert("type".into(), "output".into());
+    fields.insert("fd".into(), fd.into());
+    lptr::attach::control::put_bytes(&mut fields, data);
+    serde_json::Value::Object(fields)
+}
+
 /// Read the final reply and return the exit code of the CLI.
 ///
 /// A command that ended on its own gives its own code. A command that a
-/// signal ended gives 128 plus the number, and one catalog line names
-/// the signal.
-fn final_code(cat: &Catalog, body: &[u8]) -> i32 {
+/// signal ended gives 128 plus the number. Without `json`, one catalog
+/// line names the signal. With `json`, one `exit` line carries the code
+/// or the signal.
+fn final_code(cat: &Catalog, body: &[u8], json: bool) -> i32 {
     let result: TerminalExecResult = match decode_body(body) {
         Ok(result) => result,
         Err(error) => return report(cat, &ClientError::Protocol(error.to_string())),
     };
     flush_output();
+    if json {
+        let line = match (result.code, result.signal) {
+            (_, Some(signal)) => serde_json::json!({ "type": "exit", "signal": signal }),
+            (code, None) => serde_json::json!({ "type": "exit", "code": code }),
+        };
+        print_line(line);
+    }
     if let Some(signal) = result.signal {
-        let name = result
-            .signal_name
-            .unwrap_or_else(|| UNKNOWN_SIGNAL.to_string());
-        eprintln!("{}", cat.msg_exec_ended_by_signal(i64::from(signal), &name));
+        if !json {
+            let name = result
+                .signal_name
+                .unwrap_or_else(|| UNKNOWN_SIGNAL.to_string());
+            eprint_line(cat.msg_exec_ended_by_signal(i64::from(signal), &name));
+        }
         return SIGNAL_EXIT_BASE.saturating_add(signal);
     }
     result.code.unwrap_or(EXIT_CODE_ERROR)
@@ -426,7 +534,11 @@ fn flush_output() {
 /// other failure of this command line carries the error code.
 fn report(cat: &Catalog, error: &ClientError) -> i32 {
     flush_output();
-    eprintln!("{}: {}", cat.error_prefix(), cat.render_client_error(error));
+    eprint_line(format!(
+        "{}: {}",
+        cat.error_prefix(),
+        cat.render_client_error(error)
+    ));
     match error {
         ClientError::ServiceStopped => EXIT_CODE_STOPPED,
         _ => EXIT_CODE_ERROR,

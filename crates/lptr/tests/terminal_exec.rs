@@ -335,6 +335,8 @@ impl Linked {
             point: self.target_prefix(),
             words: vec![args.command.to_string()],
             cwd: args.cwd.map(str::to_string),
+            session: None,
+            run_async: false,
         })
         .expect("the parameters must encode");
         let mut updates: Vec<Update> = Vec::new();
@@ -1101,6 +1103,9 @@ async fn lan_line_per_second_arrives_within_one_second() {
                     "line {lines} must arrive inside one second of its write: {waited} s"
                 );
             }
+            lptr_ipc::TerminalExecUpdate::Queued { .. } => {
+                panic!("a synchronous command gets no queued update")
+            }
         }
     }
     assert_eq!(starts, 1, "the Service sends one started update");
@@ -1286,6 +1291,9 @@ async fn lan_no_localized_text_on_ipc_stream() {
                 } else {
                     out.extend_from_slice(&data);
                 }
+            }
+            lptr_ipc::TerminalExecUpdate::Queued { .. } => {
+                panic!("a synchronous command gets no queued update")
             }
         }
     }

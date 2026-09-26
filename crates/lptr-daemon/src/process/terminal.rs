@@ -33,8 +33,8 @@ use lptr_cap_terminal::port::{
 };
 use lptr_cap_terminal::session_msg::{
     self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
-    ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd,
-    id_selector,
+    ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES,
+    SessionMsg, ShellEnd, id_selector,
 };
 use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
@@ -441,6 +441,8 @@ impl TerminalService {
             bodies,
             sender.clone(),
         )));
+        // The exec child of this flow, from its start on.
+        let mut exec_child: Option<String> = None;
         loop {
             tokio::select! {
                 item = holder_rx.recv() => {
@@ -463,6 +465,14 @@ impl TerminalService {
                         SessionMsg::SessionStopped { session, .. }
                         | SessionMsg::SessionExit { session, .. } => {
                             self.mirror.settle(session, false).await;
+                        }
+                        SessionMsg::ExecStarted { id, .. } => exec_child = Some(id.clone()),
+                        // The holder drops the child from its feed before
+                        // the end, so this wait is short.
+                        SessionMsg::ExecExit { .. } => {
+                            if let Some(child) = &exec_child {
+                                self.mirror.settle(child, false).await;
+                            }
                         }
                         _ => {}
                     }
@@ -599,8 +609,9 @@ fn starts_holder(request: &SessionMsg) -> bool {
 
 /// Answer a request that no holder serves.
 ///
-/// Without a holder, a list shows no session, and every other request
-/// that starts no holder names no session. A holder of another protocol
+/// Without a holder, a list shows no session, a result read names no
+/// result, and every other request that starts no holder names no
+/// session. A holder of another protocol
 /// range makes the list show `needs_restart`, and every other request
 /// gets `holder_version`. Every other fault gives `holder_unavailable`:
 /// the start failed, or the holder did not answer. One warn line then
@@ -618,6 +629,8 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
             more: false,
         },
         (_, Some(HolderState::NeedsRestart)) => error_msg(ERR_HOLDER_VERSION),
+        // Without a holder no child and no result exist.
+        (SessionMsg::ExecResult { .. }, Some(_)) => error_msg(ERR_RESULT_NOT_FOUND),
         (_, Some(_)) => error_msg(ERR_SESSION_NOT_FOUND),
         (_, None) => {
             tracing::warn!("session holder unavailable: {error}");

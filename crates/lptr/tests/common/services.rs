@@ -441,6 +441,13 @@ impl Guard {
         child.wait().ok().and_then(|status| status.code())
     }
 
+    /// The process ID of the command, while it stands under the guard.
+    pub fn pid(&self) -> Option<i32> {
+        self.0
+            .as_ref()
+            .and_then(|child| i32::try_from(child.id()).ok())
+    }
+
     /// Read the exit code of the command, when it ended.
     ///
     /// The call never blocks. A command that still runs answers

@@ -36,7 +36,8 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         CMD_PING => handle_ping(daemon, params).await,
         CMD_PATHS => handle_paths(daemon, params).await,
         // CMD_CONTROL_REQUEST is handled inline in ipc_server (streaming flow).
-        // CMD_TERMINAL_EXEC is handled inline in ipc_server (streaming reply).
+        // CMD_TERMINAL_EXEC and CMD_TERMINAL_RESULT are handled inline in
+        // ipc_server (streaming reply).
         // CMD_TERMINAL_NEW, CMD_TERMINAL_ATTACH, CMD_TERMINAL_LIST,
         // CMD_TERMINAL_SHOW, and CMD_TERMINAL_STOP are handled inline in
         // ipc_server (one terminal stream each).

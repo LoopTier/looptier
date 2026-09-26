@@ -261,6 +261,8 @@ async fn handle_one_request(
                 handle_grant_add_flow(daemon, &params, &mut reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_EXEC {
                 handle_terminal_exec_flow(daemon, &params, reader, &mut writer).await?;
+            } else if cmd == CMD_TERMINAL_RESULT {
+                handle_terminal_result_flow(daemon, &params, reader, &mut writer).await?;
             } else if cmd == CMD_TERMINAL_NEW
                 || cmd == CMD_TERMINAL_ATTACH
                 || cmd == CMD_TERMINAL_LIST
@@ -519,6 +521,25 @@ async fn handle_terminal_exec_flow(
             return timed_write_msg(writer, &reply).await;
         }
     };
+    if let Some(session) = ep.session {
+        // A command in a terminal session runs as a child of the holder
+        // of the Target.
+        let request = lptr_cap_terminal::session_msg::SessionMsg::ExecStart {
+            session: Some(session),
+            run_async: ep.run_async,
+            words: ep.words,
+            cwd: ep.cwd,
+            controller: None,
+        };
+        return handle_child_flow(daemon, &ep.point, &request, reader, writer).await;
+    }
+    if ep.run_async {
+        // Only a terminal session keeps the result of an asynchronous
+        // child. The command line checks it too, so this check covers
+        // another client.
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    }
     // The command of the client must carry one word. The command line
     // checks it too, so this check covers another client.
     let start = match lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
@@ -547,6 +568,153 @@ async fn handle_terminal_exec_flow(
     let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
     client.abort();
     result
+}
+
+/// Handle the `terminal_result` command with its streaming reply.
+///
+/// The flow asks the Target for the result of one handle. The client
+/// reads one update per block of output and one final with the exit
+/// status. A stop of the client ends the read only: the stream closes,
+/// and the child and its result stay on the Target.
+async fn handle_terminal_result_flow(
+    daemon: &Arc<Daemon>,
+    params: &[u8],
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    let Ok(rp) = decode_body::<TerminalResultParams>(params) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let request = lptr_cap_terminal::session_msg::SessionMsg::ExecResult {
+        handle: rp.handle,
+        controller: None,
+    };
+    handle_child_flow(daemon, &rp.point, &request, reader, writer).await
+}
+
+/// Carry one exec child of a terminal session, or one result read.
+///
+/// The codec checks every bound of the request first, so a request over
+/// a bound reaches no Target. The flow then opens one terminal stream to
+/// the Point and relays the answer (see [`relay_child`]).
+async fn handle_child_flow(
+    daemon: &Arc<Daemon>,
+    point: &str,
+    request: &lptr_cap_terminal::session_msg::SessionMsg,
+    reader: tokio::net::unix::OwnedReadHalf,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+) -> Result<(), CodecError> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    let Ok(body) = lptr_cap_terminal::session_msg::encode(request) else {
+        let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
+        return timed_write_msg(writer, &reply).await;
+    };
+    let (mut handle, peer) = match open_terminal_stream(daemon, point).await {
+        Ok(opened) => opened,
+        Err(reply) => return timed_write_msg(writer, &reply).await,
+    };
+    if handle.send(body).await.is_err() {
+        return timed_write_msg(writer, &exec_session_lost()).await;
+    }
+    // A stop of a streamed child ends the child. A stop of a result read
+    // ends the read alone.
+    let stops_child = matches!(request, SessionMsg::ExecStart { .. });
+    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
+    let client = tokio::spawn(read_exec_client(reader, actions_tx));
+    let result = relay_child(&mut handle, &mut actions_rx, writer, &peer, stops_child).await;
+    client.abort();
+    result
+}
+
+/// Carry the messages of one exec child or one result read to the client.
+///
+/// `exec_started` becomes the started update, and each `exec_output`
+/// becomes one output update. `exec_exit` becomes the final with the exit
+/// status. `exec_queued` becomes the queued update and an empty final. An
+/// error of the Target becomes the error final. Every other message
+/// breaks the protocol: the Session closes, and the client gets the lost
+/// Session.
+///
+/// The credit of one message returns after its update reaches the client.
+/// A client that reads slowly therefore holds the Target. A stop of the
+/// client, and its end, close the stream. With `stops_child`, the stream
+/// first carries `exec_stop`, and the Target ends the child.
+async fn relay_child(
+    handle: &mut StreamHandle,
+    actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
+    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
+    peer: &lptr_identity::DeviceId,
+    stops_child: bool,
+) -> Result<(), CodecError> {
+    use lptr_cap_terminal::session_msg::SessionMsg;
+    loop {
+        let event = tokio::select! {
+            event = handle.recv() => event,
+            _ = actions.recv() => {
+                if stops_child
+                    && let Ok(body) = lptr_cap_terminal::session_msg::encode(&SessionMsg::ExecStop {})
+                {
+                    let _ = handle.send(body).await;
+                }
+                handle.close().await;
+                return Ok(());
+            }
+        };
+        let body = match event {
+            Some(StreamEvent::Data(body)) => body,
+            Some(StreamEvent::Credit(_)) => continue,
+            Some(StreamEvent::Closed) | None => {
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
+        let message = match lptr_cap_terminal::session_msg::decode(&body) {
+            Ok(message) => message,
+            Err(_) => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        let update = match message {
+            SessionMsg::ExecStarted { id, .. } => TerminalExecUpdate::Started {
+                id,
+                peer_short_id: peer.short(),
+            },
+            SessionMsg::ExecOutput { fd, data } => TerminalExecUpdate::Output { fd, data },
+            SessionMsg::ExecQueued { id, handle: queued } => {
+                let body = encode_body(&TerminalExecUpdate::Queued { id, handle: queued })?;
+                write_msg(writer, &ServerMsg::Update { body }).await?;
+                handle.close().await;
+                return timed_write_msg(writer, &ServerMsg::ok_empty()).await;
+            }
+            SessionMsg::ExecExit { code, signal } => {
+                let result = TerminalExecResult {
+                    code,
+                    signal,
+                    signal_name: signal
+                        .and_then(lptr_cap_terminal::spawn::signal_name)
+                        .map(str::to_string),
+                };
+                let reply = ServerMsg::ok_result(encode_body(&result)?);
+                handle.close().await;
+                return timed_write_msg(writer, &reply).await;
+            }
+            SessionMsg::Error { code, .. } => {
+                handle.close().await;
+                return timed_write_msg(writer, &ServerMsg::err(terminal_error(&code))).await;
+            }
+            _ => {
+                handle.report_violation().await;
+                return timed_write_msg(writer, &exec_session_lost()).await;
+            }
+        };
+        // The write carries no deadline. A client that reads slowly holds
+        // this update, and the credit below waits with it.
+        let body = encode_body(&update)?;
+        write_msg(writer, &ServerMsg::Update { body }).await?;
+        let _ = handle.grant_credit(taken).await;
+    }
 }
 
 /// Open one terminal stream to a Point and read the answer of its gate.
@@ -1224,6 +1392,7 @@ pub(crate) fn terminal_error(code: &str) -> IpcError {
         msg::ERR_HOLDER_LOST => "error-holder-lost",
         msg::ERR_HOLDER_UNAVAILABLE => "error-holder-unavailable",
         msg::ERR_CONTROL_CLIENT => "error-control-client",
+        msg::ERR_RESULT_NOT_FOUND => "error-result-not-found",
         other => return exec_error(other),
     };
     IpcError::simple(code, key)

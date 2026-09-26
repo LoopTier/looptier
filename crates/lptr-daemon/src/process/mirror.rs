@@ -1,10 +1,12 @@
 //! The mirror of the session holder in the process registry.
 //!
 //! The holder owns the terminal sessions of the Point. The Service shows
-//! them in its process registry: one entry per terminal session. The
-//! Service reads them from the watch feed of the holder. The feed starts
-//! with the list of every session, and one event follows each start and
-//! each end of a session.
+//! them in its process registry: one entry per terminal session and one
+//! per running exec child. The Service reads them from the watch feed of
+//! the holder. The feed starts with the list of every session, and one
+//! event follows each start and each end of a session or a child. The
+//! list holds no child, so the start of a feed reads the children of each
+//! listed session from one show answer.
 //!
 //! The mirror never starts a holder. It connects to a running holder
 //! only. Without a holder the mirror is empty. When the feed ends, the
@@ -19,7 +21,7 @@ use std::time::Duration;
 
 use lptr_cap_terminal::client::{HolderConnection, connect};
 use lptr_cap_terminal::holder::HolderError;
-use lptr_cap_terminal::session_msg::{SessionMsg, SessionSummary};
+use lptr_cap_terminal::session_msg::{ChildSummary, SessionMsg, SessionSummary, id_selector};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -195,7 +197,11 @@ async fn follow_holder(
     report: watch::Sender<FeedState>,
 ) {
     match open_feed(&data_dir).await {
-        Ok((connection, entries)) => {
+        Ok((connection, mut entries)) => {
+            // The feed holds the events after the list. They apply after
+            // the children, so a child that ended in between leaves again.
+            let children = read_children(&data_dir, &entries).await;
+            entries.extend(children);
             processes.mirror_replace(entries);
             report.send_replace(FeedState::Running);
             run_feed(connection, &processes).await;
@@ -240,12 +246,63 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
     }
 }
 
+/// Read the running exec children of the listed sessions.
+///
+/// One show answer per session gives its children. A session that ended
+/// since the list gives none. A show that fails, or that passes
+/// [`LIST_BOUND`], gives none too: the feed events that follow still
+/// add each child that starts later.
+async fn read_children(data_dir: &std::path::Path, sessions: &[HolderEntry]) -> Vec<HolderEntry> {
+    let mut children = Vec::new();
+    for session in sessions {
+        if let Ok(Ok(found)) =
+            tokio::time::timeout(LIST_BOUND, show_children(data_dir, &session.id)).await
+        {
+            children.extend(found);
+        }
+    }
+    children
+}
+
+/// Read the running children of one session from its show answer.
+async fn show_children(
+    data_dir: &std::path::Path,
+    session: &str,
+) -> Result<Vec<HolderEntry>, FeedError> {
+    let mut connection = connect(data_dir).await?;
+    connection
+        .send(&SessionMsg::SessionShow {
+            session: id_selector(session),
+            controller: None,
+        })
+        .await?;
+    let mut entries = Vec::new();
+    let mut first = true;
+    loop {
+        let (children, more) = match (connection.recv().await?, first) {
+            (SessionMsg::SessionInfo { children, more, .. }, true) => (children, more),
+            (SessionMsg::SessionInfoMore { children, more, .. }, false) => (children, more),
+            // The session ended since the list.
+            (SessionMsg::Error { .. }, true) => return Ok(Vec::new()),
+            (other, _) => return Err(FeedError::OutOfOrder { got: other.kind() }),
+        };
+        first = false;
+        entries.extend(
+            children
+                .iter()
+                .filter(|child| child.end.is_none())
+                .map(child_entry),
+        );
+        if !more {
+            return Ok(entries);
+        }
+    }
+}
+
 /// Apply the events of a feed to the registry until the feed ends.
 ///
 /// A message out of the order of a feed ends it too. The mirror then
 /// empties, and the next [`HolderMirror::ensure`] reads the list again.
-/// The events of exec children are for a later holder, and this Service
-/// passes over them.
 async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry) {
     loop {
         match connection.recv().await {
@@ -255,11 +312,37 @@ async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry)
             Ok(SessionMsg::SessionRemoved { session }) => {
                 processes.mirror_remove(&session);
             }
-            Ok(SessionMsg::ChildAdded { .. } | SessionMsg::ChildRemoved { .. }) => {}
+            Ok(SessionMsg::ChildAdded { child }) => {
+                if child.end.is_none() {
+                    processes.mirror_add(child_entry(&child));
+                }
+            }
+            Ok(SessionMsg::ChildRemoved { id }) => {
+                processes.mirror_remove(&id);
+            }
             _ => break,
         }
     }
     processes.mirror_clear();
+}
+
+/// The registry entry of one exec child.
+///
+/// The entry names the child by its ID and its session by the session
+/// ID. It also names the Controller that started it, the start time, the
+/// directory, the command text, and the process ID of its shell.
+pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
+    HolderEntry {
+        id: child.id.clone(),
+        controller_id: child.controller.id.clone(),
+        controller_short_id: child.controller.short_id.clone(),
+        controller_name: child.controller.name.clone(),
+        started_at: child.created / 1000,
+        cwd: child.cwd.clone(),
+        command: child.command.clone(),
+        pid: child.pid,
+        session: Some(child.session.clone()),
+    }
 }
 
 /// The registry entry of one terminal session.
@@ -294,10 +377,30 @@ mod tests {
     /// `None` closes the connection, as a holder that ends does.
     type Script = mpsc::UnboundedSender<Option<SessionMsg>>;
 
+    /// Answer a show of the start of a feed: the session has ended.
+    ///
+    /// The answer is true when the request was a show. A scripted holder
+    /// then ends the connection.
+    async fn answer_show(
+        connection: &mut tokio::net::UnixStream,
+        request: &Result<SessionMsg, HolderError>,
+    ) -> bool {
+        if !matches!(request, Ok(SessionMsg::SessionShow { .. })) {
+            return false;
+        }
+        let ended = SessionMsg::Error {
+            code: lptr_cap_terminal::session_msg::ERR_SESSION_NOT_FOUND.to_string(),
+            id: None,
+        };
+        let _ = socket::write_msg(connection, &ended).await;
+        true
+    }
+
     /// Run a scripted holder on the socket of a data directory.
     ///
     /// Each connection runs the `hello` exchange and reads `watch`. The
-    /// test then gets a script of that feed and writes each message.
+    /// test then gets a script of that feed and writes each message. A
+    /// show of the start of a feed gets the end of its session.
     fn scripted_holder(data_dir: &std::path::Path) -> mpsc::UnboundedReceiver<Script> {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
@@ -311,6 +414,9 @@ mod tests {
                         .await
                         .expect("the hello must pass");
                     let watch = socket::read_msg(&mut connection).await;
+                    if answer_show(&mut connection, &watch).await {
+                        return;
+                    }
                     assert!(matches!(watch, Ok(SessionMsg::Watch {})), "{watch:?}");
                     let (script, mut steps) = mpsc::unbounded_channel();
                     if feeds.send(script).is_err() {
@@ -482,8 +588,9 @@ mod tests {
     /// Each connection runs the `hello` exchange and reads `watch`. While
     /// the switch is off, the connection gets no list, and the holder
     /// keeps it open. A connection after the switch turns on reads a list
-    /// of one session. The answer holds the count of the connections and
-    /// the switch.
+    /// of one session. The answer holds the count of the feed connections
+    /// and the switch. A show of the start of a feed gets the end of its
+    /// session, and it counts as no feed.
     fn stalled_holder(data_dir: &std::path::Path) -> (Arc<AtomicUsize>, Arc<AtomicBool>) {
         socket::ensure_data_dir(data_dir).expect("the data directory must exist");
         let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
@@ -494,13 +601,17 @@ mod tests {
         let switch = Arc::clone(&answer);
         tokio::spawn(async move {
             while let Ok((mut connection, _)) = listener.accept().await {
-                accepted.fetch_add(1, Ordering::SeqCst);
+                let accepted = Arc::clone(&accepted);
                 let answers = switch.load(Ordering::SeqCst);
                 tokio::spawn(async move {
                     socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
                         .await
                         .expect("the hello must pass");
                     let watch = socket::read_msg(&mut connection).await;
+                    if answer_show(&mut connection, &watch).await {
+                        return;
+                    }
+                    accepted.fetch_add(1, Ordering::SeqCst);
                     assert!(matches!(watch, Ok(SessionMsg::Watch {})), "{watch:?}");
                     if !answers {
                         // The stall: the connection stays open, and the
