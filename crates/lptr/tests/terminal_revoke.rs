@@ -320,9 +320,9 @@ async fn revoke_keeps_sessions() {
 /// A later list of Controller 0 meets the refusal of the handshake.
 /// Controller 1 lists the session, enters it, and sees `mark-42`.
 ///
-/// Falsification: let the relay stop the session of its request when its
-/// stream ends (`TerminalService::relay`). The session then ends with the
-/// removal, and the list assertion goes RED.
+/// Falsification: let a closed flow stop the session of its request (the
+/// close branch of `TerminalService::serve`). The session then ends with
+/// the removal, and the list assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn point_remove_keeps_sessions() {
     let fixture = Fixture::start(2).await;

@@ -5810,13 +5810,14 @@ mod tests {
     /// The gate hands a terminal stream over only while the grant stands.
     ///
     /// The check of a stream and its hand-over are two steps, and a revoke
-    /// can come between them. A peer without a record, and a peer whose
-    /// grant went, get no flow: the hand-over fails, and a close of the
-    /// peer finds nothing. With the grant the flow starts, and a close of
-    /// the peer finds it.
+    /// can come between them. A peer without a record, a peer that this
+    /// Point controls with no grant, and a peer whose grant went get no
+    /// flow. The hand-over fails, and a close of the peer finds nothing.
+    /// With the grant the flow starts, and a close of the peer finds it.
     ///
     /// Falsification: drop the grant check of `StreamGate::serve`. The
-    /// hand-over after the revoke then passes, and its assertion goes RED.
+    /// hand-over to the peer without a grant then passes, and its
+    /// assertion goes RED.
     #[tokio::test]
     async fn the_gate_hands_over_no_stream_without_a_grant() {
         let tmp = tempfile::TempDir::new().expect("the data directory must exist");
@@ -5830,6 +5831,20 @@ mod tests {
         assert!(
             !gate.serve(Capability::Terminal, handle, &peer),
             "a peer without a record gets no flow"
+        );
+        assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
+
+        // The record keeps this marker when its grant goes.
+        daemon
+            .trust_store()
+            .lock()
+            .expect("trust store lock")
+            .add_link(&peer, &peer_pk, "linked", 100)
+            .expect("the marker must save");
+        let handle = hand_out_stream(&mut open, 7);
+        assert!(
+            !gate.serve(Capability::Terminal, handle, &peer),
+            "a peer without a grant gets no flow"
         );
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
 

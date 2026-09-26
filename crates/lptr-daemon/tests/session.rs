@@ -416,9 +416,16 @@ async fn silent_peer_closes() {
     let last_frame = Instant::now();
     let mut pings = Vec::new();
     let mut attached = false;
+    // A Session that never closes sends a fourth PING. The loop then
+    // ends, and the count assertion below fails.
     let ended = loop {
         match reader.next_event().await {
-            Some(MuxEvent::Ping { .. }) => pings.push(last_frame.elapsed()),
+            Some(MuxEvent::Ping { .. }) => {
+                pings.push(last_frame.elapsed());
+                if pings.len() > 3 {
+                    break last_frame.elapsed();
+                }
+            }
             Some(MuxEvent::Data { data, .. }) => {
                 if matches!(session_msg::decode(&data), Ok(SessionMsg::Attached { .. })) {
                     attached = true;
