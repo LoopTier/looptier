@@ -2808,4 +2808,240 @@ mod tests {
             "the last feed left the table"
         );
     }
+
+    /// Start one exec child of a session through the socket.
+    async fn exec(
+        holder: &Arc<Holder>,
+        selector: &str,
+        run_async: bool,
+        command: &str,
+    ) -> Vec<SessionMsg> {
+        let request = SessionMsg::ExecStart {
+            session: Some(selector.to_string()),
+            run_async,
+            words: vec![command.to_string()],
+            cwd: None,
+            controller: Some(controller("desk")),
+        };
+        ask(holder, &request).await
+    }
+
+    /// The bytes of the output messages of an answer, by descriptor.
+    fn outputs(answers: &[SessionMsg]) -> (Vec<u8>, Vec<u8>) {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        for answer in answers {
+            if let SessionMsg::ExecOutput { fd, data } = answer {
+                if *fd == crate::wire::FD_STDOUT {
+                    out.extend_from_slice(data);
+                } else {
+                    err.extend_from_slice(data);
+                }
+            }
+        }
+        (out, err)
+    }
+
+    /// The children of one session, from a show answer.
+    async fn children_of(holder: &Arc<Holder>, selector: &str) -> Vec<ChildSummary> {
+        let answers = ask(
+            holder,
+            &SessionMsg::SessionShow {
+                session: selector.to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        match answers.first() {
+            Some(SessionMsg::SessionInfo { children, .. }) => children.clone(),
+            other => panic!("a show answer must come: {other:?}"),
+        }
+    }
+
+    /// Exec children and their results over the holder socket, with a
+    /// hostile Controller.
+    ///
+    /// A synchronous child gives `exec_started`, its output, and
+    /// `exec_exit` with its code. It leaves the show at its end, and the
+    /// watch feed gets `child_added` and `child_removed`. The `$` selector
+    /// of the session ID runs a child too. An asynchronous child gets the
+    /// handle `work:1`, and the show lists it. Two readers wait for it at
+    /// once: one gets the output and the code, the other
+    /// `result_not_found`. A third read, a handle of another number, and a
+    /// handle of a session that does not exist give `result_not_found`.
+    /// `exec_stop` ends a running child with SIGTERM, and an `exec_stop`
+    /// after `exec_exit` changes nothing. The next handle is `work:2`. The
+    /// stop of the session ends its running child, and its handle then
+    /// gives `result_not_found`.
+    ///
+    /// Falsification: let `SessionTable::take_child` leave the child in
+    /// its session. Both readers then get the result, and the reader
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exec_children_over_the_socket() {
+        let holder = Holder::for_tests();
+        let id = start(&holder, "work");
+        let feed = ClientQueue::new();
+        holder
+            .table()
+            .watch(Arc::clone(&feed))
+            .expect("the feed must start");
+        let _ = feed.next().await;
+
+        let answers = exec(&holder, "work", false, "printf out; printf err >&2; exit 3").await;
+        let Some(SessionMsg::ExecStarted {
+            id: child,
+            handle: None,
+        }) = answers.first()
+        else {
+            panic!("exec_started must come first: {answers:?}");
+        };
+        assert_eq!(
+            answers.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(3),
+                signal: None
+            })
+        );
+        assert_eq!(outputs(&answers), (b"out".to_vec(), b"err".to_vec()));
+        assert!(
+            children_of(&holder, "work").await.is_empty(),
+            "the child left"
+        );
+        let mut events = Vec::new();
+        while feed.len() > 0 {
+            let body = feed.next().await.expect("the feed stays open");
+            events.push(crate::session_msg::decode(&body).expect("an event decodes"));
+        }
+        assert!(
+            matches!(&events[..], [SessionMsg::ChildAdded { child: added }, SessionMsg::ChildRemoved { id: removed }]
+                if &added.id == child && removed == child && added.session == id && added.handle.is_none()),
+            "the feed names the child: {events:?}"
+        );
+
+        let by_id = exec(
+            &holder,
+            &crate::session_msg::id_selector(&id),
+            false,
+            "true",
+        )
+        .await;
+        assert!(matches!(
+            by_id.last(),
+            Some(SessionMsg::ExecExit { code: Some(0), .. })
+        ));
+
+        let queued = exec(&holder, "work", true, "sleep 1; echo done; exit 4").await;
+        assert!(
+            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:1"),
+            "{queued:?}"
+        );
+        let listed = children_of(&holder, "work").await;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].handle.as_deref(), Some("work:1"));
+        assert_eq!(listed[0].end, None, "the child runs");
+
+        let read = |handle: &'static str| {
+            let holder = Arc::clone(&holder);
+            tokio::spawn(async move {
+                ask(
+                    &holder,
+                    &SessionMsg::ExecResult {
+                        handle: handle.to_string(),
+                        controller: None,
+                    },
+                )
+                .await
+            })
+        };
+        let (first, second) = (read("work:1"), read("work:1"));
+        let mut reads = vec![
+            first.await.expect("the read must end"),
+            second.await.expect("the read must end"),
+        ];
+        reads.sort_by_key(Vec::len);
+        let not_found = SessionMsg::Error {
+            code: crate::session_msg::ERR_RESULT_NOT_FOUND.to_string(),
+            id: None,
+        };
+        assert_eq!(reads[0], vec![not_found.clone()], "one reader loses");
+        assert_eq!(outputs(&reads[1]).0, b"done\n".to_vec(), "one reader wins");
+        assert_eq!(
+            reads[1].last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(4),
+                signal: None
+            })
+        );
+        for handle in ["work:1", "work:7", "other:1"] {
+            assert_eq!(
+                read(handle).await.expect("the read must end"),
+                vec![not_found.clone()],
+                "{handle}"
+            );
+        }
+        assert!(
+            children_of(&holder, "work").await.is_empty(),
+            "the result left"
+        );
+
+        let mut stream = TestClient::connect(&holder).await;
+        let request = SessionMsg::ExecStart {
+            session: Some("work".to_string()),
+            run_async: false,
+            words: vec!["exec sleep 30".to_string()],
+            cwd: None,
+            controller: None,
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        let started = socket::read_msg(&mut stream)
+            .await
+            .expect("the start must come");
+        assert!(
+            matches!(started, SessionMsg::ExecStarted { .. }),
+            "{started:?}"
+        );
+        socket::write_msg(&mut stream, &SessionMsg::ExecStop {})
+            .await
+            .expect("the stop must go out");
+        let ended = tokio::time::timeout(Duration::from_secs(5), socket::read_msg(&mut stream))
+            .await
+            .expect("the end must come within the grace")
+            .expect("the end must come");
+        assert_eq!(
+            ended,
+            SessionMsg::ExecExit {
+                code: None,
+                signal: Some(libc::SIGTERM)
+            }
+        );
+        // A stop after the end reaches a closed flow and changes nothing.
+        let _ = socket::write_msg(&mut stream, &SessionMsg::ExecStop {}).await;
+        assert!(
+            socket::read_msg(&mut stream).await.is_err(),
+            "the flow ended"
+        );
+
+        let queued = exec(&holder, "work", true, "exec sleep 30").await;
+        assert!(
+            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:2"),
+            "a handle never comes twice: {queued:?}"
+        );
+        let sleeper = children_of(&holder, "work").await[0].pid;
+        assert!(runs(sleeper), "the child runs");
+        holder
+            .stop_session("work")
+            .await
+            .expect("the stop must pass");
+        assert!(
+            wait_until(Duration::from_secs(7), || !runs(sleeper)).await,
+            "the end of the session ends the child"
+        );
+        assert_eq!(
+            read("work:2").await.expect("the read must end"),
+            vec![not_found]
+        );
+    }
 }

@@ -791,11 +791,18 @@ fn setsid_child() {
     }
 }
 
-/// Run `show`, `stop`, and `attach` of an unknown name. Check that each
-/// prints the not-found line and exits with code 1.
+/// Run `show`, `stop`, `exec --session`, and `attach` of an unknown name.
+/// Check that each prints the not-found line and exits with code 1.
 async fn check_unknown(fixture: &Fixture, line: &str) {
-    for command in ["show", "stop"] {
-        let output = terminal(fixture, 0, &[command, "nosuch"]).await;
+    let runs: [&[&str]; 4] = [
+        &["show", "nosuch"],
+        &["stop", "nosuch"],
+        &["exec", "--session", "nosuch", "--", "true"],
+        &["exec", "--session", "nosuch", "--async", "--", "true"],
+    ];
+    for arguments in runs {
+        let command = arguments.join(" ");
+        let output = terminal(fixture, 0, arguments).await;
         assert_eq!(output.code, 1, "{command} of an unknown name exits with 1");
         assert!(
             squash(&output.stderr).contains(&squash(line)),
@@ -829,10 +836,11 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 
 /// A name that no session holds gives `session_not_found`.
 ///
-/// Without a holder, `show`, `stop`, and `attach` of an unknown name each
-/// print the not-found line. Each exits with code 1. None of them starts a
-/// holder. With a running session `real`, each of the three gives the same
-/// answer, and `real` runs on with its shell.
+/// Without a holder, `show`, `stop`, `exec --session` (with and without
+/// `--async`), and `attach` of an unknown name each print the not-found
+/// line. Each exits with code 1. None of them starts a holder. With a
+/// running session `real`, each gives the same answer, and `real` runs on
+/// with its shell.
 ///
 /// Falsification: let `answer_without_holder` answer `holder_unavailable`
 /// in place of `session_not_found` when no holder runs. The show without

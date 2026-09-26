@@ -216,10 +216,18 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 /// 0 then gets `no_grant` for `terminal list` and for `terminal attach`.
 /// Controller 1 lists the session, enters it, and sees `mark-42`.
 ///
+/// Controller 0 also starts two exec children in `keep`: an asynchronous
+/// one and a synchronous one. The synchronous child ends within five
+/// seconds of the revoke. The asynchronous child runs on after the revoke.
+/// Controller 1 reads its handle once: the output and the code. A second
+/// read of Controller 1 gives `result_not_found`.
+///
 /// Falsification: drop the `close_flows_of` call of
 /// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`). The
 /// attachment then ends only with the Session, after the grace of the
-/// command, and the one-second assertion goes RED.
+/// command, and the one-second assertion goes RED. Let the Controller
+/// watch of a synchronous child (`watch_controller` in the holder) ask for
+/// no end: the synchronous child then runs on, and its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_keeps_sessions() {
     let fixture = Fixture::start(2).await;
@@ -235,8 +243,39 @@ async fn revoke_keeps_sessions() {
     let mut attached = new_keep_session(&fixture);
 
     let work = tempfile::TempDir::new().expect("the work directory must exist");
+    // Controller 0 starts an asynchronous child and a synchronous one in
+    // its session.
+    let queued = terminal(
+        &fixture,
+        0,
+        &[
+            "exec",
+            "--session",
+            "keep",
+            "--async",
+            "--",
+            "sleep 12; echo kept; exit 6",
+        ],
+    )
+    .await;
+    assert_eq!(queued.stdout_text(), "keep:1\n", "{}", queued.stderr);
+    let sync_file = work.path().join("sync.pid");
+    let sync_command = format!("echo $$ > {}; exec sleep 600", sync_file.display());
+    let sync_child = fixture.start_exec(0, &["--session", "keep", "--", &sync_command]);
+    let sync_pid = wait_for_pid(&sync_file).await;
+    let shown = terminal(&fixture, 0, &["show", "keep", "--json"]).await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&shown.stdout).expect("the show must be JSON");
+    let async_pid = shown["children"]
+        .as_array()
+        .and_then(|children| children.iter().find(|child| child["handle"] == "keep:1"))
+        .and_then(|child| child["pid"].as_i64())
+        .and_then(|pid| i32::try_from(pid).ok())
+        .expect("the show lists the asynchronous child");
+
     let pid_file = work.path().join("trapped.pid");
-    let _pids = PidFileGuard(vec![pid_file.clone()]);
+    let _pids = PidFileGuard(vec![pid_file.clone(), sync_file.clone()]);
     let command = format!(
         "trap '' TERM; echo $$ > {}; exec sleep 600",
         pid_file.display()
@@ -248,7 +287,17 @@ async fn revoke_keeps_sessions() {
     let asked = Instant::now();
     let revoke = start_target_command(&fixture, &["grant", "revoke", &prefix_of(&fixture, 0)]);
     let attachment_took = assert_attachment_ends(&mut attached, asked, &cat);
+    let sync_deadline = asked + CLOSE_BOUND;
+    while alive(sync_pid) && Instant::now() < sync_deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !alive(sync_pid),
+        "the synchronous child ends within five seconds"
+    );
+    drop(sync_child);
     let revoked = wait_for_output(revoke).await;
+    assert!(alive(async_pid), "the asynchronous child runs on");
     let revoke_took = asked.elapsed();
     assert_eq!(revoked.code, 0, "the revoke must pass: {}", revoked.stderr);
     assert!(
@@ -307,6 +356,21 @@ async fn revoke_keeps_sessions() {
 
     assert_other_enters(&fixture);
     assert_session_stays(&fixture).await;
+
+    let read = terminal(&fixture, 1, &["result", "keep:1"]).await;
+    assert_eq!(
+        read.code, 6,
+        "Controller 1 reads the handle: {}",
+        read.stderr
+    );
+    assert_eq!(read.stdout_text(), "kept\n");
+    let again = terminal(&fixture, 1, &["result", "keep:1"]).await;
+    assert_eq!(again.code, 1, "the handle is read once");
+    assert!(
+        squash(&again.stderr).contains(&squash(&cat.get("error-result-not-found"))),
+        "{}",
+        again.stderr
+    );
 }
 
 /// `point remove` of an attached Controller closes its attachment, and

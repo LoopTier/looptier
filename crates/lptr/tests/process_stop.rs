@@ -818,14 +818,21 @@ fn process_rows(output: &Output) -> Vec<serde_json::Value> {
 /// shell that ignores SIGHUP. `process list` on the Target shows one entry of
 /// the terminal kind per session. Its ID is the session ID. It names the
 /// creator, the shell PID, the shell as the command, and the start directory.
-/// It holds no `session` field. `process show` gives the same entry. After a
-/// stop and a start of the Service the list holds the same rows. `process
-/// stop` of each entry then names its end. The ends are signal 1, the own
-/// code 7, and the shell that still runs as process N. No line names signal
-/// 15. The sessions leave the list, and the shell of the third one runs on.
+/// It holds no `session` field. An asynchronous exec child of the first
+/// session gets one entry too: its own ID, the calling Controller, the
+/// command, the directory of the pane shell, its PID, and the session ID in
+/// the `session` field. `process show` gives the same entry. After a stop
+/// and a start of the Service the list holds the same rows, the child
+/// included. `process stop` of each session entry then names its end. The
+/// ends are signal 1, the own code 7, and the shell that still runs as
+/// process N. No line names signal 15. The sessions leave the list with the
+/// child, and the shell of the third one runs on.
 ///
 /// Falsification: let `ProcessRegistry::rows` leave the mirror out. The
-/// list then holds no entry, and the first count assertion goes RED.
+/// list then holds no entry, and the first count assertion goes RED. Let
+/// the start of a mirror feed read no children (`read_children` in
+/// `lptr-daemon/src/process/mirror.rs`). The list after the restart then
+/// lacks the child, and the restart assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn session_entry_results() {
     use common::holders::{HolderGuard, alive, send_signal, wait_until};
@@ -906,8 +913,65 @@ async fn session_entry_results() {
         )
     };
 
-    let rows = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
-    assert_eq!(rows.len(), 3, "one entry per session: {rows:?}");
+    let queued = run_in(
+        controller.dir(),
+        &[
+            "terminal",
+            "exec",
+            &prefix,
+            "--session",
+            "plain",
+            "--async",
+            "--",
+            "sleep",
+            "600",
+        ],
+    )
+    .await;
+    assert_eq!(queued.code, 0, "the child must start: {}", queued.stderr);
+    assert_eq!(queued.stdout_text(), "plain:1\n");
+    // The feed of the holder brings the child to the registry.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let rows = loop {
+        let rows = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
+        if rows.len() == 4 || std::time::Instant::now() >= deadline {
+            break rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(
+        rows.len(),
+        4,
+        "one entry per session and per child: {rows:?}"
+    );
+    let child = &rows[3];
+    let (plain_id, _) = session("plain");
+    assert_eq!(
+        child["session"],
+        plain_id.as_str(),
+        "the session of the child"
+    );
+    assert_eq!(child["kind"], "terminal");
+    assert_eq!(child["controller_short_id"], controller.short_id());
+    assert_eq!(child["command"], "sleep 600", "the command text");
+    assert_eq!(
+        child["cwd"],
+        cwd.as_str(),
+        "the directory of the pane shell"
+    );
+    assert_eq!(child["state"], "running");
+    let child_id = child["id"]
+        .as_str()
+        .expect("the child has an ID")
+        .to_string();
+    assert_ne!(child_id, plain_id, "the child has an ID of its own");
+    let child_pid = i32::try_from(child["pid"].as_i64().expect("the child has a PID"))
+        .expect("the pid must fit");
+    assert!(alive(child_pid), "the child runs");
+    let child_shown = run_in(target_dir.path(), &["process", "show", &child_id, "--json"]).await;
+    let child_shown: serde_json::Value =
+        serde_json::from_slice(&child_shown.stdout).expect("the show must be JSON");
+    assert_eq!(&child_shown, child, "the show gives the entry of the child");
     for (index, (name, shell)) in sessions.iter().enumerate() {
         let (id, pid) = session(name);
         let row = &rows[index];
@@ -974,6 +1038,10 @@ async fn session_entry_results() {
         );
     }
     assert!(alive(deaf_pid), "the shell that ignores SIGHUP runs on");
+    assert!(
+        wait_until(Duration::from_secs(7), || !alive(child_pid)),
+        "the child ends with its session"
+    );
     let after = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
     assert!(
         after.is_empty(),
