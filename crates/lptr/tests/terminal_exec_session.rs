@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use common::holders::{HolderGuard, alive, send_signal, wait_until};
 use common::pty::{PTY_BOUND, PtyClient};
-use common::services::{Fixture, Guard, Output};
+use common::services::{Fixture, Guard, Output, wait_for_output};
 use lptr::i18n::Catalog;
 
 /// The bound of the end of a child: SIGTERM, then SIGKILL after 5 s.
@@ -487,4 +487,118 @@ async fn usage_errors_exit_with_two() {
         let bad = terminal(&fixture, &["result", handle]).await;
         assert_eq!(bad.code, 2, "{handle}: {}", bad.stderr);
     }
+}
+
+/// Wait until a file holds a process ID, and read it.
+fn wait_pid(path: &Path) -> i32 {
+    let mut pid = None;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            pid = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<i32>().ok());
+            pid.is_some()
+        }),
+        "the child must write its PID"
+    );
+    pid.unwrap_or_default()
+}
+
+/// A command that keeps SIGTERM: it logs the signal and runs on.
+fn keeps_term(log: &Path, pid: &Path) -> String {
+    format!(
+        "trap 'echo term >> {}' TERM; echo $$ > {}; while :; do sleep 0.2; done",
+        log.display(),
+        pid.display()
+    )
+}
+
+/// Check the group rule on a child that keeps SIGTERM.
+///
+/// The child logs SIGTERM within two seconds of `asked`. It still runs
+/// three seconds after `asked`, and it is gone within the end bound.
+fn assert_group_rule(log: &Path, pid: i32, asked: Instant) {
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            std::fs::read_to_string(log).is_ok_and(|text| text.contains("term"))
+        }),
+        "the child gets SIGTERM first"
+    );
+    let three = asked + Duration::from_secs(3);
+    std::thread::sleep(three.saturating_duration_since(Instant::now()));
+    assert!(alive(pid), "no SIGKILL comes before the grace");
+    let bound =
+        (asked + END_BOUND + Duration::from_secs(1)).saturating_duration_since(Instant::now());
+    assert!(wait_until(bound, || !alive(pid)), "SIGKILL ends the child");
+}
+
+/// Ctrl-C and a lost Session end a synchronous child by the group rule,
+/// and the session stays.
+///
+/// A synchronous child keeps SIGTERM: it logs the signal and runs on.
+/// Ctrl-C of the command line exits with 130 at once. The child logs
+/// SIGTERM, still runs three seconds later, and SIGKILL ends it within
+/// the end bound. A second child of the same kind loses its Session: the
+/// Controller drops the row of its Session table. The command line
+/// reports the lost Session and exits with 1, and the child ends in the
+/// same way. The session stays after both.
+///
+/// Falsification: let the kill arm of `job::run` send no signal. The
+/// child then runs on past the end bound, and the SIGKILL assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ctrl_c_ends_child() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    let start = tempfile::TempDir::new().expect("the directory must exist");
+    new_session(&fixture, "c", start.path()).await;
+
+    let (log, pid_file) = (
+        start.path().join("first.log"),
+        start.path().join("first.pid"),
+    );
+    let _pids = common::holders::PidFileGuard(vec![pid_file.clone()]);
+    let command = keeps_term(&log, &pid_file);
+    let mut running = start_terminal(&fixture, &["exec", "--session", "c", "--", &command]);
+    let pid = wait_pid(&pid_file);
+    send_signal(running.pid().expect("the command runs"), libc::SIGINT);
+    let asked = Instant::now();
+    assert_eq!(
+        wait_code(&mut running, Duration::from_secs(2)),
+        Some(130),
+        "Ctrl-C exits with 130 at once"
+    );
+    assert_group_rule(&log, pid, asked);
+
+    let (log, lost_pid_file) = (start.path().join("lost.log"), start.path().join("lost.pid"));
+    let _lost_pids = common::holders::PidFileGuard(vec![lost_pid_file.clone()]);
+    let command = keeps_term(&log, &lost_pid_file);
+    let lost = start_terminal(&fixture, &["exec", "--session", "c", "--", &command]);
+    let pid = wait_pid(&lost_pid_file);
+    {
+        let daemon = fixture.controllers[0].daemon();
+        let mut table = daemon.sessions().lock().expect("the table lock must hold");
+        *table = lptr_secure::session::SessionTable::new(daemon.identity().device_id().clone());
+    }
+    let asked = Instant::now();
+    let output = wait_for_output(lost).await;
+    assert_eq!(
+        output.code, 1,
+        "a lost Session exits with 1: {}",
+        output.stderr
+    );
+    assert!(
+        squash(&output.stderr).contains(&squash(&cat.get("error-session-lost"))),
+        "{}",
+        output.stderr
+    );
+    assert_group_rule(&log, pid, asked);
+
+    let listed = json_of(&terminal(&fixture, &["list", "--json"]).await);
+    assert_eq!(listed["sessions"][0]["name"], "c", "the session stays");
+    let stopped = terminal(&fixture, &["stop", "c"]).await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
 }

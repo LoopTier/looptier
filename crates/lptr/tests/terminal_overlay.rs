@@ -188,32 +188,52 @@ fn tailnet_address(show_out: &str) -> String {
         .to_string()
 }
 
-/// The flow of a terminal session with a time away, over a headscale
-/// tailnet.
+/// Two Services on one headscale tailnet, and the grant of the Target.
 ///
-/// Two Services join one tailnet and reach no discovery daemon. The
-/// Target offers control of itself over the tailnet, and the person at
-/// the Controller picks the card. The Controller then starts a session,
-/// runs `sleep 3; echo done`, detaches, waits five seconds, and attaches
-/// again. The screen shows `done-42` with no new command. The path list
-/// holds no local row, and the overlay row is the active path on every
-/// platform.
-///
-/// Falsification: let the holder send no snapshot at an attach (the
-/// `send_snapshot` call of the attach command in
-/// `lptr-cap-terminal/src/holder/pane.rs`). The second attach then draws
-/// nothing, and the `done-42` assertion goes RED.
+/// The fields drop in their order: the Services first, then the tailnet,
+/// then the holder of the Target, then the data directories.
 #[cfg(feature = "net-tailscale")]
-#[test]
-fn lan_session_over_headscale() {
+struct HeadscalePair {
+    /// The Service of the Controller.
+    _controller_service: common::ServiceProcess,
+    /// The Service of the Target.
+    target_service: common::ServiceProcess,
+    /// The headscale fixture of the tailnet.
+    _tailnet: common::headscale::HeadscaleFixture,
+    /// The guard of the holder of the Target.
+    _holder: HolderGuard,
+    /// The data directory of the Controller.
+    controller_dir: tempfile::TempDir,
+    /// The data directory of the Target.
+    _target_dir: tempfile::TempDir,
+    /// The short Device ID of the Target.
+    target: String,
+    /// The tailnet address of the Target.
+    target_address: String,
+}
+
+/// Join two Services to one headscale tailnet, and grant the Controller.
+///
+/// Neither Service reaches a discovery daemon. The Target offers control
+/// of itself over the tailnet, and the person at the Controller picks the
+/// card. With `target_debug`, the Target writes its debug records.
+#[cfg(feature = "net-tailscale")]
+fn headscale_pair(target_debug: bool) -> HeadscalePair {
     let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
-    let _holder = HolderGuard {
+    let holder = HolderGuard {
         data_dir: target_dir.path().to_path_buf(),
     };
     let tailnet = common::headscale::HeadscaleFixture::start();
-    let _controller_service = isolated_service(controller_dir.path());
-    let _target_service = isolated_service(target_dir.path());
+    let controller_service = isolated_service(controller_dir.path());
+    let target_service = if target_debug {
+        common::ServiceProcess::builder(target_dir.path())
+            .without_local_discovery()
+            .env("RUST_LOG", "debug")
+            .start()
+    } else {
+        isolated_service(target_dir.path())
+    };
     common::headscale::join_one(
         controller_dir.path(),
         "ts-a",
@@ -252,11 +272,174 @@ fn lan_session_over_headscale() {
         run.request.stdout_text(),
         run.request.stderr_text()
     );
-
     let target = short_of(target_dir.path());
-    session_with_time_away(controller_dir.path(), &target);
-    let profile = common::profile_id_of(controller_dir.path(), "tailscale");
-    assert_overlay_path(controller_dir.path(), &target, &profile, &target_address);
+    HeadscalePair {
+        _controller_service: controller_service,
+        target_service,
+        _tailnet: tailnet,
+        _holder: holder,
+        controller_dir,
+        _target_dir: target_dir,
+        target,
+        target_address,
+    }
+}
+
+/// The flow of a terminal session with a time away, over a headscale
+/// tailnet.
+///
+/// Two Services join one tailnet and reach no discovery daemon. The
+/// Target offers control of itself over the tailnet, and the person at
+/// the Controller picks the card. The Controller then starts a session,
+/// runs `sleep 3; echo done`, detaches, waits five seconds, and attaches
+/// again. The screen shows `done-42` with no new command. The path list
+/// holds no local row, and the overlay row is the active path on every
+/// platform.
+///
+/// Falsification: let the holder send no snapshot at an attach (the
+/// `send_snapshot` call of the attach command in
+/// `lptr-cap-terminal/src/holder/pane.rs`). The second attach then draws
+/// nothing, and the `done-42` assertion goes RED.
+#[cfg(feature = "net-tailscale")]
+#[test]
+fn lan_session_over_headscale() {
+    let pair = headscale_pair(false);
+    session_with_time_away(pair.controller_dir.path(), &pair.target);
+    let profile = common::profile_id_of(pair.controller_dir.path(), "tailscale");
+    assert_overlay_path(
+        pair.controller_dir.path(),
+        &pair.target,
+        &profile,
+        &pair.target_address,
+    );
+}
+
+/// The bytes of the exec over the tailnet: one gibibyte and one byte.
+#[cfg(feature = "net-tailscale")]
+const ONE_GIB_AND_ONE: u64 = 1_073_741_825;
+
+/// The bound of the exec of one gibibyte over the tailnet.
+#[cfg(feature = "net-tailscale")]
+const ONE_GIB_BOUND: Duration = Duration::from_secs(1800);
+
+/// The record of one key refresh in the log of a Service.
+#[cfg(feature = "net-tailscale")]
+const KEY_UPDATE_LINE: &str = "key update sent";
+
+/// Count the bytes of one stream, and keep the first bytes that are not
+/// zero. The thread never holds the whole stream.
+#[cfg(feature = "net-tailscale")]
+fn count_zeros(
+    mut stream: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<(u64, Vec<u8>)> {
+    std::thread::spawn(move || {
+        let mut buffer = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        let mut kept = Vec::new();
+        loop {
+            let read = match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            total += read as u64;
+            kept.extend(buffer[..read].iter().filter(|byte| **byte != 0).take(64));
+            kept.truncate(64);
+        }
+        (total, kept)
+    })
+}
+
+/// One synchronous exec in a terminal session streams more than one
+/// gibibyte over a headscale tailnet across a key update, with the exact
+/// count.
+///
+/// The Target writes its debug records. The Controller starts the session
+/// `s` and runs `head -c 1073741825 /dev/zero` in it. The case counts the
+/// output as it arrives and holds no part of it. Every byte arrives, the
+/// exit code is 0, the error output stays empty, and the log of the Target
+/// names a key update. The path list names the overlay row as the active
+/// path.
+///
+/// Falsification: let the stream arm of `job::run` drop one block after
+/// the first mebibyte. The count then falls short, and the case goes RED.
+#[cfg(feature = "net-tailscale")]
+#[test]
+fn lan_exec_one_gib_over_headscale() {
+    use std::process::Stdio;
+    let pair = headscale_pair(true);
+    let controller = pair.controller_dir.path();
+    let started = common::lptr_cmd(controller)
+        .env("LC_ALL", "C")
+        .args(["terminal", "new", &pair.target, "-d", "--name", "s"])
+        .timeout(OVERLAY_BOUND)
+        .output()
+        .expect("the start must run");
+    assert!(
+        started.status.success(),
+        "the session must start: {}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let count = ONE_GIB_AND_ONE.to_string();
+    let begun = Instant::now();
+    let mut child = std::process::Command::new(assert_cmd::cargo::cargo_bin("lptr"))
+        .env("LPTR_DATA_DIR", controller)
+        .env("LC_ALL", "C")
+        .args([
+            "terminal",
+            "exec",
+            pair.target.as_str(),
+            "--session",
+            "s",
+            "--",
+            "head",
+            "-c",
+            count.as_str(),
+            "/dev/zero",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the command line must start");
+    let stdout = count_zeros(child.stdout.take().expect("the output must be piped"));
+    let stderr = count_zeros(child.stderr.take().expect("the error output must be piped"));
+    let deadline = Instant::now() + ONE_GIB_BOUND;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("the command line must answer") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the exec must end inside {ONE_GIB_BOUND:?}");
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let (out_bytes, out_kept) = stdout.join().expect("the counter must not panic");
+    let (err_bytes, _) = stderr.join().expect("the counter must not panic");
+    assert_eq!(
+        out_bytes,
+        ONE_GIB_AND_ONE,
+        "every byte arrives in {:?}",
+        begun.elapsed()
+    );
+    assert!(out_kept.is_empty(), "the output holds the zeros alone");
+    assert_eq!(err_bytes, 0, "the command line writes no line of its own");
+    assert_eq!(status.code(), Some(0), "the code of the command");
+    assert!(
+        pair.target_service
+            .wait_for_log_line(KEY_UPDATE_LINE, Duration::from_secs(10))
+            .is_some(),
+        "the Session refreshes its keys inside the run"
+    );
+    let profile = common::profile_id_of(controller, "tailscale");
+    assert_overlay_path(controller, &pair.target, &profile, &pair.target_address);
+    let stopped = common::lptr_cmd(controller)
+        .env("LC_ALL", "C")
+        .args(["terminal", "stop", &pair.target, "s"])
+        .timeout(OVERLAY_BOUND)
+        .output()
+        .expect("the stop must run");
+    assert!(stopped.status.success(), "the session must stop");
 }
 
 // -- Over an EasyTier network ------------------------------------------------
