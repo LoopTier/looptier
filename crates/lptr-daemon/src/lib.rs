@@ -3075,8 +3075,8 @@ const LIVENESS_IDLE: Duration = Duration::from_secs(15);
 /// The PINGs in a row without a PONG that close a linked Session.
 ///
 /// The last of them gets the idle time for its answer too. A peer that
-/// goes silent thus leaves after four idle times: one of silence, and
-/// one for the answer of each PING.
+/// goes silent thus leaves after four idle times. The first is the
+/// silence, and each other one is the answer time of one PING.
 const LIVENESS_MISSES: u32 = 3;
 
 /// The liveness probe of one linked Session.
@@ -3084,7 +3084,7 @@ const LIVENESS_MISSES: u32 = 3;
 /// Every frame of the peer starts a new silence. The Session sends a
 /// PING when the silence reaches the idle time, and the PING starts a
 /// new silence too. A PONG to a PING of this Session sets the count of
-/// unanswered PINGs back to zero. A frame without a PONG does not: a
+/// unanswered PINGs back to zero. A frame without a PONG does not. A
 /// peer that sends other frames is no silent peer, so it gets no PING
 /// while it sends. When the count stands at the limit and the silence
 /// passes again, the Session closes with the reason `peer_silent`.
@@ -5810,9 +5810,10 @@ mod tests {
     /// The gate hands a terminal stream over only while the grant stands.
     ///
     /// The check of a stream and its hand-over are two steps, and a revoke
-    /// can come between them. A peer without a record, a peer that this
-    /// Point controls with no grant, and a peer whose grant went get no
-    /// flow. The hand-over fails, and a close of the peer finds nothing.
+    /// can come between them. Three peers get no flow. The first has no
+    /// record. This Point controls the second, which has no grant. The
+    /// grant of the third went. The hand-over fails, and a close of the
+    /// peer finds nothing.
     /// With the grant the flow starts, and a close of the peer finds it.
     ///
     /// Falsification: drop the grant check of `StreamGate::serve`. The

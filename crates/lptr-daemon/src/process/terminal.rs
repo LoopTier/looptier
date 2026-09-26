@@ -105,7 +105,7 @@ struct FlowTable {
 /// The entry of one open flow in the flow table.
 ///
 /// The drop removes the entry. Every end of a flow therefore leaves the
-/// table, also a panic and an abort of the task of the flow.
+/// table. A panic and an abort of the task of the flow do so too.
 #[derive(Debug)]
 struct FlowEntry {
     /// The table that holds the entry.

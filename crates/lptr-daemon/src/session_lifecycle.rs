@@ -1242,8 +1242,8 @@ impl Daemon {
     /// each waiting candidate, and each link-only flow.
     ///
     /// The terminal flows of the peer close first, still under both
-    /// locks: every attachment and every streamed exec in a terminal
-    /// session. The terminal sessions stay. The process hook then ends
+    /// locks. These are every attachment and every streamed exec in a
+    /// terminal session. The terminal sessions stay. The process hook then ends
     /// the processes of the peer. The call cancels every connection
     /// after that ask. It waits for the ends of those processes first.
     /// The last message of every command therefore reaches the

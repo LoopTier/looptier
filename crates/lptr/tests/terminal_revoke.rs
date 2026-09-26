@@ -205,12 +205,12 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 ///
 /// Controller 0 creates the session `keep` and stays attached. Its shell
 /// prints `mark-42`. Controller 0 also runs one command of the earlier
-/// exec form that keeps SIGTERM, so the revoke waits about five seconds
-/// for the end of that command. The owner then revokes Controller 0. The
+/// exec form that keeps SIGTERM. The revoke therefore waits about five
+/// seconds for the end of that command. The owner then revokes Controller 0. The
 /// Target keeps the record, because it controls Controller 0 as well.
 ///
-/// The attachment ends within one second, well before the revoke ends:
-/// the client reports the lost Session and exits with code 1. The revoke
+/// The attachment ends within one second, well before the revoke ends.
+/// The client reports the lost Session and exits with code 1. The revoke
 /// ends after the grace of the command. The session stays: it runs with
 /// no client, its creator is Controller 0, and its shell runs. Controller
 /// 0 then gets `no_grant` for `terminal list` and for `terminal attach`.

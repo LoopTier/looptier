@@ -289,8 +289,8 @@ fn closed_silent(log: &str, party: &Party) -> bool {
 /// 15 seconds. It reads three PINGs in all. The Session closes 15 seconds
 /// after the third PING, so about 45 seconds after the first. The log
 /// names the reason `peer_silent` for R and for M, and no stalled write.
-/// The attachment of R ends: the holder lists the local client alone,
-/// and the local client reads the size of 80 by 24 again. L reads no
+/// The attachment of R ends. The holder lists the local client alone,
+/// and that client reads the size of 80 by 24 again. L reads no
 /// frame in 20 seconds of silence, so a link-only connection gets no
 /// PING.
 ///
