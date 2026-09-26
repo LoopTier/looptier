@@ -14,12 +14,13 @@
 //! the Service come from the holder.
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use lptr_cap_terminal::client::{HolderConnection, connect};
 use lptr_cap_terminal::holder::HolderError;
 use lptr_cap_terminal::session_msg::{SessionMsg, SessionSummary};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::process::registry::{HolderEntry, ProcessRegistry};
@@ -44,11 +45,41 @@ pub struct HolderMirror {
     processes: Arc<ProcessRegistry>,
     /// The data directory of the Service and of its holder.
     data_dir: PathBuf,
-    /// The task that reads the feed, while one runs.
+    /// The task of the feed, while one runs.
     ///
-    /// The lock also puts the connects of the feed in a row, so at most
-    /// one feed runs.
-    feed: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+    /// The lock covers only the choice between a join and a new task. No
+    /// wait runs under it. At most one task thus connects at a time.
+    feed: Mutex<Option<Feed>>,
+}
+
+/// One feed task and the report of its state.
+#[derive(Debug)]
+struct Feed {
+    /// The task: the connect, the list, and then the events.
+    task: JoinHandle<()>,
+    /// The state that the task reports.
+    state: watch::Receiver<FeedState>,
+}
+
+impl Feed {
+    /// Report whether a caller can join this task.
+    ///
+    /// A task that connects or applies events can take callers. A task
+    /// that reported its end, or that ended, cannot.
+    fn joinable(&self) -> bool {
+        !self.task.is_finished() && *self.state.borrow() != FeedState::Ended
+    }
+}
+
+/// The state of one feed task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedState {
+    /// The task connects to the holder and reads the list.
+    Connecting,
+    /// The list is in the registry, and the task applies the events.
+    Running,
+    /// The connect failed, or the feed ended. The mirror is empty.
+    Ended,
 }
 
 /// Why the start of a feed failed.
@@ -76,40 +107,57 @@ impl HolderMirror {
         Self {
             processes,
             data_dir,
-            feed: tokio::sync::Mutex::new(None),
+            feed: Mutex::new(None),
         }
     }
 
     /// Make sure that a feed runs when a holder runs.
     ///
     /// A running feed keeps the mirror, and the call returns at once.
-    /// Without one, the call connects to the holder. It never starts one.
-    /// It reads the list, puts it in the registry, and starts the feed. A
-    /// Point without a holder, and a holder that fails the start of a
-    /// feed, give an empty mirror.
+    /// Without one, a new task connects to the holder. It never starts
+    /// one. It reads the list, puts it in the registry, and applies the
+    /// events that follow. A Point without a holder, and a holder that
+    /// fails the start of a feed, give an empty mirror.
+    ///
+    /// At most one connect runs. A call that finds a connect in progress
+    /// joins it. The call takes the answer of that connect and starts no
+    /// connect of its own. No call thus waits longer than one connect:
+    /// the hello bound of the holder client, then [`LIST_BOUND`]. The
+    /// connect runs in its task, so a caller that goes away does not stop
+    /// it.
     ///
     /// The answer is true when a feed runs after the call.
     pub async fn ensure(&self) -> bool {
-        let mut feed = self.feed.lock().await;
-        if feed.as_ref().is_some_and(|task| !task.is_finished()) {
-            return true;
+        let mut state = self.join_or_start();
+        match state
+            .wait_for(|state| *state != FeedState::Connecting)
+            .await
+        {
+            Ok(state) => *state == FeedState::Running,
+            // The task stopped before its report: the mirror went away.
+            Err(_) => false,
         }
-        match open_feed(&self.data_dir).await {
-            Ok((connection, entries)) => {
-                self.processes.mirror_replace(entries);
-                let processes = Arc::clone(&self.processes);
-                *feed = Some(tokio::spawn(run_feed(connection, processes)));
-                true
-            }
-            Err(error) => {
-                if !matches!(error, FeedError::Holder(HolderError::NotRunning { .. })) {
-                    tracing::debug!("the registry mirror has no feed: {error}");
-                }
-                self.processes.mirror_clear();
-                *feed = None;
-                false
-            }
+    }
+
+    /// Join the current feed task, or start a new one.
+    ///
+    /// The answer is the report of the task that the caller waits for.
+    fn join_or_start(&self) -> watch::Receiver<FeedState> {
+        let mut feed = self.feed.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(current) = feed.as_ref().filter(|current| current.joinable()) {
+            return current.state.clone();
         }
+        let (report, state) = watch::channel(FeedState::Connecting);
+        let task = tokio::spawn(follow_holder(
+            self.data_dir.clone(),
+            Arc::clone(&self.processes),
+            report,
+        ));
+        *feed = Some(Feed {
+            task,
+            state: state.clone(),
+        });
+        state
     }
 
     /// Wait until the mirror shows a change of one session.
@@ -129,10 +177,37 @@ impl HolderMirror {
 
 impl Drop for HolderMirror {
     fn drop(&mut self) {
-        if let Some(task) = self.feed.get_mut().take() {
-            task.abort();
+        let feed = self.feed.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if let Some(feed) = feed.take() {
+            feed.task.abort();
         }
     }
+}
+
+/// Follow the holder: connect, read the list, then apply the events.
+///
+/// The task reports each state to the callers of [`HolderMirror::ensure`].
+/// It empties the mirror before it reports the end. A later task thus
+/// never loses its list to this one.
+async fn follow_holder(
+    data_dir: PathBuf,
+    processes: Arc<ProcessRegistry>,
+    report: watch::Sender<FeedState>,
+) {
+    match open_feed(&data_dir).await {
+        Ok((connection, entries)) => {
+            processes.mirror_replace(entries);
+            report.send_replace(FeedState::Running);
+            run_feed(connection, &processes).await;
+        }
+        Err(error) => {
+            if !matches!(error, FeedError::Holder(HolderError::NotRunning { .. })) {
+                tracing::debug!("the registry mirror has no feed: {error}");
+            }
+            processes.mirror_clear();
+        }
+    }
+    report.send_replace(FeedState::Ended);
 }
 
 /// Connect to the holder, ask for the feed, and read its list.
@@ -171,7 +246,7 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
 /// empties, and the next [`HolderMirror::ensure`] reads the list again.
 /// The events of exec children are for a later holder, and this Service
 /// passes over them.
-async fn run_feed(mut connection: HolderConnection, processes: Arc<ProcessRegistry>) {
+async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry) {
     loop {
         match connection.recv().await {
             Ok(SessionMsg::SessionAdded { session }) => {
@@ -211,6 +286,7 @@ mod tests {
     use super::*;
     use lptr_cap_terminal::holder::socket;
     use lptr_cap_terminal::session_msg::{ControllerInfo, HolderState};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::sync::mpsc;
 
     /// The messages that a test sends on one feed of the scripted holder.
@@ -399,5 +475,118 @@ mod tests {
             wait_rows(&processes, &[]).await,
             "a holder that ends empties the mirror"
         );
+    }
+
+    /// Run a holder that stalls on each feed until the test lets it answer.
+    ///
+    /// Each connection runs the `hello` exchange and reads `watch`. While
+    /// the switch is off, the connection gets no list, and the holder
+    /// keeps it open. A connection after the switch turns on reads a list
+    /// of one session. The answer holds the count of the connections and
+    /// the switch.
+    fn stalled_holder(data_dir: &std::path::Path) -> (Arc<AtomicUsize>, Arc<AtomicBool>) {
+        socket::ensure_data_dir(data_dir).expect("the data directory must exist");
+        let listener = tokio::net::UnixListener::bind(socket::socket_path(data_dir))
+            .expect("the socket must bind");
+        let count = Arc::new(AtomicUsize::new(0));
+        let answer = Arc::new(AtomicBool::new(false));
+        let accepted = Arc::clone(&count);
+        let switch = Arc::clone(&answer);
+        tokio::spawn(async move {
+            while let Ok((mut connection, _)) = listener.accept().await {
+                accepted.fetch_add(1, Ordering::SeqCst);
+                let answers = switch.load(Ordering::SeqCst);
+                tokio::spawn(async move {
+                    socket::exchange_hello(&mut connection, socket::HOLDER_PROTOCOL)
+                        .await
+                        .expect("the hello must pass");
+                    let watch = socket::read_msg(&mut connection).await;
+                    assert!(matches!(watch, Ok(SessionMsg::Watch {})), "{watch:?}");
+                    if !answers {
+                        // The stall: the connection stays open, and the
+                        // list never comes.
+                        std::future::pending::<()>().await;
+                    }
+                    let list = SessionMsg::Sessions {
+                        holder: HolderState::Running,
+                        list: vec![summary("00000007")],
+                        more: false,
+                    };
+                    let _ = socket::write_msg(&mut connection, &list).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (count, answer)
+    }
+
+    /// Callers that find a connect in progress join it.
+    ///
+    /// The holder answers `hello`, reads `watch`, and sends no list.
+    /// Three callers of a registry list start at once, and a fourth 4
+    /// seconds later. The holder sees one connection. Each caller ends
+    /// with no feed and no row within 3 seconds after `LIST_BOUND` from
+    /// the start. The late caller thus waits less than one connect of its
+    /// own. The holder then answers. The next call connects again and
+    /// fills the mirror, so a restart of the Service still rebuilds it.
+    ///
+    /// Falsification: hold one lock across the connect, as the earlier
+    /// form of `ensure` did. The second caller then waits for two
+    /// connects, and its bound goes RED. Let `join_or_start` start a task
+    /// on each call: the holder sees four connections, and the late
+    /// caller passes its bound.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_holder_holds_each_caller_one_connect_at_most() {
+        const SLACK: Duration = Duration::from_secs(3);
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let processes = Arc::new(ProcessRegistry::new());
+        let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
+        let (connections, answer) = stalled_holder(&data_dir);
+
+        let start = tokio::time::Instant::now();
+        let mut callers = Vec::new();
+        for delay in [0, 0, 0, 4] {
+            let mirror = Arc::clone(&mirror);
+            let processes = Arc::clone(&processes);
+            callers.push(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                let asked = tokio::time::Instant::now();
+                let bound = start + LIST_BOUND + SLACK;
+                // The work of a registry list: bring the mirror up to
+                // date, then read the rows.
+                let answer = tokio::time::timeout_at(bound, async {
+                    let feed = mirror.ensure().await;
+                    (feed, mirrored(&processes))
+                })
+                .await
+                .ok();
+                (delay, asked.elapsed(), answer)
+            }));
+        }
+        for caller in callers {
+            let (delay, waited, answer) = caller.await.expect("the caller must not panic");
+            let (feed, rows) = answer.unwrap_or_else(|| {
+                panic!("the caller of {delay} s must end within one connect: {waited:?}")
+            });
+            assert!(!feed, "a stalled holder gives no feed");
+            assert!(rows.is_empty(), "no row: {rows:?}");
+            if delay > 0 {
+                assert!(
+                    waited < LIST_BOUND,
+                    "the late caller waits less than one connect: {waited:?}"
+                );
+            }
+        }
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            1,
+            "one connect for all four callers"
+        );
+
+        answer.store(true, Ordering::SeqCst);
+        assert!(mirror.ensure().await, "the next call reads the list");
+        assert_eq!(mirrored(&processes), ["00000007"], "the mirror is back");
+        assert_eq!(connections.load(Ordering::SeqCst), 2, "one more connect");
     }
 }
