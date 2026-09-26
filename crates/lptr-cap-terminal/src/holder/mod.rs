@@ -2955,7 +2955,7 @@ mod tests {
             })
         };
         let (first, second) = (read("work:1"), read("work:1"));
-        let mut reads = vec![
+        let mut reads = [
             first.await.expect("the read must end"),
             second.await.expect("the read must end"),
         ];
