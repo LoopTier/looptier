@@ -636,7 +636,7 @@ impl Provider for TerminalService {
 impl HolderStop for TerminalService {
     /// Stop one terminal session through the holder.
     ///
-    /// The Service connects to the running holder and sends
+    /// The Service connects to the running holder. It sends
     /// `session_stop` with the ID selector of the session: `$` and the
     /// ID. A bare word would name a session by its name. It sets no
     /// Controller: the owner of the Point asks on the local host. The

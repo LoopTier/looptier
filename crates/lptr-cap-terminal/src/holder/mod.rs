@@ -1822,7 +1822,7 @@ mod tests {
     /// Read the whole answer of one scrollback fetch.
     ///
     /// Output may come before the answer. The parts of the answer follow
-    /// one another with no other message between them: the join fails on
+    /// one another, with no other message between them. The join fails on
     /// any other message. The result holds the lines, the number of
     /// parts, and the bytes of their bodies.
     async fn read_answer(client: &mut TestClient, id: u32) -> (Vec<Vec<u8>>, usize, usize) {
