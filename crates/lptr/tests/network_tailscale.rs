@@ -757,17 +757,6 @@ fn stop_bound_with_a_slow_close() {
 /// The bound of one short overlay command of the live case.
 const OVERLAY_COMMAND_BOUND: std::time::Duration = std::time::Duration::from_secs(90);
 
-/// Start a service that reaches no local network.
-///
-/// An invalid D-Bus address stops the Avahi contact on Linux. Every
-/// candidate of the case then comes from the overlay.
-fn overlay_only_service(data_dir: &std::path::Path) -> ServiceProcess {
-    let fake_bus = format!("unix:path=/nonexistent-{}", std::process::id());
-    ServiceProcess::builder(data_dir)
-        .env("DBUS_SYSTEM_BUS_ADDRESS", &fake_bus)
-        .start()
-}
-
 /// Return the tailnet address of one joined profile.
 fn tailnet_address(show_out: &str) -> String {
     let ips = detail_field(show_out, "IPs")
@@ -817,8 +806,8 @@ fn lan_grant_add_over_headscale_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
 
-    let svc_a = overlay_only_service(tmp_a.path());
-    let _svc_b = overlay_only_service(tmp_b.path());
+    let svc_a = isolated_service(tmp_a.path());
+    let _svc_b = isolated_service(tmp_b.path());
     join_one(tmp_a.path(), "ts-a", "node-a", &hs.url, &key_a);
     join_one(tmp_b.path(), "ts-b", "node-b", &hs.url, &key_b);
 
@@ -900,7 +889,7 @@ fn lan_grant_add_over_headscale_then_ping() {
     // closes. The route file then moves aside. No source names the
     // Point behind the candidate, so the offer runs the ceremony.
     drop(svc_a);
-    let _svc_a = overlay_only_service(tmp_a.path());
+    let _svc_a = isolated_service(tmp_a.path());
     let rejoined = wait_for_joined(tmp_a.path(), "ts-a", 60);
     assert_eq!(
         detail_field(&rejoined, "State").as_deref(),
@@ -997,14 +986,16 @@ fn lan_grant_add_over_headscale_then_ping() {
         .output()
         .expect("the path list must run");
     let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
-    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
-    // the overlay is the only path. On macOS the Local candidate can
-    // win, so the case asserts the overlay row alone.
+    // Both Services reach no discovery daemon, so the list holds no
+    // local row. The overlay row is the active row on every platform.
+    assert!(
+        !holds_local_row(&paths_out),
+        "the local network must reach no Point of this case: {paths_out}"
+    );
     let overlay_row = paths_out
         .lines()
         .find(|line| line.contains(&profile_a))
         .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
-    #[cfg(target_os = "linux")]
     assert!(
         overlay_row.starts_with('*'),
         "the overlay row must be the active path: [{overlay_row}]"

@@ -507,8 +507,8 @@ fn lan_grant_add_over_easytier_then_ping() {
     let tmp_a = tempfile::TempDir::new().expect("the data directory must exist");
     let tmp_b = tempfile::TempDir::new().expect("the data directory must exist");
 
-    let svc_a = debug_overlay_service(tmp_a.path());
-    let _svc_b = debug_overlay_service(tmp_b.path());
+    let svc_a = isolated_debug_service(tmp_a.path());
+    let _svc_b = isolated_debug_service(tmp_b.path());
 
     add_grant_profile(tmp_a.path(), "et-a", SEED_ADDR, None);
     assert!(
@@ -602,7 +602,7 @@ fn lan_grant_add_over_easytier_then_ping() {
     // closes. The route file then moves aside. No source names the
     // Point behind the candidate, so the offer runs the ceremony.
     drop(svc_a);
-    let _svc_a = debug_overlay_service(tmp_a.path());
+    let _svc_a = isolated_debug_service(tmp_a.path());
     assert!(
         wait_for_listener(30),
         "the seed profile must open its listener again after the restart"
@@ -701,14 +701,16 @@ fn lan_grant_add_over_easytier_then_ping() {
         .output()
         .expect("the path list must run");
     let paths_out = String::from_utf8_lossy(&listed.stdout).into_owned();
-    // The invalid D-Bus address silences Avahi, not Bonjour. On Linux
-    // the overlay is the only path. On macOS the Local candidate can
-    // win, so the case asserts the overlay row alone.
+    // Both Services reach no discovery daemon, so the list holds no
+    // local row. The overlay row is the active row on every platform.
+    assert!(
+        !holds_local_row(&paths_out),
+        "the local network must reach no Point of this case: {paths_out}"
+    );
     let overlay_row = paths_out
         .lines()
         .find(|line| line.contains(&profile_a))
         .unwrap_or_else(|| panic!("the path list must hold the overlay row: {paths_out}"));
-    #[cfg(target_os = "linux")]
     assert!(
         overlay_row.starts_with('*'),
         "the overlay row must be the active path: [{overlay_row}]"
