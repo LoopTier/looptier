@@ -19,8 +19,11 @@
 //!
 //! A revoke and a removal of a peer close every relayed flow of that
 //! peer at once (see [`TerminalService::close_flows_of`]). The holder then
-//! lets each client of the peer go, and every terminal session stays.
-use std::collections::{HashMap, VecDeque};
+//! lets each client of the peer go, and every terminal session stays. A
+//! streamed exec first asks the holder for the end of its child. It
+//! carries the last messages of the child to the Controller, and then it
+//! closes.
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -94,12 +97,27 @@ pub struct TerminalService {
 /// Each terminal stream holds one entry from its hand-over until its
 /// end. The drop of the [`FlowEntry`] removes it, so the stream cap of a
 /// Session bounds the entries of one peer.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct FlowTable {
     /// The key of the next entry. No two entries share a key.
     next: u64,
     /// The close signal of each open flow, by peer and key.
     open: HashMap<DeviceId, HashMap<u64, watch::Sender<bool>>>,
+    /// The flows that a close reached and that did not end yet, by peer.
+    closing: HashMap<DeviceId, HashSet<u64>>,
+    /// A count that rises at the end of each flow, for a wait.
+    ended: watch::Sender<u64>,
+}
+
+impl Default for FlowTable {
+    fn default() -> Self {
+        Self {
+            next: 0,
+            open: HashMap::new(),
+            closing: HashMap::new(),
+            ended: watch::channel(0).0,
+        }
+    }
 }
 
 /// The entry of one open flow in the flow table.
@@ -134,6 +152,15 @@ impl Drop for FlowEntry {
                 table.open.remove(&self.peer);
             }
         }
+        if let Some(flows) = table.closing.get_mut(&self.peer) {
+            flows.remove(&self.key);
+            if flows.is_empty() {
+                table.closing.remove(&self.peer);
+            }
+        }
+        table
+            .ended
+            .send_modify(|count| *count = count.wrapping_add(1));
     }
 }
 
@@ -177,21 +204,24 @@ impl TerminalService {
     /// every flow that the removed grant admitted.
     ///
     /// Each flow closes its stream and its holder connection. The holder
-    /// then lets that client go and frees the size rule. A streamed exec
-    /// in a terminal session ends with its connection. Every terminal
+    /// then lets that client go and frees the size rule. Every terminal
     /// session stays, and so does every asynchronous child: its flow
-    /// ended at its start. The Controller reads the close of the stream,
-    /// and no later message of the peer reaches the holder.
+    /// ended at its start. No later message of the peer reaches the
+    /// holder.
+    ///
+    /// A streamed exec whose child runs asks the holder for the end of
+    /// the child first: the group rule, SIGTERM and then SIGKILL. It
+    /// carries the output and the end of the child to the Controller, and
+    /// then it closes. The end bound of a process bounds that work.
+    /// [`TerminalService::wait_flows_closed`] waits for those flows.
     ///
     /// A stream of the earlier exec form leaves the table when its first
     /// message arrives. The process registry ends such a command.
     ///
     /// The answer is the number of flows that the call closed.
     pub fn close_flows_of(&self, peer: &DeviceId) -> usize {
-        let closed = self
-            .flows
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
+        let keys: HashSet<u64> = table
             .open
             .remove(peer)
             .map(|flows| {
@@ -200,9 +230,14 @@ impl TerminalService {
                 for signal in flows.values() {
                     signal.send_replace(true);
                 }
-                flows.len()
+                flows.into_keys().collect()
             })
-            .unwrap_or(0);
+            .unwrap_or_default();
+        let closed = keys.len();
+        if closed > 0 {
+            table.closing.entry(peer.clone()).or_default().extend(keys);
+        }
+        drop(table);
         if closed > 0 {
             tracing::debug!(
                 peer = %peer.short(),
@@ -211,6 +246,38 @@ impl TerminalService {
             );
         }
         closed
+    }
+
+    /// Wait until every flow of a peer that a close reached has ended.
+    ///
+    /// A revoke calls this after [`TerminalService::close_flows_of`]. A
+    /// streamed exec then carries the end of its child before its
+    /// Session closes. The answer is true when no such flow stands, and
+    /// false at the deadline.
+    pub async fn wait_flows_closed(&self, peer: &DeviceId, deadline: tokio::time::Instant) -> bool {
+        let mut ended = self
+            .flows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .ended
+            .subscribe();
+        loop {
+            let open = self
+                .flows
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closing
+                .contains_key(peer);
+            if !open {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, ended.changed()).await {
+                Ok(Ok(())) => {}
+                // The table stands while this Service runs, so only the
+                // deadline ends the wait.
+                _ => return false,
+            }
+        }
     }
 
     /// Enter one flow of a peer in the flow table.
@@ -328,14 +395,14 @@ impl TerminalService {
                         })
                         .fold(0u32, u32::saturating_add);
                     let controller = controller_of(&peer, &name);
-                    // A close drops the relay. Its reader and its writer
-                    // then end, and the holder connection closes. The
-                    // holder lets the client go, and the session stays.
-                    tokio::select! {
-                        biased;
-                        () = flow.closed() => sender.close().await,
-                        () = service.relay(sender.clone(), receiver, request, controller, credit) => {}
-                    }
+                    // The relay reads the close of the flow itself. A
+                    // streamed exec then carries the end of its child
+                    // first. At its end the reader and the writer end, and
+                    // the holder connection closes. The holder lets the
+                    // client go, and the session stays.
+                    service
+                        .relay(sender.clone(), receiver, request, controller, credit, &flow)
+                        .await;
                 }
                 Ok(_) => sender.report_violation().await,
                 Err(_) if is_exec_start(&first) => {
@@ -378,6 +445,12 @@ impl TerminalService {
     /// nothing more of this client. The credit of the stream carries that
     /// back pressure to the Controller, and the attach stays.
     ///
+    /// A close of the flow by a revoke ends the relay at once. A streamed
+    /// exec whose child runs asks the holder for the end of the child
+    /// first. It relays the output and the end of the child, and then it
+    /// closes. The end bound of a process bounds that wait. The relay
+    /// takes no message of the Controller in that time.
+    ///
     /// A holder that ends before the flow ends gives `holder_lost`. The
     /// relay sees that end in two ways. The reader reads the end of the
     /// holder connection, or a write to the holder fails. A write that
@@ -390,9 +463,20 @@ impl TerminalService {
         mut request: SessionMsg,
         controller: ControllerInfo,
         early_credit: u32,
+        entry: &FlowEntry,
     ) {
         request.set_controller(controller);
-        let connection = match self.connect_holder(&request).await {
+        let closing = entry.closed();
+        tokio::pin!(closing);
+        let connected = tokio::select! {
+            biased;
+            () = &mut closing => {
+                sender.close().await;
+                return;
+            }
+            connected = self.connect_holder(&request) => connected,
+        };
+        let connection = match connected {
             Ok(connection) => connection,
             Err(error) => {
                 answer_without_holder(&sender, &request, &error).await;
@@ -443,8 +527,30 @@ impl TerminalService {
         )));
         // The exec child of this flow, from its start on.
         let mut exec_child: Option<String> = None;
+        // The end of the wait for the last messages of a child, after a
+        // close of the flow.
+        let mut drain_until: Option<tokio::time::Instant> = None;
         loop {
+            let far = tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
             tokio::select! {
+                () = &mut closing, if drain_until.is_none() => {
+                    let child_runs = flow.operation == Operation::Exec
+                        && flow.streaming
+                        && !flow.finished;
+                    let asked = child_runs
+                        && session_msg::encode(&SessionMsg::ExecStop {})
+                            .is_ok_and(|body| to_holder.try_send(body).is_ok());
+                    if !asked {
+                        sender.close().await;
+                        break;
+                    }
+                    // The group rule ends the child within this bound.
+                    drain_until = Some(far);
+                }
+                () = tokio::time::sleep_until(drain_until.unwrap_or(far)), if drain_until.is_some() => {
+                    sender.close().await;
+                    break;
+                }
                 item = holder_rx.recv() => {
                     let Some((message, body)) = item else {
                         // The holder closed its connection, or it sent a
@@ -492,6 +598,9 @@ impl TerminalService {
                     break;
                 }
                 event = receiver.recv() => match event {
+                    // After a close, no message of the Controller reaches
+                    // the holder.
+                    Some(StreamEvent::Data(_)) if drain_until.is_some() => {}
                     Some(StreamEvent::Data(body)) => {
                         let admitted = matches!(
                             session_msg::decode(&body),

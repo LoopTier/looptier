@@ -38,8 +38,9 @@ use crate::session_msg::{
     MAX_DATA_BYTES, SessionMsg,
 };
 use crate::spawn::{
-    DescriptorSweep, END_BOUND, END_LAST_STEP, EndState, ExecEnd, GROUP_SCAN_AGE, GroupGuard,
-    SpawnError, group_member_lives, reset_signals, signal_group, wait_leader_end,
+    DEFAULT_PATH, DescriptorSweep, END_BOUND, END_LAST_STEP, EndState, ExecEnd, GROUP_SCAN_AGE,
+    GroupGuard, LoginShell, SpawnError, group_member_lives, reset_signals, signal_group,
+    wait_leader_end,
 };
 use crate::wire::{FD_STDERR, FD_STDOUT};
 
@@ -107,24 +108,63 @@ pub(crate) struct Job {
     pgid: i32,
 }
 
+/// The environment of one child.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum JobEnv<'a> {
+    /// The child of a terminal session: `<shell> -c`, with the
+    /// environment that the shell of a pane started with.
+    Pane,
+    /// The child of an ephemeral session: `<shell> -l -c`, with the
+    /// environment that the login shell of the user builds.
+    Login(&'a LoginShell),
+}
+
 impl Job {
-    /// Start `<shell> -c <command>` in a directory.
+    /// Start a shell with one command text in a directory.
     ///
-    /// The child keeps the environment of the holder, plus `TERM` and
-    /// `COLORTERM` as a pane shell gets them. The environment is thus the
-    /// one that the shell of a pane started with. Its standard input is
-    /// the null device, and its two outputs are pipes. It leads a new
-    /// process group. The standard library builds every argument before
-    /// the fork.
-    pub(crate) fn start(shell: &Path, cwd: &Path, command: &str) -> Result<Self, JobError> {
+    /// The child of a terminal session runs `<shell> -c <command>`. It
+    /// keeps the environment of the holder, plus `TERM` and `COLORTERM` as
+    /// a pane shell gets them. The environment is thus the one that the
+    /// shell of a pane started with.
+    ///
+    /// The child of an ephemeral session runs `<shell> -l -c <command>`,
+    /// as an earlier exec did. Its environment starts empty, with `HOME`,
+    /// `SHELL`, `USER`, `LOGNAME`, and a default `PATH`. The login shell
+    /// builds the rest.
+    ///
+    /// The standard input is the null device, and the two outputs are
+    /// pipes. The child leads a new process group. The standard library
+    /// builds every argument before the fork.
+    pub(crate) fn start(
+        shell: &Path,
+        cwd: &Path,
+        command: &str,
+        env: JobEnv<'_>,
+    ) -> Result<Self, JobError> {
         let sweep = DescriptorSweep::plan().map_err(JobError::Sweep)?;
         let mut child = Command::new(shell);
+        match env {
+            JobEnv::Pane => {
+                child
+                    .arg("-c")
+                    .env("TERM", PANE_TERM)
+                    .env("COLORTERM", PANE_COLORTERM);
+            }
+            JobEnv::Login(user) => {
+                child
+                    .arg("-l")
+                    .arg("-c")
+                    .env_clear()
+                    .env("HOME", &user.home)
+                    .env("SHELL", &user.shell)
+                    .env("USER", &user.name)
+                    .env("LOGNAME", &user.name)
+                    .env("PATH", DEFAULT_PATH);
+            }
+        }
         child
-            .arg("-c")
             .arg(command)
             .current_dir(cwd)
-            .env("TERM", PANE_TERM)
-            .env("COLORTERM", PANE_COLORTERM)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -746,7 +786,8 @@ mod tests {
     /// Run one child to its end and collect its output.
     async fn run_to_end(command: &str, stop: &StopSignal) -> (Vec<u8>, Vec<u8>, ChildEnd) {
         let dir = std::env::temp_dir();
-        let job = Job::start(Path::new("/bin/sh"), &dir, command).expect("the child must start");
+        let job = Job::start(Path::new("/bin/sh"), &dir, command, JobEnv::Pane)
+            .expect("the child must start");
         let (sender, mut queue) = mpsc::channel(STREAM_DEPTH);
         let collect = tokio::spawn(async move {
             let mut out = Vec::new();
@@ -866,6 +907,7 @@ mod tests {
             Path::new("/bin/sh"),
             &dir,
             "head -c 8388608 /dev/zero; exit 5",
+            JobEnv::Pane,
         )
         .expect("the child must start");
         let cell = ResultCell::new();
@@ -875,7 +917,8 @@ mod tests {
         assert_eq!(cell.kept_bytes(), 8 * 1024 * 1024, "every byte stays");
         assert_eq!(*cell.subscribe().borrow(), ResultState::Ended(end));
 
-        let job = Job::start(Path::new("/bin/sh"), &dir, "yes").expect("the child must start");
+        let job = Job::start(Path::new("/bin/sh"), &dir, "yes", JobEnv::Pane)
+            .expect("the child must start");
         let cell = ResultCell::new();
         let stop = StopSignal::new();
         let task = tokio::spawn({

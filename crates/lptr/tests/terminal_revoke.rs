@@ -204,9 +204,9 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 /// A revoke closes the attachments of the Controller only.
 ///
 /// Controller 0 creates the session `keep` and stays attached. Its shell
-/// prints `mark-42`. Controller 0 also runs one command of the earlier
-/// exec form that keeps SIGTERM. The revoke therefore waits about five
-/// seconds for the end of that command. The owner then revokes Controller 0. The
+/// prints `mark-42`. Controller 0 also runs one command without a session
+/// that keeps SIGTERM. The revoke therefore waits about five seconds: the
+/// flow of that command carries its end first. The owner then revokes Controller 0. The
 /// Target keeps the record, because it controls Controller 0 as well.
 ///
 /// The attachment ends within one second, well before the revoke ends.
@@ -282,7 +282,8 @@ async fn revoke_keeps_sessions() {
     );
     let trapped = fixture.start_exec(0, &["--", &command]);
     let trapped_pid = wait_for_pid(&pid_file).await;
-    fixture.wait_entries(1).await;
+    // The session, the two children in it, and the command.
+    fixture.wait_entries(4).await;
 
     let asked = Instant::now();
     let revoke = start_target_command(&fixture, &["grant", "revoke", &prefix_of(&fixture, 0)]);
@@ -309,8 +310,9 @@ async fn revoke_keeps_sessions() {
         "the revoke waits for the command that keeps SIGTERM: {revoke_took:?}"
     );
     drop(trapped);
-    fixture.wait_entries(0).await;
-    assert!(!alive(trapped_pid), "the command of the earlier form ends");
+    // The session and its asynchronous child stay.
+    fixture.wait_entries(2).await;
+    assert!(!alive(trapped_pid), "the command without a session ends");
 
     assert_session_stays(&fixture).await;
     let record = fixture

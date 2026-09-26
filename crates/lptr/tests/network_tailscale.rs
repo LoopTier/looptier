@@ -1053,6 +1053,9 @@ fn isolated_debug_service(data_dir: &std::path::Path) -> ServiceProcess {
 ///
 /// The field order ends both Services before the headscale server.
 struct LinkedTailnet {
+    /// The guard of the session holder of the Target. The holder runs the
+    /// command and outlives the Service, so the guard ends it first.
+    _holder: common::holders::HolderGuard,
     /// The Service of the Point that runs the command.
     target_service: ServiceProcess,
     /// The Service of the Point that runs the command line.
@@ -1159,6 +1162,9 @@ impl LinkedTailnet {
             .short();
 
         Self {
+            _holder: common::holders::HolderGuard {
+                data_dir: target_dir.path().to_path_buf(),
+            },
             target_service,
             _controller_service: controller_service,
             _fixture: fixture,

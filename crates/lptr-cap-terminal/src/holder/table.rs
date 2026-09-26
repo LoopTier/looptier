@@ -381,12 +381,19 @@ impl SessionTable {
     /// Add one watcher of the registry mirror.
     ///
     /// The queue gets the list of every session first, in the order of
-    /// creation, split as a list answer. Every later change of the table
-    /// follows it. The list and the registration happen under one lock,
-    /// so no change falls between them. The answer is the watcher ID.
+    /// creation, split as a list answer. The list holds no ephemeral
+    /// session, so one `child_added` event per running ephemeral child
+    /// follows it. Every later change of the table follows them. The list
+    /// and the registration happen under one lock, so no change falls
+    /// between them. The answer is the watcher ID.
     pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
         for part in split_sessions(HolderState::Running, self.summaries())? {
             queue.push_msg(&part);
+        }
+        for child in self.ephemeral.values() {
+            queue.push_msg(&SessionMsg::ChildAdded {
+                child: child.summary.clone(),
+            });
         }
         self.last_watcher = self.last_watcher.wrapping_add(1);
         self.watchers.push(Watcher {

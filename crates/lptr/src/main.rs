@@ -65,12 +65,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run one command on a Point.
+    /// Run commands and terminal sessions on a Point.
     ///
-    /// The group is internal: it serves the acceptance of this
-    /// iteration and the test suites. The help output hides it, and no
-    /// graphical app shows it.
-    #[command(hide = true)]
+    /// Example: `lptr terminal exec <point> -- uname -a`.
     Terminal {
         #[command(subcommand)]
         action: TerminalAction,

@@ -14,7 +14,7 @@
 
 use lptr_identity::DeviceId;
 use lptr_ipc::{ProcessEnd, ProcessInfo};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -438,6 +438,28 @@ pub struct ProcessRegistry {
     left: Notify,
     /// The wake-up of a caller that waits for a change of the mirror.
     mirror_changed: Notify,
+    /// The IDs of the mirror that a stop ends now.
+    stopping: Mutex<HashSet<String>>,
+}
+
+/// The mark of one mirror row under a stop.
+///
+/// The drop removes the mark on every path, also at the drop of the stop.
+struct StopMark<'a> {
+    /// The registry that holds the mark.
+    registry: &'a ProcessRegistry,
+    /// The ID of the row.
+    id: String,
+}
+
+impl Drop for StopMark<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .stopping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.id);
+    }
 }
 
 impl ProcessRegistry {
@@ -659,6 +681,15 @@ impl ProcessRegistry {
             return self.stop_owned(entry).await;
         }
         if let Some(entry) = self.mirror_get(id) {
+            // The row shows the ending state while the stop runs.
+            self.stopping
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.to_string());
+            let _mark = StopMark {
+                registry: self,
+                id: id.to_string(),
+            };
             // Only an exec child names its session.
             return match entry.session {
                 Some(_) => holder.stop_child(id).await,
@@ -817,6 +848,14 @@ impl ProcessRegistry {
     /// Return one entry of the mirror of the holder.
     pub fn mirror_get(&self, id: &str) -> Option<HolderEntry> {
         self.mirror().get(id).map(|ranked| ranked.entry.clone())
+    }
+
+    /// Report whether a stop ends the mirror row of one ID now.
+    pub fn is_stopping(&self, id: &str) -> bool {
+        self.stopping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(id)
     }
 
     /// Wait until the mirror holds an ID, or no longer holds it.

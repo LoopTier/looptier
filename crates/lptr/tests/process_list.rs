@@ -235,16 +235,19 @@ async fn lan_two_controllers_two_rows() {
     }
 
     // The order of the rows follows the two registrations.
-    let entries = fixture.target.daemon().processes().list(None);
+    let entries = fixture.target.daemon().processes().rows(None);
     assert_eq!(entries.len(), 2, "the registry holds one entry per command");
     assert_eq!(
         vec![table[0][0].clone(), table[1][0].clone()],
-        vec![entries[0].id.clone(), entries[1].id.clone()],
+        vec![entries[0].id().to_string(), entries[1].id().to_string()],
         "the rows come in start order"
     );
     assert_eq!(
         table[0][3],
-        lptr_daemon::format_unix_time(entries[0].started_at),
+        lptr_daemon::format_unix_time(match &entries[0] {
+            lptr_daemon::ProcessRow::Service(entry) => entry.started_at,
+            lptr_daemon::ProcessRow::Holder(entry) => entry.started_at,
+        }),
         "the start time of the row is the start time of the entry"
     );
 
@@ -358,13 +361,18 @@ async fn lan_show_full_fields() {
     assert_eq!(output.code, 0, "the show must end with zero");
     let text = output.stdout_text();
 
-    let entry = fixture
+    let pid = match fixture
         .target
         .daemon()
         .processes()
-        .get(&id)
-        .expect("the entry must stand");
-    let pid = entry.pid.expect("the entry carries the process number");
+        .row(&id)
+        .expect("the entry must stand")
+    {
+        lptr_daemon::ProcessRow::Service(entry) => {
+            entry.pid.expect("the entry carries the process number")
+        }
+        lptr_daemon::ProcessRow::Holder(entry) => entry.pid,
+    };
 
     for line in [
         format!("{}:  {}", cat.label_process_id(), id),
@@ -426,11 +434,7 @@ async fn lan_show_unknown_id_exits_one() {
         "no field reaches the output: {}",
         output.stdout_text()
     );
-    assert_eq!(
-        fixture.target.daemon().processes().len(),
-        1,
-        "the running entry stays"
-    );
+    assert_eq!(fixture.entry_count(), 1, "the running entry stays");
 
     // The case ends its command and waits for the table. No
     // process of this case survives it.
@@ -659,7 +663,10 @@ async fn lan_show_json_shape() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
+    // The command runs as an exec child of the holder, so its row also
+    // carries the session field.
     let mut sorted = ENTRY_KEYS.to_vec();
+    sorted.push("session");
     sorted.sort_unstable();
     assert_eq!(keys, sorted, "the object holds the keys of the interface");
 
@@ -1101,9 +1108,11 @@ async fn lan_control_text_never_reaches_the_terminal() {
             "no {character:?} reaches the terminal: {text}"
         );
     }
+    // The command runs as an exec child of the holder, so its row also
+    // carries the session field.
     assert_eq!(
         text.lines().count(),
-        9,
+        10,
         "the break of the command starts no line: {text}"
     );
 
@@ -1175,9 +1184,11 @@ async fn lan_unsafe_name_and_directory_never_reach_the_terminal() {
             "no {character:?} reaches the terminal: {text}"
         );
     }
+    // The command runs as an exec child of the holder, so its row also
+    // carries the session field.
     assert_eq!(
         text.lines().count(),
-        9,
+        10,
         "every field of the show keeps one line: {text}"
     );
 

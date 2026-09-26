@@ -1967,10 +1967,17 @@ impl Daemon {
     /// A process of the Service takes the name of its Controller from
     /// the trust store, as [`Daemon::process_info`] does. A process of
     /// the holder keeps the name that the holder recorded at its start.
+    /// Its state is `ending` while a stop ends it, else `running`.
     pub fn row_info(&self, row: &ProcessRow) -> ProcessInfo {
         match row {
             ProcessRow::Service(entry) => self.process_info(entry),
-            ProcessRow::Holder(entry) => entry.to_info(),
+            ProcessRow::Holder(entry) => {
+                let mut info = entry.to_info();
+                if self.processes.is_stopping(&entry.id) {
+                    info.state = process::ProcessState::Ending.as_str().to_string();
+                }
+                info
+            }
         }
     }
 

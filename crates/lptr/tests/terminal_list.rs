@@ -513,9 +513,9 @@ async fn assert_status_counts(fixture: &Fixture, cat: &Catalog, expected: usize)
 /// `status` counts every row of `process list`, also a terminal session.
 ///
 /// A Controller starts one terminal session and one command on the
-/// Target. The list of the Target then holds two rows: the session of the
-/// holder and the command of the Service. The text and the JSON status
-/// both count 2. After the stop of the session both count 1. After the end
+/// Target. The list of the Target then holds two rows: the session and
+/// the command, both of the holder. The text and the JSON status both
+/// count 2. After the stop of the session both count 1. After the end
 /// of the command both count 0.
 ///
 /// Falsification: let `Daemon::status_result` count the entries of the
@@ -536,7 +536,7 @@ async fn status_counts_every_listed_row() {
     .await;
     assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
     let command = fixture.start_exec(0, &["--", "sleep 600"]);
-    fixture.wait_entries(1).await;
+    fixture.wait_entries(2).await;
     assert_status_counts(&fixture, &cat, 2).await;
 
     let stopped = terminal(&fixture, 0, &["stop", "counted"]).await;

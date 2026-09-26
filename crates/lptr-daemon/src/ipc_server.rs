@@ -496,18 +496,16 @@ async fn session_end_msg(session: &crate::session_lifecycle::SessionRequest) -> 
 
 /// Handle the `terminal_exec` command with its streaming reply.
 ///
-/// The flow resolves the Point, opens one terminal stream of its
-/// Session, and sends the command. It then carries every message of the
-/// Target to the client. The client reads one started update, one
-/// update per block of output, and one final.
+/// The command runs as a child of the session holder of the Target. With
+/// a session it runs in that terminal session. Without one the holder runs
+/// it in an ephemeral terminal session that ends with it. The flow resolves
+/// the Point, opens one terminal stream of its Session, and relays the
+/// answer (see [`handle_child_flow`]). The client reads one started
+/// update, one update per block of output, and one final.
 ///
 /// The client can send one stop input. The flow then asks the Target to
 /// end the command and closes the stream. The loss of the client does
 /// the same.
-///
-/// The Service gives the credit of one message back after that message
-/// reaches the client. A client that reads slowly therefore holds the
-/// output of the Target, and no buffer of this Service grows.
 async fn handle_terminal_exec_flow(
     daemon: &Arc<Daemon>,
     params: &[u8],
@@ -521,53 +519,21 @@ async fn handle_terminal_exec_flow(
             return timed_write_msg(writer, &reply).await;
         }
     };
-    if let Some(session) = ep.session {
-        // A command in a terminal session runs as a child of the holder
-        // of the Target.
-        let request = lptr_cap_terminal::session_msg::SessionMsg::ExecStart {
-            session: Some(session),
-            run_async: ep.run_async,
-            words: ep.words,
-            cwd: ep.cwd,
-            controller: None,
-        };
-        return handle_child_flow(daemon, &ep.point, &request, reader, writer).await;
-    }
-    if ep.run_async {
+    if ep.run_async && ep.session.is_none() {
         // Only a terminal session keeps the result of an asynchronous
         // child. The command line checks it too, so this check covers
         // another client.
         let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
         return timed_write_msg(writer, &reply).await;
     }
-    // The command of the client must carry one word. The command line
-    // checks it too, so this check covers another client.
-    let start = match lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
+    let request = lptr_cap_terminal::session_msg::SessionMsg::ExecStart {
+        session: ep.session,
+        run_async: ep.run_async,
         words: ep.words,
         cwd: ep.cwd,
-    }) {
-        Ok(body) => body,
-        Err(_) => {
-            let reply = ServerMsg::err(IpcError::simple("invalid_params", "error-invalid-params"));
-            return timed_write_msg(writer, &reply).await;
-        }
+        controller: None,
     };
-
-    let (mut handle, peer) = match open_terminal_stream(daemon, &ep.point).await {
-        Ok(opened) => opened,
-        Err(reply) => return timed_write_msg(writer, &reply).await,
-    };
-    if handle.send(start).await.is_err() {
-        return timed_write_msg(writer, &exec_session_lost()).await;
-    }
-
-    // The client sends its stop on its own task. No message of it waits
-    // for a turn of the loop below.
-    let (actions_tx, mut actions_rx) = tokio::sync::mpsc::channel(4);
-    let client = tokio::spawn(read_exec_client(reader, actions_tx));
-    let result = relay_exec(&mut handle, &mut actions_rx, writer, &peer).await;
-    client.abort();
-    result
+    handle_child_flow(daemon, &ep.point, &request, reader, writer).await
 }
 
 /// Handle the `terminal_result` command with its streaming reply.
@@ -1427,99 +1393,6 @@ async fn wait_for_session(
         tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
     }
     None
-}
-
-/// Carry the messages of one exec between the Target and the client.
-///
-/// The call returns after the final message reaches the client, or
-/// after the client leaves.
-async fn relay_exec(
-    handle: &mut StreamHandle,
-    actions: &mut tokio::sync::mpsc::Receiver<ExecClient>,
-    writer: &mut (impl tokio::io::AsyncWriteExt + Unpin),
-    peer: &lptr_identity::DeviceId,
-) -> Result<(), CodecError> {
-    loop {
-        let event = tokio::select! {
-            event = handle.recv() => event,
-            _ = actions.recv() => {
-                // The client asked for the end, or it is gone. The
-                // Target ends the process group of the command, and
-                // the client reads no answer after its stop.
-                if let Ok(body) =
-                    lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Stop {})
-                {
-                    let _ = handle.send(body).await;
-                }
-                handle.close().await;
-                return Ok(());
-            }
-        };
-        let body = match event {
-            Some(StreamEvent::Data(body)) => body,
-            // The credit of the Target carries no work of this flow.
-            Some(StreamEvent::Credit(_)) => continue,
-            // The stream closed before the exit status.
-            Some(StreamEvent::Closed) | None => {
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        };
-        let taken = u32::try_from(body.len()).unwrap_or(u32::MAX);
-        let message = match lptr_cap_terminal::wire::decode(&body) {
-            Ok(message) => message,
-            Err(_) => {
-                handle.report_violation().await;
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        };
-        match message {
-            lptr_cap_terminal::ExecMsg::Started { id } => {
-                let update = TerminalExecUpdate::Started {
-                    id,
-                    peer_short_id: peer.short(),
-                };
-                let body = encode_body(&update)?;
-                // The write carries no deadline. A client that reads
-                // slowly holds this update, and the credit below waits
-                // with it.
-                write_msg(writer, &ServerMsg::Update { body }).await?;
-                let _ = handle.grant_credit(taken).await;
-            }
-            lptr_cap_terminal::ExecMsg::Output { fd, data } => {
-                let update = TerminalExecUpdate::Output { fd, data };
-                let body = encode_body(&update)?;
-                write_msg(writer, &ServerMsg::Update { body }).await?;
-                // The bytes left this Service. The Target may send that
-                // much again.
-                let _ = handle.grant_credit(taken).await;
-            }
-            lptr_cap_terminal::ExecMsg::Error { code } => {
-                let reply = ServerMsg::err(exec_error(&code));
-                handle.close().await;
-                return timed_write_msg(writer, &reply).await;
-            }
-            lptr_cap_terminal::ExecMsg::Exit { code, signal } => {
-                let result = TerminalExecResult {
-                    code,
-                    signal,
-                    signal_name: signal
-                        .and_then(lptr_cap_terminal::spawn::signal_name)
-                        .map(str::to_string),
-                };
-                let reply = match encode_body(&result) {
-                    Ok(body) => ServerMsg::ok_result(body),
-                    Err(error) => return Err(error),
-                };
-                handle.close().await;
-                return timed_write_msg(writer, &reply).await;
-            }
-            // Every other message breaks the protocol of the stream.
-            _ => {
-                handle.report_violation().await;
-                return timed_write_msg(writer, &exec_session_lost()).await;
-            }
-        }
-    }
 }
 
 /// Map the refusal code of the Target to the error of the client.

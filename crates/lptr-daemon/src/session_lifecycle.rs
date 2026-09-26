@@ -1242,10 +1242,12 @@ impl Daemon {
     /// each waiting candidate, and each link-only flow.
     ///
     /// The terminal flows of the peer close first, still under both
-    /// locks. These are every attachment and every streamed exec in a
-    /// terminal session. The terminal sessions stay. The process hook then ends
-    /// the processes of the peer. The call cancels every connection
-    /// after that ask. It waits for the ends of those processes first.
+    /// locks. These are every attachment and every streamed exec. The
+    /// terminal sessions stay. A streamed exec asks the holder for the
+    /// end of its child and carries that end to the Controller. The
+    /// process hook then ends the processes of the peer. The call cancels
+    /// every connection after that ask. It waits for the ends of those
+    /// processes and flows first.
     /// The last message of every command therefore reaches the
     /// Controller before the Session closes.
     ///
@@ -1324,6 +1326,14 @@ impl Daemon {
             tracing::warn!(
                 peer = %peer.short(),
                 "a process of the peer stayed past the end bound of the revoke"
+            );
+        }
+        // A streamed exec of the peer carries the end of its child to the
+        // Controller before the Session closes.
+        if !self.terminal.wait_flows_closed(&peer, deadline).await {
+            tracing::warn!(
+                peer = %peer.short(),
+                "a terminal flow of the peer stayed past the end bound of the revoke"
             );
         }
         cancel_connections(&connections);

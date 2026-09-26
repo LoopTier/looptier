@@ -165,15 +165,24 @@ fn trapped_command(pid_file: &Path) -> String {
 
 /// The identifier and the process group of every entry of the table.
 ///
-/// An entry stands before the spawn, and it carries its process group
-/// after it. The call waits until every entry carries one.
+/// A command runs as a child of the session holder. Its shell leads its
+/// own process group, so the process ID of the row names the group. An
+/// entry of the Service carries its group after its spawn. The call waits
+/// until every entry carries one.
 async fn entry_groups(fixture: &Fixture) -> Vec<(String, i32)> {
     let deadline = Instant::now() + WAIT_BOUND;
     loop {
-        let entries = fixture.target.daemon().processes().list(None);
+        let entries = fixture.target.daemon().processes().rows(None);
         let groups: Vec<(String, i32)> = entries
             .iter()
-            .filter_map(|entry| entry.pgid.map(|pgid| (entry.id.clone(), pgid)))
+            .filter_map(|row| match row {
+                lptr_daemon::ProcessRow::Service(entry) => {
+                    entry.pgid.map(|pgid| (entry.id.clone(), pgid))
+                }
+                lptr_daemon::ProcessRow::Holder(entry) => i32::try_from(entry.pid)
+                    .ok()
+                    .map(|pgid| (entry.id.clone(), pgid)),
+            })
             .collect();
         if !entries.is_empty() && groups.len() == entries.len() {
             return groups;
@@ -244,7 +253,7 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
         "a command that ends on the first signal answers inside one second: {took:?}"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -314,7 +323,7 @@ async fn lan_stop_trapped_controller_exits_137() {
         "the shell of the command must be gone"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -373,14 +382,10 @@ async fn lan_stop_unknown_id_exits_one() {
         stopped.stdout_text()
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_some(),
+        fixture.target.daemon().processes().row(&id).is_some(),
         "the running entry stays in the table"
     );
-    assert_eq!(
-        fixture.target.daemon().processes().len(),
-        1,
-        "the table holds the one entry"
-    );
+    assert_eq!(fixture.entry_count(), 1, "the table holds the one entry");
     assert!(group_lives(group), "the refusal sends no signal");
 
     // The case ends its command and waits for the table. No process
@@ -435,7 +440,7 @@ async fn lan_stop_ended_id_exits_one() {
         stopped.stderr
     );
     assert_eq!(
-        fixture.target.daemon().processes().len(),
+        fixture.entry_count(),
         1,
         "the other command keeps its entry"
     );
@@ -494,7 +499,7 @@ async fn lan_stop_from_other_same_user_process_works() {
         "the call of another user must reach no command"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_some(),
+        fixture.target.daemon().processes().row(&id).is_some(),
         "the refused call leaves the entry"
     );
     assert!(group_lives(group), "the refused call sends no signal");
@@ -516,7 +521,7 @@ async fn lan_stop_from_other_same_user_process_works() {
         "the reply carries the number of the first signal"
     );
     assert!(
-        fixture.target.daemon().processes().get(&id).is_none(),
+        fixture.target.daemon().processes().row(&id).is_none(),
         "the entry must leave the table"
     );
     assert!(
@@ -678,6 +683,11 @@ async fn lan_service_stop_leaves_no_child() {
 
     let files = tempfile::TempDir::new().expect("the directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the target directory must exist");
+    // The session holder of the Target runs the commands and outlives the
+    // Service. The guard ends it with the case.
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
     let mut controller = Service::start();
 
     // The Target writes its own identity on its first start.

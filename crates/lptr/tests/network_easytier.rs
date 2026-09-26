@@ -745,6 +745,11 @@ const TWO_STREAM_COMMAND: &str = "echo one; echo first 1>&2; echo two; echo seco
 fn lan_exec_over_easytier() {
     let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
+    // The session holder of the Target runs the command and outlives the
+    // Service. The guard ends it with the case.
+    let _holder = common::holders::HolderGuard {
+        data_dir: target_dir.path().to_path_buf(),
+    };
 
     let _controller_service = isolated_debug_service(controller_dir.path());
     let _target_service = isolated_debug_service(target_dir.path());

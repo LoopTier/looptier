@@ -263,8 +263,13 @@ impl Drop for Service {
 }
 
 /// One Target and the Controllers that control it.
+///
+/// The guard of the session holder comes first, so it ends the holder
+/// before the data directory of the Target goes.
 #[allow(dead_code)]
 pub struct Fixture {
+    /// The guard of the session holder of the Target.
+    _holder: super::holders::HolderGuard,
     /// The Point that runs the commands and holds the registry.
     pub target: Service,
     /// The Points that ask for the commands.
@@ -298,6 +303,9 @@ impl Fixture {
             points.push(controller);
         }
         Self {
+            _holder: super::holders::HolderGuard {
+                data_dir: target.dir().to_path_buf(),
+            },
             target,
             controllers: points,
         }
@@ -324,7 +332,7 @@ impl Fixture {
     /// Start one command of a Controller on the Target.
     ///
     /// The command keeps running under the guard. The guard ends the
-    /// client, and the Target then ends the process group.
+    /// client, and the holder of the Target then ends the process group.
     pub fn start_exec(&self, controller: usize, arguments: &[&str]) -> Guard {
         let mut command = Self::command(self.controllers[controller].dir(), "C");
         command
@@ -376,14 +384,23 @@ impl Fixture {
         self.wait_entries(0).await;
     }
 
-    /// Wait until the registry of the Target holds a number of entries.
+    /// The number of rows in the registry of the Target.
+    ///
+    /// The rows hold the processes of the Service and the mirror of the
+    /// session holder. A command runs as a child of the holder, so its row
+    /// is a row of the mirror.
+    pub fn entry_count(&self) -> usize {
+        self.target.daemon().processes().rows(None).len()
+    }
+
+    /// Wait until the registry of the Target holds a number of rows.
     pub async fn wait_entries(&self, count: usize) {
         let deadline = Instant::now() + WAIT_BOUND;
-        while self.target.daemon().processes().len() != count {
+        while self.entry_count() != count {
             assert!(
                 Instant::now() < deadline,
                 "the registry must hold {count} entries, it holds {}",
-                self.target.daemon().processes().len()
+                self.entry_count()
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

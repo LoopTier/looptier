@@ -64,7 +64,7 @@ use crate::session_msg::{
 use crate::spawn::{
     END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
 };
-use job::{ChildRequest, EndCell, Job, ResultCell, StartedChild, StopSignal};
+use job::{ChildRequest, EndCell, Job, JobEnv, ResultCell, StartedChild, StopSignal};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
 use socket::{HolderLock, VersionRange};
 use table::{ChildEntry, SessionEntry, SessionTable};
@@ -481,7 +481,8 @@ impl Holder {
             }
         };
         let command = join_words(&request.words);
-        let job = Job::start(&self.user.shell, &cwd, &command).map_err(|error| error.code())?;
+        let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Pane)
+            .map_err(|error| error.code())?;
         let mut table = self.table();
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
         let Some(name) = table
@@ -532,7 +533,8 @@ impl Holder {
     ///
     /// The child is the only process of the session. It runs in the
     /// directory that the Controller named, else in the home of the holder
-    /// user. The session has no name and no pane, and no selector reaches
+    /// user. It runs in the login shell of that user, with the environment
+    /// that the login shell builds (see [`JobEnv::Login`]). The session has no name and no pane, and no selector reaches
     /// it. It leaves the table with the end of its child. An asynchronous
     /// child needs a named session for its result, so it gets
     /// `session_not_found`. The codec refuses that request before it
@@ -547,7 +549,8 @@ impl Holder {
         }
         .map_err(|error| error.code())?;
         let command = join_words(&request.words);
-        let job = Job::start(&self.user.shell, &cwd, &command).map_err(|error| error.code())?;
+        let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Login(&self.user))
+            .map_err(|error| error.code())?;
         let mut table = self.table();
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
         let session = table
