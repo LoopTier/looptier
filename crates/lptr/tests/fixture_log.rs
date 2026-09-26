@@ -97,10 +97,10 @@ fn settings_follow_the_variables() {
 /// A child `sleep 30` stands in for a server with a known listener and a
 /// configuration file. Its start line carries every key of a line:
 ///
-/// - the event, the round, the host, the time, and the name of this test,
-/// - the process ID and the kernel start time on Linux,
-/// - the absolute program and the arguments,
-/// - the listener and the configuration.
+/// - The event, the round, the host, the time, and the name of this test.
+/// - The process ID and the kernel start time on Linux.
+/// - The absolute program and the arguments.
+/// - The listener and the configuration.
 ///
 /// A stop line while the
 /// child runs shows `still_alive: true`. After SIGKILL and the reap, the

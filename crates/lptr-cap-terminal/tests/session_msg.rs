@@ -1519,13 +1519,13 @@ fn scrollback_cut_inside_a_character_and_a_sequence() {
 ///
 /// A hostile peer sends these messages:
 ///
-/// - a `scrollback_more` without its start,
-/// - a part of another request,
-/// - another message between two parts,
-/// - a second `scrollback_lines` inside an answer,
-/// - a part after `more: false`,
-/// - a stream without its last line feed,
-/// - more lines than a scrollback keeps.
+/// - A `scrollback_more` without its start.
+/// - A part of another request.
+/// - Another message between two parts.
+/// - A second `scrollback_lines` inside an answer.
+/// - A part after `more: false`.
+/// - A stream without its last line feed.
+/// - More lines than a scrollback keeps.
 ///
 /// Each fails with its own error, and the join then holds no answer.
 /// Output before an answer is no part.
