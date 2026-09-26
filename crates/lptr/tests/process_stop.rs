@@ -1029,12 +1029,14 @@ async fn session_entry_results() {
         target.wait(Duration::from_secs(20)).is_some(),
         "the Service must stop on SIGINT"
     );
-    let _target_again = common::ServiceProcess::builder(target_dir.path())
+    let target_again = common::ServiceProcess::builder(target_dir.path())
         .without_local_discovery()
         .env(late_var, &late_marker.display().to_string())
         .start();
     let again = process_rows(&run_in(target_dir.path(), &["process", "list", "--json"]).await);
     assert_eq!(again, rows, "the same rows after the restart");
+    // The restarted Service can listen on another port.
+    controller.seed_peer_process(target_dir.path(), "target", target_again.port);
 
     // The stop of a child entry names the true end of the child.
     let queue_child = |command: &'static str| {

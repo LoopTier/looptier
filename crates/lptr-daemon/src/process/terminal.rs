@@ -25,6 +25,7 @@
 //! closes.
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -102,8 +103,9 @@ struct FlowTable {
     /// The key of the next entry. No two entries share a key.
     next: u64,
     /// The close signal of each open flow, by peer and key.
-    open: HashMap<DeviceId, HashMap<u64, watch::Sender<bool>>>,
-    /// The flows that a close reached and that did not end yet, by peer.
+    open: HashMap<DeviceId, HashMap<u64, FlowSignal>>,
+    /// The flows with a running exec child that a close reached and that
+    /// did not end yet, by peer.
     closing: HashMap<DeviceId, HashSet<u64>>,
     /// A count that rises at the end of each flow, for a wait.
     ended: watch::Sender<u64>,
@@ -120,6 +122,15 @@ impl Default for FlowTable {
     }
 }
 
+/// The signals of one open flow in the flow table.
+#[derive(Debug)]
+struct FlowSignal {
+    /// The close signal of the flow.
+    close: watch::Sender<bool>,
+    /// Whether the exec child of the flow runs now.
+    child_runs: Arc<AtomicBool>,
+}
+
 /// The entry of one open flow in the flow table.
 ///
 /// The drop removes the entry. Every end of a flow therefore leaves the
@@ -134,12 +145,22 @@ struct FlowEntry {
     key: u64,
     /// The close signal of the flow.
     closed: watch::Receiver<bool>,
+    /// Whether the exec child of the flow runs now. The relay sets it.
+    child_runs: Arc<AtomicBool>,
 }
 
 impl FlowEntry {
     /// Wait until a revoke or a removal closes the flow.
     async fn closed(&self) {
         crate::session_lifecycle::wait_for_cancel(self.closed.clone()).await;
+    }
+
+    /// Record whether the exec child of the flow runs now.
+    ///
+    /// A close waits only for a flow whose child runs: that flow carries
+    /// the end of the child first.
+    fn set_child_runs(&self, runs: bool) {
+        self.child_runs.store(runs, Ordering::SeqCst);
     }
 }
 
@@ -221,21 +242,24 @@ impl TerminalService {
     /// The answer is the number of flows that the call closed.
     pub fn close_flows_of(&self, peer: &DeviceId) -> usize {
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
-        let keys: HashSet<u64> = table
-            .open
-            .remove(peer)
-            .map(|flows| {
-                // The receivers keep the last value after the drop of
-                // the sender, so each flow still reads the close.
-                for signal in flows.values() {
-                    signal.send_replace(true);
-                }
-                flows.into_keys().collect()
-            })
-            .unwrap_or_default();
-        let closed = keys.len();
-        if closed > 0 {
-            table.closing.entry(peer.clone()).or_default().extend(keys);
+        let flows = table.open.remove(peer).unwrap_or_default();
+        // The receivers keep the last value after the drop of the sender,
+        // so each flow still reads the close.
+        for signal in flows.values() {
+            signal.close.send_replace(true);
+        }
+        let closed = flows.len();
+        let draining: HashSet<u64> = flows
+            .iter()
+            .filter(|(_, signal)| signal.child_runs.load(Ordering::SeqCst))
+            .map(|(key, _)| *key)
+            .collect();
+        if !draining.is_empty() {
+            table
+                .closing
+                .entry(peer.clone())
+                .or_default()
+                .extend(draining);
         }
         drop(table);
         if closed > 0 {
@@ -248,11 +272,13 @@ impl TerminalService {
         closed
     }
 
-    /// Wait until every flow of a peer that a close reached has ended.
+    /// Wait until every flow of a peer with a running exec child, that a
+    /// close reached, has ended.
     ///
     /// A revoke calls this after [`TerminalService::close_flows_of`]. A
     /// streamed exec then carries the end of its child before its
-    /// Session closes. The answer is true when no such flow stands, and
+    /// Session closes. Every other flow closes at once, and the wait
+    /// takes no account of it. The answer is true when no such flow stands, and
     /// false at the deadline.
     pub async fn wait_flows_closed(&self, peer: &DeviceId, deadline: tokio::time::Instant) -> bool {
         let mut ended = self
@@ -282,20 +308,24 @@ impl TerminalService {
 
     /// Enter one flow of a peer in the flow table.
     fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
-        let (signal, closed) = watch::channel(false);
+        let (close, closed) = watch::channel(false);
+        let child_runs = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
         let key = table.next;
         table.next = table.next.wrapping_add(1);
-        table
-            .open
-            .entry(peer.clone())
-            .or_default()
-            .insert(key, signal);
+        table.open.entry(peer.clone()).or_default().insert(
+            key,
+            FlowSignal {
+                close,
+                child_runs: Arc::clone(&child_runs),
+            },
+        );
         FlowEntry {
             table: Arc::clone(&self.flows),
             peer: peer.clone(),
             key,
             closed,
+            child_runs,
         }
     }
 
@@ -572,10 +602,14 @@ impl TerminalService {
                         | SessionMsg::SessionExit { session, .. } => {
                             self.mirror.settle(session, false).await;
                         }
-                        SessionMsg::ExecStarted { id, .. } => exec_child = Some(id.clone()),
+                        SessionMsg::ExecStarted { id, .. } => {
+                            exec_child = Some(id.clone());
+                            entry.set_child_runs(true);
+                        }
                         // The holder drops the child from its feed before
                         // the end, so this wait is short.
                         SessionMsg::ExecExit { .. } => {
+                            entry.set_child_runs(false);
                             if let Some(child) = &exec_child {
                                 self.mirror.settle(child, false).await;
                             }
