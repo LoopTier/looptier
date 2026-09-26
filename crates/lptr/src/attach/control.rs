@@ -27,7 +27,10 @@
 //! and the line of its answer carries the same `id`. A line that is no
 //! request gives an `error` line, and the client stays attached. A
 //! `continue` while the client is not paused gets an `error` line too, and
-//! it does not go to the holder. The end of the standard input detaches.
+//! it does not go to the holder. The first `continue` of a pause goes to
+//! the holder, and the snapshot answers it. Each later `continue` before
+//! that snapshot gets an `error` line, and it does not go to the holder.
+//! The end of the standard input detaches.
 //!
 //! The client holds no event that it cannot print. While the standard
 //! output takes no line, the client reads nothing of the Service. The
@@ -77,6 +80,12 @@ pub const ERR_INVALID_PARAMS: &str = "invalid_params";
 /// Only the control client gives this code. A client is paused from its
 /// `pause` line until the snapshot after it.
 pub const ERR_NOT_PAUSED: &str = "not_paused";
+
+/// The error code of a second `continue` request in one pause.
+///
+/// Only the control client gives this code. The first `continue` of a
+/// pause waits for its snapshot, and each later one gets this code.
+pub const ERR_CONTINUE_PENDING: &str = "continue_pending";
 
 /// The longest request line of the standard input, in bytes.
 ///
@@ -149,7 +158,7 @@ pub struct LineRenderer {
     scrollback: ScrollbackJoin,
     /// Whether a `pause` came, and no snapshot since.
     paused: bool,
-    /// The ID of the latest `continue` request.
+    /// The ID of the `continue` request that the snapshot answers.
     continue_id: Option<u32>,
     /// The ID of the latest `detach` request.
     detach_id: Option<u32>,
@@ -169,19 +178,22 @@ impl LineRenderer {
 
     /// Take one `continue` request.
     ///
-    /// A paused client records the ID, and the answer is nothing: the
-    /// request goes to the holder. A client that is not paused gets the
-    /// answer line at once: an `error` line with `not_paused` and the ID.
-    /// The request then stays here.
+    /// The first `continue` of a pause records the ID, and the answer is
+    /// nothing: the request goes to the holder, and the snapshot answers
+    /// it. Every other request gets the answer line at once, and it stays
+    /// here. A later `continue` in the same pause gets an `error` line with
+    /// `continue_pending` and its ID. A client that is not paused gets an
+    /// `error` line with `not_paused` and the ID.
     pub fn continue_request(&mut self, id: u32, time_ms: u64) -> Option<String> {
-        if self.paused {
-            self.asked_continue(id);
-            return None;
-        }
-        let refused = Refused {
-            code: ERR_NOT_PAUSED,
-            id: Some(id),
+        let code = match (self.paused, self.continue_id) {
+            (true, None) => {
+                self.asked_continue(id);
+                return None;
+            }
+            (true, Some(_)) => ERR_CONTINUE_PENDING,
+            (false, _) => ERR_NOT_PAUSED,
         };
+        let refused = Refused { code, id: Some(id) };
         Some(self.refusal(refused, time_ms))
     }
 
@@ -1345,5 +1357,65 @@ mod tests {
             }
             assert!(renderer.event(last, time_ms).is_err(), "{case}: an error");
         }
+    }
+
+    /// A second `continue` in one pause gets `continue_pending`.
+    ///
+    /// After a `pause` line the client takes a `continue` with ID 5 and one
+    /// with ID 6. ID 5 gives no line: it goes to the holder. ID 6 gives an
+    /// `error` line at once with the code `continue_pending`, the ID 6, and
+    /// the common keys; it does not go to the holder. The snapshot after
+    /// the pause then echoes ID 5. A `continue` with ID 7 after that
+    /// snapshot gets `not_paused`.
+    ///
+    /// Falsification: let `continue_request` send every `continue` of a
+    /// pause to the holder. ID 6 then gets no line, and its assertion goes
+    /// RED.
+    #[test]
+    fn a_second_continue_in_one_pause_gets_continue_pending() {
+        let mut renderer = LineRenderer::new();
+        let time_ms = 1_790_000_000_123;
+        attach(&mut renderer, time_ms);
+        let paused = renderer.event(&SessionMsg::Pause { pane: 3 }, time_ms);
+        assert!(matches!(paused, Ok(Some(_))), "the pause gives a line");
+        assert_eq!(
+            renderer.continue_request(5, time_ms),
+            None,
+            "the first continue goes to the holder"
+        );
+        let pending = renderer
+            .continue_request(6, time_ms)
+            .map(|line| parsed(&line))
+            .expect("a second continue gets an answer line");
+        assert_eq!(pending["type"], TYPE_ERROR);
+        assert_eq!(pending["code"], ERR_CONTINUE_PENDING);
+        assert_eq!(pending["id"], 6, "the line echoes its own ID");
+        assert_eq!(pending["v"], LINE_VERSION);
+        assert_eq!(pending["seq"], 3);
+        assert_eq!(pending["session"], "0a1b2c3d");
+        assert!(pending["pane"].is_null(), "{pending:?}");
+        let snapshot = renderer
+            .event(
+                &SessionMsg::Snapshot {
+                    pane: 3,
+                    cols: 80,
+                    rows: 24,
+                    cursor: Cursor { col: 0, row: 0 },
+                    modes: 0,
+                    data: b"after".to_vec(),
+                    more: false,
+                },
+                time_ms,
+            )
+            .expect("the snapshot comes in order")
+            .map(|line| parsed(&line))
+            .expect("the snapshot gives a line");
+        assert_eq!(snapshot["id"], 5, "the snapshot answers the first continue");
+        let after = renderer
+            .continue_request(7, time_ms)
+            .map(|line| parsed(&line))
+            .expect("the snapshot ended the pause");
+        assert_eq!(after["code"], ERR_NOT_PAUSED);
+        assert_eq!(after["id"], 7);
     }
 }
