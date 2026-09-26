@@ -84,6 +84,12 @@ impl Service {
         self.daemon.identity().device_id().short()
     }
 
+    /// The loopback port of the channel listener, or 0 before
+    /// [`Service::listen`].
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
     /// The public key of the service.
     fn spki(&self) -> SpkiDer {
         self.daemon.identity().public_key().clone()
