@@ -18,10 +18,14 @@
 //! - `session_stop` closes the pty of one terminal session and reports
 //!   how its shell ended;
 //! - `exec_start` with a session runs one command as a child of the
-//!   holder, in the directory of the pane shell (see [`job`]);
+//!   holder, in the directory of the pane shell (see [`job`]); without a
+//!   session the child runs in an ephemeral terminal session that ends
+//!   with it;
 //! - `exec_result` reads the result of an asynchronous child once;
 //! - `watch` gives the list and then every start and end of a session
-//!   and of an exec child, for the registry mirror of the Service.
+//!   and of an exec child, for the registry mirror of the Service;
+//! - `child_stop` ends one running exec child by its ID, for `process
+//!   stop` of the Service.
 //!
 //! A request that this holder does not serve closes the connection. The
 //! attach flow carries keys, sizes, the screen output, the snapshots, and
@@ -53,14 +57,14 @@ use tokio::task::JoinSet;
 use crate::config::TerminalConfig;
 use crate::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, ERR_CONTROL_CLIENT,
-    ERR_CWD_UNREADABLE, ERR_HOLDER_VERSION, ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND,
-    HolderState, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, check_pane_size,
-    split_session_info, split_sessions,
+    ERR_CWD_UNREADABLE, ERR_HOLDER_LOST, ERR_HOLDER_VERSION, ERR_PROCESS_NOT_FOUND,
+    ERR_RESOURCE_EXHAUSTED, ERR_SESSION_NOT_FOUND, HolderState, SessionMsg, SessionMsgError,
+    SessionSummary, ShellEnd, check_pane_size, split_session_info, split_sessions,
 };
 use crate::spawn::{
-    LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
+    END_BOUND, LoginShell, SpawnError, check_cwd, check_dir, join_words, login_shell, service_uid,
 };
-use job::{ChildRequest, Job, ResultCell, StartedChild, StopSignal};
+use job::{ChildRequest, EndCell, Job, ResultCell, StartedChild, StopSignal};
 use pane::{ClientQueue, Pane, PaneCmd, PaneFacts, PaneHandle};
 use socket::{HolderLock, VersionRange};
 use table::{ChildEntry, SessionEntry, SessionTable};
@@ -116,6 +120,21 @@ pub const REASON_DETACH: &str = "detach";
 /// reads it.
 #[cfg(feature = "test-util")]
 pub const PADDING_SESSIONS_VAR: &str = "LPTR_TEST_HOLDER_PADDING_SESSIONS";
+
+/// The variable that names the marker file of a late `child_stop`.
+///
+/// A test build reads it. While the file exists, a `child_stop` waits for
+/// the own end of the child before it asks for the end. A test then meets
+/// a child that exits by itself at the instant of its stop. A release
+/// build never reads it.
+#[cfg(feature = "test-util")]
+pub const CHILD_STOP_LATE_VAR: &str = "LPTR_TEST_HOLDER_CHILD_STOP_LATE";
+
+/// The bound of a `child_stop` for the end of its child.
+///
+/// The group rule ends a child within [`END_BOUND`]. The grace covers the
+/// reap and the record of the end after it.
+const CHILD_STOP_BOUND: Duration = END_BOUND.saturating_add(Duration::from_secs(2));
 
 /// The variable that sets the protocol range of the holder, as `min-max`.
 ///
@@ -325,7 +344,6 @@ impl Holder {
             pane: handle,
             clients: Vec::new(),
             children: std::collections::BTreeMap::new(),
-            last_handle: 0,
         };
         // The creator attaches as an interactive client.
         let creator = attach.then(|| {
@@ -439,16 +457,20 @@ impl Holder {
     /// outside the lock of the table. A session that ended in between ends
     /// the child at once and gives `session_not_found`. The child then
     /// enters its session with a new ID. An asynchronous child also gets
-    /// the next handle of the session.
+    /// the next handle number of the session name.
+    ///
+    /// Without a selector the child runs in an ephemeral terminal session
+    /// (see [`Holder::start_ephemeral`]).
     ///
     /// A failure gives the error code of the session protocol and leaves
     /// no child.
     pub(crate) fn start_child(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
+        let Some(selector) = request.selector.as_deref() else {
+            return self.start_ephemeral(request);
+        };
         let (session, shell_pid) = {
             let mut table = self.table();
-            let entry = table
-                .find_mut(&request.selector)
-                .ok_or(ERR_SESSION_NOT_FOUND)?;
+            let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
             (entry.summary.id.clone(), entry.summary.shell_pid)
         };
         let cwd = match &request.cwd {
@@ -462,15 +484,18 @@ impl Holder {
         let job = Job::start(&self.user.shell, &cwd, &command).map_err(|error| error.code())?;
         let mut table = self.table();
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
-        let Some(entry) = table.get_mut(&session) else {
+        let Some(name) = table
+            .get_mut(&session)
+            .map(|entry| entry.summary.name.clone())
+        else {
             // The drop of the child ends its group.
             return Err(ERR_SESSION_NOT_FOUND);
         };
-        let handle = request.run_async.then(|| {
-            entry.last_handle = entry.last_handle.saturating_add(1);
-            format!("{}:{}", entry.summary.name, entry.last_handle)
-        });
+        let handle = request
+            .run_async
+            .then(|| format!("{name}:{}", table.next_handle(&name)));
         let stop = StopSignal::new();
+        let ended = EndCell::new();
         let result = request.run_async.then(ResultCell::new);
         let summary = ChildSummary {
             id: id.clone(),
@@ -487,6 +512,7 @@ impl Holder {
             summary,
             stop: stop.clone(),
             result: result.clone(),
+            ended: ended.clone(),
         };
         if !table.add_child(&session, child) {
             return Err(ERR_SESSION_NOT_FOUND);
@@ -498,7 +524,95 @@ impl Holder {
             job,
             stop,
             result,
+            ended,
         })
+    }
+
+    /// Start one exec child in a new ephemeral terminal session.
+    ///
+    /// The child is the only process of the session. It runs in the
+    /// directory that the Controller named, else in the home of the holder
+    /// user. The session has no name and no pane, and no selector reaches
+    /// it. It leaves the table with the end of its child. An asynchronous
+    /// child needs a named session for its result, so it gets
+    /// `session_not_found`. The codec refuses that request before it
+    /// reaches this call.
+    fn start_ephemeral(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
+        if request.run_async {
+            return Err(ERR_SESSION_NOT_FOUND);
+        }
+        let cwd = match &request.cwd {
+            Some(cwd) => check_cwd(cwd),
+            None => check_cwd(&self.user.home.to_string_lossy()),
+        }
+        .map_err(|error| error.code())?;
+        let command = join_words(&request.words);
+        let job = Job::start(&self.user.shell, &cwd, &command).map_err(|error| error.code())?;
+        let mut table = self.table();
+        let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
+        let session = table
+            .free_id()
+            .filter(|session| *session != id)
+            .ok_or(ERR_RESOURCE_EXHAUSTED)?;
+        let stop = StopSignal::new();
+        let ended = EndCell::new();
+        let summary = ChildSummary {
+            id: id.clone(),
+            session: session.clone(),
+            handle: None,
+            controller: request.controller,
+            command,
+            cwd: cwd.display().to_string(),
+            pid: job.pid(),
+            created: now_millis(),
+            end: None,
+        };
+        table.add_ephemeral(
+            session.clone(),
+            ChildEntry {
+                summary,
+                stop: stop.clone(),
+                result: None,
+                ended: ended.clone(),
+            },
+        );
+        Ok(StartedChild {
+            session,
+            id,
+            handle: None,
+            job,
+            stop,
+            result: None,
+            ended,
+        })
+    }
+
+    /// End one running exec child by its ID, and report how it ended.
+    ///
+    /// The child runs in a terminal session or in an ephemeral one. The
+    /// call asks for its end. The job then ends its group by the group
+    /// rule: SIGTERM, then SIGKILL after the grace. The answer is the end
+    /// that the job recorded. A child that exited by itself at the instant
+    /// of the ask thus gives its own code. An ID that names no running
+    /// child gives `process_not_found`. That is an unknown ID, the ID of
+    /// a session, or a child whose end is known.
+    pub(crate) async fn stop_child(&self, id: &str) -> Result<ChildEnd, &'static str> {
+        let (stop, ended) = self
+            .table()
+            .running_child(id)
+            .ok_or(ERR_PROCESS_NOT_FOUND)?;
+        // The hook lets the child reach its own end before the ask.
+        #[cfg(feature = "test-util")]
+        if std::env::var_os(CHILD_STOP_LATE_VAR).is_some_and(|marker| Path::new(&marker).exists()) {
+            let _ = tokio::time::timeout(CHILD_STOP_BOUND, ended.wait()).await;
+        }
+        stop.ask();
+        match tokio::time::timeout(CHILD_STOP_BOUND, ended.wait()).await {
+            Ok(Some(end)) => Ok(end),
+            // The job keeps the bound of the group rule, so this path
+            // means that the job task is gone.
+            _ => Err(ERR_HOLDER_LOST),
+        }
     }
 
     /// Record the end of one exec child.
@@ -869,14 +983,14 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
             send(&mut stream, &answer).await;
         }
         SessionMsg::ExecStart {
-            session: Some(selector),
+            session,
             run_async,
             words,
             cwd,
             controller,
         } => {
             let request = ChildRequest {
-                selector,
+                selector: session,
                 run_async,
                 words,
                 cwd,
@@ -886,6 +1000,13 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
         }
         SessionMsg::ExecResult { handle, .. } => job::serve_result(holder, stream, &handle).await,
         SessionMsg::Watch {} => serve_watch(&holder, stream).await,
+        SessionMsg::ChildStop { id } => {
+            let answer = match holder.stop_child(&id).await {
+                Ok(end) => SessionMsg::ChildStopped { id, end },
+                Err(code) => error(code),
+            };
+            send(&mut stream, &answer).await;
+        }
         _ => {}
     }
 }
@@ -1603,7 +1724,6 @@ mod tests {
                 pane,
                 clients: Vec::new(),
                 children: std::collections::BTreeMap::new(),
-                last_handle: 0,
             });
         }
     }
@@ -3043,5 +3163,390 @@ mod tests {
             read("work:2").await.expect("the read must end"),
             vec![not_found]
         );
+    }
+
+    /// Start one exec child without a session through the socket.
+    async fn exec_ephemeral(holder: &Arc<Holder>, command: &str) -> Vec<SessionMsg> {
+        let request = SessionMsg::ExecStart {
+            session: None,
+            run_async: false,
+            words: vec![command.to_string()],
+            cwd: None,
+            controller: Some(controller("desk")),
+        };
+        ask(holder, &request).await
+    }
+
+    /// Ask the holder to stop one child by its ID.
+    async fn child_stop(holder: &Arc<Holder>, id: &str) -> Vec<SessionMsg> {
+        ask(holder, &SessionMsg::ChildStop { id: id.to_string() }).await
+    }
+
+    /// Handle numbers count per session name and never come twice while
+    /// the holder runs.
+    ///
+    /// Session `build` runs an asynchronous child: `build:1`. The session
+    /// stops, and a new session takes the name `build`. The old handle
+    /// `build:1` gives `result_not_found`: it never reaches the new
+    /// session. The first child of the new session gets `build:2`, a
+    /// number above the old one. Session `other` counts from 1 on its own.
+    /// The read of `build:2` gives the output of the new child.
+    ///
+    /// Falsification: keep the counter in the session entry, so that a new
+    /// session of the name counts from 1 again. The new child then gets
+    /// `build:1`, the old handle reaches it, and both assertions go RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn handle_numbers_never_come_twice_for_a_name() {
+        let holder = Holder::for_tests();
+        start(&holder, "build");
+        let first = exec(&holder, "build", true, "exec sleep 30").await;
+        assert!(
+            matches!(&first[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "build:1"),
+            "{first:?}"
+        );
+        holder
+            .stop_session("build")
+            .await
+            .expect("the stop must pass");
+        start(&holder, "build");
+        let not_found = vec![SessionMsg::Error {
+            code: crate::session_msg::ERR_RESULT_NOT_FOUND.to_string(),
+            id: None,
+        }];
+        let old = ask(
+            &holder,
+            &SessionMsg::ExecResult {
+                handle: "build:1".to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(old, not_found, "the old handle names no result");
+        let second = exec(&holder, "build", true, "echo new; exit 2").await;
+        let Some(SessionMsg::ExecQueued { handle, .. }) = second.first() else {
+            panic!("the child must be queued: {second:?}");
+        };
+        let (_, number) =
+            crate::session_msg::split_handle(handle).expect("the handle must have its form");
+        assert!(number > 1, "the number is above the old one: {handle}");
+        assert_eq!(handle, "build:2");
+        start(&holder, "other");
+        let other = exec(&holder, "other", true, "true").await;
+        assert!(
+            matches!(&other[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "other:1"),
+            "each name counts on its own: {other:?}"
+        );
+        let read = ask(
+            &holder,
+            &SessionMsg::ExecResult {
+                handle: "build:2".to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(outputs(&read).0, b"new\n".to_vec(), "the new child");
+        assert_eq!(
+            read.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(2),
+                signal: None
+            })
+        );
+        holder.close_all().await;
+    }
+
+    /// `child_stop` ends a running child by its ID and names its end.
+    ///
+    /// A synchronous child of session `work` sleeps. `child_stop` of its
+    /// ID answers `child_stopped` with SIGTERM, and the stream of the child
+    /// gets `exec_exit` with SIGTERM. An asynchronous child keeps SIGTERM
+    /// and exits with 9 on it: the answer names the own code 9. A child that
+    /// ignores SIGTERM meets SIGKILL after the grace: the answer names
+    /// signal 9. An ephemeral child ends the same way. Some IDs name no
+    /// running child, and each one gives `process_not_found`. They are an
+    /// unknown ID and a session ID. They are also the IDs of the ended
+    /// children, one with a result that waits. The result of the stopped
+    /// asynchronous child stays readable once.
+    ///
+    /// Falsification: let `SessionTable::running_child` skip the check of
+    /// the end. The ended asynchronous child then takes a second stop, and
+    /// the not-found assertion of its ID goes RED. Let `stop_child` answer
+    /// before the end of the job. The answer then carries no end, and the
+    /// first assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn child_stop_names_the_end_of_a_child() {
+        let holder = Holder::for_tests();
+        let session = start(&holder, "work");
+        let mut stream = TestClient::connect(&holder).await;
+        let request = SessionMsg::ExecStart {
+            session: Some("work".to_string()),
+            run_async: false,
+            words: vec!["exec sleep 30".to_string()],
+            cwd: None,
+            controller: None,
+        };
+        socket::write_msg(&mut stream, &request)
+            .await
+            .expect("the request must go out");
+        let Ok(SessionMsg::ExecStarted { id: sync_id, .. }) = socket::read_msg(&mut stream).await
+        else {
+            panic!("the start must come");
+        };
+        let stopped = child_stop(&holder, &sync_id).await;
+        assert_eq!(
+            stopped,
+            vec![SessionMsg::ChildStopped {
+                id: sync_id.clone(),
+                end: ChildEnd::Signal(libc::SIGTERM),
+            }],
+            "the stop names the signal"
+        );
+        let ended = tokio::time::timeout(Duration::from_secs(5), socket::read_msg(&mut stream))
+            .await
+            .expect("the end must come")
+            .expect("the end must come");
+        assert_eq!(
+            ended,
+            SessionMsg::ExecExit {
+                code: None,
+                signal: Some(libc::SIGTERM)
+            },
+            "the Controller of the child reads the same end"
+        );
+
+        let queued = exec(
+            &holder,
+            "work",
+            true,
+            "trap 'exit 9' TERM; while :; do sleep 0.1; done",
+        )
+        .await;
+        let Some(SessionMsg::ExecQueued { id: async_id, .. }) = queued.first() else {
+            panic!("the child must be queued: {queued:?}");
+        };
+        // The shell sets its trap before the stop.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            child_stop(&holder, async_id).await,
+            vec![SessionMsg::ChildStopped {
+                id: async_id.clone(),
+                end: ChildEnd::Code(9),
+            }],
+            "the stop names the own code"
+        );
+
+        let deaf = exec(&holder, "work", true, "trap '' TERM; exec sleep 30").await;
+        let Some(SessionMsg::ExecQueued { id: deaf_id, .. }) = deaf.first() else {
+            panic!("the child must be queued: {deaf:?}");
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let asked = tokio::time::Instant::now();
+        assert_eq!(
+            child_stop(&holder, deaf_id).await,
+            vec![SessionMsg::ChildStopped {
+                id: deaf_id.clone(),
+                end: ChildEnd::Signal(libc::SIGKILL),
+            }],
+            "the stop names the second signal"
+        );
+        assert!(
+            asked.elapsed() >= Duration::from_secs(4),
+            "SIGKILL comes after the grace: {:?}",
+            asked.elapsed()
+        );
+
+        let ephemeral = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec_ephemeral(&holder, "exec sleep 30").await }
+        });
+        let mut ephemeral_id = None;
+        for _ in 0..100 {
+            ephemeral_id = holder
+                .table()
+                .ephemeral_children()
+                .first()
+                .map(|child| child.id.clone());
+            if ephemeral_id.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ephemeral_id = ephemeral_id.expect("the ephemeral child must start");
+        assert_eq!(
+            child_stop(&holder, &ephemeral_id).await,
+            vec![SessionMsg::ChildStopped {
+                id: ephemeral_id.clone(),
+                end: ChildEnd::Signal(libc::SIGTERM),
+            }],
+            "an ephemeral child stops by its ID"
+        );
+        let answers = ephemeral.await.expect("the exec must end");
+        assert_eq!(
+            answers.last(),
+            Some(&SessionMsg::ExecExit {
+                code: None,
+                signal: Some(libc::SIGTERM)
+            })
+        );
+
+        let process_not_found = vec![SessionMsg::Error {
+            code: ERR_PROCESS_NOT_FOUND.to_string(),
+            id: None,
+        }];
+        for id in [
+            "00000000",
+            session.as_str(),
+            async_id.as_str(),
+            sync_id.as_str(),
+            ephemeral_id.as_str(),
+        ] {
+            assert_eq!(
+                child_stop(&holder, id).await,
+                process_not_found,
+                "{id} names no running child"
+            );
+        }
+        let read = ask(
+            &holder,
+            &SessionMsg::ExecResult {
+                handle: "work:1".to_string(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            read.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(9),
+                signal: None
+            }),
+            "the result of the stopped child stays"
+        );
+        holder.close_all().await;
+    }
+
+    /// An exec without a session runs in an ephemeral terminal session. No
+    /// selector reaches that session, and it ends with its child.
+    ///
+    /// The child prints `hi` and `oops` and exits with 3. A second child
+    /// then runs. The list of sessions is empty. The watch feed names the
+    /// child with its ephemeral session ID, and no session event comes. A
+    /// hostile Controller names that session ID in each request with a
+    /// selector: `session_attach`, `session_show`, `session_stop`, and
+    /// `exec_start`. Each gets `session_not_found`. A session may take the
+    /// name `0`, the first default name. After the end, the table holds no
+    /// ephemeral session, and the feed names the end of the child.
+    ///
+    /// Falsification: let `child_ended` keep the ephemeral session. The
+    /// count after the end then stays 1, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ephemeral_session_is_hidden_and_ends_with_its_child() {
+        let holder = Holder::for_tests();
+        let answers = exec_ephemeral(&holder, "printf hi; printf oops >&2; exit 3").await;
+        assert!(
+            matches!(
+                answers.first(),
+                Some(SessionMsg::ExecStarted { handle: None, .. })
+            ),
+            "{answers:?}"
+        );
+        assert_eq!(outputs(&answers), (b"hi".to_vec(), b"oops".to_vec()));
+        assert_eq!(
+            answers.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(3),
+                signal: None
+            })
+        );
+        assert_eq!(holder.table().ephemeral_len(), 0, "the session ended");
+
+        let feed = ClientQueue::new();
+        holder
+            .table()
+            .watch(Arc::clone(&feed))
+            .expect("the feed must start");
+        let _ = feed.next().await;
+        let running = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec_ephemeral(&holder, "exec sleep 30").await }
+        });
+        let added = feed.next().await.expect("the feed names the child");
+        let Ok(SessionMsg::ChildAdded { child }) = crate::session_msg::decode(&added) else {
+            panic!("the feed must name the child first");
+        };
+        assert_eq!(holder.table().ephemeral_len(), 1);
+        assert!(holder.list().is_empty(), "the list shows no session");
+        assert_eq!(child.handle, None);
+        assert_eq!(child.command, "exec sleep 30");
+        let hidden = crate::session_msg::id_selector(&child.session);
+        let not_found = SessionMsg::Error {
+            code: ERR_SESSION_NOT_FOUND.to_string(),
+            id: None,
+        };
+        let attach = ask(
+            &holder,
+            &SessionMsg::SessionAttach {
+                session: hidden.clone(),
+                cols: Some(80),
+                rows: Some(24),
+                control: false,
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(attach, vec![not_found.clone()], "no attach");
+        let shown = ask(
+            &holder,
+            &SessionMsg::SessionShow {
+                session: hidden.clone(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(shown, vec![not_found.clone()], "no show");
+        let stopped = ask(
+            &holder,
+            &SessionMsg::SessionStop {
+                session: hidden.clone(),
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(stopped, vec![not_found.clone()], "no stop");
+        let inside = exec(&holder, &hidden, false, "true").await;
+        assert_eq!(inside, vec![not_found], "no child in it");
+        start(&holder, "0");
+        assert_eq!(holder.list().len(), 1, "the name 0 is free");
+
+        assert_eq!(
+            child_stop(&holder, &child.id).await.len(),
+            1,
+            "the stop answers"
+        );
+        let answers = running.await.expect("the exec must end");
+        assert!(matches!(answers.last(), Some(SessionMsg::ExecExit { .. })));
+        assert_eq!(holder.table().ephemeral_len(), 0, "the session ended");
+        let mut events = Vec::new();
+        while feed.len() > 0 {
+            let body = feed.next().await.expect("the feed stays open");
+            events.push(crate::session_msg::decode(&body).expect("an event decodes"));
+        }
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, SessionMsg::ChildRemoved { id } if *id == child.id)),
+            "the feed names the end: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                SessionMsg::SessionAdded { session } if session.id == child.session
+            ) || matches!(
+                event,
+                SessionMsg::SessionRemoved { session } if *session == child.session
+            )),
+            "the feed names no ephemeral session: {events:?}"
+        );
+        holder.close_all().await;
     }
 }

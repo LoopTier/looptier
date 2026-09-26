@@ -187,6 +187,34 @@ impl StopSignal {
     }
 }
 
+/// The end of one child, for the callers that wait for it.
+///
+/// The job records the end once, after the table learned it. A
+/// `child_stop` of the Service waits here for the end that it asked for.
+/// Each caller holds its own clone, so the end stays readable after the
+/// child left the table.
+#[derive(Debug, Clone)]
+pub(crate) struct EndCell(Arc<watch::Sender<Option<ChildEnd>>>);
+
+impl EndCell {
+    /// Build the cell of a child that runs.
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(watch::channel(None).0))
+    }
+
+    /// Record the end of the child.
+    pub(crate) fn record(&self, end: ChildEnd) {
+        self.0.send_replace(Some(end));
+    }
+
+    /// Wait until the end of the child is recorded, and read it.
+    pub(crate) async fn wait(&self) -> Option<ChildEnd> {
+        let mut ended = self.0.subscribe();
+        let seen = ended.wait_for(Option::is_some).await;
+        seen.ok().and_then(|end| *end)
+    }
+}
+
 /// The state of the result of one asynchronous child.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResultState {
@@ -496,11 +524,12 @@ where
     }
 }
 
-/// What an `exec_start` of a terminal session asks for.
+/// What an `exec_start` asks for.
 #[derive(Debug, Clone)]
 pub(crate) struct ChildRequest {
-    /// The selector of the session: a name, or `$` and an ID.
-    pub selector: String,
+    /// The selector of the session: a name, or `$` and an ID. Without a
+    /// selector the child runs in an ephemeral terminal session.
+    pub selector: Option<String>,
     /// Whether the child runs on after the answer.
     pub run_async: bool,
     /// The words of the command.
@@ -526,10 +555,13 @@ pub(crate) struct StartedChild {
     pub stop: StopSignal,
     /// The result of an asynchronous child.
     pub result: Option<Arc<ResultCell>>,
+    /// The end of the child, for a `child_stop`.
+    pub ended: EndCell,
 }
 
-/// Serve one `exec_start` of a terminal session.
+/// Serve one `exec_start`.
 ///
+/// The request names a terminal session, or none for an ephemeral one.
 /// A child that did not start gives one `error`. A synchronous child gives
 /// `exec_started`, its output, and `exec_exit`. A message of the
 /// Controller ends the child: `exec_stop`, any other message, and the end
@@ -551,6 +583,7 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
         job,
         stop,
         result,
+        ended,
     } = started;
     if let (Some(handle), Some(cell)) = (handle, result) {
         let task_holder = Arc::clone(&holder);
@@ -561,6 +594,7 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
             // The registry mirror learns the end first. A reader that
             // wakes at the end then finds the registry in its last state.
             task_holder.child_ended(&task_session, &task_id, end);
+            ended.record(end);
             cell.finish(end);
         });
         send(&mut stream, &SessionMsg::ExecQueued { id, handle }).await;
@@ -578,6 +612,7 @@ pub(crate) async fn serve_exec(holder: Arc<Holder>, mut stream: UnixStream, requ
         .await;
     let end = run(job, Output::Stream(messages.clone()), &stop).await;
     holder.child_ended(&session, &id, end);
+    ended.record(end);
     let (code, signal) = match end {
         ChildEnd::Code(code) => (Some(code), None),
         ChildEnd::Signal(signal) => (None, Some(signal)),

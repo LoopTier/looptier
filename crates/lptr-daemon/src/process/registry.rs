@@ -8,9 +8,9 @@
 //! carries a bound for the Service and a bound for one Controller.
 //!
 //! The table also mirrors the processes of the session holder: one entry
-//! per terminal session. The holder owns them, so no bound, no revoke,
-//! and no stop of the Service reaches them. Only `process stop` does,
-//! through the holder.
+//! per terminal session and one per exec child. The holder owns them, so
+//! no bound, no revoke, and no stop of the Service reaches them. Only
+//! `process stop` does, through the holder.
 
 use lptr_identity::DeviceId;
 use lptr_ipc::{ProcessEnd, ProcessInfo};
@@ -334,6 +334,13 @@ pub(crate) trait HolderStop {
         &self,
         id: &str,
     ) -> impl Future<Output = Result<ProcessEnd, ProcessStopError>> + Send;
+
+    /// End the exec child of one ID and report how it ended. The end is a
+    /// signal, or the own code of a child that exited by itself.
+    fn stop_child(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<ProcessEnd, ProcessStopError>> + Send;
 }
 
 /// Why a stop gave no end.
@@ -629,7 +636,9 @@ impl ProcessRegistry {
     /// entry, and this call waits for the group of that command.
     ///
     /// A terminal session of the mirror ends through `holder`: the holder
-    /// closes its pty and reports how the shell ended.
+    /// closes its pty and reports how the shell ended. An exec child of
+    /// the mirror ends through `holder` too. The holder ends its process
+    /// group and reports how the child ended.
     ///
     /// The answer is one of three ends, and each one is true. The first is
     /// the signal that ended the process. The second is the own exit code of
@@ -649,8 +658,12 @@ impl ProcessRegistry {
         if let Some(entry) = self.get(id) {
             return self.stop_owned(entry).await;
         }
-        if self.mirror_get(id).is_some() {
-            return holder.stop_session(id).await;
+        if let Some(entry) = self.mirror_get(id) {
+            // Only an exec child names its session.
+            return match entry.session {
+                Some(_) => holder.stop_child(id).await,
+                None => holder.stop_session(id).await,
+            };
         }
         Err(ProcessNotFound { id: id.to_string() }.into())
     }
@@ -1537,13 +1550,15 @@ mod tests {
         assert_eq!(other.state, "starting");
     }
 
-    /// A holder of a unit case: one answer per session ID.
+    /// A holder of a unit case: one answer per session or child ID.
     #[derive(Default)]
     struct FakeHolder {
-        /// The answer of each session ID.
+        /// The answer of each session or child ID.
         answers: Mutex<HashMap<String, Result<ProcessEnd, ProcessStopError>>>,
         /// The IDs that the registry asked for, in order.
         asked: Mutex<Vec<String>>,
+        /// The IDs that reached the child stop, in order.
+        children: Mutex<Vec<String>>,
     }
 
     impl FakeHolder {
@@ -1565,7 +1580,22 @@ mod tests {
     }
 
     impl HolderStop for FakeHolder {
+        async fn stop_child(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+            self.children
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(id.to_string());
+            self.stop_session_answer(id)
+        }
+
         async fn stop_session(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+            self.stop_session_answer(id)
+        }
+    }
+
+    impl FakeHolder {
+        /// Record one ask and take its answer.
+        fn stop_session_answer(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
             self.asked
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -1575,6 +1605,14 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .remove(id)
                 .unwrap_or_else(|| Err(ProcessNotFound { id: id.to_string() }.into()))
+        }
+    }
+
+    /// One exec child of the mirror, in the session `5e551010`.
+    fn child_row(id: &str, controller: &DeviceId) -> HolderEntry {
+        HolderEntry {
+            session: Some("5e551010".to_string()),
+            ..session_row(id, controller)
         }
     }
 
@@ -1612,6 +1650,13 @@ mod tests {
     /// answer maps to these three ends one to one. No answer is the first
     /// signal of the end path in place of another end.
     ///
+    /// An exec child of the mirror goes to the child stop of the holder,
+    /// never to the session stop. Its answer is the signal of its end. A
+    /// child that exited by itself at the instant of the stop gives its own
+    /// code. A
+    /// child that ended just before the stop gives the not-found error. The
+    /// end of a child maps to the two ends one to one.
+    ///
     /// The errors stay errors. An unknown ID gives the not-found error,
     /// and the holder is not asked. A session that the holder no longer
     /// holds gives the same error. An entry that leaves without a process
@@ -1620,10 +1665,11 @@ mod tests {
     ///
     /// Falsification: answer `Signal { number: 15 }` for an end without a
     /// signal in `stop_owned`, as the earlier fallback did. The own code
-    /// assertion goes RED.
+    /// assertion goes RED. Send every row of the mirror to the session
+    /// stop: the child assertions go RED.
     #[tokio::test]
     async fn three_stop_results() {
-        use lptr_cap_terminal::session_msg::ShellEnd;
+        use lptr_cap_terminal::session_msg::{ChildEnd, ShellEnd};
         let registry = Arc::new(ProcessRegistry::new());
         let controller = test_id(91);
         let holder = FakeHolder::default();
@@ -1669,6 +1715,46 @@ mod tests {
             ),
         ] {
             assert_eq!(crate::process::terminal::process_end(shell_end), end);
+        }
+
+        for (child, answer) in [
+            ("c41d0010", ProcessEnd::Signal { number: 15 }),
+            ("c41d0020", ProcessEnd::Exited { code: 3 }),
+        ] {
+            registry.mirror_add(child_row(child, &controller));
+            holder.answer(child, Ok(answer));
+            assert_eq!(
+                registry.stop(child, &holder).await,
+                Ok(answer),
+                "the child {child} gives the answer of the holder"
+            );
+        }
+        registry.mirror_add(child_row("c41d0030", &controller));
+        assert_eq!(
+            registry.stop("c41d0030", &holder).await,
+            Err(ProcessNotFound {
+                id: "c41d0030".to_string()
+            }
+            .into()),
+            "a child that just ended names no process"
+        );
+        assert_eq!(
+            *holder
+                .children
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+            vec![
+                "c41d0010".to_string(),
+                "c41d0020".to_string(),
+                "c41d0030".to_string()
+            ],
+            "every child row, and no session row, reached the child stop"
+        );
+        for (child_end, end) in [
+            (ChildEnd::Signal(15), ProcessEnd::Signal { number: 15 }),
+            (ChildEnd::Code(3), ProcessEnd::Exited { code: 3 }),
+        ] {
+            assert_eq!(crate::process::terminal::child_process_end(child_end), end);
         }
 
         registry.mirror_add(session_row("5e551040", &controller));

@@ -6,17 +6,28 @@
 //! number that the holder never gives twice. A name without a request
 //! is the first free number from 0, as tmux does.
 //!
+//! The table also holds the ephemeral terminal sessions. Each one is the
+//! session of one exec child that names no session. It has no name and
+//! no pane, and no selector reaches it. The list and the watch feed never
+//! show it; the feed shows its child alone. It leaves the table with the
+//! end of its child.
+//!
+//! The handle numbers of the asynchronous children count per session
+//! name. A number never comes twice for one name while the holder runs,
+//! also after the session of that name ended. A handle of an ended
+//! session thus never reaches a later session of the same name.
+//!
 //! The table also holds the watchers of the registry mirror. Each change
 //! of the table reaches every watcher under the lock of the table. The
 //! events of a watcher thus keep the order of the changes, and a new
 //! watcher gets the list and then every later change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
 
-use crate::holder::job::{ResultCell, StopSignal};
+use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::session_msg::{
     self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, HolderState, ID_SELECTOR_PREFIX,
@@ -50,9 +61,6 @@ pub(crate) struct SessionEntry {
     pub clients: Vec<ClientInfo>,
     /// The exec children, keyed by child ID.
     pub children: BTreeMap<String, ChildEntry>,
-    /// The number of the last handle of the session. The next handle
-    /// takes the next number, so no number comes twice in the session.
-    pub last_handle: u64,
 }
 
 /// One exec child of a session.
@@ -68,6 +76,8 @@ pub(crate) struct ChildEntry {
     pub stop: StopSignal,
     /// The result of an asynchronous child.
     pub result: Option<Arc<ResultCell>>,
+    /// The end of the child, for a `child_stop`.
+    pub ended: EndCell,
 }
 
 impl SessionEntry {
@@ -105,6 +115,12 @@ struct Watcher {
 pub(crate) struct SessionTable {
     /// The sessions, keyed by ID.
     sessions: BTreeMap<String, SessionEntry>,
+    /// The ephemeral sessions, keyed by session ID. Each one holds its
+    /// one child.
+    ephemeral: BTreeMap<String, ChildEntry>,
+    /// The last handle number of each session name. The map keeps a name
+    /// after its session ended, so no number comes twice for a name.
+    handles: HashMap<String, u64>,
     /// The last pane ID that the table gave.
     last_pane: u32,
     /// The watchers of the registry mirror.
@@ -150,8 +166,9 @@ impl SessionTable {
     /// Pick a free ID for a session or an exec child.
     ///
     /// The ID holds four random bytes as lowercase hex. No session and no
-    /// child of the table holds it, so it names one registry entry. The
-    /// answer is nothing when no free ID came from the random source.
+    /// child of the table holds it, ephemeral ones included, so it names
+    /// one registry entry. The answer is nothing when no free ID came from
+    /// the random source.
     pub fn free_id(&self) -> Option<String> {
         for _ in 0..ID_ATTEMPTS {
             let mut bytes = [0u8; SESSION_ID_LEN / 2];
@@ -161,12 +178,25 @@ impl SessionTable {
                 || self
                     .sessions
                     .values()
-                    .any(|entry| entry.children.contains_key(&id));
+                    .any(|entry| entry.children.contains_key(&id))
+                || self.ephemeral.contains_key(&id)
+                || self.ephemeral.values().any(|child| child.summary.id == id);
             if !taken {
                 return Some(id);
             }
         }
         None
+    }
+
+    /// Give the next handle number of a session name.
+    ///
+    /// The numbers count from 1 for each name. The count stays after the
+    /// session of that name ended. No number thus comes twice for a name
+    /// while the holder runs.
+    pub fn next_handle(&mut self, name: &str) -> u64 {
+        let last = self.handles.entry(name.to_string()).or_insert(0);
+        *last = last.saturating_add(1);
+        *last
     }
 
     /// Give the next pane ID. No ID comes twice while the holder runs.
@@ -224,13 +254,52 @@ impl SessionTable {
         true
     }
 
+    /// Add one ephemeral session with its child, and tell every watcher.
+    ///
+    /// The watchers get the child alone. The session gets no event: the
+    /// list never shows it.
+    pub fn add_ephemeral(&mut self, session: String, child: ChildEntry) {
+        let added = SessionMsg::ChildAdded {
+            child: child.summary.clone(),
+        };
+        self.ephemeral.insert(session, child);
+        self.announce(&added);
+    }
+
+    /// The number of ephemeral sessions, for a test.
+    #[cfg(test)]
+    pub fn ephemeral_len(&self) -> usize {
+        self.ephemeral.len()
+    }
+
+    /// The children of the ephemeral sessions, for a test.
+    #[cfg(test)]
+    pub fn ephemeral_children(&self) -> Vec<ChildSummary> {
+        self.ephemeral
+            .values()
+            .map(|child| child.summary.clone())
+            .collect()
+    }
+
     /// Record the end of one exec child, and tell every watcher.
     ///
     /// A synchronous child leaves its session. An asynchronous child stays
     /// with its end until its result is read. A child that a read took,
     /// or whose session ended, still leaves the watch feed. The feed
-    /// thus never keeps a child that ended.
+    /// thus never keeps a child that ended. The ephemeral session of a
+    /// child ends with it.
     pub fn child_ended(&mut self, session: &str, child: &str, end: ChildEnd) {
+        if self
+            .ephemeral
+            .get(session)
+            .is_some_and(|entry| entry.summary.id == child)
+        {
+            self.ephemeral.remove(session);
+            self.announce(&SessionMsg::ChildRemoved {
+                id: child.to_string(),
+            });
+            return;
+        }
         let Some(entry) = self.sessions.get_mut(session) else {
             return;
         };
@@ -244,6 +313,24 @@ impl SessionTable {
         self.announce(&SessionMsg::ChildRemoved {
             id: child.to_string(),
         });
+    }
+
+    /// Find a running exec child by its ID, for a stop of the Service.
+    ///
+    /// The child runs in a terminal session or in an ephemeral one. A
+    /// child whose end is known, and an ID of a session, give nothing.
+    /// The answer is the ask for the end of the child and its end cell.
+    pub fn running_child(&self, id: &str) -> Option<(StopSignal, EndCell)> {
+        self.sessions
+            .values()
+            .filter_map(|entry| entry.children.get(id))
+            .chain(
+                self.ephemeral
+                    .values()
+                    .filter(|child| child.summary.id == id),
+            )
+            .find(|child| child.summary.end.is_none())
+            .map(|child| (child.stop.clone(), child.ended.clone()))
     }
 
     /// Find the result of an asynchronous child by its handle.
@@ -409,7 +496,6 @@ mod tests {
             pane,
             clients: Vec::new(),
             children: BTreeMap::new(),
-            last_handle: 0,
         });
         id
     }

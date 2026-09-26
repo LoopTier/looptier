@@ -309,12 +309,23 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::ChildRemoved {
             id: "11223344".to_string(),
         },
+        SessionMsg::ChildStop {
+            id: "11223344".to_string(),
+        },
+        SessionMsg::ChildStopped {
+            id: "11223344".to_string(),
+            end: ChildEnd::Signal(15),
+        },
+        SessionMsg::ChildStopped {
+            id: "11223344".to_string(),
+            end: ChildEnd::Code(9),
+        },
     ]
 }
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 41] = [
+const TYPE_WORDS: [&str; 43] = [
     "session_new",
     "session_attach",
     "session_list",
@@ -324,6 +335,8 @@ const TYPE_WORDS: [&str; 41] = [
     "exec_result",
     "hello",
     "watch",
+    "child_stop",
+    "child_stopped",
     "input",
     "resize",
     "scrollback",
@@ -737,10 +750,11 @@ fn handles_follow_the_rules() {
 }
 
 /// The words, the command text, and the directory of an exec carry a
-/// bound.
+/// bound. An asynchronous exec without a session never crosses the codec.
 ///
 /// Falsification: drop the word count check of `check_words`. The
-/// refusal of too many words then goes RED.
+/// refusal of too many words then goes RED. Drop the session check of an
+/// asynchronous exec: the two refusals of that request go RED.
 #[test]
 fn exec_start_carries_the_bounds() {
     let start = |words: Vec<String>, cwd: Option<String>| SessionMsg::ExecStart {
@@ -791,6 +805,26 @@ fn exec_start_carries_the_bounds() {
     ]));
     assert_eq!(decode(&body), Err(SessionMsgError::NoWords));
 
+    // Only a named session keeps the result of an asynchronous child.
+    let lone = SessionMsg::ExecStart {
+        session: None,
+        run_async: true,
+        words: vec!["true".to_string()],
+        cwd: None,
+        controller: None,
+    };
+    assert_eq!(encode(&lone), Err(SessionMsgError::AsyncWithoutSession));
+    let body = raw(map(vec![
+        ("type", Value::Text("exec_start".to_string())),
+        ("async", Value::Bool(true)),
+        ("words", Value::Array(vec![Value::Text("true".to_string())])),
+    ]));
+    assert_eq!(
+        decode(&body),
+        Err(SessionMsgError::AsyncWithoutSession),
+        "a peer cannot ask for an asynchronous child without a session"
+    );
+
     let body = raw(map(vec![
         ("type", Value::Text("session_new".to_string())),
         ("shell", Value::Text("s".repeat(MAX_PATH_BYTES + 1))),
@@ -835,6 +869,14 @@ fn labels_carry_the_bound() {
             "reason",
         ),
         (SessionMsg::ChildRemoved { id: long.clone() }, "id"),
+        (SessionMsg::ChildStop { id: long.clone() }, "id"),
+        (
+            SessionMsg::ChildStopped {
+                id: long.clone(),
+                end: ChildEnd::Code(0),
+            },
+            "id",
+        ),
         (
             SessionMsg::SessionList {
                 controller: Some(ControllerInfo {

@@ -6,10 +6,10 @@
 //!
 //! The first message of a Controller on a stream is one request. The
 //! Target answers it, and during an attach it sends events. The holder
-//! socket adds three parts: [`SessionMsg::Hello`] opens every connection
+//! socket adds four parts: [`SessionMsg::Hello`] opens every connection
 //! in both directions, the Service fills the `controller` field of the
-//! first request, and [`SessionMsg::Watch`] starts the feed of the
-//! registry mirror.
+//! first request, [`SessionMsg::Watch`] starts the feed of the registry
+//! mirror, and [`SessionMsg::ChildStop`] ends one exec child by its ID.
 //!
 //! Every field of a message comes from the peer. The decode checks the
 //! size of the body first, and it checks every field bound after it
@@ -84,6 +84,8 @@ pub const ERR_HOLDER_LOST: &str = "holder_lost";
 pub const ERR_HOLDER_UNAVAILABLE: &str = "holder_unavailable";
 /// The error code of a pane size outside the limits.
 pub const ERR_SIZE_TOO_LARGE: &str = "size_too_large";
+/// The error code of a `child_stop` whose ID names no running child.
+pub const ERR_PROCESS_NOT_FOUND: &str = "process_not_found";
 
 /// The smallest number of columns or rows of a pane.
 pub const MIN_PANE_DIMENSION: u16 = 1;
@@ -440,6 +442,22 @@ pub enum SessionMsg {
     },
     /// Start the feed of the registry mirror.
     Watch {},
+    /// End one running exec child by its ID. The Service alone sends it.
+    ///
+    /// The holder ends the child with the group rule of an exec child.
+    /// It answers [`SessionMsg::ChildStopped`], or an `error` with
+    /// [`ERR_PROCESS_NOT_FOUND`] when no running child holds the ID.
+    ChildStop {
+        /// The child ID.
+        id: String,
+    },
+    /// The exec child of a `child_stop` ended.
+    ChildStopped {
+        /// The child ID.
+        id: String,
+        /// How the child ended: its own code, or the signal of its end.
+        end: ChildEnd,
+    },
 
     // -- A Controller during an attach or an exec --
     /// Keys for the pty of a pane.
@@ -719,6 +737,8 @@ impl SessionMsg {
             Self::ExecResult { .. } => "exec_result",
             Self::Hello { .. } => "hello",
             Self::Watch {} => "watch",
+            Self::ChildStop { .. } => "child_stop",
+            Self::ChildStopped { .. } => "child_stopped",
             Self::Input { .. } => "input",
             Self::Resize { .. } => "resize",
             Self::Scrollback { .. } => "scrollback",
@@ -831,13 +851,17 @@ impl SessionMsg {
             Self::SessionList { controller } => optional_controller(controller.as_ref()),
             Self::ExecStart {
                 session,
+                run_async,
                 words,
                 cwd,
                 controller,
-                ..
             } => {
-                if let Some(session) = session {
-                    check_session_selector(session)?;
+                match session {
+                    Some(session) => check_session_selector(session)?,
+                    // Only a named session keeps the result of an
+                    // asynchronous child.
+                    None if *run_async => return Err(SessionMsgError::AsyncWithoutSession),
+                    None => {}
                 }
                 check_words(words)?;
                 optional_path("cwd", cwd.as_deref())?;
@@ -913,7 +937,9 @@ impl SessionMsg {
             Self::Error { code, .. } => label("code", code),
             Self::SessionAdded { session } => session.check(),
             Self::ChildAdded { child } => child.check(),
-            Self::ChildRemoved { id } => label("id", id),
+            Self::ChildRemoved { id } | Self::ChildStop { id } | Self::ChildStopped { id, .. } => {
+                label("id", id)
+            }
             // The body bound covers the bytes of a snapshot and of the
             // scrollback stream. The other messages carry numbers only.
             Self::Watch {}
@@ -1747,6 +1773,10 @@ pub enum SessionMsgError {
     /// The command carries no word.
     #[error("the command carries no word")]
     NoWords,
+
+    /// An asynchronous exec names no terminal session.
+    #[error("an asynchronous exec must name a terminal session")]
+    AsyncWithoutSession,
 
     /// The command carries too many words.
     #[error("the command carries {count} words, the limit is {MAX_WORDS}")]

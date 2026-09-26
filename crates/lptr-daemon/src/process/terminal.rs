@@ -32,9 +32,9 @@ use lptr_cap_terminal::port::{
     ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
 };
 use lptr_cap_terminal::session_msg::{
-    self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
-    ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES,
-    SessionMsg, ShellEnd, id_selector,
+    self, ChildEnd, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
+    ERR_PROCESS_NOT_FOUND, ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND, HolderState,
+    MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd, id_selector,
 };
 use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
@@ -654,6 +654,17 @@ pub(crate) fn process_end(end: ShellEnd) -> ProcessEnd {
     }
 }
 
+/// Map the end of a stopped exec child to the end form of a reply.
+///
+/// The two forms map one to one, so a reply never names a form that the
+/// holder did not report.
+pub(crate) fn child_process_end(end: ChildEnd) -> ProcessEnd {
+    match end {
+        ChildEnd::Signal(number) => ProcessEnd::Signal { number },
+        ChildEnd::Code(code) => ProcessEnd::Exited { code },
+    }
+}
+
 /// Send one error message on a stream.
 async fn send_error(sender: &StreamSender, code: &str) {
     if let Ok(body) = session_msg::encode(&error_msg(code)) {
@@ -853,6 +864,44 @@ impl HolderStop for TerminalService {
                 Ok(process_end(shell_end))
             }
             Ok(SessionMsg::Error { code, .. }) if code == ERR_SESSION_NOT_FOUND => Err(not_found()),
+            Ok(SessionMsg::Error { code, .. }) => Err(ProcessStopError::Holder { code }),
+            // A holder that ends, or that answers out of order, is lost to
+            // this request.
+            _ => Err(holder(ERR_HOLDER_LOST)),
+        }
+    }
+
+    /// End one exec child through the holder.
+    ///
+    /// The Service connects to the running holder and sends `child_stop`
+    /// with the child ID. The holder ends the process group of the child
+    /// by the group rule. It reports how the child ended: by a signal, or
+    /// by itself with its own code. The mirror then drops the child before
+    /// the answer.
+    ///
+    /// No holder, and an ID that names no running child, give the
+    /// not-found error: the child is gone. Every other fault of the holder
+    /// gives its error code.
+    async fn stop_child(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
+        let not_found = || ProcessStopError::from(crate::ProcessNotFound { id: id.to_string() });
+        let holder = |code: &str| ProcessStopError::Holder {
+            code: code.to_string(),
+        };
+        let mut connection = match connect(&self.data_dir).await {
+            Ok(connection) => connection,
+            Err(HolderError::NotRunning { .. }) => return Err(not_found()),
+            Err(error) => return Err(holder(error.code().unwrap_or(ERR_HOLDER_UNAVAILABLE))),
+        };
+        let request = SessionMsg::ChildStop { id: id.to_string() };
+        if connection.send(&request).await.is_err() {
+            return Err(holder(ERR_HOLDER_LOST));
+        }
+        match connection.recv().await {
+            Ok(SessionMsg::ChildStopped { id: stopped, end }) if stopped == id => {
+                self.mirror.settle(id, false).await;
+                Ok(child_process_end(end))
+            }
+            Ok(SessionMsg::Error { code, .. }) if code == ERR_PROCESS_NOT_FOUND => Err(not_found()),
             Ok(SessionMsg::Error { code, .. }) => Err(ProcessStopError::Holder { code }),
             // A holder that ends, or that answers out of order, is lost to
             // this request.
@@ -2288,7 +2337,11 @@ mod tests {
     /// `controller` field. Controller Q shows the session: the client carries
     /// the Device ID, the short ID, and the trust name of P. Q then sends
     /// `watch` as its first message. That is no request, so the Session
-    /// closes with a protocol violation. No list comes. Q may stop the
+    /// closes with a protocol violation. No list comes. Q starts an
+    /// asynchronous child in the session. Q then opens a new stream with
+    /// `child_stop` of that ID as its first message. That is no request
+    /// either: the Session closes, no answer comes, and the child runs on.
+    /// Q may stop the
     /// session of another Controller, since a session belongs to the Target.
     /// The stop answers signal 1, and P gets the end of the session with the
     /// reason `stopped`.
@@ -2383,7 +2436,69 @@ mod tests {
             "no list reaches the Controller: {quiet:?}"
         );
 
-        let (handle, mut stopping) = stream(7);
+        let (handle, mut queuing) = stream(9);
+        service.serve(handle, other.clone(), "other".to_string());
+        let start = SessionMsg::ExecStart {
+            session: Some("load".to_string()),
+            run_async: true,
+            words: vec!["exec sleep 30".to_string()],
+            cwd: None,
+            controller: None,
+        };
+        queuing
+            .events
+            .send(StreamEvent::Data(body(&start)))
+            .await
+            .expect("the request must reach the relay");
+        let SessionMsg::ExecQueued { id: child, .. } =
+            read_until(&mut queuing, "exec_queued").await
+        else {
+            panic!("the child must be queued");
+        };
+        let (handle, mut stopping_child) = stream(11);
+        service.serve(handle, other.clone(), "other".to_string());
+        stopping_child
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::ChildStop {
+                id: child.clone(),
+            })))
+            .await
+            .expect("the message must reach the relay");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while stopping_child.violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            stopping_child.violations.load(Ordering::SeqCst),
+            1,
+            "a child stop from a Controller breaks the protocol"
+        );
+        let quiet =
+            tokio::time::timeout(Duration::from_millis(300), stopping_child.data.recv()).await;
+        assert!(
+            matches!(quiet, Err(_) | Ok(None)),
+            "no answer reaches the Controller: {quiet:?}"
+        );
+        let (handle, mut showing_child) = stream(13);
+        service.serve(handle, other.clone(), "other".to_string());
+        showing_child
+            .events
+            .send(StreamEvent::Data(body(&show)))
+            .await
+            .expect("the request must reach the relay");
+        let SessionMsg::SessionInfo { children, .. } =
+            read_until(&mut showing_child, "session_info").await
+        else {
+            panic!("the show must answer");
+        };
+        assert!(
+            children
+                .iter()
+                .any(|shown| shown.id == child && shown.end.is_none()),
+            "the child runs on: {children:?}"
+        );
+
+        let (handle, mut stopping) = stream(15);
         service.serve(handle, other, "other".to_string());
         let stop = SessionMsg::SessionStop {
             session: "load".to_string(),
