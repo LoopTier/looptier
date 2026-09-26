@@ -246,7 +246,8 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 /// The asynchronous form gives a handle at once. One read of the handle
 /// gives the whole output and the code.
 ///
-/// `--async -- sleep 2; seq 1 3000000; exit 5` prints only `s:1`. The read
+/// `--async -- sleep 2; seq 1 3000000; exit 5` prints only `s:1`. The
+/// human show lists the child with its handle and the running state. The read
 /// waits for the end and prints every number, and it exits with 5. A
 /// second read gives `result_not_found`. A second child gets `s:2`. The
 /// stop of the session ends that child within the end bound, and its
@@ -292,6 +293,23 @@ async fn async_handle_and_result() {
     assert_eq!(running.len(), 1, "the show lists the child: {running:?}");
     assert_eq!(running[0]["handle"], "s:1");
     assert!(running[0]["code"].is_null(), "the child runs: {running:?}");
+    // The human show names the child with its handle and its state.
+    let shown = terminal(&fixture, &["show", "s"]).await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let child_id = running[0]["id"].as_str().expect("the child has an ID");
+    let child_line = format!(
+        "{}: {child_id} s:1 {}",
+        cat.get("label-process-id"),
+        cat.process_state_word("running")
+    );
+    assert!(
+        shown
+            .stdout_text()
+            .lines()
+            .any(|line| squash(line) == child_line),
+        "the show lists the child: {}",
+        shown.stdout_text()
+    );
 
     let read = terminal(&fixture, &["result", "s:1"]).await;
     assert_eq!(read.code, 5, "the code of the child: {}", read.stderr);

@@ -195,12 +195,13 @@ fn controller_text(short_id: &str, name: &str) -> String {
     }
 }
 
-/// Print one terminal session with its attached clients.
+/// Print one terminal session with its attached clients and exec children.
 ///
 /// The lines hold every field of a list row, then the creator and the process
 /// ID of the shell. One line per attached client follows with its Controller,
-/// its attach time, and its kind. Every text of the Target stands in its
-/// visible form.
+/// its attach time, and its kind. One line per exec child follows with its
+/// process ID, its handle, and its state. Every text of the Target stands in
+/// its visible form.
 pub fn print_session_show(cat: &Catalog, result: &TerminalShowResult) {
     for line in session_show_lines(cat, result) {
         print_line(line);
@@ -248,7 +249,33 @@ fn session_show_lines(cat: &Catalog, result: &TerminalShowResult) -> Vec<String>
             ),
         ));
     }
+    for child in &result.children {
+        lines.push(field("label-process-id", child_text(cat, child)));
+    }
     lines
+}
+
+/// The text of one exec child on a show line.
+///
+/// The text holds the child ID, the handle of an asynchronous child, and
+/// the state. A running child shows the word of the running state. A child
+/// that ended shows the line of its end, as `process stop` names it.
+fn child_text(cat: &Catalog, child: &TerminalChildEntry) -> String {
+    let id = visible_one_line(&child.id);
+    let state = match (child.code, child.signal) {
+        (Some(code), _) => cat.msg_process_exited(&id, i64::from(code)),
+        (None, Some(number)) => cat.msg_process_stopped(
+            &id,
+            i64::from(number),
+            lptr_daemon::signal_name(number).unwrap_or(UNKNOWN_SIGNAL),
+        ),
+        (None, None) => cat.process_state_word("running"),
+    };
+    let gap = " ".repeat(COLUMN_GAP);
+    match &child.handle {
+        Some(handle) => format!("{id}{gap}{}{gap}{state}", visible_one_line(handle)),
+        None => format!("{id}{gap}{state}"),
+    }
 }
 
 /// Print one terminal session as JSON.
@@ -585,10 +612,13 @@ mod tests {
     ///
     /// The session name and a Controller name carry an escape sequence.
     /// No line holds the escape character, and each line holds its label.
-    /// The client lines name the kind of each client from the catalog.
+    /// The client lines name the kind of each client from the catalog. One
+    /// line per exec child names its ID, its handle, and its state: the
+    /// running word, or the line of its end.
     ///
     /// Falsification: print `session.name` unchanged in
-    /// `session_show_lines`. The escape assertion then goes RED.
+    /// `session_show_lines`. The escape assertion then goes RED. Drop the
+    /// child lines of `session_show_lines`: the child assertion goes RED.
     #[test]
     fn show_lines_hold_every_field() {
         let cat = catalog("en");
@@ -621,7 +651,12 @@ mod tests {
                     kind: "control".to_string(),
                 },
             ],
-            children: Vec::new(),
+            children: vec![
+                child_entry("c0000001", Some("build:1"), None, None),
+                child_entry("c0000002", None, None, None),
+                child_entry("c0000003", Some("build:2"), Some(5), None),
+                child_entry("c0000004", Some("build:3"), None, Some(9)),
+            ],
         };
         let lines = session_show_lines(&cat, &result);
         assert!(
@@ -655,5 +690,48 @@ mod tests {
         assert!(clients[0].ends_with(&cat.get("kind-interactive")));
         assert!(clients[1].ends_with(&cat.get("kind-control")));
         assert!(clients[1].contains("fedcba543210"));
+        let label = format!("{}:  ", cat.get("label-process-id"));
+        let children: Vec<&String> = lines
+            .iter()
+            .filter(|line| line.starts_with(&label))
+            .collect();
+        let gap = " ".repeat(COLUMN_GAP);
+        let running = cat.process_state_word("running");
+        assert_eq!(
+            children,
+            vec![
+                &format!("{label}c0000001{gap}build:1{gap}{running}"),
+                &format!("{label}c0000002{gap}{running}"),
+                &format!(
+                    "{label}c0000003{gap}build:2{gap}{}",
+                    cat.msg_process_exited("c0000003", 5)
+                ),
+                &format!(
+                    "{label}c0000004{gap}build:3{gap}{}",
+                    cat.msg_process_stopped("c0000004", 9, "SIGKILL")
+                ),
+            ],
+            "one line per child with its handle and its state"
+        );
+    }
+
+    /// One exec child of a show answer, for a test.
+    fn child_entry(
+        id: &str,
+        handle: Option<&str>,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) -> TerminalChildEntry {
+        TerminalChildEntry {
+            id: id.to_string(),
+            handle: handle.map(str::to_string),
+            controller_short_id: "abcdef012345".to_string(),
+            controller_name: "desk".to_string(),
+            command: "make".to_string(),
+            cwd: "/tmp".to_string(),
+            pid: 4343,
+            code,
+            signal,
+        }
     }
 }
