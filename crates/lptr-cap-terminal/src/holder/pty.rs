@@ -216,9 +216,14 @@ pub(crate) fn spawn_shell(
 /// and it allocates nothing.
 ///
 /// tmux sets the flag only where the system defines it (`spawn.c`). This
-/// build sets it on Linux and Android. On every other system the function
-/// keeps the settings.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// build sets it on Linux, Android, macOS, and iOS. On every other system
+/// the function keeps the settings.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
 fn set_utf8_input(fd: libc::c_int) -> io::Result<()> {
     let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: `settings` is a live local of the shape that `tcgetattr`
@@ -238,7 +243,12 @@ fn set_utf8_input(fd: libc::c_int) -> io::Result<()> {
 }
 
 /// Keep the settings of a terminal on every other system.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+)))]
 fn set_utf8_input(_fd: libc::c_int) -> io::Result<()> {
     Ok(())
 }

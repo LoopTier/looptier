@@ -1203,7 +1203,12 @@ mod tests {
     ///
     /// Falsification: drop the call of `set_utf8_input` in the hook of
     /// `spawn_shell`. The flag then stays clear, and the assertion goes RED.
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     #[tokio::test]
     async fn pane_input_is_utf8() {
         use std::os::unix::fs::PermissionsExt;
