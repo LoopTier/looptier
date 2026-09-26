@@ -193,7 +193,7 @@ fn tailnet_address(show_out: &str) -> String {
 /// The fields drop in their order: the Services first, then the tailnet,
 /// then the holder of the Target, then the data directories.
 #[cfg(feature = "net-tailscale")]
-struct HeadscalePair {
+struct HeadscaleEnds {
     /// The Service of the Controller.
     _controller_service: common::ServiceProcess,
     /// The Service of the Target.
@@ -218,7 +218,7 @@ struct HeadscalePair {
 /// of itself over the tailnet, and the person at the Controller picks the
 /// card. With `target_debug`, the Target writes its debug records.
 #[cfg(feature = "net-tailscale")]
-fn headscale_pair(target_debug: bool) -> HeadscalePair {
+fn headscale_ends(target_debug: bool) -> HeadscaleEnds {
     let controller_dir = tempfile::TempDir::new().expect("the data directory must exist");
     let target_dir = tempfile::TempDir::new().expect("the data directory must exist");
     let holder = HolderGuard {
@@ -273,7 +273,7 @@ fn headscale_pair(target_debug: bool) -> HeadscalePair {
         run.request.stderr_text()
     );
     let target = short_of(target_dir.path());
-    HeadscalePair {
+    HeadscaleEnds {
         _controller_service: controller_service,
         target_service,
         _tailnet: tailnet,
@@ -303,14 +303,14 @@ fn headscale_pair(target_debug: bool) -> HeadscalePair {
 #[cfg(feature = "net-tailscale")]
 #[test]
 fn lan_session_over_headscale() {
-    let pair = headscale_pair(false);
-    session_with_time_away(pair.controller_dir.path(), &pair.target);
-    let profile = common::profile_id_of(pair.controller_dir.path(), "tailscale");
+    let ends = headscale_ends(false);
+    session_with_time_away(ends.controller_dir.path(), &ends.target);
+    let profile = common::profile_id_of(ends.controller_dir.path(), "tailscale");
     assert_overlay_path(
-        pair.controller_dir.path(),
-        &pair.target,
+        ends.controller_dir.path(),
+        &ends.target,
         &profile,
-        &pair.target_address,
+        &ends.target_address,
     );
 }
 
@@ -366,11 +366,11 @@ fn count_zeros(
 #[test]
 fn lan_exec_one_gib_over_headscale() {
     use std::process::Stdio;
-    let pair = headscale_pair(true);
-    let controller = pair.controller_dir.path();
+    let ends = headscale_ends(true);
+    let controller = ends.controller_dir.path();
     let started = common::lptr_cmd(controller)
         .env("LC_ALL", "C")
-        .args(["terminal", "new", &pair.target, "-d", "--name", "s"])
+        .args(["terminal", "new", &ends.target, "-d", "--name", "s"])
         .timeout(OVERLAY_BOUND)
         .output()
         .expect("the start must run");
@@ -387,7 +387,7 @@ fn lan_exec_one_gib_over_headscale() {
         .args([
             "terminal",
             "exec",
-            pair.target.as_str(),
+            ends.target.as_str(),
             "--session",
             "s",
             "--",
@@ -426,16 +426,16 @@ fn lan_exec_one_gib_over_headscale() {
     assert_eq!(err_bytes, 0, "the command line writes no line of its own");
     assert_eq!(status.code(), Some(0), "the code of the command");
     assert!(
-        pair.target_service
+        ends.target_service
             .wait_for_log_line(KEY_UPDATE_LINE, Duration::from_secs(10))
             .is_some(),
         "the Session refreshes its keys inside the run"
     );
     let profile = common::profile_id_of(controller, "tailscale");
-    assert_overlay_path(controller, &pair.target, &profile, &pair.target_address);
+    assert_overlay_path(controller, &ends.target, &profile, &ends.target_address);
     let stopped = common::lptr_cmd(controller)
         .env("LC_ALL", "C")
-        .args(["terminal", "stop", &pair.target, "s"])
+        .args(["terminal", "stop", &ends.target, "s"])
         .timeout(OVERLAY_BOUND)
         .output()
         .expect("the stop must run");
