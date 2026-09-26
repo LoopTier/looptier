@@ -672,7 +672,8 @@ async fn latest_interactive_sets_size() {
 /// interactive client that stalls resumes by itself.
 ///
 /// Client A attaches on the pty harness and logs its events. A control
-/// client attaches, and its reader then stops. A runs `seq 1 2000000` and
+/// client attaches. A `continue` before any pause gets an `error` line with
+/// `not_paused` and its ID. The reader of the control client then stops. A runs `seq 1 2000000` and
 /// a marker. A shows the marker before the reader of the control client
 /// resumes, 10 seconds later. The output reaches A without a gap of 3
 /// seconds. A wait for the paused client would take the 5 seconds of the
@@ -687,7 +688,9 @@ async fn latest_interactive_sets_size() {
 ///
 /// Falsification: let the pane read no pty output while a client holds
 /// more than 64 events (`pane::run`). A then waits for the paused client,
-/// and the gap assertion goes RED.
+/// and the gap assertion goes RED. Let `LineRenderer::continue_request`
+/// give nothing outside a pause. The early `continue` then gets no line,
+/// and the wait for its answer goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn paused_control_client() {
     let fixture = Fixture::start(1).await;
@@ -701,6 +704,13 @@ async fn paused_control_client() {
     let mut interactive = attach(&fixture, "flood", (80, 24), &log, "joined");
     let mut control = ControlClient::spawn(&fixture, "flood");
     control.until("snapshot");
+    control.send(r#"{"type":"continue","id":5}"#);
+    let early = control.until("error");
+    assert_eq!(
+        early["code"], "not_paused",
+        "a continue outside a pause: {early:?}"
+    );
+    assert_eq!(early["id"], 5, "the answer echoes the ID");
 
     control.hold_reads(true);
     let held = Instant::now();

@@ -17,8 +17,9 @@
 //! The client reads requests as JSON lines on the standard input:
 //! `scrollback`, `continue`, and `detach`. Each request carries an `id`,
 //! and the line of its answer carries the same `id`. A line that is no
-//! request gives an `error` line, and the client stays attached. The end
-//! of the standard input detaches.
+//! request gives an `error` line, and the client stays attached. A
+//! `continue` while the client is not paused gets an `error` line too, and
+//! it does not go to the holder. The end of the standard input detaches.
 //!
 //! The client holds no event that it cannot print. While the standard
 //! output takes no line, the client reads nothing of the Service. The
@@ -60,6 +61,12 @@ pub const ENCODING_BASE64: &str = "base64";
 /// The word is the code of a request with invalid parameters on the IPC
 /// socket of the Service.
 pub const ERR_INVALID_PARAMS: &str = "invalid_params";
+
+/// The error code of a `continue` request while the client is not paused.
+///
+/// Only the control client gives this code. A client is paused from its
+/// `pause` line until the snapshot after it.
+pub const ERR_NOT_PAUSED: &str = "not_paused";
 
 /// The longest request line of the standard input, in bytes.
 ///
@@ -154,6 +161,24 @@ impl LineRenderer {
     /// ID.
     pub fn asked_continue(&mut self, id: u32) {
         self.continue_id = Some(id);
+    }
+
+    /// Take one `continue` request.
+    ///
+    /// A paused client records the ID, and the answer is nothing: the
+    /// request goes to the holder. A client that is not paused gets the
+    /// answer line at once: an `error` line with `not_paused` and the ID.
+    /// The request then stays here.
+    pub fn continue_request(&mut self, id: u32, time_ms: u64) -> Option<String> {
+        if self.paused {
+            self.asked_continue(id);
+            return None;
+        }
+        let refused = Refused {
+            code: ERR_NOT_PAUSED,
+            id: Some(id),
+        };
+        Some(self.refusal(refused, time_ms))
     }
 
     /// Record a `detach`. `detached` echoes its ID. The end of the input
@@ -794,8 +819,10 @@ impl Control {
                 count,
             }),
             Ok(Some(Request::Continue { id })) => {
-                self.renderer.asked_continue(id);
-                self.outbox.push(SessionMsg::Continue {});
+                match self.renderer.continue_request(id, now_ms()) {
+                    Some(line) => self.waiting.push_back(line),
+                    None => self.outbox.push(SessionMsg::Continue {}),
+                }
             }
             Ok(Some(Request::Detach { id })) => self.detach(Some(id)),
             Err(refused) => {
@@ -1107,5 +1134,73 @@ mod tests {
             parse_request(r#"{"type":"scrollback","id":6,"start":0,"count":1,"pane":-2}"#),
             invalid(Some(6))
         );
+    }
+
+    /// A `continue` outside a pause gets `not_paused` with its ID.
+    ///
+    /// Before any `pause` a `continue` with ID 3 gives an `error` line at
+    /// once. The line carries the code `not_paused`, the ID 3, and the
+    /// common keys. The request stays in the client. After a `pause` line a
+    /// `continue` with ID 7 gives no line: it goes to the holder. The
+    /// snapshot after the pause echoes ID 7. A `continue` with ID 8 after
+    /// that snapshot gives `not_paused` again.
+    ///
+    /// Falsification: let `continue_request` give nothing when the client
+    /// is not paused. The request then gets no answer line, and the first
+    /// assertion goes RED.
+    #[test]
+    fn continue_outside_a_pause_gets_not_paused() {
+        let mut renderer = LineRenderer::new();
+        let time_ms = 1_790_000_000_123;
+        renderer.event(
+            &SessionMsg::Attached {
+                session: "0a1b2c3d".to_string(),
+                name: "work".to_string(),
+                pane: 3,
+                client: 9,
+            },
+            time_ms,
+        );
+        let refused = renderer
+            .continue_request(3, time_ms)
+            .map(|line| parsed(&line))
+            .expect("a continue outside a pause gets an answer line");
+        assert_eq!(refused["type"], TYPE_ERROR);
+        assert_eq!(refused["code"], ERR_NOT_PAUSED);
+        assert_eq!(refused["id"], 3, "the line echoes the ID");
+        assert_eq!(refused["v"], LINE_VERSION);
+        assert_eq!(refused["seq"], 2);
+        assert_eq!(refused["time_ms"], time_ms);
+        assert_eq!(refused["session"], "0a1b2c3d");
+        assert!(refused["pane"].is_null(), "{refused:?}");
+
+        renderer.event(&SessionMsg::Pause { pane: 3 }, time_ms);
+        assert_eq!(
+            renderer.continue_request(7, time_ms),
+            None,
+            "a paused client sends the continue on"
+        );
+        let snapshot = renderer
+            .event(
+                &SessionMsg::Snapshot {
+                    pane: 3,
+                    cols: 80,
+                    rows: 24,
+                    cursor: Cursor { col: 0, row: 0 },
+                    modes: 0,
+                    data: b"after".to_vec(),
+                    more: false,
+                },
+                time_ms,
+            )
+            .map(|line| parsed(&line))
+            .expect("the snapshot gives a line");
+        assert_eq!(snapshot["id"], 7, "the snapshot answers the continue");
+        let again = renderer
+            .continue_request(8, time_ms)
+            .map(|line| parsed(&line))
+            .expect("the snapshot ended the pause");
+        assert_eq!(again["code"], ERR_NOT_PAUSED);
+        assert_eq!(again["id"], 8);
     }
 }
