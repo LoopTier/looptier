@@ -913,14 +913,17 @@ async fn numbered_session(
 /// past the end is cut: from line 4970, 7 lines come; from line 4977 and
 /// from the largest start, none. The Target then sets
 /// `terminal.scrollback_lines` to 0: a new session that prints 200 lines
-/// keeps none. With 10 000, a new session that prints 12 000 lines keeps
-/// 9977 lines: numbers 2001 to 11 977.
+/// keeps none. With 10 000, a new session prints 10 024 lines, so 10 001
+/// lines went into the scrollback. The first trim dropped 1000 lines, and
+/// the scrollback keeps 9001 lines: numbers 1001 to 10 001.
 ///
 /// Falsification: let the holder ignore the config file and use the
 /// default cap (`Holder::scrollback_lines`). The session with the cap 0
 /// then keeps lines, and its assertion goes RED. Let the pane start a
 /// fetch one line late. The first fetch then starts at 7002, and the
-/// first assertion goes RED.
+/// first assertion goes RED. Let the grid drop a fifth at the cap. The
+/// session with the cap 10 000 then keeps 8001 lines, and its count
+/// assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scrollback_fetch() {
     let fixture = Fixture::start(1).await;
@@ -966,13 +969,16 @@ async fn scrollback_fetch() {
     control.close_input();
     detach(&mut interactive);
 
+    // One line past the cap drops the oldest tenth. This count tells the
+    // ten percent trim from other trims.
     set_scrollback_lines(fixture.target.dir(), 10_000);
-    let (mut interactive, mut control) = numbered_session(&fixture, "most", 12_000, &log).await;
+    let (mut interactive, mut control) = numbered_session(&fixture, "most", 10_024, &log).await;
+    let pushed = 10_024 - 23;
     let kept = trimmed_len(pushed, 10_000);
-    assert_eq!(kept, 9977);
+    assert_eq!(kept, 9001);
     let all = fetch(&mut control, 1, 0, u32::MAX);
     assert_eq!(all.len(), kept, "the config key sets the cap");
-    assert_eq!(all.first(), Some(&colored(pushed - kept + 1)));
+    assert_eq!(all.first(), Some(&colored(1001)));
     assert_eq!(all.last(), Some(&colored(pushed)));
     control.close_input();
     let status = control.wait_exit(PTY_BOUND);

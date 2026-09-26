@@ -36,6 +36,12 @@ fn texts(lines: &[Vec<u8>]) -> Vec<String> {
     lines.iter().map(|l| strip_escapes(l)).collect()
 }
 
+/// The line cap keeps 90 to 100 percent of its lines: at the cap the
+/// oldest tenth goes. A fetch gives colored lines in order and cuts a
+/// range past the end. The cap follows the setting from 0 to 10 000.
+///
+/// Falsification: let `History::push` drop a fifth at the cap. One line
+/// past the cap then leaves 4001 lines, and that assertion goes RED.
 #[test]
 fn cap_and_trim() {
     let grid = numbered(DEFAULT_SCROLLBACK_LINES, 12_000);
@@ -49,6 +55,12 @@ fn cap_and_trim() {
     assert_eq!(grid.scrollback(0, 1), [colored(oldest)]);
     assert_eq!(grid.scrollback(len - 1, 1), [colored(11_976)]);
     assert_eq!(grid.state().text(0), "line 11977");
+
+    // One line past the cap drops the oldest tenth: 500 lines. This count
+    // tells the ten percent trim from other trims.
+    let short = numbered(DEFAULT_SCROLLBACK_LINES, 5000 + 24);
+    assert_eq!(short.history_len(), 4501);
+    assert_eq!(short.scrollback(0, 1), [colored(500)]);
 
     // A fetch returns colored lines in order, oldest first.
     let first: Vec<Vec<u8>> = (oldest..oldest + 100).map(colored).collect();
@@ -83,6 +95,12 @@ fn a_wide_character_appears_once_in_a_fetched_line() {
     assert_eq!(texts(&grid.scrollback(0, 1)), ["中文 e\u{301}"]);
 }
 
+/// The byte budget bounds the scrollback of a 200-column pane of RGB text,
+/// and the visible rows do not count against it.
+///
+/// Falsification: let `History::push` keep 300 000 bytes of the budget
+/// free, as if a visible screen counted. The first trim then comes before
+/// the scrollback reaches the budget, and that assertion goes RED.
 #[test]
 fn byte_budget() {
     // A 200-column pane full of RGB text: every cell is an extended cell.
@@ -90,11 +108,30 @@ fn byte_budget() {
     let text: String = (0..200)
         .map(|i| char::from(b'a' + (i % 26) as u8))
         .collect();
+    let (mut last_len, mut trimmed, mut before) = (0, false, (0, 1));
     for n in 0..12_000_u32 {
         let (r, g, b) = (n % 256, n / 256 % 256, 7);
         grid.feed(format!("\x1b[38;2;{r};{g};{b};48;2;{b};{g};{r}m{text}\r\n").as_bytes());
+        let len = grid.history_len();
+        if !trimmed {
+            trimmed = len < last_len;
+            if !trimmed {
+                before = (grid.history_bytes(), len);
+            }
+        }
+        last_len = len;
     }
-    // The budget bounds the scrollback. The visible rows do not count.
+    // The first trim comes when the scrollback alone reaches the budget:
+    // one more line of the same size passes it. The visible rows thus do
+    // not count.
+    assert!(trimmed, "the budget trims the scrollback");
+    let (bytes, lines) = before;
+    let line = bytes / lines;
+    assert!(
+        bytes + line > MEMORY_BUDGET_BYTES,
+        "the first trim came at {bytes} bytes, with lines of {line} bytes"
+    );
+    // The budget bounds the scrollback.
     let history = grid.history_bytes();
     assert!(
         history < MEMORY_BUDGET_BYTES,
