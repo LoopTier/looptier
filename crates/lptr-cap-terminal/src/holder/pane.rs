@@ -510,7 +510,7 @@ pub(crate) enum PaneCmd {
     /// A scrollback fetch of a client.
     ///
     /// The task puts the answer in the queue of the client. It then sends
-    /// the mark of the queue on `done`, so the caller can wait until the
+    /// the mark of the queue on `done`. The caller can then wait until the
     /// answer left the queue. A client that left gets no answer.
     Scrollback {
         /// The client ID.

@@ -95,8 +95,8 @@ fn a_wide_character_appears_once_in_a_fetched_line() {
     assert_eq!(texts(&grid.scrollback(0, 1)), ["中文 e\u{301}"]);
 }
 
-/// The byte budget bounds the scrollback of a 200-column pane of RGB text,
-/// and the visible rows do not count against it.
+/// The byte budget bounds the scrollback of a 200-column pane of RGB text.
+/// The visible rows do not count against it.
 ///
 /// Falsification: let `History::push` keep 300 000 bytes of the budget
 /// free, as if a visible screen counted. The first trim then comes before

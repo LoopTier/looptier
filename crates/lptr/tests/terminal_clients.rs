@@ -910,8 +910,8 @@ async fn numbered_session(
 /// drops its oldest tenth, so it keeps 4977 lines: numbers 7001 to 11 977.
 /// The fetch of lines 0 to 100 gives numbers 7001 to 7100 as colored text,
 /// in order. A fetch with the largest count gives all 4977 lines. A range
-/// past the end is cut: from line 4970, 7 lines come; from line 4977 and
-/// from the largest start, none. The Target then sets
+/// past the end is cut: from line 4970, 7 lines come. From line 4977 and
+/// from the largest start, no line comes. The Target then sets
 /// `terminal.scrollback_lines` to 0: a new session that prints 200 lines
 /// keeps none. With 10 000, a new session prints 10 024 lines, so 10 001
 /// lines went into the scrollback. The first trim dropped 1000 lines, and

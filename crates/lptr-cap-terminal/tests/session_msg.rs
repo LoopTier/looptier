@@ -967,9 +967,9 @@ fn trailing_bytes_rejected() {
 /// Hostile bodies fail the decode.
 ///
 /// The cases cover an unknown type, a missing type, and a missing field.
-/// They cover a field of the wrong type and a number out of range, also a
-/// negative start and a count past `u32` of a scrollback fetch. They
-/// also cover a body that is no map, a cut body, and a deep nest.
+/// They cover a field of the wrong type and a number out of range. A
+/// scrollback fetch with a negative start or a count past `u32` fails too.
+/// They also cover a body that is no map, a cut body, and a deep nest.
 ///
 /// Falsification: give the `pane` field of `Output` a serde default. The
 /// body without a pane then decodes, and its assertion goes RED.

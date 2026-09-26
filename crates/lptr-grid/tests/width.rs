@@ -27,9 +27,9 @@ fn after(bytes: &[u8]) -> State {
     grid.state()
 }
 
-/// Wide characters take two cells, a combining mark joins the cell before
-/// it, and a write over half of a wide character clears both cells. The
-/// corpus stream of wide characters gives its hand-written result.
+/// Wide characters take two cells, and a combining mark joins the cell
+/// before it. A write over half of a wide character clears both cells.
+/// The corpus stream of wide characters gives its hand-written result.
 ///
 /// Falsification: let `Screen::overwrite` keep the character of a padding
 /// cell. The write at the second column then leaves the first column, and

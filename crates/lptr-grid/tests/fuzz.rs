@@ -21,13 +21,14 @@ fn run<'a>(
     (grid.state(), grid.scrollback(0, usize::MAX), replies)
 }
 
-/// Each stream of the corpus and each stress stream gives the same grid,
-/// scrollback, and replies for every cut into two parts and for one byte
-/// at a time.
+/// Each stream gives one result for every cut into two parts. It gives
+/// the same result for one byte at a time. The result is the grid, the
+/// scrollback, and the replies. The streams are the corpus and the stress
+/// streams.
 ///
 /// Falsification: let `Decoder::feed` start a new parser when the last
 /// feed cut a character. The feed of one byte at a time then loses the
-/// first wide character of the corpus, and the test goes RED.
+/// first wide character of the corpus. The test goes RED.
 #[test]
 fn chunk_boundaries() {
     for stream in streams::every() {

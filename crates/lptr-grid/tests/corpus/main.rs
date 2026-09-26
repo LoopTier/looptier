@@ -3,12 +3,13 @@
 
 mod cases;
 
-/// Each stream of the corpus gives its expected result: the rows, the
-/// colors and attributes, the cursor, the modes, the wrap flags, and the
-/// other parts that a case names.
+/// Each stream of the corpus gives its expected result. The result gives
+/// the rows, the colors and attributes, the cursor, and the modes. It also
+/// gives the wrap flags and the other parts that a case names.
 ///
-/// Falsification, one mutation of the grid at a time:
-/// - `Screen::linefeed` sets no wrap flag: the plain text and the wide
+/// Falsification: each item is one mutation of the grid.
+///
+/// - `Screen::linefeed` sets no wrap flag. The plain text and the wide
 ///   characters go RED.
 /// - SGR 22 clears bold only: the colors and attributes go RED.
 /// - A region scroll moves no row into the scrollback: the scroll region

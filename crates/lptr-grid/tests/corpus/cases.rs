@@ -124,7 +124,7 @@ pub fn all() -> Vec<Case> {
 /// tmux: `screen_write_collect_add` wraps when the cursor stands past the
 /// last column: `screen_write_linefeed` with `wrapped` set marks the row.
 /// A row that the text fills exactly keeps the cursor on the pending-wrap
-/// column, so the CR and LF after it set no flag. At the bottom,
+/// column. The CR and LF after it thus set no flag. At the bottom,
 /// `screen_write_linefeed` calls `grid_view_scroll_region_up`, and
 /// `grid_scroll_history` moves the top row into the scrollback. The wrap
 /// flag moves with its row.
@@ -147,8 +147,9 @@ fn plain_text() -> Case {
 
 /// The 16, 256, and direct colors, the colon forms, and the attributes.
 ///
-/// tmux: `input_csi_dispatch_sgr` sets the basic colors 30 to 37 and 40
-/// to 47, the bright colors 90 to 97 and 100 to 107, and the attributes.
+/// tmux: `input_csi_dispatch_sgr` sets the attributes and the basic colors
+/// 30 to 37 and 40 to 47. It also sets the bright colors 90 to 97 and 100
+/// to 107.
 /// 22 clears bold and faint, and 23 to 29 clear one attribute each. 39,
 /// 49, and 59 reset a color. `input_csi_dispatch_sgr_256_do` and
 /// `input_csi_dispatch_sgr_rgb_do` set the palette and direct colors.
@@ -333,7 +334,7 @@ fn colors_and_attributes() -> Case {
 /// background.
 ///
 /// tmux: `screen_write_cursormove` (CUP, HVP, CHA, VPA) clamps to the
-/// screen and keeps a coordinate of -1; VPA thus keeps the pending-wrap
+/// screen and keeps a coordinate of -1. VPA thus keeps the pending-wrap
 /// column. `screen_write_cursorup`, `_cursordown`, `_cursorright`, and
 /// `_cursorleft` clamp the count. `screen_write_clearendofline`,
 /// `_clearstartofline` (the cursor cell too), `_clearline`,
@@ -375,7 +376,7 @@ fn cursor_moves_and_erase() -> Case {
 /// home. At the region bottom, `screen_write_linefeed` calls
 /// `grid_view_scroll_region_up`. With the history on,
 /// `grid_scroll_history_region` moves the top row of the region into the
-/// scrollback, also for a region smaller than the screen.
+/// scrollback. This also holds for a region smaller than the screen.
 /// `screen_write_scrollup` (SU) does the same. `screen_write_reverseindex`
 /// at the region top and `screen_write_scrolldown` (SD) call
 /// `grid_view_scroll_region_down`, which never touches the scrollback.
@@ -438,10 +439,10 @@ fn alternate_bytes() -> String {
 
 /// A program on the alternate screen.
 ///
-/// tmux: `screen_alternate_on` copies the visible rows aside, saves the
-/// cursor and the pen for mode 1049, clears the screen, and turns the
-/// history off. A line feed at the bottom then goes through
-/// `grid_view_scroll_region_up` without the history: the top row goes
+/// tmux: `screen_alternate_on` copies the visible rows aside. For mode
+/// 1049 it saves the cursor and the pen. It then clears the screen and
+/// turns the history off. A line feed at the bottom then goes through
+/// `grid_view_scroll_region_up` without the history. The top row goes
 /// away, and the scrollback gets nothing.
 fn alternate_screen_on() -> Case {
     Case {
@@ -492,7 +493,7 @@ fn alternate_screen_off() -> Case {
 /// tmux: `screen_reset_tabs` sets a stop at every eighth column. The HT
 /// case of `input_c0_dispatch` moves to the next stop, or to the last
 /// column when no stop is left. Over an empty span, tmux also stores a
-/// tab cell there (`grid_set_tab`); the grid keeps empty cells, and the
+/// tab cell there (`grid_set_tab`). The grid keeps empty cells, and the
 /// visible row is the same. The HTS case of `input_esc_dispatch` sets a
 /// stop. The TBC case of `input_csi_dispatch` clears the stop at the
 /// cursor (0) or every stop (3). The CBT case moves back one stop for
@@ -517,9 +518,9 @@ fn tab_stops() -> Case {
     }
 }
 
-/// Wide CJK characters, a combining mark, an emoji of the override list,
-/// writes over half of a wide character, and a wide character at the
-/// right margin.
+/// Wide CJK characters, a combining mark, and an emoji of the override
+/// list. Then writes over half of a wide character, and a wide character
+/// at the right margin.
 ///
 /// tmux: `utf8_width` gives two columns to CJK characters, and its list
 /// `utf8_default_width_cache` gives two to U+270C VICTORY HAND.
@@ -527,9 +528,9 @@ fn tab_stops() -> Case {
 /// wide character that does not fit wraps, and the last column stays
 /// empty. `screen_write_combine` joins a zero-width mark to the cell
 /// before the cursor. `screen_write_collect_end` clears both columns of a
-/// wide character when a write covers one of them: the write at a
-/// padding cell clears the character, and the write at the first column
-/// clears the padding cell.
+/// wide character when a write covers one of them. A write at a padding
+/// cell clears the character. A write at the first column clears the
+/// padding cell.
 fn wide_characters() -> Case {
     let mut s = String::new();
     s.push_str("中文e\u{301}\u{270C}x\r\n");
@@ -565,8 +566,8 @@ fn wide_characters() -> Case {
 /// Origin mode in a scroll region, and text with automatic wrap off.
 ///
 /// tmux: the DECOM cases of `input_csi_dispatch_sm_private` and
-/// `input_csi_dispatch_rm_private` set or clear the mode and move the
-/// cursor home through `screen_write_cursormove` with `origin` set. In
+/// `input_csi_dispatch_rm_private` set or clear the mode. They then move
+/// the cursor home through `screen_write_cursormove` with `origin` set. In
 /// origin mode, `screen_write_cursormove` counts rows from the region top
 /// and stops at the region bottom. With wrap off, `screen_write_cell`
 /// keeps the cursor on the last column, so each new character replaces

@@ -87,9 +87,9 @@ fn small_panes_rebuild_the_last_wrap_flag() {
     }
 }
 
-/// The snapshot of each stream of the corpus and of each stress stream
-/// rebuilds the same state in a new grid. This holds at the end, at every
-/// cut, and in panes of one and two rows. Small panes with a wrapped last
+/// The snapshot of each stream rebuilds the same state in a new grid. The
+/// streams are the corpus and the stress streams. This holds at the end,
+/// at every cut, and in panes of one and two rows. Small panes with a wrapped last
 /// row and a snapshot larger than one frame body follow.
 ///
 /// Falsification: let the snapshot encoder skip the tab stops. The corpus
