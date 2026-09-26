@@ -836,9 +836,9 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 
 /// A name that no session holds gives `session_not_found`.
 ///
-/// Without a holder, `show`, `stop`, `exec --session` (with and without
-/// `--async`), and `attach` of an unknown name each print the not-found
-/// line. Each exits with code 1. None of them starts a holder. With a
+/// Without a holder, five commands name an unknown name: `show`, `stop`,
+/// `attach`, and `exec --session` with and without `--async`. Each prints
+/// the not-found line. Each exits with code 1. None of them starts a holder. With a
 /// running session `real`, each gives the same answer, and `real` runs on
 /// with its shell.
 ///

@@ -1637,8 +1637,7 @@ where
 /// The clock stands still, and the session task runs only when the case
 /// polls it. The task sends its PINGs after 15 and 30 seconds of silence.
 /// At 44 seconds the peer writes one PING. The clock then passes the close
-/// of the silence at 45 seconds, and only then the case polls the task
-/// again. That poll finds the frame and the passed deadline at the same
+/// of the silence at 45 seconds. Only then the case polls the task again. That poll finds the frame and the passed deadline at the same
 /// time. The task reads the frame first: the Session stays, and it answers
 /// the PING. The select picks among its ready arms at random, so the case
 /// runs 24 rounds.

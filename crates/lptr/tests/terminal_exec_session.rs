@@ -132,8 +132,8 @@ fn canonical(path: &str) -> PathBuf {
         .expect("the path must resolve")
 }
 
-/// A command in a named session runs in the directory of the pane shell,
-/// with the environment that the shell started with.
+/// A command in a named session runs in the directory of the pane shell.
+/// It gets the environment that the shell started with.
 ///
 /// The pane shell changes to `/tmp` and exports `X`. A program then reads
 /// every byte of the pty in raw mode and logs it. `exec --session` runs
@@ -243,8 +243,8 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
     }
 }
 
-/// The asynchronous form gives a handle at once, and one read of the
-/// handle gives the whole output and the code.
+/// The asynchronous form gives a handle at once. One read of the handle
+/// gives the whole output and the code.
 ///
 /// `--async -- sleep 2; seq 1 3000000; exit 5` prints only `s:1`. The read
 /// waits for the end and prints every number, and it exits with 5. A
@@ -407,7 +407,8 @@ async fn async_handle_and_result() {
 ///
 /// The command writes `a` on its output and the byte `ff` on its error
 /// output, then exits with 2. The JSON lines hold one `output` line per
-/// block, with the byte rule of the control client, and one `exit` line.
+/// block and one `exit` line. The blocks follow the byte rule of the
+/// control client.
 /// A command that a signal ends gives an `exit` line with the signal and
 /// the code 128 plus the number.
 ///

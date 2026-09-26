@@ -317,7 +317,7 @@ where
 /// Send a command and read its stream with no deadline at all.
 ///
 /// A result read waits for the end of a remote command before its first
-/// message, and that end can come after any time. The call is
+/// message. That end can come after any time. The call is
 /// [`call_stream`] without the deadline of the first message. The person
 /// ends a wait with the stop.
 pub async fn call_stream_unbounded<F>(

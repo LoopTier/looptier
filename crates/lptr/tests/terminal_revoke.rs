@@ -225,9 +225,9 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 /// Falsification: drop the `close_flows_of` call of
 /// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`). The
 /// attachment then ends only with the Session, after the grace of the
-/// command, and the one-second assertion goes RED. Let the Controller
-/// watch of a synchronous child (`watch_controller` in the holder) ask for
-/// no end: the synchronous child then runs on, and its assertion goes RED.
+/// command, and the one-second assertion goes RED. Let `watch_controller`
+/// of the holder ask for no end. The synchronous child then runs on, and
+/// its assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_keeps_sessions() {
     let fixture = Fixture::start(2).await;

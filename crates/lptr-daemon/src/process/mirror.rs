@@ -250,8 +250,8 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
 ///
 /// One show answer per session gives its children. A session that ended
 /// since the list gives none. A show that fails, or that passes
-/// [`LIST_BOUND`], gives none too: the feed events that follow still
-/// add each child that starts later.
+/// [`LIST_BOUND`], gives none too. The feed events that follow still add
+/// each child that starts later.
 async fn read_children(data_dir: &std::path::Path, sessions: &[HolderEntry]) -> Vec<HolderEntry> {
     let mut children = Vec::new();
     for session in sessions {
@@ -329,8 +329,9 @@ async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry)
 /// The registry entry of one exec child.
 ///
 /// The entry names the child by its ID and its session by the session
-/// ID. It also names the Controller that started it, the start time, the
-/// directory, the command text, and the process ID of its shell.
+/// ID. It also names the Controller that started it and the start time.
+/// The directory, the command text, and the process ID of its shell
+/// follow.
 pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
     HolderEntry {
         id: child.id.clone(),

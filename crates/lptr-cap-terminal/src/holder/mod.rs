@@ -438,7 +438,7 @@ impl Holder {
     /// current directory of the pane shell at this call. The child starts
     /// outside the lock of the table. A session that ended in between ends
     /// the child at once and gives `session_not_found`. The child then
-    /// enters its session with a new ID, and an asynchronous child gets
+    /// enters its session with a new ID. An asynchronous child also gets
     /// the next handle of the session.
     ///
     /// A failure gives the error code of the session protocol and leaves

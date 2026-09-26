@@ -932,7 +932,7 @@ pub(crate) unsafe fn reset_signals() -> io::Result<()> {
 /// through the environment.
 ///
 /// The child starts with the default action of each signal and an empty
-/// signal mask, as the child of a pane does. A Service that runs with
+/// signal mask. The child of a pane does the same. A Service that runs with
 /// SIGHUP or SIGTERM ignored thus passes nothing on.
 ///
 /// The child inherits no descriptor of the Service above the standard

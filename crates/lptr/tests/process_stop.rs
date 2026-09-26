@@ -819,9 +819,9 @@ fn process_rows(output: &Output) -> Vec<serde_json::Value> {
 /// the terminal kind per session. Its ID is the session ID. It names the
 /// creator, the shell PID, the shell as the command, and the start directory.
 /// It holds no `session` field. An asynchronous exec child of the first
-/// session gets one entry too: its own ID, the calling Controller, the
-/// command, the directory of the pane shell, its PID, and the session ID in
-/// the `session` field. `process show` gives the same entry. After a stop
+/// session gets one entry too. The entry names its own ID, the calling
+/// Controller, the command, and the directory of the pane shell. It also
+/// names its PID, and the `session` field holds the session ID. `process show` gives the same entry. After a stop
 /// and a start of the Service the list holds the same rows, the child
 /// included. `process stop` of each session entry then names its end. The
 /// ends are signal 1, the own code 7, and the shell that still runs as

@@ -3150,8 +3150,8 @@ impl Liveness {
 
 /// Take the next read of the peer: the read that waits, or a new one.
 ///
-/// The frame reader keeps the bytes of a frame in progress, so the loop
-/// can drop this future on any turn.
+/// The frame reader keeps the bytes of a frame in progress. The loop can
+/// thus drop this future on any turn.
 async fn next_read<S>(
     waiting: &mut Option<Result<Vec<u8>, lptr_secure::SecureError>>,
     reader: &mut lptr_secure::session::FrameReader,

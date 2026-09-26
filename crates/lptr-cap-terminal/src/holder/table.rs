@@ -58,8 +58,8 @@ pub(crate) struct SessionEntry {
 /// One exec child of a session.
 ///
 /// A synchronous child leaves at its end. An asynchronous child stays
-/// with its end and its result until one read takes the result, or until
-/// the session ends.
+/// with its end and its result. It leaves when one read takes the result,
+/// or when the session ends.
 #[derive(Debug)]
 pub(crate) struct ChildEntry {
     /// The fields that a show answer and the watch feed carry.

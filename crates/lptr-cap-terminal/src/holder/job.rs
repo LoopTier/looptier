@@ -604,9 +604,9 @@ async fn write_messages(mut queue: mpsc::Receiver<SessionMsg>, mut writer: Owned
 
 /// Read the Controller of one synchronous exec.
 ///
-/// `exec_stop` asks for the end of the child. Every other message, and the
-/// end of the connection, ask for it too: the stream of the child is gone
-/// or broken.
+/// `exec_stop` asks for the end of the child. Every other message asks for
+/// it too, and so does the end of the connection. The stream of the child
+/// is then gone or broken.
 async fn watch_controller(mut reader: OwnedReadHalf, stop: StopSignal) {
     let _ = socket::read_msg(&mut reader).await;
     stop.ask();
@@ -617,9 +617,9 @@ async fn watch_controller(mut reader: OwnedReadHalf, stop: StopSignal) {
 /// The read waits until the child ends. It then sends each output block
 /// as `exec_output`, in order, and one `exec_exit`. The holder deletes the
 /// result after the last write. A handle without a result gives
-/// `result_not_found`: a handle that never existed, a second read, a read
-/// that another read took first, and a handle whose terminal session
-/// ended.
+/// `result_not_found`. Four cases have no result: a handle that never
+/// existed, and a second read. A read that another read took first, and a
+/// handle whose terminal session ended.
 ///
 /// The end of the connection during the wait changes nothing: the child
 /// and its result stay. A write that fails puts the result back, so a
@@ -733,7 +733,8 @@ mod tests {
     }
 
     /// The child starts with the default action of each signal and an
-    /// empty mask, also when the holder ignores SIGHUP and SIGTERM.
+    /// empty mask. This holds also when the holder ignores SIGHUP and
+    /// SIGTERM.
     ///
     /// The holder ignores SIGHUP and SIGTERM. A child reports the action
     /// of both signals and the mask of SIGHUP: none is ignored or blocked.
@@ -783,7 +784,7 @@ mod tests {
     /// The exit of the shell ends a member that it left in its group.
     ///
     /// The command starts a sleeper in the background and exits with 7.
-    /// The child ends with code 7 within the end bound, and the sleeper is
+    /// The child ends with code 7 within the end bound. The sleeper is
     /// gone: no process of the group outlives the child.
     ///
     /// Falsification: let the leader arm of `run` treat the group as gone
@@ -818,8 +819,8 @@ mod tests {
     ///
     /// A child writes 8 MiB and exits with 5. The cell keeps every byte
     /// and records the code. A second child runs, and the end of its
-    /// session drops its result: the state is gone, and the cell keeps no
-    /// byte.
+    /// session drops its result. The state is then gone, and the cell
+    /// keeps no byte.
     ///
     /// Falsification: let `ResultCell::push` keep only the last block.
     /// The byte count then goes RED.

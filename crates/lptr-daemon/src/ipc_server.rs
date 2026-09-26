@@ -574,7 +574,7 @@ async fn handle_terminal_exec_flow(
 ///
 /// The flow asks the Target for the result of one handle. The client
 /// reads one update per block of output and one final with the exit
-/// status. A stop of the client ends the read only: the stream closes,
+/// status. A stop of the client ends the read only. The stream closes,
 /// and the child and its result stay on the Target.
 async fn handle_terminal_result_flow(
     daemon: &Arc<Daemon>,

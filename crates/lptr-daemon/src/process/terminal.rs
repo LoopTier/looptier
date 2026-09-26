@@ -609,9 +609,8 @@ fn starts_holder(request: &SessionMsg) -> bool {
 
 /// Answer a request that no holder serves.
 ///
-/// Without a holder, a list shows no session, a result read names no
-/// result, and every other request that starts no holder names no
-/// session. A holder of another protocol
+/// Without a holder, a list shows no session, and a result read names no
+/// result. Every other request that starts no holder names no session. A holder of another protocol
 /// range makes the list show `needs_restart`, and every other request
 /// gets `holder_version`. Every other fault gives `holder_unavailable`:
 /// the start failed, or the holder did not answer. One warn line then

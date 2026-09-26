@@ -190,8 +190,8 @@ fn tailnet_address(show_out: &str) -> String {
 
 /// Two Services on one headscale tailnet, and the grant of the Target.
 ///
-/// The fields drop in their order: the Services first, then the tailnet,
-/// then the holder of the Target, then the data directories.
+/// The fields drop in their order. The Services go first, then the
+/// tailnet. The holder of the Target and the data directories go last.
 #[cfg(feature = "net-tailscale")]
 struct HeadscaleEnds {
     /// The Service of the Controller.
@@ -350,14 +350,14 @@ fn count_zeros(
 }
 
 /// One synchronous exec in a terminal session streams more than one
-/// gibibyte over a headscale tailnet across a key update, with the exact
-/// count.
+/// gibibyte over a headscale tailnet. The count stays exact across a key
+/// update.
 ///
 /// The Target writes its debug records. The Controller starts the session
 /// `s` and runs `head -c 1073741825 /dev/zero` in it. The case counts the
-/// output as it arrives and holds no part of it. Every byte arrives, the
-/// exit code is 0, the error output stays empty, and the log of the Target
-/// names a key update. The path list names the overlay row as the active
+/// output as it arrives and holds no part of it. Every byte arrives, and
+/// the exit code is 0. The error output stays empty, and the log of the
+/// Target names a key update. The path list names the overlay row as the active
 /// path.
 ///
 /// Falsification: let the stream arm of `job::run` drop one block after

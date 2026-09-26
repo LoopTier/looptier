@@ -60,9 +60,9 @@ pub(crate) fn current_dir(pid: u32) -> io::Result<PathBuf> {
     // pattern is valid.
     let info = unsafe { info.assume_init() };
     let path = &info.pvi_cdir.vip_path;
-    // SAFETY: `path` is an array of arrays of `c_char` with no gaps, so it
-    // holds `size_of_val(path)` bytes in one block that lives as long as
-    // `info`.
+    // SAFETY: `path` is an array of arrays of `c_char` with no gaps. It
+    // thus holds `size_of_val(path)` bytes in one block. The block lives
+    // as long as `info`.
     let bytes = unsafe {
         std::slice::from_raw_parts(path.as_ptr().cast::<u8>(), std::mem::size_of_val(path))
     };
