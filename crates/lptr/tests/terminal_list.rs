@@ -584,9 +584,9 @@ fn session_of(pid: i32) -> i32 {
 /// (a) A normal shell with two clients logs SIGTERM. The stop returns within
 /// 5 seconds and names signal 1 or code 0. The close of the pty first wakes
 /// the read of the shell with an error, and it then sends SIGHUP. A shell
-/// that runs between the two steps reads the end of its input and exits with
-/// the code of its last command, 0. Both clients print the stopped line and
-/// exit with code 0. The shell is gone. (b) A shell that runs `trap '' HUP` runs
+/// can run between the two steps. It then reads the end of its input and
+/// exits with the code of its last command, 0. Both clients print the
+/// stopped line and exit with code 0. The shell is gone. (b) A shell that runs `trap '' HUP` runs
 /// on: the stop names it as process N, and N runs. (c) A shell that started a
 /// child with `setsid` ends by signal 1. The child runs on in its own
 /// session. The log of each program holds no SIGTERM, and each end names no
@@ -688,8 +688,8 @@ async fn stop_closes_the_pty() {
     );
     let signal_line = cat.getn1("msg-session-ended-signal", "signal", 1);
 
-    // (a) The normal shell ends within 5 seconds: by signal 1, or by its
-    // own exit when it read the end of its input first.
+    // (a) The normal shell ends within 5 seconds, by signal 1 or by its own
+    // exit. The own exit comes when it reads the end of its input first.
     assert_eq!(plain.code, 0, "the stop must pass: {}", plain.stderr);
     assert!(plain_took < STOP_BOUND, "(a) the stop took {plain_took:?}");
     let own_exit = cat.getn1("msg-session-ended-code", "code", 0);
