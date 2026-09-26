@@ -4378,9 +4378,10 @@ where
         Ok((is_dialer, mut invalidated)) => {
             let session_loop = async {
                 loop {
-                    // The time trigger needs a wake-up of its own. It never fires
-                    // without an application record since the last key install. The
-                    // wait then rests on the far deadline below.
+                    // The time trigger needs a wake-up. It shares the wake-up of
+                    // the liveness probe. It never fires without an application
+                    // record since the last key install. The wait then rests on
+                    // the far deadline below.
                     let key_update_at = key_update
                         .time_deadline()
                         .unwrap_or_else(|| tokio::time::Instant::now() + lptr_secure::TIME_TRIGGER);
@@ -4668,9 +4669,29 @@ where
                                 Err(_) => break SessionCloseReason::ProtocolViolation,
                             }
                         }
-                        _ = tokio::time::sleep_until(liveness.deadline()) => {
+                        // The two timers of this Session share one
+                        // wake-up. A due key update runs first, so the
+                        // order of the two never rests on chance.
+                        _ = tokio::time::sleep_until(liveness.deadline().min(key_update_at)) => {
+                            let now = tokio::time::Instant::now();
+                            if now >= key_update_at {
+                                // The refresh flushes the stream, so it is
+                                // a write of this session. The bound of one
+                                // write covers it.
+                                let deadline = now + write_stall;
+                                if let Err(reason) = refresh_traffic_keys_by(
+                                    &mut key_update,
+                                    &mut stream,
+                                    deadline,
+                                )
+                                .await
+                                {
+                                    break reason;
+                                }
+                                continue;
+                            }
                             // The peer sent no frame for the idle time.
-                            if liveness.step(tokio::time::Instant::now()) == LivenessStep::Close {
+                            if liveness.step(now) == LivenessStep::Close {
                                 break SessionCloseReason::PeerSilent;
                             }
                             // The PING takes the next token of this
@@ -4695,21 +4716,6 @@ where
                                 &mut key_update,
                                 &frame,
                                 write_stall,
-                            )
-                            .await
-                            {
-                                break reason;
-                            }
-                        }
-                        _ = tokio::time::sleep_until(key_update_at) => {
-                            // The refresh flushes the stream, so it is a
-                            // write of this session. The bound of one
-                            // write covers it.
-                            let deadline = tokio::time::Instant::now() + write_stall;
-                            if let Err(reason) = refresh_traffic_keys_by(
-                                &mut key_update,
-                                &mut stream,
-                                deadline,
                             )
                             .await
                             {
