@@ -251,7 +251,9 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 /// waits for the end and prints every number, and it exits with 5. A
 /// second read gives `result_not_found`. A second child gets `s:2`. The
 /// stop of the session ends that child within the end bound, and its
-/// handle gives `result_not_found`. Ctrl-C during a read exits with 130
+/// handle gives `result_not_found`. A new session then takes the name `s`.
+/// The old handle still gives `result_not_found`, and the next handle
+/// number is above the old ones. Ctrl-C during a read exits with 130
 /// and changes nothing: a later read gets the result. With `--json` the
 /// asynchronous form prints one `queued` line, and a read prints `output`
 /// lines and one `exit` line.
@@ -419,6 +421,32 @@ async fn async_handle_and_result() {
         "{}",
         gone.stderr
     );
+
+    // A new session takes the name. The old handle never reaches it, and
+    // its numbers go on above the old ones.
+    new_session(&fixture, "s", start.path()).await;
+    let old = terminal(&fixture, &["result", "s:3"]).await;
+    assert_eq!(old.code, 1, "the old handle names no result");
+    assert!(
+        squash(&old.stderr).contains(&squash(&cat.get("error-result-not-found"))),
+        "{}",
+        old.stderr
+    );
+    let renewed = terminal(
+        &fixture,
+        &["exec", "--session", "s", "--async", "--", "exit", "0"],
+    )
+    .await;
+    assert_eq!(renewed.code, 0, "{}", renewed.stderr);
+    let number: u64 = renewed
+        .stdout_text()
+        .trim_end()
+        .strip_prefix("s:")
+        .and_then(|number| number.parse().ok())
+        .expect("a handle of the session s");
+    assert!(number > 3, "the number is above the old ones: {number}");
+    let stopped = terminal(&fixture, &["stop", "s"]).await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
 }
 
 /// The JSON form of a synchronous command, with bytes that are no UTF-8.
