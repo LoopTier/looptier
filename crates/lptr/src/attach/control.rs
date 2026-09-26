@@ -1233,8 +1233,8 @@ mod tests {
     /// line takes the byte rule of the output, and no byte is lost.
     ///
     /// Falsification: let `ScrollbackJoin::take` drop the data of a
-    /// `scrollback_more`. The long line then comes back short, and the
-    /// equality assertion goes RED.
+    /// `scrollback_more`. The joined stream then misses bytes, and the
+    /// test goes RED.
     #[test]
     fn scrollback_parts_join_before_the_lines_split() {
         let mut renderer = LineRenderer::new();
@@ -1311,7 +1311,7 @@ mod tests {
     /// protocol error, and no line.
     ///
     /// Falsification: let `event` render a message whose join failed as
-    /// another event. The part after `more: false` then gives no error,
+    /// another event. The part of another request then gives no error,
     /// and its assertion goes RED.
     #[test]
     fn scrollback_out_of_order_is_a_protocol_error() {

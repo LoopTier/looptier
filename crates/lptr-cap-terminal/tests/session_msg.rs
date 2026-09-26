@@ -1313,8 +1313,8 @@ fn part_data(part: &SessionMsg) -> &[u8] {
 /// empty answer is one empty message and no line. One empty line is one
 /// line feed. A scrollback of 10 000 empty lines gives 10 000 lines.
 ///
-/// Falsification: let `split_scrollback` drop its last part. The last
-/// message then carries `more: true`, and the assertions go RED.
+/// Falsification: let `split_scrollback` drop its last part. The stream
+/// then ends short, and the stream assertion goes RED.
 #[test]
 fn scrollback_split_fills_each_body() {
     let lines: Vec<Vec<u8>> = (0..5000u32)
@@ -1408,8 +1408,8 @@ fn colored_line(cols: u32, background: bool) -> (Vec<u8>, Vec<u8>) {
 /// hand, and no cell takes more than the cell bound.
 ///
 /// Falsification: let `split_scrollback` cut at line edges only and drop
-/// a line that fits in no body. The line then does not come back, and the
-/// equality assertion goes RED.
+/// a line that fits in no body. The line then takes no second part and
+/// does not come back, and the assertions go RED.
 #[test]
 fn scrollback_line_larger_than_a_body() {
     for (cols, background) in [(2000u16, true), (10_000u16, false)] {
@@ -1471,9 +1471,11 @@ fn the_longest_cell_stays_inside_the_cell_bound() {
 }
 
 /// The room of the first part of a scrollback answer, in bytes.
+///
+/// The probe splits many lines of one letter, so its first part is full.
 fn first_room() -> usize {
     let parts =
-        split_scrollback(1, 2, &[vec![b'a'; 2 * MAX_BODY_BYTES]]).expect("the split must pass");
+        split_scrollback(1, 2, &vec![b"a".to_vec(); MAX_BODY_BYTES]).expect("the split must pass");
     part_data(&parts[0]).len()
 }
 

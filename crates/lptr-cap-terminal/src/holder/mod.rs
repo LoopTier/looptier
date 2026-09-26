@@ -1982,8 +1982,8 @@ mod tests {
     /// unchanged.
     ///
     /// Falsification: let `split_scrollback` cut at line edges only and
-    /// drop a line that fits in no body. The line then does not come back,
-    /// and the assertion goes RED.
+    /// drop a line that fits in no body. The line then takes no second
+    /// part and does not come back, and the assertions go RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn scrollback_keeps_a_line_larger_than_a_body() {
         let dir = tempfile::tempdir().expect("the directory must open");
