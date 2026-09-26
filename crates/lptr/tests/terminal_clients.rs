@@ -813,3 +813,169 @@ impl ControlClient {
         line
     }
 }
+
+/// The colored text of numbered line `n`, as a scrollback fetch gives it.
+///
+/// The shell prints line `n` with the basic text color `n % 8`. The fetch
+/// starts each line with SGR 0 and ends it in the default style.
+fn colored(n: usize) -> Vec<u8> {
+    format!("\x1b[0;3{}mline {n}\x1b[0m", n % 8).into_bytes()
+}
+
+/// The length of a scrollback with the line cap `cap` after `pushed`
+/// lines. At the cap, the oldest tenth goes before the next line comes.
+fn trimmed_len(pushed: usize, cap: usize) -> usize {
+    let mut len = 0;
+    for _ in 0..pushed {
+        if len >= cap {
+            len -= (cap / 10).max(1);
+        }
+        len += 1;
+    }
+    len
+}
+
+/// Set the scrollback cap of the Target for the next session.
+fn set_scrollback_lines(dir: &Path, lines: usize) {
+    let path = dir.join(lptr_cap_terminal::config::CONFIG_NAME);
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    // An earlier section of this test is the last part of the file.
+    let kept = text.split("[terminal]").next().unwrap_or_default();
+    std::fs::write(
+        &path,
+        format!("{kept}[terminal]\nscrollback_lines = {lines}\n"),
+    )
+    .expect("the config file must take the cap");
+}
+
+/// Clear the screen and the scrollback of a session, then print numbered
+/// lines 1 to `count` in color.
+///
+/// The screen has 24 rows. After the output, the screen holds the last 23
+/// lines and the prompt, so `count - 23` lines went into the scrollback.
+fn print_numbered(client: &mut PtyClient, count: usize) {
+    client.type_bytes(
+        format!(
+            "printf '\\033[H\\033[2J\\033[3J'; seq 1 {count} | \
+             awk '{{printf \"\\033[3%dmline %d\\033[m\\n\", $1 % 8, $1}}'\r"
+        )
+        .as_bytes(),
+    );
+    assert!(
+        client.wait_text(&format!("line {count}"), LINE_BOUND),
+        "the shell must print the lines: {}",
+        client.screen_text()
+    );
+}
+
+/// Fetch a range of the scrollback through a control client, and return
+/// the decoded lines.
+fn fetch(control: &mut ControlClient, id: u32, start: u32, count: u32) -> Vec<Vec<u8>> {
+    control.send(&format!(
+        r#"{{"type":"scrollback","id":{id},"start":{start},"count":{count}}}"#
+    ));
+    let answer = control.until("scrollback_lines");
+    assert_eq!(answer["id"], id, "the answer echoes the ID");
+    assert!(answer["pane"].is_u64(), "a pane event: {answer:?}");
+    answer["lines"]
+        .as_array()
+        .expect("the answer carries its lines")
+        .iter()
+        .map(|line| data_of(line.as_object().expect("each line is an object")))
+        .collect()
+}
+
+/// Print lines into a new session with a cap, attach a control client,
+/// and return both clients.
+async fn numbered_session(
+    fixture: &Fixture,
+    name: &str,
+    count: usize,
+    log: &Path,
+) -> (PtyClient, ControlClient) {
+    new_session(fixture, name).await;
+    let mut interactive = attach(fixture, name, (80, 24), log, name);
+    print_numbered(&mut interactive, count);
+    let mut control = ControlClient::spawn(fixture, name);
+    control.until("snapshot");
+    (interactive, control)
+}
+
+/// The control client fetches the scrollback as colored text lines. The
+/// line cap follows the config key, with the ten percent trim.
+///
+/// Session `fetch` has the default cap of 5000 lines. The shell clears
+/// the screen and the scrollback and prints 12 000 numbered lines in color.
+/// 11 977 lines then went into the scrollback. At the cap, the scrollback
+/// drops its oldest tenth, so it keeps 4977 lines: numbers 7001 to 11 977.
+/// The fetch of lines 0 to 100 gives numbers 7001 to 7100 as colored text,
+/// in order. A fetch with the largest count gives all 4977 lines. A range
+/// past the end is cut: from line 4970, 7 lines come; from line 4977 and
+/// from the largest start, none. The Target then sets
+/// `terminal.scrollback_lines` to 0: a new session that prints 200 lines
+/// keeps none. With 10 000, a new session that prints 12 000 lines keeps
+/// 9977 lines: numbers 2001 to 11 977.
+///
+/// Falsification: let the holder ignore the config file and use the
+/// default cap (`Holder::scrollback_lines`). The session with the cap 0
+/// then keeps lines, and its assertion goes RED. Let the pane start a
+/// fetch one line late. The first fetch then starts at 7002, and the
+/// first assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scrollback_fetch() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let logs = tempfile::tempdir().expect("the directory must open");
+    let log = logs.path().join("interactive.jsonl");
+    let pushed = 12_000 - 23;
+
+    let (mut interactive, mut control) = numbered_session(&fixture, "fetch", 12_000, &log).await;
+    let kept = trimmed_len(pushed, 5000);
+    assert_eq!(kept, 4977, "the cap keeps 90 to 100 percent");
+    let oldest = pushed - kept + 1;
+    assert_eq!(oldest, 7001);
+    let first: Vec<Vec<u8>> = (oldest..oldest + 100).map(colored).collect();
+    assert_eq!(
+        fetch(&mut control, 1, 0, 100),
+        first,
+        "the first 100 lines are colored text in order"
+    );
+    let all = fetch(&mut control, 2, 0, u32::MAX);
+    assert_eq!(
+        all.len(),
+        kept,
+        "the scrollback follows the cap and the trim"
+    );
+    assert_eq!(all.first(), Some(&colored(oldest)));
+    assert_eq!(all.last(), Some(&colored(pushed)));
+    let tail: Vec<Vec<u8>> = (pushed - 6..=pushed).map(colored).collect();
+    assert_eq!(fetch(&mut control, 3, 4970, 100), tail, "a range is cut");
+    assert!(fetch(&mut control, 4, 4977, 10).is_empty(), "past the end");
+    assert!(fetch(&mut control, 5, u32::MAX, u32::MAX).is_empty());
+    control.close_input();
+    detach(&mut interactive);
+
+    set_scrollback_lines(fixture.target.dir(), 0);
+    let (mut interactive, mut control) = numbered_session(&fixture, "none", 200, &log).await;
+    assert!(
+        fetch(&mut control, 1, 0, u32::MAX).is_empty(),
+        "the cap 0 keeps no line"
+    );
+    control.close_input();
+    detach(&mut interactive);
+
+    set_scrollback_lines(fixture.target.dir(), 10_000);
+    let (mut interactive, mut control) = numbered_session(&fixture, "most", 12_000, &log).await;
+    let kept = trimmed_len(pushed, 10_000);
+    assert_eq!(kept, 9977);
+    let all = fetch(&mut control, 1, 0, u32::MAX);
+    assert_eq!(all.len(), kept, "the config key sets the cap");
+    assert_eq!(all.first(), Some(&colored(pushed - kept + 1)));
+    assert_eq!(all.last(), Some(&colored(pushed)));
+    control.close_input();
+    let status = control.wait_exit(PTY_BOUND);
+    assert_eq!(status.and_then(|status| status.code()), Some(0));
+    detach(&mut interactive);
+}
