@@ -21,9 +21,16 @@ fn run<'a>(
     (grid.state(), grid.scrollback(0, usize::MAX), replies)
 }
 
+/// Each stream of the corpus and each stress stream gives the same grid,
+/// scrollback, and replies for every cut into two parts and for one byte
+/// at a time.
+///
+/// Falsification: let `Decoder::feed` start a new parser when the last
+/// feed cut a character. The feed of one byte at a time then loses the
+/// first wide character of the corpus, and the test goes RED.
 #[test]
 fn chunk_boundaries() {
-    for stream in streams::all() {
+    for stream in streams::every() {
         let bytes = &stream.bytes;
         let whole = run(&stream, std::iter::once(bytes.as_slice()));
         let single = run(&stream, bytes.chunks(1));

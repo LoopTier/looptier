@@ -1,6 +1,10 @@
 //! Cell widths: wide characters, combining marks, the override list, and
 //! a write over half of a wide character.
 
+#[allow(dead_code)]
+#[path = "corpus/cases.rs"]
+mod cases;
+
 use lptr_grid::PaneGrid;
 use lptr_grid::testing::{CellView, State};
 
@@ -23,6 +27,13 @@ fn after(bytes: &[u8]) -> State {
     grid.state()
 }
 
+/// Wide characters take two cells, a combining mark joins the cell before
+/// it, and a write over half of a wide character clears both cells. The
+/// corpus stream of wide characters gives its hand-written result.
+///
+/// Falsification: let `Screen::overwrite` keep the character of a padding
+/// cell. The write at the second column then leaves the first column, and
+/// the half-overwrite assertions go RED.
 #[test]
 fn wide_and_combining() {
     // CJK characters take two cells: the character and a padding cell.
@@ -57,6 +68,14 @@ fn wide_and_combining() {
     let state = after("中文\x1b[1;2H字".as_bytes());
     assert_eq!(state.text(0), " 字");
     assert_eq!(shape(&state, 3, 0), Some((" ".to_owned(), 1)));
+
+    // The grid equals the expected result of the corpus stream.
+    let case = cases::all()
+        .into_iter()
+        .find(|case| case.name == "wide characters")
+        .expect("the corpus holds the stream of wide characters");
+    let differences = cases::check(&case, &cases::replay(&case));
+    assert!(differences.is_empty(), "{}", differences.join("\n"));
 }
 
 #[test]

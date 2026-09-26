@@ -1,8 +1,16 @@
 //! Synthetic output streams, written by hand for these tests.
 //!
-//! Each stream acts like one kind of program: a full-screen curses
-//! program, a shell prompt, a pager with a scroll region, a mix of rare
-//! states, and a stream of erase and scroll commands.
+//! The corpus holds small streams with a hand-written expected result.
+//! The stress streams of this module go past it. Each one acts like one
+//! kind of program: a full-screen curses program, a shell prompt, a pager
+//! with a scroll region, a mix of rare states, and a stream of erase and
+//! scroll commands. They have no expected result; the split and snapshot
+//! checks use them.
+
+/// The corpus: streams with a hand-written expected result.
+#[allow(dead_code)]
+#[path = "../corpus/cases.rs"]
+pub mod corpus;
 
 /// One stream and the pane size that it expects.
 pub struct Stream {
@@ -16,7 +24,18 @@ pub struct Stream {
     pub bytes: Vec<u8>,
 }
 
-/// Every stream.
+/// Every stream: the corpus, then the stress streams.
+pub fn every() -> Vec<Stream> {
+    let corpus = corpus::all().into_iter().map(|case| Stream {
+        name: case.name,
+        cols: case.cols,
+        rows: case.rows,
+        bytes: case.bytes,
+    });
+    corpus.chain(all()).collect()
+}
+
+/// The stress streams.
 pub fn all() -> Vec<Stream> {
     vec![
         curses_frame(),

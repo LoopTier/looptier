@@ -87,9 +87,17 @@ fn small_panes_rebuild_the_last_wrap_flag() {
     }
 }
 
+/// The snapshot of each stream of the corpus and of each stress stream
+/// rebuilds the same state in a new grid. This holds at the end, at every
+/// cut, and in panes of one and two rows. Small panes with a wrapped last
+/// row and a snapshot larger than one frame body follow.
+///
+/// Falsification: let the snapshot encoder skip the tab stops. The corpus
+/// stream of tab stops then rebuilds the default stops, and the test goes
+/// RED.
 #[test]
 fn round_trip() {
-    for stream in streams::all() {
+    for stream in streams::every() {
         // The snapshot at the end of the stream.
         let mut holder = PaneGrid::new(stream.cols, stream.rows, 1000);
         holder.feed(&stream.bytes);
@@ -152,7 +160,7 @@ fn a_pending_wrap_shows_one_past_the_last_column() {
 
 #[test]
 fn a_resize_then_a_snapshot_keeps_both_screens() {
-    for stream in streams::all() {
+    for stream in streams::every() {
         let mut holder = PaneGrid::new(stream.cols, stream.rows, 1000);
         let half = stream.bytes.len() / 2;
         holder.feed(&stream.bytes[..half]);
