@@ -2275,11 +2275,12 @@ mod tests {
     /// A stop of a session whose shell ended reports that end, or names
     /// no session. It never reports a running shell.
     ///
-    /// The shell exits with code 3 at once. The stop then meets the session
-    /// in one of two states. Either the session left the table, or the pane
-    /// still ends its clients. The first gives `session_not_found`. The
-    /// second gives code 3 at once. The case runs 20 rounds, and each stop
-    /// answers within one second.
+    /// The shell exits with code 3 at once. A stop can still come before
+    /// that exit. The close then hangs up the shell, and SIGHUP ends it. The
+    /// stop meets the session in one of two states. Either the session left
+    /// the table, or the pane still ends its clients. The first gives
+    /// `session_not_found`. The second gives code 3 or signal 1 at once. The
+    /// case runs 20 rounds, and each stop answers within one second.
     ///
     /// Falsification: let the task that reaps the shell after a close
     /// keep the watch and send no end (`pane::run`). A round that closes
@@ -2307,10 +2308,9 @@ mod tests {
             match stopped {
                 Ok((stopped_id, end)) => {
                     assert_eq!(stopped_id, id);
-                    assert_eq!(
-                        end,
-                        ShellEnd::Code(3),
-                        "round {round}: the end of the shell"
+                    assert!(
+                        matches!(end, ShellEnd::Code(3) | ShellEnd::Signal(libc::SIGHUP)),
+                        "round {round}: the end of the shell: {end:?}"
                     );
                 }
                 Err(code) => assert_eq!(code, ERR_SESSION_NOT_FOUND, "round {round}"),
