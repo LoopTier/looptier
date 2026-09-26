@@ -233,12 +233,26 @@ impl PtyClient {
     /// The settings of a pty before any command ran on it.
     pub fn modes_of_new_pty() -> Modes {
         let (_master, slave) = open_pty(None);
-        modes_of(&slave)
+        modes_of(slave.as_raw_fd())
     }
 
     /// The settings of the terminal now.
+    ///
+    /// macOS reads them through the master end. The exit of the command
+    /// there revokes every descriptor of its controlling terminal, also the
+    /// slave end of this harness. The master end of macOS shows the
+    /// settings of the pty. Linux reads them through the slave end: the
+    /// master end of Linux has settings of its own.
     pub fn modes(&self) -> Modes {
-        modes_of(&self.slave)
+        #[cfg(target_os = "macos")]
+        let fd = self
+            .master
+            .as_ref()
+            .expect("the master end must be open")
+            .as_raw_fd();
+        #[cfg(not(target_os = "macos"))]
+        let fd = self.slave.as_raw_fd();
+        modes_of(fd)
     }
 
     /// Type bytes into the terminal.
@@ -616,14 +630,14 @@ fn open_pty(size: Option<(u16, u16)>) -> (OwnedFd, OwnedFd) {
     (master, slave)
 }
 
-/// Read the settings of a terminal.
-fn modes_of(fd: &OwnedFd) -> Modes {
+/// Read the settings of a terminal through one open descriptor.
+fn modes_of(fd: libc::c_int) -> Modes {
     // SAFETY: `termios` holds plain numbers and arrays. A zeroed value of
     // that shape is valid, and `tcgetattr` writes every field.
     let mut settings: libc::termios = unsafe { std::mem::zeroed() };
     // SAFETY: `settings` is a live local of the shape that `tcgetattr`
-    // writes.
-    let answer = unsafe { libc::tcgetattr(fd.as_raw_fd(), &mut settings) };
+    // writes. The caller names an open descriptor of this process.
+    let answer = unsafe { libc::tcgetattr(fd, &mut settings) };
     assert_eq!(answer, 0, "the settings must read");
     Modes {
         input: u64::from(settings.c_iflag),
