@@ -1116,6 +1116,10 @@ async fn read_group(pgid: i32, leader: u32, max_age: Duration) -> GroupScan {
         let reading = read_table(taken, pgid);
         let answer = reading.answer(pgid, leader);
         *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(reading);
+        // The count of a test leaves before the place goes back. A read
+        // that takes the place then never meets this count.
+        #[cfg(test)]
+        drop(_count);
         // The place of this read goes back here. It goes back at
         // the end of the work, not at the end of the caller.
         drop(permit);
