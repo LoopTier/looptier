@@ -143,9 +143,9 @@ struct SnapshotParts {
 /// `continue`, and `detached` answers the latest `detach`.
 ///
 /// The renderer holds at most one scrollback answer while its parts come.
-/// [`ScrollbackJoin`] bounds that answer: at most 10 000 lines, the most
-/// that a scrollback keeps, and at most the bytes that the scrollback
-/// budget allows.
+/// [`ScrollbackJoin`] bounds that answer. It holds at most 10 000 lines,
+/// the most that a scrollback keeps. It also holds at most the bytes that
+/// the scrollback budget allows.
 #[derive(Debug, Default)]
 pub struct LineRenderer {
     /// The number of the last line.
@@ -179,7 +179,7 @@ impl LineRenderer {
     /// Take one `continue` request.
     ///
     /// The first `continue` of a pause records the ID, and the answer is
-    /// nothing: the request goes to the holder, and the snapshot answers
+    /// nothing. That request goes to the holder, and the snapshot answers
     /// it. Every other request gets the answer line at once, and it stays
     /// here. A later `continue` in the same pause gets an `error` line with
     /// `continue_pending` and its ID. A client that is not paused gets an
@@ -1305,10 +1305,11 @@ mod tests {
 
     /// A scrollback answer out of order is a protocol error.
     ///
-    /// A hostile peer sends a part of another request, another message
-    /// between two parts, a part after `more: false`, and a stream without
-    /// its last line feed. Each gives an error, which ends the client as a
-    /// protocol error, and no line.
+    /// A hostile peer sends four bad answers. One holds a part of another
+    /// request, and one holds another message between two parts. One adds
+    /// a part after `more: false`, and one has no last line feed. Each
+    /// gives an error, which ends the client as a protocol error, and no
+    /// line.
     ///
     /// Falsification: let `event` render a message whose join failed as
     /// another event. The part of another request then gives no error,
@@ -1363,10 +1364,10 @@ mod tests {
     ///
     /// After a `pause` line the client takes a `continue` with ID 5 and one
     /// with ID 6. ID 5 gives no line: it goes to the holder. ID 6 gives an
-    /// `error` line at once with the code `continue_pending`, the ID 6, and
-    /// the common keys; it does not go to the holder. The snapshot after
-    /// the pause then echoes ID 5. A `continue` with ID 7 after that
-    /// snapshot gets `not_paused`.
+    /// `error` line at once with the code `continue_pending` and the ID 6.
+    /// The line has the common keys, and the request does not go to the
+    /// holder. The snapshot after the pause then echoes ID 5. A `continue`
+    /// with ID 7 after that snapshot gets `not_paused`.
     ///
     /// Falsification: let `continue_request` send every `continue` of a
     /// pause to the holder. ID 6 then gets no line, and its assertion goes

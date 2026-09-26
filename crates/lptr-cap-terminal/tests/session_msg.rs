@@ -1400,12 +1400,12 @@ fn colored_line(cols: u32, background: bool) -> (Vec<u8>, Vec<u8>) {
 /// A scrollback line larger than one body comes back whole and equal.
 ///
 /// A grid of 2000 columns takes one line with a new direct text and
-/// background color in every cell. A grid of 10 000 columns, the widest
-/// pane, takes one line with a new direct text color in every cell. Each
-/// line moves into the scrollback. Its colored text is larger than one
-/// body. The split cuts it across messages, and the join gives the same
-/// line. The text of the line also equals the text that the test built by
-/// hand, and no cell takes more than the cell bound.
+/// background color in every cell. A grid of 10 000 columns is as wide as
+/// the widest pane. It takes one line with a new direct text color in
+/// every cell. Each line moves into the scrollback. Its colored text is
+/// larger than one body. The split cuts it across messages, and the join
+/// gives the same line. The text of the line also equals the text that
+/// the test built by hand. No cell takes more than the cell bound.
 ///
 /// Falsification: let `split_scrollback` cut at line edges only and drop
 /// a line that fits in no body. The line then takes no second part and
@@ -1437,8 +1437,8 @@ fn scrollback_line_larger_than_a_body() {
 
 /// The longest cell of the grid stays inside the cell bound.
 ///
-/// Each cell sets every attribute, three direct colors with three digits
-/// each, and a glyph of one letter and 15 combining marks. Two such
+/// Each cell sets every attribute and three direct colors with three
+/// digits each. Its glyph is one letter and 15 combining marks. Two such
 /// styles alternate, so each cell carries its own SGR sequence.
 ///
 /// Falsification: set `MAX_CELL_TEXT_BYTES` to 100. The cell then passes
@@ -1482,8 +1482,8 @@ fn first_room() -> usize {
 /// A cut may fall inside a UTF-8 character and inside an escape sequence.
 ///
 /// The first line ends one byte into a character of three bytes at the
-/// end of the first body. The second answer puts `ESC [` at the end of
-/// the first body and the rest of the sequence in the next one. Neither
+/// end of the first body. The second answer ends its first body with
+/// `ESC [`, and the rest of the sequence goes in the next body. Neither
 /// first part is whole text, and each join gives the lines unchanged.
 ///
 /// Falsification: let `split_scrollback` cut at line edges only. The first
@@ -1517,12 +1517,18 @@ fn scrollback_cut_inside_a_character_and_a_sequence() {
 
 /// The join refuses every part that breaks the order of an answer.
 ///
-/// A hostile peer sends a `scrollback_more` without its start, a part of
-/// another request, another message between two parts, a second
-/// `scrollback_lines` inside an answer, a part after `more: false`, a
-/// stream without its last line feed, and more lines than a scrollback
-/// keeps. Each fails with its own error, and the join then holds no
-/// answer. Output before an answer is no part.
+/// A hostile peer sends these messages:
+///
+/// - a `scrollback_more` without its start,
+/// - a part of another request,
+/// - another message between two parts,
+/// - a second `scrollback_lines` inside an answer,
+/// - a part after `more: false`,
+/// - a stream without its last line feed,
+/// - more lines than a scrollback keeps.
+///
+/// Each fails with its own error, and the join then holds no answer.
+/// Output before an answer is no part.
 ///
 /// Falsification: let the join take a `scrollback_more` of any request.
 /// The part of request 8 then joins, and its assertion goes RED.

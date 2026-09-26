@@ -95,10 +95,14 @@ fn settings_follow_the_variables() {
 /// Every line carries its keys, and a stop line proves the end.
 ///
 /// A child `sleep 30` stands in for a server with a known listener and a
-/// configuration file. Its start line carries every key of a line: the
-/// event, the round, the host, the time, the name of this test, the
-/// process ID, the kernel start time on Linux, the absolute program, the
-/// arguments, the listener, and the configuration. A stop line while the
+/// configuration file. Its start line carries every key of a line:
+///
+/// - the event, the round, the host, the time, and the name of this test,
+/// - the process ID and the kernel start time on Linux,
+/// - the absolute program and the arguments,
+/// - the listener and the configuration.
+///
+/// A stop line while the
 /// child runs shows `still_alive: true`. After SIGKILL and the reap, the
 /// stop line shows the signal and `still_alive: false`. A found process
 /// that is no child gives `not_a_child`. The end forms `{"code": n}` and
@@ -201,7 +205,7 @@ fn lines_carry_every_field() {
     let (_, mut other) = start_sleep();
     let pid = i32::try_from(other.id()).expect("the process ID must fit");
     // The start of a command returns before the kernel shows its new
-    // arguments, so the case waits for them with a bound.
+    // arguments. The case thus waits for them with a bound.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let (found, found_line) = loop {
         let found = Tracked::found(pid);

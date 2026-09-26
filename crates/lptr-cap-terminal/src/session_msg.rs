@@ -620,8 +620,8 @@ pub enum SessionMsg {
     },
     /// The answer to a scrollback fetch, or its first part.
     ///
-    /// The answer is one byte stream: the colored text of each line,
-    /// oldest first, and a line feed after each line. A part may end
+    /// The answer is one byte stream. It holds the colored text of each
+    /// line, oldest first, and a line feed after each line. A part may end
     /// anywhere in the stream. [`split_scrollback`] makes the parts, and
     /// [`ScrollbackJoin`] joins them.
     ScrollbackLines {
@@ -1136,13 +1136,13 @@ pub fn split_snapshot(
 
 /// Split the answer of a scrollback fetch into messages of one body each.
 ///
-/// The answer is one byte stream: the colored text of each line, oldest
-/// first, and a line feed after each line. The first message is a
+/// The answer is one byte stream. It holds the colored text of each line,
+/// oldest first, and a line feed after each line. The first message is a
 /// `scrollback_lines`, and `scrollback_more` messages follow. Every
 /// message but the last carries `more: true`, and every message but the
-/// last is full. A cut thus falls where a body is full: inside a line,
-/// inside a UTF-8 character, or inside an escape sequence. No line is too
-/// long for the split. [`ScrollbackJoin`] joins the parts again.
+/// last is full. A cut thus falls where a body is full. It may fall inside
+/// a line, a UTF-8 character, or an escape sequence. No line is too long
+/// for the split. [`ScrollbackJoin`] joins the parts again.
 pub fn split_scrollback(
     id: u32,
     pane: u32,

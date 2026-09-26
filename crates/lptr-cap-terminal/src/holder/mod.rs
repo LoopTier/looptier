@@ -1974,9 +1974,9 @@ mod tests {
     /// A scrollback line larger than one body comes back whole and equal.
     ///
     /// A pane of 2000 columns prints one full line with a new direct text
-    /// and background color in every cell. A pane of 10 000 by 300, the
-    /// widest pane, prints one full line with a new direct text color in
-    /// every cell. More lines then push each line into the scrollback. The
+    /// and background color in every cell. A pane of 10 000 by 300 is the
+    /// widest pane. It prints one full line with a new direct text color
+    /// in every cell. More lines then push each line into the scrollback. The
     /// colored text of each line is larger than one body. A fetch of the
     /// whole scrollback takes several parts, and its join holds the line
     /// unchanged.

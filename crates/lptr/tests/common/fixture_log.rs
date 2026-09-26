@@ -336,9 +336,9 @@ fn fallback_alive(pid: i32) -> bool {
 
 /// The absolute path of the program of a command.
 ///
-/// A bare name comes from the first directory of `PATH` that holds it, as
-/// the start of the command found it. A path resolves its links. A
-/// program that cannot resolve keeps the text of the command.
+/// A bare name comes from the first directory of `PATH` that holds it.
+/// The start of the command found it there too. A path resolves its
+/// links. A program that cannot resolve keeps the text of the command.
 fn absolute_program(program: &Path) -> String {
     let bare = program.components().count() == 1 && !program.is_absolute();
     let found = if bare {

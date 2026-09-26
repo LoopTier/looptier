@@ -331,9 +331,9 @@ const DRAIN_STEP: Duration = Duration::from_millis(50);
 ///
 /// The pane task adds events and never waits. The writer of the client
 /// takes them in order. A queue that the pane closes ends the writer after
-/// the last event. The parts of a split message enter the queue together,
-/// and a drop of the backlog keeps the rest of a split message that
-/// already started to leave. No other event thus comes between two parts.
+/// the last event. The parts of a split message enter the queue together.
+/// A drop of the backlog keeps the rest of a split message that already
+/// started to leave. No other event thus comes between two parts.
 #[derive(Debug, Default)]
 pub(crate) struct ClientQueue {
     /// The events and the state of the queue.
@@ -472,7 +472,7 @@ impl ClientQueue {
     /// Drop the events that wait.
     ///
     /// A split message whose first part already left keeps its later
-    /// parts: the client then gets the whole message before the next
+    /// parts. The client thus gets the whole message before the next
     /// event. Every event after them drops.
     fn drop_backlog(&self) {
         {
@@ -1199,7 +1199,7 @@ mod tests {
     /// The queue takes output, a scrollback answer in three parts, and
     /// more output. The writer takes the first output and the first part.
     /// The pane then drops the backlog and adds `pause`. The client reads
-    /// the other two parts and then `pause`: no other event comes between
+    /// the other two parts and then `pause`. No other event comes between
     /// the parts, and the join gives the whole answer. The later output
     /// drops. A second drop with no part in flight keeps nothing.
     ///
