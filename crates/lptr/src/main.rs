@@ -192,7 +192,7 @@ enum TerminalAction {
         /// The Point (prefix or full Device ID).
         point: String,
         /// The session name: 1 to 64 characters, no `:`, no `.`, no
-        /// control character, and no leading `-`.
+        /// control character, and no leading `-` or `$`.
         #[arg(long, value_parser = commands::terminal::parse_session_name)]
         name: Option<String>,
         /// The start directory on the Point.
@@ -211,7 +211,8 @@ enum TerminalAction {
     Attach {
         /// The Point (prefix or full Device ID).
         point: String,
-        /// The session name or ID.
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
         session: String,
         /// The detach key sequence in the docker format, or `none`.
         #[arg(long, value_parser = commands::terminal::parse_detach_keys)]
@@ -239,7 +240,8 @@ enum TerminalAction {
     Show {
         /// The Point (prefix or full Device ID).
         point: String,
-        /// The session name or ID.
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
         session: String,
         /// Print the output as JSON.
         #[arg(long)]
@@ -255,7 +257,8 @@ enum TerminalAction {
     Stop {
         /// The Point (prefix or full Device ID).
         point: String,
-        /// The session name or ID.
+        /// The session name. For a session ID, write `$` and the ID in shell
+        /// quotes, such as '$3fa9c01b'.
         session: String,
     },
 }

@@ -18,8 +18,8 @@ use tokio::sync::mpsc;
 
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::session_msg::{
-    self, ClientInfo, ERR_NAME_IN_USE, HolderState, SessionMsg, SessionMsgError, SessionSummary,
-    split_sessions,
+    self, ClientInfo, ERR_NAME_IN_USE, HolderState, ID_SELECTOR_PREFIX, SessionMsg,
+    SessionMsgError, SessionSummary, split_sessions,
 };
 
 /// The number of events that may wait for one watcher.
@@ -214,14 +214,19 @@ impl SessionTable {
         });
     }
 
-    /// Find one session by ID, then by name, for a change.
-    pub fn find_mut(&mut self, session: &str) -> Option<&mut SessionEntry> {
-        if self.sessions.contains_key(session) {
-            return self.sessions.get_mut(session);
+    /// Find the session that a selector names, for a change.
+    ///
+    /// A selector that starts with `$` names a session by its ID. Any other
+    /// selector is an exact name, and it never matches an ID. A name of 8
+    /// hex characters thus names one session only.
+    pub fn find_mut(&mut self, selector: &str) -> Option<&mut SessionEntry> {
+        match selector.strip_prefix(ID_SELECTOR_PREFIX) {
+            Some(id) => self.sessions.get_mut(id),
+            None => self
+                .sessions
+                .values_mut()
+                .find(|entry| entry.summary.name == selector),
         }
-        self.sessions
-            .values_mut()
-            .find(|entry| entry.summary.name == session)
     }
 
     /// Find one session by ID, for a change.
@@ -251,7 +256,7 @@ impl SessionTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_msg::ControllerInfo;
+    use crate::session_msg::{ControllerInfo, id_selector};
 
     /// Add a session of one name to a table, with a pane that is no
     /// process.
@@ -320,7 +325,7 @@ mod tests {
             .iter()
             .map(|summary| {
                 table
-                    .find_mut(&summary.id)
+                    .find_mut(&id_selector(&summary.id))
                     .expect("the session must be found")
                     .pane_id
             })
@@ -337,11 +342,63 @@ mod tests {
         );
         assert_eq!(
             table
-                .find_mut(&again)
+                .find_mut(&id_selector(&again))
                 .map(|entry| entry.summary.name.clone()),
             Some("1".to_string()),
             "an ID finds its session"
         );
+    }
+
+    /// A selector is a name first. An ID needs the `$` prefix.
+    ///
+    /// Session A carries the name `20260925`: 8 hex characters, the form of
+    /// an ID. Session B carries another name. The word `20260925` selects A.
+    /// The word `$` plus the ID of B selects B. The bare ID of B selects
+    /// nothing. A word of `$` and a name selects nothing. A word of `$` and
+    /// no ID form selects nothing, and neither does `$` alone.
+    ///
+    /// Falsification: let `find_mut` match an ID for a bare word again. The
+    /// bare ID of B then selects B, and its assertion goes RED.
+    #[test]
+    fn selector_is_a_name_first() {
+        let mut table = SessionTable::new();
+        let first = add(&mut table, "20260925");
+        let second = add(&mut table, "other");
+        let name_of = |table: &mut SessionTable, selector: &str| {
+            table
+                .find_mut(selector)
+                .map(|entry| entry.summary.name.clone())
+        };
+        assert_eq!(
+            name_of(&mut table, "20260925"),
+            Some("20260925".to_string()),
+            "a name of the ID form selects its session"
+        );
+        assert_eq!(
+            name_of(&mut table, &id_selector(&second)),
+            Some("other".to_string()),
+            "$ and an ID select that session"
+        );
+        assert_eq!(
+            name_of(&mut table, &id_selector(&first)),
+            Some("20260925".to_string())
+        );
+        assert_eq!(
+            name_of(&mut table, &second),
+            None,
+            "a bare ID selects nothing"
+        );
+        assert_eq!(name_of(&mut table, "other"), Some("other".to_string()));
+        if first != "20260925" {
+            assert_eq!(
+                name_of(&mut table, "$20260925"),
+                None,
+                "$ and a name select nothing"
+            );
+        }
+        for word in ["$", "$xyz", "$other", "$0a1b2c3d0"] {
+            assert_eq!(name_of(&mut table, word), None, "{word:?} selects nothing");
+        }
     }
 
     /// A watcher that reads nothing loses its feed at the backlog bound.

@@ -118,7 +118,7 @@ pub enum Target {
     },
     /// Attach to a running terminal session.
     Existing {
-        /// The session name or ID.
+        /// The selector: a session name, or `$` and a session ID.
         session: String,
     },
 }

@@ -403,6 +403,85 @@ async fn list_and_show() {
     assert_eq!(empty["sessions"], serde_json::json!([]));
 }
 
+/// A session word is a name first. An ID needs the `$` prefix.
+///
+/// Session `20260925` has a name of 8 hex characters, the form of an ID.
+/// Session `other` has an ID of its own. `show 20260925` selects the first
+/// session. `show '$<ID of other>'` selects `other`. The bare ID of `other`
+/// selects nothing: the not-found line, exit code 1. So do `$20260925`, `$`
+/// and a name, and `$` and a word that is no ID. `new --name '$x'` is a
+/// usage error, exit code 2, and no session starts. `stop` takes both forms
+/// and stops the right session.
+///
+/// Falsification: let `SessionTable::find_mut` match an ID for a bare word
+/// again. The bare ID then selects `other`, and its assertion goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn selector_is_a_name_first() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    for name in ["20260925", "other"] {
+        let started = terminal(
+            &fixture,
+            0,
+            &["new", "-d", "--name", name, "--shell", "/bin/sh"],
+        )
+        .await;
+        assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    }
+    let list = json_of(&terminal(&fixture, 0, &["list", "--json"]).await);
+    let dated = row(&list, "20260925")["id"]
+        .as_str()
+        .expect("the row holds an ID")
+        .to_string();
+    let other = row(&list, "other")["id"]
+        .as_str()
+        .expect("the row holds an ID")
+        .to_string();
+
+    let shown = json_of(&terminal(&fixture, 0, &["show", "20260925", "--json"]).await);
+    assert_eq!(shown["id"], dated.as_str(), "the name selects its session");
+    let by_id = format!("${other}");
+    let shown = json_of(&terminal(&fixture, 0, &["show", &by_id, "--json"]).await);
+    assert_eq!(shown["name"], "other", "$ and the ID select the session");
+
+    let not_found = cat.get("error-session-not-found");
+    let mut unknown = vec![other.clone(), "$xyz".to_string(), "$other".to_string()];
+    if dated != "20260925" {
+        unknown.push("$20260925".to_string());
+    }
+    for word in &unknown {
+        let output = terminal(&fixture, 0, &["show", word]).await;
+        assert_eq!(
+            output.code, 1,
+            "{word:?} selects nothing: {}",
+            output.stderr
+        );
+        assert!(
+            squash(&output.stderr).contains(&squash(&not_found)),
+            "{word:?} gives the not-found line: {}",
+            output.stderr
+        );
+    }
+
+    let refused = terminal(&fixture, 0, &["new", "-d", "--name", "$x"]).await;
+    assert_eq!(refused.code, 2, "a name with $ first is a usage error");
+    let stopped = terminal(&fixture, 0, &["stop", &by_id]).await;
+    assert_eq!(stopped.code, 0, "the stop must pass: {}", stopped.stderr);
+    let list = json_of(&terminal(&fixture, 0, &["list", "--json"]).await);
+    let names: Vec<&str> = list["sessions"]
+        .as_array()
+        .expect("the list holds sessions")
+        .iter()
+        .filter_map(|session| session["name"].as_str())
+        .collect();
+    assert_eq!(names, ["20260925"], "the ID form stopped other alone");
+    let stopped = terminal(&fixture, 0, &["stop", "20260925"]).await;
+    assert_eq!(stopped.code, 0, "the stop must pass: {}", stopped.stderr);
+}
+
 /// Check that `status` on the Target counts every row of `process list`.
 ///
 /// The JSON list holds `expected` rows. The text status names that count,
@@ -721,11 +800,13 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
         assert!(output.stdout.is_empty(), "{command} prints no answer");
     }
     let prefix = fixture.target_prefix();
+    // The terminal is wide enough for the whole line, so no row break cuts
+    // a word of it.
     let mut attached = PtyClient::spawn(
         fixture.controllers[0].dir(),
         &["terminal", "attach", &prefix, "nosuch"],
         &[],
-        80,
+        200,
         24,
     );
     let status = attached.wait_exit(PTY_BOUND).expect("the attach must end");

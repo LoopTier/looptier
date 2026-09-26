@@ -1447,7 +1447,7 @@ pub struct TerminalNewResult {
 pub struct TerminalAttachParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
-    /// The session name or ID.
+    /// The selector: a session name, or `$` and a session ID.
     pub session: String,
     /// The number of columns of the client terminal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1501,7 +1501,7 @@ pub struct TerminalSessionEntry {
 pub struct TerminalSessionParams {
     /// A prefix or full Device ID of the target Point.
     pub point: String,
-    /// The session name or ID.
+    /// The selector: a session name, or `$` and a session ID.
     pub session: String,
 }
 

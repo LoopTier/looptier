@@ -35,6 +35,13 @@ pub const MAX_DATA_BYTES: usize = MAX_OUTPUT_BYTES;
 /// The largest number of characters of a session name.
 pub const MAX_NAME_CHARS: usize = 64;
 
+/// The first character of a selector that names a session by its ID.
+///
+/// A selector is the word that names one session in a request. A word
+/// that starts with this character names a session by its ID, as in tmux.
+/// Every other word is a session name, and it never matches an ID.
+pub const ID_SELECTOR_PREFIX: char = '$';
+
 /// The largest session name or display name, in bytes.
 ///
 /// One character takes at most four bytes in UTF-8.
@@ -329,7 +336,7 @@ pub enum SessionMsg {
     },
     /// Attach to a terminal session.
     SessionAttach {
-        /// The session name or ID.
+        /// The selector: a session name, or `$` and a session ID.
         session: String,
         /// The number of columns of the client terminal.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -351,7 +358,7 @@ pub enum SessionMsg {
     },
     /// Show one terminal session in full.
     SessionShow {
-        /// The session name or ID.
+        /// The selector: a session name, or `$` and a session ID.
         session: String,
         /// The Controller. The Service sets it on the holder socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,7 +366,7 @@ pub enum SessionMsg {
     },
     /// Stop one terminal session.
     SessionStop {
-        /// The session name or ID.
+        /// The selector: a session name, or `$` and a session ID.
         session: String,
         /// The Controller. The Service sets it on the holder socket.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,8 +374,8 @@ pub enum SessionMsg {
     },
     /// Run one command as a child of the holder.
     ExecStart {
-        /// The session name. An absent name asks for an ephemeral
-        /// session.
+        /// The selector of the session: a name, or `$` and an ID. An
+        /// absent selector asks for an ephemeral session.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
         /// Whether the child runs on after the answer.
@@ -785,8 +792,7 @@ impl SessionMsg {
                 session,
                 controller,
             } => {
-                // An ID of 8 hex characters also meets the name rules.
-                check_session_name(session)?;
+                check_session_selector(session)?;
                 optional_controller(controller.as_ref())
             }
             Self::SessionList { controller } => optional_controller(controller.as_ref()),
@@ -798,7 +804,7 @@ impl SessionMsg {
                 ..
             } => {
                 if let Some(session) = session {
-                    check_session_name(session)?;
+                    check_session_selector(session)?;
                 }
                 check_words(words)?;
                 optional_path("cwd", cwd.as_deref())?;
@@ -954,6 +960,9 @@ pub enum NameError {
     /// The name starts with `-`.
     #[error("the name starts with '-'")]
     LeadingDash,
+    /// The name starts with `$`, the first character of an ID selector.
+    #[error("the name starts with '$'")]
+    LeadingDollar,
     /// The name holds `:`.
     #[error("the name holds ':'")]
     Colon,
@@ -968,8 +977,9 @@ pub enum NameError {
 /// Check one session name against the name rules.
 ///
 /// A name holds 1 to [`MAX_NAME_CHARS`] characters. It holds no `:`, no
-/// `.`, and no control character, and it does not start with `-`. The
-/// handle `<session>:<n>` relies on the rule for `:`.
+/// `.`, and no control character. It does not start with `-` or `$`. The
+/// handle `<session>:<n>` relies on the rule for `:`. A selector relies on
+/// the rule for `$`: see [`ID_SELECTOR_PREFIX`].
 pub fn check_session_name(name: &str) -> Result<(), NameError> {
     if name.is_empty() {
         return Err(NameError::Empty);
@@ -981,6 +991,9 @@ pub fn check_session_name(name: &str) -> Result<(), NameError> {
     if name.starts_with('-') {
         return Err(NameError::LeadingDash);
     }
+    if name.starts_with(ID_SELECTOR_PREFIX) {
+        return Err(NameError::LeadingDollar);
+    }
     for c in name.chars() {
         match c {
             ':' => return Err(NameError::Colon),
@@ -990,6 +1003,32 @@ pub fn check_session_name(name: &str) -> Result<(), NameError> {
         }
     }
     Ok(())
+}
+
+/// Check one session selector against the bounds of the protocol.
+///
+/// A selector that starts with [`ID_SELECTOR_PREFIX`] names a session by
+/// its ID. Its rest holds at most [`MAX_NAME_CHARS`] characters and no
+/// control character. A rest that is no ID passes this check: the holder
+/// finds no session for it and answers `session_not_found`. Every other
+/// selector is a session name and meets the name rules.
+pub fn check_session_selector(selector: &str) -> Result<(), NameError> {
+    let Some(id) = selector.strip_prefix(ID_SELECTOR_PREFIX) else {
+        return check_session_name(selector);
+    };
+    let chars = id.chars().count();
+    if chars > MAX_NAME_CHARS {
+        return Err(NameError::TooLong { chars });
+    }
+    if id.chars().any(char::is_control) {
+        return Err(NameError::Control);
+    }
+    Ok(())
+}
+
+/// Build the selector that names a session by its ID.
+pub fn id_selector(id: &str) -> String {
+    format!("{ID_SELECTOR_PREFIX}{id}")
 }
 
 /// Split a handle into its session name and its number.

@@ -359,10 +359,10 @@ impl Holder {
 
     /// Register one client of the session that a selector names.
     ///
-    /// The selector is an ID or a name. One lock of the table finds the
-    /// session and counts the client with its Controller and its kind. A
-    /// shell that ends in between thus cannot take the session away. The
-    /// answer is nothing when no session matches.
+    /// The selector is a name, or `$` and an ID. One lock of the table
+    /// finds the session and counts the client with its Controller and its
+    /// kind. A shell that ends in between thus cannot take the session away.
+    /// The answer is nothing when no session matches.
     fn register(
         self: &Arc<Self>,
         selector: &str,
@@ -402,8 +402,8 @@ impl Holder {
 
     /// The session that a selector names, with its attached clients.
     ///
-    /// The selector is an ID or a name. One lock of the table reads both,
-    /// so the clients match the `attached` count of the summary.
+    /// The selector is a name, or `$` and an ID. One lock of the table
+    /// reads both, so the clients match the `attached` count of the summary.
     pub(crate) fn show(&self, selector: &str) -> Option<(SessionSummary, Vec<ClientInfo>)> {
         let mut table = self.table();
         let entry = table.find_mut(selector)?;
@@ -1056,7 +1056,7 @@ impl HolderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_msg::ERR_CONTROL_CLIENT;
+    use crate::session_msg::{ERR_CONTROL_CLIENT, id_selector};
     use std::time::Duration;
     use tokio::net::UnixListener;
 
@@ -1067,7 +1067,7 @@ mod tests {
     }
 
     impl TestClient {
-        /// Attach one client to the session `id` of a holder.
+        /// Attach one client to the session of one selector of a holder.
         async fn attach(
             holder: &Arc<Holder>,
             session: &str,
@@ -1305,7 +1305,7 @@ mod tests {
         );
 
         let id = start(&holder, "live");
-        let one = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let one = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         assert_eq!(attached(&holder, "live"), Some(1), "one client counts");
         drop(one);
         for _ in 0..10 {
@@ -1365,7 +1365,7 @@ mod tests {
     async fn closed_client_leaves_while_keys_wait() {
         let holder = Holder::for_tests();
         let id = start(&holder, "stuck");
-        let mut client = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut client = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         client.until("snapshot").await;
         client
             .send(&SessionMsg::Input {
@@ -1420,7 +1420,7 @@ mod tests {
         // SAFETY: `kill` with signal 0 takes two numbers and sends nothing.
         let alive = unsafe { libc::kill(shell, 0) } == 0;
         assert!(alive, "the shell runs on");
-        let mut second = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         second.until("snapshot").await;
         drop(second);
         holder.close_all().await;
@@ -1621,7 +1621,7 @@ mod tests {
     async fn latest_interactive_client_sets_the_size() {
         let holder = Holder::for_tests();
         let id = start(&holder, "sized");
-        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut first = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         assert!(matches!(
             first.until("snapshot").await,
             SessionMsg::Snapshot {
@@ -1631,7 +1631,7 @@ mod tests {
             }
         ));
 
-        let mut second = TestClient::attach(&holder, &id, false, (100, 30)).await;
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (100, 30)).await;
         assert!(matches!(
             second.until("snapshot").await,
             SessionMsg::Snapshot {
@@ -1657,7 +1657,7 @@ mod tests {
             }
         ));
 
-        let mut control = TestClient::attach(&holder, &id, true, (50, 10)).await;
+        let mut control = TestClient::attach(&holder, &id_selector(&id), true, (50, 10)).await;
         assert!(matches!(
             control.until("snapshot").await,
             SessionMsg::Snapshot {
@@ -1741,8 +1741,8 @@ mod tests {
     async fn stalled_client_is_paused() {
         let holder = Holder::for_tests();
         let id = start(&holder, "flood");
-        let mut reading = TestClient::attach(&holder, &id, false, (80, 24)).await;
-        let mut stalled = TestClient::attach(&holder, &id, true, (80, 24)).await;
+        let mut reading = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
+        let mut stalled = TestClient::attach(&holder, &id_selector(&id), true, (80, 24)).await;
         reading.until("snapshot").await;
         reading
             .send(&SessionMsg::Input {
@@ -1817,9 +1817,9 @@ mod tests {
     async fn hostile_continue_and_control_resize_change_nothing() {
         let holder = Holder::for_tests();
         let id = start(&holder, "calm");
-        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut first = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         first.until("snapshot").await;
-        let mut control = TestClient::attach(&holder, &id, true, (80, 24)).await;
+        let mut control = TestClient::attach(&holder, &id_selector(&id), true, (80, 24)).await;
         control.until("snapshot").await;
 
         first.send(&SessionMsg::Continue {}).await;
@@ -1890,7 +1890,7 @@ mod tests {
             }
         ));
         let id = holder.list()[0].id.clone();
-        let mut second = TestClient::attach(&holder, &id, false, (100, 30)).await;
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (100, 30)).await;
         second.until("snapshot").await;
         assert!(matches!(
             creator.until("resized").await,
@@ -1930,7 +1930,7 @@ mod tests {
     async fn query_flood_keeps_commands() {
         let holder = Holder::for_tests();
         let id = start(&holder, "queries");
-        let mut first = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut first = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         first.until("snapshot").await;
         first
             .send(&SessionMsg::Input {
@@ -1949,7 +1949,7 @@ mod tests {
             peak <= pane::INPUT_QUEUE_LIMIT + 4 * crate::session_msg::MAX_DATA_BYTES,
             "the store holds the bound and the answers of one read: {peak}"
         );
-        let mut second = TestClient::attach(&holder, &id, false, (80, 24)).await;
+        let mut second = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
         second.until("snapshot").await;
         first.send(&SessionMsg::Detach {}).await;
         first.until("detached").await;
@@ -2054,9 +2054,10 @@ mod tests {
             .expect("the session must start")
             .session;
         let mut first = attach_as(&holder, "shown", false, controller("alice")).await;
-        let second = attach_as(&holder, &id, true, controller("bob")).await;
+        let second = attach_as(&holder, &id_selector(&id), true, controller("bob")).await;
 
-        for selector in ["shown", id.as_str()] {
+        let by_id = id_selector(&id);
+        for selector in ["shown", by_id.as_str()] {
             let (summary, clients) = show(&holder, selector).await;
             assert_eq!(summary.id, id);
             assert_eq!(summary.name, "shown");
@@ -2156,7 +2157,7 @@ mod tests {
             wait_until(Duration::from_secs(10), || ready.exists()).await,
             "the shell {name} must start"
         );
-        let (summary, _) = show(holder, &id).await;
+        let (summary, _) = show(holder, &id_selector(&id)).await;
         (id, summary.shell_pid)
     }
 
@@ -2224,12 +2225,13 @@ mod tests {
         let (deaf, deaf_pid) =
             start_script(&holder, dir.path(), "deaf", &format!("{term}\ntrap '' HUP")).await;
         let _left = GroupGuard(deaf_pid);
-        let mut client = TestClient::attach(&holder, &plain, false, (80, 24)).await;
+        let mut client = TestClient::attach(&holder, &id_selector(&plain), false, (80, 24)).await;
 
+        let coded_selector = id_selector(&coded);
         let started = tokio::time::Instant::now();
         let (first, second, third) = tokio::join!(
             holder.stop_session("plain"),
-            holder.stop_session(&coded),
+            holder.stop_session(&coded_selector),
             holder.stop_session("deaf"),
         );
         let took = started.elapsed();
@@ -2297,7 +2299,7 @@ mod tests {
                 .session;
             tokio::time::sleep(Duration::from_millis(round % 5 * 20)).await;
             let started = tokio::time::Instant::now();
-            let stopped = holder.stop_session(&id).await;
+            let stopped = holder.stop_session(&id_selector(&id)).await;
             assert!(
                 started.elapsed() < Duration::from_secs(1),
                 "round {round}: the stop answers at once"
@@ -2370,7 +2372,7 @@ mod tests {
             }
             other => panic!("the start gives session_added: {other:?}"),
         }
-        let mut client = TestClient::attach(&holder, &late, false, (80, 24)).await;
+        let mut client = TestClient::attach(&holder, &id_selector(&late), false, (80, 24)).await;
         client.until("snapshot").await;
         assert_eq!(
             feed_next(&mut feed, Duration::from_millis(300)).await,
@@ -2392,7 +2394,7 @@ mod tests {
         drop(second);
 
         holder
-            .stop_session(&early)
+            .stop_session(&id_selector(&early))
             .await
             .expect("the stop must pass");
         assert_eq!(

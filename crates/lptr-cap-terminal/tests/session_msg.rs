@@ -12,8 +12,8 @@ use lptr_cap_terminal::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState,
     MAX_BODY_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES, MAX_NAME_CHARS, MAX_WORDS,
     NameError, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
-    check_session_name, decode, encode, split_handle, split_scrollback, split_session_info,
-    split_sessions, split_snapshot,
+    check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
+    split_scrollback, split_session_info, split_sessions, split_snapshot,
 };
 use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
@@ -549,7 +549,7 @@ fn body_over_one_frame_rejected() {
 /// Session names follow the name rules.
 ///
 /// A name holds 1 to 64 characters, no `:`, no `.`, no control
-/// character, and no leading `-`. The count is in characters, so 64
+/// character, and no leading `-` or `$`. The count is in characters, so 64
 /// characters of three bytes each pass. A request with a bad name fails
 /// the decode as well.
 ///
@@ -569,11 +569,12 @@ fn session_names_follow_the_rules() {
         "the count is in characters"
     );
 
-    let cases: [(&str, NameError); 9] = [
+    let cases: [(&str, NameError); 10] = [
         ("", NameError::Empty),
         ("a:b", NameError::Colon),
         ("a.b", NameError::Dot),
         ("-x", NameError::LeadingDash),
+        ("$x", NameError::LeadingDollar),
         ("a\tb", NameError::Control),
         ("a\u{7f}", NameError::Control),
         ("a\u{85}b", NameError::Control),
@@ -620,6 +621,76 @@ fn session_names_follow_the_rules() {
             "{name:?}"
         );
     }
+}
+
+/// A selector is a name, or `$` and an ID.
+///
+/// A selector without `$` meets the name rules. A selector of `$` and an
+/// ID passes. A `$` with a rest that is no ID passes as well. The holder
+/// finds no session for it and answers `session_not_found`. A rest with a
+/// control character or more than 64 characters breaks the bound. A peer
+/// request with such a selector fails the decode. A `session_new` whose
+/// name starts with `$` fails the decode too.
+///
+/// Falsification: let `check_session_selector` check a `$` selector with
+/// the name rules. The selector `$0a1b2c3d` then fails with
+/// `LeadingDollar`, and its assertion goes RED.
+#[test]
+fn selectors_follow_the_rules() {
+    assert_eq!(id_selector("0a1b2c3d"), "$0a1b2c3d");
+    for good in [
+        "build",
+        "20260925",
+        "$0a1b2c3d",
+        "$",
+        "$a:b",
+        "$-x",
+        "$build",
+    ] {
+        assert_eq!(check_session_selector(good), Ok(()), "{good:?} must pass");
+    }
+    let long = format!("${}", "f".repeat(MAX_NAME_CHARS + 1));
+    for (selector, expected) in [
+        ("a:b", NameError::Colon),
+        ("", NameError::Empty),
+        ("$0a1b\n2c3d", NameError::Control),
+        (long.as_str(), NameError::TooLong { chars: 65 }),
+    ] {
+        assert_eq!(
+            check_session_selector(selector),
+            Err(expected),
+            "{selector:?}"
+        );
+    }
+    for selector in ["$0a1b2c3d", "$a:b"] {
+        let request = SessionMsg::SessionShow {
+            session: selector.to_string(),
+            controller: None,
+        };
+        let body = encode(&request).expect("the selector must encode");
+        assert_eq!(decode(&body), Ok(request), "{selector:?}");
+    }
+    let body = raw(map(vec![
+        ("type", Value::Text("session_stop".to_string())),
+        ("session", Value::Text("$0a1b\u{1b}2c3d".to_string())),
+    ]));
+    assert_eq!(
+        decode(&body),
+        Err(SessionMsgError::Name(NameError::Control)),
+        "a peer selector with a control character"
+    );
+    let body = raw(map(vec![
+        ("type", Value::Text("session_new".to_string())),
+        ("name", Value::Text("$x".to_string())),
+        ("cols", Value::Integer(80.into())),
+        ("rows", Value::Integer(24.into())),
+        ("attach", Value::Bool(false)),
+    ]));
+    assert_eq!(
+        decode(&body),
+        Err(SessionMsgError::Name(NameError::LeadingDollar)),
+        "a peer name that starts with $"
+    );
 }
 
 /// A handle is `<session>:<n>`, with `n` from 1.

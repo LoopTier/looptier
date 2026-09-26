@@ -46,8 +46,8 @@ async fn new_detached(fixture: &Fixture, arguments: &[&str]) -> Output {
 ///
 /// The first start gives a session `build` in `/tmp` with `/bin/sh`. A
 /// second start with the same name gives `name_in_use`, exit code 1, and
-/// the list keeps one session. The names `a:b`, `a.b`, `-x`, and one of
-/// 65 characters are usage errors, exit code 2. A missing directory, an
+/// the list keeps one session. The names `a:b`, `a.b`, `-x`, `$x`, and one
+/// of 65 characters are usage errors, exit code 2. A missing directory, an
 /// unreadable directory, and a missing shell give `cwd_missing`,
 /// `cwd_unreadable`, and `shell_invalid`, exit code 1. No refusal leaves
 /// a session, a registry entry, or a process: the only child of the
@@ -109,7 +109,7 @@ async fn new_options() {
     );
 
     let long = "n".repeat(MAX_NAME_CHARS + 1);
-    for name in ["a:b", "a.b", "-x", long.as_str()] {
+    for name in ["a:b", "a.b", "-x", "$x", long.as_str()] {
         let argument = format!("--name={name}");
         let output = new_detached(&fixture, &[&argument]).await;
         assert_eq!(output.code, 2, "the name {name:?} is a usage error");

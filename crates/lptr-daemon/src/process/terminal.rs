@@ -30,6 +30,7 @@ use lptr_cap_terminal::port::{
 use lptr_cap_terminal::session_msg::{
     self, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
     ERR_SESSION_NOT_FOUND, HolderState, MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd,
+    id_selector,
 };
 use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
 use lptr_identity::DeviceId;
@@ -636,10 +637,11 @@ impl HolderStop for TerminalService {
     /// Stop one terminal session through the holder.
     ///
     /// The Service connects to the running holder and sends
-    /// `session_stop` with the session ID. It sets no Controller: the
-    /// owner of the Point asks on the local host. The holder closes the
-    /// pty and reports how the shell ended. The mirror then drops the
-    /// session before the answer.
+    /// `session_stop` with the ID selector of the session: `$` and the
+    /// ID. A bare word would name a session by its name. It sets no
+    /// Controller: the owner of the Point asks on the local host. The
+    /// holder closes the pty and reports how the shell ended. The mirror
+    /// then drops the session before the answer.
     ///
     /// No holder, and a session that the holder no longer holds, give
     /// the not-found error: the session is gone. Every other fault of
@@ -655,7 +657,7 @@ impl HolderStop for TerminalService {
             Err(error) => return Err(holder(error.code().unwrap_or(ERR_HOLDER_UNAVAILABLE))),
         };
         let request = SessionMsg::SessionStop {
-            session: id.to_string(),
+            session: id_selector(id),
             controller: None,
         };
         if connection.send(&request).await.is_err() {
