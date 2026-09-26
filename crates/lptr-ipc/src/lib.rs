@@ -1279,7 +1279,7 @@ pub struct StatusResult {
     pub requests: StatusRequests,
     /// The number of open Sessions.
     pub sessions: usize,
-    /// The number of running processes.
+    /// The number of processes: the rows of `process list`.
     pub processes: usize,
     /// The discovery state.
     pub discovery: StatusDiscovery,

@@ -918,6 +918,16 @@ impl ProcessRegistry {
         table.len()
     }
 
+    /// Return the number of rows of every kind: the entries of the Service
+    /// and the mirror of the holder.
+    ///
+    /// The count equals the length of [`ProcessRegistry::rows`] without a
+    /// kind. The call takes one lock after the other, never both at once.
+    pub fn row_count(&self) -> usize {
+        let service = self.table().len();
+        service + self.mirror().len()
+    }
+
     /// Return the number of entries of the Service.
     ///
     /// The count leaves the mirror of the holder out. The stop of the

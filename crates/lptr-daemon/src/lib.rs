@@ -2932,6 +2932,9 @@ impl Daemon {
     }
 
     /// Build the full status result.
+    ///
+    /// The process count is the number of rows of `process list`. The
+    /// caller brings the mirror of the holder up to date first.
     pub fn status_result(&self) -> StatusResult {
         let info = self.self_info();
         let uptime = self.started_at.elapsed().as_secs();
@@ -2960,7 +2963,7 @@ impl Daemon {
             links,
             requests: StatusRequests { pending },
             sessions,
-            processes: self.process_total(),
+            processes: self.processes.row_count(),
             discovery: StatusDiscovery { advertising },
         }
     }
@@ -3003,20 +3006,6 @@ impl Daemon {
             }
         }
         counts
-    }
-
-    /// Count the processes of every linked Point.
-    ///
-    /// The count reads the process hook of each record. The hook
-    /// answers 0 until the process registry arrives.
-    fn process_total(&self) -> usize {
-        let Ok(store) = self.trust_store.lock() else {
-            return 0;
-        };
-        store
-            .peers()
-            .map(|record| self.process_count(&record.device_id))
-            .sum()
     }
 
     /// Return true when a linked peer is online (has a session or is in

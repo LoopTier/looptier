@@ -403,6 +403,71 @@ async fn list_and_show() {
     assert_eq!(empty["sessions"], serde_json::json!([]));
 }
 
+/// Check that `status` on the Target counts every row of `process list`.
+///
+/// The JSON list holds `expected` rows. The text status names that count,
+/// and the JSON status holds it.
+async fn assert_status_counts(fixture: &Fixture, cat: &Catalog, expected: usize) {
+    let list = json_of(&fixture.target_run(&["process", "list", "--json"]).await);
+    let rows = list["processes"]
+        .as_array()
+        .expect("the list holds processes");
+    assert_eq!(rows.len(), expected, "the rows of the list: {list}");
+    let status = fixture.target_run(&["status"]).await;
+    assert_eq!(status.code, 0, "the status must pass: {}", status.stderr);
+    assert!(
+        status
+            .stdout_text()
+            .lines()
+            .any(|line| line.trim() == cat.status_processes_line(expected)),
+        "the status counts {expected} rows: {}",
+        status.stdout_text()
+    );
+    let status = json_of(&fixture.target_run(&["status", "--json"]).await);
+    assert_eq!(
+        status["processes"],
+        serde_json::json!(expected),
+        "the JSON status counts {expected} rows: {status}"
+    );
+}
+
+/// `status` counts every row of `process list`, also a terminal session.
+///
+/// A Controller starts one terminal session and one command on the
+/// Target. The list of the Target then holds two rows: the session of the
+/// holder and the command of the Service. The text and the JSON status
+/// both count 2. After the stop of the session both count 1. After the end
+/// of the command both count 0.
+///
+/// Falsification: let `Daemon::status_result` count the entries of the
+/// Service alone (`ProcessRegistry::len`). The count then leaves the
+/// session out, and the first check goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn status_counts_every_listed_row() {
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    let started = terminal(
+        &fixture,
+        0,
+        &["new", "-d", "--name", "counted", "--shell", "/bin/sh"],
+    )
+    .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let command = fixture.start_exec(0, &["--", "sleep 600"]);
+    fixture.wait_entries(1).await;
+    assert_status_counts(&fixture, &cat, 2).await;
+
+    let stopped = terminal(&fixture, 0, &["stop", "counted"]).await;
+    assert_eq!(stopped.code, 0, "the stop must pass: {}", stopped.stderr);
+    assert_status_counts(&fixture, &cat, 1).await;
+
+    fixture.end_commands(vec![command]).await;
+    assert_status_counts(&fixture, &cat, 0).await;
+}
+
 /// Report whether a signal log holds a SIGTERM line.
 fn logged_term(log: &Path) -> bool {
     std::fs::read_to_string(log)

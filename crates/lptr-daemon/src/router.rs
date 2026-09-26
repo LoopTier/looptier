@@ -29,7 +29,7 @@ pub async fn route(daemon: &Arc<Daemon>, cmd: &str, params: &[u8]) -> ServerMsg 
         return unknown_command(cmd);
     }
     match cmd {
-        CMD_STATUS => handle_status(daemon),
+        CMD_STATUS => handle_status(daemon).await,
         CMD_SERVICE_INFO => handle_service_info(daemon),
         CMD_SELF => handle_self(daemon),
         CMD_DISCOVER => handle_discover(daemon, params).await,
@@ -95,7 +95,12 @@ pub fn check_version(v: u32) -> Option<ServerMsg> {
 // ---------------------------------------------------------------------------
 
 /// Handle the `status` command.
-fn handle_status(daemon: &Daemon) -> ServerMsg {
+///
+/// The process count equals the number of rows of `process list`. The
+/// handler thus brings the mirror of the local holder up to date first, as
+/// the list does. It never starts a holder.
+async fn handle_status(daemon: &Daemon) -> ServerMsg {
+    daemon.terminal().refresh_mirror().await;
     let result = daemon.status_result();
     match encode_result(&result) {
         Ok(body) => ServerMsg::ok_result(body),
