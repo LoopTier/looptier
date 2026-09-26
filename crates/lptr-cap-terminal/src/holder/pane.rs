@@ -331,7 +331,9 @@ const DRAIN_STEP: Duration = Duration::from_millis(50);
 ///
 /// The pane task adds events and never waits. The writer of the client
 /// takes them in order. A queue that the pane closes ends the writer after
-/// the last event.
+/// the last event. The parts of a split message enter the queue together,
+/// and a drop of the backlog keeps the rest of a split message that
+/// already started to leave. No other event thus comes between two parts.
 #[derive(Debug, Default)]
 pub(crate) struct ClientQueue {
     /// The events and the state of the queue.
@@ -342,11 +344,22 @@ pub(crate) struct ClientQueue {
     taken: Notify,
 }
 
+/// One encoded event in a [`ClientQueue`].
+#[derive(Debug)]
+struct QueueItem {
+    /// The time the event came.
+    at: Instant,
+    /// The encoded event.
+    body: Arc<[u8]>,
+    /// Whether the event is a later part of a split message.
+    continues: bool,
+}
+
 /// The inner state of a [`ClientQueue`].
 #[derive(Debug, Default)]
 struct QueueState {
-    /// The encoded events with the time they came.
-    items: VecDeque<(Instant, Arc<[u8]>)>,
+    /// The encoded events, oldest first.
+    items: VecDeque<QueueItem>,
     /// The bytes of the events that wait.
     bytes: usize,
     /// The number of events that came in.
@@ -370,14 +383,29 @@ impl ClientQueue {
 
     /// Add one encoded event. A closed queue takes none.
     pub(crate) fn push(&self, body: Arc<[u8]>) {
+        self.push_items(vec![(body, false)]);
+    }
+
+    /// Add encoded events under one lock, in order.
+    ///
+    /// Each event carries whether it is a later part of a split message.
+    /// A closed queue takes none.
+    fn push_items(&self, bodies: Vec<(Arc<[u8]>, bool)>) {
         {
             let mut state = self.state();
             if state.closed {
                 return;
             }
-            state.bytes += body.len();
-            state.pushed += 1;
-            state.items.push_back((Instant::now(), body));
+            let at = Instant::now();
+            for (body, continues) in bodies {
+                state.bytes += body.len();
+                state.pushed += 1;
+                state.items.push_back(QueueItem {
+                    at,
+                    body,
+                    continues,
+                });
+            }
             #[cfg(test)]
             QUEUE_PEAK.fetch_max(state.bytes, std::sync::atomic::Ordering::Relaxed);
         }
@@ -412,8 +440,21 @@ impl ClientQueue {
 
     /// Add one message, encoded here.
     pub(crate) fn push_msg(&self, msg: &SessionMsg) {
-        if let Some(body) = encode(msg) {
-            self.push(body);
+        self.push_msgs(std::slice::from_ref(msg));
+    }
+
+    /// Add the parts of one split message, encoded here, under one lock.
+    ///
+    /// No event of another task thus comes between two parts. A part that
+    /// does not encode drops the whole message: a part alone would break
+    /// the stream of the client.
+    pub(crate) fn push_msgs(&self, parts: &[SessionMsg]) {
+        let bodies: Option<Vec<(Arc<[u8]>, bool)>> = parts
+            .iter()
+            .map(|part| encode(part).map(|body| (body, continues(part))))
+            .collect();
+        if let Some(bodies) = bodies {
+            self.push_items(bodies);
         }
     }
 
@@ -425,16 +466,22 @@ impl ClientQueue {
         self.state()
             .items
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) > PAUSE_AFTER)
+            .is_some_and(|item| now.duration_since(item.at) > PAUSE_AFTER)
     }
 
-    /// Drop every event that waits.
+    /// Drop the events that wait.
+    ///
+    /// A split message whose first part already left keeps its later
+    /// parts: the client then gets the whole message before the next
+    /// event. Every event after them drops.
     fn drop_backlog(&self) {
         {
             let mut state = self.state();
-            state.left += u64::try_from(state.items.len()).unwrap_or(u64::MAX);
-            state.items.clear();
-            state.bytes = 0;
+            let kept = state.items.iter().take_while(|item| item.continues).count();
+            let dropped: Vec<QueueItem> = state.items.drain(kept..).collect();
+            let bytes: usize = dropped.iter().map(|item| item.body.len()).sum();
+            state.bytes = state.bytes.saturating_sub(bytes);
+            state.left += u64::try_from(dropped.len()).unwrap_or(u64::MAX);
         }
         self.taken.notify_one();
     }
@@ -452,12 +499,12 @@ impl ClientQueue {
             let ready = self.ready.notified();
             {
                 let mut state = self.state();
-                if let Some((_, body)) = state.items.pop_front() {
-                    state.bytes = state.bytes.saturating_sub(body.len());
+                if let Some(item) = state.items.pop_front() {
+                    state.bytes = state.bytes.saturating_sub(item.body.len());
                     state.left += 1;
                     drop(state);
                     self.taken.notify_one();
-                    return Some(body);
+                    return Some(item.body);
                 }
                 if state.closed {
                     return None;
@@ -903,10 +950,8 @@ impl PaneTask {
                 // A range past the scrollback is cut to it, so the answer
                 // holds at most the scrollback.
                 let lines = self.grid.scrollback(usize_of(start), usize_of(count));
-                if let Ok(parts) = split_scrollback(request, self.facts.pane, lines) {
-                    for part in &parts {
-                        client.queue.push_msg(part);
-                    }
+                if let Ok(parts) = split_scrollback(request, self.facts.pane, &lines) {
+                    client.queue.push_msgs(&parts);
                 }
                 let _ = done.send(client.queue.mark());
             }
@@ -984,9 +1029,7 @@ impl PaneTask {
             modes: snapshot.modes,
         };
         if let Ok(parts) = split_snapshot(&head, &snapshot.data) {
-            for part in &parts {
-                queue.push_msg(part);
-            }
+            queue.push_msgs(&parts);
         }
     }
 
@@ -1005,6 +1048,14 @@ impl PaneTask {
 /// Encode one message for the queues.
 fn encode(msg: &SessionMsg) -> Option<Arc<[u8]>> {
     session_msg::encode(msg).ok().map(Arc::from)
+}
+
+/// Report whether a message is a later part of a split message.
+fn continues(msg: &SessionMsg) -> bool {
+    matches!(
+        msg,
+        SessionMsg::SnapshotMore { .. } | SessionMsg::ScrollbackMore { .. }
+    )
 }
 
 /// Build an error message.
@@ -1141,6 +1192,71 @@ mod tests {
             let written = pane.write_some(rest).await.expect("the write must pass");
             rest = &rest[written..];
         }
+    }
+
+    /// A backlog drop keeps the rest of a split answer that started.
+    ///
+    /// The queue takes output, a scrollback answer in three parts, and
+    /// more output. The writer takes the first output and the first part.
+    /// The pane then drops the backlog and adds `pause`. The client reads
+    /// the other two parts and then `pause`: no other event comes between
+    /// the parts, and the join gives the whole answer. The later output
+    /// drops. A second drop with no part in flight keeps nothing.
+    ///
+    /// Falsification: let `drop_backlog` drop every event again. The
+    /// `pause` then comes inside the answer, and the join assertion goes
+    /// RED.
+    #[tokio::test]
+    async fn a_backlog_drop_keeps_a_split_answer_whole() {
+        let output = |text: &str| SessionMsg::Output {
+            pane: 1,
+            data: text.as_bytes().to_vec(),
+        };
+        let lines = vec![vec![b'x'; 150_000], b"end".to_vec()];
+        let parts = split_scrollback(3, 1, &lines).expect("the split must pass");
+        assert_eq!(parts.len(), 3, "the answer takes three parts");
+        let queue = ClientQueue::new();
+        queue.push_msg(&output("before"));
+        queue.push_msgs(&parts);
+        queue.push_msg(&output("after"));
+        let mut read = Vec::new();
+        for _ in 0..2 {
+            read.push(queue.next().await.expect("an event waits"));
+        }
+        queue.drop_backlog();
+        queue.push_msg(&SessionMsg::Pause { pane: 1 });
+        queue.close();
+        while let Some(body) = queue.next().await {
+            read.push(body);
+        }
+        let mut join = session_msg::ScrollbackJoin::new();
+        let mut kinds = Vec::new();
+        let mut joined = None;
+        for body in &read {
+            let message = session_msg::decode(body).expect("an event must decode");
+            kinds.push(message.kind());
+            match join.take(&message) {
+                Ok(session_msg::Joined::Done(answer)) => joined = Some(answer),
+                Ok(_) => {}
+                Err(error) => panic!("the parts must join: {error}"),
+            }
+        }
+        assert_eq!(
+            kinds,
+            [
+                "output",
+                "scrollback_lines",
+                "scrollback_more",
+                "scrollback_more",
+                "pause"
+            ]
+        );
+        assert_eq!(joined.map(|answer| answer.lines), Some(lines));
+
+        let queue = ClientQueue::new();
+        queue.push_msgs(&parts);
+        queue.drop_backlog();
+        assert_eq!(queue.len(), 0, "an answer that did not start drops whole");
     }
 
     /// Output cuts keep UTF-8 characters whole.

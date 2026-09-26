@@ -9,11 +9,12 @@ use std::collections::BTreeSet;
 
 use ciborium::Value;
 use lptr_cap_terminal::session_msg::{
-    ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState,
-    MAX_BODY_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES, MAX_NAME_CHARS, MAX_WORDS,
-    NameError, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
-    check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
-    split_scrollback, split_session_info, split_sessions, split_snapshot,
+    ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState, Joined,
+    MAX_BODY_BYTES, MAX_CELL_TEXT_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES,
+    MAX_NAME_CHARS, MAX_WORDS, NameError, ScrollbackAnswer, ScrollbackError, ScrollbackJoin,
+    SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead, check_session_name,
+    check_session_selector, decode, encode, id_selector, split_handle, split_scrollback,
+    split_session_info, split_sessions, split_snapshot,
 };
 use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
@@ -266,16 +267,12 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::ScrollbackLines {
             id: 9,
             pane: 1,
-            lines: vec![
-                b"\x1b[31mred\x1b[0m".to_vec(),
-                Vec::new(),
-                b"plain".to_vec(),
-            ],
+            data: b"\x1b[31mred\x1b[0m\n\nplain\nla".to_vec(),
             more: true,
         },
         SessionMsg::ScrollbackMore {
             id: 9,
-            lines: vec![b"last".to_vec()],
+            data: b"st\n".to_vec(),
             more: false,
         },
         SessionMsg::PaneExit {
@@ -445,7 +442,7 @@ fn byte_fields_ride_as_byte_strings() {
         },
         SessionMsg::ScrollbackMore {
             id: 1,
-            lines: vec![data.clone()],
+            data: data.clone(),
             more: false,
         },
     ] {
@@ -1101,11 +1098,11 @@ fn hostile_bodies_rejected() {
             ])),
         ),
         (
-            "lines of numbers in text",
+            "scrollback data as text",
             raw(map(vec![
                 ("type", Value::Text("scrollback_more".to_string())),
                 ("id", Value::Integer(1.into())),
-                ("lines", Value::Array(vec![Value::Text("x".to_string())])),
+                ("data", Value::Text("x".to_string())),
                 ("more", Value::Bool(false)),
             ])),
         ),
@@ -1265,16 +1262,59 @@ fn snapshot_split_fills_each_body() {
     );
 }
 
-/// A scrollback answer larger than one body splits into
-/// `scrollback_more` messages.
+/// Split a scrollback answer and send every part through the codec.
 ///
-/// Each message fills at most one body, the lines keep their order, and
-/// only the last message carries `more: false`. A line that fits in no
-/// body fails the split.
+/// Each part must encode into one body and decode to the same message.
+fn split_and_carry(id: u32, lines: &[Vec<u8>]) -> Vec<SessionMsg> {
+    split_scrollback(id, 2, lines)
+        .expect("the split must pass")
+        .iter()
+        .map(|part| {
+            let body = encode(part).expect("every part must fit in one body");
+            assert!(body.len() <= MAX_BODY_BYTES);
+            decode(&body).expect("every part must decode")
+        })
+        .collect()
+}
+
+/// Join the parts of one answer and return the whole answer.
 ///
-/// Falsification: drop the list head term of `pack`. A body with more
-/// than 23 lines then passes the bound by one byte, and the encode
-/// assertion goes RED.
+/// Every part but the last leaves the answer open.
+fn join_all(parts: &[SessionMsg]) -> ScrollbackAnswer {
+    let mut join = ScrollbackJoin::new();
+    for (index, part) in parts.iter().enumerate() {
+        match join.take(part).expect("the parts must join") {
+            Joined::Done(answer) => {
+                assert_eq!(index + 1, parts.len(), "only the last part ends it");
+                return answer;
+            }
+            Joined::Waiting => assert!(index + 1 < parts.len(), "the last part ends it"),
+            Joined::Other => panic!("part {index} is no part: {part:?}"),
+        }
+    }
+    panic!("the answer must end")
+}
+
+/// The data of one part of a scrollback answer.
+fn part_data(part: &SessionMsg) -> &[u8] {
+    match part {
+        SessionMsg::ScrollbackLines { data, .. } | SessionMsg::ScrollbackMore { data, .. } => data,
+        other => panic!("unexpected part {other:?}"),
+    }
+}
+
+/// A scrollback answer is one byte stream across messages.
+///
+/// The stream holds the colored text of each line and a line feed after
+/// each line. The first message is a `scrollback_lines`, and
+/// `scrollback_more` messages follow. Each message fills at most one
+/// body, and each message but the last is full. Only the last message
+/// carries `more: false`. The join gives the same lines in order. An
+/// empty answer is one empty message and no line. One empty line is one
+/// line feed. A scrollback of 10 000 empty lines gives 10 000 lines.
+///
+/// Falsification: let `split_scrollback` drop its last part. The last
+/// message then carries `more: true`, and the assertions go RED.
 #[test]
 fn scrollback_split_fills_each_body() {
     let lines: Vec<Vec<u8>> = (0..5000u32)
@@ -1284,56 +1324,284 @@ fn scrollback_split_fills_each_body() {
                 .into_bytes()
         })
         .collect();
-    let parts = split_scrollback(9, 2, lines.clone()).expect("the split must pass");
+    let parts = split_and_carry(9, &lines);
     assert!(parts.len() > 1, "the lines need more than one body");
-
-    let mut joined = Vec::new();
+    let mut stream = Vec::new();
     for (index, part) in parts.iter().enumerate() {
-        encode(part).expect("every part must fit in one body");
         let last = index + 1 == parts.len();
         match part {
-            SessionMsg::ScrollbackLines {
-                id,
-                pane,
-                lines,
-                more,
-            } => {
+            SessionMsg::ScrollbackLines { id, pane, more, .. } => {
                 assert_eq!(index, 0);
                 assert_eq!((*id, *pane, *more), (9, 2, !last));
-                joined.extend(lines.iter().cloned());
             }
-            SessionMsg::ScrollbackMore { id, lines, more } => {
+            SessionMsg::ScrollbackMore { id, more, .. } => {
                 assert!(index > 0);
                 assert_eq!((*id, *more), (9, !last));
-                joined.extend(lines.iter().cloned());
             }
             other => panic!("unexpected part {other:?}"),
         }
+        if !last {
+            let body = encode(part).expect("the part must encode");
+            assert!(body.len() + 8 >= MAX_BODY_BYTES, "a middle body is full");
+        }
+        stream.extend_from_slice(part_data(part));
     }
-    assert_eq!(joined, lines, "the parts must give the same lines");
+    let expected: Vec<u8> = lines
+        .iter()
+        .flat_map(|line| line.iter().copied().chain(*b"\n"))
+        .collect();
+    assert_eq!(stream, expected, "the parts carry one stream");
+    let answer = join_all(&parts);
+    assert_eq!((answer.id, answer.pane), (9, 2));
+    assert_eq!(answer.lines, lines, "the join gives the same lines");
 
-    // Many empty lines test the growth of the list head.
-    let empties = vec![Vec::new(); 70_000];
-    for part in split_scrollback(1, 1, empties).expect("the split must pass") {
-        encode(&part).expect("every part must fit in one body");
-    }
-
-    let none = split_scrollback(1, 1, Vec::new()).expect("the split must pass");
+    let none = split_and_carry(1, &[]);
     assert_eq!(
         none,
         vec![SessionMsg::ScrollbackLines {
             id: 1,
-            pane: 1,
-            lines: Vec::new(),
+            pane: 2,
+            data: Vec::new(),
             more: false,
         }]
     );
+    assert!(join_all(&none).lines.is_empty(), "an empty answer");
+    let one_empty = split_and_carry(1, &[Vec::new()]);
+    assert_eq!(part_data(&one_empty[0]), b"\n");
+    assert_eq!(join_all(&one_empty).lines, vec![Vec::<u8>::new()]);
+    let empties = vec![Vec::new(); lptr_grid::MAX_SCROLLBACK_LINES];
+    assert_eq!(join_all(&split_and_carry(1, &empties)).lines, empties);
+}
 
-    let huge = vec![b"short".to_vec(), vec![b'x'; MAX_BODY_BYTES]];
-    assert!(matches!(
-        split_scrollback(1, 1, huge),
-        Err(SessionMsgError::LineTooLong { .. })
-    ));
+/// Build one grid line with a new direct color in every cell.
+///
+/// The answer holds the bytes for the grid and the colored text that the
+/// grid gives back for the line. Each color field takes three digits, so
+/// each cell takes a fixed number of bytes. With `background` each cell
+/// also sets a new direct background color.
+fn colored_line(cols: u32, background: bool) -> (Vec<u8>, Vec<u8>) {
+    let mut input = Vec::new();
+    let mut text = Vec::new();
+    for i in 0..cols {
+        let (a, b) = (100 + i % 150, 100 + (i / 150) % 150);
+        let mut codes = format!("38;2;{a};{b};200");
+        if background {
+            codes.push_str(&format!(";48;2;200;{a};{b}"));
+        }
+        let letter = char::from(b'a' + u8::try_from(i % 26).unwrap_or(0));
+        input.extend_from_slice(format!("\x1b[{codes}m{letter}").as_bytes());
+        text.extend_from_slice(format!("\x1b[0;{codes}m{letter}").as_bytes());
+    }
+    input.extend_from_slice(b"\x1b[0m\r\n");
+    text.extend_from_slice(b"\x1b[0m");
+    (input, text)
+}
+
+/// A scrollback line larger than one body comes back whole and equal.
+///
+/// A grid of 2000 columns takes one line with a new direct text and
+/// background color in every cell. A grid of 10 000 columns, the widest
+/// pane, takes one line with a new direct text color in every cell. Each
+/// line moves into the scrollback. Its colored text is larger than one
+/// body. The split cuts it across messages, and the join gives the same
+/// line. The text of the line also equals the text that the test built by
+/// hand, and no cell takes more than the cell bound.
+///
+/// Falsification: let `split_scrollback` cut at line edges only and drop
+/// a line that fits in no body. The line then does not come back, and the
+/// equality assertion goes RED.
+#[test]
+fn scrollback_line_larger_than_a_body() {
+    for (cols, background) in [(2000u16, true), (10_000u16, false)] {
+        let (input, expected) = colored_line(u32::from(cols), background);
+        let mut grid = lptr_grid::PaneGrid::new(cols, 1, 10);
+        grid.feed(&input);
+        let lines = grid.scrollback(0, usize::MAX);
+        assert_eq!(lines, vec![expected.clone()], "the grid keeps the line");
+        assert!(
+            expected.len() > MAX_BODY_BYTES,
+            "the line of {cols} columns takes {} bytes",
+            expected.len()
+        );
+        assert!(expected.len() <= usize::from(cols) * MAX_CELL_TEXT_BYTES);
+        let parts = split_and_carry(3, &lines);
+        assert!(parts.len() >= 2, "{cols} columns: {} parts", parts.len());
+        let answer = join_all(&parts);
+        assert_eq!(
+            answer.lines,
+            vec![expected],
+            "{cols} columns come back whole"
+        );
+    }
+}
+
+/// The longest cell of the grid stays inside the cell bound.
+///
+/// Each cell sets every attribute, three direct colors with three digits
+/// each, and a glyph of one letter and 15 combining marks. Two such
+/// styles alternate, so each cell carries its own SGR sequence.
+///
+/// Falsification: set `MAX_CELL_TEXT_BYTES` to 100. The cell then passes
+/// the bound, and the assertion goes RED.
+#[test]
+fn the_longest_cell_stays_inside_the_cell_bound() {
+    let mut grid = lptr_grid::PaneGrid::new(20, 1, 10);
+    for i in 0..20u32 {
+        let c = 254 + i % 2;
+        for sequence in [
+            "\x1b[0;1;2;3;5;7;8;9;53m".to_string(),
+            "\x1b[4:3m".to_string(),
+            format!("\x1b[38;2;{c};{c};{c}m"),
+            format!("\x1b[48;2;{c};{c};{c}m"),
+            format!("\x1b[58;2;{c};{c};{c}m"),
+        ] {
+            grid.feed(sequence.as_bytes());
+        }
+        grid.feed("e".as_bytes());
+        grid.feed("\u{301}".repeat(15).as_bytes());
+    }
+    grid.feed(b"\x1b[0m\r\n");
+    let lines = grid.scrollback(0, 1);
+    assert_eq!(lines.len(), 1);
+    let per_cell = lines[0].len() / 20;
+    assert!(
+        per_cell > 100 && per_cell <= MAX_CELL_TEXT_BYTES,
+        "one cell takes {per_cell} bytes"
+    );
+}
+
+/// The room of the first part of a scrollback answer, in bytes.
+fn first_room() -> usize {
+    let parts =
+        split_scrollback(1, 2, &[vec![b'a'; 2 * MAX_BODY_BYTES]]).expect("the split must pass");
+    part_data(&parts[0]).len()
+}
+
+/// A cut may fall inside a UTF-8 character and inside an escape sequence.
+///
+/// The first line ends one byte into a character of three bytes at the
+/// end of the first body. The second answer puts `ESC [` at the end of
+/// the first body and the rest of the sequence in the next one. Neither
+/// first part is whole text, and each join gives the lines unchanged.
+///
+/// Falsification: let `split_scrollback` cut at line edges only. The first
+/// part then ends on a line edge, and the cut assertions go RED.
+#[test]
+fn scrollback_cut_inside_a_character_and_a_sequence() {
+    let room = first_room();
+
+    let mut line = vec![b'a'; room - 1];
+    line.extend_from_slice("漢字".as_bytes());
+    let lines = vec![line, b"next".to_vec()];
+    let parts = split_and_carry(5, &lines);
+    let head = part_data(&parts[0]);
+    assert_eq!(head.len(), room);
+    let cut = std::str::from_utf8(head).expect_err("the cut falls inside a character");
+    assert_eq!(cut.valid_up_to(), room - 1);
+    assert_eq!(cut.error_len(), None, "the character is cut, not invalid");
+    assert_eq!(join_all(&parts).lines, lines);
+
+    let mut line = vec![b'b'; room - 2];
+    line.extend_from_slice(b"\x1b[38;2;1;2;3mX\x1b[0m");
+    let lines = vec![line];
+    let parts = split_and_carry(6, &lines);
+    assert!(
+        part_data(&parts[0]).ends_with(b"b\x1b["),
+        "the cut ends in ESC ["
+    );
+    assert!(part_data(&parts[1]).starts_with(b"38;2;1;2;3mX"));
+    assert_eq!(join_all(&parts).lines, lines);
+}
+
+/// The join refuses every part that breaks the order of an answer.
+///
+/// A hostile peer sends a `scrollback_more` without its start, a part of
+/// another request, another message between two parts, a second
+/// `scrollback_lines` inside an answer, a part after `more: false`, a
+/// stream without its last line feed, and more lines than a scrollback
+/// keeps. Each fails with its own error, and the join then holds no
+/// answer. Output before an answer is no part.
+///
+/// Falsification: let the join take a `scrollback_more` of any request.
+/// The part of request 8 then joins, and its assertion goes RED.
+#[test]
+fn scrollback_join_refuses_a_hostile_peer() {
+    let lines_msg = |id: u32, data: &[u8], more: bool| SessionMsg::ScrollbackLines {
+        id,
+        pane: 1,
+        data: data.to_vec(),
+        more,
+    };
+    let more_msg = |id: u32, data: &[u8], more: bool| SessionMsg::ScrollbackMore {
+        id,
+        data: data.to_vec(),
+        more,
+    };
+    let output = SessionMsg::Output {
+        pane: 1,
+        data: b"x".to_vec(),
+    };
+    let mut join = ScrollbackJoin::new();
+    assert_eq!(join.take(&output), Ok(Joined::Other), "output is no part");
+    assert_eq!(
+        join.take(&more_msg(7, b"a\n", false)),
+        Err(ScrollbackError::NoStart { id: 7 })
+    );
+
+    assert_eq!(join.take(&lines_msg(7, b"a", true)), Ok(Joined::Waiting));
+    assert_eq!(
+        join.take(&more_msg(8, b"\n", false)),
+        Err(ScrollbackError::OtherRequest { open: 7, got: 8 })
+    );
+    assert!(!join.is_open());
+
+    assert_eq!(join.take(&lines_msg(7, b"a", true)), Ok(Joined::Waiting));
+    assert_eq!(
+        join.take(&output),
+        Err(ScrollbackError::Interrupted {
+            open: 7,
+            kind: "output"
+        })
+    );
+    assert_eq!(join.take(&lines_msg(7, b"a", true)), Ok(Joined::Waiting));
+    assert_eq!(
+        join.take(&lines_msg(9, b"a\n", false)),
+        Err(ScrollbackError::Interrupted {
+            open: 7,
+            kind: "scrollback_lines"
+        })
+    );
+
+    assert_eq!(
+        join.take(&lines_msg(7, b"a\nb\n", false)),
+        Ok(Joined::Done(ScrollbackAnswer {
+            id: 7,
+            pane: 1,
+            lines: vec![b"a".to_vec(), b"b".to_vec()],
+        }))
+    );
+    assert_eq!(
+        join.take(&more_msg(7, b"c\n", false)),
+        Err(ScrollbackError::NoStart { id: 7 }),
+        "a part after more: false"
+    );
+
+    assert_eq!(join.take(&lines_msg(7, b"a\nb", true)), Ok(Joined::Waiting));
+    assert_eq!(
+        join.take(&more_msg(7, b"c", false)),
+        Err(ScrollbackError::Unterminated { id: 7 })
+    );
+
+    let flood = vec![b'\n'; lptr_grid::MAX_SCROLLBACK_LINES + 1];
+    assert_eq!(
+        join.take(&lines_msg(7, &flood, false)),
+        Err(ScrollbackError::TooManyLines {
+            id: 7,
+            lines: lptr_grid::MAX_SCROLLBACK_LINES + 1,
+            limit: lptr_grid::MAX_SCROLLBACK_LINES,
+        })
+    );
+    assert!(!join.is_open());
 }
 
 /// The Service replaces the Controller of a request.

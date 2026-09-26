@@ -95,6 +95,30 @@ pub const PANE_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// The bytes of one compact cell of the pane grid.
 pub const COMPACT_CELL_BYTES: usize = 5;
 
+/// The longest colored text of one cell of a scrollback line, in bytes.
+///
+/// The text of one cell is at most one SGR sequence and one glyph. The
+/// longest SGR sequence of the pane grid sets every attribute and three
+/// direct colors: 90 bytes. The longest glyph takes 32 bytes.
+pub const MAX_CELL_TEXT_BYTES: usize = 128;
+
+/// The bytes after the cells of one scrollback line: the style reset
+/// `ESC [ 0 m` and the line feed.
+const LINE_END_BYTES: usize = 5;
+
+/// The largest answer stream of one scrollback fetch, in bytes.
+///
+/// The scrollback of a pane holds at most
+/// [`lptr_grid::MEMORY_BUDGET_BYTES`]. Each stored cell takes at least
+/// [`COMPACT_CELL_BYTES`] of that budget and at most
+/// [`MAX_CELL_TEXT_BYTES`] of the stream. Each of at most
+/// [`lptr_grid::MAX_SCROLLBACK_LINES`] lines adds its end. The bound is
+/// about 410 MiB. A client that joins one answer holds at most this many
+/// bytes.
+pub const MAX_SCROLLBACK_STREAM_BYTES: usize = lptr_grid::MEMORY_BUDGET_BYTES / COMPACT_CELL_BYTES
+    * MAX_CELL_TEXT_BYTES
+    + lptr_grid::MAX_SCROLLBACK_LINES * LINE_END_BYTES;
+
 /// A pane size outside the limits.
 ///
 /// Each dimension holds 1 to [`MAX_PANE_DIMENSION`]. The visible grid in
@@ -594,15 +618,20 @@ pub enum SessionMsg {
         /// The pane ID.
         pane: u32,
     },
-    /// The answer to a scrollback fetch.
+    /// The answer to a scrollback fetch, or its first part.
+    ///
+    /// The answer is one byte stream: the colored text of each line,
+    /// oldest first, and a line feed after each line. A part may end
+    /// anywhere in the stream. [`split_scrollback`] makes the parts, and
+    /// [`ScrollbackJoin`] joins them.
     ScrollbackLines {
         /// The request ID.
         id: u32,
         /// The pane ID.
         pane: u32,
-        /// The colored text of each line, oldest first.
-        #[serde(with = "byte_lines")]
-        lines: Vec<Vec<u8>>,
+        /// The first bytes of the stream.
+        #[serde(with = "strict_bytes")]
+        data: Vec<u8>,
         /// Whether `scrollback_more` messages follow.
         more: bool,
     },
@@ -610,9 +639,9 @@ pub enum SessionMsg {
     ScrollbackMore {
         /// The request ID.
         id: u32,
-        /// The next lines.
-        #[serde(with = "byte_lines")]
-        lines: Vec<Vec<u8>>,
+        /// The next bytes of the stream.
+        #[serde(with = "strict_bytes")]
+        data: Vec<u8>,
         /// Whether more parts follow.
         more: bool,
     },
@@ -882,7 +911,7 @@ impl SessionMsg {
             Self::ChildAdded { child } => child.check(),
             Self::ChildRemoved { id } => label("id", id),
             // The body bound covers the bytes of a snapshot and of the
-            // scrollback lines. The other messages carry numbers only.
+            // scrollback stream. The other messages carry numbers only.
             Self::Watch {}
             | Self::Resize { .. }
             | Self::Scrollback { .. }
@@ -1105,61 +1134,290 @@ pub fn split_snapshot(
     Ok(messages)
 }
 
-/// Split the lines of a scrollback answer into messages of one body each.
+/// Split the answer of a scrollback fetch into messages of one body each.
 ///
-/// The first message is a `scrollback_lines`, and `scrollback_more`
-/// messages follow. Every message but the last carries `more: true`. A
-/// line that does not fit in one body alone fails the split. The size
-/// limits of a pane keep every line of a pane inside one body.
+/// The answer is one byte stream: the colored text of each line, oldest
+/// first, and a line feed after each line. The first message is a
+/// `scrollback_lines`, and `scrollback_more` messages follow. Every
+/// message but the last carries `more: true`, and every message but the
+/// last is full. A cut thus falls where a body is full: inside a line,
+/// inside a UTF-8 character, or inside an escape sequence. No line is too
+/// long for the split. [`ScrollbackJoin`] joins the parts again.
 pub fn split_scrollback(
     id: u32,
     pane: u32,
-    lines: Vec<Vec<u8>>,
+    lines: &[Vec<u8>],
 ) -> Result<Vec<SessionMsg>, SessionMsgError> {
-    let first_base = encoded_len(&SessionMsg::ScrollbackLines {
+    let first = |data: Vec<u8>, more: bool| SessionMsg::ScrollbackLines {
         id,
         pane,
-        lines: Vec::new(),
-        more: true,
-    })?;
-    let next_base = encoded_len(&SessionMsg::ScrollbackMore {
-        id,
-        lines: Vec::new(),
-        more: true,
-    })?;
-    let sizes = lines
+        data,
+        more,
+    };
+    let next = |data: Vec<u8>, more: bool| SessionMsg::ScrollbackMore { id, data, more };
+    let first_room = byte_room(&first(Vec::new(), true))?;
+    let next_room = byte_room(&next(Vec::new(), true))?;
+    if first_room == 0 || next_room == 0 {
+        return Err(SessionMsgError::BodyTooLong {
+            len: MAX_BODY_BYTES,
+        });
+    }
+    let mut full: Vec<Vec<u8>> = Vec::new();
+    let mut current = Vec::new();
+    let mut room = first_room;
+    let stream = lines
         .iter()
-        .map(|line| cbor_head_len(line.len()) + line.len())
-        .collect::<Vec<_>>();
-    let plan = pack(first_base, next_base, &[sizes]).map_err(|_| SessionMsgError::LineTooLong {
-        len: lines.iter().map(Vec::len).max().unwrap_or(0),
-        limit: MAX_BODY_BYTES.saturating_sub(first_base.max(next_base) + 5),
-    })?;
-    let mut lines = lines.into_iter();
-    let count = plan.len();
-    let messages = plan
+        .flat_map(|line| [line.as_slice(), b"\n".as_slice()]);
+    for piece in stream {
+        let mut rest = piece;
+        while !rest.is_empty() {
+            if current.len() == room {
+                full.push(std::mem::take(&mut current));
+                room = next_room;
+            }
+            let (taken, tail) = rest.split_at((room - current.len()).min(rest.len()));
+            current.extend_from_slice(taken);
+            rest = tail;
+        }
+    }
+    full.push(current);
+    let count = full.len();
+    let messages = full
         .into_iter()
         .enumerate()
-        .map(|(index, taken)| {
-            let part: Vec<Vec<u8>> = lines.by_ref().take(taken[0]).collect();
+        .map(|(index, data)| {
             let more = index + 1 < count;
             if index == 0 {
-                SessionMsg::ScrollbackLines {
-                    id,
-                    pane,
-                    lines: part,
-                    more,
-                }
+                first(data, more)
             } else {
-                SessionMsg::ScrollbackMore {
-                    id,
-                    lines: part,
-                    more,
-                }
+                next(data, more)
             }
         })
         .collect();
     Ok(messages)
+}
+
+/// One whole scrollback answer after the join.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScrollbackAnswer {
+    /// The request ID.
+    pub id: u32,
+    /// The pane ID.
+    pub pane: u32,
+    /// The colored text of each line, oldest first, without its line
+    /// feed.
+    pub lines: Vec<Vec<u8>>,
+}
+
+/// What one message did to a [`ScrollbackJoin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Joined {
+    /// The message is no part of a scrollback answer, and no answer is
+    /// open.
+    Other,
+    /// The message is a part, and more parts follow.
+    Waiting,
+    /// The message is the last part. The answer is whole.
+    Done(ScrollbackAnswer),
+}
+
+/// Why the parts of a scrollback answer do not join.
+///
+/// Each error is a protocol violation of the peer.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ScrollbackError {
+    /// A `scrollback_more` came, and no answer was open.
+    #[error("a scrollback_more of request {id} came without its scrollback_lines")]
+    NoStart {
+        /// The request ID of the part.
+        id: u32,
+    },
+    /// Another message came while an answer was open.
+    #[error("a {kind} message came inside the scrollback answer {open}")]
+    Interrupted {
+        /// The request ID of the open answer.
+        open: u32,
+        /// The type word of the message.
+        kind: &'static str,
+    },
+    /// A part of another request came while an answer was open.
+    #[error("a part of request {got} came inside the scrollback answer {open}")]
+    OtherRequest {
+        /// The request ID of the open answer.
+        open: u32,
+        /// The request ID of the part.
+        got: u32,
+    },
+    /// The stream passed [`MAX_SCROLLBACK_STREAM_BYTES`].
+    #[error("the scrollback answer {id} holds more than {limit} bytes")]
+    TooLong {
+        /// The request ID.
+        id: u32,
+        /// The most bytes of one stream.
+        limit: usize,
+    },
+    /// The stream holds more lines than a scrollback keeps.
+    #[error("the scrollback answer {id} holds {lines} lines, a scrollback keeps at most {limit}")]
+    TooManyLines {
+        /// The request ID.
+        id: u32,
+        /// The number of lines.
+        lines: usize,
+        /// The most lines of one scrollback.
+        limit: usize,
+    },
+    /// The stream does not end with a line feed.
+    #[error("the scrollback answer {id} does not end with a line feed")]
+    Unterminated {
+        /// The request ID.
+        id: u32,
+    },
+}
+
+/// The open answer of a [`ScrollbackJoin`].
+#[derive(Debug)]
+struct OpenAnswer {
+    /// The request ID.
+    id: u32,
+    /// The pane ID.
+    pane: u32,
+    /// The stream so far.
+    data: Vec<u8>,
+}
+
+/// The join of the parts of scrollback answers, one answer at a time.
+///
+/// A client gives it every message of an attach in order. The join keeps
+/// the parts of one answer and checks their order. A `scrollback_lines`
+/// opens an answer. `scrollback_more` messages of the same request follow
+/// until `more: false`, and no other message comes between them. The join
+/// then splits the stream at each line feed. The stream must end with a
+/// line feed, or be empty.
+///
+/// The memory of the join is bounded. It holds one answer at most. The
+/// holder cuts the range of a fetch to the scrollback, so one answer
+/// holds at most [`lptr_grid::MAX_SCROLLBACK_LINES`] lines. The scrollback
+/// budget bounds the stream to [`MAX_SCROLLBACK_STREAM_BYTES`]. A stream
+/// past either bound fails the join, so a peer that never ends the stream
+/// cannot grow it further.
+#[derive(Debug)]
+pub struct ScrollbackJoin {
+    /// The answer that waits for its last part.
+    open: Option<OpenAnswer>,
+    /// The most bytes of one stream.
+    limit: usize,
+}
+
+impl Default for ScrollbackJoin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScrollbackJoin {
+    /// Build a join with no open answer.
+    pub fn new() -> Self {
+        Self::with_limit(MAX_SCROLLBACK_STREAM_BYTES)
+    }
+
+    /// Build a join with another byte bound, for a test.
+    fn with_limit(limit: usize) -> Self {
+        Self { open: None, limit }
+    }
+
+    /// Report whether an answer waits for its last part.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Take one message of the peer.
+    ///
+    /// An error drops the open answer. The peer broke the protocol, so the
+    /// caller ends the stream.
+    pub fn take(&mut self, message: &SessionMsg) -> Result<Joined, ScrollbackError> {
+        let open = self.open.take();
+        let (answer, data, more) = match (open, message) {
+            (
+                None,
+                SessionMsg::ScrollbackLines {
+                    id,
+                    pane,
+                    data,
+                    more,
+                },
+            ) => (
+                OpenAnswer {
+                    id: *id,
+                    pane: *pane,
+                    data: Vec::new(),
+                },
+                data,
+                *more,
+            ),
+            (None, SessionMsg::ScrollbackMore { id, .. }) => {
+                return Err(ScrollbackError::NoStart { id: *id });
+            }
+            (None, _) => return Ok(Joined::Other),
+            (Some(answer), SessionMsg::ScrollbackMore { id, data, more }) => {
+                if *id != answer.id {
+                    return Err(ScrollbackError::OtherRequest {
+                        open: answer.id,
+                        got: *id,
+                    });
+                }
+                (answer, data, *more)
+            }
+            (Some(answer), other) => {
+                return Err(ScrollbackError::Interrupted {
+                    open: answer.id,
+                    kind: other.kind(),
+                });
+            }
+        };
+        let mut answer = answer;
+        if answer.data.len().saturating_add(data.len()) > self.limit {
+            return Err(ScrollbackError::TooLong {
+                id: answer.id,
+                limit: self.limit,
+            });
+        }
+        answer.data.extend_from_slice(data);
+        if more {
+            self.open = Some(answer);
+            return Ok(Joined::Waiting);
+        }
+        let lines = stream_lines(answer.id, &answer.data)?;
+        Ok(Joined::Done(ScrollbackAnswer {
+            id: answer.id,
+            pane: answer.pane,
+            lines,
+        }))
+    }
+}
+
+/// Split a whole scrollback stream at each line feed.
+///
+/// An empty stream holds no line. Every other stream ends with a line
+/// feed and holds at most [`lptr_grid::MAX_SCROLLBACK_LINES`] lines.
+fn stream_lines(id: u32, data: &[u8]) -> Result<Vec<Vec<u8>>, ScrollbackError> {
+    let Some(body) = data.strip_suffix(b"\n") else {
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        return Err(ScrollbackError::Unterminated { id });
+    };
+    let count = body.iter().filter(|byte| **byte == b'\n').count() + 1;
+    if count > lptr_grid::MAX_SCROLLBACK_LINES {
+        return Err(ScrollbackError::TooManyLines {
+            id,
+            lines: count,
+            limit: lptr_grid::MAX_SCROLLBACK_LINES,
+        });
+    }
+    Ok(body
+        .split(|byte| *byte == b'\n')
+        .map(<[u8]>::to_vec)
+        .collect())
 }
 
 /// Split a list answer into messages of one body each.
@@ -1431,7 +1689,7 @@ mod strict_bytes {
     }
 
     /// The visitor of one byte string.
-    pub(super) struct BytesVisitor;
+    struct BytesVisitor;
 
     impl<'de> Visitor<'de> for BytesVisitor {
         type Value = Vec<u8>;
@@ -1446,67 +1704,6 @@ mod strict_bytes {
 
         fn visit_byte_buf<E: Error>(self, value: Vec<u8>) -> Result<Self::Value, E> {
             Ok(value)
-        }
-    }
-}
-
-/// Serde helper that reads and writes a list of lines as CBOR byte
-/// strings.
-///
-/// The default form of a byte vector is a list of numbers. The byte
-/// string form keeps each line small on the wire.
-mod byte_lines {
-    use serde::de::{DeserializeSeed, SeqAccess, Visitor};
-    use serde::ser::SerializeSeq;
-    use serde::{Deserializer, Serializer};
-
-    use super::strict_bytes::BytesVisitor;
-
-    /// Write each line as one byte string.
-    pub fn serialize<S: Serializer>(lines: &[Vec<u8>], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(lines.len()))?;
-        for line in lines {
-            seq.serialize_element(serde_bytes::Bytes::new(line))?;
-        }
-        seq.end()
-    }
-
-    /// The seed that reads one line as a strict byte string.
-    struct Line;
-
-    impl<'de> DeserializeSeed<'de> for Line {
-        type Value = Vec<u8>;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Vec<u8>, D::Error> {
-            deserializer.deserialize_byte_buf(BytesVisitor)
-        }
-    }
-
-    /// Read a list of byte strings.
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Vec<u8>>, D::Error> {
-        deserializer.deserialize_seq(LinesVisitor)
-    }
-
-    /// The visitor of a list of byte strings.
-    struct LinesVisitor;
-
-    impl<'de> Visitor<'de> for LinesVisitor {
-        type Value = Vec<Vec<u8>>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a list of byte strings")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-            // The body bound limits the list, so the hint of the peer
-            // does not size the vector.
-            let mut lines = Vec::new();
-            while let Some(line) = seq.next_element_seed(Line)? {
-                lines.push(line);
-            }
-            Ok(lines)
         }
     }
 }
@@ -1574,15 +1771,6 @@ pub enum SessionMsgError {
         max: u32,
     },
 
-    /// A scrollback line does not fit in one body.
-    #[error("the line is {len} bytes, one body holds {limit}")]
-    LineTooLong {
-        /// The length of the line.
-        len: usize,
-        /// The largest line of one body.
-        limit: usize,
-    },
-
     /// The message did not encode.
     #[error("the message did not encode: {detail}")]
     Encode {
@@ -1596,4 +1784,42 @@ pub enum SessionMsgError {
         /// What the decoder reported.
         detail: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stream that never ends stops at the byte bound of the join.
+    ///
+    /// The join takes a bound of 10 bytes. A peer sends parts of 4 bytes
+    /// with `more: true` and never ends the stream. The third part passes
+    /// the bound and fails the join; the join then holds no answer. The
+    /// real bound is the budget of the scrollback, about 410 MiB.
+    ///
+    /// Falsification: drop the bound check of `ScrollbackJoin::take`. The
+    /// third part then joins, and the assertion goes RED.
+    #[test]
+    fn a_stream_that_never_ends_stops_at_the_bound() {
+        let mut join = ScrollbackJoin::with_limit(10);
+        let first = SessionMsg::ScrollbackLines {
+            id: 4,
+            pane: 1,
+            data: b"abcd".to_vec(),
+            more: true,
+        };
+        let next = SessionMsg::ScrollbackMore {
+            id: 4,
+            data: b"efgh".to_vec(),
+            more: true,
+        };
+        assert_eq!(join.take(&first), Ok(Joined::Waiting));
+        assert_eq!(join.take(&next), Ok(Joined::Waiting));
+        assert_eq!(
+            join.take(&next),
+            Err(ScrollbackError::TooLong { id: 4, limit: 10 })
+        );
+        assert!(!join.is_open(), "the failed answer is gone");
+        assert_eq!(MAX_SCROLLBACK_STREAM_BYTES, 429_546_704, "about 410 MiB");
+    }
 }

@@ -14,6 +14,14 @@
 //! the event. A split snapshot and a split scrollback answer each give one
 //! line.
 //!
+//! A scrollback answer is one byte stream across messages, and a cut may
+//! fall anywhere in it. The client joins the parts first and then splits
+//! the lines at each line feed. Each line then takes the byte rule of the
+//! output. An answer out of order ends the client as a protocol error:
+//! a part without its start, a part of another request, another message
+//! between two parts, a stream over its bound, or a stream without its
+//! last line feed.
+//!
 //! The client reads requests as JSON lines on the standard input:
 //! `scrollback`, `continue`, and `detach`. Each request carries an `id`,
 //! and the line of its answer carries the same `id`. A line that is no
@@ -32,7 +40,9 @@ use std::io::{self, BufRead, Read};
 use std::path::Path;
 
 use data_encoding::BASE64;
-use lptr_cap_terminal::session_msg::{ERR_CONTROL_CLIENT, SessionMsg};
+use lptr_cap_terminal::session_msg::{
+    ERR_CONTROL_CLIENT, Joined, ScrollbackAnswer, ScrollbackError, ScrollbackJoin, SessionMsg,
+};
 use lptr_ipc::{CMD_TERMINAL_ATTACH, ServerMsg, TerminalAttachParams, encode_body};
 use serde_json::{Map, Value};
 use tokio::sync::{mpsc, oneshot};
@@ -115,17 +125,6 @@ struct SnapshotParts {
     data: Vec<u8>,
 }
 
-/// A split scrollback answer that waits for its last part.
-#[derive(Debug)]
-struct ScrollbackParts {
-    /// The request ID.
-    id: u32,
-    /// The pane ID.
-    pane: u32,
-    /// The lines of the parts so far.
-    lines: Vec<Vec<u8>>,
-}
-
 /// Renders the session events of one attach as JSON lines.
 ///
 /// The renderer counts the lines and keeps the session ID of `attached`.
@@ -133,6 +132,11 @@ struct ScrollbackParts {
 /// answer into one line. It echoes the ID of a request in the line that
 /// answers it. The snapshot that follows a `pause` answers the latest
 /// `continue`, and `detached` answers the latest `detach`.
+///
+/// The renderer holds at most one scrollback answer while its parts come.
+/// [`ScrollbackJoin`] bounds that answer: at most 10 000 lines, the most
+/// that a scrollback keeps, and at most the bytes that the scrollback
+/// budget allows.
 #[derive(Debug, Default)]
 pub struct LineRenderer {
     /// The number of the last line.
@@ -141,8 +145,8 @@ pub struct LineRenderer {
     session: String,
     /// A split snapshot that waits for its last part.
     snapshot: Option<SnapshotParts>,
-    /// A split scrollback answer that waits for its last part.
-    scrollback: Option<ScrollbackParts>,
+    /// The join of the parts of a scrollback answer.
+    scrollback: ScrollbackJoin,
     /// Whether a `pause` came, and no snapshot since.
     paused: bool,
     /// The ID of the latest `continue` request.
@@ -190,8 +194,24 @@ impl LineRenderer {
     /// Render one event as one line.
     ///
     /// The answer is nothing while a split event waits for its last part.
-    /// A message that is no event of an attach also gives nothing.
-    pub fn event(&mut self, message: &SessionMsg, time_ms: u64) -> Option<String> {
+    /// A message that is no event of an attach also gives nothing. A
+    /// scrollback answer out of order gives the error: the peer broke the
+    /// protocol.
+    pub fn event(
+        &mut self,
+        message: &SessionMsg,
+        time_ms: u64,
+    ) -> Result<Option<String>, ScrollbackError> {
+        match self.scrollback.take(message)? {
+            Joined::Waiting => return Ok(None),
+            Joined::Done(answer) => return Ok(Some(self.scrollback_line(answer, time_ms))),
+            Joined::Other => {}
+        }
+        Ok(self.other_event(message, time_ms))
+    }
+
+    /// Render one event that is no part of a scrollback answer.
+    fn other_event(&mut self, message: &SessionMsg, time_ms: u64) -> Option<String> {
         let mut fields = Map::new();
         let pane = match message {
             SessionMsg::Attached {
@@ -243,26 +263,6 @@ impl LineRenderer {
             SessionMsg::Pause { pane } => {
                 self.paused = true;
                 Some(*pane)
-            }
-            SessionMsg::ScrollbackLines {
-                id,
-                pane,
-                lines,
-                more,
-            } => {
-                let parts = ScrollbackParts {
-                    id: *id,
-                    pane: *pane,
-                    lines: lines.clone(),
-                };
-                return self.scrollback_parts(parts, *more, time_ms);
-            }
-            SessionMsg::ScrollbackMore { id, lines, more } => {
-                // A part without its start, or of another request, goes
-                // nowhere.
-                let mut parts = self.scrollback.take().filter(|parts| parts.id == *id)?;
-                parts.lines.extend(lines.iter().cloned());
-                return self.scrollback_parts(parts, *more, time_ms);
             }
             SessionMsg::PaneExit { pane, code, signal } => {
                 if let Some(code) = code {
@@ -335,19 +335,11 @@ impl LineRenderer {
         Some(self.line("snapshot", Some(parts.pane), fields, time_ms))
     }
 
-    /// Keep a split scrollback answer, or render it when its last part
-    /// came.
-    fn scrollback_parts(
-        &mut self,
-        parts: ScrollbackParts,
-        more: bool,
-        time_ms: u64,
-    ) -> Option<String> {
-        if more {
-            self.scrollback = Some(parts);
-            return None;
-        }
-        let lines: Vec<Value> = parts
+    /// Render one whole scrollback answer as one line.
+    ///
+    /// Each line of the answer takes the byte rule of the output.
+    fn scrollback_line(&mut self, answer: ScrollbackAnswer, time_ms: u64) -> String {
+        let lines: Vec<Value> = answer
             .lines
             .iter()
             .map(|line| {
@@ -357,9 +349,9 @@ impl LineRenderer {
             })
             .collect();
         let mut fields = Map::new();
-        fields.insert("id".into(), parts.id.into());
+        fields.insert("id".into(), answer.id.into());
         fields.insert("lines".into(), Value::Array(lines));
-        Some(self.line("scrollback_lines", Some(parts.pane), fields, time_ms))
+        self.line("scrollback_lines", Some(answer.pane), fields, time_ms)
     }
 
     /// Add the common keys to the fields of one event and give the line.
@@ -608,7 +600,8 @@ pub async fn run(cat: &Catalog, data_dir: &Path, point: String, session: String)
     };
     let mut renderer = LineRenderer::new();
     let mut waiting = VecDeque::new();
-    if let Some(line) = renderer.event(&joined.message(), now_ms()) {
+    // No scrollback answer is open yet, so the `attached` event joins.
+    if let Ok(Some(line)) = renderer.event(&joined.message(), now_ms()) {
         waiting.push_back(line);
     }
     // The writer task owns the connection to the Service from here on.
@@ -780,8 +773,10 @@ impl Control {
             Ok(message) => message,
             Err(error) => return Some(Outcome::Failed(ClientError::Protocol(error.to_string()))),
         };
-        if let Some(line) = self.renderer.event(&message, now_ms()) {
-            self.waiting.push_back(line);
+        match self.renderer.event(&message, now_ms()) {
+            Ok(Some(line)) => self.waiting.push_back(line),
+            Ok(None) => {}
+            Err(error) => return Some(Outcome::Failed(ClientError::Protocol(error.to_string()))),
         }
         match message {
             SessionMsg::PaneExit { code, signal, .. } => {
@@ -876,6 +871,20 @@ mod tests {
     use super::*;
     use lptr_cap_terminal::session_msg::Cursor;
 
+    /// Give the renderer the `attached` event of session `0a1b2c3d`.
+    fn attach(renderer: &mut LineRenderer, time_ms: u64) {
+        let attached = renderer.event(
+            &SessionMsg::Attached {
+                session: "0a1b2c3d".to_string(),
+                name: "work".to_string(),
+                pane: 3,
+                client: 9,
+            },
+            time_ms,
+        );
+        assert!(matches!(attached, Ok(Some(_))), "attached gives a line");
+    }
+
     /// Parse one rendered line.
     fn parsed(line: &str) -> Map<String, Value> {
         match serde_json::from_str::<Value>(line) {
@@ -955,12 +964,12 @@ mod tests {
             SessionMsg::ScrollbackLines {
                 id: 12,
                 pane: 3,
-                lines: vec![b"one".to_vec()],
+                data: b"one\n".to_vec(),
                 more: true,
             },
             SessionMsg::ScrollbackMore {
                 id: 12,
-                lines: vec![vec![0xff]],
+                data: vec![0xff, b'\n'],
                 more: false,
             },
             SessionMsg::PaneExit {
@@ -984,7 +993,11 @@ mod tests {
         renderer.asked_detach(Some(8));
         let lines: Vec<Map<String, Value>> = messages
             .iter()
-            .filter_map(|message| renderer.event(message, 1_790_000_000_123))
+            .filter_map(|message| {
+                renderer
+                    .event(message, 1_790_000_000_123)
+                    .expect("the events come in order")
+            })
             .map(|line| parsed(&line))
             .collect();
         let types: Vec<&str> = lines
@@ -1152,15 +1165,7 @@ mod tests {
     fn continue_outside_a_pause_gets_not_paused() {
         let mut renderer = LineRenderer::new();
         let time_ms = 1_790_000_000_123;
-        renderer.event(
-            &SessionMsg::Attached {
-                session: "0a1b2c3d".to_string(),
-                name: "work".to_string(),
-                pane: 3,
-                client: 9,
-            },
-            time_ms,
-        );
+        attach(&mut renderer, time_ms);
         let refused = renderer
             .continue_request(3, time_ms)
             .map(|line| parsed(&line))
@@ -1174,7 +1179,8 @@ mod tests {
         assert_eq!(refused["session"], "0a1b2c3d");
         assert!(refused["pane"].is_null(), "{refused:?}");
 
-        renderer.event(&SessionMsg::Pause { pane: 3 }, time_ms);
+        let paused = renderer.event(&SessionMsg::Pause { pane: 3 }, time_ms);
+        assert!(matches!(paused, Ok(Some(_))), "the pause gives a line");
         assert_eq!(
             renderer.continue_request(7, time_ms),
             None,
@@ -1193,6 +1199,7 @@ mod tests {
                 },
                 time_ms,
             )
+            .expect("the snapshot comes in order")
             .map(|line| parsed(&line))
             .expect("the snapshot gives a line");
         assert_eq!(snapshot["id"], 7, "the snapshot answers the continue");
@@ -1202,5 +1209,141 @@ mod tests {
             .expect("the snapshot ended the pause");
         assert_eq!(again["code"], ERR_NOT_PAUSED);
         assert_eq!(again["id"], 8);
+    }
+    /// The parts of a scrollback answer join before the lines split.
+    ///
+    /// The answer holds a line larger than one body: 2000 cells with a new
+    /// direct color in every cell. It also holds a UTF-8 line, a line of
+    /// bytes that are no UTF-8, and an empty line. The holder split cuts
+    /// the stream across bodies. A second answer puts its only cut inside
+    /// a character of three bytes and before an escape sequence. Each
+    /// answer gives one line with the ID and the lines in order. Each
+    /// line takes the byte rule of the output, and no byte is lost.
+    ///
+    /// Falsification: let `ScrollbackJoin::take` drop the data of a
+    /// `scrollback_more`. The long line then comes back short, and the
+    /// equality assertion goes RED.
+    #[test]
+    fn scrollback_parts_join_before_the_lines_split() {
+        let mut renderer = LineRenderer::new();
+        let time_ms = 1_790_000_000_123;
+        attach(&mut renderer, time_ms);
+        let wide: Vec<u8> = (0..2000u32)
+            .flat_map(|i| {
+                format!(
+                    "\x1b[0;38;2;{};{};200;48;2;200;{};{}mx",
+                    100 + i % 150,
+                    100 + i / 150,
+                    100 + i % 150,
+                    100 + i / 150
+                )
+                .into_bytes()
+            })
+            .collect();
+        let lines = vec![
+            "漢字 text".as_bytes().to_vec(),
+            wide,
+            vec![0xff, 0xfe],
+            Vec::new(),
+        ];
+        let first = lptr_cap_terminal::session_msg::split_scrollback(21, 3, &lines)
+            .expect("the split must pass");
+        assert!(first.len() > 1, "the wide line needs more than one body");
+
+        let probe = lptr_cap_terminal::session_msg::split_scrollback(22, 3, &[vec![b'a'; 70_000]])
+            .expect("the split must pass");
+        let room = match &probe[0] {
+            SessionMsg::ScrollbackLines { data, .. } => data.len(),
+            other => panic!("unexpected part {other:?}"),
+        };
+        let mut short = vec![b'a'; room - 1];
+        short.extend_from_slice("字\x1b[31mred\x1b[0m".as_bytes());
+        let cut = lptr_cap_terminal::session_msg::split_scrollback(22, 3, &[short.clone()])
+            .expect("the split must pass");
+        assert_eq!(cut.len(), 2, "one cut");
+
+        let rendered: Vec<Map<String, Value>> = first
+            .iter()
+            .chain(&cut)
+            .filter_map(|part| renderer.event(part, time_ms).expect("the parts join"))
+            .map(|line| parsed(&line))
+            .collect();
+        assert_eq!(rendered.len(), 2, "one line per answer");
+        let answer = &rendered[0];
+        assert_eq!(answer["type"], "scrollback_lines");
+        assert_eq!(answer["id"], 21);
+        assert_eq!(answer["pane"], 3);
+        let got: Vec<Map<String, Value>> = answer["lines"]
+            .as_array()
+            .expect("the lines")
+            .iter()
+            .map(|line| line.as_object().expect("a line").clone())
+            .collect();
+        assert_eq!(got.len(), 4);
+        assert_eq!(got[0]["encoding"], ENCODING_UTF8);
+        assert_eq!(got[2]["encoding"], ENCODING_BASE64);
+        let bytes: Vec<Vec<u8>> = got.iter().map(data_of).collect();
+        assert_eq!(bytes, lines, "every line comes back whole");
+        assert_eq!(rendered[1]["id"], 22);
+        let second = rendered[1]["lines"].as_array().expect("the lines");
+        assert_eq!(second.len(), 1);
+        assert_eq!(data_of(second[0].as_object().expect("a line")), short);
+        assert_eq!(second[0]["encoding"], ENCODING_UTF8);
+    }
+
+    /// A scrollback answer out of order is a protocol error.
+    ///
+    /// A hostile peer sends a part of another request, another message
+    /// between two parts, a part after `more: false`, and a stream without
+    /// its last line feed. Each gives an error, which ends the client as a
+    /// protocol error, and no line.
+    ///
+    /// Falsification: let `event` render a message whose join failed as
+    /// another event. The part after `more: false` then gives no error,
+    /// and its assertion goes RED.
+    #[test]
+    fn scrollback_out_of_order_is_a_protocol_error() {
+        let time_ms = 1_790_000_000_123;
+        let start = |data: &[u8], more| SessionMsg::ScrollbackLines {
+            id: 4,
+            pane: 3,
+            data: data.to_vec(),
+            more,
+        };
+        let next = |id, data: &[u8], more| SessionMsg::ScrollbackMore {
+            id,
+            data: data.to_vec(),
+            more,
+        };
+        let cases: Vec<(&str, Vec<SessionMsg>)> = vec![
+            (
+                "another request",
+                vec![start(b"a", true), next(5, b"\n", false)],
+            ),
+            (
+                "another message",
+                vec![start(b"a", true), SessionMsg::Pause { pane: 3 }],
+            ),
+            (
+                "a part after the end",
+                vec![start(b"a\n", false), next(4, b"b\n", false)],
+            ),
+            (
+                "no last line feed",
+                vec![start(b"a\nb", true), next(4, b"c", false)],
+            ),
+        ];
+        for (case, messages) in cases {
+            let mut renderer = LineRenderer::new();
+            attach(&mut renderer, time_ms);
+            let (last, before) = messages.split_last().expect("a case has messages");
+            for message in before {
+                assert!(
+                    renderer.event(message, time_ms).is_ok(),
+                    "{case}: {message:?} is in order"
+                );
+            }
+            assert!(renderer.event(last, time_ms).is_err(), "{case}: an error");
+        }
     }
 }

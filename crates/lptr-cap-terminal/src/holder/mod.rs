@@ -1073,7 +1073,7 @@ impl HolderError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session_msg::{ERR_CONTROL_CLIENT, id_selector};
+    use crate::session_msg::{ERR_CONTROL_CLIENT, Joined, id_selector};
     use std::time::Duration;
     use tokio::net::UnixListener;
 
@@ -1822,29 +1822,33 @@ mod tests {
     /// Read the whole answer of one scrollback fetch.
     ///
     /// Output may come before the answer. The parts of the answer follow
-    /// one another with no other message between them. The result holds
-    /// the lines, the number of parts, and the bytes of their bodies.
+    /// one another with no other message between them: the join fails on
+    /// any other message. The result holds the lines, the number of
+    /// parts, and the bytes of their bodies.
     async fn read_answer(client: &mut TestClient, id: u32) -> (Vec<Vec<u8>>, usize, usize) {
-        let mut lines = Vec::new();
+        let mut join = crate::session_msg::ScrollbackJoin::new();
         let (mut parts, mut bytes) = (0, 0);
         loop {
             let message = client.next().await;
-            let (got, part, more) = match &message {
-                SessionMsg::Output { .. } if parts == 0 => continue,
-                SessionMsg::ScrollbackLines {
-                    id, lines, more, ..
-                } if parts == 0 => (*id, lines, *more),
-                SessionMsg::ScrollbackMore { id, lines, more } if parts > 0 => (*id, lines, *more),
-                other => panic!("the answer {id} must come, got {other:?}"),
-            };
-            assert_eq!(got, id, "the answers come in the order of the fetches");
-            lines.extend(part.iter().cloned());
+            let joined = join
+                .take(&message)
+                .unwrap_or_else(|error| panic!("the answer {id} must join: {error}"));
+            match joined {
+                Joined::Other if matches!(message, SessionMsg::Output { .. }) => continue,
+                Joined::Other => panic!("the answer {id} must come, got {message:?}"),
+                Joined::Waiting | Joined::Done(_) => {}
+            }
             parts += 1;
             bytes += crate::session_msg::encode(&message)
                 .expect("an answer must encode")
                 .len();
-            if !more {
-                return (lines, parts, bytes);
+            if let Joined::Done(answer) = joined {
+                assert_eq!(
+                    answer.id, id,
+                    "the answers come in the order of the fetches"
+                );
+                assert_eq!(answer.pane, 1);
+                return (answer.lines, parts, bytes);
             }
         }
     }
@@ -1942,6 +1946,91 @@ mod tests {
         );
         assert_eq!(attached(&holder, "fetch"), Some(2), "both clients stay");
         holder.close_all().await;
+    }
+
+    /// Build one line with a new direct color in every cell.
+    ///
+    /// The answer holds the bytes for the pane and the colored text that
+    /// the scrollback gives back for the line. With `background` each cell
+    /// also sets a new direct background color.
+    fn colored_line(cols: u16, background: bool) -> (Vec<u8>, Vec<u8>) {
+        let mut input = Vec::new();
+        let mut text = Vec::new();
+        for i in 0..u32::from(cols) {
+            let (a, b) = (100 + i % 150, 100 + (i / 150) % 150);
+            let mut codes = format!("38;2;{a};{b};200");
+            if background {
+                codes.push_str(&format!(";48;2;200;{a};{b}"));
+            }
+            let letter = char::from(b'a' + u8::try_from(i % 26).unwrap_or(0));
+            input.extend_from_slice(format!("\x1b[{codes}m{letter}").as_bytes());
+            text.extend_from_slice(format!("\x1b[0;{codes}m{letter}").as_bytes());
+        }
+        input.extend_from_slice(b"\x1b[0m\r\n");
+        text.extend_from_slice(b"\x1b[0m");
+        (input, text)
+    }
+
+    /// A scrollback line larger than one body comes back whole and equal.
+    ///
+    /// A pane of 2000 columns prints one full line with a new direct text
+    /// and background color in every cell. A pane of 10 000 by 300, the
+    /// widest pane, prints one full line with a new direct text color in
+    /// every cell. More lines then push each line into the scrollback. The
+    /// colored text of each line is larger than one body. A fetch of the
+    /// whole scrollback takes several parts, and its join holds the line
+    /// unchanged.
+    ///
+    /// Falsification: let `split_scrollback` cut at line edges only and
+    /// drop a line that fits in no body. The line then does not come back,
+    /// and the assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn scrollback_keeps_a_line_larger_than_a_body() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        for (cols, rows, background) in [(2000u16, 24u16, true), (10_000, 300, false)] {
+            let (input, expected) = colored_line(cols, background);
+            assert!(expected.len() > crate::session_msg::MAX_BODY_BYTES);
+            let path = dir.path().join(format!("line-{cols}.txt"));
+            std::fs::write(&path, &input).expect("the line file must write");
+            let holder = Holder::for_tests();
+            let mut client = TestClient::create(&holder, "wide", (cols, rows)).await;
+            let command = format!(
+                "cat '{}'; seq 1 {}; echo fin-$((6*7))\r",
+                path.display(),
+                rows + 10
+            );
+            client
+                .send(&SessionMsg::Input {
+                    pane: 1,
+                    data: command.into_bytes(),
+                })
+                .await;
+            let mut tail = Vec::new();
+            while !String::from_utf8_lossy(&tail).contains("fin-42") {
+                if let SessionMsg::Output { data, .. } = client.next().await {
+                    tail.extend_from_slice(&data);
+                    let keep = tail.len().saturating_sub(64);
+                    tail.drain(..keep);
+                }
+            }
+            client
+                .send(&SessionMsg::Scrollback {
+                    id: 1,
+                    pane: 1,
+                    start: 0,
+                    count: u32::MAX,
+                })
+                .await;
+            let (lines, parts, _) = read_answer(&mut client, 1).await;
+            assert!(parts > 1, "{cols} columns: {parts} parts");
+            assert!(
+                lines.contains(&expected),
+                "the line of {cols} columns comes back whole: {} lines, longest {}",
+                lines.len(),
+                lines.iter().map(Vec::len).max().unwrap_or(0)
+            );
+            holder.close_all().await;
+        }
     }
 
     /// Read the messages of a client for a time, and return their kinds.
