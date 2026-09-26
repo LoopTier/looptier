@@ -1609,31 +1609,47 @@ mod tests {
 
     /// The most recent interactive client sets the size.
     ///
-    /// Client A attaches at 80 by 24, then B at 100 by 30. A then gets
-    /// `resized` to 100 by 30 and a snapshot. A control client never sets
-    /// the size, and its keys give `control_client`. When B leaves, A sets
-    /// the size again. A resize of A reaches the pty.
+    /// Client A attaches at 80 by 24, the size of the pane: `attached`,
+    /// then a snapshot, and no `resized`. B then attaches at 100 by 30. B
+    /// gets `attached`, `resized` to 100 by 30, and a snapshot, in that
+    /// order. A gets `resized` and a snapshot too. A control client never
+    /// sets the size, and its keys give `control_client`. When B leaves, A
+    /// sets the size again. A resize of A reaches the pty.
     ///
     /// Falsification: let `apply_size` pick the oldest client. The attach
-    /// of B then changes nothing. The snapshot of B shows 80 by 24, and
-    /// its assertion goes RED.
+    /// of B then changes nothing, and the `resized` of B goes RED. Let the
+    /// attach skip the `resized` of its own client: the same check goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn latest_interactive_client_sets_the_size() {
         let holder = Holder::for_tests();
         let id = start(&holder, "sized");
         let mut first = TestClient::attach(&holder, &id_selector(&id), false, (80, 24)).await;
-        assert!(matches!(
-            first.until("snapshot").await,
-            SessionMsg::Snapshot {
-                cols: 80,
-                rows: 24,
-                ..
-            }
-        ));
+        assert!(
+            matches!(
+                first.next().await,
+                SessionMsg::Snapshot {
+                    cols: 80,
+                    rows: 24,
+                    ..
+                }
+            ),
+            "an attach without a size change gets its snapshot at once"
+        );
 
         let mut second = TestClient::attach(&holder, &id_selector(&id), false, (100, 30)).await;
+        assert!(
+            matches!(
+                second.next().await,
+                SessionMsg::Resized {
+                    cols: 100,
+                    rows: 30,
+                    ..
+                }
+            ),
+            "the attach that changes the size gets resized first"
+        );
         assert!(matches!(
-            second.until("snapshot").await,
+            second.next().await,
             SessionMsg::Snapshot {
                 cols: 100,
                 rows: 30,

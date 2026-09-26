@@ -423,9 +423,10 @@ impl ClientQueue {
 pub(crate) enum PaneCmd {
     /// A client attaches.
     ///
-    /// The task puts `attached` first in the queue, then the events of the
-    /// pane. It answers on `ack` when it took the client. After the end of
-    /// the pane the client gets the end of the session instead.
+    /// The task puts `attached` first in the queue. Then comes `resized`
+    /// when the attach changed the size, then a snapshot, then the events of
+    /// the pane. It answers on `ack` when it took the client. After the end
+    /// of the pane the client gets the end of the session instead.
     Attach {
         /// The client ID.
         id: u32,
@@ -796,8 +797,12 @@ impl PaneTask {
                     order: self.next_order,
                 });
                 self.next_order += 1;
-                self.apply_size(Some(id));
-                self.send_snapshot(&queue);
+                // A size change gives every client `resized` and a snapshot,
+                // this client too. Without a change this client gets its
+                // snapshot alone.
+                if !self.apply_size() {
+                    self.send_snapshot(&queue);
+                }
                 let _ = ack.send(());
             }
             PaneCmd::Leave { id, reason } => {
@@ -809,7 +814,7 @@ impl PaneTask {
                         });
                     }
                     client.queue.close();
-                    self.apply_size(None);
+                    self.apply_size();
                 }
             }
             PaneCmd::Resize { id, cols, rows } => {
@@ -827,7 +832,7 @@ impl PaneTask {
                     return;
                 }
                 self.clients[index].size = Some((cols, rows));
-                self.apply_size(None);
+                self.apply_size();
             }
             PaneCmd::Scrollback {
                 id,
@@ -869,9 +874,10 @@ impl PaneTask {
     /// Apply the size rule.
     ///
     /// The most recently attached interactive client with a size sets the
-    /// size of the pane. A change reaches the pty and the grid. Every
-    /// client but `skip` then gets `resized` and a snapshot.
-    fn apply_size(&mut self, skip: Option<u32>) {
+    /// size of the pane. A change reaches the pty and the grid. Every client
+    /// that is not paused then gets `resized` and a snapshot. The answer is
+    /// true when the size changed.
+    fn apply_size(&mut self) -> bool {
         let wanted = self
             .clients
             .iter()
@@ -880,10 +886,10 @@ impl PaneTask {
             .max_by_key(|(order, _)| *order)
             .map(|(_, size)| size);
         let Some((cols, rows)) = wanted else {
-            return;
+            return false;
         };
         if (cols, rows) == self.io.size() || self.io.resize(cols, rows).is_err() {
-            return;
+            return false;
         }
         self.grid.resize(cols, rows);
         let resized = SessionMsg::Resized {
@@ -894,13 +900,14 @@ impl PaneTask {
         let queues: Vec<Arc<ClientQueue>> = self
             .clients
             .iter()
-            .filter(|client| !client.paused && Some(client.id) != skip)
+            .filter(|client| !client.paused)
             .map(|client| Arc::clone(&client.queue))
             .collect();
         for queue in queues {
             queue.push_msg(&resized);
             self.send_snapshot(&queue);
         }
+        true
     }
 
     /// Send a snapshot of the grid to one client.

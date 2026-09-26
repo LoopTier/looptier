@@ -569,17 +569,21 @@ fn resizes(events: &[SessionMsg]) -> Vec<(u16, u16)> {
 /// The most recent interactive client sets the size, and a local resize
 /// reaches the shell.
 ///
-/// The shell counts SIGWINCH and prints `stty size` at each step. Client A
-/// attaches at 100 by 30: 30 100. Client B attaches at 80 by 24: 24 80. A
-/// control client attaches: still 24 80, and no SIGWINCH. B detaches: 30
-/// 100. A resizes its terminal to 120 by 40: 40 120, and the shell gets one
-/// more SIGWINCH. A gets `resized` and a snapshot of that size at each of
-/// the three changes. A gets nothing at the attach of the control client.
-/// The control client gets `resized` and a snapshot at the last two changes. B
-/// gets its snapshot at 80 by 24 when it attaches.
+/// The session starts at 80 by 24. The shell counts SIGWINCH and prints
+/// `stty size` at each step. Client A attaches at 100 by 30: 30 100.
+/// Client B attaches at 80 by 24: 24 80. A control client attaches: still
+/// 24 80, and no SIGWINCH. B detaches: 30 100. A resizes its terminal to
+/// 120 by 40: 40 120, and the shell gets one more SIGWINCH. A gets
+/// `resized` and a snapshot of that size at each of the four changes, its
+/// own attach too. A gets nothing at the attach of the control client. The
+/// control client gets `resized` and a snapshot at the last two changes. B
+/// gets `attached`, then `resized` to 80 by 24, then a snapshot of that
+/// size.
 ///
 /// Falsification: let `apply_size` pick the oldest interactive client.
-/// The attach of B then keeps 30 100, and the second step goes RED.
+/// The attach of B then keeps 30 100, and the second step goes RED. Let an
+/// attach skip the `resized` of its own client. The log of B then holds no
+/// `resized`, and its check goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn latest_interactive_sets_size() {
     let fixture = Fixture::start(1).await;
@@ -625,23 +629,43 @@ async fn latest_interactive_sets_size() {
     );
     assert_eq!(
         resizes(&read_log(&log_a)),
-        [(80, 24), (100, 30), (120, 40)],
-        "A gets each change, and nothing at the control attach"
+        [(100, 30), (80, 24), (100, 30), (120, 40)],
+        "A gets its own change, each later change, and nothing at the control attach"
     );
     let b = read_log(&log_b);
     assert!(
         matches!(b.first(), Some(SessionMsg::Attached { .. })),
         "{b:?}"
     );
-    let snapshot = b
-        .iter()
-        .find_map(|event| match event {
-            SessionMsg::Snapshot { cols, rows, .. } => Some((*cols, *rows)),
-            _ => None,
-        })
-        .expect("B gets a snapshot");
-    assert_eq!(snapshot, (80, 24), "B sets the size at its attach");
-    assert!(resizes(&b).is_empty(), "no size change while B is attached");
+    assert!(
+        matches!(
+            b.get(1),
+            Some(SessionMsg::Resized {
+                cols: 80,
+                rows: 24,
+                ..
+            })
+        ),
+        "B gets resized after attached: {:?}",
+        b.get(1)
+    );
+    assert!(
+        matches!(
+            b.get(2),
+            Some(SessionMsg::Snapshot {
+                cols: 80,
+                rows: 24,
+                ..
+            })
+        ),
+        "B gets its snapshot after resized: {:?}",
+        b.get(2)
+    );
+    assert_eq!(
+        resizes(&b),
+        [(80, 24)],
+        "B gets the change of its own attach alone"
+    );
 }
 
 /// A paused control client never slows the shell or the other client. An
