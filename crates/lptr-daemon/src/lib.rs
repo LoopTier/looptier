@@ -3068,37 +3068,37 @@ const SESSION_WRITE_STALL_SECS: u64 = 30;
 
 /// The silence after which a linked Session probes its peer.
 ///
-/// A Session that received no frame for this long sends a PING. Each
-/// later PING follows after the same silence.
+/// A Session that received no frame for this long sends a PING. The
+/// silence counts in steps of this time.
 const LIVENESS_IDLE: Duration = Duration::from_secs(15);
 
-/// The PINGs in a row without a PONG that close a linked Session.
+/// The idle times of silence that close a linked Session.
 ///
-/// The last of them gets the idle time for its answer too. A peer that
-/// goes silent thus leaves after four idle times. The first is the
-/// silence, and each other one is the answer time of one PING.
-const LIVENESS_MISSES: u32 = 3;
+/// The Session sends a PING at the end of each idle time but the last.
+/// At the end of the last one, it closes. A silent peer thus reads two
+/// PINGs and leaves 45 seconds after its last frame.
+const LIVENESS_IDLES: u32 = 3;
 
 /// The liveness probe of one linked Session.
 ///
-/// Every frame of the peer starts a new silence. The Session sends a
-/// PING when the silence reaches the idle time, and the PING starts a
-/// new silence too. A PONG to a PING of this Session sets the count of
-/// unanswered PINGs back to zero. A frame without a PONG does not. A
-/// peer that sends other frames is no silent peer, so it gets no PING
-/// while it sends. When the count stands at the limit and the silence
-/// passes again, the Session closes with the reason `peer_silent`.
+/// Every whole frame of the peer starts a new silence: a PONG or any
+/// other frame. The bytes of a frame in progress do not. The silence
+/// counts in idle times. The Session sends a PING at the end of each
+/// idle time but the last. A PING of this end does not start a new
+/// silence. At the end of the last idle time, the Session closes with
+/// the reason `peer_silent`. A peer that sends frames is no silent peer,
+/// so it gets no PING while it sends.
 #[derive(Debug, Clone, Copy)]
 struct Liveness {
-    /// The silence before each step.
+    /// The length of one idle time.
     idle: Duration,
-    /// The count of unanswered PINGs that closes the Session.
+    /// The idle times of silence that close the Session.
     limit: u32,
     /// The start of the current silence: the last frame of the peer, or
-    /// the last PING of this end.
-    quiet_since: tokio::time::Instant,
-    /// The PINGs in a row that got no PONG.
-    unanswered: u32,
+    /// the start of the Session.
+    last_frame: tokio::time::Instant,
+    /// The PINGs of this end since the start of the silence.
+    pings: u32,
 }
 
 /// What the liveness probe asks for at its deadline.
@@ -3116,33 +3116,34 @@ impl Liveness {
         Self {
             idle,
             limit,
-            quiet_since: now,
-            unanswered: 0,
+            last_frame: now,
+            pings: 0,
         }
     }
 
-    /// The time of the next step.
+    /// The time of the next step: the end of the next idle time.
+    ///
+    /// The time counts from the last frame of the peer, so a late PING
+    /// does not move the close.
     fn deadline(&self) -> tokio::time::Instant {
-        self.quiet_since + self.idle
+        self.last_frame + self.idle.saturating_mul(self.pings.saturating_add(1))
     }
 
-    /// Record one frame of the peer.
+    /// Record one whole frame of the peer.
     fn frame(&mut self, now: tokio::time::Instant) {
-        self.quiet_since = now;
-    }
-
-    /// Record one PONG to a PING of this Session.
-    fn pong(&mut self) {
-        self.unanswered = 0;
+        self.last_frame = now;
+        self.pings = 0;
     }
 
     /// Take the step of a deadline that passed.
-    fn step(&mut self, now: tokio::time::Instant) -> LivenessStep {
-        if self.unanswered >= self.limit {
+    ///
+    /// The end of the last idle time closes the Session. The end of each
+    /// other idle time sends a PING.
+    fn step(&mut self) -> LivenessStep {
+        if self.pings.saturating_add(1) >= self.limit {
             return LivenessStep::Close;
         }
-        self.unanswered += 1;
-        self.quiet_since = now;
+        self.pings += 1;
         LivenessStep::Ping
     }
 }
@@ -4367,7 +4368,7 @@ where
     let mut reader = FrameReader::new();
     // The liveness probe of this Session. Only a linked Session runs this
     // loop, so a link-only Session never sends a PING.
-    let mut liveness = Liveness::new(tokio::time::Instant::now(), LIVENESS_IDLE, LIVENESS_MISSES);
+    let mut liveness = Liveness::new(tokio::time::Instant::now(), LIVENESS_IDLE, LIVENESS_IDLES);
     // The process registry of the Service that admitted this Session.
     // A Session without a gate serves no capability, so it starts no
     // process.
@@ -4476,10 +4477,8 @@ where
                                     }
                                 }
                                 Ok(Some(lptr_secure::mux::MuxEvent::Pong(ping_result))) => {
-                                    // The mux reports a PONG only for a
-                                    // PING of this end, so the peer
-                                    // answers.
-                                    liveness.pong();
+                                    // The PONG is a frame, so the probe
+                                    // above already started a new silence.
                                     // Notify the waiting ping probe.
                                     if let Some(tx) = pong_waiters.remove(&ping_result.token) {
                                         let _ = tx.send(Ok(ping_result.rtt));
@@ -4690,8 +4689,9 @@ where
                                 }
                                 continue;
                             }
-                            // The peer sent no frame for the idle time.
-                            if liveness.step(now) == LivenessStep::Close {
+                            // The peer sent no frame for one more idle
+                            // time.
+                            if liveness.step() == LivenessStep::Close {
                                 break SessionCloseReason::PeerSilent;
                             }
                             // The PING takes the next token of this
@@ -5741,70 +5741,88 @@ mod tests {
         );
     }
 
-    /// The probe of a silent peer: three PINGs, then the close.
+    /// The probe of a silent peer: two PINGs, then the close.
     ///
-    /// The first PING comes after 15 seconds of silence, and each next one
-    /// after 15 more. The fourth deadline, 60 seconds after the last frame
-    /// of the peer, closes the Session. No step comes before its deadline.
+    /// The first PING comes after 15 seconds of silence, and the second
+    /// after 30. The third deadline, 45 seconds after the last frame of
+    /// the peer, closes the Session.
     ///
-    /// Falsification: set the limit of the probe to 2. The third step then
-    /// closes, and the third PING assertion goes RED.
+    /// Falsification: set `LIVENESS_IDLES` to 4, the timing with the close
+    /// at 60 seconds. The third step then sends a PING, and the close
+    /// assertion goes RED.
     #[test]
-    fn liveness_pings_three_times_then_closes() {
+    fn liveness_pings_twice_then_closes() {
         let start = tokio::time::Instant::now();
-        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_IDLES);
         assert_eq!(LIVENESS_IDLE, Duration::from_secs(15));
-        for count in 1..=3u64 {
+        for count in 1..=2u64 {
             assert_eq!(
                 probe.deadline(),
                 start + Duration::from_secs(15 * count),
-                "PING {count} after 15 seconds of silence"
+                "PING {count} after {} seconds of silence",
+                15 * count
             );
-            let at = probe.deadline();
-            assert_eq!(probe.step(at), LivenessStep::Ping, "PING {count}");
+            assert_eq!(probe.step(), LivenessStep::Ping, "PING {count}");
         }
-        assert_eq!(probe.deadline(), start + Duration::from_secs(60));
-        let at = probe.deadline();
-        assert_eq!(probe.step(at), LivenessStep::Close, "the close");
+        assert_eq!(
+            probe.deadline(),
+            start + Duration::from_secs(45),
+            "the close comes 45 seconds after the last frame"
+        );
+        assert_eq!(probe.step(), LivenessStep::Close, "the close");
     }
 
-    /// A peer that answers late keeps its Session, and so does a peer
-    /// that sends.
+    /// Every frame of the peer starts a new silence, also a frame that is
+    /// no PONG.
     ///
-    /// Two PINGs go out with no answer. A late PONG then comes: the count
-    /// starts again, so three more PINGs go out before the close. A frame
-    /// without a PONG moves the deadline but keeps the count. A peer that
-    /// sends a frame within each idle time gets no PING at all.
+    /// Two PINGs go out with no answer. A frame that is no PONG then comes
+    /// 40 seconds into the silence. The two PINGs and the close count from
+    /// that frame again. A peer sends a frame every 20 seconds and
+    /// answers no PING. It reads one PING after each frame and keeps its
+    /// Session. A peer that sends within each idle time gets no PING.
     ///
-    /// Falsification: let `Liveness::pong` keep the count. The late answer
-    /// then counts for nothing, and the step after it closes: its
-    /// assertion goes RED.
+    /// Falsification: let `Liveness::frame` keep the count of PINGs. The
+    /// deadline after the frame then is the close, and its assertion goes
+    /// RED.
     #[test]
-    fn liveness_counts_only_unanswered_pings_in_a_row() {
+    fn liveness_restarts_at_every_frame() {
         let start = tokio::time::Instant::now();
-        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        let mut probe = Liveness::new(start, LIVENESS_IDLE, LIVENESS_IDLES);
         for _ in 0..2 {
-            let at = probe.deadline();
-            assert_eq!(probe.step(at), LivenessStep::Ping);
+            assert_eq!(probe.step(), LivenessStep::Ping);
         }
-        // The late PONG of one of the two PINGs, with its frame.
-        let answered = probe.deadline() - Duration::from_secs(1);
-        probe.frame(answered);
-        probe.pong();
-        assert_eq!(probe.deadline(), answered + LIVENESS_IDLE);
-        for count in 1..=3 {
-            let at = probe.deadline();
-            assert_eq!(probe.step(at), LivenessStep::Ping, "PING {count} again");
-        }
-        // A frame without a PONG: the next step waits, the count stays.
-        let sent = probe.deadline() - Duration::from_secs(2);
+        // A frame that is no PONG, before the close.
+        let sent = start + Duration::from_secs(40);
+        assert!(sent < probe.deadline(), "the frame comes before the close");
         probe.frame(sent);
-        assert_eq!(probe.deadline(), sent + LIVENESS_IDLE);
-        let at = probe.deadline();
-        assert_eq!(probe.step(at), LivenessStep::Close);
+        for count in 1..=2u64 {
+            assert_eq!(
+                probe.deadline(),
+                sent + Duration::from_secs(15 * count),
+                "PING {count} counts from the frame"
+            );
+            assert_eq!(probe.step(), LivenessStep::Ping, "PING {count} again");
+        }
+        assert_eq!(probe.deadline(), sent + Duration::from_secs(45));
+        assert_eq!(probe.step(), LivenessStep::Close);
+
+        // A peer that sends every 20 seconds and answers no PING.
+        let mut talker = Liveness::new(start, LIVENESS_IDLE, LIVENESS_IDLES);
+        let mut now = start;
+        for round in 0..10 {
+            assert_eq!(talker.deadline(), now + LIVENESS_IDLE, "round {round}");
+            assert_eq!(
+                talker.step(),
+                LivenessStep::Ping,
+                "one PING in round {round}"
+            );
+            now += Duration::from_secs(20);
+            assert!(now < talker.deadline(), "no close in round {round}");
+            talker.frame(now);
+        }
 
         // A peer that sends within each idle time meets no deadline.
-        let mut busy = Liveness::new(start, LIVENESS_IDLE, LIVENESS_MISSES);
+        let mut busy = Liveness::new(start, LIVENESS_IDLE, LIVENESS_IDLES);
         let mut now = start;
         for _ in 0..10 {
             now += Duration::from_secs(14);

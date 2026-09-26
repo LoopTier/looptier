@@ -19,7 +19,7 @@ use lptr_secure::SessionMode;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
 use lptr_trust::store::{ControlGrant, PeerRecord};
-use tokio::io::duplex;
+use tokio::io::{AsyncWriteExt, duplex};
 use tokio_rustls::client;
 
 /// The buffer size of the in-memory connection.
@@ -277,28 +277,31 @@ fn closed_silent(log: &str, party: &Party) -> bool {
     })
 }
 
-/// A silent peer gets three PINGs, and its Session then closes.
+/// A silent peer gets two PINGs, and its Session closes 45 seconds after
+/// its last frame.
 ///
 /// A holder runs in this process with the session `live`. A local client
 /// attaches with 80 by 24. Peer R attaches over a linked Session with 100
 /// by 30, so the pane takes that size. R then sends nothing: it reads
 /// every frame and answers none. Peer M holds a linked Session and reads
-/// nothing. Peer L holds a link-only connection and reads it.
+/// nothing. M is hostile: 20 seconds after its link, it sends the start
+/// of a frame and never the rest. Peer L holds a link-only connection and
+/// reads it.
 ///
-/// R reads a PING 15 seconds after its last frame, and one more after each
-/// 15 seconds. It reads three PINGs in all. The Session closes 15 seconds
-/// after the third PING, so about 45 seconds after the first. The log
-/// names the reason `peer_silent` for R and for M, and no stalled write.
-/// The attachment of R ends. The holder lists the local client alone,
-/// and that client reads the size of 80 by 24 again. L reads no
-/// frame in 20 seconds of silence, so a link-only connection gets no
-/// PING.
+/// R reads a PING 15 seconds after its last frame, and one more after 30
+/// seconds. It reads two PINGs in all. The Session closes 45 seconds after
+/// the last frame of R. The start of a frame is no frame, so the Session
+/// of M closes 45 seconds after its link too. The log names the reason
+/// `peer_silent` for R and for M, and no stalled write. The attachment of
+/// R ends. The holder lists the local client alone, and that client reads
+/// the size of 80 by 24 again. L reads no frame in 20 seconds of silence,
+/// so a link-only connection gets no PING.
 ///
 /// The case takes about one minute.
 ///
-/// Falsification: let the step of the probe never close
-/// (`Liveness::step` in `src/lib.rs`). R then reads a fourth PING, and the
-/// PING count assertion goes RED.
+/// Falsification: set `LIVENESS_IDLES` in `src/lib.rs` to 4, the timing
+/// with the close at 60 seconds. R then reads a third PING, and the PING
+/// count assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silent_peer_closes() {
     let sink = LogSink(Arc::new(Mutex::new(Vec::new())));
@@ -395,8 +398,48 @@ async fn silent_peer_closes() {
         (silent, link_stream)
     });
 
-    // Peer M: a linked Session that reads nothing.
+    // Peer M: a linked Session that reads nothing. A task notes the time
+    // at which its Session leaves the table.
     let mute = target.linked_peer(target.granted_party("mute")).await;
+    let mute_linked = Instant::now();
+    let mute_close = tokio::spawn({
+        let daemon = Arc::clone(&target.daemon);
+        let id = mute.party.device_id();
+        async move {
+            let deadline = Instant::now() + CLOSE_BOUND;
+            while Instant::now() < deadline {
+                let gone = daemon
+                    .sessions()
+                    .lock()
+                    .expect("the table lock must hold")
+                    .get(&id)
+                    .is_none();
+                if gone {
+                    return Some(mute_linked.elapsed());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            None
+        }
+    });
+    // 20 seconds after its link, M sends the length of a frame of 64
+    // bytes. Then it sends 10 bytes of the body, and the rest never comes.
+    let Peer {
+        party: mute_party,
+        stream: mut mute_stream,
+        ..
+    } = mute;
+    let mute_part = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        let mut part = lptr_proto::encode_frame_len(64).to_vec();
+        part.extend_from_slice(&[0u8; 10]);
+        mute_stream
+            .write_all(&part)
+            .await
+            .expect("the part must reach the Target");
+        mute_stream.flush().await.expect("the part must go out");
+        mute_stream
+    });
 
     // Peer R: a linked Session that attaches and then answers nothing.
     let mut reader = target.linked_peer(target.granted_party("reader")).await;
@@ -416,13 +459,13 @@ async fn silent_peer_closes() {
     let last_frame = Instant::now();
     let mut pings = Vec::new();
     let mut attached = false;
-    // A Session that never closes sends a fourth PING. The loop then
-    // ends, and the count assertion below fails.
+    // A Session that does not close at 45 seconds sends a third PING. The
+    // loop then ends, and the count assertion below fails.
     let ended = loop {
         match reader.next_event().await {
             Some(MuxEvent::Ping { .. }) => {
                 pings.push(last_frame.elapsed());
-                if pings.len() > 3 {
+                if pings.len() > 2 {
                     break last_frame.elapsed();
                 }
             }
@@ -442,8 +485,8 @@ async fn silent_peer_closes() {
         sizes_now()
     );
 
-    // Three PINGs, each after 15 seconds of silence, then the close.
-    assert_eq!(pings.len(), 3, "three PINGs before the close: {pings:?}");
+    // Two PINGs, about 15 seconds apart, then the close.
+    assert_eq!(pings.len(), 2, "two PINGs before the close: {pings:?}");
     let mut before = Duration::ZERO;
     for (index, at) in pings.iter().chain([&ended]).enumerate() {
         let gap = at.saturating_sub(before);
@@ -453,10 +496,9 @@ async fn silent_peer_closes() {
         );
         before = *at;
     }
-    let from_first = ended.saturating_sub(pings[0]);
     assert!(
-        from_first >= IDLE * 3 - Duration::from_millis(300) && from_first < IDLE * 3 + SLACK * 2,
-        "the close comes about 45 seconds after the first PING: {from_first:?}"
+        ended >= IDLE * 3 - Duration::from_millis(100) && ended < IDLE * 3 + SLACK,
+        "the close comes 45 seconds after the last frame: {ended:?}"
     );
 
     // The close ends the attachment and frees the size rule.
@@ -481,8 +523,17 @@ async fn silent_peer_closes() {
         sizes_now()
     );
 
-    // M ends the same way, and L read no PING.
-    assert!(target.session_gone(&mute.party).await, "M must end");
+    // M ends the same way, 45 seconds after its link: the start of a
+    // frame did not count. L read no PING.
+    let mute_closed = mute_close
+        .await
+        .expect("the watch task must not panic")
+        .expect("M must end");
+    assert!(
+        mute_closed >= IDLE * 3 - Duration::from_millis(100) && mute_closed < IDLE * 3 + SLACK,
+        "the Session of M closes 45 seconds after its link: {mute_closed:?}"
+    );
+    let mute_stream = mute_part.await.expect("the task of M must not panic");
     let (silent, link_stream) = link_silence.await.expect("the read task must not panic");
     assert!(silent, "a link-only connection gets no frame, so no PING");
     let log = sink.text();
@@ -491,14 +542,14 @@ async fn silent_peer_closes() {
         "the log names peer_silent for R"
     );
     assert!(
-        closed_silent(&log, &mute.party),
+        closed_silent(&log, &mute_party),
         "the log names peer_silent for M"
     );
     assert!(!log.contains("write_stalled"), "no write stalled");
 
     drop(link_stream);
     link_flow.abort();
-    drop(mute);
+    drop(mute_stream);
     local_reader.abort();
     let _ = stop_tx.send(());
     tokio::time::timeout(STEP, holder)

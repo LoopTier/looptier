@@ -2296,6 +2296,11 @@ async fn answer_the_ping(link: &mut SplitReadLink) {
 /// trigger. The task must then write one key update line. A ping of the
 /// peer after the update proves that the frames still flow.
 ///
+/// The task gets a time trigger of 10 seconds. The jump past it thus
+/// stays below the idle time of the liveness probe. The peer sends no
+/// frame in the jump. A jump of one hour would thus pass the close of a
+/// silent peer.
+///
 /// Falsification: remove the timer arm from the select of `run_session`
 /// (lib.rs). No update follows the trigger and the case goes RED. A
 /// second mutation: drop the `record_sent` call after the write of the
@@ -2308,7 +2313,10 @@ async fn the_session_task_updates_the_keys_on_the_timer() {
         observer: None,
     });
 
-    let mut link = split_read_link().await;
+    let time_trigger = Duration::from_secs(10);
+    let policy =
+        lptr_secure::KeyUpdatePolicy::with_triggers(lptr_secure::BYTES_TRIGGER, time_trigger);
+    let mut link = split_read_link_with_policy(policy).await;
 
     // The probe writes one frame, which arms the time trigger.
     let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -2329,7 +2337,7 @@ async fn the_session_task_updates_the_keys_on_the_timer() {
     );
 
     // The clock stands still. The case moves it past the time trigger.
-    tokio::time::advance(lptr_secure::TIME_TRIGGER + Duration::from_secs(1)).await;
+    tokio::time::advance(time_trigger + Duration::from_secs(1)).await;
     settle().await;
     assert_eq!(
         count_lines(&store, UPDATE_LINE),
