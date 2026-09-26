@@ -1239,6 +1239,164 @@ mod tests {
             .expect("the wait must pass");
     }
 
+    /// SIGHUP of this process with SIG_IGN, until the drop.
+    ///
+    /// The drop puts the old action back.
+    struct IgnoredHangup {
+        /// The action before the change.
+        old: libc::sigaction,
+    }
+
+    impl IgnoredHangup {
+        /// Set SIGHUP of this process to SIG_IGN.
+        fn set() -> Self {
+            // SAFETY: `sigaction` holds a handler, a signal set, and plain
+            // numbers. A zeroed value of that shape is valid.
+            let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+            ignore.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: as above.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: both values are live locals of the shape that
+            // `sigaction` reads and writes.
+            let answer = unsafe { libc::sigaction(libc::SIGHUP, &ignore, &mut old) };
+            assert_eq!(answer, 0, "SIGHUP must take SIG_IGN");
+            Self { old }
+        }
+    }
+
+    impl Drop for IgnoredHangup {
+        fn drop(&mut self) {
+            // SAFETY: `old` holds the action that `sigaction` wrote.
+            unsafe { libc::sigaction(libc::SIGHUP, &self.old, std::ptr::null_mut()) };
+        }
+    }
+
+    /// SIGHUP blocked in the mask of this thread, until the drop.
+    ///
+    /// A child that this thread starts gets the mask of this thread. The
+    /// drop puts the old mask back.
+    struct BlockedHangup {
+        /// The mask before the change.
+        old: libc::sigset_t,
+    }
+
+    impl BlockedHangup {
+        /// Block SIGHUP in the mask of this thread.
+        fn set() -> Self {
+            // SAFETY: `sigset_t` holds plain numbers. A zeroed value of that
+            // shape is valid, and `sigemptyset` then writes it.
+            let mut set: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            let mut old: libc::sigset_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `set` is a live local of the shape that both calls
+            // write.
+            unsafe {
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGHUP);
+            }
+            // SAFETY: both sets are live locals of the shape that
+            // `pthread_sigmask` reads and writes.
+            let answer = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old) };
+            assert_eq!(answer, 0, "SIGHUP must be blocked");
+            Self { old }
+        }
+    }
+
+    impl Drop for BlockedHangup {
+        fn drop(&mut self) {
+            // SAFETY: `old` holds the mask that `pthread_sigmask` wrote.
+            unsafe { libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, std::ptr::null_mut()) };
+        }
+    }
+
+    /// Write a script for a pane and return its path.
+    fn script(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, text).expect("the script must be written");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))
+            .expect("the script must run");
+        path
+    }
+
+    /// Close a pane and wait for its shell, with a bound.
+    ///
+    /// A shell that runs on past the bound gets SIGKILL, so no case leaves
+    /// it behind. The case then fails.
+    async fn close_and_reap(pane: Pane) -> ExitStatus {
+        let mut child = pane.close();
+        match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
+            Ok(status) => status.expect("the wait must pass"),
+            Err(_) => {
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                panic!("the shell must end after the hang up");
+            }
+        }
+    }
+
+    /// A pane shell starts with the default action of each signal and an
+    /// empty signal mask. The state of SIGHUP in the holder has no effect.
+    ///
+    /// The case ignores SIGHUP in this process and blocks it in this
+    /// thread. A job runner can do the same for a holder. Two guards put
+    /// both back at the end. The first shell traps HUP and writes a mark. The
+    /// close of its pane hangs up the pty. The shell then writes the mark
+    /// and exits with code 0 within the bound. The second shell is a perl
+    /// script. It prints the state of SIGHUP at its start: not ignored, and
+    /// not blocked.
+    ///
+    /// Falsification: drop the call of `reset_signals` in the hook of
+    /// `spawn_shell`. The first shell then cannot trap HUP and runs on, so
+    /// the wait for its end goes RED. The second shell prints the ignored
+    /// and blocked state.
+    #[tokio::test]
+    async fn pane_child_resets_its_signals() {
+        let _ignored = IgnoredHangup::set();
+        let _blocked = BlockedHangup::set();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let mark = dir.path().join("hup");
+        let trapping = script(
+            dir.path(),
+            "trap-shell",
+            &format!(
+                "#!/bin/sh\ntrap 'echo hup > \"{}\"; exit 0' HUP\n\
+                 echo ready-$((40+2))\nwhile :; do sleep 0.1; done\n",
+                mark.display()
+            ),
+        );
+        let pane = Pane::start(&trapping, dir.path(), 80, 24).expect("the pane must start");
+        read_until(&pane, "ready-42").await;
+        let status = close_and_reap(pane).await;
+        assert_eq!(
+            std::fs::read_to_string(&mark)
+                .expect("the shell must write its mark")
+                .trim(),
+            "hup",
+            "the shell got SIGHUP"
+        );
+        assert_eq!(status.code(), Some(0), "the trap ends the shell");
+
+        let reporting = script(
+            dir.path(),
+            "report-shell",
+            "#!/usr/bin/perl\nuse POSIX qw(sigprocmask SIG_BLOCK SIGHUP);\n\
+             my $mask = POSIX::SigSet->new;\n\
+             sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $mask);\n\
+             my $ignored = (($SIG{HUP} // '') eq 'IGNORE') ? 1 : 0;\n\
+             my $blocked = $mask->ismember(SIGHUP) ? 1 : 0;\n\
+             $| = 1;\nprint \"hup-ignored=$ignored hup-blocked=$blocked end\\n\";\n\
+             sleep 30;\n",
+        );
+        let pane = Pane::start(&reporting, dir.path(), 80, 24).expect("the pane must start");
+        let seen = read_until(&pane, " end").await;
+        assert!(
+            seen.contains("hup-ignored=0 hup-blocked=0 end"),
+            "the shell starts with the default action and no mask: {seen}"
+        );
+        close_and_reap(pane).await;
+    }
+
     /// The attach command of one interactive client of 80 by 24.
     fn late_attach(queue: Arc<ClientQueue>) -> PaneCmd {
         PaneCmd::Attach {

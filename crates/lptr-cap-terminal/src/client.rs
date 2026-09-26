@@ -18,7 +18,7 @@ use tokio::time::Instant;
 use crate::holder::HolderError;
 use crate::holder::socket::{self, Agreed, HOLDER_PROTOCOL};
 use crate::session_msg::SessionMsg;
-use crate::spawn::{DescriptorSweep, service_uid};
+use crate::spawn::{DescriptorSweep, reset_signals, service_uid};
 
 /// The bound of the wait for a started holder.
 ///
@@ -171,7 +171,9 @@ pub async fn connect_or_start(
 /// therefore never reaches the holder. The standard input and the two
 /// outputs are the null device, and the working directory is `/`. The
 /// child keeps the environment of the Service. It keeps no descriptor of
-/// the Service above the standard three.
+/// the Service above the standard three. It starts with the default action
+/// of each signal and an empty signal mask. A signal that the Service
+/// ignores or blocks thus has no effect on the holder.
 ///
 /// The start uses the `Command` of the runtime with a hook before the
 /// exec, not a bare fork. A bare fork in a process with many threads can
@@ -204,15 +206,16 @@ fn start(data_dir: &Path, exe: &Path) -> Result<oneshot::Receiver<ExitStatus>, H
         .stderr(Stdio::null())
         .current_dir("/");
     // SAFETY: the hook runs in the child, between the fork and the exec.
-    // It calls `setsid`, which POSIX names async-signal-safe, and then the
-    // descriptor sweep, whose own contract allows this place. The hook
-    // allocates nothing, takes no lock, and reads one plain value of the
-    // parent.
+    // It calls `setsid`, which POSIX names async-signal-safe. It then runs
+    // the signal reset and the descriptor sweep, whose own contracts allow
+    // this place. The hook allocates nothing, takes no lock, and reads one
+    // plain value of the parent.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
+            reset_signals()?;
             sweep.run()
         });
     }

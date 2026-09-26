@@ -380,6 +380,74 @@ fn hangup_shell(dir: &Path, marks: &Path) -> PathBuf {
     path
 }
 
+/// SIGHUP of this process with SIG_IGN, until the drop.
+///
+/// The drop puts the old action back.
+struct IgnoredHangup {
+    /// The action before the change.
+    old: libc::sigaction,
+}
+
+impl IgnoredHangup {
+    /// Set SIGHUP of this process to SIG_IGN, as `nohup` does.
+    fn set() -> Self {
+        // SAFETY: `sigaction` holds a handler, a signal set, and plain
+        // numbers. A zeroed value of that shape is valid.
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        // SAFETY: as above.
+        let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+        // SAFETY: both values are live locals of the shape that `sigaction`
+        // reads and writes.
+        let answer = unsafe { libc::sigaction(libc::SIGHUP, &ignore, &mut old) };
+        assert_eq!(answer, 0, "SIGHUP must take SIG_IGN");
+        Self { old }
+    }
+}
+
+impl Drop for IgnoredHangup {
+    fn drop(&mut self) {
+        // SAFETY: `old` holds the action that `sigaction` wrote.
+        unsafe { libc::sigaction(libc::SIGHUP, &self.old, std::ptr::null_mut()) };
+    }
+}
+
+/// Ends the shells of one case at the drop.
+///
+/// A shell that runs on after a failed assertion gets SIGKILL. The guard
+/// ends a process only while its arguments still name the script of the
+/// case. A process ID that the system gave again thus stays alone.
+struct ShellGuard {
+    /// The path of the script of the shells.
+    script: PathBuf,
+    /// The process IDs of the shells.
+    pids: Vec<i32>,
+}
+
+impl Drop for ShellGuard {
+    fn drop(&mut self) {
+        let script = self.script.display().to_string();
+        for pid in &self.pids {
+            let output = Command::new("ps")
+                .args(["-ww", "-o", "args=", "-p", &pid.to_string()])
+                .output();
+            if output.is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains(&script))
+            {
+                send_signal(*pid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+/// Read the ignored signals of a process from the process table of Linux.
+///
+/// The answer is nothing on a system without `/proc`.
+fn ignored_signals(pid: i32) -> Option<u64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|line| line.starts_with("SigIgn:"))?;
+    u64::from_str_radix(line.trim_start_matches("SigIgn:").trim(), 16).ok()
+}
+
 /// SIGTERM closes every pty, and the holder exits.
 ///
 /// Two terminal sessions run with no client. Each shell writes a mark on
@@ -393,6 +461,40 @@ fn hangup_shell(dir: &Path, marks: &Path) -> PathBuf {
 /// wait for the holder exit goes RED.
 #[test]
 fn sigterm_closes_every_pty() {
+    sigterm_case();
+}
+
+/// A holder that starts under an ignored SIGHUP still hangs up every
+/// shell.
+///
+/// The case ignores SIGHUP in this process, as `nohup` does, and starts the
+/// holder through `connect_or_start`. A guard puts the old action back. On
+/// Linux the process table of the holder shows that it does not ignore
+/// SIGHUP. The rest is the case of [`sigterm_closes_every_pty`]. On
+/// SIGTERM both shells get SIGHUP, write their mark, and end.
+///
+/// Falsification: drop the call of `reset_signals` in the start hook of
+/// `client::start`. The holder then ignores SIGHUP, and the check of its
+/// process table goes RED. Drop the call in `pty::spawn_shell` as well. The
+/// shells then ignore SIGHUP too, and the wait for their mark goes RED
+/// first.
+#[test]
+fn sigterm_closes_every_pty_under_ignored_hangup() {
+    let _ignored = IgnoredHangup::set();
+    if let Some(ignored) = sigterm_case() {
+        assert_eq!(
+            ignored & (1 << (libc::SIGHUP - 1)),
+            0,
+            "the holder must not ignore SIGHUP: {ignored:#x}"
+        );
+    }
+}
+
+/// Run the case of [`sigterm_closes_every_pty`].
+///
+/// The answer is the set of the ignored signals of the holder before the
+/// SIGTERM. A system without that process table gives nothing.
+fn sigterm_case() -> Option<u64> {
     let tmp = TempDir::new().expect("the data directory must open");
     let data_dir = tmp.path().join("data");
     let marks = tmp.path().join("marks");
@@ -400,6 +502,10 @@ fn sigterm_closes_every_pty() {
     let shell = hangup_shell(tmp.path(), &marks);
     let _guard = HolderGuard {
         data_dir: data_dir.clone(),
+    };
+    let mut shells = ShellGuard {
+        script: shell.clone(),
+        pids: Vec::new(),
     };
 
     let rt = runtime();
@@ -448,12 +554,17 @@ fn sigterm_closes_every_pty() {
         let pids: Vec<u32> = list.iter().map(|entry| entry.shell_pid).collect();
         (holder, pids)
     });
+    shells.pids = pids
+        .iter()
+        .filter_map(|pid| i32::try_from(*pid).ok())
+        .collect();
     for pid in &pids {
         assert!(
             alive(i32::try_from(*pid).expect("the pid must fit")),
             "shell {pid} runs"
         );
     }
+    let ignored = ignored_signals(holder);
 
     send_signal(holder, libc::SIGTERM);
     assert!(
@@ -479,6 +590,7 @@ fn sigterm_closes_every_pty() {
     }
     assert!(!socket_path(&data_dir).exists(), "the socket file is gone");
     drop(rt);
+    ignored
 }
 
 /// The starter role of [`outlives_its_starter`].

@@ -3,9 +3,9 @@
 //! The holder opens a new pty for each pane. The shell runs in a child
 //! that leads a new session, with the pty as its controlling terminal and
 //! as its standard input and outputs. The child marks the input of the
-//! pty as UTF-8, as tmux does. The command is `<shell> -l`. The child
-//! keeps the environment of the holder, plus `TERM` and `COLORTERM`. No
-//! service manager takes part.
+//! pty as UTF-8 and sets the default action of each signal, as tmux does.
+//! The command is `<shell> -l`. The child keeps the environment of the
+//! holder, plus `TERM` and `COLORTERM`. No service manager takes part.
 //!
 //! Every check runs before any process starts: the start directory, the
 //! shell, then the pty. A failure maps to one error code of the session
@@ -19,7 +19,7 @@ use std::process::Stdio;
 use crate::session_msg::{
     ERR_PTY_UNAVAILABLE, ERR_RESOURCE_EXHAUSTED, ERR_SHELL_INVALID, SizeTooLarge,
 };
-use crate::spawn::{CwdError, DescriptorSweep};
+use crate::spawn::{CwdError, DescriptorSweep, reset_signals};
 
 /// The terminal type of every pane.
 pub const PANE_TERM: &str = "xterm-256color";
@@ -148,9 +148,10 @@ pub(crate) fn open_pty(cols: u16, rows: u16) -> Result<Opened, StartError> {
 /// Start `<shell> -l` on the slave end of a pty.
 ///
 /// The child calls `setsid` and makes the pty its controlling terminal.
-/// It then marks the input of the pty as UTF-8. Its standard input and
-/// outputs are the slave end. The call closes the slave end of the holder
-/// after the start.
+/// It then marks the input of the pty as UTF-8. It sets the default action
+/// of each signal and an empty signal mask, as tmux does. Its standard
+/// input and outputs are the slave end. The call closes the slave end of
+/// the holder after the start.
 ///
 /// The start uses the `Command` of the runtime with a hook before the
 /// exec. The standard library builds every argument before the fork. The
@@ -182,9 +183,9 @@ pub(crate) fn spawn_shell(
     // SAFETY: the hook runs in the child, between the fork and the exec.
     // The standard input of the child is the slave end at this point. The
     // hook calls `setsid`, `ioctl`, `tcgetattr`, and `tcsetattr`, which
-    // POSIX names async-signal-safe. It then runs the descriptor sweep,
-    // whose own contract allows this place. It allocates nothing and takes
-    // no lock.
+    // POSIX names async-signal-safe. It then runs the signal reset and the
+    // descriptor sweep, whose own contracts allow this place. It allocates
+    // nothing and takes no lock.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() == -1 {
@@ -194,6 +195,7 @@ pub(crate) fn spawn_shell(
                 return Err(io::Error::last_os_error());
             }
             set_utf8_input(0)?;
+            reset_signals()?;
             sweep.run()
         });
     }

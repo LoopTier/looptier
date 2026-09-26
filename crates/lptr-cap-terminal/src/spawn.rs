@@ -844,6 +844,72 @@ unsafe fn sweep_cloexec(bound: i32) -> io::Result<()> {
     Ok(())
 }
 
+/// One past the highest signal number of this system, as `NSIG` in C.
+///
+/// Linux numbers its signals from 1 to 64.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SIGNAL_END: libc::c_int = 65;
+
+/// One past the highest signal number of this system, as `NSIG` in C.
+///
+/// macOS and the BSD systems number their signals from 1 to 31.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const SIGNAL_END: libc::c_int = 32;
+
+/// Give the child the default action of each signal and an empty signal
+/// mask.
+///
+/// tmux does the same for the child of a pane.
+///
+/// A process keeps its ignored signals and its signal mask through fork
+/// and exec. A holder that starts with SIGHUP ignored, as under `nohup`,
+/// would pass that state to each shell. A shell that is not interactive
+/// cannot trap a signal that was ignored at its start. The close of the
+/// pty would then leave such a shell running. The reset also removes the
+/// handlers of the parent, whose pipes the child shares until the exec.
+///
+/// SIGKILL and SIGSTOP keep their action, which no process can change. The
+/// C library of Linux keeps two numbers for its threads. Their change
+/// answers `EINVAL`, and the reset passes over them.
+///
+/// # Safety
+///
+/// The caller runs this in the child, between the fork and the exec. The
+/// call runs `sigemptyset`, `sigaction`, and `sigprocmask`, which POSIX
+/// names async-signal-safe. It allocates nothing and takes no lock.
+pub(crate) unsafe fn reset_signals() -> io::Result<()> {
+    // SAFETY: `sigaction` holds a handler, a signal set, and plain
+    // numbers. A zeroed value of that shape is valid.
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = libc::SIG_DFL;
+    // SAFETY: the set is a live field of a local, of the shape that
+    // `sigemptyset` writes.
+    unsafe { libc::sigemptyset(&mut action.sa_mask) };
+    for signal in 1..SIGNAL_END {
+        if signal == libc::SIGKILL || signal == libc::SIGSTOP {
+            continue;
+        }
+        // SAFETY: `action` is a live local of the shape that `sigaction`
+        // reads. The old action is null, which the call allows.
+        if unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) } == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINVAL) {
+                return Err(error);
+            }
+        }
+    }
+    let mut empty = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `empty` is a live local of the shape that `sigemptyset`
+    // writes. The call writes the whole set.
+    unsafe { libc::sigemptyset(empty.as_mut_ptr()) };
+    // SAFETY: `sigemptyset` wrote the set. `sigprocmask` reads it, and the
+    // old mask is null, which the call allows.
+    if unsafe { libc::sigprocmask(libc::SIG_SETMASK, empty.as_ptr(), std::ptr::null_mut()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Start one command.
 ///
 /// The child reads nothing: its standard input is the null device. It
