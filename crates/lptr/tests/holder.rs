@@ -363,13 +363,15 @@ fn outlives_its_starter() {
 
 /// Write a shell script that reports its SIGHUP and then waits.
 ///
-/// The script writes `hup` into `<marks>/hup-<pid>` when SIGHUP comes,
-/// then exits. The holder runs it as the shell of a pane.
+/// The script sets its trap first and then writes `<marks>/ready-<pid>`.
+/// It writes `hup` into `<marks>/hup-<pid>` when SIGHUP comes, then exits.
+/// The holder runs it as the shell of a pane.
 fn hangup_shell(dir: &Path, marks: &Path) -> PathBuf {
     let path = dir.join("hup-shell");
     let script = format!(
-        "#!/bin/sh\ntrap 'echo hup > \"{}/hup-$$\"; exit 0' HUP\nwhile :; do sleep 0.1; done\n",
-        marks.display()
+        "#!/bin/sh\ntrap 'echo hup > \"{marks}/hup-$$\"; exit 0' HUP\n\
+         echo ready > \"{marks}/ready-$$\"\nwhile :; do sleep 0.1; done\n",
+        marks = marks.display()
     );
     std::fs::write(&path, script).expect("the script must be written");
     let mut mode = std::fs::metadata(&path)
@@ -451,7 +453,8 @@ fn ignored_signals(pid: i32) -> Option<u64> {
 /// SIGTERM closes every pty, and the holder exits.
 ///
 /// Two terminal sessions run with no client. Each shell writes a mark on
-/// SIGHUP. On SIGTERM the holder closes both ptys. The kernel then sends
+/// SIGHUP. The case waits until both shells set their trap. On SIGTERM the
+/// holder closes both ptys. The kernel then sends
 /// SIGHUP to both shells, both write their mark, and the holder exits.
 /// The holder sends no signal of its own: a pty close is the only cause
 /// of the SIGHUP.
@@ -562,6 +565,13 @@ fn sigterm_case() -> Option<u64> {
         assert!(
             alive(i32::try_from(*pid).expect("the pid must fit")),
             "shell {pid} runs"
+        );
+        // A shell that starts slowly, as on macOS, would meet the hangup
+        // before its trap. The case waits for the trap of each shell.
+        let ready = marks.join(format!("ready-{pid}"));
+        assert!(
+            wait_until(WAIT_BOUND, || ready.exists()),
+            "shell {pid} must set its trap"
         );
     }
     let ignored = ignored_signals(holder);
