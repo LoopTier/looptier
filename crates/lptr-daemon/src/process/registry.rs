@@ -279,8 +279,12 @@ pub struct HolderEntry {
     pub command: String,
     /// The process ID: the shell of a session.
     pub pid: u32,
-    /// The session ID of an exec child. A session entry holds none.
+    /// The session ID of an exec child in a named terminal session. A
+    /// session entry holds none, and neither does the child of an
+    /// ephemeral session: that session is hidden.
     pub session: Option<String>,
+    /// Whether the entry is an exec child, not a terminal session.
+    pub child: bool,
 }
 
 impl HolderEntry {
@@ -690,10 +694,10 @@ impl ProcessRegistry {
                 registry: self,
                 id: id.to_string(),
             };
-            // Only an exec child names its session.
-            return match entry.session {
-                Some(_) => holder.stop_child(id).await,
-                None => holder.stop_session(id).await,
+            return if entry.child {
+                holder.stop_child(id).await
+            } else {
+                holder.stop_session(id).await
             };
         }
         Err(ProcessNotFound { id: id.to_string() }.into())
@@ -1651,6 +1655,7 @@ mod tests {
     fn child_row(id: &str, controller: &DeviceId) -> HolderEntry {
         HolderEntry {
             session: Some("5e551010".to_string()),
+            child: true,
             ..session_row(id, controller)
         }
     }
@@ -1667,6 +1672,7 @@ mod tests {
             command: "/bin/sh".to_string(),
             pid: 4242,
             session: None,
+            child: false,
         }
     }
 

@@ -313,6 +313,11 @@ pub struct ChildSummary {
     /// How the child ended. The field is absent while the child runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<ChildEnd>,
+    /// Whether the child runs in an ephemeral terminal session. That
+    /// session is hidden, so the registry row of the child names no
+    /// session. The field is absent for the child of a named session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 impl ChildSummary {

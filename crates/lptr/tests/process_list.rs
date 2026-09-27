@@ -663,10 +663,7 @@ async fn lan_show_json_shape() {
         .map(String::as_str)
         .collect();
     keys.sort_unstable();
-    // The command runs as an exec child of the holder, so its row also
-    // carries the session field.
     let mut sorted = ENTRY_KEYS.to_vec();
-    sorted.push("session");
     sorted.sort_unstable();
     assert_eq!(keys, sorted, "the object holds the keys of the interface");
 
@@ -1108,11 +1105,9 @@ async fn lan_control_text_never_reaches_the_terminal() {
             "no {character:?} reaches the terminal: {text}"
         );
     }
-    // The command runs as an exec child of the holder, so its row also
-    // carries the session field.
     assert_eq!(
         text.lines().count(),
-        10,
+        9,
         "the break of the command starts no line: {text}"
     );
 
@@ -1184,11 +1179,9 @@ async fn lan_unsafe_name_and_directory_never_reach_the_terminal() {
             "no {character:?} reaches the terminal: {text}"
         );
     }
-    // The command runs as an exec child of the holder, so its row also
-    // carries the session field.
     assert_eq!(
         text.lines().count(),
-        10,
+        9,
         "every field of the show keeps one line: {text}"
     );
 

@@ -142,10 +142,11 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 /// `TERM` of a pane reaches it. `--async` without `--session` is a usage
 /// error, exit code 2, and nothing starts.
 ///
-/// A long child then runs. `process list` shows its row with the ID of
-/// its ephemeral session. `terminal list` shows no session. The ID of the
-/// ephemeral session reaches nothing: `terminal show`, `terminal stop`,
-/// and `terminal exec --session` with it give `session_not_found`. Ctrl-C
+/// A long child then runs. `process list` shows its row, and the row and
+/// `process show` name no session: the ephemeral session is hidden.
+/// `terminal list` shows no session. The child ID as a session selector
+/// reaches nothing: `terminal show`, `terminal stop`, and `terminal exec
+/// --session` with it give `session_not_found`. Ctrl-C
 /// exits with 130, the child ends within five seconds, and nothing
 /// remains. A second long child loses its Session: the Controller drops
 /// the row of its Session table. The command line reports the lost
@@ -154,7 +155,9 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 ///
 /// Falsification: let `SessionTable::child_ended` keep the ephemeral
 /// session of a child. The row of the ended child then stays in
-/// `process list`, and the first check of what remains goes RED.
+/// `process list`, and the first check of what remains goes RED. Let
+/// `child_entry` of the mirror name the session of every child: the
+/// session assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_remains() {
     let fixture = Fixture::start(1).await;
@@ -208,15 +211,30 @@ async fn nothing_remains() {
     }
     assert_eq!(rows.len(), 1, "one row for the running child: {rows:?}");
     assert_eq!(rows[0]["pid"], pid, "the row names the child");
-    let hidden = rows[0]["session"]
+    assert!(
+        rows[0]["session"].is_null(),
+        "the row names no session: the ephemeral session is hidden"
+    );
+    let child_id = rows[0]["id"]
         .as_str()
-        .expect("the row names its ephemeral session")
+        .expect("the row has an ID")
         .to_string();
+    let shown = fixture
+        .target_run(&["process", "show", &child_id, "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "{}", shown.stderr);
+    let shown: serde_json::Value =
+        serde_json::from_slice(&shown.stdout).expect("the show must be JSON");
+    assert!(
+        shown.get("session").is_none(),
+        "the show names no session: {shown}"
+    );
     assert!(
         listed_sessions(&fixture).await.is_empty(),
         "terminal list shows no ephemeral session"
     );
-    let selector = format!("${hidden}");
+    // A Controller that names the child ID as a session reaches nothing.
+    let selector = format!("${child_id}");
     for arguments in [
         vec!["show", selector.as_str()],
         vec!["stop", selector.as_str()],

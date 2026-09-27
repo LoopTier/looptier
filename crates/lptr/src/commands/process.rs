@@ -219,8 +219,11 @@ fn process_stopped_line(cat: &Catalog, result: &ProcessStopResult) -> String {
 }
 
 /// Build the JSON value of one process.
+///
+/// The `session` key stands only for an exec child of a named terminal
+/// session. The field of the interface is optional in the same way.
 fn process_json(process: &ProcessInfo) -> serde_json::Value {
-    serde_json::json!({
+    let mut json = serde_json::json!({
         "id": process.id,
         "kind": process.kind,
         "controller_short_id": process.controller_short_id,
@@ -230,8 +233,11 @@ fn process_json(process: &ProcessInfo) -> serde_json::Value {
         "command": process.command,
         "cwd": process.cwd,
         "pid": process.pid,
-        "session": process.session,
-    })
+    });
+    if let (Some(session), Some(object)) = (&process.session, json.as_object_mut()) {
+        object.insert("session".to_string(), session.clone().into());
+    }
+    json
 }
 
 /// The width of the output in columns, when a cut applies.
@@ -633,15 +639,22 @@ mod tests {
         assert!(running.contains("0a1b2c3d"), "the line names the process");
     }
 
-    /// The JSON of a process carries the session field.
+    /// The JSON of a process carries the session field only when the
+    /// process names a session.
     ///
     /// Falsification: drop the `session` key from `process_json`. The
-    /// key assertion goes RED.
+    /// key assertion goes RED. Insert the key for every process: the
+    /// absence assertion goes RED.
     #[test]
     fn json_carries_the_session_field() {
         let mut child = entry("running", "make");
         child.session = Some("5e551010".to_string());
         assert_eq!(process_json(&child)["session"], "5e551010");
-        assert!(process_json(&entry("running", "make"))["session"].is_null());
+        assert!(
+            process_json(&entry("running", "make"))
+                .get("session")
+                .is_none(),
+            "a process without a session has no session key"
+        );
     }
 }

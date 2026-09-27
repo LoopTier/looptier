@@ -329,9 +329,10 @@ async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry)
 /// The registry entry of one exec child.
 ///
 /// The entry names the child by its ID and its session by the session
-/// ID. It also names the Controller that started it and the start time.
-/// The directory, the command text, and the process ID of its shell
-/// follow.
+/// ID. The session of an ephemeral child is hidden, so its entry names
+/// none. The entry also names the Controller that started it and the
+/// start time. The directory, the command text, and the process ID of
+/// its shell follow.
 pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
     HolderEntry {
         id: child.id.clone(),
@@ -342,7 +343,8 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
         cwd: child.cwd.clone(),
         command: child.command.clone(),
         pid: child.pid,
-        session: Some(child.session.clone()),
+        session: (!child.ephemeral).then(|| child.session.clone()),
+        child: true,
     }
 }
 
@@ -362,6 +364,7 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         command: summary.shell.clone(),
         pid: summary.shell_pid,
         session: None,
+        child: false,
     }
 }
 

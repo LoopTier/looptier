@@ -54,6 +54,7 @@ fn child(end: Option<ChildEnd>) -> ChildSummary {
         pid: 777,
         created: 1_790_000_000_000,
         end,
+        ephemeral: false,
     }
 }
 
@@ -306,6 +307,13 @@ fn every_message() -> Vec<SessionMsg> {
             session: "0a1b2c3d".to_string(),
         },
         SessionMsg::ChildAdded { child: child(None) },
+        SessionMsg::ChildAdded {
+            child: ChildSummary {
+                handle: None,
+                ephemeral: true,
+                ..child(None)
+            },
+        },
         SessionMsg::ChildRemoved {
             id: "11223344".to_string(),
         },

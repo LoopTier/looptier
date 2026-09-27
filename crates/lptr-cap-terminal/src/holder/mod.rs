@@ -508,6 +508,7 @@ impl Holder {
             pid: job.pid(),
             created: now_millis(),
             end: None,
+            ephemeral: false,
         };
         let child = ChildEntry {
             summary,
@@ -569,6 +570,7 @@ impl Holder {
             pid: job.pid(),
             created: now_millis(),
             end: None,
+            ephemeral: true,
         };
         table.add_ephemeral(
             session.clone(),
@@ -3038,7 +3040,8 @@ mod tests {
         }
         assert!(
             matches!(&events[..], [SessionMsg::ChildAdded { child: added }, SessionMsg::ChildRemoved { id: removed }]
-                if &added.id == child && removed == child && added.session == id && added.handle.is_none()),
+                if &added.id == child && removed == child && added.session == id && added.handle.is_none()
+                    && !added.ephemeral),
             "the feed names the child: {events:?}"
         );
 
@@ -3478,6 +3481,7 @@ mod tests {
             panic!("the feed must name the child first");
         };
         assert_eq!(holder.table().ephemeral_len(), 1);
+        assert!(child.ephemeral, "the feed marks the ephemeral child");
         assert!(holder.list().is_empty(), "the list shows no session");
         assert_eq!(child.handle, None);
         assert_eq!(child.command, "exec sleep 30");
