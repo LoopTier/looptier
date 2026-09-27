@@ -748,7 +748,7 @@ pub enum SessionMsg {
     /// An exec child left the feed.
     ///
     /// A child that ended carries its end: `{ code }` or `{ signal }`. A
-    /// child that leaves before its end carries none: its terminal session
+    /// child that leaves before its end carries none. Its terminal session
     /// ended, and the group rule ends the child after the event.
     ChildRemoved {
         /// The child ID.

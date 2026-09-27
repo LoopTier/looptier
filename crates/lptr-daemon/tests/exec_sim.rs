@@ -1167,7 +1167,7 @@ async fn output_after_the_stop_reaches_the_controller() {
 ///
 /// Falsification: let `EndState::kill` (`lptr-cap-terminal/src/spawn.rs`)
 /// and the last SIGKILL of `job::run` send nothing. The group then keeps
-/// the first signal, the row stays past the deadline of the revoke, and
+/// the first signal. The row stays past the deadline of the revoke, and
 /// the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_revoke_holds_its_bound_against_a_controller_without_credit() {

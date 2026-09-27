@@ -739,7 +739,7 @@ impl TerminalService {
                     }
                     entry.set_in_flight(flow.in_flight());
                     // A Controller that reads nothing holds this send. A
-                    // close of the flow still reaches the holder here, so
+                    // close of the flow still reaches the holder here. Thus
                     // the end of a streamed child waits for no stream.
                     let send = sender.send(body);
                     tokio::pin!(send);
@@ -1056,7 +1056,7 @@ pub(crate) fn log_session_end(session: &str, shell: Option<&str>) {
 ///
 /// The value writes the attach line when the relay reads `attached`, and
 /// the detach line at its drop. The relay drops it at `detached` and at
-/// its own end, so each attach gets one detach line on every path. Each
+/// its own end. Thus each attach gets one detach line on every path. Each
 /// line holds the session ID, the short ID of the Controller, and the
 /// client kind.
 #[derive(Debug)]
@@ -2217,7 +2217,7 @@ mod tests {
         ));
         let marker = tmp.path().join("run-by-the-earlier-form");
         // The earlier form: `exec_start` with its words alone. The
-        // codec of this crate no longer holds that form, so the case
+        // codec of this crate no longer holds that form. Thus the case
         // writes the body by hand, as a hostile peer does.
         let text = |word: &str| ciborium::Value::Text(word.to_string());
         let mut start = Vec::new();

@@ -175,7 +175,7 @@ async fn read_pid(path: &Path) -> i32 {
 /// The login shell comes from the passwd entry of the user.
 ///
 /// The entry of the user of this process names a shell and a home. The
-/// two values are absolute paths, and the shell of the entry runs a
+/// two values are absolute paths. The shell of the entry runs a
 /// command of the holder in the home of the entry.
 ///
 /// Falsification: let `login_shell` (`src/spawn.rs`) answer the
@@ -771,7 +771,7 @@ fn deaf_member(pid_file: &Path) -> String {
 /// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
 /// false for every group, and drop the last SIGKILL of `job::run`
 /// (`src/holder/job.rs`). The member then survives the command and the
-/// case goes RED. Either mutation alone leaves the case GREEN: the last
+/// case goes RED. Either mutation alone leaves the case GREEN. The last
 /// SIGKILL also reaches a member that the read of the group missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_with_closed_pipes_meets_the_end() {

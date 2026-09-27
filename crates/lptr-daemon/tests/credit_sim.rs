@@ -970,7 +970,7 @@ async fn a_busy_stream_starves_no_other_stream() {
 /// window and stops, and the command blocks on its pipe.
 ///
 /// Falsification: let `build_data_frame` of the mux
-/// (`lptr-secure/src/mux.rs`) skip the send credit, and let
+/// (`lptr-secure/src/mux.rs`) skip the send credit. Also let
 /// `read_holder` (`src/process/terminal.rs`) read the holder without the
 /// credit of its window. The Target then sends past one window and the
 /// case goes RED. The mux alone holds the wire at one window, so either
@@ -1086,11 +1086,11 @@ async fn credit_refill_resumes_output() {
 /// the bytes of the stall that follows.
 ///
 /// Falsification: let `build_data_frame` of the mux
-/// (`lptr-secure/src/mux.rs`) skip the send credit, and let
+/// (`lptr-secure/src/mux.rs`) skip the send credit. Also let
 /// `read_holder` (`src/process/terminal.rs`) read the holder without the
 /// credit of its window. The stall then passes one window and the case
 /// goes RED. A window of the relay without its ceiling leaves the case
-/// GREEN: the mux of the Session bounds the wire in the same run. This
+/// GREEN. The mux of the Session bounds the wire in the same run. This
 /// case therefore reads the flow, and
 /// `lptr-cap-terminal::spawn::the_credit_window_never_passes_its_first_size`
 /// reads the window.

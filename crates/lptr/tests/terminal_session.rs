@@ -1616,12 +1616,13 @@ fn pauses_in(path: &std::path::Path) -> usize {
 ///
 /// Expected: no line holds the marker, and no command output does on
 /// its error stream. Each start and each end of the two sessions has one
-/// line with the session ID and the file name of the shell. Each attach
-/// and each detach has one line with the session ID, the short ID of the
-/// Controller, and the kind; `-d` gives no attach. Each pause that the
-/// client received has one line. Each exec child has one start line with
-/// its first word and one end line with its end: code 3, code 5, and
-/// `none` for the child that left with its session.
+/// line. That line holds the session ID and the file name of the shell.
+/// Each attach and each detach has one line. That line holds the session
+/// ID, the short ID of the Controller, and the kind. `-d` gives no
+/// attach. Each pause that the client received has one line. Each exec
+/// child has one start line with its first word. It has one end line
+/// with its end: code 3, code 5, or `none`. The child that left with its
+/// session gives `none`.
 ///
 /// Falsification: drop the `log_session_end` call of the mirror feed. The
 /// end lines stay missing, and their count goes RED. Let the drop of
@@ -1879,8 +1880,8 @@ async fn logs_hold_no_content() {
             "exec end {status}"
         );
     }
-    // No other line of the Controller comes: no attach for `-d`, and no
-    // line for the result read or the stops.
+    // No other line of the Controller comes. `-d` gives no attach, and
+    // the result read and the stops give no line.
     for (message, total) in [
         ("terminal attach", 2),
         ("terminal detach", 2),
