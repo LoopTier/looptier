@@ -15,15 +15,63 @@ use crate::cell::{
     BLINK, BOLD, Cell, Color, DIM, Glyph, HIDDEN, ITALIC, OVERLINE, REVERSE, STRIKE, Style,
     UNDERLINE, UNDERLINE_CURLY, UNDERLINE_DASHED, UNDERLINE_DOTTED, UNDERLINE_DOUBLE,
 };
+use crate::decode::{OSC_MAX, OSC_PARAMS};
 use crate::grid::Line;
 use crate::replies::push_num;
 use crate::screen::{
     AltSaved, Charset, CursorShape, MODE_APP_CURSOR, MODE_APP_KEYPAD, MODE_BLINKING,
     MODE_BLINKING_SET, MODE_CURSOR, MODE_FOCUS, MODE_INSERT, MODE_MOUSE_ANY, MODE_MOUSE_BUTTON,
     MODE_MOUSE_SGR, MODE_MOUSE_STANDARD, MODE_MOUSE_UTF8, MODE_NEW_LINE, MODE_ORIGIN, MODE_PASTE,
-    MODE_SYNC, MODE_WRAP, Pen, SavedCursor, Screen, dec_special, default_tabs, joins,
+    MODE_SYNC, MODE_WRAP, Pen, SavedCursor, Screen, TITLE_STACK, dec_special, default_tabs, joins,
 };
 use crate::width;
+
+/// The most bytes of one cell in a snapshot.
+///
+/// A cell gives its SGR sequence, a NUL that keeps two cells apart, and
+/// its glyph. The longest SGR sequence sets every attribute and three
+/// direct colors: 90 bytes. A glyph takes at most 32 bytes. A run of
+/// default cells gives one cursor move of at most 9 bytes. That is less
+/// than one cell of the run.
+const CELL_BYTES: usize = 128;
+
+/// The most bytes that one row adds. A cursor move takes at most 14
+/// bytes, and the row number in a wrap sequence takes the rest.
+const ROW_BYTES: usize = 32;
+
+/// The most bytes of one tab stop: a cursor move and HTS.
+const TAB_BYTES: usize = 16;
+
+/// The most bytes of one OSC string, and of the open escape sequence.
+///
+/// The body of either holds at most [`OSC_MAX`] bytes and [`OSC_PARAMS`]
+/// separators. The rest is the framing of the string.
+const STRING_BYTES: usize = OSC_MAX + OSC_PARAMS + 16;
+
+/// The most bytes of the steps of a fixed size.
+///
+/// These steps are the saved cursors, the alternate screen, and the
+/// modes. The region, the cursor, the pen, and the final print follow.
+const FIXED_BYTES: usize = 4096;
+
+/// The largest snapshot of a pane of `cols` by `rows`, in bytes.
+///
+/// A snapshot draws the cells of both screens. The title stack, the
+/// title, the working directory, and the open escape sequence add one
+/// string each. The tab stops and the steps of a fixed size add the rest.
+/// The arithmetic saturates, so the answer never wraps.
+pub(crate) fn max_bytes(cols: u16, rows: u16) -> usize {
+    let (cols, rows) = (usize::from(cols), usize::from(rows));
+    let screen = cols
+        .saturating_mul(rows)
+        .saturating_mul(CELL_BYTES)
+        .saturating_add(rows.saturating_mul(ROW_BYTES));
+    screen
+        .saturating_mul(2)
+        .saturating_add(cols.saturating_mul(TAB_BYTES))
+        .saturating_add((TITLE_STACK + 3).saturating_mul(STRING_BYTES))
+        .saturating_add(FIXED_BYTES)
+}
 
 /// The most rows in one wrap sequence. The parser takes at most 32
 /// parameters, so each sequence stays well under that limit.

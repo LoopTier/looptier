@@ -171,3 +171,70 @@ fn a_resize_then_a_snapshot_keeps_both_screens() {
         assert_same(&holder.state(), &client.state(), stream.name);
     }
 }
+
+/// Feeds a full screen of the heaviest cells.
+///
+/// Each cell has every attribute and three direct colors. The colors
+/// change at each cell, and each glyph takes 31 bytes. The rows wrap into
+/// each other.
+fn fill_heavy(grid: &mut PaneGrid, cols: u16, rows: u16, salt: u16) {
+    let mut out = Vec::new();
+    for y in 0..rows {
+        for x in 0..cols {
+            let n = 100 + (x + y * cols + salt) % 150;
+            out.extend_from_slice(
+                format!(
+                    "\x1b[0;1;2;3;4:5;5;7;8;9;53;38;2;{n};{n};{n};48;2;{n};{n};{n};58;2;{n};{n};{n}me"
+                )
+                .as_bytes(),
+            );
+            out.extend_from_slice("\u{301}".repeat(15).as_bytes());
+        }
+    }
+    grid.feed(&out);
+}
+
+/// The heaviest snapshot of a pane stays inside the bound of its size.
+///
+/// A pane of 12 by 4 holds a full title stack, a title, and a working
+/// directory. Each string is longer than the OSC bound. Every column is a custom
+/// tab stop. Both screens hold the heaviest cells, and every row wraps.
+/// An OSC string of more than the bound stays open at the end. The
+/// snapshot then holds each part of the bound, and its size stays inside
+/// `max_snapshot_bytes`.
+///
+/// Falsification: let `max_bytes` count no string of the title stack.
+/// The snapshot then passes the bound, and the assertion goes RED.
+#[test]
+fn the_heaviest_snapshot_stays_inside_its_bound() {
+    let (cols, rows) = (12_u16, 4_u16);
+    let mut grid = PaneGrid::new(cols, rows, 0);
+    let long = "x".repeat(5000);
+    for _ in 0..11 {
+        grid.feed(format!("\x1b]2;{long}\x07\x1b[22;0t").as_bytes());
+    }
+    grid.feed(format!("\x1b]2;{long}\x07\x1b]7;{long}\x07").as_bytes());
+    grid.feed(b"\x1b[3g");
+    for x in 1..=cols {
+        grid.feed(format!("\x1b[1;{x}H\x1bH").as_bytes());
+    }
+    grid.feed(b"\x1b[H");
+    fill_heavy(&mut grid, cols, rows, 0);
+    grid.feed(b"\x1b[?1049h\x1b[H");
+    fill_heavy(&mut grid, cols, rows, 7);
+    grid.feed(format!("\x1b]2;{long}").as_bytes());
+
+    let snapshot = grid.snapshot();
+    let bound = lptr_grid::max_snapshot_bytes(cols, rows);
+    let cells = usize::from(cols) * usize::from(rows) * 2;
+    assert!(
+        snapshot.data.len() > cells * 90 + 11 * 4000,
+        "the case must load every part of the bound: {} bytes",
+        snapshot.data.len()
+    );
+    assert!(
+        snapshot.data.len() <= bound,
+        "the snapshot holds {} bytes, the bound is {bound}",
+        snapshot.data.len()
+    );
+}

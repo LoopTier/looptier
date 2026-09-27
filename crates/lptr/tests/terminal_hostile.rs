@@ -338,3 +338,445 @@ async fn oversize_pane_refused() {
     let _ = holder.kill();
     tracked.log_stop(common::fixture_log::End::of_wait(holder.wait()));
 }
+
+/// The messages of one hostile Target, in the order of the stream.
+type Script = Box<dyn Iterator<Item = SessionMsg> + Send>;
+
+/// The largest part of a split snapshot in these cases.
+const PART_BYTES: usize = 60_000;
+
+/// Serve one hostile Target on the IPC socket of a data directory.
+///
+/// A fake Service takes one attach request. It answers `attached` of
+/// pane 3. It then writes each message of the script as one update,
+/// until a write fails. After the last message it keeps the connection
+/// open, so only the client can end the attach. The answer of the thread
+/// is the number of script messages that it wrote.
+fn hostile_service(data_dir: &Path, script: Script) -> std::thread::JoinHandle<usize> {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(data_dir.join("lptr.sock"))
+        .expect("the fake Service must bind");
+    std::thread::spawn(move || {
+        let Ok((mut stream, _)) = listener.accept() else {
+            return 0;
+        };
+        let _ = stream.set_read_timeout(Some(WAIT_BOUND));
+        let mut length = [0u8; 4];
+        if stream.read_exact(&mut length).is_err() {
+            return 0;
+        }
+        let mut request = vec![0u8; u32::from_be_bytes(length) as usize];
+        if stream.read_exact(&mut request).is_err() {
+            return 0;
+        }
+        let frame = |message: &SessionMsg| {
+            let body = encode(message).expect("the message must encode");
+            lptr_ipc::encode_frame(&ServerMsg::Update { body }).expect("the frame must encode")
+        };
+        let attached = SessionMsg::Attached {
+            session: "0a1b2c3d".to_string(),
+            name: "s".to_string(),
+            pane: 3,
+            client: 1,
+        };
+        if stream.write_all(&frame(&attached)).is_err() {
+            return 0;
+        }
+        let mut written = 0;
+        for message in script {
+            if stream.write_all(&frame(&message)).is_err() {
+                return written;
+            }
+            written += 1;
+        }
+        // The client ends the attach; the read then meets the end.
+        let mut rest = Vec::new();
+        let _ = stream.read_to_end(&mut rest);
+        written
+    })
+}
+
+/// A snapshot of pane 3 of 10 by 5 whose first part holds `data`.
+fn small_snapshot(data: Vec<u8>, more: bool) -> SessionMsg {
+    SessionMsg::Snapshot {
+        pane: 3,
+        cols: 10,
+        rows: 5,
+        cursor: lptr_cap_terminal::session_msg::Cursor { col: 0, row: 0 },
+        modes: 0,
+        data,
+        more,
+    }
+}
+
+/// The hostile scripts: a name, the script, and whether the client must
+/// end with the protocol error.
+fn hostile_scripts() -> Vec<(&'static str, Script)> {
+    let part = || SessionMsg::SnapshotMore {
+        pane: 3,
+        data: vec![b'a'; PART_BYTES],
+        more: true,
+    };
+    let output = |pane| SessionMsg::Output {
+        pane,
+        data: b"x".to_vec(),
+    };
+    vec![
+        (
+            "a snapshot without an end",
+            Box::new(
+                std::iter::once(small_snapshot(vec![b'a'; PART_BYTES], true))
+                    .chain(std::iter::repeat_with(part).take(2000)),
+            ),
+        ),
+        (
+            "an event inside a split snapshot",
+            Box::new(
+                vec![
+                    small_snapshot(b"a".to_vec(), true),
+                    output(3),
+                    SessionMsg::SnapshotMore {
+                        pane: 3,
+                        data: b"b".to_vec(),
+                        more: false,
+                    },
+                ]
+                .into_iter(),
+            ),
+        ),
+        (
+            "the answer of a fetch that the client never sent",
+            Box::new(std::iter::once(SessionMsg::ScrollbackLines {
+                id: 9,
+                pane: 3,
+                data: b"x\n".to_vec(),
+                more: false,
+            })),
+        ),
+        (
+            "an event of another pane",
+            Box::new(std::iter::once(output(4))),
+        ),
+    ]
+}
+
+/// The messages of a Target that keeps the order, ending with a detach.
+fn ordered_script() -> Script {
+    Box::new(
+        vec![
+            small_snapshot(b"\x1b[Hfirst ".to_vec(), true),
+            SessionMsg::SnapshotMore {
+                pane: 3,
+                data: b"second".to_vec(),
+                more: false,
+            },
+            SessionMsg::Output {
+                pane: 3,
+                data: b"ordered-42".to_vec(),
+            },
+            SessionMsg::Detached {
+                reason: "detach".to_string(),
+            },
+        ]
+        .into_iter(),
+    )
+}
+
+/// Run one control client against a fake Service and wait for its end.
+///
+/// The standard input stays open, so the client never detaches by
+/// itself. The answer is the exit code, the output, and the error output.
+fn run_control(data_dir: &Path) -> (Option<i32>, String, String) {
+    use std::io::Read;
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
+        .args(["terminal", "attach", "--control", "p0000000000", "s"])
+        .env("LPTR_DATA_DIR", data_dir)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let tracked = common::fixture_log::Tracked::child(&command, &child);
+    tracked.log_start();
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().expect("the output must be a pipe");
+    let mut stderr = child
+        .stderr
+        .take()
+        .expect("the error output must be a pipe");
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let mut status = None;
+    let ended = wait_until(WAIT_BOUND, || {
+        status = child.try_wait().ok().flatten();
+        status.is_some()
+    });
+    if !ended {
+        let _ = child.kill();
+        status = child.wait().ok();
+    }
+    if let Some(status) = status {
+        tracked.log_stop(common::fixture_log::End::of(status));
+    }
+    drop(stdin);
+    let code = if ended {
+        status.and_then(|status| status.code())
+    } else {
+        None
+    };
+    (
+        code,
+        out.join().unwrap_or_default(),
+        err.join().unwrap_or_default(),
+    )
+}
+
+/// A Target answer out of the order of an attach ends the control client
+/// with the protocol error.
+///
+/// A fake Service plays four hostile Targets. One starts a split
+/// snapshot of a 10 by 5 pane and never ends it. One sends an event
+/// between two parts of a snapshot. One answers a fetch that the client
+/// never sent. One sends an event of another pane. Each time the client
+/// ends with exit code 1 and the protocol error. It prints no line of the
+/// hostile message. The endless snapshot stops at the bound of its pane
+/// size, after a few parts. A Target that keeps the order gives its lines
+/// and the detach, with exit code 0.
+///
+/// Falsification: let the control client take a message of the Target
+/// without the order check. The endless snapshot then grows without an
+/// end, and the client stays attached; the exit assertion goes RED.
+#[test]
+fn a_hostile_target_ends_the_control_client() {
+    for (case, script) in hostile_scripts() {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let service = hostile_service(tmp.path(), script);
+        let (code, stdout, stderr) = run_control(tmp.path());
+        let written = service.join().expect("the fake Service must end");
+        assert_eq!(code, Some(1), "{case}: exit code; stderr: {stderr}");
+        assert!(
+            stderr.contains("protocol error"),
+            "{case}: the protocol error: {stderr}"
+        );
+        for kind in ["\"snapshot\"", "\"scrollback_lines\"", "\"output\""] {
+            assert!(
+                !stdout.contains(kind),
+                "{case}: no line of the hostile message: {stdout}"
+            );
+        }
+        assert!(written < 50, "{case}: the client read {written} messages");
+    }
+
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let service = hostile_service(tmp.path(), ordered_script());
+    let (code, stdout, stderr) = run_control(tmp.path());
+    assert_eq!(service.join().expect("the fake Service must end"), 4);
+    assert_eq!(code, Some(0), "an ordered Target; stderr: {stderr}");
+    for kind in ["\"snapshot\"", "\"output\"", "\"detached\""] {
+        assert!(stdout.contains(kind), "the line {kind}: {stdout}");
+    }
+    assert!(stdout.contains("ordered-42"), "the output line: {stdout}");
+}
+
+/// A Target answer out of the order of an attach ends the interactive
+/// client with the protocol error.
+///
+/// The interactive client sends no fetch. A fake Service plays two
+/// hostile Targets: a split snapshot without an end, and a scrollback
+/// answer. Each time the client ends with exit code 1 and the protocol
+/// error. The endless snapshot stops after a few parts.
+///
+/// Falsification: let the interactive loop take a message of the Target
+/// without the order check. The endless snapshot then grows without an
+/// end, and the client stays attached; the exit assertion goes RED.
+#[test]
+fn a_hostile_target_ends_the_interactive_client() {
+    let scripts: Vec<(&str, Script)> = hostile_scripts()
+        .into_iter()
+        .filter(|(case, _)| case.contains("without an end") || case.contains("fetch"))
+        .collect();
+    assert_eq!(scripts.len(), 2);
+    for (case, script) in scripts {
+        let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+        let service = hostile_service(tmp.path(), script);
+        let mut client = common::pty::PtyClient::spawn(
+            tmp.path(),
+            &["terminal", "attach", "p0000000000", "s"],
+            &[],
+            80,
+            24,
+        );
+        let status = client.wait_exit(WAIT_BOUND);
+        let text = client.raw_text();
+        drop(client);
+        let written = service.join().expect("the fake Service must end");
+        assert_eq!(
+            status.and_then(|status| status.code()),
+            Some(1),
+            "{case}: exit code; output: {text}"
+        );
+        assert!(
+            text.contains("protocol error"),
+            "{case}: the protocol error: {text}"
+        );
+        assert!(written < 50, "{case}: the client read {written} messages");
+    }
+}
+
+/// What the fake Service of a fetch flood saw.
+#[derive(Debug)]
+struct FloodSeen {
+    /// The fetches that came before the first answer.
+    before_answer: usize,
+    /// The fetches that came after the first answer.
+    after_answer: usize,
+}
+
+/// Serve a Target that answers no fetch until the flood stops.
+///
+/// The fake Service answers `attached` of pane 3 and counts each fetch of
+/// the client. When no fetch came for one and a half seconds, it answers
+/// the first fetch once. It then counts the fetches that come in the next
+/// two seconds.
+fn withholding_service(data_dir: &Path) -> std::thread::JoinHandle<FloodSeen> {
+    use std::io::{Read, Write};
+    let listener = std::os::unix::net::UnixListener::bind(data_dir.join("lptr.sock"))
+        .expect("the fake Service must bind");
+    std::thread::spawn(move || {
+        let mut seen = FloodSeen {
+            before_answer: 0,
+            after_answer: 0,
+        };
+        let Ok((mut stream, _)) = listener.accept() else {
+            return seen;
+        };
+        let read_frame = |stream: &mut std::os::unix::net::UnixStream| -> Option<Vec<u8>> {
+            let mut length = [0u8; 4];
+            stream.read_exact(&mut length).ok()?;
+            let mut payload = vec![0u8; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut payload).ok()?;
+            Some(payload)
+        };
+        let _ = stream.set_read_timeout(Some(WAIT_BOUND));
+        if read_frame(&mut stream).is_none() {
+            return seen;
+        }
+        let frame = |message: &SessionMsg| {
+            let body = encode(message).expect("the message must encode");
+            lptr_ipc::encode_frame(&ServerMsg::Update { body }).expect("the frame must encode")
+        };
+        let attached = SessionMsg::Attached {
+            session: "0a1b2c3d".to_string(),
+            name: "s".to_string(),
+            pane: 3,
+            client: 1,
+        };
+        if stream.write_all(&frame(&attached)).is_err() {
+            return seen;
+        }
+        let fetch = |stream: &mut std::os::unix::net::UnixStream| -> Option<u32> {
+            let payload = read_frame(stream)?;
+            match lptr_ipc::decode_body::<lptr_ipc::ClientMsg>(&payload).ok()? {
+                lptr_ipc::ClientMsg::Input { body } => match decode(&body).ok()? {
+                    SessionMsg::Scrollback { id, .. } => Some(id),
+                    _ => Some(u32::MAX),
+                },
+                lptr_ipc::ClientMsg::Request { .. } => Some(u32::MAX),
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+        let mut first = None;
+        while let Some(id) = fetch(&mut stream) {
+            first.get_or_insert(id);
+            seen.before_answer += 1;
+        }
+        let Some(first) = first else {
+            return seen;
+        };
+        let answer = SessionMsg::ScrollbackLines {
+            id: first,
+            pane: 3,
+            data: b"x\n".to_vec(),
+            more: false,
+        };
+        if stream.write_all(&frame(&answer)).is_err() {
+            return seen;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        while fetch(&mut stream).is_some() {
+            seen.after_answer += 1;
+        }
+        seen
+    })
+}
+
+/// A flood of fetches waits at the bound of open fetches.
+///
+/// The control client gets 20 fetch requests on its standard input. The
+/// Target answers none of them. The client sends the bound of 8 fetches
+/// and reads no further request. The Target then answers the first
+/// fetch. The client prints that answer and sends one more fetch.
+///
+/// Falsification: let the loop read requests with no regard to the open
+/// fetches. The Target then sees every fetch of the flood, and the bound
+/// assertion goes RED.
+#[test]
+fn a_fetch_flood_waits_at_the_bound() {
+    use std::io::{Read, Write};
+    let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+    let service = withholding_service(tmp.path());
+    let mut command = Command::new(assert_cmd::cargo::cargo_bin("lptr"));
+    command
+        .args(["terminal", "attach", "--control", "p0000000000", "s"])
+        .env("LPTR_DATA_DIR", tmp.path())
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().expect("the lptr binary must start");
+    let tracked = common::fixture_log::Tracked::child(&command, &child);
+    tracked.log_start();
+    let mut stdin = child.stdin.take().expect("the input must be a pipe");
+    let mut stdout = child.stdout.take().expect("the output must be a pipe");
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let flood: String = (1..=20)
+        .map(|id| format!("{{\"type\":\"scrollback\",\"id\":{id},\"start\":0,\"count\":1}}\n"))
+        .collect();
+    stdin
+        .write_all(flood.as_bytes())
+        .expect("the flood must reach the client");
+    let seen = service.join().expect("the fake Service must end");
+    let _ = child.kill();
+    let status = child.wait();
+    tracked.log_stop(common::fixture_log::End::of_wait(status));
+    drop(stdin);
+    let printed = out.join().unwrap_or_default();
+    assert_eq!(
+        seen.before_answer,
+        lptr::attach::control::MAX_OPEN_FETCHES,
+        "the client stops at the bound: {seen:?}"
+    );
+    assert_eq!(
+        seen.after_answer, 1,
+        "one answer lets one fetch go: {seen:?}"
+    );
+    assert!(
+        printed.contains("\"scrollback_lines\""),
+        "the answer line: {printed}"
+    );
+}

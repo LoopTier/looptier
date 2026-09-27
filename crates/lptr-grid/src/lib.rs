@@ -174,6 +174,21 @@ pub const MAX_SCROLLBACK_LINES: usize = 10_000;
 /// lines do not count either. The line cap bounds them.
 pub const MEMORY_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 
+/// The largest snapshot of a pane of `cols` by `rows`, in bytes.
+///
+/// [`PaneGrid::snapshot`] never gives more bytes for a pane of that size.
+/// A client that joins a split snapshot holds at most this many bytes.
+/// Each cell of both screens counts 128 bytes: its SGR sequence, a NUL,
+/// and its glyph. Each row adds 32 bytes, and each tab stop 16. The title
+/// stack, the title, the working directory, and the open escape sequence
+/// add at most 4128 bytes each. The rest takes at most 4096 bytes.
+///
+/// A pane of 80 by 24 gives about 552 KB. The largest pane that the
+/// pane budget of the holder allows gives about 859 MB.
+pub fn max_snapshot_bytes(cols: u16, rows: u16) -> usize {
+    snapshot::max_bytes(cols, rows)
+}
+
 /// What a grid reports after a feed: the answers to the queries of a
 /// program, and the bells.
 ///

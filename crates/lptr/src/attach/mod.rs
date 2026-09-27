@@ -501,6 +501,12 @@ impl EventLog {
 /// while the Service takes nothing. The keys that wait have no limit. The
 /// loop thus always reads the local terminal and always sees the detach
 /// key.
+///
+/// Each event of the Target passes the order check of an attach first
+/// (see [`control::TargetOrder`]). An event out of that order ends the
+/// attach with the protocol error. The replica thus joins a split
+/// snapshot only up to the bound of its pane size. This client sends no
+/// fetch, so every scrollback answer is out of order.
 #[allow(clippy::too_many_arguments)]
 async fn attach_loop(
     server: &mut mpsc::Receiver<Result<ServerMsg, ClientError>>,
@@ -516,6 +522,7 @@ async fn attach_loop(
     let mut keys = read_keys();
     let mut keys_open = true;
     let mut outbox = Outbox::default();
+    let mut order = control::TargetOrder::new(pane);
     let mut size = size;
     let mut exit: (Option<i32>, Option<i32>) = (None, None);
     let mut detach_at: Option<Instant> = None;
@@ -547,6 +554,10 @@ async fn attach_loop(
                 if let Ok(message) = &message {
                     log.record(message);
                 }
+                let message = message.map_err(|error| error.to_string()).and_then(|message| {
+                    order.check(&message).map_err(|error| error.to_string())?;
+                    Ok(message)
+                });
                 match message {
                     Ok(SessionMsg::Pause { .. }) => {
                         // This client reads again, so it asks for a new
@@ -565,7 +576,7 @@ async fn attach_loop(
                         replica.take(&other);
                         ring(replica.take_bells());
                     }
-                    Err(error) => return Outcome::Failed(ClientError::Protocol(error.to_string())),
+                    Err(error) => return Outcome::Failed(ClientError::Protocol(error)),
                 }
             }
             chunk = keys.recv(), if keys_open => {

@@ -104,6 +104,14 @@ const WAITING_BOUND: usize = 64;
 /// The number of request lines that wait for the loop.
 const REQUEST_DEPTH: usize = 16;
 
+/// The most scrollback fetches that wait for their answer.
+///
+/// A fetch waits from its request line until the last part of its
+/// answer. While this many wait, the loop reads no request line. The
+/// messages that wait for the writer and the request IDs that wait for an
+/// answer thus stay bounded. The next answer lets the loop read again.
+pub const MAX_OPEN_FETCHES: usize = 8;
+
 /// The type word of an error line.
 const TYPE_ERROR: &str = "error";
 
@@ -132,6 +140,234 @@ struct SnapshotParts {
     modes: u32,
     /// The bytes of the parts so far.
     data: Vec<u8>,
+}
+
+/// Why a message of the Target breaks the order of an attach.
+///
+/// Each error is a protocol violation of the Target. The client ends
+/// with the protocol error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OrderError {
+    /// The message names another pane than the pane of the attach.
+    #[error("a {kind} message names pane {got}, the attach holds pane {pane}")]
+    WrongPane {
+        /// The type word of the message.
+        kind: &'static str,
+        /// The pane of the attach.
+        pane: u32,
+        /// The pane of the message.
+        got: u32,
+    },
+    /// The message names a pane size outside the limits of a pane.
+    #[error("a {kind} message names the pane size {cols}x{rows}, outside the limits")]
+    SizeOutsideLimits {
+        /// The type word of the message.
+        kind: &'static str,
+        /// The number of columns.
+        cols: u16,
+        /// The number of rows.
+        rows: u16,
+    },
+    /// The parts of a snapshot pass the bound of its pane size.
+    #[error("the snapshot holds more than {limit} bytes")]
+    SnapshotTooLong {
+        /// The most bytes of the snapshot.
+        limit: usize,
+    },
+    /// A `snapshot_more` came, and no snapshot was open.
+    #[error("a snapshot_more came without its snapshot")]
+    NoSnapshotStart,
+    /// Another message came between two parts of a split answer.
+    #[error("a {kind} message came inside a split answer")]
+    Interleaved {
+        /// The type word of the message.
+        kind: &'static str,
+    },
+    /// An answer names a request that the client did not send, or one
+    /// that already has its answer.
+    #[error("an answer names request {id}, which waits for no answer")]
+    UnknownRequest {
+        /// The request ID of the answer.
+        id: u32,
+    },
+    /// The message is no event of an attach.
+    #[error("a {kind} message is no event of an attach")]
+    Unexpected {
+        /// The type word of the message.
+        kind: &'static str,
+    },
+}
+
+/// A split snapshot of the Target that waits for its last part.
+#[derive(Debug)]
+struct OpenSnapshot {
+    /// The most bytes of the whole snapshot.
+    limit: usize,
+    /// The bytes of the parts so far.
+    len: usize,
+}
+
+/// The order of the messages of the Target during one attach.
+///
+/// Both attach clients give each message of the Target to this check
+/// before they act on it. The Target sends only the events of an attach,
+/// each of the pane of the attach. A size stays inside the limits of a
+/// pane. A split snapshot or a split scrollback answer ends before any
+/// other message comes. A snapshot holds at most
+/// [`lptr_grid::max_snapshot_bytes`] of its size. A scrollback answer, and
+/// an error with a request ID, answer a fetch that waits.
+///
+/// The memory of the check is bounded. It keeps the size of one open
+/// snapshot and the IDs of at most [`MAX_OPEN_FETCHES`] fetches. The
+/// scrollback join of the control client keeps its own bounds.
+#[derive(Debug)]
+pub struct TargetOrder {
+    /// The pane of the attach.
+    pane: u32,
+    /// The split snapshot that waits for its last part.
+    snapshot: Option<OpenSnapshot>,
+    /// The request ID of the split scrollback answer that waits for its
+    /// last part.
+    scrollback: Option<u32>,
+    /// The request IDs of the fetches that wait for an answer, oldest
+    /// first.
+    fetches: VecDeque<u32>,
+}
+
+impl TargetOrder {
+    /// Build the check of one attach to one pane.
+    pub fn new(pane: u32) -> Self {
+        Self {
+            pane,
+            snapshot: None,
+            scrollback: None,
+            fetches: VecDeque::new(),
+        }
+    }
+
+    /// Record one fetch that the client sends. Its answer may come.
+    pub fn sent_fetch(&mut self, id: u32) {
+        self.fetches.push_back(id);
+    }
+
+    /// The number of fetches that wait for their answer.
+    pub fn open_fetches(&self) -> usize {
+        self.fetches.len() + usize::from(self.scrollback.is_some())
+    }
+
+    /// Check one message of the Target, in the order of the stream.
+    pub fn check(&mut self, message: &SessionMsg) -> Result<(), OrderError> {
+        if let Some(open) = self.snapshot.as_mut() {
+            let SessionMsg::SnapshotMore { pane, data, more } = message else {
+                return Err(OrderError::Interleaved {
+                    kind: message.kind(),
+                });
+            };
+            same_pane(message, self.pane, *pane)?;
+            open.len = open.len.saturating_add(data.len());
+            if open.len > open.limit {
+                return Err(OrderError::SnapshotTooLong { limit: open.limit });
+            }
+            if !more {
+                self.snapshot = None;
+            }
+            return Ok(());
+        }
+        if let Some(open) = self.scrollback {
+            return match message {
+                SessionMsg::ScrollbackMore { id, more, .. } if *id == open => {
+                    if !more {
+                        self.scrollback = None;
+                    }
+                    Ok(())
+                }
+                SessionMsg::ScrollbackMore { id, .. } => {
+                    Err(OrderError::UnknownRequest { id: *id })
+                }
+                other => Err(OrderError::Interleaved { kind: other.kind() }),
+            };
+        }
+        match message {
+            SessionMsg::Snapshot {
+                pane,
+                cols,
+                rows,
+                data,
+                more,
+                ..
+            } => {
+                same_pane(message, self.pane, *pane)?;
+                in_limits(message, *cols, *rows)?;
+                let limit = lptr_grid::max_snapshot_bytes(*cols, *rows);
+                if data.len() > limit {
+                    return Err(OrderError::SnapshotTooLong { limit });
+                }
+                if *more {
+                    self.snapshot = Some(OpenSnapshot {
+                        limit,
+                        len: data.len(),
+                    });
+                }
+                Ok(())
+            }
+            SessionMsg::SnapshotMore { .. } => Err(OrderError::NoSnapshotStart),
+            SessionMsg::ScrollbackLines { id, pane, more, .. } => {
+                same_pane(message, self.pane, *pane)?;
+                self.answered(*id)?;
+                if *more {
+                    self.scrollback = Some(*id);
+                }
+                Ok(())
+            }
+            SessionMsg::ScrollbackMore { id, .. } => Err(OrderError::UnknownRequest { id: *id }),
+            SessionMsg::Resized { pane, cols, rows } => {
+                same_pane(message, self.pane, *pane)?;
+                in_limits(message, *cols, *rows)
+            }
+            SessionMsg::Output { pane, .. }
+            | SessionMsg::Pause { pane }
+            | SessionMsg::PaneExit { pane, .. } => same_pane(message, self.pane, *pane),
+            SessionMsg::Error { id: Some(id), .. } => self.answered(*id),
+            SessionMsg::Error { id: None, .. }
+            | SessionMsg::SessionExit { .. }
+            | SessionMsg::Detached { .. } => Ok(()),
+            other => Err(OrderError::Unexpected { kind: other.kind() }),
+        }
+    }
+
+    /// Take the fetch that an answer names out of the fetches that wait.
+    fn answered(&mut self, id: u32) -> Result<(), OrderError> {
+        let index = self
+            .fetches
+            .iter()
+            .position(|waiting| *waiting == id)
+            .ok_or(OrderError::UnknownRequest { id })?;
+        self.fetches.remove(index);
+        Ok(())
+    }
+}
+
+/// Check that a message names the pane of the attach.
+fn same_pane(message: &SessionMsg, pane: u32, got: u32) -> Result<(), OrderError> {
+    if got != pane {
+        return Err(OrderError::WrongPane {
+            kind: message.kind(),
+            pane,
+            got,
+        });
+    }
+    Ok(())
+}
+
+/// Check that a message names a pane size inside the limits.
+fn in_limits(message: &SessionMsg, cols: u16, rows: u16) -> Result<(), OrderError> {
+    lptr_cap_terminal::session_msg::check_pane_size(cols, rows).map_err(|_| {
+        OrderError::SizeOutsideLimits {
+            kind: message.kind(),
+            cols,
+            rows,
+        }
+    })
 }
 
 /// Renders the session events of one attach as JSON lines.
@@ -625,6 +861,7 @@ pub async fn run(cat: &Catalog, data_dir: &Path, point: String, session: String)
         server,
         to_writer,
         renderer,
+        order: TargetOrder::new(joined.pane),
         signals,
         requests,
         requests_open: true,
@@ -665,6 +902,8 @@ struct Control {
     to_writer: mpsc::Sender<SessionMsg>,
     /// The renderer of the lines.
     renderer: LineRenderer,
+    /// The order check of the messages of the Target.
+    order: TargetOrder,
     /// The signals that end the client.
     signals: EndSignals,
     /// The lines of the standard input.
@@ -695,7 +934,14 @@ impl Control {
     /// The loop reads the Service only while no rendered line waits. A
     /// reader of the output that takes nothing thus holds the Service. The
     /// credit of the stream then holds the Target. The loop still reads the
-    /// requests, so a `detach` and the end of the input always go out.
+    /// requests, so a `detach` and the end of the input go out.
+    ///
+    /// The loop reads no request while [`MAX_OPEN_FETCHES`] fetches wait
+    /// for their answer. A flood of fetches thus waits in the pipe of the
+    /// standard input. Some lines also wait in the bounded channel of its
+    /// reader. The next
+    /// answer lets the loop read again. A signal ends the client at any
+    /// time.
     async fn run(&mut self) -> Outcome {
         loop {
             let detach_at = self.detach_at;
@@ -722,7 +968,8 @@ impl Control {
                 line = self.requests.recv(),
                     if self.requests_open
                         && self.detach_at.is_none()
-                        && self.waiting.len() < WAITING_BOUND => Step::Request(line),
+                        && self.waiting.len() < WAITING_BOUND
+                        && self.order.open_fetches() < MAX_OPEN_FETCHES => Step::Request(line),
                 permit = self.to_writer.reserve(), if !self.outbox.is_empty() => {
                     match permit {
                         Ok(permit) => {
@@ -786,6 +1033,11 @@ impl Control {
             Ok(message) => message,
             Err(error) => return Some(Outcome::Failed(ClientError::Protocol(error.to_string()))),
         };
+        // A message out of the order of an attach ends the client before
+        // it holds any byte of that message.
+        if let Err(error) = self.order.check(&message) {
+            return Some(Outcome::Failed(ClientError::Protocol(error.to_string())));
+        }
         match self.renderer.event(&message, now_ms()) {
             Ok(Some(line)) => self.waiting.push_back(line),
             Ok(None) => {}
@@ -820,12 +1072,15 @@ impl Control {
                 pane,
                 start,
                 count,
-            })) => self.outbox.push(SessionMsg::Scrollback {
-                id,
-                pane: pane.unwrap_or(self.pane),
-                start,
-                count,
-            }),
+            })) => {
+                self.order.sent_fetch(id);
+                self.outbox.push(SessionMsg::Scrollback {
+                    id,
+                    pane: pane.unwrap_or(self.pane),
+                    start,
+                    count,
+                });
+            }
             Ok(Some(Request::Continue { id })) => {
                 match self.renderer.continue_request(id, now_ms()) {
                     Some(line) => self.waiting.push_back(line),
@@ -1358,6 +1613,215 @@ mod tests {
                 );
             }
             assert!(renderer.event(last, time_ms).is_err(), "{case}: an error");
+        }
+    }
+
+    /// The order check takes the events of an attach and refuses every
+    /// answer out of order.
+    ///
+    /// An ordered stream passes. It holds a split snapshot, output, a size
+    /// change, and a pause. A fetch answer in two parts, an error of a
+    /// fetch, and the end follow. Each hostile answer then gives its
+    /// error. A snapshot passes its bound at the first part over it. These
+    /// fail: a part without its start, and an event inside a split answer.
+    /// Another pane and a size outside the limits fail too. So do an
+    /// unknown request ID and a second answer of one fetch. A message that
+    /// is no event of an attach fails as well. The count of open fetches follows the requests and the
+    /// answers.
+    ///
+    /// Falsification: let `TargetOrder::check` take a `snapshot_more`
+    /// without the byte bound. The snapshot over its bound then passes,
+    /// and its assertion goes RED.
+    #[test]
+    fn target_order_refuses_answers_out_of_order() {
+        let snapshot = |cols, rows, data: Vec<u8>, more| SessionMsg::Snapshot {
+            pane: 3,
+            cols,
+            rows,
+            cursor: Cursor { col: 0, row: 0 },
+            modes: 0,
+            data,
+            more,
+        };
+        let part = |pane, len, more| SessionMsg::SnapshotMore {
+            pane,
+            data: vec![b'a'; len],
+            more,
+        };
+        let output = |pane| SessionMsg::Output {
+            pane,
+            data: b"x".to_vec(),
+        };
+        let lines = |id, more| SessionMsg::ScrollbackLines {
+            id,
+            pane: 3,
+            data: b"a\n".to_vec(),
+            more,
+        };
+
+        let mut order = TargetOrder::new(3);
+        order.sent_fetch(5);
+        order.sent_fetch(6);
+        assert_eq!(order.open_fetches(), 2);
+        let ordered = [
+            snapshot(80, 24, b"a".to_vec(), true),
+            part(3, 10, false),
+            output(3),
+            SessionMsg::Resized {
+                pane: 3,
+                cols: 100,
+                rows: 30,
+            },
+            SessionMsg::Pause { pane: 3 },
+            lines(5, true),
+            SessionMsg::ScrollbackMore {
+                id: 5,
+                data: b"b\n".to_vec(),
+                more: false,
+            },
+            SessionMsg::Error {
+                code: "size_too_large".to_string(),
+                id: Some(6),
+            },
+            SessionMsg::PaneExit {
+                pane: 3,
+                code: Some(0),
+                signal: None,
+            },
+            SessionMsg::Error {
+                code: "holder_lost".to_string(),
+                id: None,
+            },
+            SessionMsg::Detached {
+                reason: "detach".to_string(),
+            },
+        ];
+        for message in &ordered {
+            assert_eq!(order.check(message), Ok(()), "{message:?}");
+        }
+        assert_eq!(order.open_fetches(), 0, "every fetch has its answer");
+
+        let limit = lptr_grid::max_snapshot_bytes(10, 5);
+        let mut endless = TargetOrder::new(3);
+        assert_eq!(
+            endless.check(&snapshot(10, 5, vec![b'a'; 60_000], true)),
+            Ok(())
+        );
+        let mut len = 60_000;
+        loop {
+            let result = endless.check(&part(3, 60_000, true));
+            len += 60_000;
+            if len > limit {
+                assert_eq!(result, Err(OrderError::SnapshotTooLong { limit }));
+                break;
+            }
+            assert_eq!(result, Ok(()), "{len} bytes stay inside {limit}");
+        }
+
+        let fresh = || {
+            let mut order = TargetOrder::new(3);
+            order.sent_fetch(5);
+            order
+        };
+        let cases: Vec<(&str, Vec<SessionMsg>, OrderError)> = vec![
+            (
+                "a part without its start",
+                vec![part(3, 1, false)],
+                OrderError::NoSnapshotStart,
+            ),
+            (
+                "an event inside a snapshot",
+                vec![snapshot(80, 24, b"a".to_vec(), true), output(3)],
+                OrderError::Interleaved { kind: "output" },
+            ),
+            (
+                "an event inside a fetch answer",
+                vec![lines(5, true), SessionMsg::Pause { pane: 3 }],
+                OrderError::Interleaved { kind: "pause" },
+            ),
+            (
+                "a part of another pane",
+                vec![snapshot(80, 24, b"a".to_vec(), true), part(4, 1, false)],
+                OrderError::WrongPane {
+                    kind: "snapshot_more",
+                    pane: 3,
+                    got: 4,
+                },
+            ),
+            (
+                "output of another pane",
+                vec![output(4)],
+                OrderError::WrongPane {
+                    kind: "output",
+                    pane: 3,
+                    got: 4,
+                },
+            ),
+            (
+                "a width of zero",
+                vec![SessionMsg::Resized {
+                    pane: 3,
+                    cols: 0,
+                    rows: 24,
+                }],
+                OrderError::SizeOutsideLimits {
+                    kind: "resized",
+                    cols: 0,
+                    rows: 24,
+                },
+            ),
+            (
+                "a size over the pane budget",
+                vec![snapshot(10_000, 10_000, Vec::new(), false)],
+                OrderError::SizeOutsideLimits {
+                    kind: "snapshot",
+                    cols: 10_000,
+                    rows: 10_000,
+                },
+            ),
+            (
+                "an answer of an unsent fetch",
+                vec![lines(9, false)],
+                OrderError::UnknownRequest { id: 9 },
+            ),
+            (
+                "an error of an unsent fetch",
+                vec![SessionMsg::Error {
+                    code: "x".to_string(),
+                    id: Some(9),
+                }],
+                OrderError::UnknownRequest { id: 9 },
+            ),
+            (
+                "a part of another fetch",
+                vec![
+                    lines(5, true),
+                    SessionMsg::ScrollbackMore {
+                        id: 6,
+                        data: Vec::new(),
+                        more: false,
+                    },
+                ],
+                OrderError::UnknownRequest { id: 6 },
+            ),
+            (
+                "a second answer of one fetch",
+                vec![lines(5, false), lines(5, false)],
+                OrderError::UnknownRequest { id: 5 },
+            ),
+            (
+                "a message of another flow",
+                vec![SessionMsg::ExecStop {}],
+                OrderError::Unexpected { kind: "exec_stop" },
+            ),
+        ];
+        for (case, messages, error) in cases {
+            let mut order = fresh();
+            let (last, before) = messages.split_last().expect("a case has messages");
+            for message in before {
+                assert_eq!(order.check(message), Ok(()), "{case}: {message:?}");
+            }
+            assert_eq!(order.check(last), Err(error), "{case}");
         }
     }
 

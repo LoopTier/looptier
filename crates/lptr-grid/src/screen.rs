@@ -56,7 +56,7 @@ pub(crate) const MOUSE_LEVELS: u32 = MODE_MOUSE_STANDARD | MODE_MOUSE_BUTTON | M
 pub(crate) const INITIAL_MODES: u32 = MODE_CURSOR | MODE_WRAP;
 
 /// The most titles on the title stack.
-const TITLE_STACK: usize = 10;
+pub(crate) const TITLE_STACK: usize = 10;
 
 /// A character set for G0 or G1.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

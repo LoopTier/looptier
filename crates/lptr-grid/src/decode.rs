@@ -29,7 +29,7 @@ pub(crate) const OSC_MAX: usize = 4096;
 
 /// The most parameters of an OSC string that the parser records: the
 /// `MAX_OSC_PARAMS` of `vte` 0.15.0. A `;` past them has no effect.
-const OSC_PARAMS: usize = 16;
+pub(crate) const OSC_PARAMS: usize = 16;
 
 /// The most header bytes of an escape sequence. A longer sequence has no
 /// effect, as tmux drops a sequence with more than 63 parameter bytes.
