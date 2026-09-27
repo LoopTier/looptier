@@ -738,7 +738,28 @@ impl TerminalService {
                         _ => {}
                     }
                     entry.set_in_flight(flow.in_flight());
-                    if sender.send(body).await.is_err() {
+                    // A Controller that reads nothing holds this send. A
+                    // close of the flow still reaches the holder here, so
+                    // the end of a streamed child waits for no stream.
+                    let send = sender.send(body);
+                    tokio::pin!(send);
+                    let sent = loop {
+                        tokio::select! {
+                            sent = &mut send => break sent.is_ok(),
+                            () = &mut closing, if drain_until.is_none() => {
+                                if streamed_exec
+                                    && let Ok(stop) = session_msg::encode(&SessionMsg::ExecStop {})
+                                {
+                                    let _ = to_holder.try_send(stop);
+                                }
+                                drain_until = Some(far);
+                            }
+                            () = tokio::time::sleep_until(drain_until.unwrap_or(far)), if drain_until.is_some() => {
+                                break false;
+                            }
+                        }
+                    };
+                    if !sent {
                         break;
                     }
                     // A closed flow ends when nothing of it is in flight.
