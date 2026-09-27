@@ -21,6 +21,14 @@
 //! of the table reaches every watcher under the lock of the table. The
 //! events of a watcher thus keep the order of the changes, and a new
 //! watcher gets the list and then every later change.
+//!
+//! Each exec child that ends leaves an end record: its summary with its
+//! end. The record stays until the Service confirms the end line of the
+//! child. The list of a new watcher holds every running child and every
+//! end record, so no end is lost while no feed runs. A child whose
+//! session ended runs on until the group rule ends it, and it stays in the
+//! list in that time. At [`END_RECORD_LIMIT`] records the holder refuses a
+//! new exec child. It never drops a record.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -30,8 +38,8 @@ use tokio::sync::mpsc;
 use crate::holder::job::{EndCell, ResultCell, StopSignal};
 use crate::holder::pane::{ClientQueue, PaneCmd, PaneHandle};
 use crate::session_msg::{
-    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, HolderState, ID_SELECTOR_PREFIX,
-    SessionMsg, SessionMsgError, SessionSummary, split_handle, split_sessions,
+    self, ChildEnd, ChildSummary, ClientInfo, ERR_NAME_IN_USE, ID_SELECTOR_PREFIX, SessionMsg,
+    SessionMsgError, SessionSummary, split_handle, split_watch_list,
 };
 
 /// The number of events that may wait for one watcher.
@@ -41,6 +49,14 @@ use crate::session_msg::{
 /// the holder closes it after the events that wait. The Service then connects
 /// again and reads the whole list.
 pub(crate) const WATCH_BACKLOG: usize = 1024;
+
+/// The most end records that the holder keeps without a confirmation.
+///
+/// A Service with a live feed confirms each record at once. A feed that
+/// stays down lets the records grow. At this count the holder refuses a
+/// new exec child with `resource_exhausted`, and it drops no record. A
+/// child that runs at that time still leaves its record at its end.
+pub const END_RECORD_LIMIT: usize = 1024;
 
 /// The number of random draws for one free session ID.
 const ID_ATTEMPTS: usize = 16;
@@ -118,6 +134,12 @@ pub(crate) struct SessionTable {
     /// The ephemeral sessions, keyed by session ID. Each one holds its
     /// one child.
     ephemeral: BTreeMap<String, ChildEntry>,
+    /// The running exec children whose session ended, keyed by child ID.
+    /// The group rule ends each one, and it then leaves its end record.
+    orphans: BTreeMap<String, ChildEntry>,
+    /// The end records that the Service has not confirmed, in the order
+    /// of the ends. Each one is the summary of a child with its end.
+    ended: Vec<ChildSummary>,
     /// The last handle number of each session name. The map keeps a name
     /// after its session ended, so no number comes twice for a name.
     handles: HashMap<String, u64>,
@@ -165,10 +187,11 @@ impl SessionTable {
 
     /// Pick a free ID for a session or an exec child.
     ///
-    /// The ID holds four random bytes as lowercase hex. No session and no
-    /// child of the table holds it, ephemeral ones included, so it names
-    /// one registry entry. The answer is nothing when no free ID came from
-    /// the random source.
+    /// The ID holds four random bytes as lowercase hex. No session, no
+    /// child, and no end record of the table holds it, ephemeral ones
+    /// included. It thus names one registry entry. A confirmation thus
+    /// never reaches a later child. The answer is nothing when no free ID
+    /// came from the random source.
     pub fn free_id(&self) -> Option<String> {
         for _ in 0..ID_ATTEMPTS {
             let mut bytes = [0u8; SESSION_ID_LEN / 2];
@@ -180,7 +203,9 @@ impl SessionTable {
                     .values()
                     .any(|entry| entry.children.contains_key(&id))
                 || self.ephemeral.contains_key(&id)
-                || self.ephemeral.values().any(|child| child.summary.id == id);
+                || self.ephemeral.values().any(|child| child.summary.id == id)
+                || self.orphans.contains_key(&id)
+                || self.ended.iter().any(|record| record.id == id);
             if !taken {
                 return Some(id);
             }
@@ -217,21 +242,19 @@ impl SessionTable {
     /// Remove one session by ID, and tell every watcher.
     ///
     /// The children of the session end with it. Each one gets the ask for
-    /// its end, and each result goes. A child that still runs leaves the
-    /// watch feed before its session.
+    /// its end, and each result goes. A child that still runs stays in the
+    /// table and in the watch feed until its end. Its end then leaves an
+    /// end record with the real end. The answer holds the session without
+    /// its children.
     pub fn remove(&mut self, id: &str) -> Option<SessionEntry> {
-        let entry = self.sessions.remove(id)?;
-        for child in entry.children.values() {
+        let mut entry = self.sessions.remove(id)?;
+        for (child_id, child) in std::mem::take(&mut entry.children) {
             child.stop.ask();
             if let Some(result) = &child.result {
                 result.drop_result();
             }
-            // The child leaves before its end, so the event carries none.
             if child.summary.end.is_none() {
-                self.announce(&SessionMsg::ChildRemoved {
-                    id: child.summary.id.clone(),
-                    end: None,
-                });
+                self.orphans.insert(child_id, child);
             }
         }
         self.announce(&SessionMsg::SessionRemoved {
@@ -285,45 +308,79 @@ impl SessionTable {
 
     /// Record the end of one exec child, and tell every watcher.
     ///
-    /// The event carries the end, so the Service can log it. A synchronous child leaves its session. An asynchronous child stays
-    /// with its end until its result is read. A child that a read took,
-    /// or whose session ended, still leaves the watch feed. The feed
-    /// thus never keeps a child that ended. The ephemeral session of a
-    /// child ends with it.
+    /// The child leaves an end record with its end, and the event carries
+    /// the end. The Service writes the end line from either. A synchronous
+    /// child leaves its session. An asynchronous child stays with its end
+    /// until its result is read. The ephemeral session of a child ends
+    /// with it. A child whose session ended leaves the table. The feed
+    /// thus never keeps a child that ended.
     pub fn child_ended(&mut self, session: &str, child: &str, end: ChildEnd) {
-        if self
+        let summary = if self
             .ephemeral
             .get(session)
             .is_some_and(|entry| entry.summary.id == child)
         {
-            self.ephemeral.remove(session);
-            self.announce(&SessionMsg::ChildRemoved {
-                id: child.to_string(),
-                end: Some(end),
-            });
-            return;
-        }
-        let Some(entry) = self.sessions.get_mut(session) else {
+            self.ephemeral.remove(session).map(|entry| entry.summary)
+        } else if let Some(entry) = self.sessions.get_mut(session) {
+            match entry.children.get_mut(child) {
+                Some(kept) if kept.result.is_some() => {
+                    kept.summary.end = Some(end);
+                    Some(kept.summary.clone())
+                }
+                Some(_) => entry.children.remove(child).map(|entry| entry.summary),
+                None => None,
+            }
+        } else {
+            self.orphans.remove(child).map(|entry| entry.summary)
+        };
+        // No part of the table holds the child. It thus has no start line
+        // in the log, and it needs no end line.
+        let Some(mut summary) = summary else {
             return;
         };
-        match entry.children.get_mut(child) {
-            Some(kept) if kept.result.is_some() => kept.summary.end = Some(end),
-            Some(_) => {
-                entry.children.remove(child);
-            }
-            None => {}
-        }
+        summary.end = Some(end);
+        self.ended.push(summary);
         self.announce(&SessionMsg::ChildRemoved {
             id: child.to_string(),
             end: Some(end),
         });
     }
 
+    /// Drop the end record of one child after the Service confirmed it.
+    ///
+    /// The answer is false for an ID that names no end record. Such a
+    /// confirmation changes nothing.
+    pub fn confirm_end(&mut self, id: &str) -> bool {
+        let before = self.ended.len();
+        self.ended.retain(|record| record.id != id);
+        self.ended.len() != before
+    }
+
+    /// Report whether the end records reach [`END_RECORD_LIMIT`].
+    ///
+    /// A new exec child then gets `resource_exhausted`.
+    pub fn end_records_full(&self) -> bool {
+        self.ended.len() >= END_RECORD_LIMIT
+    }
+
+    /// The number of end records, for a test.
+    #[cfg(test)]
+    pub fn end_record_count(&self) -> usize {
+        self.ended.len()
+    }
+
+    /// Add one end record without a child, for a test of the bound.
+    #[cfg(test)]
+    pub fn add_end_record(&mut self, record: ChildSummary) {
+        self.ended.push(record);
+    }
+
     /// Find a running exec child by its ID, for a stop of the Service.
     ///
-    /// The child runs in a terminal session or in an ephemeral one. A
-    /// child whose end is known, and an ID of a session, give nothing.
-    /// The answer is the ask for the end of the child and its end cell.
+    /// The child runs in a terminal session or in an ephemeral one, or
+    /// its session ended before it. A child whose end is known, and an ID
+    /// of a session, give nothing. The answer is the ask for the end of
+    /// the child and its end cell.
     pub fn running_child(&self, id: &str) -> Option<(StopSignal, EndCell)> {
         self.sessions
             .values()
@@ -333,6 +390,7 @@ impl SessionTable {
                     .values()
                     .filter(|child| child.summary.id == id),
             )
+            .chain(self.orphans.get(id))
             .find(|child| child.summary.end.is_none())
             .map(|child| (child.stop.clone(), child.ended.clone()))
     }
@@ -384,20 +442,28 @@ impl SessionTable {
 
     /// Add one watcher of the registry mirror.
     ///
-    /// The queue gets the list of every session first, in the order of
-    /// creation, split as a list answer. The list holds no ephemeral
-    /// session, so one `child_added` event per running ephemeral child
-    /// follows it. Every later change of the table follows them. The list
-    /// and the registration happen under one lock, so no change falls
-    /// between them. The answer is the watcher ID.
+    /// The queue gets the list first, split as a list answer. The list
+    /// holds every session in the order of creation. It also holds every
+    /// running exec child. The child runs in a session or in an ephemeral
+    /// session, or its session ended before it. Every end record follows
+    /// them, in
+    /// the order of the ends. The list holds no ephemeral session. Every
+    /// later change of the table follows the list. The list and the
+    /// registration happen under one lock, so no change falls between
+    /// them. The answer is the watcher ID.
     pub fn watch(&mut self, queue: Arc<ClientQueue>) -> Result<u64, SessionMsgError> {
-        for part in split_sessions(HolderState::Running, self.summaries())? {
+        let mut entries: Vec<&SessionEntry> = self.sessions.values().collect();
+        entries.sort_by_key(|entry| entry.pane_id);
+        let running = entries
+            .iter()
+            .flat_map(|entry| entry.children.values())
+            .chain(self.ephemeral.values())
+            .chain(self.orphans.values())
+            .filter(|child| child.summary.end.is_none())
+            .map(|child| child.summary.clone());
+        let children: Vec<ChildSummary> = running.chain(self.ended.iter().cloned()).collect();
+        for part in split_watch_list(self.summaries(), children)? {
             queue.push_msg(&part);
-        }
-        for child in self.ephemeral.values() {
-            queue.push_msg(&SessionMsg::ChildAdded {
-                child: child.summary.clone(),
-            });
         }
         self.last_watcher = self.last_watcher.wrapping_add(1);
         self.watchers.push(Watcher {

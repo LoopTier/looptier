@@ -23,7 +23,8 @@
 //!   with it;
 //! - `exec_result` reads the result of an asynchronous child once;
 //! - `watch` gives the list and then every start and end of a session
-//!   and of an exec child, for the registry mirror of the Service;
+//!   and of an exec child, for the registry mirror of the Service; on
+//!   that connection `child_end_seen` confirms one end record;
 //! - `child_stop` ends one running exec child by its ID, for `process
 //!   stop` of the Service.
 //!
@@ -130,6 +131,19 @@ pub const PADDING_SESSIONS_VAR: &str = "LPTR_TEST_HOLDER_PADDING_SESSIONS";
 #[cfg(feature = "test-util")]
 pub const CHILD_STOP_LATE_VAR: &str = "LPTR_TEST_HOLDER_CHILD_STOP_LATE";
 
+/// The bound of the wait of a new watch for the earlier watch feeds.
+///
+/// A feed that ended can still hold confirmations that the holder did not
+/// read. The list of a new feed waits for them, so it holds no record that
+/// the Service confirmed. The Service keeps one feed and closes it before
+/// the next, so the wait is short. The bound stays inside the list bound
+/// of the Service.
+const WATCH_TURN_BOUND: Duration = Duration::from_secs(5);
+
+/// The bound of the read of the last confirmations after the holder ended
+/// a feed.
+const DRAIN_BOUND: Duration = Duration::from_secs(5);
+
 /// The bound of a `child_stop` for the end of its child.
 ///
 /// The group rule ends a child within [`END_BOUND`]. The grace covers the
@@ -154,6 +168,9 @@ pub struct Holder {
     data_dir: Option<PathBuf>,
     /// The last client ID that the holder gave.
     last_client: AtomicU32,
+    /// The number of open watch connections. A new watch waits until the
+    /// earlier ones ended (see [`WATCH_TURN_BOUND`]).
+    watch_open: tokio::sync::watch::Sender<usize>,
 }
 
 /// What a new terminal session needs.
@@ -244,6 +261,7 @@ impl Holder {
             user,
             data_dir,
             last_client: AtomicU32::new(0),
+            watch_open: tokio::sync::watch::channel(0).0,
         })
     }
 
@@ -451,8 +469,8 @@ impl Holder {
 
     /// Start one exec child in the session that a selector names.
     ///
-    /// The checks run in this order: the session, the directory, the
-    /// start. The directory is the one that the Controller named, else the
+    /// The checks run in this order: the bound of the end records, the
+    /// session, the directory, the start. The directory is the one that the Controller named, else the
     /// current directory of the pane shell at this call. The child starts
     /// outside the lock of the table. A session that ended in between ends
     /// the child at once and gives `session_not_found`. The child then
@@ -475,6 +493,10 @@ impl Holder {
         };
         let (session, shell_pid, shell) = {
             let mut table = self.table();
+            // At the bound no child starts, and no end record goes.
+            if table.end_records_full() {
+                return Err(ERR_RESOURCE_EXHAUSTED);
+            }
             let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
             (
                 entry.summary.id.clone(),
@@ -550,10 +572,13 @@ impl Holder {
     /// it. It leaves the table with the end of its child. An asynchronous
     /// child needs a named session for its result, so it gets
     /// `session_not_found`. The codec refuses that request before it
-    /// reaches this call.
+    /// reaches this call. At the bound of the end records no child starts.
     fn start_ephemeral(&self, request: ChildRequest) -> Result<StartedChild, &'static str> {
         if request.run_async {
             return Err(ERR_SESSION_NOT_FOUND);
+        }
+        if self.table().end_records_full() {
+            return Err(ERR_RESOURCE_EXHAUSTED);
         }
         let cwd = match &request.cwd {
             Some(cwd) => check_cwd(cwd),
@@ -1057,25 +1082,66 @@ pub(crate) async fn serve_connection(holder: Arc<Holder>, stream: UnixStream, ex
 
 /// Serve the watch feed of the registry mirror on one connection.
 ///
-/// The feed starts with the list of every session, split as a list
-/// answer. A `session_added` or `session_removed` event then follows
-/// each change of the table, in order. The peer sends nothing after its
-/// `watch`: a message, or the end of the connection, ends the feed. A
-/// peer that falls behind by [`table::WATCH_BACKLOG`] events loses the
-/// feed after the events that wait.
-async fn serve_watch(holder: &Holder, stream: UnixStream) {
+/// The feed starts with the list, split as a list answer. The list holds
+/// every session, every running exec child, and every end record. An event then
+/// follows each change of the table, in order. The peer sends only
+/// `child_end_seen` after its `watch`. Each one confirms one end record.
+/// Any other message, and the end of the connection, end the feed. A peer
+/// that falls behind by [`table::WATCH_BACKLOG`] events loses the feed
+/// after the events that wait.
+///
+/// The peer confirms each end that it read, also after the holder ended
+/// the feed. The read of those confirmations thus goes on until the peer
+/// closes, within [`DRAIN_BOUND`]. A new watch waits until the earlier
+/// connections ended, within [`WATCH_TURN_BOUND`]. Its list then holds no
+/// record that the peer confirmed on an earlier feed.
+async fn serve_watch(holder: &Arc<Holder>, stream: UnixStream) {
+    let mut open = holder.watch_open.subscribe();
+    let _ = tokio::time::timeout(WATCH_TURN_BOUND, open.wait_for(|count| *count == 0)).await;
+    let _open = WatchOpen::start(&holder.watch_open);
     let queue = ClientQueue::new();
     let Ok(watcher) = holder.table().watch(Arc::clone(&queue)) else {
         return;
     };
     let (mut reader, writer) = stream.into_split();
     let mut writer_task = tokio::spawn(write_queue(Arc::clone(&queue), writer));
+    let confirming = Arc::clone(holder);
+    let mut reader_task = tokio::spawn(async move {
+        while let Ok(SessionMsg::ChildEndSeen { id }) = socket::read_msg(&mut reader).await {
+            confirming.table().confirm_end(&id);
+        }
+    });
     tokio::select! {
-        _ = &mut writer_task => {}
-        _ = socket::read_msg(&mut reader) => writer_task.abort(),
+        _ = &mut writer_task => {
+            // The holder ended the feed. The peer still confirms the ends
+            // that it read before the end of the feed.
+            holder.table().unwatch(watcher);
+            let _ = tokio::time::timeout(DRAIN_BOUND, &mut reader_task).await;
+        }
+        _ = &mut reader_task => writer_task.abort(),
     }
+    reader_task.abort();
     holder.table().unwatch(watcher);
     queue.close();
+}
+
+/// One open watch connection in the count of the holder.
+///
+/// The count goes up at the start and down at the drop, on every path.
+struct WatchOpen<'a>(&'a tokio::sync::watch::Sender<usize>);
+
+impl<'a> WatchOpen<'a> {
+    /// Count one open watch connection.
+    fn start(count: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        count.send_modify(|open| *open = open.saturating_add(1));
+        Self(count)
+    }
+}
+
+impl Drop for WatchOpen<'_> {
+    fn drop(&mut self) {
+        self.0.send_modify(|open| *open = open.saturating_sub(1));
+    }
 }
 
 /// Serve one attached client until it leaves or the session ends.
@@ -2882,8 +2948,9 @@ mod tests {
     /// that holds it. The start of `late` gives `session_added` with the
     /// whole summary. The stop of `early` gives `session_removed`, and the
     /// shell end of `late` gives the next one. An attach gives no event.
-    /// A second watcher that starts later gets a list of the sessions at
-    /// its start. The close of a feed takes its watcher out of the table.
+    /// A second watcher that starts later waits for the first up to the
+    /// turn bound. It then gets a list of the sessions at its start.
+    /// The close of a feed takes its watcher out of the table.
     ///
     /// Falsification: let `SessionTable::remove` skip the announce. The
     /// feed then gets no `session_removed`, and its wait goes RED.
@@ -2927,10 +2994,17 @@ mod tests {
         );
 
         let mut second = TestClient::connect(&holder).await;
+        let asked = tokio::time::Instant::now();
         socket::write_msg(&mut second, &SessionMsg::Watch {})
             .await
             .expect("the watch must go out");
-        match feed_next(&mut second, pause).await {
+        let listed = feed_next(&mut second, pause).await;
+        assert!(
+            asked.elapsed() >= WATCH_TURN_BOUND,
+            "the second watcher waits for the first: {:?}",
+            asked.elapsed()
+        );
+        match listed {
             Some(SessionMsg::Sessions { list, .. }) => {
                 let ids: Vec<&str> = list.iter().map(|summary| summary.id.as_str()).collect();
                 assert_eq!(ids, vec![early.as_str(), late.as_str()]);
@@ -3039,7 +3113,8 @@ mod tests {
     /// `exec_stop` ends a running child with SIGTERM, and an `exec_stop`
     /// after `exec_exit` changes nothing. The next handle is `work:2`. The
     /// stop of the session ends its running child, and its handle then
-    /// gives `result_not_found`.
+    /// gives `result_not_found`. The feed names the real end of that
+    /// child: SIGTERM of the group rule.
     ///
     /// Falsification: let `SessionTable::take_child` leave the child in
     /// its session. Both readers then get the result, and the reader
@@ -3222,10 +3297,15 @@ mod tests {
             vec![not_found]
         );
         // The feed names the end of each asynchronous child. The child of
-        // the stopped session left before its end, so it carries none.
+        // the stopped session carries its real end: the group rule ends it
+        // with SIGTERM.
         let mut removed = Vec::new();
-        while feed.len() > 0 {
-            let body = feed.next().await.expect("the feed stays open");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while !removed.iter().any(|(id, _)| *id == second_async) {
+            let body = tokio::time::timeout_at(deadline, feed.next())
+                .await
+                .expect("the end of the stopped child must come")
+                .expect("the feed stays open");
             if let Ok(SessionMsg::ChildRemoved { id, end }) = crate::session_msg::decode(&body) {
                 removed.push((id, end));
             }
@@ -3240,7 +3320,11 @@ mod tests {
             Some(crate::session_msg::ChildEnd::Code(4)),
             "the read child carries its code"
         );
-        assert_eq!(end_of(&second_async), None, "the stopped child has no end");
+        assert_eq!(
+            end_of(&second_async),
+            Some(crate::session_msg::ChildEnd::Signal(libc::SIGTERM)),
+            "the stopped child carries its real end"
+        );
     }
 
     /// Start one exec child without a session through the socket.
@@ -3627,5 +3711,442 @@ mod tests {
             "the feed names no ephemeral session: {events:?}"
         );
         holder.close_all().await;
+    }
+
+    /// Open a watch feed over the socket and read its list.
+    ///
+    /// The answer is the connection, the sessions, and the children of
+    /// the list. A message out of place fails the test.
+    async fn watch_list(
+        holder: &Arc<Holder>,
+    ) -> (UnixStream, Vec<SessionSummary>, Vec<ChildSummary>) {
+        let mut stream = TestClient::connect(holder).await;
+        socket::write_msg(&mut stream, &SessionMsg::Watch {})
+            .await
+            .expect("the watch must go out");
+        let mut sessions = Vec::new();
+        let mut children = Vec::new();
+        loop {
+            let part = tokio::time::timeout(Duration::from_secs(20), socket::read_msg(&mut stream))
+                .await
+                .expect("the list must come")
+                .expect("the feed must stay open");
+            let more = match part {
+                SessionMsg::Sessions {
+                    list,
+                    children: part,
+                    more,
+                    ..
+                }
+                | SessionMsg::SessionsMore {
+                    list,
+                    children: part,
+                    more,
+                } => {
+                    sessions.extend(list);
+                    children.extend(part);
+                    more
+                }
+                other => panic!("the list must come first: {other:?}"),
+            };
+            if !more {
+                return (stream, sessions, children);
+            }
+        }
+    }
+
+    /// Read a watch feed until `child_removed` of one child, and give its
+    /// end.
+    async fn removal_of(feed: &mut UnixStream, child: &str) -> Option<ChildEnd> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let message = tokio::time::timeout_at(deadline, socket::read_msg(feed))
+                .await
+                .unwrap_or_else(|_| panic!("the end of {child} must come"))
+                .expect("the feed must stay open");
+            if let SessionMsg::ChildRemoved { id, end } = message
+                && id == child
+            {
+                return end;
+            }
+        }
+    }
+
+    /// The ID of the child of an `exec_started` or an `exec_queued`.
+    fn started_id(answers: &[SessionMsg]) -> String {
+        match answers.first() {
+            Some(SessionMsg::ExecStarted { id, .. } | SessionMsg::ExecQueued { id, .. }) => {
+                id.clone()
+            }
+            other => panic!("the child must start: {other:?}"),
+        }
+    }
+
+    /// A shell word that waits until a file exists.
+    fn wait_for_file(path: &Path) -> String {
+        format!("while [ ! -e {} ]; do sleep 0.02; done", path.display())
+    }
+
+    /// Each exec child that ends leaves an end record until a confirmation
+    /// names it.
+    ///
+    /// No feed runs. A synchronous child of `work` ends with 3, and an
+    /// asynchronous one ends with 4. Session `gone` runs an asynchronous
+    /// child that traps SIGTERM and then ends with 7. An ephemeral child
+    /// runs. The stop of `gone` sends SIGTERM to its child. A feed that
+    /// starts now lists the trapped child and the ephemeral child as
+    /// running. It lists the two ended children with their codes. The
+    /// trapped child then ends, and the feed names its code 7. The feed
+    /// confirms the first record and an unknown ID, and it closes. A second
+    /// feed lists the records of 4 and 7 alone. The result of 4 stays
+    /// readable.
+    ///
+    /// Falsification: let `confirm_end` keep every record. The second list
+    /// then holds the record of 3, and its assertion goes RED. Let
+    /// `SessionTable::remove` drop the running children of a session. The
+    /// first list then lacks the trapped child, and its assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn end_records_stay_until_a_confirmation() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "work");
+        start(&holder, "gone");
+        let sync_id = started_id(&exec(&holder, "work", false, "exit 3").await);
+        let queued = exec(&holder, "work", true, "exit 4").await;
+        let async_id = started_id(&queued);
+        let Some(SessionMsg::ExecQueued { handle, .. }) = queued.first() else {
+            panic!("exec_queued must come: {queued:?}");
+        };
+        let handle = handle.clone();
+        assert!(
+            wait_until(Duration::from_secs(10), || holder
+                .table()
+                .end_record_count()
+                == 2)
+            .await,
+            "the two ends leave records"
+        );
+        let armed = dir.path().join("armed");
+        let trapped_id = started_id(
+            &exec(
+                &holder,
+                "gone",
+                true,
+                &format!(
+                    "trap 'sleep 2; exit 7' TERM; : > {}; while :; do sleep 0.1; done",
+                    armed.display()
+                ),
+            )
+            .await,
+        );
+        assert!(
+            wait_until(Duration::from_secs(10), || armed.exists()).await,
+            "the trap is set"
+        );
+        let ephemeral = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            async move { exec_ephemeral(&holder, "exec sleep 30").await }
+        });
+        assert!(
+            wait_until(Duration::from_secs(10), || holder.table().ephemeral_len()
+                == 1)
+            .await,
+            "the ephemeral child starts"
+        );
+        let ephemeral_id = holder.table().ephemeral_children()[0].id.clone();
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the stop must pass");
+
+        let (mut feed, _, children) = watch_list(&holder).await;
+        let end_of = |children: &[ChildSummary], id: &str| {
+            children
+                .iter()
+                .find(|child| child.id == id)
+                .map(|child| child.end)
+        };
+        assert_eq!(
+            end_of(&children, &trapped_id),
+            Some(None),
+            "the child of the stopped session runs: {children:?}"
+        );
+        assert!(
+            children
+                .iter()
+                .any(|child| child.id == ephemeral_id && child.ephemeral && child.end.is_none()),
+            "the ephemeral child runs: {children:?}"
+        );
+        assert_eq!(end_of(&children, &sync_id), Some(Some(ChildEnd::Code(3))));
+        assert_eq!(end_of(&children, &async_id), Some(Some(ChildEnd::Code(4))));
+        assert_eq!(children.len(), 4, "{children:?}");
+        assert_eq!(
+            removal_of(&mut feed, &trapped_id).await,
+            Some(ChildEnd::Code(7)),
+            "the trapped child gives its real end"
+        );
+
+        for id in [sync_id.as_str(), "ffffffff"] {
+            socket::write_msg(&mut feed, &SessionMsg::ChildEndSeen { id: id.to_string() })
+                .await
+                .expect("the confirmation must go out");
+        }
+        assert!(
+            wait_until(Duration::from_secs(10), || holder
+                .table()
+                .end_record_count()
+                == 2)
+            .await,
+            "one record goes, and the unknown ID changes nothing"
+        );
+        drop(feed);
+        let (_second, _, children) = watch_list(&holder).await;
+        let mut records: Vec<(String, Option<ChildEnd>)> = children
+            .iter()
+            .filter(|child| child.end.is_some())
+            .map(|child| (child.id.clone(), child.end))
+            .collect();
+        records.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut expected = vec![
+            (async_id.clone(), Some(ChildEnd::Code(4))),
+            (trapped_id.clone(), Some(ChildEnd::Code(7))),
+        ];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(records, expected, "the second list holds the rest");
+
+        let result = ask(
+            &holder,
+            &SessionMsg::ExecResult {
+                handle,
+                controller: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            result.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(4),
+                signal: None
+            }),
+            "the result stays readable"
+        );
+        assert_eq!(child_stop(&holder, &ephemeral_id).await.len(), 1);
+        let _ = ephemeral.await;
+        holder.close_all().await;
+    }
+
+    /// At the bound of the end records a new exec child gets
+    /// `resource_exhausted`, and no record goes.
+    ///
+    /// No feed runs. A child of `work` waits for a gate. The table holds
+    /// one record short of the bound, and a child that ends with 2 fills
+    /// it. A synchronous, an asynchronous, and an ephemeral start then each
+    /// get `resource_exhausted`, and no child starts. The gate opens: the
+    /// waiting child ends with 5, and its record passes the bound. A feed
+    /// lists every record. Two confirmations free one place, and the next
+    /// child starts.
+    ///
+    /// Falsification: drop the bound check of `start_child`. The
+    /// synchronous start then passes, and its assertion goes RED. Let
+    /// `child_ended` drop the oldest record at the bound. The list then
+    /// holds one record less, and its count goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_end_record_bound_refuses_a_new_child() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        start(&holder, "work");
+        let gate = dir.path().join("gate");
+        let command = format!("{}; exit 5", wait_for_file(&gate));
+        let waiting_id = started_id(&exec(&holder, "work", true, &command).await);
+        let synthetic = |index: usize| ChildSummary {
+            // The letter keeps each ID apart from the hex IDs of the table.
+            id: format!("r{index:07}"),
+            session: "00000000".to_string(),
+            handle: None,
+            controller: controller("desk"),
+            command: "true".to_string(),
+            cwd: "/".to_string(),
+            pid: 1,
+            created: 0,
+            end: Some(ChildEnd::Code(0)),
+            ephemeral: false,
+        };
+        for index in 0..table::END_RECORD_LIMIT - 1 {
+            holder.table().add_end_record(synthetic(index));
+        }
+        let filling = exec(&holder, "work", false, "exit 2").await;
+        let filled_id = started_id(&filling);
+        assert_eq!(
+            filling.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(2),
+                signal: None
+            })
+        );
+        assert_eq!(holder.table().end_record_count(), table::END_RECORD_LIMIT);
+
+        let exhausted = vec![error(ERR_RESOURCE_EXHAUSTED)];
+        assert_eq!(
+            exec(&holder, "work", false, "true").await,
+            exhausted,
+            "a synchronous start at the bound"
+        );
+        assert_eq!(
+            exec(&holder, "work", true, "true").await,
+            exhausted,
+            "an asynchronous start at the bound"
+        );
+        assert_eq!(
+            exec_ephemeral(&holder, "true").await,
+            exhausted,
+            "an ephemeral start at the bound"
+        );
+        let running: Vec<String> = children_of(&holder, "work")
+            .await
+            .into_iter()
+            .map(|child| child.id)
+            .collect();
+        assert_eq!(running, vec![waiting_id.clone()], "no child started");
+
+        std::fs::write(&gate, b"").expect("the gate must open");
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                holder.table().end_record_count() == table::END_RECORD_LIMIT + 1
+            })
+            .await,
+            "the running child leaves its record past the bound"
+        );
+        let (mut feed, _, children) = watch_list(&holder).await;
+        let records: Vec<&ChildSummary> = children
+            .iter()
+            .filter(|child| child.end.is_some())
+            .collect();
+        assert_eq!(
+            records.len(),
+            table::END_RECORD_LIMIT + 1,
+            "the list holds every record"
+        );
+        for (id, end) in [
+            (synthetic(0).id, ChildEnd::Code(0)),
+            (filled_id, ChildEnd::Code(2)),
+            (waiting_id, ChildEnd::Code(5)),
+        ] {
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record.id == id && record.end == Some(end)),
+                "the record of {id}"
+            );
+        }
+
+        for index in 0..2 {
+            socket::write_msg(
+                &mut feed,
+                &SessionMsg::ChildEndSeen {
+                    id: synthetic(index).id,
+                },
+            )
+            .await
+            .expect("the confirmation must go out");
+        }
+        assert!(
+            wait_until(Duration::from_secs(10), || {
+                holder.table().end_record_count() == table::END_RECORD_LIMIT - 1
+            })
+            .await,
+            "two records go"
+        );
+        let next = exec(&holder, "work", false, "exit 0").await;
+        assert_eq!(
+            next.last(),
+            Some(&SessionMsg::ExecExit {
+                code: Some(0),
+                signal: None
+            }),
+            "a free place lets the next child start"
+        );
+        holder.close_all().await;
+    }
+
+    /// A new watch waits for an earlier feed that ended, and it reads the
+    /// last confirmations of that feed first.
+    ///
+    /// Feed A reads its list. A child ends with 3, and the feed names it.
+    /// A then reads nothing while the table changes many times, so the
+    /// holder ends feed A at its backlog. A reads to the end of its feed
+    /// and confirms the end of the child. Feed B asks for its list: no list
+    /// comes while A stays open. A closes, and the list of B holds no
+    /// record.
+    ///
+    /// Falsification: drop the wait of `serve_watch` for the earlier feeds.
+    /// The list of B then comes while A stays open, and that assertion goes
+    /// RED. Let `serve_watch` stop the read of A at the end of its feed.
+    /// The confirmation then stays unread, and the record check goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_watch_reads_the_last_confirmations_first() {
+        let holder = Holder::for_tests();
+        start(&holder, "work");
+        let (mut first, _, _) = watch_list(&holder).await;
+        let child = started_id(&exec(&holder, "work", false, "exit 3").await);
+        add_listed(&holder, LISTED);
+        let mut ended = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match tokio::time::timeout_at(deadline, socket::read_msg(&mut first))
+                .await
+                .expect("the feed must end at its backlog")
+            {
+                Ok(SessionMsg::ChildRemoved { id, end }) if id == child => {
+                    assert_eq!(end, Some(ChildEnd::Code(3)));
+                    ended = true;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        assert!(ended, "the feed named the end before its own end");
+        socket::write_msg(&mut first, &SessionMsg::ChildEndSeen { id: child.clone() })
+            .await
+            .expect("the confirmation must go out");
+
+        let mut second = TestClient::connect(&holder).await;
+        socket::write_msg(&mut second, &SessionMsg::Watch {})
+            .await
+            .expect("the watch must go out");
+        let early =
+            tokio::time::timeout(Duration::from_millis(500), socket::read_msg(&mut second)).await;
+        assert!(
+            early.is_err(),
+            "no list comes while the earlier feed stays open: {early:?}"
+        );
+        drop(first);
+        let mut children = Vec::new();
+        loop {
+            let part = tokio::time::timeout(Duration::from_secs(20), socket::read_msg(&mut second))
+                .await
+                .expect("the list must come")
+                .expect("the feed must stay open");
+            let more = match part {
+                SessionMsg::Sessions {
+                    children: part,
+                    more,
+                    ..
+                }
+                | SessionMsg::SessionsMore {
+                    children: part,
+                    more,
+                    ..
+                } => {
+                    children.extend(part);
+                    more
+                }
+                other => panic!("the list must come first: {other:?}"),
+            };
+            if !more {
+                break;
+            }
+        }
+        assert!(children.is_empty(), "the record is gone: {children:?}");
+        assert_eq!(holder.table().end_record_count(), 0);
     }
 }
