@@ -1304,9 +1304,10 @@ fn view_program() {
 ///
 /// The cells outside the pane must be blank. With a cursor, the screen
 /// cursor must stand at that place (column, row) and be visible. Without
-/// one, the screen cursor must be hidden.
+/// one, the screen cursor must be hidden. One state must meet the text,
+/// the place, and the visibility, so a late frame cannot pass the check.
 fn wait_view(client: &mut PtyClient, offset: (usize, usize), cursor: Option<(u16, u16)>) -> bool {
-    let shown = client.wait_screen(PTY_BOUND, |state| {
+    client.wait_screen(PTY_BOUND, |state| {
         (0..state.rows).all(|row| {
             let pane_row = offset.1 + row;
             let expected = if pane_row < 30 {
@@ -1317,8 +1318,8 @@ fn wait_view(client: &mut PtyClient, offset: (usize, usize), cursor: Option<(u16
             };
             state.text(row) == expected
         }) && cursor.is_none_or(|(col, row)| state.cursor == (usize::from(col), usize::from(row)))
-    });
-    shown && client.cursor_visible() == cursor.is_some()
+            && state.modes.contains(&"cursor") == cursor.is_some()
+    })
 }
 
 /// Wait until a log file holds a number of lines, and return them.
