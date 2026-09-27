@@ -301,10 +301,11 @@ pub(crate) struct GrantRevoked {
     /// The number of Sessions with the peer that ended at the cancel of
     /// the revocation, inside its deadline.
     pub(crate) sessions_closed: usize,
-    /// The number of processes of the Service that ended for the peer.
+    /// The number of synchronous exec children of the peer that the
+    /// revocation ended.
     ///
-    /// The Service owns no process, so the number is zero. The holder
-    /// runs each process; see [`crate::Daemon::process_count`].
+    /// The count comes at the close of the flows of the peer; see
+    /// [`crate::Daemon::process_count`].
     pub(crate) processes_ended: usize,
 }
 
@@ -1251,7 +1252,7 @@ impl Daemon {
         // and the ends of the connections. A peer that holds its credit
         // therefore never adds the bounds of two stages.
         let deadline = tokio::time::Instant::now() + PROCESS_END_DEADLINE;
-        let (peer, name, connections, row) = {
+        let (peer, name, connections, row, processes_ended) = {
             // A test can stop the revoke at the end of this scope. The
             // guard drops after both lock guards below.
             #[cfg(any(test, feature = "test-util"))]
@@ -1284,7 +1285,9 @@ impl Daemon {
             // Every terminal flow of the peer closes at once: each
             // attachment, and each streamed exec in a terminal session.
             // No later key of the peer reaches a pane. The terminal
-            // sessions and their asynchronous children stay.
+            // sessions and their asynchronous children stay. The count
+            // comes first: the close ends each child that it holds.
+            let processes_ended = self.terminal.running_sync_children(&peer);
             self.terminal.close_flows_of(&peer);
 
             // The link request of the peer goes now. A link flow that
@@ -1293,7 +1296,7 @@ impl Daemon {
             // The last message of every command then reaches the
             // Controller.
             cancel_link_request(&mut manager, &peer);
-            (peer, name, connections, row)
+            (peer, name, connections, row, processes_ended)
         };
 
         // The gate of every Session already refuses the peer, so the
@@ -1340,7 +1343,7 @@ impl Daemon {
             peer,
             name,
             sessions_closed,
-            processes_ended: 0,
+            processes_ended,
         }))
     }
 

@@ -2690,7 +2690,7 @@ mod tests {
         );
         assert_eq!(
             revoked.processes_ended, 0,
-            "the process hook ends no process"
+            "no synchronous exec child of the peer runs"
         );
 
         assert!(

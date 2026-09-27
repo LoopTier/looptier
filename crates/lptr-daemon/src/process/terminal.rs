@@ -147,6 +147,9 @@ struct FlowSignal {
     /// or the last message of its child did not leave yet. A close waits
     /// for such a flow.
     in_flight: Arc<AtomicBool>,
+    /// Whether the synchronous exec child of the flow runs (see
+    /// [`FlowEntry::set_child_runs`]).
+    child_runs: Arc<AtomicBool>,
 }
 
 /// The entry of one open flow in the flow table.
@@ -165,6 +168,9 @@ struct FlowEntry {
     closed: watch::Receiver<bool>,
     /// Whether the flow is in flight. The relay sets it.
     in_flight: Arc<AtomicBool>,
+    /// Whether the synchronous exec child of the flow runs. The relay
+    /// sets it.
+    child_runs: Arc<AtomicBool>,
 }
 
 impl FlowEntry {
@@ -208,6 +214,16 @@ impl FlowEntry {
     /// close of its stream.
     fn set_in_flight(&self, in_flight: bool) {
         self.in_flight.store(in_flight, Ordering::SeqCst);
+    }
+
+    /// Record whether the synchronous exec child of the flow runs now.
+    ///
+    /// The relay sets the mark at the start report of the holder. It
+    /// clears the mark at the exit of the child. The drop of the
+    /// entry removes the mark with the flow. An asynchronous child and a
+    /// terminal session never set it: a revoke does not end them.
+    fn set_child_runs(&self, runs: bool) {
+        self.child_runs.store(runs, Ordering::SeqCst);
     }
 }
 
@@ -385,6 +401,7 @@ impl TerminalService {
     fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
         let (close, closed) = watch::channel(false);
         let in_flight = Arc::new(AtomicBool::new(false));
+        let child_runs = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
         let key = table.next;
         table.next = table.next.wrapping_add(1);
@@ -393,6 +410,7 @@ impl TerminalService {
             FlowSignal {
                 close,
                 in_flight: Arc::clone(&in_flight),
+                child_runs: Arc::clone(&child_runs),
             },
         );
         FlowEntry {
@@ -401,7 +419,27 @@ impl TerminalService {
             key,
             closed,
             in_flight,
+            child_runs,
         }
+    }
+
+    /// Count the synchronous exec children of one peer that run now.
+    ///
+    /// A revoke of the peer ends exactly these children (see
+    /// [`TerminalService::close_flows_of`]). The count therefore leaves
+    /// out every terminal session and every asynchronous child: both stay
+    /// after a revoke. A child counts from the report of its start by the
+    /// holder until its exit.
+    ///
+    /// Lock order: the flow table alone.
+    pub fn running_sync_children(&self, peer: &DeviceId) -> usize {
+        let table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
+        table.open.get(peer).map_or(0, |flows| {
+            flows
+                .values()
+                .filter(|signal| signal.child_runs.load(Ordering::SeqCst))
+                .count()
+        })
     }
 
     /// Set the binary that runs the session holder.
@@ -732,11 +770,17 @@ impl TerminalService {
                         SessionMsg::ExecStarted { id, .. } => {
                             log_exec_start(&peer, id, command.as_ref());
                             exec_child = Some(id.clone());
+                            // A revoke ends this child, so the counts of
+                            // the grant hold it until its exit.
+                            if streamed_exec {
+                                entry.set_child_runs(true);
+                            }
                         }
                         // The holder drops the child from its feed before
                         // the end, so this wait is short. The feed writes
                         // the end line of the child before that drop.
                         SessionMsg::ExecExit { .. } => {
+                            entry.set_child_runs(false);
                             if let Some(child) = &exec_child {
                                 self.mirror.settle(child, false).await;
                             }

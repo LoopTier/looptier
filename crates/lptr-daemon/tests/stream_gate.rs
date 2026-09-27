@@ -1079,7 +1079,7 @@ async fn revoked_point_terminal_stream_gets_no_grant() {
     assert_eq!(revoked.sessions_closed, 1, "the open Session must close");
     assert_eq!(
         revoked.processes_ended, 0,
-        "the process hook ends no process"
+        "no synchronous exec child of the peer runs"
     );
     let closed = tokio::time::timeout(ANSWER_DEADLINE, read_frame(&mut controller.stream))
         .await

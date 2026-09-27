@@ -220,14 +220,18 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 /// one and a synchronous one. The synchronous child ends within five
 /// seconds of the revoke. The asynchronous child runs on after the revoke.
 /// Controller 1 reads its handle once: the output and the code. A second
-/// read of Controller 1 gives `result_not_found`.
+/// read of Controller 1 gives `result_not_found`. The report of the revoke
+/// counts two ended processes: the synchronous child in `keep` and the
+/// command without a session.
 ///
 /// Falsification: drop the `close_flows_of` call of
 /// `revoke_grant_by_prefix` (`lptr-daemon/src/session_lifecycle.rs`). The
 /// attachment then ends only with the Session, after the grace of the
 /// command, and the one-second assertion goes RED. Let `watch_controller`
 /// of the holder ask for no end. The synchronous child then runs on, and
-/// its assertion goes RED.
+/// its assertion goes RED. Let the relay mark the child of a named session
+/// only (the `ExecStarted` arm of `TerminalService::relay`). The report
+/// then counts one process, and the count assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_keeps_sessions() {
     let fixture = Fixture::start(2).await;
@@ -301,6 +305,12 @@ async fn revoke_keeps_sessions() {
     assert!(alive(async_pid), "the asynchronous child runs on");
     let revoke_took = asked.elapsed();
     assert_eq!(revoked.code, 0, "the revoke must pass: {}", revoked.stderr);
+    assert_eq!(
+        ended_processes(&cat, &revoked),
+        Some(2),
+        "the revoke ends the two synchronous children: {}",
+        revoked.stdout_text()
+    );
     assert!(
         attachment_took < Duration::from_secs(1),
         "the attachment ends at once: {attachment_took:?}"
@@ -428,4 +438,145 @@ async fn point_remove_keeps_sessions() {
 
     assert_other_enters(&fixture);
     assert_session_stays(&fixture).await;
+}
+
+/// Read the process count of `grant show --json` for one Controller.
+async fn shown_processes(fixture: &Fixture, controller: usize) -> u64 {
+    let shown = fixture
+        .target_run(&["grant", "show", &prefix_of(fixture, controller), "--json"])
+        .await;
+    assert_eq!(shown.code, 0, "the show must pass: {}", shown.stderr);
+    let json: serde_json::Value =
+        serde_json::from_slice(&shown.stdout).expect("the show must be JSON");
+    json["processes"]
+        .as_u64()
+        .expect("the show holds the process count")
+}
+
+/// Read `grant show` of one Controller until it counts `count` processes.
+///
+/// The answer is the last count. The wait ends at the close bound.
+async fn wait_shown_processes(fixture: &Fixture, controller: usize, count: u64) -> u64 {
+    let deadline = Instant::now() + CLOSE_BOUND;
+    loop {
+        let shown = shown_processes(fixture, controller).await;
+        if shown == count || Instant::now() >= deadline {
+            return shown;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Read the count of ended processes in the report of `grant revoke`.
+///
+/// The second line of the report holds the closed Sessions and the ended
+/// processes. The answer is `None` for any other line.
+fn ended_processes(cat: &Catalog, revoked: &Output) -> Option<u64> {
+    let lines = revoked.lines();
+    let line = lines.get(1)?;
+    (0..8u64)
+        .flat_map(|sessions| (0..8u64).map(move |processes| (sessions, processes)))
+        .find(|(sessions, processes)| *line == cat.msg_grant_revoke_counts(*sessions, *processes))
+        .map(|(_, processes)| processes)
+}
+
+/// The process counts of a grant hold the synchronous exec children of
+/// that Controller only.
+///
+/// Controller 0 creates the session `keep` and stays attached. It starts
+/// an asynchronous child in `keep`. `grant show` of Controller 0 counts no
+/// process. Controller 1 then runs a synchronous child in the session of
+/// Controller 0. `grant show` of Controller 1 counts one process. The
+/// count of Controller 0 stays zero: a child of another Controller never
+/// counts for it.
+///
+/// A revoke of Controller 0 reports no ended process. Its asynchronous
+/// child and the child of Controller 1 run on. A revoke of Controller 1
+/// reports one ended process, and its child ends within five seconds.
+///
+/// Falsification: let `Daemon::process_count` answer zero. The show of
+/// Controller 1 goes RED. Let `running_sync_children` count every open
+/// flow of the peer. The attachment then counts, and the show of
+/// Controller 0 goes RED. Let it count the flows of every peer, and the
+/// show of Controller 0 goes RED too. Let the revoke report zero, and the
+/// revoke of Controller 1 goes RED. Let the revoke report the closed
+/// flows, and the revoke of Controller 0 goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn grant_counts_hold_synchronous_children_only() {
+    let fixture = Fixture::start(2).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let cat = english();
+    let mut attached = new_keep_session(&fixture);
+
+    let work = tempfile::TempDir::new().expect("the work directory must exist");
+    let async_file = work.path().join("async.pid");
+    let sync_file = work.path().join("sync.pid");
+    let _pids = PidFileGuard(vec![async_file.clone(), sync_file.clone()]);
+    let async_command = format!("echo $$ > {}; exec sleep 60", async_file.display());
+    let queued = terminal(
+        &fixture,
+        0,
+        &["exec", "--session", "keep", "--async", "--", &async_command],
+    )
+    .await;
+    assert_eq!(queued.stdout_text(), "keep:1\n", "{}", queued.stderr);
+    let async_pid = wait_for_pid(&async_file).await;
+    // The session and its asynchronous child.
+    fixture.wait_entries(2).await;
+    assert_eq!(
+        shown_processes(&fixture, 0).await,
+        0,
+        "a session and an asynchronous child count no process"
+    );
+
+    let sync_command = format!("echo $$ > {}; exec sleep 600", sync_file.display());
+    let sync_child = fixture.start_exec(1, &["--session", "keep", "--", &sync_command]);
+    let sync_pid = wait_for_pid(&sync_file).await;
+    assert_eq!(
+        wait_shown_processes(&fixture, 1, 1).await,
+        1,
+        "a synchronous child counts one process"
+    );
+    assert_eq!(
+        shown_processes(&fixture, 0).await,
+        0,
+        "the child of another Controller does not count"
+    );
+
+    let first = fixture
+        .target_run(&["grant", "revoke", &prefix_of(&fixture, 0)])
+        .await;
+    assert_eq!(first.code, 0, "the revoke must pass: {}", first.stderr);
+    assert_eq!(
+        ended_processes(&cat, &first),
+        Some(0),
+        "a revoke with an asynchronous child alone ends no process: {}",
+        first.stdout_text()
+    );
+    assert!(alive(async_pid), "the asynchronous child runs on");
+    assert!(alive(sync_pid), "the child of Controller 1 runs on");
+    assert!(
+        attached.wait_exit(CLOSE_BOUND).is_some(),
+        "the attachment of Controller 0 ends"
+    );
+
+    let asked = Instant::now();
+    let second = fixture
+        .target_run(&["grant", "revoke", &prefix_of(&fixture, 1)])
+        .await;
+    assert_eq!(second.code, 0, "the revoke must pass: {}", second.stderr);
+    assert_eq!(
+        ended_processes(&cat, &second),
+        Some(1),
+        "a revoke during a synchronous child ends one process: {}",
+        second.stdout_text()
+    );
+    while alive(sync_pid) && asked.elapsed() < CLOSE_BOUND {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(!alive(sync_pid), "the synchronous child ends");
+    drop(sync_child);
+    assert!(alive(async_pid), "the asynchronous child runs on");
 }

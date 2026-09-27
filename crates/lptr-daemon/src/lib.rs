@@ -1862,13 +1862,14 @@ impl Daemon {
         &self.processes
     }
 
-    /// Return the number of processes of the Service that run for a peer.
+    /// Return the number of processes that a revoke of a peer ends now.
     ///
-    /// The session holder runs every process, and the Service owns none.
-    /// The answer is therefore zero. A revoke ends a streamed exec child
-    /// of the peer through its flow. This count leaves such a child out.
-    pub fn process_count(&self, _peer: &DeviceId) -> usize {
-        0
+    /// The session holder runs every process for the peer. A revoke ends
+    /// each synchronous exec child of the peer, and the count holds these
+    /// children. Terminal sessions and asynchronous children stay after a
+    /// revoke, so the count leaves them out.
+    pub fn process_count(&self, peer: &DeviceId) -> usize {
+        self.terminal.running_sync_children(peer)
     }
 
     /// End one process of the registry and wait for its end.
