@@ -518,9 +518,9 @@ async fn assert_status_counts(fixture: &Fixture, cat: &Catalog, expected: usize)
 /// count 2. After the stop of the session both count 1. After the end
 /// of the command both count 0.
 ///
-/// Falsification: let `Daemon::status_result` count the entries of the
-/// Service alone (`ProcessRegistry::len`). The count then leaves the
-/// session out, and the first check goes RED.
+/// Falsification: let `ProcessRegistry::row_count` count the exec children
+/// alone. The count then leaves the session out, and the first check goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_counts_every_listed_row() {
     let fixture = Fixture::start(1).await;

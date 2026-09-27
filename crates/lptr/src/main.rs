@@ -1442,16 +1442,11 @@ fn cmd_service_run(cat: &Catalog, data_dir: &Path) -> Result<(), CliError> {
             }
         }
 
-        // Shutdown order per spec: end every process, close sessions,
-        // drop discovery registration, remove socket, exit 0. The
-        // close of the overlay stacks runs beside the discovery
-        // teardown.
-
-        // 0. End every process that the service started. Nothing that
-        //    the service started survives it. The call waits for the
-        //    ends, so each command carries its last message out while
-        //    its session still stands.
-        daemon.end_all_processes().await;
+        // Shutdown order per spec: close sessions, drop discovery
+        // registration, remove socket, exit 0. The close of the overlay
+        // stacks runs beside the discovery teardown. The Service ends no
+        // process of the session holder. The close of a session ends the
+        // relay of each streamed exec, and the holder then ends its child.
 
         // Block pending admissions before removing active session metadata.
         daemon.signal_shutdown();

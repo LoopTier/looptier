@@ -1061,8 +1061,8 @@ async fn handle_process_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 
 /// Handle the `process_stop` command.
 ///
-/// The argument is the full process ID. The Service ends the process group of
-/// an entry of its own. The holder closes the pty of a terminal session. The
+/// The argument is the full process ID. The holder closes the pty of a
+/// terminal session, and it ends the process group of an exec child. The
 /// reply names one of three ends. It is the signal, the own exit code, or the
 /// process ID of a shell that still runs.
 ///
@@ -1080,9 +1080,6 @@ async fn handle_process_stop(daemon: &Daemon, params: &[u8]) -> ServerMsg {
         Err(crate::ProcessStopError::NotFound(_)) => return process_not_found(),
         Err(crate::ProcessStopError::Holder { code }) => {
             return ServerMsg::err(crate::ipc_server::terminal_error(&code));
-        }
-        Err(error @ crate::ProcessStopError::Unconfirmed { .. }) => {
-            return internal_error(&error.to_string());
         }
     };
     match encode_result(&ProcessStopResult { id: ip.id, end }) {

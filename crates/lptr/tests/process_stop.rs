@@ -166,9 +166,8 @@ fn trapped_command(pid_file: &Path) -> String {
 /// The identifier and the process group of every entry of the table.
 ///
 /// A command runs as a child of the session holder. Its shell leads its
-/// own process group, so the process ID of the row names the group. An
-/// entry of the Service carries its group after its spawn. The call waits
-/// until every entry carries one.
+/// own process group, so the process ID of the row names the group. The
+/// call waits until every entry carries one.
 async fn entry_groups(fixture: &Fixture) -> Vec<(String, i32)> {
     let deadline = Instant::now() + WAIT_BOUND;
     loop {
@@ -176,9 +175,6 @@ async fn entry_groups(fixture: &Fixture) -> Vec<(String, i32)> {
         let groups: Vec<(String, i32)> = entries
             .iter()
             .filter_map(|row| match row {
-                lptr_daemon::ProcessRow::Service(entry) => {
-                    entry.pgid.map(|pgid| (entry.id.clone(), pgid))
-                }
                 lptr_daemon::ProcessRow::Holder(entry) => i32::try_from(entry.pid)
                     .ok()
                     .map(|pgid| (entry.id.clone(), pgid)),

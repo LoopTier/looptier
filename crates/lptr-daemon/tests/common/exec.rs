@@ -582,11 +582,10 @@ impl ExecFixture {
 
     /// Stop the Service as `service run` does, and keep the holder.
     ///
-    /// The Service ends the processes that it owns, blocks new
-    /// admissions, and drops every Session. The relay of each stream then
-    /// ends, and the holder ends each streamed child by the group rule.
+    /// The Service blocks new admissions and drops every Session. The
+    /// relay of each stream then ends, and the holder ends each streamed
+    /// child by the group rule.
     pub async fn stop_the_service(&self) {
-        self.daemon.end_all_processes().await;
         self.daemon.signal_shutdown();
         if let Ok(mut channels) = self.daemon.session_channels().lock() {
             channels.clear();

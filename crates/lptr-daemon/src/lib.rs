@@ -6,15 +6,15 @@
 
 pub mod ipc_server;
 pub mod network;
-/// The registry of the processes that the Service runs for its peers.
+/// The registry of the processes on this Point, and the terminal capability.
 pub mod process;
 pub mod router;
 /// Linked session admission, completion, and terminal request results.
 pub mod session_lifecycle;
 
 pub use process::{
-    HolderEntry, ProcessEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow,
-    ProcessState, ProcessStopError, TerminalService,
+    HolderEntry, ProcessKind, ProcessNotFound, ProcessRegistry, ProcessRow, ProcessState,
+    ProcessStopError, TerminalService,
 };
 pub use session_lifecycle::{AdmissionError, SessionRequest};
 
@@ -1086,14 +1086,6 @@ impl StreamGate {
         authorize_from_state(&self.trust_store, &self.providers, peer, capability)
     }
 
-    /// The process registry of the Service.
-    ///
-    /// The session task reads it. A Session that ends asks the
-    /// processes of its peer to end.
-    fn processes(&self) -> &Arc<ProcessRegistry> {
-        self.terminal.processes()
-    }
-
     /// Count one stream that this gate gave to a provider.
     ///
     /// The count is the start probe of the Service. A poisoned lock
@@ -1870,122 +1862,40 @@ impl Daemon {
         &self.processes
     }
 
-    /// Return the number of processes that run for a peer.
-    pub fn process_count(&self, peer: &DeviceId) -> usize {
-        self.processes.count_for(peer)
-    }
-
-    /// Build the reply form of one process entry.
+    /// Return the number of processes of the Service that run for a peer.
     ///
-    /// The display name comes from the record of the Controller. A
-    /// Controller without a record takes the empty name, and the short
-    /// Device ID still names it. A poisoned trust lock gives the empty
-    /// name too, so the list of the user still arrives.
-    pub fn process_info(&self, entry: &ProcessEntry) -> ProcessInfo {
-        let name = self
-            .trust_store
-            .lock()
-            .ok()
-            .and_then(|store| {
-                store
-                    .get(&entry.controller)
-                    .map(|record| record.display_name.clone())
-            })
-            .unwrap_or_default();
-        entry.to_info(name)
-    }
-
-    /// End every process that runs for a peer and return the count.
-    ///
-    /// The call raises the end signal of each entry. The owner of the
-    /// process then ends its process group and drops the entry. A
-    /// revoke and the end of a Session both reach this call.
-    pub fn end_processes(&self, peer: &DeviceId) -> usize {
-        self.end_processes_by(
-            peer,
-            tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE,
-        )
-    }
-
-    /// End every process of a peer before one deadline.
-    ///
-    /// The deadline covers the whole end of each process. Every caller
-    /// that waits for this end reads the same deadline, so the end
-    /// keeps one bound.
-    pub(crate) fn end_processes_by(
-        &self,
-        peer: &DeviceId,
-        deadline: tokio::time::Instant,
-    ) -> usize {
-        let ended = self.processes.end_for_by(peer, deadline);
-        if ended > 0 {
-            tracing::debug!(
-                peer = %peer.short(),
-                processes = ended,
-                "the service asked the processes of the peer to end"
-            );
-        }
-        ended
-    }
-
-    /// End every process of the Service and wait for the ends.
-    ///
-    /// The stop of the Service runs this first. Nothing that the
-    /// Service started survives it. The call asks every process to
-    /// end and waits until the registry is empty. The wait stops at
-    /// the process end deadline in every case, so a
-    /// process that keeps every signal holds the stop no longer.
-    ///
-    /// The call returns the number of processes that it asked.
-    pub async fn end_all_processes(&self) -> usize {
-        // One deadline covers the ask and the wait of the stop.
-        let deadline = tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
-        let asked = self.processes.end_all_by(deadline);
-        if asked == 0 {
-            return 0;
-        }
-        tracing::debug!(processes = asked, "the service asked every process to end");
-        if !self.processes.wait_empty_until(deadline).await {
-            tracing::warn!("a process stayed past the end bound of the stop");
-        }
-        asked
+    /// The session holder runs every process, and the Service owns none.
+    /// The answer is therefore zero. A revoke ends a streamed exec child
+    /// of the peer through its flow. This count leaves such a child out.
+    pub fn process_count(&self, _peer: &DeviceId) -> usize {
+        0
     }
 
     /// End one process of the registry and wait for its end.
     ///
-    /// The identifier names one entry. A process of the Service ends by the
-    /// end path of its group: SIGTERM, then SIGKILL after the grace. A
-    /// terminal session of the holder ends by the close of its pty. The
-    /// answer names one of three ends. It is the signal, the own exit code,
-    /// or the process ID of a shell that still runs.
+    /// The identifier names one row. The holder ends a terminal session by
+    /// the close of its pty. It ends an exec child by the group rule:
+    /// SIGTERM, then SIGKILL after the grace. The answer names one of three
+    /// ends. It is the signal, the own exit code, or the process ID of a
+    /// shell that still runs.
     ///
-    /// An identifier that no entry holds gives the not-found error, and
-    /// nothing changes. The ask of the end records one deadline. The
-    /// wait reads that deadline, so a process that keeps every signal
-    /// holds the caller no longer.
+    /// An identifier that no row holds gives the not-found error, and
+    /// nothing changes.
     pub async fn stop_process(&self, id: &str) -> Result<ProcessEnd, ProcessStopError> {
         let end = self.processes.stop(id, self.terminal.as_ref()).await;
-        match &end {
-            Ok(end) => {
-                tracing::debug!(process = %id, end = ?end, "the service ended a process");
-            }
-            Err(ProcessStopError::Unconfirmed { .. }) => {
-                tracing::warn!(process = %id, "a process stayed past the end bound of the stop");
-            }
-            Err(_) => {}
+        if let Ok(end) = &end {
+            tracing::debug!(process = %id, end = ?end, "the service ended a process");
         }
         end
     }
 
     /// Build the reply form of one row of the registry.
     ///
-    /// A process of the Service takes the name of its Controller from
-    /// the trust store, as [`Daemon::process_info`] does. A process of
-    /// the holder keeps the name that the holder recorded at its start.
-    /// Its state is `ending` while a stop ends it, else `running`.
+    /// A process of the holder keeps the name of the Controller that the
+    /// holder recorded at its start. Its state is `ending` while a stop
+    /// ends it, else `running`.
     pub fn row_info(&self, row: &ProcessRow) -> ProcessInfo {
         match row {
-            ProcessRow::Service(entry) => self.process_info(entry),
             ProcessRow::Holder(entry) => {
                 let mut info = entry.to_info();
                 if self.processes.is_stopping(&entry.id) {
@@ -4412,10 +4322,6 @@ where
     // The liveness probe of this Session. Only a linked Session runs this
     // loop, so a link-only Session never sends a PING.
     let mut liveness = Liveness::new(tokio::time::Instant::now(), LIVENESS_IDLE, LIVENESS_IDLES);
-    // The process registry of the Service that admitted this Session.
-    // A Session without a gate serves no capability, so it starts no
-    // process.
-    let processes = gate.as_ref().map(|gate| Arc::clone(gate.processes()));
 
     let reason = match state {
         Err(reason) => reason,
@@ -5131,14 +5037,8 @@ where
                     None => std::future::pending().await,
                 }
             };
-            // The end of this Session ends every command of the peer.
-            // The processes end before the reason reaches the caller,
-            // and the loop above carries their last message out. A
-            // revoke therefore closes the Session after that message.
-            let ending_peer = peer_id.clone();
-            let ending_processes = processes.clone();
             let ending = async move {
-                let reason = tokio::select! {
+                tokio::select! {
                     biased;
                     _ = invalidated.changed() => {
                         match *invalidated.borrow() {
@@ -5147,11 +5047,7 @@ where
                         }
                     }
                     () = cancelled => SessionCloseReason::SessionRemoved,
-                };
-                if let Some(registry) = ending_processes {
-                    session_lifecycle::end_peer_processes(&registry, &ending_peer).await;
                 }
-                reason
             };
             tokio::select! {
                 biased;
@@ -5160,12 +5056,6 @@ where
             }
         }
     };
-    // The Session of this peer is gone. Every command that the peer
-    // started ends with it. A lost connection reaches this call too.
-    if let Some(registry) = &processes {
-        registry.end_for(&peer_id);
-    }
-
     // A published managed request cannot stay active after its task selects a terminal reason.
     if let Some(terminal) = &terminal {
         terminal.retire(dial_failure.clone());
@@ -6195,10 +6085,12 @@ mod tests {
             let rows: Vec<String> = self
                 .daemon
                 .processes()
-                .list(None)
+                .rows(None)
                 .into_iter()
-                .filter(|entry| entry.command.contains("marker"))
-                .map(|entry| entry.id)
+                .filter_map(|row| match row {
+                    ProcessRow::Holder(entry) if entry.command.contains("marker") => Some(entry.id),
+                    ProcessRow::Holder(_) => None,
+                })
                 .collect();
             assert!(rows.is_empty(), "no registry row of the child: {rows:?}");
             // The child would reach the marker after its delay.

@@ -245,7 +245,6 @@ async fn lan_two_controllers_two_rows() {
     assert_eq!(
         table[0][3],
         lptr_daemon::format_unix_time(match &entries[0] {
-            lptr_daemon::ProcessRow::Service(entry) => entry.started_at,
             lptr_daemon::ProcessRow::Holder(entry) => entry.started_at,
         }),
         "the start time of the row is the start time of the entry"
@@ -368,9 +367,6 @@ async fn lan_show_full_fields() {
         .row(&id)
         .expect("the entry must stand")
     {
-        lptr_daemon::ProcessRow::Service(entry) => {
-            entry.pid.expect("the entry carries the process number")
-        }
         lptr_daemon::ProcessRow::Holder(entry) => entry.pid,
     };
 
