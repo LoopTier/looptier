@@ -95,6 +95,9 @@ pub struct HolderEntry {
     pub session: Option<String>,
     /// Whether the entry is an exec child, not a terminal session.
     pub child: bool,
+    /// The handle of an asynchronous exec child. A synchronous child and
+    /// a terminal session hold none.
+    pub handle: Option<String>,
 }
 
 impl HolderEntry {
@@ -408,6 +411,27 @@ impl ProcessRegistry {
     pub fn row_count(&self) -> usize {
         self.mirror().len()
     }
+
+    /// Count the synchronous exec children that one Controller started.
+    ///
+    /// `controller_id` is the full Device ID of the Controller. The count
+    /// holds each mirror row of an exec child of that Controller without
+    /// a handle. A revoke of the Controller ends each such child. Terminal
+    /// sessions and asynchronous children stay after a revoke, so the
+    /// count leaves them out. The holder feed adds a row at the start of
+    /// a child and removes it at its end, so a row follows the life of
+    /// its child.
+    ///
+    /// Lock order: the mirror alone.
+    pub fn sync_children_of(&self, controller_id: &str) -> usize {
+        self.mirror()
+            .values()
+            .filter(|ranked| {
+                let entry = &ranked.entry;
+                entry.child && entry.handle.is_none() && entry.controller_id == controller_id
+            })
+            .count()
+    }
 }
 
 #[cfg(test)]
@@ -595,6 +619,53 @@ mod tests {
         assert_eq!(registry.row_count(), 0, "the count holds no row");
     }
 
+    /// The count of a Controller holds its exec children without a handle
+    /// alone.
+    ///
+    /// Controller A has a session, an asynchronous child, and two
+    /// synchronous children. Controller B has one synchronous child. The
+    /// count of A is two, and the count of B is one. The end of a child
+    /// removes its row, and the count follows.
+    ///
+    /// Falsification: let `sync_children_of` count a child with a handle.
+    /// The count of A goes to three, and the first assertion goes RED. Let
+    /// it count the children of every Controller. The count of A goes to
+    /// three too, and the count of B goes RED.
+    #[test]
+    fn sync_children_count_by_controller_without_handle() {
+        let registry = ProcessRegistry::new();
+        let first = test_id(111);
+        let second = test_id(112);
+        registry.mirror_add(session_row("5e55f001", &first));
+        registry.mirror_add(HolderEntry {
+            handle: Some("work:1".to_string()),
+            ..child_row("c41df002", &first)
+        });
+        registry.mirror_add(child_row("c41df003", &first));
+        registry.mirror_add(HolderEntry {
+            session: None,
+            ..child_row("c41df004", &first)
+        });
+        registry.mirror_add(child_row("c41df005", &second));
+
+        assert_eq!(
+            registry.sync_children_of(&first.full()),
+            2,
+            "two synchronous children of the first Controller"
+        );
+        assert_eq!(
+            registry.sync_children_of(&second.full()),
+            1,
+            "one synchronous child of the second Controller"
+        );
+        assert!(registry.mirror_remove("c41df003"));
+        assert_eq!(
+            registry.sync_children_of(&first.full()),
+            1,
+            "an ended child leaves the count"
+        );
+    }
+
     /// A holder of a unit case: one answer per session or child ID.
     #[derive(Default)]
     struct FakeHolder {
@@ -675,6 +746,7 @@ mod tests {
             pid: 4242,
             session: None,
             child: false,
+            handle: None,
         }
     }
     /// The stop answers one of three ends, and each one is true.

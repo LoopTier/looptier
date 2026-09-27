@@ -229,9 +229,9 @@ fn assert_attachment_ends(client: &mut PtyClient, asked: Instant, cat: &Catalog)
 /// attachment then ends only with the Session, after the grace of the
 /// command, and the one-second assertion goes RED. Let `watch_controller`
 /// of the holder ask for no end. The synchronous child then runs on, and
-/// its assertion goes RED. Let the relay mark the child of a named session
-/// only (the `ExecStarted` arm of `TerminalService::relay`). The report
-/// then counts one process, and the count assertion goes RED.
+/// its assertion goes RED. Let `ProcessRegistry::sync_children_of` count
+/// the children of a named session only. The report then counts one
+/// process, and the count assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn revoke_keeps_sessions() {
     let fixture = Fixture::start(2).await;
@@ -494,13 +494,13 @@ fn ended_processes(cat: &Catalog, revoked: &Output) -> Option<u64> {
 /// child and the child of Controller 1 run on. A revoke of Controller 1
 /// reports one ended process, and its child ends within five seconds.
 ///
-/// Falsification: let `Daemon::process_count` answer zero. The show of
-/// Controller 1 goes RED. Let `running_sync_children` count every open
-/// flow of the peer. The attachment then counts, and the show of
-/// Controller 0 goes RED. Let it count the flows of every peer, and the
-/// show of Controller 0 goes RED too. Let the revoke report zero, and the
-/// revoke of Controller 1 goes RED. Let the revoke report the closed
-/// flows, and the revoke of Controller 0 goes RED.
+/// Falsification: let `ProcessRegistry::sync_children_of` count a child
+/// with a handle. The asynchronous child then counts, and the first show
+/// of Controller 0 goes RED. Let it count the children of every
+/// Controller. The show of Controller 0 after the start of the child of
+/// Controller 1 goes RED. Let `close_flows_counting` answer zero, and the
+/// revoke of Controller 1 goes RED. Let it answer the closed flows, and
+/// the revoke of Controller 0 goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn grant_counts_hold_synchronous_children_only() {
     let fixture = Fixture::start(2).await;

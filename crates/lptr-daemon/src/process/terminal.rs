@@ -147,9 +147,6 @@ struct FlowSignal {
     /// or the last message of its child did not leave yet. A close waits
     /// for such a flow.
     in_flight: Arc<AtomicBool>,
-    /// Whether the synchronous exec child of the flow runs (see
-    /// [`FlowEntry::set_child_runs`]).
-    child_runs: Arc<AtomicBool>,
 }
 
 /// The entry of one open flow in the flow table.
@@ -168,9 +165,6 @@ struct FlowEntry {
     closed: watch::Receiver<bool>,
     /// Whether the flow is in flight. The relay sets it.
     in_flight: Arc<AtomicBool>,
-    /// Whether the synchronous exec child of the flow runs. The relay
-    /// sets it.
-    child_runs: Arc<AtomicBool>,
 }
 
 impl FlowEntry {
@@ -214,16 +208,6 @@ impl FlowEntry {
     /// close of its stream.
     fn set_in_flight(&self, in_flight: bool) {
         self.in_flight.store(in_flight, Ordering::SeqCst);
-    }
-
-    /// Record whether the synchronous exec child of the flow runs now.
-    ///
-    /// The relay sets the mark at the start report of the holder. It
-    /// clears the mark at the exit of the child. The drop of the
-    /// entry removes the mark with the flow. An asynchronous child and a
-    /// terminal session never set it: a revoke does not end them.
-    fn set_child_runs(&self, runs: bool) {
-        self.child_runs.store(runs, Ordering::SeqCst);
     }
 }
 
@@ -333,6 +317,32 @@ impl TerminalService {
     /// The answer is the number of flows that the call closed.
     pub fn close_flows_of(&self, peer: &DeviceId) -> usize {
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::close_flows_locked(&mut table, peer)
+    }
+
+    /// Close every relayed flow of one peer, and count the synchronous
+    /// exec children of the peer at that moment.
+    ///
+    /// A grant revocation calls this in place of
+    /// [`TerminalService::close_flows_of`]. The close is the same. The
+    /// answer is the count of [`ProcessRegistry::sync_children_of`] for
+    /// the peer: the running synchronous exec children that the holder
+    /// reports. The close ends each of them.
+    ///
+    /// Lock order: the flow table, then the mirror of the process
+    /// registry. One take of the flow table holds the count and the
+    /// close. No request of the peer is admitted in between. No other
+    /// path holds both locks.
+    pub fn close_flows_counting(&self, peer: &DeviceId) -> usize {
+        let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
+        let children = self.processes.sync_children_of(&peer.full());
+        Self::close_flows_locked(&mut table, peer);
+        children
+    }
+
+    /// Close every relayed flow of one peer under the lock of the flow
+    /// table (see [`TerminalService::close_flows_of`]).
+    fn close_flows_locked(table: &mut FlowTable, peer: &DeviceId) -> usize {
         let flows = table.open.remove(peer).unwrap_or_default();
         // The receivers keep the last value after the drop of the sender,
         // so each flow still reads the close.
@@ -352,7 +362,6 @@ impl TerminalService {
                 .or_default()
                 .extend(draining);
         }
-        drop(table);
         if closed > 0 {
             tracing::debug!(
                 peer = %peer.short(),
@@ -401,7 +410,6 @@ impl TerminalService {
     fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
         let (close, closed) = watch::channel(false);
         let in_flight = Arc::new(AtomicBool::new(false));
-        let child_runs = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
         let key = table.next;
         table.next = table.next.wrapping_add(1);
@@ -410,7 +418,6 @@ impl TerminalService {
             FlowSignal {
                 close,
                 in_flight: Arc::clone(&in_flight),
-                child_runs: Arc::clone(&child_runs),
             },
         );
         FlowEntry {
@@ -419,28 +426,7 @@ impl TerminalService {
             key,
             closed,
             in_flight,
-            child_runs,
         }
-    }
-
-    /// Count the synchronous exec children of one peer that run now.
-    ///
-    /// A revoke of the peer ends each of these children (see
-    /// [`TerminalService::close_flows_of`]). The count therefore leaves
-    /// out every terminal session and every asynchronous child: both stay
-    /// after a revoke. A child counts from the report of its start by the
-    /// holder until its exit. A start that a revoke meets before that
-    /// report ends too, and the count leaves it out.
-    ///
-    /// Lock order: the flow table alone.
-    pub fn running_sync_children(&self, peer: &DeviceId) -> usize {
-        let table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
-        table.open.get(peer).map_or(0, |flows| {
-            flows
-                .values()
-                .filter(|signal| signal.child_runs.load(Ordering::SeqCst))
-                .count()
-        })
     }
 
     /// Set the binary that runs the session holder.
@@ -771,17 +757,11 @@ impl TerminalService {
                         SessionMsg::ExecStarted { id, .. } => {
                             log_exec_start(&peer, id, command.as_ref());
                             exec_child = Some(id.clone());
-                            // A revoke ends this child, so the counts of
-                            // the grant hold it until its exit.
-                            if streamed_exec {
-                                entry.set_child_runs(true);
-                            }
                         }
                         // The holder drops the child from its feed before
                         // the end, so this wait is short. The feed writes
                         // the end line of the child before that drop.
                         SessionMsg::ExecExit { .. } => {
-                            entry.set_child_runs(false);
                             if let Some(child) = &exec_child {
                                 self.mirror.settle(child, false).await;
                             }
@@ -2486,6 +2466,105 @@ mod tests {
             !text.contains("marker-42"),
             "no line holds a marker: {text}"
         );
+    }
+
+    /// Wait until the count of synchronous children of a peer reaches a
+    /// value, with a bound of ten seconds.
+    ///
+    /// The answer is the last count.
+    async fn wait_sync_count(service: &TerminalService, peer: &DeviceId, count: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = service.processes().sync_children_of(&peer.full());
+            if now == count || Instant::now() >= deadline {
+                return now;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// The grant count follows the life of a child, not the relay of its
+    /// messages.
+    ///
+    /// A real holder runs in this process with the session `load`. A peer
+    /// starts a synchronous child in `load` and then reads nothing. The
+    /// child prints 60 lines, one each 20 ms, and ends with 4. The relay
+    /// fills the outbound queue of the stream and waits. It thus does not
+    /// read `exec_exit`. The count of the peer reads 1 while the child
+    /// runs. It reads 0 once the holder reports the end. The queue then
+    /// holds a full load of bodies and no `exec_exit`. The Controller then
+    /// reads on and gets the exit code 4.
+    ///
+    /// Falsification: let the feed keep the row of a child at its end (the
+    /// `child_removed` arm of `run_feed`), and let the relay remove the row
+    /// at `exec_exit`. The count then stays 1 while the relay waits, and
+    /// the wait for 0 goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn grant_count_follows_the_holder_not_the_relay() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let peer = DeviceId::from_spki(&[23u8; 91]);
+        let (handle, mut controller) = stream(1);
+        service.serve(handle, peer.clone(), "peer".to_string());
+        let command = "for i in $(seq 1 60); do echo line-$i; sleep 0.02; done; exit 4";
+        controller
+            .events
+            .send(StreamEvent::Data(body(&SessionMsg::ExecStart {
+                session: Some("load".to_string()),
+                run_async: false,
+                words: vec![command.to_string()],
+                cwd: None,
+                controller: None,
+            })))
+            .await
+            .expect("the request must reach the relay");
+
+        assert_eq!(
+            wait_sync_count(&service, &peer, 1).await,
+            1,
+            "the running child counts"
+        );
+        assert_eq!(
+            wait_sync_count(&service, &peer, 0).await,
+            0,
+            "the end that the holder reports ends the count"
+        );
+        // A receive frees room, and the relay goes on. The check of the
+        // full queue thus comes before the first receive.
+        assert_eq!(
+            controller.data.len(),
+            crate::STREAM_OUTBOUND_DEPTH,
+            "the relay waits on a full queue"
+        );
+        let mut queued = Vec::new();
+        for _ in 0..crate::STREAM_OUTBOUND_DEPTH {
+            let body = controller.data.try_recv().expect("the queue holds a body");
+            queued.push(session_msg::decode(&body).expect("the body must decode"));
+        }
+        assert!(
+            !queued
+                .iter()
+                .any(|message| matches!(message, SessionMsg::ExecExit { .. })),
+            "the relay did not read the exit yet: {queued:?}"
+        );
+        let rest = drain_to_end(&mut controller).await;
+        assert!(
+            rest.iter().any(|message| matches!(
+                message,
+                SessionMsg::ExecExit {
+                    code: Some(4),
+                    signal: None
+                }
+            )),
+            "the Controller reads the exit at last: {rest:?}"
+        );
+        stop_holder(stop_tx, holder).await;
     }
 
     /// Read the bodies of a stream until its end, with a bound.

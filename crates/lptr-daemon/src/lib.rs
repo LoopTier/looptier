@@ -1867,9 +1867,11 @@ impl Daemon {
     /// The session holder runs every process for the peer. A revoke ends
     /// each synchronous exec child of the peer, and the count holds these
     /// children. Terminal sessions and asynchronous children stay after a
-    /// revoke, so the count leaves them out.
+    /// revoke, so the count leaves them out. The count reads the mirror of
+    /// the holder (see [`ProcessRegistry::sync_children_of`]), so it
+    /// follows the life of each child, not the relay of its messages.
     pub fn process_count(&self, peer: &DeviceId) -> usize {
-        self.terminal.running_sync_children(peer)
+        self.processes.sync_children_of(&peer.full())
     }
 
     /// End one process of the registry and wait for its end.

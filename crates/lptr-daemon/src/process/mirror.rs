@@ -367,7 +367,8 @@ async fn run_feed(
 /// ID. The session of an ephemeral child is hidden, so its entry names
 /// none. The entry also names the Controller that started it and the
 /// start time. The directory, the command text, and the process ID of
-/// its shell follow.
+/// its shell follow. An asynchronous child also keeps its handle, so the
+/// grant count can leave it out.
 pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
     HolderEntry {
         id: child.id.clone(),
@@ -380,6 +381,7 @@ pub(crate) fn child_entry(child: &ChildSummary) -> HolderEntry {
         pid: child.pid,
         session: (!child.ephemeral).then(|| child.session.clone()),
         child: true,
+        handle: child.handle.clone(),
     }
 }
 
@@ -400,6 +402,7 @@ pub(crate) fn session_entry(summary: &SessionSummary) -> HolderEntry {
         pid: summary.shell_pid,
         session: None,
         child: false,
+        handle: None,
     }
 }
 

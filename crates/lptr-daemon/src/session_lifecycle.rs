@@ -1230,8 +1230,8 @@ impl Daemon {
     /// those flows first. The last message of every command therefore
     /// reaches the Controller before the Session closes.
     ///
-    /// Lock order: the link manager, the trust store, then the flow
-    /// table of the terminal capability.
+    /// Lock order: the link manager, the trust store, the flow table of
+    /// the terminal capability, then the mirror of the process registry.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its
@@ -1285,10 +1285,11 @@ impl Daemon {
             // Every terminal flow of the peer closes at once: each
             // attachment, and each streamed exec in a terminal session.
             // No later key of the peer reaches a pane. The terminal
-            // sessions and their asynchronous children stay. The count
-            // comes first: the close ends each child that it holds.
-            let processes_ended = self.terminal.running_sync_children(&peer);
-            self.terminal.close_flows_of(&peer);
+            // sessions and their asynchronous children stay. One take of
+            // the flow table reads the count from the mirror and closes
+            // the flows, so the count holds each child that the close
+            // ends.
+            let processes_ended = self.terminal.close_flows_counting(&peer);
 
             // The link request of the peer goes now. A link flow that
             // reaches its commit with no wait writes no marker. The
