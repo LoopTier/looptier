@@ -47,6 +47,14 @@ pub const ID_SELECTOR_PREFIX: char = '$';
 /// One character takes at most four bytes in UTF-8.
 pub const MAX_NAME_BYTES: usize = 4 * MAX_NAME_CHARS;
 
+/// The largest session selector of the protocol, in bytes, with its `$`.
+///
+/// This is the transport bound of the word. It holds the longest session
+/// name. The name rules do not bound a selector that starts with
+/// [`ID_SELECTOR_PREFIX`]. Every such word inside this bound goes to the
+/// holder. A rest that is no ID then gives `session_not_found`.
+pub const MAX_SELECTOR_BYTES: usize = MAX_NAME_BYTES;
+
 /// The largest identifier, code, reason, or build text, in bytes.
 pub const MAX_LABEL_BYTES: usize = crate::wire::MAX_LABEL_BYTES;
 
@@ -1036,6 +1044,12 @@ pub enum NameError {
     /// The name holds a control character.
     #[error("the name holds a control character")]
     Control,
+    /// A selector passes the transport bound of the protocol.
+    #[error("the selector holds {bytes} bytes, the limit is {MAX_SELECTOR_BYTES}")]
+    SelectorTooLong {
+        /// The number of bytes.
+        bytes: usize,
+    },
 }
 
 /// Check one session name against the name rules.
@@ -1072,17 +1086,19 @@ pub fn check_session_name(name: &str) -> Result<(), NameError> {
 /// Check one session selector against the bounds of the protocol.
 ///
 /// A selector that starts with [`ID_SELECTOR_PREFIX`] names a session by
-/// its ID. Its rest holds at most [`MAX_NAME_CHARS`] characters and no
-/// control character. A rest that is no ID passes this check: the holder
-/// finds no session for it and answers `session_not_found`. Every other
-/// selector is a session name and meets the name rules.
+/// its ID. Only the transport rules of the protocol bound it: at most
+/// [`MAX_SELECTOR_BYTES`] bytes and no control character. The name rules
+/// do not apply. A rest that is no ID thus passes this check, and the
+/// holder answers `session_not_found` for it. Every other selector is a
+/// session name and meets the name rules.
 pub fn check_session_selector(selector: &str) -> Result<(), NameError> {
     let Some(id) = selector.strip_prefix(ID_SELECTOR_PREFIX) else {
         return check_session_name(selector);
     };
-    let chars = id.chars().count();
-    if chars > MAX_NAME_CHARS {
-        return Err(NameError::TooLong { chars });
+    if selector.len() > MAX_SELECTOR_BYTES {
+        return Err(NameError::SelectorTooLong {
+            bytes: selector.len(),
+        });
     }
     if id.chars().any(char::is_control) {
         return Err(NameError::Control);

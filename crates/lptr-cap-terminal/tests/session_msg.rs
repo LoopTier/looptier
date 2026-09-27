@@ -11,10 +11,10 @@ use ciborium::Value;
 use lptr_cap_terminal::session_msg::{
     ChildEnd, ChildSummary, ClientInfo, ClientKind, ControllerInfo, Cursor, HolderState, Joined,
     MAX_BODY_BYTES, MAX_CELL_TEXT_BYTES, MAX_DATA_BYTES, MAX_LABEL_BYTES, MAX_NAME_BYTES,
-    MAX_NAME_CHARS, MAX_WORDS, NameError, ScrollbackAnswer, ScrollbackError, ScrollbackJoin,
-    SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead, check_session_name,
-    check_session_selector, decode, encode, id_selector, split_handle, split_scrollback,
-    split_session_info, split_sessions, split_snapshot,
+    MAX_NAME_CHARS, MAX_SELECTOR_BYTES, MAX_WORDS, NameError, ScrollbackAnswer, ScrollbackError,
+    ScrollbackJoin, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
+    check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
+    split_scrollback, split_session_info, split_sessions, split_snapshot,
 };
 use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
@@ -645,15 +645,18 @@ fn session_names_follow_the_rules() {
 /// A selector is a name, or `$` and an ID.
 ///
 /// A selector without `$` meets the name rules. A selector of `$` and an
-/// ID passes. A `$` with a rest that is no ID passes as well. The holder
-/// finds no session for it and answers `session_not_found`. A rest with a
-/// control character or more than 64 characters breaks the bound. A peer
-/// request with such a selector fails the decode. A `session_new` whose
-/// name starts with `$` fails the decode too.
+/// ID passes. A `$` with a rest that is no ID passes as well, also a rest
+/// longer than a name. The holder finds no session for it and answers
+/// `session_not_found`. Only the transport bound limits a `$` selector:
+/// 256 bytes and no control character. A peer request with a `$` word of
+/// 65 characters decodes. A peer request over the bound, or with a
+/// control character, fails the decode. A `session_new` whose name starts
+/// with `$` fails the decode too.
 ///
 /// Falsification: let `check_session_selector` check a `$` selector with
 /// the name rules. The selector `$0a1b2c3d` then fails with
-/// `LeadingDollar`, and its assertion goes RED.
+/// `LeadingDollar`, and its assertion goes RED. Let it bound the rest of
+/// a `$` selector by the name length, and the long word goes RED.
 #[test]
 fn selectors_follow_the_rules() {
     assert_eq!(id_selector("0a1b2c3d"), "$0a1b2c3d");
@@ -669,11 +672,21 @@ fn selectors_follow_the_rules() {
         assert_eq!(check_session_selector(good), Ok(()), "{good:?} must pass");
     }
     let long = format!("${}", "f".repeat(MAX_NAME_CHARS + 1));
+    let widest = format!("${}", "f".repeat(MAX_SELECTOR_BYTES - 1));
+    for good in [long.as_str(), widest.as_str()] {
+        assert_eq!(check_session_selector(good), Ok(()), "{good:?} must pass");
+    }
+    let over = format!("${}", "f".repeat(MAX_SELECTOR_BYTES));
     for (selector, expected) in [
         ("a:b", NameError::Colon),
         ("", NameError::Empty),
         ("$0a1b\n2c3d", NameError::Control),
-        (long.as_str(), NameError::TooLong { chars: 65 }),
+        (
+            over.as_str(),
+            NameError::SelectorTooLong {
+                bytes: MAX_SELECTOR_BYTES + 1,
+            },
+        ),
     ] {
         assert_eq!(
             check_session_selector(selector),
@@ -681,7 +694,7 @@ fn selectors_follow_the_rules() {
             "{selector:?}"
         );
     }
-    for selector in ["$0a1b2c3d", "$a:b"] {
+    for selector in ["$0a1b2c3d", "$a:b", long.as_str()] {
         let request = SessionMsg::SessionShow {
             session: selector.to_string(),
             controller: None,

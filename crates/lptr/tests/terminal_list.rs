@@ -793,45 +793,48 @@ fn setsid_child() {
 
 /// Run `show`, `stop`, `exec --session`, and `attach` of an unknown name.
 /// Check that each prints the not-found line and exits with code 1.
+///
+/// Each command runs twice: with a name, and with a `$` word of 65
+/// characters. The `$` word is longer than a name and is no ID, so the
+/// holder finds no session for it.
 async fn check_unknown(fixture: &Fixture, line: &str) {
-    let runs: [&[&str]; 4] = [
-        &["show", "nosuch"],
-        &["stop", "nosuch"],
-        &["exec", "--session", "nosuch", "--", "true"],
-        &["exec", "--session", "nosuch", "--async", "--", "true"],
-    ];
-    for arguments in runs {
-        let command = arguments.join(" ");
-        let output = terminal(fixture, 0, arguments).await;
-        assert_eq!(output.code, 1, "{command} of an unknown name exits with 1");
-        assert!(
-            squash(&output.stderr).contains(&squash(line)),
-            "{command} names the cause: {}",
-            output.stderr
+    let long = format!("${}", "f".repeat(65));
+    for word in ["nosuch", long.as_str()] {
+        let runs: [&[&str]; 4] = [
+            &["show", word],
+            &["stop", word],
+            &["exec", "--session", word, "--", "true"],
+            &["exec", "--session", word, "--async", "--", "true"],
+        ];
+        for arguments in runs {
+            let command = arguments.join(" ");
+            let output = terminal(fixture, 0, arguments).await;
+            assert_eq!(output.code, 1, "{command} of an unknown name exits with 1");
+            assert!(
+                squash(&output.stderr).contains(&squash(line)),
+                "{command} names the cause: {}",
+                output.stderr
+            );
+            assert!(output.stdout.is_empty(), "{command} prints no answer");
+        }
+        let prefix = fixture.target_prefix();
+        // The terminal is wide enough for the whole line, so no row break
+        // cuts a word of it.
+        let mut attached = PtyClient::spawn(
+            fixture.controllers[0].dir(),
+            &["terminal", "attach", &prefix, word],
+            &[],
+            200,
+            24,
         );
-        assert!(output.stdout.is_empty(), "{command} prints no answer");
+        let status = attached.wait_exit(PTY_BOUND).expect("the attach must end");
+        assert_eq!(status.code(), Some(1), "attach of {word} exits with 1");
+        assert!(
+            squash(&attached.screen_text()).contains(&squash(line)),
+            "attach names the cause: {}",
+            attached.screen_text()
+        );
     }
-    let prefix = fixture.target_prefix();
-    // The terminal is wide enough for the whole line, so no row break cuts
-    // a word of it.
-    let mut attached = PtyClient::spawn(
-        fixture.controllers[0].dir(),
-        &["terminal", "attach", &prefix, "nosuch"],
-        &[],
-        200,
-        24,
-    );
-    let status = attached.wait_exit(PTY_BOUND).expect("the attach must end");
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "attach of an unknown name exits with 1"
-    );
-    assert!(
-        squash(&attached.screen_text()).contains(&squash(line)),
-        "attach names the cause: {}",
-        attached.screen_text()
-    );
 }
 
 /// A name that no session holds gives `session_not_found`.
@@ -840,11 +843,14 @@ async fn check_unknown(fixture: &Fixture, line: &str) {
 /// `attach`, and `exec --session` with and without `--async`. Each prints
 /// the not-found line. Each exits with code 1. None of them starts a holder. With a
 /// running session `real`, each gives the same answer, and `real` runs on
-/// with its shell.
+/// with its shell. Each command also runs with a `$` word of 65
+/// characters, which is no ID and longer than a name.
 ///
 /// Falsification: let `answer_without_holder` answer `holder_unavailable`
 /// in place of `session_not_found` when no holder runs. The show without
-/// a holder then prints another line, and its assertion goes RED.
+/// a holder then prints another line, and its assertion goes RED. Let
+/// `check_session_selector` bound a `$` word by the name length. The
+/// long word then gives a usage error, and its exit assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unknown_session() {
     let fixture = Fixture::start(1).await;
