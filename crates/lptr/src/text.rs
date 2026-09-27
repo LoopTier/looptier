@@ -80,7 +80,7 @@ fn settles_the_width(c: char) -> bool {
 ///
 /// The width of a start that ends with a settling character holds for
 /// every longer start. The cut adds the width of the run after that
-/// character to it, so it never measures a whole start again. No start
+/// character to it. It thus never measures a whole start again. No start
 /// is narrower than a settled one. A settled width over the room thus
 /// ends the cut. A run over [`UNSETTLED_RUN_LIMIT`] characters ends it
 /// too.
@@ -294,9 +294,10 @@ mod tests {
     /// whole start.
     ///
     /// The texts of this case hold each rule of width that reads past
-    /// one character: a keycap, an emoji with a sign, a flag, a ligature,
-    /// the Tifinagh joiner, marks, and wide characters. Each text and
-    /// each room give the same start in both readings.
+    /// one character. These are a keycap, an emoji with a sign, and a
+    /// flag. A ligature, the Tifinagh joiner, marks, and wide characters
+    /// follow. Each text and each room give the same start in both
+    /// readings.
     ///
     /// Falsification: let a digit settle the width in
     /// `settles_the_width`. The keycap then takes the width of its digit
