@@ -629,8 +629,8 @@ mod tests {
     ///
     /// Falsification: let `sync_children_of` count a child with a handle.
     /// The count of A goes to three, and the first assertion goes RED. Let
-    /// it count the children of every Controller. The count of A goes to
-    /// three too, and the count of B goes RED.
+    /// it count the children of every Controller. The child of B then
+    /// counts for A, and the first assertion goes RED too.
     #[test]
     fn sync_children_count_by_controller_without_handle() {
         let registry = ProcessRegistry::new();
