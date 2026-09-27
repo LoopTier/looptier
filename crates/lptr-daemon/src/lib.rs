@@ -1278,7 +1278,11 @@ pub enum StreamControl {
     Consumed(u32),
     /// The flow ends. The session sends the bodies that the credit
     /// allows and then closes the stream.
-    Close,
+    ///
+    /// The session answers on the sender after it wrote the CLOSE_STREAM
+    /// frame. A session that ends first drops the sender, so a wait for
+    /// the answer ends with the session too.
+    Close(Option<tokio::sync::oneshot::Sender<()>>),
     /// The peer broke the protocol of the stream. The session closes
     /// the whole Session.
     Violation,
@@ -1369,13 +1373,24 @@ impl StreamSender {
             .map_err(|_| StreamError::SessionEnded)
     }
 
-    /// Close the stream.
+    /// Close the stream, and wait until the close is on the wire.
     ///
     /// The session sends the bodies that the credit allows, then
-    /// CLOSE_STREAM, and drops its side. A Session that already ended
-    /// needs no close.
+    /// CLOSE_STREAM, and drops its side. The call returns after the
+    /// session wrote that frame. An owner that then ends its Session
+    /// thus loses no frame of the stream. A Session that already ended
+    /// needs no close, and the call returns at once. A Session that ends
+    /// during the wait ends the wait too.
     pub async fn close(&self) {
-        let _ = self.control.send(StreamControl::Close).await;
+        let (written, answer) = tokio::sync::oneshot::channel();
+        if self
+            .control
+            .send(StreamControl::Close(Some(written)))
+            .await
+            .is_ok()
+        {
+            let _ = answer.await;
+        }
     }
 
     /// Report that the peer broke the protocol of this stream.
@@ -5071,9 +5086,27 @@ where
                                     );
                                     break SessionCloseReason::ProtocolViolation;
                                 }
-                                StreamWork::Control(StreamControl::Close) | StreamWork::Gone => {
-                                    // The owner closed the stream, or it
-                                    // dropped its handle.
+                                StreamWork::Control(StreamControl::Close(written)) => {
+                                    // The owner closed the stream. It
+                                    // learns that the close is on the
+                                    // wire only after the write.
+                                    if let Err(reason) = flush_and_close_handed_stream(
+                                        &mut stream,
+                                        &mut key_update,
+                                        &live,
+                                        &mut open_streams,
+                                        stream_id,
+                                    )
+                                    .await
+                                    {
+                                        break reason;
+                                    }
+                                    if let Some(written) = written {
+                                        let _ = written.send(());
+                                    }
+                                }
+                                StreamWork::Gone => {
+                                    // The owner dropped its handle.
                                     if let Err(reason) = flush_and_close_handed_stream(
                                         &mut stream,
                                         &mut key_update,

@@ -749,6 +749,66 @@ async fn close_passes_a_waiting_body() {
     }
 }
 
+/// A close that returned is on the wire.
+///
+/// The owner sends its last body and closes the stream. The Session then
+/// ends at once, as a revoke ends it after the last flow of the peer
+/// closed. The end of a Session wins over the work of its streams, so a
+/// frame that still waits in a channel never leaves. The peer still reads
+/// the last body and the close of the stream before the connection ends.
+///
+/// Falsification: let `StreamSender::close` (`src/lib.rs`) return right
+/// after it queues the close. The Session then ends first, and the peer
+/// reads neither frame. Add a delay of 30 ms at the top of the close arm
+/// of the session loop, and send the answer before the flush. The case
+/// goes RED again.
+#[tokio::test]
+async fn a_returned_close_is_on_the_wire() {
+    let mut fixture = Fixture::start().await;
+    let handle = fixture.open(PURPOSE).await;
+    let stream_id = handle.id;
+    assert!(matches!(
+        fixture.next_event().await,
+        MuxEvent::StreamOpened { .. }
+    ));
+
+    handle
+        .send(b"last".to_vec())
+        .await
+        .expect("the body must reach the session");
+    handle.close().await;
+    // The Session ends now, as the cancel of a revoke ends it.
+    fixture
+        .sessions
+        .lock()
+        .expect("the table lock must hold")
+        .remove(&fixture.peer_id);
+
+    let mut events = Vec::new();
+    loop {
+        match tokio::time::timeout(STEP, read_frame(&mut fixture.peer_stream)).await {
+            Ok(Ok(frame)) => {
+                if let Ok(Some(event)) = fixture.peer_session.mux_mut().process_frame(&frame) {
+                    events.push(event);
+                }
+            }
+            // The Service ended the connection.
+            Ok(Err(_)) => break,
+            Err(_) => panic!("the Session must end: {events:?}"),
+        }
+    }
+    assert!(
+        matches!(
+            events.as_slice(),
+            [
+                MuxEvent::Data { stream_id: data_id, data },
+                MuxEvent::StreamClosed { stream_id: closed_id },
+            ] if *data_id == stream_id && data == b"last" && *closed_id == stream_id
+        ),
+        "the peer reads the last body and the close before the end: {events:?}"
+    );
+}
+
 /// Many small frames of an honest peer keep the Session.
 ///
 /// The queue of the owner holds a bounded number of frames. The charge

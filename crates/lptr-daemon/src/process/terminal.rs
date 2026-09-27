@@ -1439,7 +1439,9 @@ mod tests {
                     StreamControl::Consumed(bytes) => {
                         credit.fetch_add(u64::from(bytes), Ordering::SeqCst);
                     }
-                    StreamControl::Close => {
+                    // The drop of the answer sender ends the wait of the
+                    // relay, as the end of a session does.
+                    StreamControl::Close(_) => {
                         closed.fetch_add(1, Ordering::SeqCst);
                     }
                 }
