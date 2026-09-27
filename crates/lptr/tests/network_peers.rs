@@ -40,7 +40,7 @@ fn peer_rows(peers_out: &str) -> Vec<&str> {
 /// the no-Point assertion both fail.
 #[cfg(feature = "net-tailscale")]
 #[test]
-fn tailscale_peers() {
+fn lan_tailscale_peers() {
     let hs_bin = common::headscale_bin();
 
     let dir = tempfile::TempDir::new().unwrap();
@@ -343,7 +343,7 @@ const SEED_PORT: u16 = 21010;
 /// the no-Point assertion both fail.
 #[cfg(feature = "net-easytier")]
 #[test]
-fn easytier_peers() {
+fn lan_easytier_peers() {
     let tmp1 = tempfile::TempDir::new().unwrap();
     let tmp2 = tempfile::TempDir::new().unwrap();
     let _svc1 = ServiceProcess::start(tmp1.path());
@@ -517,7 +517,7 @@ fn easytier_peers() {
 /// "joined" and the connecting assertions fail.
 #[cfg(feature = "net-easytier")]
 #[test]
-fn connecting_state_empty_peers() {
+fn lan_connecting_state_empty_peers() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _svc = ServiceProcess::start(tmp.path());
 

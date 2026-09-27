@@ -710,7 +710,7 @@ fn lan_a_live_dial_and_a_live_accept_take_the_records_of_the_overlay() {
 /// `closeNode` in `go/looptier_node.go`. The close of the server then
 /// begins while the dial stands in its gate, and the mark rises.
 #[test]
-fn a_dial_in_flight_holds_the_close_of_its_node() {
+fn lan_a_dial_in_flight_holds_the_close_of_its_node() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -806,7 +806,7 @@ fn a_dial_in_flight_holds_the_close_of_its_node() {
 /// statement. The dial then stands in the hold of that close, and it
 /// reports nothing inside `DEFERRED_REPORT_WAIT`.
 #[test]
-fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
+fn lan_a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -927,7 +927,7 @@ fn a_dial_past_the_drain_bound_takes_the_close_of_the_server() {
 /// whatever the dial count says. No dial comes after that point, so
 /// the server never closes.
 #[test]
-fn a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
+fn lan_a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -1035,7 +1035,7 @@ fn a_dial_that_returns_at_the_recheck_leaves_the_close_in_the_call() {
 /// dial then takes the close of the server, and the transfer count
 /// rises after its report.
 #[test]
-fn the_last_dial_of_two_closes_the_server_of_the_node() {
+fn lan_the_last_dial_of_two_closes_the_server_of_the_node() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let node = std::sync::Arc::new(
@@ -1192,7 +1192,7 @@ fn the_last_dial_of_two_closes_the_server_of_the_node() {
 /// `finishDeferredClose` in `go/looptier_node.go`. The failed close
 /// then reaches no log route.
 #[test]
-fn the_deferred_close_of_a_node_ends_its_log_route_last() {
+fn lan_the_deferred_close_of_a_node_ends_its_log_route_last() {
     let control = ControlFixture::start();
     let dir = tempfile::TempDir::new().expect("the temporary directory must open");
     let readers = live_log_readers();

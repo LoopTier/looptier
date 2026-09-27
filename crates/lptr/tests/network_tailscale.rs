@@ -53,7 +53,7 @@ fn control_server_host(url: &str) -> String {
 /// `network show` handler of `lptr-daemon/src/router.rs` -> the client
 /// prints no tailnet line and the tailnet assertion fails.
 #[test]
-fn add_join() {
+fn lan_add_join() {
     let hs_bin = common::headscale_bin();
     let before_tun = count_tun_devices();
     let hs = HeadscaleFixture::start(&hs_bin);
@@ -140,7 +140,7 @@ fn add_join() {
 /// Falsification: remove the rejoin logic -> the profile vanishes after
 /// restart and the show assertion fails.
 #[test]
-fn rejoin_and_errors() {
+fn lan_rejoin_and_errors() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "rejoinuser");
@@ -303,7 +303,7 @@ fn rejoin_and_errors() {
 /// the daemon router -> the message names the deadline only, and the
 /// endpoint assertion fails.
 #[test]
-fn unreachable_control_names_cause() {
+fn lan_unreachable_control_names_cause() {
     // Hold the port for the whole test. The socket binds and never
     // listens, so a connection gets a refusal.
     let closed = socket2::Socket::new(
@@ -447,7 +447,7 @@ fn unreachable_control_names_cause() {
 /// deadline arm of `rejoin_saved_profiles` -> the node log threads stay
 /// and the thread assertion fails.
 #[test]
-fn rejoin_of_unreachable_control_closes_node() {
+fn lan_rejoin_of_unreachable_control_closes_node() {
     // Hold the port for the whole test. The socket binds and never
     // listens, so a connection gets a refusal.
     let closed = socket2::Socket::new(
@@ -583,7 +583,7 @@ fn rejoin_of_unreachable_control_closes_node() {
 /// This case measures the ordinary stop. The close of a live node ends
 /// well inside the bound, so the pass proves the healthy path only. It
 /// does not prove the bound for a close that overruns the deadline.
-/// [`stop_bound_with_a_slow_close`] holds that positive control.
+/// [`lan_stop_bound_with_a_slow_close`] holds that positive control.
 ///
 /// Falsification: give the service the slow-close hook
 /// (`LPTR_TEST_SLOW_CLOSE_SECS=30`) and take the per-stack timeout out
@@ -591,7 +591,7 @@ fn rejoin_of_unreachable_control_closes_node() {
 /// and the time assertion fails. The hook alone leaves this case
 /// green: the service abandons the close at the deadline.
 #[test]
-fn stop_bound_with_one_joined_profile() {
+fn lan_stop_bound_with_one_joined_profile() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "stopuser");
@@ -678,7 +678,7 @@ const SLOW_CLOSE_SECS: &str = "30";
 /// runs the close a second time, on the thread of the drop. The
 /// shutdown waits for that thread, and the time assertion fails.
 #[test]
-fn stop_bound_with_a_slow_close() {
+fn lan_stop_bound_with_a_slow_close() {
     let hs_bin = common::headscale_bin();
     let hs = HeadscaleFixture::start(&hs_bin);
     let key = hs.create_user_and_key(&hs_bin, "slowuser");
