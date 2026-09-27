@@ -585,10 +585,17 @@ impl TerminalService {
         };
         // A holder answers, so the mirror can follow it. The start of a
         // feed runs beside the flow: a stalled holder holds no request.
+        // An exec start waits for the feed first. The feed writes the end
+        // line of each exec child, so it must follow the holder before the
+        // child starts.
         let mirror = Arc::clone(&self.mirror);
-        tokio::spawn(async move {
+        if matches!(request, SessionMsg::ExecStart { .. }) {
             mirror.ensure().await;
-        });
+        } else {
+            tokio::spawn(async move {
+                mirror.ensure().await;
+            });
+        }
         let mut flow = Flow::new(&request);
         #[cfg(test)]
         self.hold_at(HandoffPoint::BeforeAdmit, &request).await;
@@ -727,10 +734,10 @@ impl TerminalService {
                             exec_child = Some(id.clone());
                         }
                         // The holder drops the child from its feed before
-                        // the end, so this wait is short.
-                        SessionMsg::ExecExit { code, signal } => {
+                        // the end, so this wait is short. The feed writes
+                        // the end line of the child before that drop.
+                        SessionMsg::ExecExit { .. } => {
                             if let Some(child) = &exec_child {
-                                log_exec_end(&peer, child, exit_end(*code, *signal));
                                 self.mirror.settle(child, false).await;
                             }
                         }
@@ -1016,10 +1023,11 @@ fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
 
 /// Write the log line of the end of one exec child.
 ///
-/// The line holds the short ID of the peer, the process ID of the child,
-/// and its exit status alone: a code, a signal, or `none` for a child
-/// that left before its end. The relay writes the line of a streamed
-/// child, and the mirror feed the line of an asynchronous child.
+/// The line holds the short ID of the peer and the process ID of the
+/// child. It also holds the exit status alone: a code, a signal, or
+/// `none` for a child that left before its end. The mirror feed writes
+/// the line of every child when the holder reports its end. The line
+/// thus also comes when the stream of a child closed before its exit.
 pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {
     let status = match end {
         Some(ChildEnd::Signal(signal)) => format!("signal {signal}"),
@@ -1027,18 +1035,6 @@ pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {
         None => "none".to_string(),
     };
     tracing::debug!(peer = %peer, process = %id, status = %status, "exec end");
-}
-
-/// The end of a streamed child, from its `exec_exit` message.
-///
-/// A signal wins over a code. The codec refuses a message with both or
-/// with neither, so the last arm only keeps the match whole.
-fn exit_end(code: Option<i32>, signal: Option<i32>) -> Option<ChildEnd> {
-    match (code, signal) {
-        (_, Some(signal)) => Some(ChildEnd::Signal(signal)),
-        (Some(code), None) => Some(ChildEnd::Code(code)),
-        (None, None) => None,
-    }
 }
 
 /// The longest file name of a shell that a log line holds.
@@ -2310,11 +2306,14 @@ mod tests {
     /// streamed child prints its marker. The debug log then holds one
     /// `exec start` line per child. The line names the peer and the child.
     /// It also holds the first word and the byte length. It holds one
-    /// `exec end` line for the streamed child with its exit code. No line
-    /// holds a marker.
+    /// `exec end` line per child with its exit code. The line of the
+    /// streamed child comes before its exit reaches the Controller. No
+    /// line holds a marker.
     ///
     /// Falsification: drop the `log_exec_start` call of `exec_started`.
     /// The streamed child then has no start line, and the count assertion
+    /// goes RED. Let the feed follow the asynchronous children only. The
+    /// streamed child then has no end line, and the first end assertion
     /// goes RED.
     #[tokio::test]
     async fn exec_children_log_their_start_and_end() {
@@ -2367,6 +2366,13 @@ mod tests {
             });
             ids.push(id.expect("the child must start"));
             if !run_async {
+                let text =
+                    String::from_utf8_lossy(&sink.0.lock().unwrap_or_else(PoisonError::into_inner))
+                        .into_owned();
+                assert!(
+                    text.lines().any(|line| line.contains("exec end")),
+                    "the end line comes before the exit reaches the Controller: {text}"
+                );
                 assert!(
                     messages.iter().any(|message| matches!(
                         message,
@@ -2376,6 +2382,18 @@ mod tests {
                     "the child prints its marker: {messages:?}"
                 );
             }
+        }
+        // The asynchronous child ends by itself, and the feed writes its
+        // end line.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let text =
+                String::from_utf8_lossy(&sink.0.lock().unwrap_or_else(PoisonError::into_inner))
+                    .into_owned();
+            if text.matches("exec end").count() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
         stop_holder(stop_tx, holder).await;
 
@@ -2390,7 +2408,7 @@ mod tests {
             .filter(|line| line.contains("exec end"))
             .collect();
         assert_eq!(starts.len(), 2, "one start line per child: {text}");
-        assert_eq!(ends.len(), 1, "one end line of the streamed child: {text}");
+        assert_eq!(ends.len(), 2, "one end line per child: {text}");
         for (line, (id, first, bytes)) in starts.iter().zip([
             (&ids[0], "echo", "echo streamed-marker-42".len()),
             (&ids[1], "true", "true queued-marker-42".len()),
@@ -2406,16 +2424,19 @@ mod tests {
                 "the length: {line}"
             );
         }
-        assert!(
-            ends[0].contains(&format!("process={}", ids[0])),
-            "{}",
-            ends[0]
-        );
-        assert!(
-            ends[0].contains("status=code 0"),
-            "the exit code: {}",
-            ends[0]
-        );
+        for id in &ids {
+            let lines: Vec<&&str> = ends
+                .iter()
+                .filter(|line| line.contains(&format!("process={id}")))
+                .collect();
+            assert_eq!(lines.len(), 1, "one end line of {id}: {text}");
+            assert!(lines[0].contains(&peer.short()), "the peer: {}", lines[0]);
+            assert!(
+                lines[0].contains("status=code 0"),
+                "the exit code: {}",
+                lines[0]
+            );
+        }
         assert!(
             !text.contains("marker-42"),
             "no line holds a marker: {text}"

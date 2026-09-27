@@ -6448,6 +6448,45 @@ mod tests {
         fixture.stop().await;
     }
 
+    /// An exec start reaches the holder only after the mirror feed follows
+    /// the holder.
+    ///
+    /// The feed writes the end line of each exec child. A child that ends
+    /// before the feed follows the holder would get no end line. The relay
+    /// therefore starts the feed and waits for it before the admission of
+    /// an exec start. At the admission the mirror already shows the
+    /// terminal session of the holder.
+    ///
+    /// The runtime of the case has one thread, so a feed that starts beside
+    /// the relay has not run when the case looks.
+    ///
+    /// Falsification: let the relay start the feed beside an exec start, as
+    /// it does for every other request. At the admission the feed then
+    /// still connects, and the row assertion goes RED.
+    #[tokio::test]
+    async fn an_exec_start_waits_for_the_mirror_feed() {
+        use crate::process::terminal::HandoffPoint;
+        let fixture = HandoffFixture::start(HandoffPoint::BeforeAdmit).await;
+        fixture.start_exec(false, 0).await;
+        let sessions: Vec<String> = fixture
+            .daemon
+            .processes()
+            .rows(None)
+            .iter()
+            .filter_map(|row| match row {
+                ProcessRow::Holder(entry) if !entry.child => Some(entry.id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            sessions.len(),
+            1,
+            "the mirror shows the session before the admission"
+        );
+        fixture.hold.release.notify_one();
+        fixture.stop().await;
+    }
+
     /// The Service registers the terminal provider at its start.
     ///
     /// Every Service serves the terminal capability. A peer with a

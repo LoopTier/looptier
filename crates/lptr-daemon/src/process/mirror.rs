@@ -202,11 +202,11 @@ async fn follow_holder(
         Ok((connection, mut entries)) => {
             // The feed holds the events after the list. They apply after
             // the children, so a child that ended in between leaves again.
-            let (children, queued) = read_children(&data_dir, &entries).await;
+            let (children, followed) = read_children(&data_dir, &entries).await;
             entries.extend(children);
             processes.mirror_replace(entries);
             report.send_replace(FeedState::Running);
-            run_feed(connection, &processes, queued).await;
+            run_feed(connection, &processes, followed).await;
         }
         Err(error) => {
             if !matches!(error, FeedError::Holder(HolderError::NotRunning { .. })) {
@@ -248,39 +248,39 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
     }
 }
 
-/// The asynchronous exec children that a feed follows, by child ID.
+/// The exec children that a feed follows, by child ID.
 ///
 /// The value is the short ID of the Controller that started the child.
-/// The Service writes the end line of such a child when the feed reports
-/// its end. A streamed child gets its end line from its relay.
-type QueuedChildren = HashMap<String, String>;
+/// The Service writes the end line of each such child when the feed
+/// reports its end, with the end from the event. Each path of a child
+/// thus gets one end line: the exit on its stream, the close of its
+/// stream before the exit, and the end of an asynchronous child.
+type FollowedChildren = HashMap<String, String>;
 
 /// Read the running exec children of the listed sessions.
 ///
 /// One show answer per session gives its children. A session that ended
 /// since the list gives none. A show that fails, or that passes
 /// [`LIST_BOUND`], gives none too. The feed events that follow still add
-/// each child that starts later. The answer also names the asynchronous
-/// children among them.
+/// each child that starts later. The answer also names the children
+/// that the feed follows from here on.
 async fn read_children(
     data_dir: &std::path::Path,
     sessions: &[HolderEntry],
-) -> (Vec<HolderEntry>, QueuedChildren) {
+) -> (Vec<HolderEntry>, FollowedChildren) {
     let mut children = Vec::new();
-    let mut queued = QueuedChildren::new();
+    let mut followed = FollowedChildren::new();
     for session in sessions {
         if let Ok(Ok(found)) =
             tokio::time::timeout(LIST_BOUND, show_children(data_dir, &session.id)).await
         {
             for child in found {
                 children.push(child_entry(&child));
-                if child.handle.is_some() {
-                    queued.insert(child.id, child.controller.short_id);
-                }
+                followed.insert(child.id, child.controller.short_id);
             }
         }
     }
-    (children, queued)
+    (children, followed)
 }
 
 /// Read the running children of one session from its show answer.
@@ -319,13 +319,17 @@ async fn show_children(
 /// empties, and the next [`HolderMirror::ensure`] reads the list again.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
-/// mirror gives its session end line. The end of an asynchronous child
-/// gives its exec end line, with the end from the event. Each line comes
-/// at most once: only a removal of a mirrored entry writes one.
+/// mirror gives its session end line. The end of an exec child that the
+/// feed follows gives its exec end line, with the end from the event.
+/// Each line comes at most once: only a removal of a mirrored entry
+/// writes one.
+///
+/// The end line comes before the removal of the row. A relay that waits
+/// for the removal thus finds the line written.
 async fn run_feed(
     mut connection: HolderConnection,
     processes: &ProcessRegistry,
-    mut queued: QueuedChildren,
+    mut followed: FollowedChildren,
 ) {
     loop {
         match connection.recv().await {
@@ -341,16 +345,14 @@ async fn run_feed(
             Ok(SessionMsg::ChildAdded { child }) => {
                 if child.end.is_none() {
                     processes.mirror_add(child_entry(&child));
-                    if child.handle.is_some() {
-                        queued.insert(child.id, child.controller.short_id);
-                    }
+                    followed.insert(child.id, child.controller.short_id);
                 }
             }
             Ok(SessionMsg::ChildRemoved { id, end }) => {
-                processes.mirror_remove(&id);
-                if let Some(peer) = queued.remove(&id) {
+                if let Some(peer) = followed.remove(&id) {
                     log_exec_end(&peer, &id, end);
                 }
+                processes.mirror_remove(&id);
             }
             _ => break,
         }

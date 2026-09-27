@@ -10,9 +10,9 @@ use std::os::unix::fs::PermissionsExt;
 
 use std::time::{Duration, Instant};
 
-use common::holders::{HolderGuard, children_of, holder_pids};
+use common::holders::{HolderGuard, children_of, holder_pids, send_signal};
 use common::pty::{PTY_BOUND, PtyClient};
-use common::services::{Fixture, Output};
+use common::services::{Fixture, Guard, Output, wait_for_output};
 use lptr::client::{open_connection, read_server_msg, send_request};
 use lptr::i18n::Catalog;
 use lptr_cap_terminal::session_msg::MAX_NAME_CHARS;
@@ -1612,7 +1612,10 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// `-d` and `/bin/sh`. A synchronous exec in `logs` ends with 3 (the flow
 /// of `sync_in_pane_directory`). An asynchronous exec ends with 5, and its
 /// result read gives the output (the flow of `async_handle_and_result`).
-/// A second asynchronous exec runs when both sessions stop.
+/// A second asynchronous exec runs when both sessions stop. A third
+/// synchronous exec traps SIGTERM, and Ctrl-C of its command line closes
+/// its stream before its exit. The trap ends the child with 7 one second
+/// later.
 ///
 /// Expected: no line holds the marker, and no command output does on
 /// its error stream. Each start and each end of the two sessions has one
@@ -1621,8 +1624,9 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// ID, the short ID of the Controller, and the kind. `-d` gives no
 /// attach. Each pause that the client received has one line. Each exec
 /// child has one start line with its first word. It has one end line
-/// with its end: code 3, code 5, or `none`. The child that left with its
-/// session gives `none`.
+/// with its end: code 3, code 5, code 7, or `none`. The child that left
+/// with its session gives `none`. The child whose stream closed first
+/// gives code 7.
 ///
 /// Falsification: drop the `log_session_end` call of the mirror feed. The
 /// end lines stay missing, and their count goes RED. Let the drop of
@@ -1630,6 +1634,10 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// `child_removed` of the holder table no end. The end line of the
 /// asynchronous child then reads `none`, and its check goes RED. Log the
 /// whole command text in the exec start line. The marker check goes RED.
+/// Let the feed write the end lines of asynchronous children only, and
+/// the relay the line of a streamed child at its exit. The child whose
+/// stream closed first then has no end line, and the code 7 count goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn logs_hold_no_content() {
     use tracing_subscriber::util::SubscriberInitExt;
@@ -1797,6 +1805,47 @@ async fn logs_hold_no_content() {
     assert_eq!(late.code, 0, "the second child queues: {}", late.stderr);
     stderr.push(late.stderr);
 
+    // Ctrl-C closes the stream of a synchronous child before its exit.
+    // The trap of the child ends it with 7 one second later.
+    let mut command = Fixture::command(fixture.controllers[0].dir(), "C");
+    command.args([
+        "terminal",
+        "exec",
+        &prefix,
+        "--session",
+        "logs",
+        "--",
+        "trap",
+        "'sleep 1; exit 7'",
+        "TERM;",
+        ":",
+        &format!("{CONTENT_MARKER}-cut;"),
+        "while",
+        ":;",
+        "do",
+        "sleep",
+        "0.2;",
+        "done",
+    ]);
+    let cut = Guard::new(command.spawn().expect("the lptr binary must start"));
+    let started = sink
+        .wait_lines("exec start", &[&peer, "first=trap"], 1)
+        .await;
+    assert_eq!(started.len(), 1, "the child starts: {}", sink.text());
+    send_signal(cut.pid().expect("the command runs"), libc::SIGINT);
+    let cut = wait_for_output(cut).await;
+    assert_eq!(cut.code, 130, "Ctrl-C exits with 130: {}", cut.stderr);
+    stderr.push(cut.stderr);
+    let ended = sink
+        .wait_lines("exec end", &[&peer, "status=code 7"], 1)
+        .await;
+    assert_eq!(
+        ended.len(),
+        1,
+        "the child ends by its trap: {}",
+        sink.text()
+    );
+
     let list = list_json(&fixture).await;
     let sessions = list["sessions"]
         .as_array()
@@ -1828,7 +1877,7 @@ async fn logs_hold_no_content() {
 
     // Each count first reaches its number within the bound. A quiet time
     // then shows that no line comes twice.
-    let counts: [(&str, Vec<&str>, usize); 11] = [
+    let counts: [(&str, Vec<&str>, usize); 12] = [
         ("terminal session start", vec![&logs_id, &logs_shell], 1),
         ("terminal session start", vec![&side_id, "shell=sh"], 1),
         ("terminal session end", vec![&logs_id, &logs_shell], 1),
@@ -1852,10 +1901,12 @@ async fn logs_hold_no_content() {
         ),
         ("exec start", vec![&peer, "first=echo"], 2),
         ("exec start", vec![&peer, "first=sleep"], 1),
+        ("exec start", vec![&peer, "first=trap"], 1),
     ];
-    let ends: [(&str, usize); 3] = [
+    let ends: [(&str, usize); 4] = [
         ("status=code 3", 1),
         ("status=code 5", 1),
+        ("status=code 7", 1),
         ("status=none", 1),
     ];
     for (message, fields, count) in &counts {
@@ -1886,8 +1937,8 @@ async fn logs_hold_no_content() {
         ("terminal attach", 2),
         ("terminal detach", 2),
         ("terminal pause", pauses),
-        ("exec start", 3),
-        ("exec end", 3),
+        ("exec start", 4),
+        ("exec end", 4),
     ] {
         assert_eq!(
             sink.lines_of(message, &[&peer]).len(),
