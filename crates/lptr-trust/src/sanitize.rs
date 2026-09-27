@@ -176,8 +176,7 @@ const HIDDEN_RANGES: &[(char, char)] = &[
     ('\u{17B4}', '\u{17B5}'),    // Khmer inherent vowels
     ('\u{180B}', '\u{180F}'),    // Mongolian selectors and vowel separator
     ('\u{200B}', '\u{200F}'),    // zero-width and directional marks
-    ('\u{2028}', '\u{2029}'),    // line and paragraph separators
-    ('\u{202A}', '\u{202E}'),    // bidirectional embedding and override
+    ('\u{2028}', '\u{202E}'),    // line separators, bidirectional embedding and override
     ('\u{2060}', '\u{206F}'),    // word joiner, invisible operators, isolates
     ('\u{3164}', '\u{3164}'),    // Hangul filler
     ('\u{E000}', '\u{F8FF}'),    // private use area
@@ -313,14 +312,25 @@ mod tests {
     ///
     /// A lookup reads the table as a list of closed ranges. Each range
     /// must start after the end of the range before it. Two ranges
-    /// that touch would say one thing twice.
+    /// that overlap would say one thing twice. Two ranges that touch
+    /// are one range, so the table holds a gap between any two.
+    ///
+    /// Falsification: split the range of the line separators in
+    /// `HIDDEN_RANGES` before U+202A. The two parts touch, and the gap
+    /// assertion goes RED.
     #[test]
     fn the_table_of_hidden_ranges_stands_in_order() {
+        for &(start, end) in HIDDEN_RANGES {
+            assert!(start <= end, "the range {start:?} to {end:?} is empty");
+        }
         for neighbours in HIDDEN_RANGES.windows(2) {
             let (_, last) = neighbours[0];
-            let (next, end) = neighbours[1];
+            let (next, _) = neighbours[1];
             assert!(last < next, "the range after {last:?} starts at {next:?}");
-            assert!(next <= end, "the range {next:?} to {end:?} is empty");
+            assert!(
+                u32::from(next) - u32::from(last) > 1,
+                "the range that ends at {last:?} touches the range at {next:?}"
+            );
         }
     }
 
