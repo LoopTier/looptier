@@ -969,9 +969,12 @@ async fn a_busy_stream_starves_no_other_stream() {
 /// every frame and gives no credit back. The Target therefore sends one
 /// window and stops, and the command blocks on its pipe.
 ///
-/// Falsification: let `read_holder` (`src/process/terminal.rs`) read
-/// the holder before it takes the credit. The Target then sends far more
-/// than one window and the case goes RED.
+/// Falsification: let `build_data_frame` of the mux
+/// (`lptr-secure/src/mux.rs`) skip the send credit, and let
+/// `read_holder` (`src/process/terminal.rs`) read the holder without the
+/// credit of its window. The Target then sends past one window and the
+/// case goes RED. The mux alone holds the wire at one window, so either
+/// mutation alone leaves the case GREEN.
 #[tokio::test]
 async fn slow_consumer_holds_target_at_one_mib() {
     let mut fixture = ExecFixture::start().await;
@@ -1082,11 +1085,13 @@ async fn credit_refill_resumes_output() {
 /// and no grant is on the wire. It grants one window there and counts
 /// the bytes of the stall that follows.
 ///
-/// Falsification: drop the `min(self.ceiling)` of `CreditWindow::give`
-/// (`lptr-cap-terminal/src/spawn.rs`) and the window of the Target
-/// grows past its first size. The exact byte count of the stall then
-/// passes the window. The mux of the Session bounds the wire in the
-/// same run. This case therefore reads the flow, and
+/// Falsification: let `build_data_frame` of the mux
+/// (`lptr-secure/src/mux.rs`) skip the send credit, and let
+/// `read_holder` (`src/process/terminal.rs`) read the holder without the
+/// credit of its window. The stall then passes one window and the case
+/// goes RED. A window of the relay without its ceiling leaves the case
+/// GREEN: the mux of the Session bounds the wire in the same run. This
+/// case therefore reads the flow, and
 /// `lptr-cap-terminal::spawn::the_credit_window_never_passes_its_first_size`
 /// reads the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

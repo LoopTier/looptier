@@ -769,8 +769,10 @@ fn deaf_member(pid_file: &Path) -> String {
 /// operating system.
 ///
 /// Falsification: let `group_member_lives` (`src/spawn.rs`) answer
-/// false for every group. The member then survives the command and the
-/// case goes RED.
+/// false for every group, and drop the last SIGKILL of `job::run`
+/// (`src/holder/job.rs`). The member then survives the command and the
+/// case goes RED. Either mutation alone leaves the case GREEN: the last
+/// SIGKILL also reaches a member that the read of the group missed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_member_with_closed_pipes_meets_the_end() {
     let home = tempfile::TempDir::new().expect("the home must exist");
