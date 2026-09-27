@@ -9,6 +9,7 @@ mod common;
 
 use common::exec::ExecFixture;
 use common::{Party, accept_as, dial_as};
+use lptr_cap_terminal::session_msg::SessionMsg;
 use lptr_daemon::{STREAM_INBOUND_DEPTH, SessionCmd, StreamEvent, StreamHandle, run_session};
 use lptr_identity::DeviceId;
 use lptr_proto::{INITIAL_STREAM_CREDIT, MAX_FRAME_PAYLOAD, MessageType, encode_inner_header};
@@ -968,12 +969,10 @@ async fn a_busy_stream_starves_no_other_stream() {
 /// every frame and gives no credit back. The Target therefore sends one
 /// window and stops, and the command blocks on its pipe.
 ///
-/// Falsification: let `read_pipe`
-/// (`lptr-cap-terminal/src/spawn.rs`) read before it takes the credit.
-/// The Target then sends far more than one window and the case goes
-/// RED.
+/// Falsification: let `read_holder` (`src/process/terminal.rs`) read
+/// the holder before it takes the credit. The Target then sends far more
+/// than one window and the case goes RED.
 #[tokio::test]
-#[ignore = "the Service refuses the earlier exec form on the wire; this test leaves with that form"]
 async fn slow_consumer_holds_target_at_one_mib() {
     let mut fixture = ExecFixture::start().await;
     // The Controller reads the frames and grants nothing.
@@ -990,8 +989,8 @@ async fn slow_consumer_holds_target_at_one_mib() {
         .await
     {
         match message {
-            lptr_cap_terminal::ExecMsg::Started { .. } => started = true,
-            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
+            SessionMsg::ExecStarted { .. } => started = true,
+            SessionMsg::ExecOutput { data, .. } => received += data.len(),
             other => panic!("the Target must send no {}", other.kind()),
         }
     }
@@ -1007,7 +1006,7 @@ async fn slow_consumer_holds_target_at_one_mib() {
     // The command still stands: it waits on its pipe, and the registry
     // holds its entry.
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         1,
         "the command must wait on its pipe"
     );
@@ -1019,11 +1018,10 @@ async fn slow_consumer_holds_target_at_one_mib() {
 /// of the bytes that it took. Every byte of the command then arrives,
 /// and the exit status follows.
 ///
-/// Falsification: drop the `give` call of the credit arm of `inbound`
-/// (`lptr-cap-terminal/src/provider.rs`). The output then stays at one
-/// window and the case goes RED at the bound.
+/// Falsification: drop the `window.give` call of the credit arm of the
+/// relay (`src/process/terminal.rs`). The output then stays at one
+/// window and the case goes RED.
 #[tokio::test]
-#[ignore = "the Service refuses the earlier exec form on the wire; this test leaves with that form"]
 async fn credit_refill_resumes_output() {
     /// The output of the command: sixteen windows.
     const TOTAL: usize = 16 * 1024 * 1024;
@@ -1058,9 +1056,9 @@ async fn credit_refill_resumes_output() {
             continue;
         };
         match message {
-            lptr_cap_terminal::ExecMsg::Started { .. } => {}
-            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
-            lptr_cap_terminal::ExecMsg::Exit { code: end, .. } => {
+            SessionMsg::ExecStarted { .. } => {}
+            SessionMsg::ExecOutput { data, .. } => received += data.len(),
+            SessionMsg::ExecExit { code: end, .. } => {
                 code = end;
                 break;
             }
@@ -1092,7 +1090,6 @@ async fn credit_refill_resumes_output() {
 /// `lptr-cap-terminal::spawn::the_credit_window_never_passes_its_first_size`
 /// reads the window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "the Service refuses the earlier exec form on the wire; this test leaves with that form"]
 async fn small_frames_refill_then_stall_holds_one_window() {
     /// How many small frames the Controller refills.
     const SMALL_FRAMES: usize = 40;
@@ -1122,11 +1119,11 @@ async fn small_frames_refill_then_stall_holds_one_window() {
             break;
         };
         match message {
-            lptr_cap_terminal::ExecMsg::Started { .. } => {}
-            lptr_cap_terminal::ExecMsg::Output { data, .. } if data.len() <= SMALL_BYTES => {
+            SessionMsg::ExecStarted { .. } => {}
+            SessionMsg::ExecOutput { data, .. } if data.len() <= SMALL_BYTES => {
                 small += 1;
             }
-            lptr_cap_terminal::ExecMsg::Output { .. } => break,
+            SessionMsg::ExecOutput { .. } => break,
             other => panic!("the Target must send no {}", other.kind()),
         }
     }
@@ -1145,7 +1142,7 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         .await
     {
         match message {
-            lptr_cap_terminal::ExecMsg::Output { .. } => continue,
+            SessionMsg::ExecOutput { .. } => continue,
             other => panic!("the Target must send no {}", other.kind()),
         }
     }
@@ -1160,7 +1157,7 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         .await
     {
         match message {
-            lptr_cap_terminal::ExecMsg::Output { data, .. } => received += data.len(),
+            SessionMsg::ExecOutput { data, .. } => received += data.len(),
             other => panic!("the Target must send no {}", other.kind()),
         }
     }
@@ -1175,7 +1172,7 @@ async fn small_frames_refill_then_stall_holds_one_window() {
 
     // The command still stands, and the flow moves at the next credit.
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         1,
         "the command must wait on its pipe"
     );
@@ -1186,7 +1183,7 @@ async fn small_frames_refill_then_stall_holds_one_window() {
         .try_next_message(stream_id, Duration::from_secs(10))
         .await;
     assert!(
-        matches!(more, Some(lptr_cap_terminal::ExecMsg::Output { .. })),
+        matches!(more, Some(SessionMsg::ExecOutput { .. })),
         "the credit must start the output again: {more:?}"
     );
 
@@ -1388,14 +1385,14 @@ impl ControllerFixture {
     }
 
     /// Read one exec message of the Service.
-    async fn next_exec_message(&mut self, stream_id: u32) -> lptr_cap_terminal::ExecMsg {
+    async fn next_exec_message(&mut self, stream_id: u32) -> SessionMsg {
         loop {
             match self.next_event().await {
                 MuxEvent::Data {
                     stream_id: id,
                     data,
                 } if id == stream_id => {
-                    return lptr_cap_terminal::wire::decode(&data)
+                    return lptr_cap_terminal::session_msg::decode(&data)
                         .expect("the message must decode");
                 }
                 // The credit of the Service carries no message.
@@ -1406,8 +1403,9 @@ impl ControllerFixture {
     }
 
     /// Send one exec message to the Service.
-    async fn send_exec_message(&mut self, stream_id: u32, message: &lptr_cap_terminal::ExecMsg) {
-        let body = lptr_cap_terminal::wire::encode(message).expect("the message must encode");
+    async fn send_exec_message(&mut self, stream_id: u32, message: &SessionMsg) {
+        let body =
+            lptr_cap_terminal::session_msg::encode(message).expect("the message must encode");
         self.send_body(stream_id, &body).await;
     }
 
@@ -1417,11 +1415,12 @@ impl ControllerFixture {
     async fn send_until_the_credit_runs_out(&mut self, stream_id: u32) -> usize {
         let mut sent = 0usize;
         loop {
-            let message = lptr_cap_terminal::ExecMsg::Output {
+            let message = SessionMsg::ExecOutput {
                 fd: 1,
                 data: vec![7u8; OUTPUT_BLOCK],
             };
-            let body = lptr_cap_terminal::wire::encode(&message).expect("the message must encode");
+            let body =
+                lptr_cap_terminal::session_msg::encode(&message).expect("the message must encode");
             let Ok(frame) = self.session.mux_mut().build_data_frame(stream_id, &body) else {
                 return sent;
             };
@@ -1513,7 +1512,7 @@ async fn the_controller_log_holds_no_command_text() {
     fixture.send_request(&format!("echo {MARKER}")).await;
     let stream_id = fixture.admit_exec_stream().await;
     match fixture.next_exec_message(stream_id).await {
-        lptr_cap_terminal::ExecMsg::Start { words, .. } => {
+        SessionMsg::ExecStart { words, .. } => {
             assert_eq!(
                 words,
                 vec![format!("echo {MARKER}")],
@@ -1525,7 +1524,7 @@ async fn the_controller_log_holds_no_command_text() {
     fixture
         .send_exec_message(
             stream_id,
-            &lptr_cap_terminal::ExecMsg::Output {
+            &SessionMsg::ExecOutput {
                 fd: 1,
                 data: format!("{MARKER}\n").into_bytes(),
             },
@@ -1591,8 +1590,10 @@ async fn the_gate_answer_gives_its_credit_back() {
                 stream_id: id,
                 data,
             } if id == stream_id => {
-                match lptr_cap_terminal::wire::decode(&data).expect("the message must decode") {
-                    lptr_cap_terminal::ExecMsg::Start { .. } => break,
+                match lptr_cap_terminal::session_msg::decode(&data)
+                    .expect("the message must decode")
+                {
+                    SessionMsg::ExecStart { .. } => break,
                     other => panic!("the Service must send the start, got {}", other.kind()),
                 }
             }
@@ -1634,7 +1635,7 @@ async fn slow_ipc_client_withholds_credit() {
 
     let stream_id = fixture.admit_exec_stream().await;
     match fixture.next_exec_message(stream_id).await {
-        lptr_cap_terminal::ExecMsg::Start { words, .. } => {
+        SessionMsg::ExecStart { words, .. } => {
             assert_eq!(
                 words,
                 vec!["true".to_string()],
@@ -1646,8 +1647,9 @@ async fn slow_ipc_client_withholds_credit() {
     fixture
         .send_exec_message(
             stream_id,
-            &lptr_cap_terminal::ExecMsg::Started {
+            &SessionMsg::ExecStarted {
                 id: "abcd1234".to_string(),
+                handle: None,
             },
         )
         .await;
@@ -1687,7 +1689,7 @@ async fn slow_ipc_client_withholds_credit() {
         "the Service must keep the Session of a slow client"
     );
     assert_eq!(
-        fixture.daemon.processes().len(),
+        fixture.daemon.processes().row_count(),
         0,
         "the Controller runs no process of its own"
     );

@@ -2216,11 +2216,22 @@ mod tests {
             tmp.path().join("data"),
         ));
         let marker = tmp.path().join("run-by-the-earlier-form");
-        let start = lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
-            words: vec![format!("touch {}", marker.display())],
-            cwd: None,
-        })
-        .expect("the message must encode");
+        // The earlier form: `exec_start` with its words alone. The
+        // codec of this crate no longer holds that form, so the case
+        // writes the body by hand, as a hostile peer does.
+        let text = |word: &str| ciborium::Value::Text(word.to_string());
+        let mut start = Vec::new();
+        ciborium::into_writer(
+            &ciborium::Value::Map(vec![
+                (text("type"), text("exec_start")),
+                (
+                    text("words"),
+                    ciborium::Value::Array(vec![text(&format!("touch {}", marker.display()))]),
+                ),
+            ]),
+            &mut start,
+        )
+        .expect("the body must encode");
         let (handle, mut hostile) = stream(1);
         service.serve(
             handle,
@@ -2244,10 +2255,7 @@ mod tests {
             "the earlier form is a protocol violation"
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
-        assert!(
-            service.processes().list(None).is_empty(),
-            "no registry entry"
-        );
+        assert_eq!(service.processes().row_count(), 0, "no registry row");
         assert!(
             !marker.exists(),
             "the command of the earlier form never runs"

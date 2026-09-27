@@ -16,7 +16,7 @@ use lptr_cap_terminal::session_msg::{
     check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
     split_scrollback, split_session_info, split_sessions, split_snapshot,
 };
-use lptr_cap_terminal::wire::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
+use lptr_cap_terminal::session_msg::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
 /// A Controller identity for the samples.
 fn controller(name: &str) -> ControllerInfo {

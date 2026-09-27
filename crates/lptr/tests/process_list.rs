@@ -678,10 +678,9 @@ async fn lan_show_json_shape() {
 /// The row stands before the command wrote one byte. It stands until
 /// the exit, and it leaves inside one second after it.
 ///
-/// Falsification: register the entry after the spawn in
-/// `TerminalProvider::handle` (`lptr-cap-terminal/src/provider.rs`).
-/// The first row sample then arrives after the spawn, and the byte
-/// assertion goes RED.
+/// Falsification: let `run_feed` of the registry mirror
+/// (`lptr-daemon/src/process/mirror.rs`) skip `child_added`. The row
+/// then never stands, and the first row assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_entry_present_from_spawn_to_exit() {
     let fixture = Fixture::start(1).await;

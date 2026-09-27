@@ -823,11 +823,39 @@ pub async fn serve_until(
     data_dir: &Path,
     stop: impl Future<Output = ()>,
 ) -> Result<(), HolderError> {
+    serve_user_until(data_dir, None, stop).await
+}
+
+/// Serve the holder of one data directory for a chosen user. Test use
+/// only.
+///
+/// The call works as [`serve_until`] does. The holder starts every shell
+/// and every exec child with the login shell, the home, and the name of
+/// `user`. A case thus gives its children a home of its own. `None`
+/// takes the passwd entry of this process, as [`serve_until`] does.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn serve_as_until(
+    data_dir: &Path,
+    user: LoginShell,
+    stop: impl Future<Output = ()>,
+) -> Result<(), HolderError> {
+    serve_user_until(data_dir, Some(user), stop).await
+}
+
+/// Take the lock, serve until `stop` ends, and remove the socket.
+async fn serve_user_until(
+    data_dir: &Path,
+    user: Option<LoginShell>,
+    stop: impl Future<Output = ()>,
+) -> Result<(), HolderError> {
     socket::ensure_data_dir(data_dir)?;
     let Some(lock) = socket::take_lock(data_dir)? else {
         return Ok(());
     };
-    let holder = Holder::for_this_user(data_dir);
+    let holder = match user {
+        Some(user) => Holder::new(user, Some(data_dir.to_path_buf())),
+        None => Holder::for_this_user(data_dir),
+    };
     let result = serve(data_dir, &lock, holder, service_uid(), stop).await;
     socket::remove_socket(data_dir);
     drop(lock);
@@ -2957,7 +2985,7 @@ mod tests {
         let mut err = Vec::new();
         for answer in answers {
             if let SessionMsg::ExecOutput { fd, data } = answer {
-                if *fd == crate::wire::FD_STDOUT {
+                if *fd == crate::session_msg::FD_STDOUT {
                     out.extend_from_slice(data);
                 } else {
                     err.extend_from_slice(data);

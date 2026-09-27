@@ -37,12 +37,12 @@ use crate::session_msg::{
     ChildEnd, ControllerInfo, ERR_RESOURCE_EXHAUSTED, ERR_RESULT_NOT_FOUND, ERR_SPAWN_FAILED,
     MAX_DATA_BYTES, SessionMsg,
 };
+use crate::session_msg::{FD_STDERR, FD_STDOUT};
 use crate::spawn::{
     DEFAULT_PATH, DescriptorSweep, END_BOUND, END_LAST_STEP, EndState, ExecEnd, GROUP_SCAN_AGE,
     GroupGuard, LoginShell, SpawnError, group_member_lives, reset_signals, signal_group,
     wait_leader_end,
 };
-use crate::wire::{FD_STDERR, FD_STDOUT};
 
 #[cfg(doc)]
 use crate::spawn::END_GRACE;

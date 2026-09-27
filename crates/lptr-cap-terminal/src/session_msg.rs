@@ -20,17 +20,34 @@
 use lptr_proto::MAX_FRAME_PAYLOAD;
 use serde::{Deserialize, Serialize};
 
-use crate::wire::{FD_STDERR, FD_STDOUT, MAX_COMMAND_BYTES, MAX_OUTPUT_BYTES, MAX_PATH_BYTES};
-
-pub use crate::wire::MAX_WORDS;
-
 /// The largest body of one message, in bytes.
 ///
 /// One body fills at most one DATA frame of the wire.
 pub const MAX_BODY_BYTES: usize = MAX_FRAME_PAYLOAD;
 
 /// The largest byte block of one `input`, `output`, or `exec_output`.
-pub const MAX_DATA_BYTES: usize = MAX_OUTPUT_BYTES;
+///
+/// A holder reads the pipes of an exec child in blocks of this size. A
+/// larger block never reaches the wire, and a larger block from a peer
+/// is refused.
+pub const MAX_DATA_BYTES: usize = 32_768;
+
+/// The largest number of words of one command.
+pub const MAX_WORDS: usize = 1024;
+
+/// The largest joined command text, in bytes.
+///
+/// The words join with one space between two words.
+pub const MAX_COMMAND_BYTES: usize = 16_384;
+
+/// The largest path of a working directory or a shell, in bytes.
+pub const MAX_PATH_BYTES: usize = 4_096;
+
+/// The file descriptor number of the standard output of an exec child.
+pub const FD_STDOUT: u8 = 1;
+
+/// The file descriptor number of the standard error of an exec child.
+pub const FD_STDERR: u8 = 2;
 
 /// The largest number of characters of a session name.
 pub const MAX_NAME_CHARS: usize = 64;
@@ -56,7 +73,7 @@ pub const MAX_NAME_BYTES: usize = 4 * MAX_NAME_CHARS;
 pub const MAX_SELECTOR_BYTES: usize = MAX_NAME_BYTES;
 
 /// The largest identifier, code, reason, or build text, in bytes.
-pub const MAX_LABEL_BYTES: usize = crate::wire::MAX_LABEL_BYTES;
+pub const MAX_LABEL_BYTES: usize = 64;
 
 /// The CBOR recursion limit of one message.
 ///

@@ -1373,9 +1373,10 @@ fn wait_bounded(
 /// ended the stream. The path list names the overlay row as the active
 /// path, so the tailnet carried the command.
 ///
-/// Falsification: drop one block of `relay`
-/// (`lptr-cap-terminal/src/provider.rs`) after the first megabyte. The
-/// count of the counted phase then falls short and the case goes RED.
+/// Falsification: drop one block of `read_blocks` of the holder job
+/// (`lptr-cap-terminal/src/holder/job.rs`) after the first megabyte.
+/// The count of the counted phase then falls short and the case goes
+/// RED.
 #[test]
 fn lan_one_gib_across_key_update_exact_count() {
     let linked = LinkedTailnet::start(ServiceLog::TargetDebug);
