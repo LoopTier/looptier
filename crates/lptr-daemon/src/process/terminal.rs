@@ -425,11 +425,12 @@ impl TerminalService {
 
     /// Count the synchronous exec children of one peer that run now.
     ///
-    /// A revoke of the peer ends exactly these children (see
+    /// A revoke of the peer ends each of these children (see
     /// [`TerminalService::close_flows_of`]). The count therefore leaves
     /// out every terminal session and every asynchronous child: both stay
     /// after a revoke. A child counts from the report of its start by the
-    /// holder until its exit.
+    /// holder until its exit. A start that a revoke meets before that
+    /// report ends too, and the count leaves it out.
     ///
     /// Lock order: the flow table alone.
     pub fn running_sync_children(&self, peer: &DeviceId) -> usize {
