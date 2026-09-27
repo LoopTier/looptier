@@ -1587,6 +1587,96 @@ async fn a_key_update_on_a_stalled_reader_closes_the_session() {
     assert!(gone, "the process group of the command must end");
 }
 
+/// A key update that comes due inside a write turn keeps the bound of
+/// that turn.
+///
+/// The command writes without end, and the Controller reads nothing. One
+/// write of the Session therefore waits for room. The time trigger of the
+/// key update passes during that wait, so the refresh comes in the same
+/// turn. The Controller then reads again, and the write ends. The refresh
+/// writes its record, and the adapter holds its flush: the peer takes no
+/// more bytes.
+///
+/// The turn started before the trigger. The Session closes one write bound
+/// after that start: one bound, not two. The command then meets the end
+/// sequence.
+///
+/// Falsification: give the refresh of `write_session_frame`
+/// (`lptr-daemon/src/lib.rs`) a deadline of its own. The Session then
+/// closes one bound after the resumed read, and the bound assertion goes
+/// RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_key_update_due_inside_a_write_turn_keeps_one_bound() {
+    /// The write bound of the Session of this case.
+    const STALL: Duration = Duration::from_secs(4);
+
+    /// The time trigger of the key update of this case.
+    ///
+    /// The value stands well above the start of the command. The write
+    /// of the Session thus waits for room before the trigger passes.
+    const TRIGGER: Duration = Duration::from_secs(2);
+
+    /// How long after the trigger the Controller reads again.
+    ///
+    /// The trigger and this wait stay one second under the write bound.
+    /// The waiting write thus ends before its bound.
+    const RESUME_AFTER: Duration = Duration::from_secs(1);
+
+    /// The volume trigger of this case.
+    ///
+    /// The value is the trigger of the protocol. The bytes of this case
+    /// never reach it, so the time trigger alone fires.
+    const NO_VOLUME: u64 = 1 << 30;
+
+    let mut fixture = ExecFixture::start_with_key_update_stall((NO_VOLUME, TRIGGER), STALL).await;
+    // The key state of the Session started before this moment.
+    let opened = std::time::Instant::now();
+    let stream_id = fixture.open_exec().await;
+    fixture.start_command(stream_id, "exec cat /dev/zero").await;
+    assert!(
+        fixture.wait_for_processes(1).await,
+        "the command must start"
+    );
+
+    let resume_at = opened + TRIGGER + RESUME_AFTER;
+    tokio::time::sleep_until(resume_at.into()).await;
+    // The trigger passed while the write waited. A Session between two
+    // turns would refresh on its timer, and the flag would stand now.
+    assert!(
+        !fixture.key_update_started(),
+        "the write of the Session waits over the trigger"
+    );
+
+    // The Controller reads until the Target sends no more.
+    let mut output = 0usize;
+    while let Some(message) = fixture
+        .try_next_message(stream_id, Duration::from_millis(300))
+        .await
+    {
+        if let SessionMsg::ExecOutput { data, .. } = message {
+            output += data.len();
+        }
+    }
+    let closed = fixture.session_ended().await;
+    let closed_at = std::time::Instant::now();
+    let refreshed = fixture.key_update_started();
+    let entry_gone = fixture
+        .registry_empty_within(SECOND_SIGNAL_BOUND + MARGIN)
+        .await;
+
+    assert!(output > 0, "the Controller reads the output of the write");
+    assert!(refreshed, "the turn must refresh the traffic keys");
+    assert!(closed, "the Target must close the Session of that peer");
+    // The turn started before the trigger, so one bound from the trigger
+    // covers it.
+    assert!(
+        closed_at < opened + TRIGGER + STALL + MARGIN,
+        "the Session closes one bound after the start of the turn: {:?} after the resumed read",
+        closed_at.duration_since(resume_at)
+    );
+    assert!(entry_gone, "the entry must leave the registry");
+}
+
 /// How many characters of a visible stream purpose a log line holds.
 ///
 /// The value is the bound of `PURPOSE_LOG_LIMIT` in
