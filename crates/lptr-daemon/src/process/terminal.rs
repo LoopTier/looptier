@@ -632,7 +632,13 @@ impl TerminalService {
         let mut writer_done = false;
         // Whether the request starts a streamed child. The holder reads the
         // connection of such a child until its end.
-        let streamed_exec = matches!(&request, SessionMsg::ExecStart { run_async: false, .. });
+        let streamed_exec = matches!(
+            &request,
+            SessionMsg::ExecStart {
+                run_async: false,
+                ..
+            }
+        );
         loop {
             let far = tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
             tokio::select! {
