@@ -1037,6 +1037,24 @@ fn last_reading(pgid: i32, leader: u32, max_age: Duration) -> Option<GroupScan> 
         .then(|| reading.answer(pgid, leader))
 }
 
+/// Store a shared reading of one group that holds the leader alone.
+/// Test use only.
+///
+/// A case stores the reading of a moment before a member joined the
+/// group. A caller that accepts a shared reading of that age then gets
+/// the answer "no member".
+#[cfg(test)]
+pub(crate) fn store_leader_only_reading(pgid: i32, leader: u32) {
+    let mut members = std::collections::HashMap::new();
+    members.insert(pgid, vec![leader]);
+    *LAST_READING.lock().unwrap_or_else(PoisonError::into_inner) = Some(GroupReading {
+        taken: tokio::time::Instant::now(),
+        only_group: None,
+        members,
+        uncertain: false,
+    });
+}
+
 /// One read of the process table of the operating system.
 struct GroupReading {
     /// When the read started.

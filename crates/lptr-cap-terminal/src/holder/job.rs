@@ -890,6 +890,95 @@ mod tests {
         assert!(!alive, "the sleeper of the group is gone");
     }
 
+    /// The read of the group at the exit of the shell is a read of that
+    /// moment.
+    ///
+    /// The shell starts a member and waits. The member keeps SIGTERM: it
+    /// writes a mark and exits. It reports its PID when its trap stands.
+    /// The case then stores a shared reading of the group without the
+    /// member. A read just before the member joined gives it. The shell
+    /// exits at once, inside the age that the later reads of the end
+    /// accept. The exit read finds the member, so the group gets SIGTERM.
+    /// The member writes its mark, and it is gone at the end of the child.
+    ///
+    /// Falsification: let the leader arm of `run` read the group with
+    /// `GROUP_SCAN_AGE`. The stored reading then answers, and the group
+    /// gets only the last SIGKILL. The mark assertion goes RED.
+    #[tokio::test]
+    async fn shell_exit_reads_the_group_afresh() {
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let ready = dir.path().join("ready");
+        let mark = dir.path().join("mark");
+        let go = dir.path().join("go");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&go)
+            .status()
+            .expect("mkfifo must run");
+        assert!(made.success(), "the pipe of the go signal must exist");
+        let member = format!(
+            "trap \"echo term > {mark}; exit 0\" TERM; echo $$ > {ready}; \
+             while :; do sleep 1; done",
+            mark = mark.display(),
+            ready = ready.display(),
+        );
+        let command = format!(
+            "sh -c '{member}' > /dev/null 2>&1 & read go < {go}; exit 0",
+            go = go.display(),
+        );
+        let job = Job::start(Path::new("/bin/sh"), dir.path(), &command, JobEnv::Pane)
+            .expect("the child must start");
+        let shell = job.pid();
+        let pgid = i32::try_from(shell).expect("a PID that fits");
+        let (sender, mut queue) = mpsc::channel(STREAM_DEPTH);
+        let drain = tokio::spawn(async move { while queue.recv().await.is_some() {} });
+        let stop = StopSignal::new();
+        let running = tokio::spawn(async move { run(job, Output::Stream(sender), &stop).await });
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let member_pid: i32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&ready)
+                .ok()
+                .and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the member must report its PID"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        crate::spawn::store_leader_only_reading(pgid, shell);
+        let fifo = go.clone();
+        tokio::task::spawn_blocking(move || std::fs::write(fifo, b"go\n"))
+            .await
+            .expect("the write task must end")
+            .expect("the go signal must reach the shell");
+
+        let end = tokio::time::timeout(END_BOUND + Duration::from_secs(2), running)
+            .await
+            .expect("the child must end inside its bound")
+            .expect("the run task must end");
+        drain.await.expect("the drain must end");
+        assert_eq!(end, ChildEnd::Code(0), "the shell exits with zero");
+        assert_eq!(
+            std::fs::read_to_string(&mark).unwrap_or_default().trim(),
+            "term",
+            "the member of the group gets SIGTERM"
+        );
+        // The parent of the member exited, so another process reaps it.
+        // The probe waits a short time for that.
+        let reaped_by = tokio::time::Instant::now() + Duration::from_secs(2);
+        // SAFETY: `kill` with signal 0 probes the process and touches no
+        // memory of this process.
+        while unsafe { libc::kill(member_pid, 0) } == 0 && tokio::time::Instant::now() < reaped_by {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // SAFETY: as above.
+        let alive = unsafe { libc::kill(member_pid, 0) } == 0;
+        assert!(!alive, "the member of the group is gone");
+    }
+
     /// An asynchronous child keeps its whole output, and the end of the
     /// session drops it.
     ///
