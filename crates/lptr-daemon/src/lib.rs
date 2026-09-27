@@ -5948,6 +5948,369 @@ mod tests {
         assert_eq!(daemon.terminal().close_flows_of(&peer), 0);
     }
 
+    /// A Service with a holder in this process and one granted peer.
+    ///
+    /// The holder serves the session `s` of `/bin/sh`. The relay holds
+    /// the exec start of the peer at one place until the test lets it go.
+    struct HandoffFixture {
+        /// The directory of the Service and of the files of the child.
+        tmp: tempfile::TempDir,
+        /// The Service.
+        daemon: Arc<Daemon>,
+        /// The granted peer.
+        peer: DeviceId,
+        /// The hold of the relay.
+        hold: crate::process::terminal::HandoffHold,
+        /// The bodies that the relay sends to the peer.
+        data: tokio::sync::mpsc::Receiver<Vec<u8>>,
+        /// The events of the peer for the relay.
+        events: tokio::sync::mpsc::Sender<StreamEvent>,
+        /// The stop of the holder.
+        stop: tokio::sync::oneshot::Sender<()>,
+        /// The task of the holder.
+        holder: tokio::task::JoinHandle<Result<(), lptr_cap_terminal::holder::HolderError>>,
+    }
+
+    impl HandoffFixture {
+        /// Start the Service, the holder, and the session. Grant the peer,
+        /// and hand one terminal stream of the peer to the gate.
+        async fn start(point: crate::process::terminal::HandoffPoint) -> Self {
+            use lptr_cap_terminal::session_msg::SessionMsg;
+            let tmp = tempfile::TempDir::new().expect("the data directory must exist");
+            let daemon = Arc::new(Daemon::start(tmp.path().to_path_buf()).expect("daemon start"));
+            let (stop, stop_rx) = tokio::sync::oneshot::channel::<()>();
+            let holder_dir = tmp.path().to_path_buf();
+            let holder = tokio::spawn(async move {
+                lptr_cap_terminal::holder::serve_until(&holder_dir, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+            });
+            let socket = lptr_cap_terminal::holder::socket::socket_path(tmp.path());
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while !socket.exists() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the holder must bind its socket"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let mut setup = lptr_cap_terminal::client::connect(tmp.path())
+                .await
+                .expect("the holder must answer");
+            setup
+                .send(&SessionMsg::SessionNew {
+                    name: Some("s".to_string()),
+                    cwd: Some(tmp.path().display().to_string()),
+                    shell: Some("/bin/sh".to_string()),
+                    cols: 80,
+                    rows: 24,
+                    attach: false,
+                    controller: None,
+                })
+                .await
+                .expect("the request must go out");
+            assert!(matches!(
+                setup.recv().await,
+                Ok(SessionMsg::SessionStarted { .. })
+            ));
+
+            let peer_pk = lptr_identity::SpkiDer::from(vec![9u8; 91]);
+            let peer = DeviceId::from_spki(peer_pk.as_bytes());
+            daemon
+                .trust_store()
+                .lock()
+                .expect("trust store lock")
+                .add_grant(&peer, &peer_pk, "granted", 100)
+                .expect("the grant must save");
+            let hold = crate::process::terminal::HandoffHold {
+                point,
+                reached: Arc::new(tokio::sync::Notify::new()),
+                release: Arc::new(tokio::sync::Notify::new()),
+            };
+            daemon.terminal().hold_exec_start(hold.clone());
+            let mut open = OpenStreams::new();
+            let handle = hand_out_stream(&mut open, 3);
+            assert!(
+                daemon
+                    .stream_gate()
+                    .serve(Capability::Terminal, handle, &peer),
+                "a peer with a grant gets its flow"
+            );
+            let StreamSlot {
+                data,
+                mut control,
+                events,
+                ..
+            } = open.remove(&3).expect("the slot must stand");
+            // The relay reports its credit and its close here.
+            tokio::spawn(async move { while control.recv().await.is_some() {} });
+            Self {
+                tmp,
+                daemon,
+                peer,
+                hold,
+                data,
+                events,
+                stop,
+                holder,
+            }
+        }
+
+        /// The path of one file of the child.
+        fn file(&self, name: &str) -> std::path::PathBuf {
+            self.tmp.path().join(name)
+        }
+
+        /// Send the exec start of the peer. The child writes its process
+        /// ID and waits `delay` seconds. It then creates the marker file.
+        async fn start_exec(&self, run_async: bool, delay: u32) {
+            use lptr_cap_terminal::session_msg::{SessionMsg, encode};
+            let command = format!(
+                "echo $$ > {}; sleep {delay}; touch {}",
+                self.file("pid").display(),
+                self.file("marker").display()
+            );
+            let start = encode(&SessionMsg::ExecStart {
+                session: Some("s".to_string()),
+                run_async,
+                words: vec![command],
+                cwd: None,
+                controller: None,
+            })
+            .expect("the request must encode");
+            self.events
+                .send(StreamEvent::Data(start))
+                .await
+                .expect("the request must reach the relay");
+            tokio::time::timeout(Duration::from_secs(10), self.hold.reached.notified())
+                .await
+                .expect("the relay must reach the hold");
+        }
+
+        /// Wait for the process ID that the child wrote.
+        async fn child_pid(&self) -> i32 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(text) = std::fs::read_to_string(self.file("pid"))
+                    && let Ok(pid) = text.trim().parse::<i32>()
+                {
+                    return pid;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the child must start"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+
+        /// Read the messages of the relay until the stream ends.
+        async fn messages_to_end(&mut self) -> Vec<lptr_cap_terminal::session_msg::SessionMsg> {
+            let mut messages = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+            loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(left, self.data.recv()).await {
+                    Ok(Some(body)) => {
+                        if let Ok(message) = lptr_cap_terminal::session_msg::decode(&body) {
+                            messages.push(message);
+                        }
+                    }
+                    Ok(None) => return messages,
+                    Err(_) => panic!("the stream must end: {messages:?}"),
+                }
+            }
+        }
+
+        /// Report that no process and no registry row of the child stays,
+        /// and that the child never reached its marker.
+        async fn assert_nothing_runs(&self, pid: Option<i32>, delay: u32) {
+            if let Some(pid) = pid {
+                // SAFETY: signal 0 checks that the process exists. It
+                // sends nothing.
+                let alive = unsafe { libc::kill(pid, 0) } == 0;
+                assert!(!alive, "the child {pid} must not run");
+            }
+            let rows: Vec<String> = self
+                .daemon
+                .processes()
+                .list(None)
+                .into_iter()
+                .filter(|entry| entry.command.contains("marker"))
+                .map(|entry| entry.id)
+                .collect();
+            assert!(rows.is_empty(), "no registry row of the child: {rows:?}");
+            // The child would reach the marker after its delay.
+            tokio::time::sleep(Duration::from_secs(u64::from(delay)) + Duration::from_millis(700))
+                .await;
+            assert!(
+                !self.file("marker").exists(),
+                "the child of the peer must not reach its marker"
+            );
+        }
+
+        /// Stop the holder.
+        async fn stop(self) {
+            let _ = self.stop.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(10), self.holder).await;
+        }
+    }
+
+    /// A revoke that meets a streamed exec after its hand-over waits for
+    /// the child. Nothing of the child then runs.
+    ///
+    /// The relay holds the start after the write of the request, before
+    /// it reads the answer. The holder starts the child, and the revoke
+    /// runs. The revoke must wait for the flow: the child started before
+    /// its end. When the test lets the relay go, the relay asks the
+    /// holder for the end of the child. The group rule ends it with
+    /// SIGTERM, and the Controller reads that end. At the end of the
+    /// revoke no process and no registry row of the child stay. The child
+    /// never reaches its marker.
+    ///
+    /// Falsification: let `FlowEntry::admit` put no flow in flight. The
+    /// revoke then ends while the relay waits at the hold, and the wait
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_revoke_at_the_exec_handoff_ends_the_child() {
+        use crate::process::terminal::HandoffPoint;
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let mut fixture = HandoffFixture::start(HandoffPoint::AfterWrite).await;
+        fixture.start_exec(false, 3).await;
+        let pid = fixture.child_pid().await;
+
+        let daemon = Arc::clone(&fixture.daemon);
+        let prefix = fixture.peer.full();
+        let revoke = tokio::spawn(async move { daemon.revoke_grant_by_prefix(&prefix).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !revoke.is_finished(),
+            "the revoke must wait for the start in flight"
+        );
+        fixture.hold.release.notify_one();
+        let revoked = tokio::time::timeout(Duration::from_secs(10), revoke)
+            .await
+            .expect("the revoke must end within its bound")
+            .expect("the revoke task must end");
+        assert!(
+            matches!(revoked, Ok(Some(_))),
+            "the grant must go: {revoked:?}"
+        );
+        fixture.assert_nothing_runs(Some(pid), 0).await;
+
+        let messages = fixture.messages_to_end().await;
+        assert!(
+            messages
+                .iter()
+                .any(|message| matches!(message, SessionMsg::ExecStarted { .. })),
+            "the Controller reads the start: {messages:?}"
+        );
+        assert!(
+            matches!(
+                messages.last(),
+                Some(SessionMsg::ExecExit {
+                    code: None,
+                    signal: Some(libc::SIGTERM)
+                })
+            ),
+            "the Controller reads the end by the group rule: {messages:?}"
+        );
+        fixture.assert_nothing_runs(None, 3).await;
+        fixture.stop().await;
+    }
+
+    /// A removal of the peer before the admission of an exec start
+    /// starts no child.
+    ///
+    /// The relay holds an asynchronous start after the holder connection
+    /// opened, before the admission of the request. The removal of the
+    /// peer runs. When the test lets the relay go, the relay sends
+    /// nothing to the holder, and the stream ends. The child never
+    /// starts: no process ID file, no registry row, no child in the
+    /// session, and no marker.
+    ///
+    /// Falsification: let `FlowEntry::admit` admit a closed flow. The
+    /// asynchronous child then starts after the removal, and the process
+    /// ID assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_before_the_exec_admission_starts_nothing() {
+        use crate::process::terminal::HandoffPoint;
+        let mut fixture = HandoffFixture::start(HandoffPoint::BeforeAdmit).await;
+        fixture.start_exec(true, 0).await;
+        let removed = fixture
+            .daemon
+            .remove_peer_by_prefix(&fixture.peer.full())
+            .await;
+        assert!(
+            matches!(removed, Ok(true)),
+            "the record must go: {removed:?}"
+        );
+        fixture.hold.release.notify_one();
+        let messages = fixture.messages_to_end().await;
+        assert!(messages.is_empty(), "no answer of a start: {messages:?}");
+        fixture.assert_nothing_runs(None, 0).await;
+        assert!(
+            !fixture.file("pid").exists(),
+            "the child of the removed peer must not start"
+        );
+        let mut probe = lptr_cap_terminal::client::connect(fixture.tmp.path())
+            .await
+            .expect("the holder must answer");
+        probe
+            .send(&lptr_cap_terminal::session_msg::SessionMsg::SessionShow {
+                session: "s".to_string(),
+                controller: None,
+            })
+            .await
+            .expect("the request must go out");
+        match probe.recv().await {
+            Ok(lptr_cap_terminal::session_msg::SessionMsg::SessionInfo { children, .. }) => {
+                assert!(children.is_empty(), "no child in the session: {children:?}");
+            }
+            other => panic!("the session must stay: {other:?}"),
+        }
+        fixture.stop().await;
+    }
+
+    /// A removal that meets an asynchronous start after its hand-over to
+    /// the holder ends the child by the group rule.
+    ///
+    /// The relay holds the start after the write of the request. The
+    /// holder starts the child, and the removal of the peer runs. When
+    /// the test lets the relay go, the relay reads the answer and asks
+    /// the holder to stop that child. The stream then ends. No process
+    /// and no registry row of the child stay, and the child never
+    /// reaches its marker.
+    ///
+    /// Falsification: drop the stop of an asynchronous child whose start
+    /// a close met in the relay. The child then runs on, and the process
+    /// assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_removal_after_the_exec_handoff_ends_the_async_child() {
+        use crate::process::terminal::HandoffPoint;
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let mut fixture = HandoffFixture::start(HandoffPoint::AfterWrite).await;
+        fixture.start_exec(true, 3).await;
+        let pid = fixture.child_pid().await;
+        let removed = fixture
+            .daemon
+            .remove_peer_by_prefix(&fixture.peer.full())
+            .await;
+        assert!(
+            matches!(removed, Ok(true)),
+            "the record must go: {removed:?}"
+        );
+        fixture.hold.release.notify_one();
+        let messages = fixture.messages_to_end().await;
+        assert!(
+            matches!(messages.as_slice(), [SessionMsg::ExecQueued { .. }]),
+            "the answer of the start goes on: {messages:?}"
+        );
+        fixture.assert_nothing_runs(Some(pid), 3).await;
+        fixture.stop().await;
+    }
+
     /// The Service registers the terminal provider at its start.
     ///
     /// Every Service serves the terminal capability. A peer with a

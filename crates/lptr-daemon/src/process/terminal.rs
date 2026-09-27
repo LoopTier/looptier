@@ -11,36 +11,30 @@
 //! mirror at the start and at the end of a session. A Controller that
 //! reads the start or the end then finds the registry in the same state.
 //!
-//! The stream of the earlier exec form still reaches the provider of the
-//! capability crate. That provider owns the messages, the spawn, and the
-//! end of a process group. It reaches the Session and the registry of
-//! this Service through two ports. This module fills those ports and
-//! holds the two log lines of one exec.
+//! The start message of the earlier exec form is no request of the
+//! session protocol. The Service refuses it as a protocol violation.
 //!
 //! A revoke and a removal of a peer close every relayed flow of that
 //! peer at once (see [`TerminalService::close_flows_of`]). The holder then
 //! lets each client of the peer go, and every terminal session stays. A
 //! streamed exec first asks the holder for the end of its child. It
 //! carries the last messages of the child to the Controller, and then it
-//! closes.
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+//! closes. A start that went to the holder before the close gets its
+//! answer first, so no process of the peer starts after the close.
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use lptr_cap_terminal::TerminalProvider;
 use lptr_cap_terminal::client::{HolderConnection, connect, connect_or_start};
 use lptr_cap_terminal::holder::HolderError;
-use lptr_cap_terminal::port::{
-    ExecEvent, ExecEvents, ExecStream, ProcessPort, ProcessRefused, StreamGone,
-};
 use lptr_cap_terminal::session_msg::{
     self, ChildEnd, ControllerInfo, ERR_HOLDER_LOST, ERR_HOLDER_UNAVAILABLE, ERR_HOLDER_VERSION,
     ERR_PROCESS_NOT_FOUND, ERR_RESULT_NOT_FOUND, ERR_SESSION_NOT_FOUND, HolderState,
     MAX_BODY_BYTES, MAX_NAME_BYTES, SessionMsg, ShellEnd, id_selector,
 };
-use lptr_cap_terminal::spawn::{CreditWindow, ExecEnd};
+use lptr_cap_terminal::spawn::CreditWindow;
 use lptr_identity::DeviceId;
 use lptr_ipc::ProcessEnd;
 use lptr_proto::{INITIAL_STREAM_CREDIT, data_charge};
@@ -49,7 +43,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::watch;
 
 use crate::process::mirror::HolderMirror;
-use crate::process::registry::{HolderStop, ProcessKind, ProcessRegistry, ProcessStopError};
+use crate::process::registry::{HolderStop, ProcessRegistry, ProcessStopError};
 use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, StreamSender};
 
 /// The bound of the write of the request to the holder.
@@ -65,13 +59,6 @@ use crate::{Capability, Provider, StreamEvent, StreamHandle, StreamReceiver, Str
 /// The `hello` exchange keeps its own bound in the socket module.
 const REQUEST_WRITE_BOUND: Duration = Duration::from_secs(10);
 
-/// The longest part of a command that a log line holds.
-///
-/// The first word of a command comes from the peer. The log keeps a
-/// bounded part of it, so one line stays one line. No line ever holds
-/// the rest of the command.
-const FIRST_WORD_LOG_LIMIT: usize = 24;
-
 /// The terminal capability of one Service.
 ///
 /// The value serves two roles. The provider registry holds it under the
@@ -79,8 +66,6 @@ const FIRST_WORD_LOG_LIMIT: usize = 24;
 /// The session task then gives that stream to [`TerminalService::serve`].
 #[derive(Debug)]
 pub struct TerminalService {
-    /// The provider of the capability crate.
-    provider: TerminalProvider,
     /// The process registry of the Service.
     processes: Arc<ProcessRegistry>,
     /// The data directory of the Service, and of its session holder.
@@ -91,6 +76,33 @@ pub struct TerminalService {
     mirror: Arc<HolderMirror>,
     /// The open flows of each peer, for a revoke and a removal.
     flows: Arc<Mutex<FlowTable>>,
+    /// The hold of an exec start at its hand-over, for a test.
+    #[cfg(test)]
+    handoff: Mutex<Option<HandoffHold>>,
+}
+
+/// The place in the relay where a test holds the start of an exec.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HandoffPoint {
+    /// The holder connection is open, and the request waits for its
+    /// admission.
+    BeforeAdmit,
+    /// The request went to the holder, and the relay did not read the
+    /// answer yet.
+    AfterWrite,
+}
+
+/// A hold of the exec start at one place of the relay, for a test.
+#[cfg(test)]
+#[derive(Debug, Clone)]
+pub(crate) struct HandoffHold {
+    /// The place of the hold.
+    pub(crate) point: HandoffPoint,
+    /// The relay notifies this when it reaches the place.
+    pub(crate) reached: Arc<tokio::sync::Notify>,
+    /// The relay waits at the place until the test notifies this.
+    pub(crate) release: Arc<tokio::sync::Notify>,
 }
 
 /// The open flows of the relay, by peer.
@@ -104,8 +116,8 @@ struct FlowTable {
     next: u64,
     /// The close signal of each open flow, by peer and key.
     open: HashMap<DeviceId, HashMap<u64, FlowSignal>>,
-    /// The flows with a running exec child that a close reached and that
-    /// did not end yet, by peer.
+    /// The flows in flight that a close reached and that did not end
+    /// yet, by peer (see [`FlowSignal::in_flight`]).
     closing: HashMap<DeviceId, HashSet<u64>>,
     /// A count that rises at the end of each flow, for a wait.
     ended: watch::Sender<u64>,
@@ -127,8 +139,10 @@ impl Default for FlowTable {
 struct FlowSignal {
     /// The close signal of the flow.
     close: watch::Sender<bool>,
-    /// Whether the exec child of the flow runs now.
-    child_runs: Arc<AtomicBool>,
+    /// Whether the flow is in flight. Its request starts a process, and
+    /// the holder did not answer the start yet. Or its exec child runs.
+    /// A close waits for such a flow.
+    in_flight: Arc<AtomicBool>,
 }
 
 /// The entry of one open flow in the flow table.
@@ -145,8 +159,8 @@ struct FlowEntry {
     key: u64,
     /// The close signal of the flow.
     closed: watch::Receiver<bool>,
-    /// Whether the exec child of the flow runs now. The relay sets it.
-    child_runs: Arc<AtomicBool>,
+    /// Whether the flow is in flight. The relay sets it.
+    in_flight: Arc<AtomicBool>,
 }
 
 impl FlowEntry {
@@ -155,12 +169,36 @@ impl FlowEntry {
         crate::session_lifecycle::wait_for_cancel(self.closed.clone()).await;
     }
 
-    /// Record whether the exec child of the flow runs now.
+    /// Admit the request of the flow to the holder.
     ///
-    /// A close waits only for a flow whose child runs: that flow carries
-    /// the end of the child first.
-    fn set_child_runs(&self, runs: bool) {
-        self.child_runs.store(runs, Ordering::SeqCst);
+    /// The answer is false when a close reached the flow first. The
+    /// request then never goes out. A request that starts a process puts
+    /// the flow in flight.
+    ///
+    /// One lock of the flow table holds the check and the mark. A close
+    /// takes the same lock (see [`TerminalService::close_flows_of`]). The
+    /// close can come first: then no process starts. Else the close finds
+    /// the flow in flight and waits for the answer of the start. No start
+    /// of the peer thus passes a revoke or a removal unseen.
+    fn admit(&self, starts: bool) -> bool {
+        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = table
+            .open
+            .get(&self.peer)
+            .is_some_and(|flows| flows.contains_key(&self.key));
+        if open && starts {
+            self.in_flight.store(true, Ordering::SeqCst);
+        }
+        open
+    }
+
+    /// Record whether the flow is in flight now.
+    ///
+    /// A close waits only for a flow in flight. Such a flow first reads
+    /// the answer of its start. A streamed exec then carries the end of
+    /// its child.
+    fn set_in_flight(&self, in_flight: bool) {
+        self.in_flight.store(in_flight, Ordering::SeqCst);
     }
 }
 
@@ -208,12 +246,37 @@ impl TerminalService {
     pub fn new(processes: Arc<ProcessRegistry>, data_dir: PathBuf) -> Self {
         let mirror = Arc::new(HolderMirror::new(Arc::clone(&processes), data_dir.clone()));
         Self {
-            provider: TerminalProvider::for_service_user(),
             processes,
             data_dir,
             holder_exe: Mutex::new(std::env::current_exe().ok()),
             mirror,
             flows: Arc::new(Mutex::new(FlowTable::default())),
+            #[cfg(test)]
+            handoff: Mutex::new(None),
+        }
+    }
+
+    /// Hold the next exec starts of the relay at one place, for a test.
+    #[cfg(test)]
+    pub(crate) fn hold_exec_start(&self, hold: HandoffHold) {
+        *self.handoff.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    /// Wait at one place of the relay while a test holds an exec start
+    /// there.
+    #[cfg(test)]
+    async fn hold_at(&self, point: HandoffPoint, request: &SessionMsg) {
+        if !matches!(request, SessionMsg::ExecStart { .. }) {
+            return;
+        }
+        let hold = self
+            .handoff
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold.filter(|hold| hold.point == point) {
+            hold.reached.notify_one();
+            hold.release.notified().await;
         }
     }
 
@@ -230,14 +293,17 @@ impl TerminalService {
     /// ended at its start. No later message of the peer reaches the
     /// holder.
     ///
-    /// A streamed exec whose child runs asks the holder for the end of
-    /// the child first. The group rule ends it: SIGTERM, then SIGKILL. It
-    /// carries the output and the end of the child to the Controller, and
-    /// then it closes. The end bound of a process bounds that work.
-    /// [`TerminalService::wait_flows_closed`] waits for those flows.
+    /// A flow in flight reads the answer of its start first. A streamed
+    /// exec asks the holder for the end of its child. The group rule
+    /// ends it: SIGTERM, then SIGKILL. The flow carries the output and
+    /// the end of the child to the Controller, and then it closes. An
+    /// asynchronous child whose start the close met ends by the same
+    /// rule. A new terminal session stays. The end bound of a process
+    /// bounds that work. [`TerminalService::wait_flows_closed`] waits for
+    /// those flows.
     ///
-    /// A stream of the earlier exec form leaves the table when its first
-    /// message arrives. The process registry ends such a command.
+    /// Lock order: the flow table alone. The relay admits a request
+    /// under the same lock (see [`FlowEntry::admit`]).
     ///
     /// The answer is the number of flows that the call closed.
     pub fn close_flows_of(&self, peer: &DeviceId) -> usize {
@@ -251,7 +317,7 @@ impl TerminalService {
         let closed = flows.len();
         let draining: HashSet<u64> = flows
             .iter()
-            .filter(|(_, signal)| signal.child_runs.load(Ordering::SeqCst))
+            .filter(|(_, signal)| signal.in_flight.load(Ordering::SeqCst))
             .map(|(key, _)| *key)
             .collect();
         if !draining.is_empty() {
@@ -272,14 +338,14 @@ impl TerminalService {
         closed
     }
 
-    /// Wait until every flow of a peer with a running exec child, that a
-    /// close reached, has ended.
+    /// Wait until every flow of a peer in flight, that a close reached,
+    /// has ended.
     ///
     /// A revoke calls this after [`TerminalService::close_flows_of`]. A
-    /// streamed exec then carries the end of its child before its
-    /// Session closes. Every other flow closes at once, and the wait
-    /// takes no account of it. The answer is true when no such flow stands, and
-    /// false at the deadline.
+    /// start of the peer then gets its answer before the Session closes.
+    /// A streamed exec also carries the end of its child first. Every other flow
+    /// closes at once, and the wait takes no account of it. The answer is
+    /// true when no such flow stands, and false at the deadline.
     pub async fn wait_flows_closed(&self, peer: &DeviceId, deadline: tokio::time::Instant) -> bool {
         let mut ended = self
             .flows
@@ -309,7 +375,7 @@ impl TerminalService {
     /// Enter one flow of a peer in the flow table.
     fn open_flow(&self, peer: &DeviceId) -> FlowEntry {
         let (close, closed) = watch::channel(false);
-        let child_runs = Arc::new(AtomicBool::new(false));
+        let in_flight = Arc::new(AtomicBool::new(false));
         let mut table = self.flows.lock().unwrap_or_else(PoisonError::into_inner);
         let key = table.next;
         table.next = table.next.wrapping_add(1);
@@ -317,7 +383,7 @@ impl TerminalService {
             key,
             FlowSignal {
                 close,
-                child_runs: Arc::clone(&child_runs),
+                in_flight: Arc::clone(&in_flight),
             },
         );
         FlowEntry {
@@ -325,7 +391,7 @@ impl TerminalService {
             peer: peer.clone(),
             key,
             closed,
-            child_runs,
+            in_flight,
         }
     }
 
@@ -371,17 +437,16 @@ impl TerminalService {
     /// is the display name of the peer in the trust store. The task ends
     /// with the stream.
     ///
-    /// The first message decides the path. A request of the session
-    /// protocol goes to the session holder. A start message of the
-    /// earlier exec form goes to the provider of the capability crate.
-    /// Every other first message is a protocol violation, and the Session
-    /// closes.
+    /// The first message must be a request of the session protocol. The
+    /// request goes to the session holder. Every other first message is
+    /// a protocol violation, and the Session closes. The start message of
+    /// the earlier exec form is such a message: no Controller reaches
+    /// that form.
     ///
     /// The call enters the flow in the flow table before it returns. The
     /// gate calls it under the trust lock, so a revoke of the peer finds
     /// the flow (see [`TerminalService::close_flows_of`]). A closed flow
-    /// ends at once: before its first message, or during its relay. The
-    /// earlier exec form leaves the table at its first message.
+    /// ends at once: before its first message, or during its relay.
     pub fn serve(self: &Arc<Self>, handle: StreamHandle, peer: DeviceId, name: String) {
         let service = Arc::clone(self);
         let flow = self.open_flow(&peer);
@@ -390,13 +455,14 @@ impl TerminalService {
             // then waits for a send and reads the stream at the same
             // time.
             let (sender, mut receiver) = handle.split();
-            let mut early = VecDeque::new();
+            // The credit that the Controller gave before its request.
+            let mut credit = 0u32;
             let first = async {
                 loop {
                     match receiver.recv().await {
                         Some(StreamEvent::Data(body)) => break Some(body),
                         Some(StreamEvent::Credit(bytes)) => {
-                            early.push_back(ExecEvent::Credit(bytes));
+                            credit = credit.saturating_add(bytes);
                         }
                         Some(StreamEvent::Closed) | None => break None,
                     }
@@ -417,13 +483,6 @@ impl TerminalService {
                 Ok(request) if request.is_request() => {
                     let taken = u32::try_from(first.len()).unwrap_or(u32::MAX);
                     let _ = sender.grant_credit(taken).await;
-                    let credit: u32 = early
-                        .iter()
-                        .map(|event| match event {
-                            ExecEvent::Credit(bytes) => *bytes,
-                            _ => 0,
-                        })
-                        .fold(0u32, u32::saturating_add);
                     let controller = controller_of(&peer, &name);
                     // The relay reads the close of the flow itself. A
                     // streamed exec then carries the end of its child
@@ -434,24 +493,10 @@ impl TerminalService {
                         .relay(sender.clone(), receiver, request, controller, credit, &flow)
                         .await;
                 }
-                Ok(_) => sender.report_violation().await,
-                Err(_) if is_exec_start(&first) => {
-                    // The process registry ends a command of this form at
-                    // a revoke. Its last message then still reaches the
-                    // Controller, so the flow leaves the table here.
-                    drop(flow);
-                    early.push_back(ExecEvent::Data(first));
-                    let registry = RegistryPort {
-                        processes: Arc::clone(&service.processes),
-                        peer,
-                    };
-                    let events = HandleEvents { early, receiver };
-                    service
-                        .provider
-                        .handle(HandleSink { sender }, events, registry)
-                        .await;
-                }
-                Err(_) => sender.report_violation().await,
+                // Every other first message is a protocol violation. The
+                // start message of the earlier exec form is one of them:
+                // it is no message of the session protocol.
+                Ok(_) | Err(_) => sender.report_violation().await,
             }
         });
     }
@@ -475,11 +520,15 @@ impl TerminalService {
     /// nothing more of this client. The credit of the stream carries that
     /// back pressure to the Controller, and the attach stays.
     ///
-    /// A close of the flow by a revoke ends the relay at once. A streamed
-    /// exec whose child runs asks the holder for the end of the child
-    /// first. It relays the output and the end of the child, and then it
-    /// closes. The end bound of a process bounds that wait. The relay
-    /// takes no message of the Controller in that time.
+    /// A close of the flow by a revoke ends the relay at once. A close
+    /// before the admission of the request sends nothing to the holder.
+    /// A flow in flight reads the answer of its start first. A streamed
+    /// exec asks the holder for the end of its child. It relays the
+    /// output and the end of the child, and then it closes. An
+    /// asynchronous child whose start the close met ends by the group
+    /// rule before its answer goes on. The end bound of a process bounds
+    /// that wait. The relay takes no message of the Controller in that
+    /// time. The end of the stream does not end the wait.
     ///
     /// A holder that ends before the flow ends gives `holder_lost`. The
     /// relay sees that end in two ways. The reader reads the end of the
@@ -495,6 +544,12 @@ impl TerminalService {
         early_credit: u32,
         entry: &FlowEntry,
     ) {
+        // The log lines of an exec name the peer, never the command.
+        let peer = controller.short_id.clone();
+        let command = match &request {
+            SessionMsg::ExecStart { words, .. } => Some(ExecText::of(words)),
+            _ => None,
+        };
         request.set_controller(controller);
         let closing = entry.closed();
         tokio::pin!(closing);
@@ -520,6 +575,14 @@ impl TerminalService {
             mirror.ensure().await;
         });
         let mut flow = Flow::new(&request);
+        #[cfg(test)]
+        self.hold_at(HandoffPoint::BeforeAdmit, &request).await;
+        // A close that came first sends nothing to the holder, so no
+        // process of the peer starts.
+        if !entry.admit(flow.starts()) {
+            sender.close().await;
+            return;
+        }
         let (holder_read, mut holder_write) = connection.into_stream().into_split();
         let sent = tokio::time::timeout(
             REQUEST_WRITE_BOUND,
@@ -531,6 +594,8 @@ impl TerminalService {
             sender.close().await;
             return;
         }
+        #[cfg(test)]
+        self.hold_at(HandoffPoint::AfterWrite, &request).await;
 
         let window = Arc::new(CreditWindow::new(INITIAL_STREAM_CREDIT));
         window.give(early_credit);
@@ -557,24 +622,38 @@ impl TerminalService {
         )));
         // The exec child of this flow, from its start on.
         let mut exec_child: Option<String> = None;
-        // The end of the wait for the last messages of a child, after a
-        // close of the flow.
+        // The end of the wait after a close of the flow. The answer of a
+        // start and the last messages of a child come before it.
         let mut drain_until: Option<tokio::time::Instant> = None;
+        // Whether the stream of the Controller can still give an event.
+        let mut stream_open = true;
+        // Whether the writer task ended while the relay waited for the
+        // last messages of the holder.
+        let mut writer_done = false;
+        // Whether the request starts a streamed child. The holder reads the
+        // connection of such a child until its end.
+        let streamed_exec = matches!(&request, SessionMsg::ExecStart { run_async: false, .. });
         loop {
             let far = tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
             tokio::select! {
                 () = &mut closing, if drain_until.is_none() => {
-                    let child_runs = flow.operation == Operation::Exec
-                        && flow.streaming
-                        && !flow.finished;
-                    let asked = child_runs
-                        && session_msg::encode(&SessionMsg::ExecStop {})
-                            .is_ok_and(|body| to_holder.try_send(body).is_ok());
-                    if !asked {
+                    if !flow.in_flight() {
                         sender.close().await;
                         break;
                     }
-                    // The group rule ends the child within this bound.
+                    // The holder reads this ask after the start of a
+                    // streamed child. The group rule thus ends a child
+                    // that starts now. A full channel holds an ask of the
+                    // Controller, and a closed one meets the writer end.
+                    // The holder reads no message of an asynchronous start:
+                    // its child ends at its answer (below).
+                    if streamed_exec
+                        && let Ok(body) = session_msg::encode(&SessionMsg::ExecStop {})
+                    {
+                        let _ = to_holder.try_send(body);
+                    }
+                    // The answer of the start and the end of the child
+                    // come within this bound.
                     drain_until = Some(far);
                 }
                 () = tokio::time::sleep_until(drain_until.unwrap_or(far)), if drain_until.is_some() => {
@@ -603,38 +682,61 @@ impl TerminalService {
                             self.mirror.settle(session, false).await;
                         }
                         SessionMsg::ExecStarted { id, .. } => {
+                            log_exec_start(&peer, id, command.as_ref());
                             exec_child = Some(id.clone());
-                            entry.set_child_runs(true);
                         }
                         // The holder drops the child from its feed before
                         // the end, so this wait is short.
-                        SessionMsg::ExecExit { .. } => {
-                            entry.set_child_runs(false);
+                        SessionMsg::ExecExit { code, signal } => {
                             if let Some(child) = &exec_child {
+                                log_exec_end(&peer, child, *code, *signal);
                                 self.mirror.settle(child, false).await;
+                            }
+                        }
+                        SessionMsg::ExecQueued { id, .. } => {
+                            log_exec_start(&peer, id, command.as_ref());
+                            // A close met the start of an asynchronous
+                            // child. The child of a closed flow does not
+                            // run on: the group rule ends it before the
+                            // answer goes on.
+                            if let Some(until) = drain_until {
+                                let _ = tokio::time::timeout_at(until, self.stop_child(id)).await;
                             }
                         }
                         _ => {}
                     }
+                    entry.set_in_flight(flow.in_flight());
                     if sender.send(body).await.is_err() {
                         break;
                     }
-                    if flow.finished {
+                    // A closed flow ends when nothing of it is in flight.
+                    if flow.finished || (drain_until.is_some() && !flow.in_flight()) {
                         sender.close().await;
                         break;
                     }
                 }
                 // A write to the holder failed: the holder connection
-                // ended.
-                _ = &mut writer.0 => {
+                // ended. After a close the relay still reads the messages
+                // that the holder sent before its end. The end of the
+                // reader or the bound of the wait then ends the relay.
+                _ = &mut writer.0, if !writer_done => {
+                    if drain_until.is_some() {
+                        writer_done = true;
+                        continue;
+                    }
                     send_error(&sender, ERR_HOLDER_LOST).await;
                     sender.close().await;
                     break;
                 }
-                event = receiver.recv() => match event {
+                event = receiver.recv(), if stream_open => match event {
                     // After a close, no message of the Controller reaches
                     // the holder.
                     Some(StreamEvent::Data(_)) if drain_until.is_some() => {}
+                    // A flow in flight waits for its answer also after the
+                    // end of the stream.
+                    Some(StreamEvent::Closed) | None if drain_until.is_some() => {
+                        stream_open = false;
+                    }
                     Some(StreamEvent::Data(body)) => {
                         let admitted = matches!(
                             session_msg::decode(&body),
@@ -785,6 +887,73 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
     sender.close().await;
 }
 
+/// The longest part of the first word of a command that a log line holds.
+///
+/// The first word comes from the peer. The log keeps a bounded part of
+/// it, so one line stays one line. No line ever holds the rest of the
+/// command.
+const FIRST_WORD_LOG_LIMIT: usize = 24;
+
+/// The facts of a command text that the log lines of an exec may hold.
+///
+/// The value keeps the visible form of the first word, cut to
+/// [`FIRST_WORD_LOG_LIMIT`] characters. It also keeps the byte length of
+/// the joined text. It never keeps the rest of the text.
+#[derive(Debug, Clone)]
+struct ExecText {
+    /// The first word of the joined text, in its visible form.
+    first: String,
+    /// The byte length of the joined text.
+    bytes: usize,
+}
+
+impl ExecText {
+    /// The facts of the words of one `exec_start`.
+    ///
+    /// The holder joins the words with one space, so the length counts
+    /// one space between two words.
+    fn of(words: &[String]) -> Self {
+        let bytes = words
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+            .saturating_add(words.len().saturating_sub(1));
+        let first = words
+            .iter()
+            .flat_map(|word| word.split_whitespace())
+            .next()
+            .unwrap_or_default();
+        Self {
+            first: lptr_trust::sanitize::visible_for_log(first, FIRST_WORD_LOG_LIMIT),
+            bytes,
+        }
+    }
+}
+
+/// Write the log line of the start of one exec child.
+///
+/// The line holds the short ID of the peer and the process ID of the
+/// child. It also holds the first word and the byte length of the
+/// command. It never holds the command itself, and never one byte of the
+/// output.
+fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
+    let (first, bytes) = command.map_or(("", 0), |text| (text.first.as_str(), text.bytes));
+    tracing::debug!(peer = %peer, process = %id, first = %first, bytes, "exec start");
+}
+
+/// Write the log line of the end of one streamed exec child.
+///
+/// The line holds the short ID of the peer, the process ID of the child,
+/// and its exit status alone.
+fn log_exec_end(peer: &str, id: &str, code: Option<i32>, signal: Option<i32>) {
+    let status = match (code, signal) {
+        (_, Some(signal)) => format!("signal {signal}"),
+        (Some(code), None) => format!("code {code}"),
+        (None, None) => "unknown".to_string(),
+    };
+    tracing::debug!(peer = %peer, process = %id, status = %status, "exec end");
+}
+
 /// Map the shell end of a stop answer to the end form of a reply.
 ///
 /// The three forms map one to one, so a reply never names a form that
@@ -823,14 +992,6 @@ fn error_msg(code: &str) -> SessionMsg {
     }
 }
 
-/// Report whether a body is the start message of the earlier exec form.
-fn is_exec_start(body: &[u8]) -> bool {
-    matches!(
-        lptr_cap_terminal::wire::decode(body),
-        Ok(lptr_cap_terminal::ExecMsg::Start { .. })
-    )
-}
-
 /// The identity of the peer as the holder reads it.
 ///
 /// The display name comes from the trust store of this Service. A name
@@ -867,6 +1028,11 @@ pub(crate) struct Flow {
     operation: Operation,
     /// Whether the request carries an attach flow or a streamed exec.
     streams: bool,
+    /// Whether the request starts a process: a new terminal session or
+    /// an exec child.
+    starts: bool,
+    /// Whether the holder answered that a new terminal session started.
+    session_started: bool,
     /// Whether the stream part of the flow started.
     streaming: bool,
     /// Whether the Controller may send the messages of the operation.
@@ -903,15 +1069,38 @@ impl Flow {
             SessionMsg::ExecStart { .. } => Operation::Exec,
             _ => Operation::Answer,
         };
+        let starts = matches!(
+            request,
+            SessionMsg::SessionNew { .. } | SessionMsg::ExecStart { .. }
+        );
         Self {
             operation,
             streams,
+            starts,
+            session_started: false,
             streaming: false,
             // The Controller may stop an exec at any time after its
             // start. An attach opens only with `attached`.
             open: operation == Operation::Exec,
             finished: false,
         }
+    }
+
+    /// Report whether the request of the flow starts a process.
+    pub(crate) fn starts(&self) -> bool {
+        self.starts
+    }
+
+    /// Report whether the flow is in flight now.
+    ///
+    /// A request that starts a process is in flight until its answer. A
+    /// new terminal session then stays; a close does not wait for its
+    /// attach. An exec stays in flight until its end, so a close waits
+    /// for the end of a streamed child.
+    pub(crate) fn in_flight(&self) -> bool {
+        self.starts
+            && !self.finished
+            && (self.operation == Operation::Exec || !self.session_started)
     }
 
     /// Report whether the flow admits one message of the Controller now.
@@ -946,6 +1135,7 @@ impl Flow {
             | SessionMsg::Detached { .. }
             | SessionMsg::SessionExit { .. } => self.finished = true,
             SessionMsg::SessionStarted { .. } => {
+                self.session_started = true;
                 self.streaming = self.streams;
                 self.finished = !self.streams;
             }
@@ -1053,171 +1243,12 @@ impl HolderStop for TerminalService {
     }
 }
 
-/// The event port over one handed-out stream of a Session.
-struct HandleEvents {
-    /// The events that the Service read before the provider took the
-    /// stream. They reach the provider first.
-    early: VecDeque<ExecEvent>,
-    /// The receiving half that the session task handed out.
-    receiver: StreamReceiver,
-}
-
-impl ExecEvents for HandleEvents {
-    async fn recv(&mut self) -> Option<ExecEvent> {
-        if let Some(event) = self.early.pop_front() {
-            return Some(event);
-        }
-        self.receiver.recv().await.map(|event| match event {
-            StreamEvent::Data(body) => ExecEvent::Data(body),
-            StreamEvent::Credit(bytes) => ExecEvent::Credit(bytes),
-            StreamEvent::Closed => ExecEvent::Closed,
-        })
-    }
-}
-
-/// The stream port over one handed-out stream of a Session.
-struct HandleSink {
-    /// The sending half that the session task handed out.
-    sender: StreamSender,
-}
-
-impl ExecStream for HandleSink {
-    async fn send(&self, body: Vec<u8>) -> Result<(), StreamGone> {
-        self.sender.send(body).await.map_err(|_| StreamGone)
-    }
-
-    async fn consumed(&self, bytes: u32) -> Result<(), StreamGone> {
-        self.sender
-            .grant_credit(bytes)
-            .await
-            .map_err(|_| StreamGone)
-    }
-
-    fn close(&self) -> impl Future<Output = ()> + Send {
-        self.sender.close()
-    }
-
-    fn violation(&self) -> impl Future<Output = ()> + Send {
-        self.sender.report_violation()
-    }
-}
-
-/// The registry port over the process registry of the Service.
-struct RegistryPort {
-    /// The registry of the Service.
-    processes: Arc<ProcessRegistry>,
-    /// The Controller that asked for the process.
-    peer: DeviceId,
-}
-
-impl ProcessPort for RegistryPort {
-    fn register(&self, cwd: &Path, command: &str) -> Result<String, ProcessRefused> {
-        let entry = self
-            .processes
-            .register(
-                ProcessKind::Terminal,
-                &self.peer,
-                cwd.to_path_buf(),
-                command.to_string(),
-                lptr_trust::store::now_unix(),
-            )
-            .map_err(|error| ProcessRefused {
-                detail: error.to_string(),
-            })?;
-        // The log line of the start. It holds the first word and the
-        // length of the command. It never holds the command itself, and
-        // it never holds one byte of the output.
-        tracing::debug!(
-            peer = %self.peer.short(),
-            process = %entry.id,
-            first = %first_word(command),
-            bytes = command.len(),
-            "exec start"
-        );
-        Ok(entry.id)
-    }
-
-    fn mark_running(&self, id: &str, pid: u32, pgid: i32) {
-        self.processes.mark_running(id, pid, pgid);
-    }
-
-    fn finish(&self, id: &str) -> tokio::time::Instant {
-        // An entry that left the table carries no deadline. The end of
-        // its command then keeps the standard bound.
-        self.processes
-            .finish(id)
-            .unwrap_or_else(|| tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE)
-    }
-
-    fn remove(&self, id: &str, end: Option<ExecEnd>) {
-        // The entry carries its end out of the table. A caller that
-        // stopped this process reads it.
-        let recorded = end.map(|end| match end {
-            ExecEnd::Code(code) => ProcessEnd::Exited { code },
-            ExecEnd::Signal(number) => ProcessEnd::Signal { number },
-        });
-        self.processes.remove_ended(id, recorded);
-        // The log line of the end. It holds the exit status alone.
-        tracing::debug!(
-            peer = %self.peer.short(),
-            process = %id,
-            status = %status_word(end),
-            "exec end"
-        );
-    }
-
-    fn refused(&self, reason: &str) {
-        // The line of a command that did not start. It holds the
-        // reason of the Service. It never holds the command.
-        tracing::warn!(
-            peer = %self.peer.short(),
-            reason = %reason,
-            "exec refused"
-        );
-    }
-
-    fn wait_for_end(&self, id: &str) -> impl Future<Output = tokio::time::Instant> + Send {
-        // The entry of a process that no table holds needs no wait. Its
-        // end is already asked.
-        let entry = self.processes.get(id);
-        async move {
-            let Some(entry) = entry else {
-                return tokio::time::Instant::now() + crate::process::PROCESS_END_DEADLINE;
-            };
-            // One lock holds the ask and its deadline. The wait
-            // therefore answers with the deadline of that ask.
-            entry.end.wait().await
-        }
-    }
-}
-
-/// The first word of a command, for a log line.
-///
-/// The word comes from the peer, so the line holds its visible form.
-/// No character of that word reaches the terminal of an operator as a
-/// command. The form keeps [`FIRST_WORD_LOG_LIMIT`] characters, and a
-/// longer word ends with the cut mark.
-fn first_word(command: &str) -> String {
-    lptr_trust::sanitize::visible_for_log(
-        command.split_whitespace().next().unwrap_or_default(),
-        FIRST_WORD_LOG_LIMIT,
-    )
-}
-
-/// The exit status of one command, for a log line.
-fn status_word(end: Option<ExecEnd>) -> String {
-    match end {
-        Some(ExecEnd::Code(code)) => format!("code {code}"),
-        Some(ExecEnd::Signal(signal)) => format!("signal {signal}"),
-        None => "no process".to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{STREAM_CONTROL_DEPTH, STREAM_INBOUND_DEPTH, STREAM_OUTBOUND_DEPTH, StreamControl};
     use lptr_cap_terminal::session_msg::{MAX_DATA_BYTES, encode};
+    use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::sync::oneshot;
     use tokio::time::Instant;
@@ -2015,6 +2046,201 @@ mod tests {
         assert!(empty(), "every flow leaves the table at its end");
 
         stop_holder(stop_tx, holder).await;
+    }
+
+    /// The start message of the earlier exec form is a protocol
+    /// violation, and its command never runs.
+    ///
+    /// A hostile Controller sends that message as the first message of a
+    /// stream. Its command would create a file. The Service reports one
+    /// violation and answers nothing. No registry entry appears, and the
+    /// file never appears.
+    ///
+    /// Falsification: let `serve` close a stream with an unknown first
+    /// message without the violation. The violation assertion then goes
+    /// RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_earlier_exec_start_is_a_violation() {
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            tmp.path().join("data"),
+        ));
+        let marker = tmp.path().join("run-by-the-earlier-form");
+        let start = lptr_cap_terminal::wire::encode(&lptr_cap_terminal::ExecMsg::Start {
+            words: vec![format!("touch {}", marker.display())],
+            cwd: None,
+        })
+        .expect("the message must encode");
+        let (handle, mut hostile) = stream(1);
+        service.serve(
+            handle,
+            DeviceId::from_spki(&[7u8; 91]),
+            "hostile".to_string(),
+        );
+        hostile
+            .events
+            .send(StreamEvent::Data(start))
+            .await
+            .expect("the message must reach the Service");
+        let messages = drain_to_end(&mut hostile).await;
+        assert!(messages.is_empty(), "no answer: {messages:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while hostile.violations.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            hostile.violations.load(Ordering::SeqCst),
+            1,
+            "the earlier form is a protocol violation"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            service.processes().list(None).is_empty(),
+            "no registry entry"
+        );
+        assert!(
+            !marker.exists(),
+            "the command of the earlier form never runs"
+        );
+    }
+
+    /// A log sink in memory for the debug lines of one test.
+    #[derive(Clone, Default)]
+    struct LogSink(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogSink {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An exec child writes one start line and one end line, and no line
+    /// holds the command or the output.
+    ///
+    /// A streamed child and an asynchronous child run in the session
+    /// `load`. Each command carries a marker in its second word, and the
+    /// streamed child prints its marker. The debug log then holds one
+    /// `exec start` line per child. The line names the peer and the child.
+    /// It also holds the first word and the byte length. It holds one
+    /// `exec end` line for the streamed child with its exit code. No line
+    /// holds a marker.
+    ///
+    /// Falsification: drop the `log_exec_start` call of `exec_started`.
+    /// The streamed child then has no start line, and the count assertion
+    /// goes RED.
+    #[tokio::test]
+    async fn exec_children_log_their_start_and_end() {
+        let sink = LogSink::default();
+        let writer = sink.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+                .with_writer(move || writer.clone())
+                .with_target(false)
+                .with_ansi(false)
+                .finish(),
+        );
+        let tmp = tempfile::tempdir().expect("the directory must open");
+        let data_dir = tmp.path().join("data");
+        let (stop_tx, holder) = run_holder(&data_dir).await;
+        new_load_session(&data_dir, tmp.path()).await;
+        let service = Arc::new(TerminalService::new(
+            Arc::new(ProcessRegistry::new()),
+            data_dir.clone(),
+        ));
+        let peer = DeviceId::from_spki(&[7u8; 91]);
+        let exec = |run_async, words: [&str; 2]| {
+            body(&SessionMsg::ExecStart {
+                session: Some("load".to_string()),
+                run_async,
+                words: words.iter().map(ToString::to_string).collect(),
+                cwd: None,
+                controller: None,
+            })
+        };
+        let mut ids = Vec::new();
+        for (run_async, words) in [
+            (false, ["echo", "streamed-marker-42"]),
+            (true, ["true", "queued-marker-42"]),
+        ] {
+            let (handle, mut controller) = stream(1);
+            service.serve(handle, peer.clone(), "peer".to_string());
+            controller
+                .events
+                .send(StreamEvent::Data(exec(run_async, words)))
+                .await
+                .expect("the request must reach the relay");
+            let messages = drain_to_end(&mut controller).await;
+            let id = messages.iter().find_map(|message| match message {
+                SessionMsg::ExecStarted { id, .. } | SessionMsg::ExecQueued { id, .. } => {
+                    Some(id.clone())
+                }
+                _ => None,
+            });
+            ids.push(id.expect("the child must start"));
+            if !run_async {
+                assert!(
+                    messages.iter().any(|message| matches!(
+                        message,
+                        SessionMsg::ExecOutput { data, .. }
+                            if String::from_utf8_lossy(data).contains("streamed-marker-42")
+                    )),
+                    "the child prints its marker: {messages:?}"
+                );
+            }
+        }
+        stop_holder(stop_tx, holder).await;
+
+        let text = String::from_utf8_lossy(&sink.0.lock().unwrap_or_else(PoisonError::into_inner))
+            .into_owned();
+        let starts: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("exec start"))
+            .collect();
+        let ends: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("exec end"))
+            .collect();
+        assert_eq!(starts.len(), 2, "one start line per child: {text}");
+        assert_eq!(ends.len(), 1, "one end line of the streamed child: {text}");
+        for (line, (id, first, bytes)) in starts.iter().zip([
+            (&ids[0], "echo", "echo streamed-marker-42".len()),
+            (&ids[1], "true", "true queued-marker-42".len()),
+        ]) {
+            assert!(line.contains(&peer.short()), "the peer: {line}");
+            assert!(line.contains(&format!("process={id}")), "the child: {line}");
+            assert!(
+                line.contains(&format!("first={first}")),
+                "the first word: {line}"
+            );
+            assert!(
+                line.contains(&format!("bytes={bytes}")),
+                "the length: {line}"
+            );
+        }
+        assert!(
+            ends[0].contains(&format!("process={}", ids[0])),
+            "{}",
+            ends[0]
+        );
+        assert!(
+            ends[0].contains("status=code 0"),
+            "the exit code: {}",
+            ends[0]
+        );
+        assert!(
+            !text.contains("marker-42"),
+            "no line holds a marker: {text}"
+        );
     }
 
     /// Read the bodies of a stream until its end, with a bound.
