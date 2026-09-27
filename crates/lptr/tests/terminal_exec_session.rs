@@ -604,10 +604,36 @@ fn keeps_term(log: &Path, pid: &Path) -> String {
     )
 }
 
+/// The point before the SIGKILL at which the case finds the child alive.
+///
+/// The SIGKILL comes five seconds after the SIGTERM. A grace of four
+/// seconds thus fails the check at this point.
+const BEFORE_KILL: Duration = Duration::from_millis(4500);
+
+/// The time of the SIGTERM of a child, from the log of its trap.
+///
+/// The trap writes the log when the signal comes, so the time of that
+/// write marks the SIGTERM. The case reads the time from the file. A late
+/// look of the case thus moves no bound. The SIGTERM never comes before
+/// `asked`, the time of the ask.
+fn term_time(log: &Path, asked: Instant) -> Instant {
+    let written = std::fs::metadata(log)
+        .and_then(|meta| meta.modified())
+        .expect("the log must hold its time");
+    let age = std::time::SystemTime::now()
+        .duration_since(written)
+        .unwrap_or_default();
+    Instant::now()
+        .checked_sub(age)
+        .map_or(asked, |term| term.max(asked))
+}
+
 /// Check the group rule on a child that keeps SIGTERM.
 ///
-/// The child logs SIGTERM within two seconds of `asked`. It still runs
-/// three seconds after `asked`, and it is gone within the end bound.
+/// The child logs SIGTERM within two seconds of `asked`. The time of that
+/// log marks the SIGTERM. The child still runs 4.5 seconds after it, so
+/// no SIGKILL comes before the grace of five seconds. The child is gone
+/// within the end bound of six seconds after it.
 fn assert_group_rule(log: &Path, pid: i32, asked: Instant) {
     assert!(
         wait_until(Duration::from_secs(2), || {
@@ -615,12 +641,18 @@ fn assert_group_rule(log: &Path, pid: i32, asked: Instant) {
         }),
         "the child gets SIGTERM first"
     );
-    let three = asked + Duration::from_secs(3);
-    std::thread::sleep(three.saturating_duration_since(Instant::now()));
-    assert!(alive(pid), "no SIGKILL comes before the grace");
-    let bound =
-        (asked + END_BOUND + Duration::from_secs(1)).saturating_duration_since(Instant::now());
-    assert!(wait_until(bound, || !alive(pid)), "SIGKILL ends the child");
+    let term = term_time(log, asked);
+    std::thread::sleep((term + BEFORE_KILL).saturating_duration_since(Instant::now()));
+    let looked = term.elapsed();
+    assert!(
+        alive(pid),
+        "no SIGKILL comes before the grace: the child is gone {looked:?} after SIGTERM"
+    );
+    let bound = (term + END_BOUND).saturating_duration_since(Instant::now());
+    assert!(
+        wait_until(bound, || !alive(pid)),
+        "SIGKILL ends the child within {END_BOUND:?} of SIGTERM"
+    );
 }
 
 /// Ctrl-C and a lost Session end a synchronous child by the group rule,
@@ -628,15 +660,17 @@ fn assert_group_rule(log: &Path, pid: i32, asked: Instant) {
 ///
 /// A synchronous child keeps SIGTERM: it logs the signal and runs on.
 /// Ctrl-C of the command line exits with 130 at once. The child logs
-/// SIGTERM, still runs three seconds later, and SIGKILL ends it within
-/// the end bound. A second child of the same kind loses its Session: the
+/// SIGTERM, still runs 4.5 seconds after it, and SIGKILL ends it within
+/// the end bound of six seconds. A second child of the same kind loses its Session: the
 /// Controller drops the row of its Session table. The command line
 /// reports the lost Session and exits with 1, and the child ends in the
 /// same way. The session stays after both.
 ///
 /// Falsification: let the kill arm of `job::run` send no signal. The
 /// child then runs on past the end bound, and the SIGKILL assertion goes
-/// RED.
+/// RED. Set `END_GRACE` (`lptr-cap-terminal/src/spawn.rs`) to four
+/// seconds. The child is then gone at 4.5 seconds, and the grace
+/// assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ctrl_c_ends_child() {
     let fixture = Fixture::start(1).await;
