@@ -675,7 +675,7 @@ impl TerminalService {
         let mut exec_child: Option<String> = None;
         // The mark of a streamed child whose exit this relay still reads.
         // Its drop tells the once rule of the end lines that the relay
-        // ended, also on a path without the exit.
+        // ended. A path without the exit drops it too.
         let mut _relayed_child: Option<RelayedChild> = None;
         // The end of the wait after a close of the flow. The answer of a
         // start and the last messages of a child come before it.
@@ -1104,8 +1104,8 @@ fn exit_end(code: Option<i32>, signal: Option<i32>) -> Option<ChildEnd> {
 /// signal, or `none` for a child whose end is not known. The once rule of
 /// [`ExecEnds`] writes the line of each child one time. The feed or the
 /// relay writes it at the end of the child. The line thus also comes when
-/// the stream of a child closed before its exit, or when the feed was
-/// down.
+/// the stream of a child closed before its exit. It comes when the feed
+/// was down too.
 pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {
     let status = match end {
         Some(ChildEnd::Signal(signal)) => format!("signal {signal}"),
