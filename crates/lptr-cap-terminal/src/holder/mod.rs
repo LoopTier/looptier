@@ -459,6 +459,10 @@ impl Holder {
     /// enters its session with a new ID. An asynchronous child also gets
     /// the next handle number of the session name.
     ///
+    /// The child runs `<shell> -c <command>` with the shell of its session:
+    /// the shell that the start named, else the login shell of the holder
+    /// user. The command thus means what it means as keys in the pane.
+    ///
     /// Without a selector the child runs in an ephemeral terminal session
     /// (see [`Holder::start_ephemeral`]).
     ///
@@ -468,10 +472,14 @@ impl Holder {
         let Some(selector) = request.selector.as_deref() else {
             return self.start_ephemeral(request);
         };
-        let (session, shell_pid) = {
+        let (session, shell_pid, shell) = {
             let mut table = self.table();
             let entry = table.find_mut(selector).ok_or(ERR_SESSION_NOT_FOUND)?;
-            (entry.summary.id.clone(), entry.summary.shell_pid)
+            (
+                entry.summary.id.clone(),
+                entry.summary.shell_pid,
+                PathBuf::from(&entry.summary.shell),
+            )
         };
         let cwd = match &request.cwd {
             Some(cwd) => check_cwd(cwd).map_err(|error| error.code())?,
@@ -481,8 +489,9 @@ impl Holder {
             }
         };
         let command = join_words(&request.words);
-        let job = Job::start(&self.user.shell, &cwd, &command, JobEnv::Pane)
-            .map_err(|error| error.code())?;
+        // The shell of the session reads the command, as it reads the
+        // keys of the pane: its `--shell`, or else the login shell.
+        let job = Job::start(&shell, &cwd, &command, JobEnv::Pane).map_err(|error| error.code())?;
         let mut table = self.table();
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;
         let Some(name) = table

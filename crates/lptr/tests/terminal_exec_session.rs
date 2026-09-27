@@ -8,6 +8,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -142,9 +143,17 @@ fn canonical(path: &str) -> PathBuf {
 /// the session ID gives the same directory. The program of the pane logs
 /// no byte. The session and its program run on.
 ///
+/// A second session starts with `--shell` and a test shell that differs
+/// from the login shell. The test shell prints each command that it reads
+/// with `-c`, and then runs it with `/bin/sh`. `exec --session` in that
+/// session prints that line first: the test shell read the command.
+///
 /// Falsification: let `Holder::start_child` take the start directory of
 /// the session in place of the directory of the pane shell. The first
 /// command then prints the start directory, and its assertion goes RED.
+/// Let it run the login shell of the holder user in place of the shell of
+/// the session. The line of the test shell is then missing, and its
+/// assertion goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_in_pane_directory() {
     let fixture = Fixture::start(1).await;
@@ -227,6 +236,37 @@ async fn sync_in_pane_directory() {
     let stopped = terminal(&fixture, &["stop", "s"]).await;
     assert_eq!(stopped.code, 0, "{}", stopped.stderr);
     drop(pane);
+
+    // The test shell differs from the login shell by its path.
+    let test_shell = start.path().join("test-shell");
+    std::fs::write(
+        &test_shell,
+        "#!/bin/sh\nif [ \"$1\" = -c ]; then printf 'test shell read: %s\\n' \"$2\"; fi\nexec /bin/sh \"$@\"\n",
+    )
+    .expect("the test shell must be written");
+    std::fs::set_permissions(&test_shell, std::fs::Permissions::from_mode(0o755))
+        .expect("the test shell must be executable");
+    let cwd = start.path().display().to_string();
+    let shell = test_shell.display().to_string();
+    let started = terminal(
+        &fixture,
+        &["new", "-d", "--name", "t", "--shell", &shell, "--cwd", &cwd],
+    )
+    .await;
+    assert_eq!(started.code, 0, "the start must pass: {}", started.stderr);
+    let read = terminal(
+        &fixture,
+        &["exec", "--session", "t", "--", "echo", "inside"],
+    )
+    .await;
+    assert_eq!(read.code, 0, "{}", read.stderr);
+    assert_eq!(
+        read.stdout_text(),
+        "test shell read: echo inside\ninside\n",
+        "the shell of the session reads the command"
+    );
+    let stopped = terminal(&fixture, &["stop", "t"]).await;
+    assert_eq!(stopped.code, 0, "{}", stopped.stderr);
 }
 
 /// Wait until a command of a guard ends, and take its code.
