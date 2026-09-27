@@ -392,9 +392,11 @@ impl Drop for ControlClient {
 /// carries `v` 1 and a `seq` that counts from 1. It also carries the time
 /// in Unix milliseconds, the type, the session ID, and `pane`. `pane` is the pane
 /// ID, and null on an event of the whole session. The UTF-8 text stands as
-/// `utf8`, and the chunk with `ff fe` as `base64`. The output bytes of the
-/// control client, decoded, equal the last output bytes that the replica
-/// of A received. Keys on the input of the control client get
+/// `utf8`, and the chunk with `ff fe` as `base64`. The decoded output
+/// bytes of the control client equal the bytes of the replica of A. The
+/// interval starts at the snapshot of the control client. The shell is idle
+/// at that snapshot, so the log of A gives the start of the interval.
+/// Keys on the input of the control client get
 /// `control_client` with their ID. The end of the input detaches the
 /// control client with the code 0. Its `detached` line has a null pane,
 /// and its error output has the return line. `--control` is not in the
@@ -404,7 +406,9 @@ impl Drop for ControlClient {
 /// UTF-8 text (`put_bytes`). The chunk with `ff fe` then loses those
 /// bytes, and the search for them goes RED. Let `put_bytes` write `#` for
 /// each `$` of the text. The markers stay, and the equality with the log
-/// of A goes RED.
+/// of A goes RED. Let the renderer drop the first output event after the
+/// snapshot. The rest is still a suffix of the log of A, and the equality
+/// of the interval goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn interactive_and_control_same_output() {
     let fixture = Fixture::start(1).await;
@@ -421,6 +425,10 @@ async fn interactive_and_control_same_output() {
     let attached = control.until("attached");
     assert_eq!(attached["name"], "same");
     control.until("snapshot");
+    // The shell is idle here: its prompt came before the control client
+    // attached. The output that A received so far stays out of the
+    // interval.
+    let offset = received_bytes(&read_log(&log)).len();
 
     // The bytes are octal escapes, so the typed line is ASCII.
     interactive.type_bytes(
@@ -501,10 +509,16 @@ async fn interactive_and_control_same_output() {
     detach(&mut interactive);
     let received = received_bytes(&read_log(&log));
     let printed = output_bytes(&control.seen);
+    let interval = received.get(offset..).unwrap_or_default();
     assert!(
-        received.ends_with(&printed),
-        "the decoded output equals what the replica received: {:?} {:?}",
-        String::from_utf8_lossy(&received),
+        String::from_utf8_lossy(&printed).contains("done-42"),
+        "the control client printed the command"
+    );
+    assert_eq!(
+        interval,
+        printed.as_slice(),
+        "the decoded output equals what the replica received in the interval: {:?} {:?}",
+        String::from_utf8_lossy(interval),
         String::from_utf8_lossy(&printed)
     );
 
