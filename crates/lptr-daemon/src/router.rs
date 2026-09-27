@@ -787,7 +787,7 @@ fn handle_grant_list(daemon: &Daemon) -> ServerMsg {
 /// The argument resolves against the records with a grant. A Point
 /// without a grant gets the `no_grant` error. The handler opens no
 /// connection to the Point. The process count reads the mirror of the
-/// local holder, so the handler brings the mirror up to date first, as
+/// local holder. The handler thus brings the mirror up to date first, as
 /// `process list` does. It never starts a holder.
 async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
     let pp: PointParams = match decode_params(params) {

@@ -419,7 +419,7 @@ impl ProcessRegistry {
     /// a handle. A revoke of the Controller ends each such child. Terminal
     /// sessions and asynchronous children stay after a revoke, so the
     /// count leaves them out. The holder feed adds a row at the start of
-    /// a child and removes it at its end, so a row follows the life of
+    /// a child and removes it at its end. A row thus follows the life of
     /// its child.
     ///
     /// Lock order: the mirror alone.

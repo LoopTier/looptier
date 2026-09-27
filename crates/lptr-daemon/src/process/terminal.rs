@@ -2496,9 +2496,9 @@ mod tests {
     /// reads on and gets the exit code 4.
     ///
     /// Falsification: let the feed keep the row of a child at its end (the
-    /// `child_removed` arm of `run_feed`), and let the relay remove the row
-    /// at `exec_exit`. The count then stays 1 while the relay waits, and
-    /// the wait for 0 goes RED.
+    /// `child_removed` arm of `run_feed`). Let the relay remove the row at
+    /// `exec_exit`. The count then stays 1 while the relay waits, and the
+    /// wait for 0 goes RED.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn grant_count_follows_the_holder_not_the_relay() {
         let tmp = tempfile::tempdir().expect("the directory must open");
