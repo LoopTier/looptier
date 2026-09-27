@@ -1224,15 +1224,13 @@ impl Daemon {
     /// The terminal flows of the peer close first, still under both
     /// locks. These are every attachment and every streamed exec. The
     /// terminal sessions stay. A streamed exec asks the holder for the
-    /// end of its child and carries that end to the Controller. The
-    /// process hook then ends the processes of the peer. The call cancels
-    /// every connection after that ask. It waits for the ends of those
-    /// processes and flows first.
-    /// The last message of every command therefore reaches the
-    /// Controller before the Session closes.
+    /// end of its child and carries that end to the Controller. The call
+    /// cancels every connection after that ask. It waits for the ends of
+    /// those flows first. The last message of every command therefore
+    /// reaches the Controller before the Session closes.
     ///
     /// Lock order: the link manager, the trust store, then the flow
-    /// table of the terminal capability and the process registry.
+    /// table of the terminal capability.
     ///
     /// The call waits for the ends of the connections together under
     /// one deadline. It counts a Session as closed only after its

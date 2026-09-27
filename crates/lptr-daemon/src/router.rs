@@ -827,7 +827,7 @@ async fn handle_grant_show(daemon: &Daemon, params: &[u8]) -> ServerMsg {
 /// Handle the `grant_revoke` command.
 ///
 /// The command removes the grant, closes every Session with the Point,
-/// and ends its processes. The record stays when this Point also
+/// and ends its streamed exec children. The record stays when this Point also
 /// controls the Point. A Point without a grant gets the `no_grant`
 /// error, and nothing changes.
 async fn handle_grant_revoke(daemon: &Daemon, params: &[u8]) -> ServerMsg {
