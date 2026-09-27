@@ -459,9 +459,10 @@ impl Holder {
     /// enters its session with a new ID. An asynchronous child also gets
     /// the next handle number of the session name.
     ///
-    /// The child runs `<shell> -c <command>` with the shell of its session:
-    /// the shell that the start named, else the login shell of the holder
-    /// user. The command thus means what it means as keys in the pane.
+    /// The child runs `<shell> -c <command>` with the shell of its session.
+    /// That is the shell that the start named, else the login shell of the
+    /// holder user. The command thus means what it means as keys in the
+    /// pane.
     ///
     /// Without a selector the child runs in an ephemeral terminal session
     /// (see [`Holder::start_ephemeral`]).
@@ -490,7 +491,8 @@ impl Holder {
         };
         let command = join_words(&request.words);
         // The shell of the session reads the command, as it reads the
-        // keys of the pane: its `--shell`, or else the login shell.
+        // keys of the pane. It is the `--shell` of the session, or else
+        // the login shell.
         let job = Job::start(&shell, &cwd, &command, JobEnv::Pane).map_err(|error| error.code())?;
         let mut table = self.table();
         let id = table.free_id().ok_or(ERR_RESOURCE_EXHAUSTED)?;

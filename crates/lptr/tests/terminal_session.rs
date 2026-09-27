@@ -1634,8 +1634,8 @@ fn pauses_in(path: &std::path::Path) -> usize {
 /// `child_removed` of the holder table no end. The end line of the
 /// asynchronous child then reads `none`, and its check goes RED. Log the
 /// whole command text in the exec start line. The marker check goes RED.
-/// Let the feed write the end lines of asynchronous children only, and
-/// the relay the line of a streamed child at its exit. The child whose
+/// Let the feed write the end lines of asynchronous children only. Let
+/// the relay write the line of a streamed child at its exit. The child whose
 /// stream closed first then has no end line, and the code 7 count goes
 /// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -593,15 +593,14 @@ async fn handle_child_flow(
 ///
 /// The Target answers each request in one order:
 ///
-/// - a synchronous exec: `exec_started`, then `exec_output` messages,
-///   then `exec_exit`;
-/// - an asynchronous exec: one `exec_queued`;
-/// - a result read: `exec_output` messages, then `exec_exit`.
+/// - A synchronous exec gets `exec_started`, `exec_output` messages, and
+///   `exec_exit`.
+/// - An asynchronous exec gets one `exec_queued`.
+/// - A result read gets `exec_output` messages and `exec_exit`.
 ///
 /// A request that fails gets one `error` in place of its first answer.
-/// A holder that ends during the flow gives the error `holder_lost` at
-/// any time: the Target reports that end as the loss of the holder.
-/// Every other message breaks the order.
+/// A holder can end during the flow. The Target then sends the error
+/// `holder_lost`, at any time. Every other message breaks the order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChildFlow {
     /// A synchronous exec before `exec_started`.
@@ -4507,12 +4506,12 @@ mod tests {
     ///
     /// A hostile Target can send any message. The order is `exec_started`,
     /// then `exec_output` messages, then `exec_exit`. An error comes only
-    /// in place of `exec_started`, and `holder_lost` at any time. Output or
-    /// an exit before the start, a second start, a queued answer, and a
-    /// refusal after the start each report a violation. The client then
-    /// gets the lost Session. The order passes with the exit code, an
-    /// early error gives that error, and `holder_lost` after the start
-    /// gives `holder_lost`.
+    /// in place of `exec_started`, and `holder_lost` at any time. Output
+    /// or an exit before the start reports a violation. So do a second
+    /// start, a queued answer, and a refusal after the start. The client
+    /// then gets the lost Session. The order passes with the exit
+    /// code. An early error gives that error, and `holder_lost` after the
+    /// start gives `holder_lost`.
     ///
     /// Falsification: let `ChildFlow::next` take every message in every
     /// state. The first violation assertion goes RED.
@@ -4600,7 +4599,7 @@ mod tests {
     /// in place of the first output. A queued answer, the empty success of
     /// a hostile Target, reports a violation. So do a start, and a refusal
     /// after output. The client then gets the lost Session. Output and an
-    /// exit give the exit code, an exit alone gives it too, and an early
+    /// exit give the exit code, and an exit alone gives it too. An early
     /// error gives that error.
     ///
     /// Falsification: let `ChildFlow::next` take `exec_queued` in a result

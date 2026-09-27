@@ -252,9 +252,10 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
 ///
 /// The value is the short ID of the Controller that started the child.
 /// The Service writes the end line of each such child when the feed
-/// reports its end, with the end from the event. Each path of a child
-/// thus gets one end line: the exit on its stream, the close of its
-/// stream before the exit, and the end of an asynchronous child.
+/// reports its end. The status comes from the event. Each path of a child
+/// thus gets one end line. A streamed child gets it at its exit, and
+/// also when its stream closed before the exit. An asynchronous child
+/// gets it too.
 type FollowedChildren = HashMap<String, String>;
 
 /// Read the running exec children of the listed sessions.
@@ -320,7 +321,7 @@ async fn show_children(
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
 /// mirror gives its session end line. The end of an exec child that the
-/// feed follows gives its exec end line, with the end from the event.
+/// feed follows gives its exec end line. The status comes from the event.
 /// Each line comes at most once: only a removal of a mirrored entry
 /// writes one.
 ///

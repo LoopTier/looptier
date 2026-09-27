@@ -6381,9 +6381,9 @@ mod tests {
     /// gets the exit code, and the revoke ends within its bound.
     ///
     /// The case holds the relay right before the send of the exit. It
-    /// fills the free places of the queue with bodies of its own, as the
-    /// earlier output of a child fills them for a Controller without
-    /// credit.
+    /// fills the free places of the queue with bodies of its own. For a
+    /// Controller without credit, the earlier output of a child fills
+    /// them.
     ///
     /// Falsification: let the relay (`src/process/terminal.rs`) take the
     /// flow out of flight before the send of its last body. The revoke
@@ -6457,8 +6457,8 @@ mod tests {
     /// an exec start. At the admission the mirror already shows the
     /// terminal session of the holder.
     ///
-    /// The runtime of the case has one thread, so a feed that starts beside
-    /// the relay has not run when the case looks.
+    /// The runtime of the case has one thread. A feed that starts beside
+    /// the relay thus has not run when the case looks.
     ///
     /// Falsification: let the relay start the feed beside an exec start, as
     /// it does for every other request. At the admission the feed then

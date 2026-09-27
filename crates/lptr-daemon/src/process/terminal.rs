@@ -1024,8 +1024,8 @@ fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
 /// Write the log line of the end of one exec child.
 ///
 /// The line holds the short ID of the peer and the process ID of the
-/// child. It also holds the exit status alone: a code, a signal, or
-/// `none` for a child that left before its end. The mirror feed writes
+/// child. It also holds the exit status alone. The status is a code, a
+/// signal, or `none` for a child that left before its end. The mirror feed writes
 /// the line of every child when the holder reports its end. The line
 /// thus also comes when the stream of a child closed before its exit.
 pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {

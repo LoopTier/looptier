@@ -753,14 +753,14 @@ async fn close_passes_a_waiting_body() {
 ///
 /// The owner sends its last body and closes the stream. The Session then
 /// ends at once, as a revoke ends it after the last flow of the peer
-/// closed. The end of a Session wins over the work of its streams, so a
-/// frame that still waits in a channel never leaves. The peer still reads
+/// closed. The end of a Session wins over the work of its streams. A
+/// frame that still waits in a channel thus never leaves. The peer still reads
 /// the last body and the close of the stream before the connection ends.
 ///
 /// Falsification: let `StreamSender::close` (`src/lib.rs`) return right
 /// after it queues the close. The Session then ends first, and the peer
 /// reads neither frame. Add a delay of 30 ms at the top of the close arm
-/// of the session loop, and send the answer before the flush. The case
+/// of the session loop. Then send the answer before the flush. The case
 /// goes RED again.
 #[tokio::test]
 async fn a_returned_close_is_on_the_wire() {
