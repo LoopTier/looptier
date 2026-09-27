@@ -246,7 +246,9 @@ fn wait_code(guard: &mut Guard, bound: Duration) -> Option<i32> {
 /// The asynchronous form gives a handle at once. One read of the handle
 /// gives the whole output and the code.
 ///
-/// `--async -- sleep 2; seq 1 3000000; exit 5` prints only `s:1`. The
+/// `--async -- sleep 2; seq -f %.0f 1 3000000; exit 5` prints only `s:1`.
+/// The format keeps every number whole. By default the `seq` of macOS
+/// prints a large number in the exponent form. The
 /// human show lists the child with its handle and the running state. The read
 /// waits for the end and prints every number, and it exits with 5. A
 /// second read gives `result_not_found`. A second child gets `s:2`. The
@@ -282,6 +284,8 @@ async fn async_handle_and_result() {
             "sleep",
             "2;",
             "seq",
+            "-f",
+            "%.0f",
             "1",
             "3000000;",
             "exit",

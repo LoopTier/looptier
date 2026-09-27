@@ -977,9 +977,12 @@ async fn session_entry_results() {
     assert_eq!(child["kind"], "terminal");
     assert_eq!(child["controller_short_id"], controller.short_id());
     assert_eq!(child["command"], "sleep 600", "the command text");
+    // The kernel reports the canonical path of the directory. On macOS
+    // the temporary directory stands behind a link.
+    let canonical = |path: &str| std::fs::canonicalize(path).expect("the path must resolve");
     assert_eq!(
-        child["cwd"],
-        cwd.as_str(),
+        canonical(child["cwd"].as_str().unwrap_or_default()),
+        canonical(&cwd),
         "the directory of the pane shell"
     );
     assert_eq!(child["state"], "running");
