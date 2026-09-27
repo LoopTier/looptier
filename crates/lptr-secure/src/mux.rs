@@ -624,8 +624,11 @@ impl Mux {
         let Some(stream) = self.streams.get_mut(&stream_id) else {
             // The peer can send DATA before the close of this end reaches
             // it. On a linked session such a frame drops: no event and
-            // no credit. DATA for a stream that never opened stays a
-            // violation. A link-only session keeps its strict rule.
+            // no credit. A peer ID at or below the peer high-water mark
+            // is closed: opened or skipped. HTTP/2 has the same rule (RFC
+            // 9113 § 5.1.1). DATA for it drops too. DATA for a stream
+            // that never opened stays a violation. A link-only session
+            // keeps its strict rule.
             if !self.link_only && self.is_closed_stream(stream_id) {
                 return Ok(None);
             }
@@ -665,9 +668,11 @@ impl Mux {
     ///
     /// Stream IDs are never reused. An ID of this end below its next ID
     /// was opened by this end once. A peer ID at or below the peer
-    /// high-water mark was opened by the peer, or the peer skipped it.
-    /// The peer cannot open such an ID again (see the reuse check of
-    /// OPEN_STREAM), so it is closed too. Every other ID never opened.
+    /// high-water mark is closed: opened or skipped. The peer opened it,
+    /// or the peer opened a higher ID first. HTTP/2 closes a skipped ID
+    /// the same way (RFC 9113 § 5.1.1). The peer cannot open such an ID
+    /// later (see the reuse check of OPEN_STREAM). Every other ID never
+    /// opened.
     fn is_closed_stream(&self, stream_id: u32) -> bool {
         if self.is_peer_stream(stream_id) {
             stream_id <= self.peer_high_water
@@ -1705,6 +1710,55 @@ mod tests {
                 matches!(result, Err(SecureError::ProtocolViolation { .. })),
                 "data on never-opened stream {stream_id}: {result:?}"
             );
+        }
+    }
+
+    /// A peer ID that the peer skipped is closed, in both roles.
+    ///
+    /// A hostile peer opens a high ID first and skips the lower IDs of its
+    /// parity. HTTP/2 closes each skipped ID at that open (RFC 9113 §
+    /// 5.1.1). DATA for a skipped ID then drops: no event, no entry, and
+    /// no change of the high-water mark. A flood of such frames grows no
+    /// state. A later OPEN_STREAM for a skipped ID stays a violation.
+    ///
+    /// Falsification: let `is_closed_stream` take only the high-water ID
+    /// of the peer as closed. The drop assertion goes RED. Let the reuse
+    /// check of `handle_open_stream` refuse only the high-water ID. The
+    /// open assertion goes RED.
+    #[test]
+    fn a_skipped_peer_id_is_closed_in_both_roles() {
+        // The initiator opens odd IDs, and the responder opens even IDs.
+        for (initiator, first, skipped) in [(false, 101, [1, 3, 99]), (true, 102, [2, 4, 100])] {
+            let mut mux = Mux::new(initiator, false);
+            let helper = Mux::new(!initiator, false);
+            let open = helper.build_open_stream(first, "terminal").unwrap();
+            assert!(
+                matches!(
+                    mux.process_frame(&open),
+                    Ok(Some(MuxEvent::StreamOpened { stream_id, .. })) if stream_id == first
+                ),
+                "the peer opens {first} first"
+            );
+            let entries = mux.streams.len();
+            for stream_id in skipped {
+                for _ in 0..64 {
+                    let result = mux.process_frame(&raw_data(stream_id, b"skip"));
+                    assert!(
+                        matches!(result, Ok(None)),
+                        "data on skipped stream {stream_id} must drop: {result:?}"
+                    );
+                }
+            }
+            assert_eq!(mux.streams.len(), entries, "no entry grows");
+            assert_eq!(mux.peer_high_water, first, "the mark stays");
+            for stream_id in skipped {
+                let reopen = helper.build_open_stream(stream_id, "terminal").unwrap();
+                let result = mux.process_frame(&reopen);
+                assert!(
+                    matches!(result, Err(SecureError::ProtocolViolation { .. })),
+                    "the peer must not open skipped stream {stream_id}: {result:?}"
+                );
+            }
         }
     }
 
