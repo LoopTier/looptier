@@ -1586,6 +1586,17 @@ async fn the_controller_log_holds_no_command_text() {
         }
         other => panic!("the Service must send the start, got {}", other.kind()),
     }
+    // The Target answers in the order of the protocol: the start of the
+    // child comes before its output.
+    fixture
+        .send_exec_message(
+            stream_id,
+            &SessionMsg::ExecStarted {
+                id: "abcd1234".to_string(),
+                handle: None,
+            },
+        )
+        .await;
     fixture
         .send_exec_message(
             stream_id,
