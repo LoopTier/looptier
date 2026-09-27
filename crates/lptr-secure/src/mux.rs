@@ -622,6 +622,13 @@ impl Mux {
         }
 
         let Some(stream) = self.streams.get_mut(&stream_id) else {
+            // The peer can send DATA before the close of this end reaches
+            // it. On a linked session such a frame drops: no event and
+            // no credit. DATA for a stream that never opened stays a
+            // violation. A link-only session keeps its strict rule.
+            if !self.link_only && self.is_closed_stream(stream_id) {
+                return Ok(None);
+            }
             return Err(SecureError::ProtocolViolation {
                 detail: format!("data on unopened stream {stream_id}"),
             });
@@ -652,6 +659,21 @@ impl Mux {
             stream_id,
             data: payload.to_vec(),
         }))
+    }
+
+    /// Report whether a data stream ID with no table entry is closed.
+    ///
+    /// Stream IDs are never reused. An ID of this end below its next ID
+    /// was opened by this end once. A peer ID at or below the peer
+    /// high-water mark was opened by the peer, or the peer skipped it.
+    /// The peer cannot open such an ID again (see the reuse check of
+    /// OPEN_STREAM), so it is closed too. Every other ID never opened.
+    fn is_closed_stream(&self, stream_id: u32) -> bool {
+        if self.is_peer_stream(stream_id) {
+            stream_id <= self.peer_high_water
+        } else {
+            stream_id < self.next_id
+        }
     }
 
     /// Take one CREDIT message of the peer.
@@ -1552,7 +1574,8 @@ mod tests {
     ///
     /// The stream gate of the Service refuses a stream and closes it.
     /// Data that arrives after the close must not reach the
-    /// application. The peer also cannot open the same ID again.
+    /// application: the frame drops. The peer also cannot open the same
+    /// ID again.
     #[test]
     fn close_stream_blocks_later_data() {
         let mut mux = Mux::new(false, false);
@@ -1569,8 +1592,8 @@ mod tests {
         let data = helper.build_data_frame(1, b"payload").unwrap();
         let result = mux.process_frame(&data);
         assert!(
-            matches!(result, Err(SecureError::ProtocolViolation { .. })),
-            "data on a closed stream must be a violation: {result:?}"
+            matches!(result, Ok(None)),
+            "data on a closed stream must drop: {result:?}"
         );
 
         let reopen = helper.build_open_stream(1, "terminal").unwrap();
@@ -1578,6 +1601,140 @@ mod tests {
         assert!(
             matches!(result, Err(SecureError::ProtocolViolation { .. })),
             "the peer must not open the closed ID again: {result:?}"
+        );
+    }
+
+    /// A raw DATA frame of the peer on one stream.
+    ///
+    /// A hostile peer writes its own bytes, so the frame skips the mux
+    /// and the credit of the sender.
+    fn raw_data(stream_id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = encode_inner_header(MessageType::Data, stream_id).to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    /// DATA for a stream that this end closed drops on a linked session.
+    ///
+    /// The peer can send DATA before the close of this end reaches it.
+    /// Both parities count: a stream that the peer opened, and a stream
+    /// that this end opened. Each frame gives no event, the table stays
+    /// empty, and the session goes on. A frame over the whole window
+    /// drops too, so the dropped frame takes no credit.
+    ///
+    /// Falsification: let `handle_data` drop no frame. Both assertions of
+    /// the drop go RED.
+    #[test]
+    fn data_after_a_local_close_drops_on_both_parities() {
+        let mut mux = Mux::new(false, false);
+        let mut helper = Mux::new(true, false);
+
+        // The peer opens stream 1, and this end closes it.
+        let open = helper.build_open_stream(1, "terminal").unwrap();
+        mux.process_frame(&open).unwrap();
+        assert!(mux.close_stream(1));
+        // This end opens stream 2, and then closes it.
+        let own = mux.open_stream("terminal").unwrap();
+        assert_eq!(own, 2);
+        helper
+            .process_frame(&mux.build_open_stream(own, "terminal").unwrap())
+            .unwrap();
+        assert!(mux.close_stream(own));
+
+        for stream_id in [1, own] {
+            let data = helper.build_data_frame(stream_id, b"late").unwrap();
+            let result = mux.process_frame(&data);
+            assert!(
+                matches!(result, Ok(None)),
+                "late data on closed stream {stream_id} must drop: {result:?}"
+            );
+            let over = raw_data(stream_id, &vec![0u8; MAX_FRAME_PAYLOAD]);
+            for _ in 0..(INITIAL_STREAM_CREDIT as usize / MAX_FRAME_PAYLOAD + 2) {
+                let result = mux.process_frame(&over);
+                assert!(
+                    matches!(result, Ok(None)),
+                    "a dropped frame takes no credit on stream {stream_id}: {result:?}"
+                );
+            }
+        }
+        assert_eq!(mux.data_stream_count(), 0, "no entry comes back");
+
+        let ping = helper.build_ping(9).unwrap();
+        assert!(
+            matches!(
+                mux.process_frame(&ping),
+                Ok(Some(MuxEvent::Ping { token: 9 }))
+            ),
+            "the session goes on"
+        );
+    }
+
+    /// DATA for a stream that never opened stays a violation, on both
+    /// parities.
+    ///
+    /// A peer ID above the high-water mark of the peer never opened. An
+    /// ID of this end at or above its next ID never opened either.
+    ///
+    /// Falsification: let `is_closed_stream` answer true for every ID.
+    /// Each assertion then goes RED.
+    #[test]
+    fn data_on_a_never_opened_stream_fails_on_both_parities() {
+        let mut mux = Mux::new(false, false);
+        let helper = Mux::new(true, false);
+
+        // No stream is open yet: peer ID 1 and own ID 2 never opened.
+        for stream_id in [1, 2] {
+            let result = mux.process_frame(&raw_data(stream_id, b"x"));
+            assert!(
+                matches!(result, Err(SecureError::ProtocolViolation { .. })),
+                "data on never-opened stream {stream_id}: {result:?}"
+            );
+        }
+
+        // Peer stream 1 and own stream 2 open and close.
+        let open = helper.build_open_stream(1, "terminal").unwrap();
+        mux.process_frame(&open).unwrap();
+        assert!(mux.close_stream(1));
+        let own = mux.open_stream("terminal").unwrap();
+        assert!(mux.close_stream(own));
+
+        // Peer ID 3 is above the high-water mark, own ID 4 is the next ID.
+        for stream_id in [3, 4, 101, 102] {
+            let result = mux.process_frame(&raw_data(stream_id, b"x"));
+            assert!(
+                matches!(result, Err(SecureError::ProtocolViolation { .. })),
+                "data on never-opened stream {stream_id}: {result:?}"
+            );
+        }
+    }
+
+    /// A link-only session keeps its strict rule: DATA for a closed
+    /// stream is a violation on both parities.
+    ///
+    /// Falsification: drop the link-only check of the drop in
+    /// `handle_data`. Both assertions go RED.
+    #[test]
+    fn link_only_data_after_a_close_stays_a_violation() {
+        // The peer opens the one stream of the session.
+        let mut mux = Mux::new(false, true);
+        let helper = Mux::new(true, true);
+        let open = helper.build_open_stream(1, "link").unwrap();
+        mux.process_frame(&open).unwrap();
+        assert!(mux.close_stream(1));
+        let result = mux.process_frame(&raw_data(1, b"late"));
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "late data on a closed peer stream of a link-only session: {result:?}"
+        );
+
+        // This end opens the one stream of the session.
+        let mut mux = Mux::new(true, true);
+        let own = mux.open_stream("link").unwrap();
+        assert!(mux.close_stream(own));
+        let result = mux.process_frame(&raw_data(own, b"late"));
+        assert!(
+            matches!(result, Err(SecureError::ProtocolViolation { .. })),
+            "late data on a closed own stream of a link-only session: {result:?}"
         );
     }
 
