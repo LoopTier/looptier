@@ -1535,3 +1535,380 @@ async fn bells_ring_the_terminal() {
     shell.type_bytes(DETACH);
     assert_eq!(shell.wait_exit(PTY_BOUND).and_then(|s| s.code()), Some(0));
 }
+
+/// A capture of every log line of the test process.
+#[derive(Clone, Default)]
+struct LogSink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl LogSink {
+    /// The whole capture as text.
+    fn text(&self) -> String {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The lines of one message that hold every one of some fields.
+    fn lines_of(&self, message: &str, fields: &[&str]) -> Vec<String> {
+        let head = format!(": {message} ");
+        self.text()
+            .lines()
+            .filter(|line| line.contains(&head) && fields.iter().all(|field| line.contains(field)))
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Wait until the capture holds a number of lines of one message.
+    async fn wait_lines(&self, message: &str, fields: &[&str], count: usize) -> Vec<String> {
+        let deadline = Instant::now() + PTY_BOUND;
+        loop {
+            let lines = self.lines_of(message, fields);
+            if lines.len() >= count || Instant::now() >= deadline {
+                return lines;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+impl std::io::Write for LogSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The text that the keys, the output, and the command texts of the log
+/// case carry. No log line may hold it.
+const CONTENT_MARKER: &str = "qz7-content-marker";
+
+/// Count the `pause` events of an event log of the attach client.
+fn pauses_in(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| data_encoding::BASE64.decode(line.as_bytes()).ok())
+        .filter(|body| matches!(decode(body), Ok(SessionMsg::Pause { .. })))
+        .count()
+}
+
+/// The debug log holds no content, and one line per logged event.
+///
+/// The log of the test process captures both Services at the debug
+/// level. The keys, the output, and every command text carry a marker.
+/// Session `logs` starts on the pty harness and enters its shell (the
+/// flow of `new_enters_the_shell`). A control client attaches and leaves.
+/// The terminal of the harness stalls during a large output, so the
+/// holder pauses it; the client then detaches. Session `side` starts with
+/// `-d` and `/bin/sh`. A synchronous exec in `logs` ends with 3 (the flow
+/// of `sync_in_pane_directory`). An asynchronous exec ends with 5, and its
+/// result read gives the output (the flow of `async_handle_and_result`).
+/// A second asynchronous exec runs when both sessions stop.
+///
+/// Expected: no line holds the marker, and no command output does on
+/// its error stream. Each start and each end of the two sessions has one
+/// line with the session ID and the file name of the shell. Each attach
+/// and each detach has one line with the session ID, the short ID of the
+/// Controller, and the kind; `-d` gives no attach. Each pause that the
+/// client received has one line. Each exec child has one start line with
+/// its first word and one end line with its end: code 3, code 5, and
+/// `none` for the child that left with its session.
+///
+/// Falsification: drop the `log_session_end` call of the mirror feed. The
+/// end lines stay missing, and their count goes RED. Let the drop of
+/// `AttachLog` write nothing. The detach count goes RED. Give every
+/// `child_removed` of the holder table no end. The end line of the
+/// asynchronous child then reads `none`, and its check goes RED. Log the
+/// whole command text in the exec start line. The marker check goes RED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logs_hold_no_content() {
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let sink = LogSink::default();
+    let writer = sink.clone();
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::new("debug"))
+        .with_writer(move || writer.clone())
+        .with_ansi(false)
+        .finish()
+        .try_init()
+        .expect("the case sets the only log capture of its process");
+
+    let fixture = Fixture::start(1).await;
+    let _guard = HolderGuard {
+        data_dir: fixture.target.dir().to_path_buf(),
+    };
+    let prefix = fixture.target_prefix();
+    let peer = format!("peer={}", fixture.controllers[0].short_id());
+    let events = tempfile::TempDir::new().expect("the directory must exist");
+    let event_log = events.path().join("events.b64");
+    let event_log_text = event_log.display().to_string();
+    let mut stderr = Vec::new();
+
+    // Enter a new session. The keys and their echo hold the marker.
+    let mut shell = client(
+        &fixture,
+        &["terminal", "new", &prefix, "--name", "logs"],
+        &[(lptr::attach::EVENT_LOG_VAR, event_log_text.as_str())],
+    );
+    shell.type_bytes(format!("echo {CONTENT_MARKER}-key-$((6*7))\r").as_bytes());
+    assert!(
+        shell.wait_text(&format!("{CONTENT_MARKER}-key-42"), PTY_BOUND),
+        "the shell must answer: {}",
+        shell.screen_text()
+    );
+
+    // A control client attaches, reads its snapshot, and leaves.
+    let (mut reader, mut writer) = open_connection(fixture.controllers[0].dir())
+        .await
+        .expect("the Controller must answer");
+    let params = encode_body(&TerminalAttachParams {
+        point: prefix.clone(),
+        session: "logs".to_string(),
+        cols: None,
+        rows: None,
+        control: true,
+    })
+    .expect("the params must encode");
+    send_request(&mut writer, CMD_TERMINAL_ATTACH, &params)
+        .await
+        .expect("the request must go out");
+    loop {
+        let message = tokio::time::timeout(Duration::from_secs(5), read_server_msg(&mut reader))
+            .await
+            .expect("an event must come")
+            .expect("the stream must stay open");
+        let ServerMsg::Update { body } = message else {
+            panic!("the stream must carry updates: {message:?}");
+        };
+        if matches!(decode(&body), Ok(SessionMsg::Snapshot { .. })) {
+            break;
+        }
+    }
+    drop(writer);
+    drop(reader);
+
+    // The terminal of the harness stalls during a large output.
+    shell.type_bytes(format!("seq 1 2000000; echo {CONTENT_MARKER}-end-$((6*7))\r").as_bytes());
+    shell.hold_reads(true);
+    tokio::time::sleep(lptr_cap_terminal::holder::pane::PAUSE_AFTER + Duration::from_secs(5)).await;
+    shell.hold_reads(false);
+    assert!(
+        shell.wait_text(&format!("{CONTENT_MARKER}-end-42"), Duration::from_secs(60)),
+        "the client must resume: {}",
+        shell.screen_text()
+    );
+    shell.type_bytes(DETACH);
+    let status = shell.wait_exit(PTY_BOUND).expect("the client must end");
+    assert_eq!(status.code(), Some(0), "a detach ends with 0");
+    let pauses = pauses_in(&event_log);
+    assert!(pauses >= 1, "the stalled terminal pauses the client");
+
+    let side = new_detached(&fixture, &["--name", "side", "--shell", "/bin/sh"]).await;
+    assert_eq!(side.code, 0, "the side session starts: {}", side.stderr);
+    stderr.push(side.stderr);
+
+    let sync = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal",
+                "exec",
+                &prefix,
+                "--session",
+                "logs",
+                "--",
+                "echo",
+                &format!("{CONTENT_MARKER}-sync;"),
+                "exit",
+                "3",
+            ],
+        )
+        .await;
+    assert_eq!(sync.code, 3, "the child code: {}", sync.stderr);
+    assert!(
+        sync.stdout_text()
+            .contains(&format!("{CONTENT_MARKER}-sync")),
+        "the output holds the marker"
+    );
+    stderr.push(sync.stderr);
+
+    let queued = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal",
+                "exec",
+                &prefix,
+                "--session",
+                "logs",
+                "--async",
+                "--",
+                "echo",
+                &format!("{CONTENT_MARKER}-async;"),
+                "exit",
+                "5",
+            ],
+        )
+        .await;
+    assert_eq!(queued.code, 0, "the child queues: {}", queued.stderr);
+    let handle = queued.stdout_text().trim().to_string();
+    let result = fixture
+        .controller_run(0, &["terminal", "result", &prefix, &handle])
+        .await;
+    assert_eq!(result.code, 5, "the result code: {}", result.stderr);
+    assert!(
+        result
+            .stdout_text()
+            .contains(&format!("{CONTENT_MARKER}-async")),
+        "the result holds the marker"
+    );
+    stderr.push(queued.stderr);
+    stderr.push(result.stderr);
+
+    let late = fixture
+        .controller_run(
+            0,
+            &[
+                "terminal",
+                "exec",
+                &prefix,
+                "--session",
+                "logs",
+                "--async",
+                "--",
+                "sleep",
+                "30;",
+                "echo",
+                &format!("{CONTENT_MARKER}-late"),
+            ],
+        )
+        .await;
+    assert_eq!(late.code, 0, "the second child queues: {}", late.stderr);
+    stderr.push(late.stderr);
+
+    let list = list_json(&fixture).await;
+    let sessions = list["sessions"]
+        .as_array()
+        .expect("the list holds sessions");
+    let field_of = |name: &str, key: &str| -> String {
+        sessions
+            .iter()
+            .find(|session| session["name"] == name)
+            .and_then(|session| session[key].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("the list must hold {key} of {name}: {list}"))
+    };
+    let logs_id = format!("session={}", field_of("logs", "id"));
+    let side_id = format!("session={}", field_of("side", "id"));
+    let logs_shell = format!(
+        "shell={}",
+        std::path::Path::new(&field_of("logs", "shell"))
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    );
+    for name in ["logs", "side"] {
+        let stop = fixture
+            .controller_run(0, &["terminal", "stop", &prefix, name])
+            .await;
+        assert_eq!(stop.code, 0, "the stop of {name} passes: {}", stop.stderr);
+        stderr.push(stop.stderr);
+    }
+
+    // Each count first reaches its number within the bound. A quiet time
+    // then shows that no line comes twice.
+    let counts: [(&str, Vec<&str>, usize); 11] = [
+        ("terminal session start", vec![&logs_id, &logs_shell], 1),
+        ("terminal session start", vec![&side_id, "shell=sh"], 1),
+        ("terminal session end", vec![&logs_id, &logs_shell], 1),
+        ("terminal session end", vec![&side_id, "shell=sh"], 1),
+        (
+            "terminal attach",
+            vec![&logs_id, &peer, "kind=interactive"],
+            1,
+        ),
+        ("terminal attach", vec![&logs_id, &peer, "kind=control"], 1),
+        (
+            "terminal detach",
+            vec![&logs_id, &peer, "kind=interactive"],
+            1,
+        ),
+        ("terminal detach", vec![&logs_id, &peer, "kind=control"], 1),
+        (
+            "terminal pause",
+            vec![&logs_id, &peer, "kind=interactive"],
+            pauses,
+        ),
+        ("exec start", vec![&peer, "first=echo"], 2),
+        ("exec start", vec![&peer, "first=sleep"], 1),
+    ];
+    let ends: [(&str, usize); 3] = [
+        ("status=code 3", 1),
+        ("status=code 5", 1),
+        ("status=none", 1),
+    ];
+    for (message, fields, count) in &counts {
+        sink.wait_lines(message, fields, *count).await;
+    }
+    for (status, count) in ends {
+        sink.wait_lines("exec end", &[&peer, status], count).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    for (message, fields, count) in &counts {
+        assert_eq!(
+            sink.lines_of(message, fields).len(),
+            *count,
+            "{message} {fields:?}: {}",
+            sink.text()
+        );
+    }
+    for (status, count) in ends {
+        assert_eq!(
+            sink.lines_of("exec end", &[&peer, status]).len(),
+            count,
+            "exec end {status}"
+        );
+    }
+    // No other line of the Controller comes: no attach for `-d`, and no
+    // line for the result read or the stops.
+    for (message, total) in [
+        ("terminal attach", 2),
+        ("terminal detach", 2),
+        ("terminal pause", pauses),
+        ("exec start", 3),
+        ("exec end", 3),
+    ] {
+        assert_eq!(
+            sink.lines_of(message, &[&peer]).len(),
+            total,
+            "every {message} line of the Controller"
+        );
+    }
+
+    let log = sink.text();
+    assert!(!log.is_empty(), "the capture holds the debug log");
+    assert!(
+        !log.contains(CONTENT_MARKER),
+        "no log line holds content: {}",
+        log.lines()
+            .filter(|line| line.contains(CONTENT_MARKER))
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    for text in &stderr {
+        assert!(
+            !text.contains(CONTENT_MARKER),
+            "no error output holds content: {text}"
+        );
+    }
+}

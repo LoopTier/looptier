@@ -316,6 +316,15 @@ fn every_message() -> Vec<SessionMsg> {
         },
         SessionMsg::ChildRemoved {
             id: "11223344".to_string(),
+            end: None,
+        },
+        SessionMsg::ChildRemoved {
+            id: "11223344".to_string(),
+            end: Some(ChildEnd::Signal(15)),
+        },
+        SessionMsg::ChildRemoved {
+            id: "11223344".to_string(),
+            end: Some(ChildEnd::Code(5)),
         },
         SessionMsg::ChildStop {
             id: "11223344".to_string(),
@@ -889,7 +898,13 @@ fn labels_carry_the_bound() {
             },
             "reason",
         ),
-        (SessionMsg::ChildRemoved { id: long.clone() }, "id"),
+        (
+            SessionMsg::ChildRemoved {
+                id: long.clone(),
+                end: None,
+            },
+            "id",
+        ),
         (SessionMsg::ChildStop { id: long.clone() }, "id"),
         (
             SessionMsg::ChildStopped {
@@ -1859,4 +1874,39 @@ fn session_info_split_fills_each_body() {
     }
     assert_eq!(got_clients, clients);
     assert_eq!(got_children, children);
+}
+
+/// `child_removed` carries the end of a child in the form of the stop
+/// results: `{ code }` or `{ signal }`. A child that left before its end
+/// carries no `end` key.
+///
+/// Falsification: drop the `end` field from the encode of `child_removed`
+/// (`skip_serializing` on the field). The body then has no `end` key, and
+/// the first assertion goes RED.
+#[test]
+fn child_removed_carries_the_end() {
+    let end_of = |end: Option<ChildEnd>| -> Option<Value> {
+        let body = encode(&SessionMsg::ChildRemoved {
+            id: "11223344".to_string(),
+            end,
+        })
+        .expect("the event must encode");
+        let Value::Map(entries) = ciborium::from_reader(&body[..]).expect("the body is CBOR")
+        else {
+            panic!("the body must be a map");
+        };
+        entries.into_iter().find_map(|(key, value)| match key {
+            Value::Text(key) if key == "end" => Some(value),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        end_of(Some(ChildEnd::Code(5))),
+        Some(map(vec![("code", Value::Integer(5.into()))])),
+    );
+    assert_eq!(
+        end_of(Some(ChildEnd::Signal(15))),
+        Some(map(vec![("signal", Value::Integer(15.into()))])),
+    );
+    assert_eq!(end_of(None), None, "a child without an end has no key");
 }

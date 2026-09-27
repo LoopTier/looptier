@@ -3039,7 +3039,7 @@ mod tests {
             events.push(crate::session_msg::decode(&body).expect("an event decodes"));
         }
         assert!(
-            matches!(&events[..], [SessionMsg::ChildAdded { child: added }, SessionMsg::ChildRemoved { id: removed }]
+            matches!(&events[..], [SessionMsg::ChildAdded { child: added }, SessionMsg::ChildRemoved { id: removed, end: Some(crate::session_msg::ChildEnd::Code(3)) }]
                 if &added.id == child && removed == child && added.session == id && added.handle.is_none()
                     && !added.ephemeral),
             "the feed names the child: {events:?}"
@@ -3058,10 +3058,15 @@ mod tests {
         ));
 
         let queued = exec(&holder, "work", true, "sleep 1; echo done; exit 4").await;
-        assert!(
-            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:1"),
-            "{queued:?}"
-        );
+        let Some(SessionMsg::ExecQueued {
+            id: first_async,
+            handle,
+        }) = queued.first()
+        else {
+            panic!("exec_queued must come: {queued:?}");
+        };
+        assert_eq!(handle, "work:1", "{queued:?}");
+        let first_async = first_async.clone();
         let listed = children_of(&holder, "work").await;
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].handle.as_deref(), Some("work:1"));
@@ -3151,10 +3156,15 @@ mod tests {
         );
 
         let queued = exec(&holder, "work", true, "exec sleep 30").await;
-        assert!(
-            matches!(&queued[..], [SessionMsg::ExecQueued { handle, .. }] if handle == "work:2"),
-            "a handle never comes twice: {queued:?}"
-        );
+        let Some(SessionMsg::ExecQueued {
+            id: second_async,
+            handle,
+        }) = queued.first()
+        else {
+            panic!("exec_queued must come: {queued:?}");
+        };
+        assert_eq!(handle, "work:2", "a handle never comes twice");
+        let second_async = second_async.clone();
         let sleeper = children_of(&holder, "work").await[0].pid;
         assert!(runs(sleeper), "the child runs");
         holder
@@ -3169,6 +3179,26 @@ mod tests {
             read("work:2").await.expect("the read must end"),
             vec![not_found]
         );
+        // The feed names the end of each asynchronous child. The child of
+        // the stopped session left before its end, so it carries none.
+        let mut removed = Vec::new();
+        while feed.len() > 0 {
+            let body = feed.next().await.expect("the feed stays open");
+            if let Ok(SessionMsg::ChildRemoved { id, end }) = crate::session_msg::decode(&body) {
+                removed.push((id, end));
+            }
+        }
+        let end_of = |child: &str| {
+            let ends: Vec<_> = removed.iter().filter(|(id, _)| id == child).collect();
+            assert_eq!(ends.len(), 1, "one removal of {child}: {removed:?}");
+            ends[0].1
+        };
+        assert_eq!(
+            end_of(&first_async),
+            Some(crate::session_msg::ChildEnd::Code(4)),
+            "the read child carries its code"
+        );
+        assert_eq!(end_of(&second_async), None, "the stopped child has no end");
     }
 
     /// Start one exec child without a session through the socket.
@@ -3541,7 +3571,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|event| matches!(event, SessionMsg::ChildRemoved { id } if *id == child.id)),
+                .any(|event| matches!(event, SessionMsg::ChildRemoved { id, end: Some(_) } if *id == child.id)),
             "the feed names the end: {events:?}"
         );
         assert!(

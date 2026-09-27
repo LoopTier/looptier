@@ -226,9 +226,11 @@ impl SessionTable {
             if let Some(result) = &child.result {
                 result.drop_result();
             }
+            // The child leaves before its end, so the event carries none.
             if child.summary.end.is_none() {
                 self.announce(&SessionMsg::ChildRemoved {
                     id: child.summary.id.clone(),
+                    end: None,
                 });
             }
         }
@@ -283,7 +285,7 @@ impl SessionTable {
 
     /// Record the end of one exec child, and tell every watcher.
     ///
-    /// A synchronous child leaves its session. An asynchronous child stays
+    /// The event carries the end, so the Service can log it. A synchronous child leaves its session. An asynchronous child stays
     /// with its end until its result is read. A child that a read took,
     /// or whose session ended, still leaves the watch feed. The feed
     /// thus never keeps a child that ended. The ephemeral session of a
@@ -297,6 +299,7 @@ impl SessionTable {
             self.ephemeral.remove(session);
             self.announce(&SessionMsg::ChildRemoved {
                 id: child.to_string(),
+                end: Some(end),
             });
             return;
         }
@@ -312,6 +315,7 @@ impl SessionTable {
         }
         self.announce(&SessionMsg::ChildRemoved {
             id: child.to_string(),
+            end: Some(end),
         });
     }
 

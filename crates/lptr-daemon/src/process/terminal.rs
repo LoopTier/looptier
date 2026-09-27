@@ -550,6 +550,12 @@ impl TerminalService {
             SessionMsg::ExecStart { words, .. } => Some(ExecText::of(words)),
             _ => None,
         };
+        // The shell that a new session names, for its start line.
+        let requested_shell = match &request {
+            SessionMsg::SessionNew { shell, .. } => shell.clone(),
+            _ => None,
+        };
+        let control = matches!(&request, SessionMsg::SessionAttach { control: true, .. });
         request.set_controller(controller);
         let closing = entry.closed();
         tokio::pin!(closing);
@@ -630,6 +636,9 @@ impl TerminalService {
         // Whether the writer task ended while the relay waited for the
         // last messages of the holder.
         let mut writer_done = false;
+        // The log lines of the attach of this flow. Its drop writes the
+        // detach line, also at the end of the relay.
+        let mut attach_log: Option<AttachLog> = None;
         // Whether the request starts a streamed child. The holder reads the
         // connection of such a child until its end.
         let streamed_exec = matches!(
@@ -682,6 +691,23 @@ impl TerminalService {
                     match &message {
                         SessionMsg::SessionStarted { session, .. } => {
                             self.mirror.settle(session, true).await;
+                            // Without a named shell the holder chose the
+                            // login shell, and the mirror names it.
+                            let shell = requested_shell.clone().or_else(|| {
+                                self.processes.mirror_get(session).map(|entry| entry.command)
+                            });
+                            log_session_start(session, shell.as_deref());
+                        }
+                        SessionMsg::Attached { session, .. } => {
+                            attach_log = Some(AttachLog::start(session, &peer, control));
+                        }
+                        SessionMsg::Pause { .. } => {
+                            if let Some(attach) = &attach_log {
+                                attach.pause();
+                            }
+                        }
+                        SessionMsg::Detached { .. } => {
+                            drop(attach_log.take());
                         }
                         SessionMsg::SessionStopped { session, .. }
                         | SessionMsg::SessionExit { session, .. } => {
@@ -695,7 +721,7 @@ impl TerminalService {
                         // the end, so this wait is short.
                         SessionMsg::ExecExit { code, signal } => {
                             if let Some(child) = &exec_child {
-                                log_exec_end(&peer, child, *code, *signal);
+                                log_exec_end(&peer, child, exit_end(*code, *signal));
                                 self.mirror.settle(child, false).await;
                             }
                         }
@@ -947,17 +973,113 @@ fn log_exec_start(peer: &str, id: &str, command: Option<&ExecText>) {
     tracing::debug!(peer = %peer, process = %id, first = %first, bytes, "exec start");
 }
 
-/// Write the log line of the end of one streamed exec child.
+/// Write the log line of the end of one exec child.
 ///
 /// The line holds the short ID of the peer, the process ID of the child,
-/// and its exit status alone.
-fn log_exec_end(peer: &str, id: &str, code: Option<i32>, signal: Option<i32>) {
-    let status = match (code, signal) {
-        (_, Some(signal)) => format!("signal {signal}"),
-        (Some(code), None) => format!("code {code}"),
-        (None, None) => "unknown".to_string(),
+/// and its exit status alone: a code, a signal, or `none` for a child
+/// that left before its end. The relay writes the line of a streamed
+/// child, and the mirror feed the line of an asynchronous child.
+pub(crate) fn log_exec_end(peer: &str, id: &str, end: Option<ChildEnd>) {
+    let status = match end {
+        Some(ChildEnd::Signal(signal)) => format!("signal {signal}"),
+        Some(ChildEnd::Code(code)) => format!("code {code}"),
+        None => "none".to_string(),
     };
     tracing::debug!(peer = %peer, process = %id, status = %status, "exec end");
+}
+
+/// The end of a streamed child, from its `exec_exit` message.
+///
+/// A signal wins over a code. The codec refuses a message with both or
+/// with neither, so the last arm only keeps the match whole.
+fn exit_end(code: Option<i32>, signal: Option<i32>) -> Option<ChildEnd> {
+    match (code, signal) {
+        (_, Some(signal)) => Some(ChildEnd::Signal(signal)),
+        (Some(code), None) => Some(ChildEnd::Code(code)),
+        (None, None) => None,
+    }
+}
+
+/// The longest file name of a shell that a log line holds.
+const SHELL_LOG_LIMIT: usize = 32;
+
+/// The file name of a shell path, in the visible form of a log line.
+///
+/// The line holds the file name alone, never the directory of the path.
+/// An unknown shell gives an empty name.
+fn shell_name(shell: Option<&str>) -> String {
+    let name = shell
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    lptr_trust::sanitize::visible_for_log(&name, SHELL_LOG_LIMIT)
+}
+
+/// Write the log line of the start of one terminal session.
+///
+/// The line holds the session ID and the file name of its shell. It
+/// never holds a key, an output byte, or a snapshot.
+fn log_session_start(session: &str, shell: Option<&str>) {
+    tracing::debug!(session = %session, shell = %shell_name(shell), "terminal session start");
+}
+
+/// Write the log line of the end of one terminal session.
+///
+/// The mirror feed writes it when the session leaves the mirror. The
+/// line holds the same fields as the start line.
+pub(crate) fn log_session_end(session: &str, shell: Option<&str>) {
+    tracing::debug!(session = %session, shell = %shell_name(shell), "terminal session end");
+}
+
+/// The log lines of one attach of a Controller to a terminal session.
+///
+/// The value writes the attach line when the relay reads `attached`, and
+/// the detach line at its drop. The relay drops it at `detached` and at
+/// its own end, so each attach gets one detach line on every path. Each
+/// line holds the session ID, the short ID of the Controller, and the
+/// client kind.
+#[derive(Debug)]
+struct AttachLog {
+    /// The session ID.
+    session: String,
+    /// The short ID of the Controller.
+    peer: String,
+    /// The client kind: `interactive` or `control`.
+    kind: &'static str,
+}
+
+impl AttachLog {
+    /// Write the attach line, and keep the fields for the later lines.
+    fn start(session: &str, peer: &str, control: bool) -> Self {
+        let kind = if control { "control" } else { "interactive" };
+        tracing::debug!(session = %session, peer = %peer, kind = %kind, "terminal attach");
+        Self {
+            session: session.to_string(),
+            peer: peer.to_string(),
+            kind,
+        }
+    }
+
+    /// Write the line of one pause of this client.
+    fn pause(&self) {
+        tracing::debug!(
+            session = %self.session,
+            peer = %self.peer,
+            kind = %self.kind,
+            "terminal pause"
+        );
+    }
+}
+
+impl Drop for AttachLog {
+    fn drop(&mut self) {
+        tracing::debug!(
+            session = %self.session,
+            peer = %self.peer,
+            kind = %self.kind,
+            "terminal detach"
+        );
+    }
 }
 
 /// Map the shell end of a stop answer to the end form of a reply.

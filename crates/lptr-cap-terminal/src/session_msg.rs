@@ -728,10 +728,17 @@ pub enum SessionMsg {
         /// The exec child.
         child: ChildSummary,
     },
-    /// An exec child ended.
+    /// An exec child left the feed.
+    ///
+    /// A child that ended carries its end: `{ code }` or `{ signal }`. A
+    /// child that leaves before its end carries none: its terminal session
+    /// ended, and the group rule ends the child after the event.
     ChildRemoved {
         /// The child ID.
         id: String,
+        /// How the child ended, when it ended before the event.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<ChildEnd>,
     },
 }
 
@@ -950,9 +957,9 @@ impl SessionMsg {
             Self::Error { code, .. } => label("code", code),
             Self::SessionAdded { session } => session.check(),
             Self::ChildAdded { child } => child.check(),
-            Self::ChildRemoved { id } | Self::ChildStop { id } | Self::ChildStopped { id, .. } => {
-                label("id", id)
-            }
+            Self::ChildRemoved { id, .. }
+            | Self::ChildStop { id }
+            | Self::ChildStopped { id, .. } => label("id", id),
             // The body bound covers the bytes of a snapshot and of the
             // scrollback stream. The other messages carry numbers only.
             Self::Watch {}

@@ -15,6 +15,7 @@
 //! it before each answer of the registry, so the rows after a restart of
 //! the Service come from the holder.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,6 +27,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::process::registry::{HolderEntry, ProcessRegistry};
+use crate::process::terminal::{log_exec_end, log_session_end};
 
 /// The bound of the read of the list at the start of a feed.
 ///
@@ -200,11 +202,11 @@ async fn follow_holder(
         Ok((connection, mut entries)) => {
             // The feed holds the events after the list. They apply after
             // the children, so a child that ended in between leaves again.
-            let children = read_children(&data_dir, &entries).await;
+            let (children, queued) = read_children(&data_dir, &entries).await;
             entries.extend(children);
             processes.mirror_replace(entries);
             report.send_replace(FeedState::Running);
-            run_feed(connection, &processes).await;
+            run_feed(connection, &processes, queued).await;
         }
         Err(error) => {
             if !matches!(error, FeedError::Holder(HolderError::NotRunning { .. })) {
@@ -246,29 +248,46 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
     }
 }
 
+/// The asynchronous exec children that a feed follows, by child ID.
+///
+/// The value is the short ID of the Controller that started the child.
+/// The Service writes the end line of such a child when the feed reports
+/// its end. A streamed child gets its end line from its relay.
+type QueuedChildren = HashMap<String, String>;
+
 /// Read the running exec children of the listed sessions.
 ///
 /// One show answer per session gives its children. A session that ended
 /// since the list gives none. A show that fails, or that passes
 /// [`LIST_BOUND`], gives none too. The feed events that follow still add
-/// each child that starts later.
-async fn read_children(data_dir: &std::path::Path, sessions: &[HolderEntry]) -> Vec<HolderEntry> {
+/// each child that starts later. The answer also names the asynchronous
+/// children among them.
+async fn read_children(
+    data_dir: &std::path::Path,
+    sessions: &[HolderEntry],
+) -> (Vec<HolderEntry>, QueuedChildren) {
     let mut children = Vec::new();
+    let mut queued = QueuedChildren::new();
     for session in sessions {
         if let Ok(Ok(found)) =
             tokio::time::timeout(LIST_BOUND, show_children(data_dir, &session.id)).await
         {
-            children.extend(found);
+            for child in found {
+                children.push(child_entry(&child));
+                if child.handle.is_some() {
+                    queued.insert(child.id, child.controller.short_id);
+                }
+            }
         }
     }
-    children
+    (children, queued)
 }
 
 /// Read the running children of one session from its show answer.
 async fn show_children(
     data_dir: &std::path::Path,
     session: &str,
-) -> Result<Vec<HolderEntry>, FeedError> {
+) -> Result<Vec<ChildSummary>, FeedError> {
     let mut connection = connect(data_dir).await?;
     connection
         .send(&SessionMsg::SessionShow {
@@ -287,12 +306,7 @@ async fn show_children(
             (other, _) => return Err(FeedError::OutOfOrder { got: other.kind() }),
         };
         first = false;
-        entries.extend(
-            children
-                .iter()
-                .filter(|child| child.end.is_none())
-                .map(child_entry),
-        );
+        entries.extend(children.into_iter().filter(|child| child.end.is_none()));
         if !more {
             return Ok(entries);
         }
@@ -303,22 +317,40 @@ async fn show_children(
 ///
 /// A message out of the order of a feed ends it too. The mirror then
 /// empties, and the next [`HolderMirror::ensure`] reads the list again.
-async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry) {
+///
+/// The feed writes two debug lines. The end of a terminal session in the
+/// mirror gives its session end line. The end of an asynchronous child
+/// gives its exec end line, with the end from the event. Each line comes
+/// at most once: only a removal of a mirrored entry writes one.
+async fn run_feed(
+    mut connection: HolderConnection,
+    processes: &ProcessRegistry,
+    mut queued: QueuedChildren,
+) {
     loop {
         match connection.recv().await {
             Ok(SessionMsg::SessionAdded { session }) => {
                 processes.mirror_add(session_entry(&session));
             }
             Ok(SessionMsg::SessionRemoved { session }) => {
-                processes.mirror_remove(&session);
+                let shell = processes.mirror_get(&session).map(|entry| entry.command);
+                if processes.mirror_remove(&session) {
+                    log_session_end(&session, shell.as_deref());
+                }
             }
             Ok(SessionMsg::ChildAdded { child }) => {
                 if child.end.is_none() {
                     processes.mirror_add(child_entry(&child));
+                    if child.handle.is_some() {
+                        queued.insert(child.id, child.controller.short_id);
+                    }
                 }
             }
-            Ok(SessionMsg::ChildRemoved { id }) => {
+            Ok(SessionMsg::ChildRemoved { id, end }) => {
                 processes.mirror_remove(&id);
+                if let Some(peer) = queued.remove(&id) {
+                    log_exec_end(&peer, &id, end);
+                }
             }
             _ => break,
         }
