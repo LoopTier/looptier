@@ -15,7 +15,6 @@
 //! it before each answer of the registry, so the rows after a restart of
 //! the Service come from the holder.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -26,8 +25,9 @@ use lptr_cap_terminal::session_msg::{ChildSummary, SessionMsg, SessionSummary, i
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::process::exec_ends::{ExecEnds, ListedChild};
 use crate::process::registry::{HolderEntry, ProcessRegistry};
-use crate::process::terminal::{log_exec_end, log_session_end};
+use crate::process::terminal::log_session_end;
 
 /// The bound of the read of the list at the start of a feed.
 ///
@@ -54,6 +54,11 @@ pub struct HolderMirror {
     /// The lock covers only the choice between a join and a new task. No
     /// wait runs under it. At most one task thus connects at a time.
     feed: Mutex<Option<Feed>>,
+    /// The once rule of the end line of each exec child.
+    ends: Arc<ExecEnds>,
+    /// Whether a test lets each new feed fail at once.
+    #[cfg(test)]
+    refuse: std::sync::atomic::AtomicBool,
 }
 
 /// One feed task and the report of its state.
@@ -112,7 +117,42 @@ impl HolderMirror {
             processes,
             data_dir,
             feed: Mutex::new(None),
+            ends: Arc::new(ExecEnds::default()),
+            #[cfg(test)]
+            refuse: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The once rule of the end line of each exec child.
+    ///
+    /// The feed and the relays share it (see [`ExecEnds`]).
+    pub(crate) fn exec_ends(&self) -> &Arc<ExecEnds> {
+        &self.ends
+    }
+
+    /// Let each new feed fail at once, or start again, for a test.
+    #[cfg(test)]
+    pub(crate) fn refuse_feeds(&self, refuse: bool) {
+        self.refuse
+            .store(refuse, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// End the running feed as a lost connection does, for a test.
+    ///
+    /// The task stops, and the mirror empties. The next
+    /// [`HolderMirror::ensure`] starts a new feed.
+    #[cfg(test)]
+    pub(crate) async fn cut_feed(&self) {
+        let feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(feed) = feed {
+            feed.task.abort();
+            let _ = feed.task.await;
+        }
+        self.processes.mirror_clear();
     }
 
     /// Make sure that a feed runs when a holder runs.
@@ -151,10 +191,15 @@ impl HolderMirror {
         if let Some(current) = feed.as_ref().filter(|current| current.joinable()) {
             return current.state.clone();
         }
+        #[cfg(test)]
+        if self.refuse.load(std::sync::atomic::Ordering::SeqCst) {
+            return watch::channel(FeedState::Ended).1;
+        }
         let (report, state) = watch::channel(FeedState::Connecting);
         let task = tokio::spawn(follow_holder(
             self.data_dir.clone(),
             Arc::clone(&self.processes),
+            Arc::clone(&self.ends),
             report,
         ));
         *feed = Some(Feed {
@@ -196,17 +241,21 @@ impl Drop for HolderMirror {
 async fn follow_holder(
     data_dir: PathBuf,
     processes: Arc<ProcessRegistry>,
+    ends: Arc<ExecEnds>,
     report: watch::Sender<FeedState>,
 ) {
     match open_feed(&data_dir).await {
         Ok((connection, mut entries)) => {
             // The feed holds the events after the list. They apply after
             // the children, so a child that ended in between leaves again.
-            let (children, followed) = read_children(&data_dir, &entries).await;
+            let (children, running) = read_children(&data_dir, &entries).await;
             entries.extend(children);
+            // An exec child that ended while no feed ran gets its end line
+            // here.
+            ends.feed_started(running.as_deref());
             processes.mirror_replace(entries);
             report.send_replace(FeedState::Running);
-            run_feed(connection, &processes, followed).await;
+            run_feed(connection, &processes, &ends).await;
         }
         Err(error) => {
             if !matches!(error, FeedError::Holder(HolderError::NotRunning { .. })) {
@@ -248,40 +297,39 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
     }
 }
 
-/// The exec children that a feed follows, by child ID.
-///
-/// The value is the short ID of the Controller that started the child.
-/// The Service writes the end line of each such child when the feed
-/// reports its end. The status comes from the event. Each path of a child
-/// thus gets one end line. A streamed child gets it at its exit, and
-/// also when its stream closed before the exit. An asynchronous child
-/// gets it too.
-type FollowedChildren = HashMap<String, String>;
-
 /// Read the running exec children of the listed sessions.
 ///
 /// One show answer per session gives its children. A session that ended
 /// since the list gives none. A show that fails, or that passes
 /// [`LIST_BOUND`], gives none too. The feed events that follow still add
-/// each child that starts later. The answer also names the children
-/// that the feed follows from here on.
+/// each child that starts later.
+///
+/// The answer also holds the running children for the once rule of the
+/// end lines. It holds `None` when a show failed: the list is then not
+/// whole, and it decides no end.
 async fn read_children(
     data_dir: &std::path::Path,
     sessions: &[HolderEntry],
-) -> (Vec<HolderEntry>, FollowedChildren) {
+) -> (Vec<HolderEntry>, Option<Vec<ListedChild>>) {
     let mut children = Vec::new();
-    let mut followed = FollowedChildren::new();
+    let mut running = Some(Vec::new());
     for session in sessions {
-        if let Ok(Ok(found)) =
-            tokio::time::timeout(LIST_BOUND, show_children(data_dir, &session.id)).await
-        {
-            for child in found {
-                children.push(child_entry(&child));
-                followed.insert(child.id, child.controller.short_id);
+        match tokio::time::timeout(LIST_BOUND, show_children(data_dir, &session.id)).await {
+            Ok(Ok(found)) => {
+                for child in found {
+                    children.push(child_entry(&child));
+                    if let Some(running) = running.as_mut() {
+                        running.push(ListedChild {
+                            id: child.id,
+                            peer: child.controller.short_id,
+                        });
+                    }
+                }
             }
+            _ => running = None,
         }
     }
-    (children, followed)
+    (children, running)
 }
 
 /// Read the running children of one session from its show answer.
@@ -320,18 +368,14 @@ async fn show_children(
 /// empties, and the next [`HolderMirror::ensure`] reads the list again.
 ///
 /// The feed writes two debug lines. The end of a terminal session in the
-/// mirror gives its session end line. The end of an exec child that the
-/// feed follows gives its exec end line. The status comes from the event.
-/// Each line comes at most once: only a removal of a mirrored entry
-/// writes one.
+/// mirror gives its session end line. Only a removal of a mirrored entry
+/// writes one, so each line comes at most once. The end of an exec child
+/// goes to the once rule of its end line (see [`ExecEnds`]). The status
+/// comes from the event.
 ///
 /// The end line comes before the removal of the row. A relay that waits
 /// for the removal thus finds the line written.
-async fn run_feed(
-    mut connection: HolderConnection,
-    processes: &ProcessRegistry,
-    mut followed: FollowedChildren,
-) {
+async fn run_feed(mut connection: HolderConnection, processes: &ProcessRegistry, ends: &ExecEnds) {
     loop {
         match connection.recv().await {
             Ok(SessionMsg::SessionAdded { session }) => {
@@ -346,13 +390,10 @@ async fn run_feed(
             Ok(SessionMsg::ChildAdded { child }) => {
                 if child.end.is_none() {
                     processes.mirror_add(child_entry(&child));
-                    followed.insert(child.id, child.controller.short_id);
                 }
             }
             Ok(SessionMsg::ChildRemoved { id, end }) => {
-                if let Some(peer) = followed.remove(&id) {
-                    log_exec_end(&peer, &id, end);
-                }
+                ends.feed_ended(&id, end);
                 processes.mirror_remove(&id);
             }
             _ => break,
