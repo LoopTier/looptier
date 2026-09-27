@@ -91,6 +91,9 @@ pub(crate) enum HandoffPoint {
     /// The request went to the holder, and the relay did not read the
     /// answer yet.
     AfterWrite,
+    /// The relay read the exit of a streamed child, and it did not send
+    /// the exit to the Controller yet.
+    ExitSend,
 }
 
 /// A hold of the exec start at one place of the relay, for a test.
@@ -140,8 +143,9 @@ struct FlowSignal {
     /// The close signal of the flow.
     close: watch::Sender<bool>,
     /// Whether the flow is in flight. Its request starts a process, and
-    /// the holder did not answer the start yet. Or its exec child runs.
-    /// A close waits for such a flow.
+    /// the holder did not answer the start yet. Or its exec child runs,
+    /// or the last message of its child did not leave yet. A close waits
+    /// for such a flow.
     in_flight: Arc<AtomicBool>,
 }
 
@@ -197,6 +201,11 @@ impl FlowEntry {
     /// A close waits only for a flow in flight. Such a flow first reads
     /// the answer of its start. A streamed exec then carries the end of
     /// its child.
+    ///
+    /// The relay calls this after the send of a body, and only for a flow
+    /// that goes on. A flow that ends keeps its mark until the drop of
+    /// its entry. A close thus also waits for its last body and for the
+    /// close of its stream.
     fn set_in_flight(&self, in_flight: bool) {
         self.in_flight.store(in_flight, Ordering::SeqCst);
     }
@@ -737,7 +746,13 @@ impl TerminalService {
                         }
                         _ => {}
                     }
-                    entry.set_in_flight(flow.in_flight());
+                    // The flow stays in flight until its last body went out
+                    // and its stream closed. A close in that time thus waits
+                    // for the exit of a streamed child (see below).
+                    #[cfg(test)]
+                    if matches!(message, SessionMsg::ExecExit { .. }) {
+                        self.hold_at(HandoffPoint::ExitSend, &request).await;
+                    }
                     // A Controller that reads nothing holds this send. A
                     // close of the flow still reaches the holder here. Thus
                     // the end of a streamed child waits for no stream.
@@ -763,10 +778,15 @@ impl TerminalService {
                         break;
                     }
                     // A closed flow ends when nothing of it is in flight.
+                    // The close returns when its frame is on the wire. The
+                    // drop of the entry at the end of the flow then ends the
+                    // wait of a revoke.
                     if flow.finished || (drain_until.is_some() && !flow.in_flight()) {
                         sender.close().await;
                         break;
                     }
+                    // The flow goes on, so its last body is still to come.
+                    entry.set_in_flight(flow.in_flight());
                 }
                 // A write to the holder failed: the holder connection
                 // ended. After a close the relay still reads the messages

@@ -5998,6 +5998,9 @@ mod tests {
         data: tokio::sync::mpsc::Receiver<Vec<u8>>,
         /// The events of the peer for the relay.
         events: tokio::sync::mpsc::Sender<StreamEvent>,
+        /// A second sender of the bodies of the relay, until the case
+        /// fills the queue or reads the stream.
+        filler: Option<tokio::sync::mpsc::Sender<Vec<u8>>>,
         /// The stop of the holder.
         stop: tokio::sync::oneshot::Sender<()>,
         /// The task of the holder.
@@ -6064,6 +6067,7 @@ mod tests {
             daemon.terminal().hold_exec_start(hold.clone());
             let mut open = OpenStreams::new();
             let handle = hand_out_stream(&mut open, 3);
+            let filler = Some(handle.sender.data.clone());
             assert!(
                 daemon
                     .stream_gate()
@@ -6085,9 +6089,27 @@ mod tests {
                 hold,
                 data,
                 events,
+                filler,
                 stop,
                 holder,
             }
+        }
+
+        /// Fill every free place of the queue of the relay with a body of
+        /// the case.
+        ///
+        /// A Controller without credit leaves the earlier output of a child
+        /// in that queue. The next send of the relay then waits for room.
+        /// The answer is the number of bodies that the case added.
+        fn fill_queue(&mut self) -> usize {
+            let Some(filler) = self.filler.take() else {
+                return 0;
+            };
+            let mut added = 0;
+            while filler.try_send(b"queued".to_vec()).is_ok() {
+                added += 1;
+            }
+            added
         }
 
         /// The path of one file of the child.
@@ -6139,7 +6161,12 @@ mod tests {
         }
 
         /// Read the messages of the relay until the stream ends.
+        ///
+        /// The second sender of the case goes first, so the stream ends
+        /// with the relay. A body of the case does not decode, and the
+        /// answer leaves it out.
         async fn messages_to_end(&mut self) -> Vec<lptr_cap_terminal::session_msg::SessionMsg> {
+            self.filler = None;
             let mut messages = Vec::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
@@ -6341,6 +6368,83 @@ mod tests {
             "the answer of the start goes on: {messages:?}"
         );
         fixture.assert_nothing_runs(Some(pid), 3).await;
+        fixture.stop().await;
+    }
+
+    /// A revoke waits for the exit of a streamed child behind a full
+    /// queue.
+    ///
+    /// The Controller returns its credit late, so the queue of the stream
+    /// holds eight bodies. The relay holds the exit of the child as a
+    /// later body. A revoke comes in that time. It waits for that body and
+    /// the close of the stream. The Controller then reads the queue and
+    /// gets the exit code, and the revoke ends within its bound.
+    ///
+    /// The case holds the relay right before the send of the exit. It
+    /// fills the free places of the queue with bodies of its own, as the
+    /// earlier output of a child fills them for a Controller without
+    /// credit.
+    ///
+    /// Falsification: let the relay (`src/process/terminal.rs`) take the
+    /// flow out of flight before the send of its last body. The revoke
+    /// then ends while the exit waits, and the wait assertion goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_revoke_waits_for_an_exit_behind_a_full_queue() {
+        use crate::process::terminal::HandoffPoint;
+        use lptr_cap_terminal::session_msg::SessionMsg;
+        let mut fixture = HandoffFixture::start(HandoffPoint::ExitSend).await;
+        fixture.start_exec(false, 0).await;
+        let added = fixture.fill_queue();
+        assert_eq!(
+            added,
+            crate::STREAM_OUTBOUND_DEPTH - 1,
+            "the queue holds the start and the bodies of the case"
+        );
+
+        let daemon = Arc::clone(&fixture.daemon);
+        let prefix = fixture.peer.full();
+        let asked = tokio::time::Instant::now();
+        let revoke = tokio::spawn(async move { daemon.revoke_grant_by_prefix(&prefix).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !revoke.is_finished(),
+            "the revoke must wait for the exit that the relay holds"
+        );
+        fixture.hold.release.notify_one();
+        // The Controller returns its credit late.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !revoke.is_finished(),
+            "the revoke must wait for the exit behind the full queue"
+        );
+
+        let messages = fixture.messages_to_end().await;
+        let revoked = tokio::time::timeout(Duration::from_secs(10), revoke)
+            .await
+            .expect("the revoke must end within its bound")
+            .expect("the revoke task must end");
+        let took = asked.elapsed();
+        assert!(
+            matches!(revoked, Ok(Some(_))),
+            "the grant must go: {revoked:?}"
+        );
+        assert!(
+            matches!(
+                messages.as_slice(),
+                [
+                    SessionMsg::ExecStarted { .. },
+                    SessionMsg::ExecExit {
+                        code: Some(0),
+                        signal: None
+                    }
+                ]
+            ),
+            "the Controller reads the start and then the exit code: {messages:?}"
+        );
+        assert!(
+            took < crate::process::PROCESS_END_DEADLINE,
+            "the revoke ends within its bound: {took:?}"
+        );
         fixture.stop().await;
     }
 
