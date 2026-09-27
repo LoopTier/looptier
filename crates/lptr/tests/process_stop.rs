@@ -278,9 +278,10 @@ async fn lan_stop_ends_sleep_controller_exits_143() {
 /// second signal five seconds later. The line of the stop names that
 /// signal, and the Controller reports 137.
 ///
-/// Falsification: pass the end `Signal { number: 15 }` to
-/// `remove_ended` in `RegistryPort::remove` (`lptr-daemon/src/process/terminal.rs`). The
-/// line then names the first signal and the case goes RED.
+/// Falsification: answer `ProcessEnd::Signal { number: 15 }` in
+/// `TerminalService::stop_child` (`lptr-daemon/src/process/terminal.rs`),
+/// in place of the end that the holder reports. The line then names the
+/// first signal and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stop_trapped_controller_exits_137() {
     let dir = tempfile::TempDir::new().expect("the directory must exist");
@@ -400,10 +401,12 @@ async fn lan_stop_unknown_id_exits_one() {
 /// one. The second command of the case keeps its entry and its
 /// process.
 ///
-/// Falsification: keep the entry in the table in
-/// `ProcessRegistry::remove_ended`
-/// (`lptr-daemon/src/process/registry.rs`). The stop then ends with
-/// zero and the case goes RED.
+/// Falsification: answer a signal end for an ID that no row holds in
+/// `ProcessRegistry::stop` (`lptr-daemon/src/process/registry.rs`). The
+/// stop then ends with zero and the case goes RED. Drop the
+/// `mirror_remove` call of the `ChildRemoved` arm of `run_feed`
+/// (`lptr-daemon/src/process/mirror.rs`). The wait for one row then goes
+/// RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_stop_ended_id_exits_one() {
     let fixture = Fixture::start(2).await;
@@ -670,9 +673,9 @@ async fn lan_stop_lines_localized() {
 /// the second one meets the second signal. The service then exits with
 /// zero inside its bound.
 ///
-/// Falsification: drop the `end_all_processes` call of the shutdown
-/// order in `lptr/src/main.rs`. The two commands then survive the
-/// service and the case goes RED.
+/// Falsification: let `watch_controller` of the holder
+/// (`lptr-cap-terminal/src/holder/job.rs`) ask for no end. The two
+/// commands then survive the service and the case goes RED.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lan_service_stop_leaves_no_child() {
     use common::seeded::{Markers, identity_id};
