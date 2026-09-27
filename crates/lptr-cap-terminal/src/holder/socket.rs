@@ -549,6 +549,7 @@ mod tests {
             SessionMsg::Sessions {
                 holder: HolderState::Running,
                 list: Vec::new(),
+                children: Vec::new(),
                 more: false,
             }
         );

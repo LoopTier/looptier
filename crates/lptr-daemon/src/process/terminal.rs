@@ -996,6 +996,7 @@ async fn answer_without_holder(sender: &StreamSender, request: &SessionMsg, erro
         (SessionMsg::SessionList { .. }, Some(holder)) => SessionMsg::Sessions {
             holder,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         },
         (_, Some(HolderState::NeedsRestart)) => error_msg(ERR_HOLDER_VERSION),

@@ -1059,13 +1059,14 @@ async fn collect_list(handle: &mut StreamHandle) -> ServerMsg {
                     holder: state,
                     list,
                     more,
+                    ..
                 },
                 None,
             ) => {
                 holder = Some(state);
                 (list, more)
             }
-            (SessionMsg::SessionsMore { list, more }, Some(_)) => (list, more),
+            (SessionMsg::SessionsMore { list, more, .. }, Some(_)) => (list, more),
             (SessionMsg::Error { code, .. }, None) => {
                 return ServerMsg::err(terminal_error(&code));
             }
@@ -4271,6 +4272,7 @@ mod tests {
         let list = SessionMsg::Sessions {
             holder: HolderState::Running,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         };
 

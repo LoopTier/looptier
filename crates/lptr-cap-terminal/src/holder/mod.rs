@@ -1786,11 +1786,13 @@ mod tests {
                 .expect("the connection must stay open until the last part");
             messages += 1;
             let (list, more) = match message {
-                SessionMsg::Sessions { holder, list, more } if messages == 1 => {
+                SessionMsg::Sessions {
+                    holder, list, more, ..
+                } if messages == 1 => {
                     assert_eq!(holder, HolderState::Running);
                     (list, more)
                 }
-                SessionMsg::SessionsMore { list, more } if messages > 1 => (list, more),
+                SessionMsg::SessionsMore { list, more, .. } if messages > 1 => (list, more),
                 other => panic!("part {messages} of the list: {}", other.kind()),
             };
             names.extend(list.into_iter().map(|summary| summary.name));
@@ -2899,6 +2901,7 @@ mod tests {
                 holder: HolderState::Running,
                 list,
                 more: false,
+                ..
             }) => {
                 assert_eq!(list.len(), 1);
                 assert_eq!(list[0].id, early);

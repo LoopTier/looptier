@@ -328,6 +328,7 @@ async fn oversize_pane_refused() {
                 state: "running".to_string(),
             })
             .collect(),
+        children: Vec::new(),
         more: false,
     };
     assert!(

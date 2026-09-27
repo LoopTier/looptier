@@ -6,10 +6,12 @@
 //!
 //! The first message of a Controller on a stream is one request. The
 //! Target answers it, and during an attach it sends events. The holder
-//! socket adds four parts: [`SessionMsg::Hello`] opens every connection
+//! socket adds five parts: [`SessionMsg::Hello`] opens every connection
 //! in both directions, the Service fills the `controller` field of the
 //! first request, [`SessionMsg::Watch`] starts the feed of the registry
-//! mirror, and [`SessionMsg::ChildStop`] ends one exec child by its ID.
+//! mirror, [`SessionMsg::ChildEndSeen`] confirms the end line of one exec
+//! child on that feed, and [`SessionMsg::ChildStop`] ends one exec child
+//! by its ID.
 //!
 //! Every field of a message comes from the peer. The decode checks the
 //! size of the body first, and it checks every field bound after it
@@ -472,6 +474,16 @@ pub enum SessionMsg {
     },
     /// Start the feed of the registry mirror.
     Watch {},
+    /// Confirm one end record of the holder. The Service alone sends it,
+    /// on its watch connection.
+    ///
+    /// The holder keeps the summary of each ended exec child until this
+    /// message names it. The Service sends it after it wrote the end line
+    /// of the child. An ID that names no end record changes nothing.
+    ChildEndSeen {
+        /// The child ID.
+        id: String,
+    },
     /// End one running exec child by its ID. The Service alone sends it.
     ///
     /// The holder ends the child with the group rule of an exec child.
@@ -544,12 +556,19 @@ pub enum SessionMsg {
         /// The client ID.
         client: u32,
     },
-    /// The answer to a list request.
+    /// The answer to a list request, and the list at the start of a watch
+    /// feed.
     Sessions {
         /// The state of the holder.
         holder: HolderState,
         /// The terminal sessions.
         list: Vec<SessionSummary>,
+        /// The exec children of a watch list: every running child, and
+        /// every end record that the Service has not confirmed. An end
+        /// record carries its `end`. A list answer holds no child, and the
+        /// field is then absent.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<ChildSummary>,
         /// Whether `sessions_more` messages follow.
         more: bool,
     },
@@ -557,6 +576,9 @@ pub enum SessionMsg {
     SessionsMore {
         /// The next terminal sessions.
         list: Vec<SessionSummary>,
+        /// The next exec children of a watch list.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        children: Vec<ChildSummary>,
         /// Whether more parts follow.
         more: bool,
     },
@@ -774,6 +796,7 @@ impl SessionMsg {
             Self::ExecResult { .. } => "exec_result",
             Self::Hello { .. } => "hello",
             Self::Watch {} => "watch",
+            Self::ChildEndSeen { .. } => "child_end_seen",
             Self::ChildStop { .. } => "child_stop",
             Self::ChildStopped { .. } => "child_stopped",
             Self::Input { .. } => "input",
@@ -937,8 +960,9 @@ impl SessionMsg {
                 label("session", session)?;
                 Ok(check_session_name(name)?)
             }
-            Self::Sessions { list, .. } | Self::SessionsMore { list, .. } => {
-                list.iter().try_for_each(SessionSummary::check)
+            Self::Sessions { list, children, .. } | Self::SessionsMore { list, children, .. } => {
+                list.iter().try_for_each(SessionSummary::check)?;
+                children.iter().try_for_each(ChildSummary::check)
             }
             Self::SessionInfo {
                 session,
@@ -975,6 +999,7 @@ impl SessionMsg {
             Self::SessionAdded { session } => session.check(),
             Self::ChildAdded { child } => child.check(),
             Self::ChildRemoved { id, .. }
+            | Self::ChildEndSeen { id }
             | Self::ChildStop { id }
             | Self::ChildStopped { id, .. } => label("id", id),
             // The body bound covers the bytes of a snapshot and of the
@@ -1506,10 +1531,12 @@ pub fn split_sessions(
     let first_base = encoded_len(&SessionMsg::Sessions {
         holder,
         list: Vec::new(),
+        children: Vec::new(),
         more: true,
     })?;
     let next_base = encoded_len(&SessionMsg::SessionsMore {
         list: Vec::new(),
+        children: Vec::new(),
         more: true,
     })?;
     let sizes = list.iter().map(item_len).collect::<Result<Vec<_>, _>>()?;
@@ -1526,10 +1553,79 @@ pub fn split_sessions(
                 SessionMsg::Sessions {
                     holder,
                     list: part,
+                    children: Vec::new(),
                     more,
                 }
             } else {
-                SessionMsg::SessionsMore { list: part, more }
+                SessionMsg::SessionsMore {
+                    list: part,
+                    children: Vec::new(),
+                    more,
+                }
+            }
+        })
+        .collect();
+    Ok(messages)
+}
+
+/// Split the list at the start of a watch feed into messages of one body
+/// each.
+///
+/// The list holds every terminal session and the exec children of the
+/// feed. The first message is a `sessions` of a running holder, and
+/// `sessions_more` messages follow. The sessions go out first, then the
+/// children. Every message but the last carries `more: true`. Without
+/// children the parts equal those of [`split_sessions`].
+pub fn split_watch_list(
+    list: Vec<SessionSummary>,
+    children: Vec<ChildSummary>,
+) -> Result<Vec<SessionMsg>, SessionMsgError> {
+    if children.is_empty() {
+        return split_sessions(HolderState::Running, list);
+    }
+    // A part without children leaves the field out. The plan counts the
+    // field in every part: its key and the head of an empty list.
+    let field = item_len(&"children")? + cbor_head_len(0);
+    let first_base = encoded_len(&SessionMsg::Sessions {
+        holder: HolderState::Running,
+        list: Vec::new(),
+        children: Vec::new(),
+        more: true,
+    })? + field;
+    let next_base = encoded_len(&SessionMsg::SessionsMore {
+        list: Vec::new(),
+        children: Vec::new(),
+        more: true,
+    })? + field;
+    let session_sizes = list.iter().map(item_len).collect::<Result<Vec<_>, _>>()?;
+    let child_sizes = children
+        .iter()
+        .map(item_len)
+        .collect::<Result<Vec<_>, _>>()?;
+    let plan = pack(first_base, next_base, &[session_sizes, child_sizes]).map_err(item_too_long)?;
+    let mut list = list.into_iter();
+    let mut children = children.into_iter();
+    let count = plan.len();
+    let messages = plan
+        .into_iter()
+        .enumerate()
+        .map(|(index, taken)| {
+            let part: Vec<SessionSummary> = list.by_ref().take(taken[0]).collect();
+            let part_children: Vec<ChildSummary> = children.by_ref().take(taken[1]).collect();
+            let more = index + 1 < count;
+            if index == 0 {
+                SessionMsg::Sessions {
+                    holder: HolderState::Running,
+                    list: part,
+                    children: part_children,
+                    more,
+                }
+            } else {
+                SessionMsg::SessionsMore {
+                    list: part,
+                    children: part_children,
+                    more,
+                }
             }
         })
         .collect();

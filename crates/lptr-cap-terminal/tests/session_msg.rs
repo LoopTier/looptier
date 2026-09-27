@@ -14,7 +14,7 @@ use lptr_cap_terminal::session_msg::{
     MAX_NAME_CHARS, MAX_SELECTOR_BYTES, MAX_WORDS, NameError, ScrollbackAnswer, ScrollbackError,
     ScrollbackJoin, SessionMsg, SessionMsgError, SessionSummary, ShellEnd, SnapshotHead,
     check_session_name, check_session_selector, decode, encode, id_selector, split_handle,
-    split_scrollback, split_session_info, split_sessions, split_snapshot,
+    split_scrollback, split_session_info, split_sessions, split_snapshot, split_watch_list,
 };
 use lptr_cap_terminal::session_msg::{MAX_COMMAND_BYTES, MAX_PATH_BYTES};
 
@@ -158,20 +158,35 @@ fn every_message() -> Vec<SessionMsg> {
         SessionMsg::Sessions {
             holder: HolderState::Running,
             list: vec![summary()],
+            children: Vec::new(),
             more: true,
         },
         SessionMsg::SessionsMore {
             list: vec![summary(), summary()],
+            children: Vec::new(),
+            more: false,
+        },
+        SessionMsg::Sessions {
+            holder: HolderState::Running,
+            list: vec![summary()],
+            children: vec![child(None), child(Some(ChildEnd::Code(2)))],
+            more: true,
+        },
+        SessionMsg::SessionsMore {
+            list: Vec::new(),
+            children: vec![child(Some(ChildEnd::Signal(9)))],
             more: false,
         },
         SessionMsg::Sessions {
             holder: HolderState::NeedsRestart,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         },
         SessionMsg::Sessions {
             holder: HolderState::Absent,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         },
         SessionMsg::SessionInfo {
@@ -326,6 +341,9 @@ fn every_message() -> Vec<SessionMsg> {
             id: "11223344".to_string(),
             end: Some(ChildEnd::Code(5)),
         },
+        SessionMsg::ChildEndSeen {
+            id: "11223344".to_string(),
+        },
         SessionMsg::ChildStop {
             id: "11223344".to_string(),
         },
@@ -342,7 +360,7 @@ fn every_message() -> Vec<SessionMsg> {
 
 /// The type words of the session protocol, as the specification names
 /// them.
-const TYPE_WORDS: [&str; 43] = [
+const TYPE_WORDS: [&str; 44] = [
     "session_new",
     "session_attach",
     "session_list",
@@ -352,6 +370,7 @@ const TYPE_WORDS: [&str; 43] = [
     "exec_result",
     "hello",
     "watch",
+    "child_end_seen",
     "child_stop",
     "child_stopped",
     "input",
@@ -905,6 +924,7 @@ fn labels_carry_the_bound() {
             },
             "id",
         ),
+        (SessionMsg::ChildEndSeen { id: long.clone() }, "id"),
         (SessionMsg::ChildStop { id: long.clone() }, "id"),
         (
             SessionMsg::ChildStopped {
@@ -1782,12 +1802,23 @@ fn sessions_split_fills_each_body() {
         assert_eq!(decode(&body).expect("every part must decode"), *part);
         let last = index + 1 == parts.len();
         match part {
-            SessionMsg::Sessions { holder, list, more } => {
+            SessionMsg::Sessions {
+                holder,
+                list,
+                children,
+                more,
+            } => {
+                assert!(children.is_empty(), "a list answer holds no child");
                 assert_eq!(index, 0, "only the first part is a sessions message");
                 assert_eq!((*holder, *more), (HolderState::Running, !last));
                 joined.extend(list.iter().cloned());
             }
-            SessionMsg::SessionsMore { list, more } => {
+            SessionMsg::SessionsMore {
+                list,
+                children,
+                more,
+            } => {
+                assert!(children.is_empty(), "a list answer holds no child");
                 assert!(index > 0);
                 assert_eq!(*more, !last, "part {index}");
                 if !last {
@@ -1806,6 +1837,7 @@ fn sessions_split_fills_each_body() {
         vec![SessionMsg::Sessions {
             holder: HolderState::Absent,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         }]
     );
@@ -1874,6 +1906,83 @@ fn session_info_split_fills_each_body() {
     }
     assert_eq!(got_clients, clients);
     assert_eq!(got_children, children);
+}
+
+/// A watch list larger than one body splits into `sessions_more`
+/// messages, with the sessions first and the children after them.
+///
+/// Three hundred sessions and five hundred children need several bodies.
+/// Each part fits one body. The joined parts give both lists in order,
+/// and only the last part carries `more: false`. The running children
+/// and the end records keep their `end`. Without children the parts
+/// equal the parts of a list answer.
+///
+/// Falsification: let `split_watch_list` leave the field out of its
+/// plan (drop the `field` term). A part with children then passes the
+/// body bound, and the encode assertion goes RED.
+#[test]
+fn watch_list_split_fills_each_body() {
+    let list: Vec<SessionSummary> = (0..300u32)
+        .map(|index| SessionSummary {
+            id: format!("{index:08x}"),
+            name: format!("session-{index}"),
+            ..summary()
+        })
+        .collect();
+    let children: Vec<ChildSummary> = (0..500u32)
+        .map(|index| ChildSummary {
+            id: format!("{:08x}", 1000 + index),
+            pid: index,
+            command: "x".repeat(200),
+            ..child((index % 2 == 0).then_some(ChildEnd::Signal(15)))
+        })
+        .collect();
+    let parts = split_watch_list(list.clone(), children.clone()).expect("the split must pass");
+    assert!(parts.len() > 2, "the list needs several bodies");
+
+    let mut got_list = Vec::new();
+    let mut got_children = Vec::new();
+    for (index, part) in parts.iter().enumerate() {
+        let body = encode(part).expect("every part must fit in one body");
+        assert_eq!(decode(&body).expect("every part must decode"), *part);
+        let last = index + 1 == parts.len();
+        let (part_list, part_children, more) = match part {
+            SessionMsg::Sessions {
+                holder,
+                list,
+                children,
+                more,
+            } => {
+                assert_eq!(index, 0, "only the first part is a sessions message");
+                assert_eq!(*holder, HolderState::Running);
+                (list, children, *more)
+            }
+            SessionMsg::SessionsMore {
+                list,
+                children,
+                more,
+            } => {
+                assert!(index > 0);
+                (list, children, *more)
+            }
+            other => panic!("unexpected part {other:?}"),
+        };
+        assert_eq!(more, !last, "part {index}");
+        assert!(
+            part_list.is_empty() || got_children.is_empty(),
+            "the sessions come before the children"
+        );
+        got_list.extend(part_list.iter().cloned());
+        got_children.extend(part_children.iter().cloned());
+    }
+    assert_eq!(got_list, list, "the parts give the sessions");
+    assert_eq!(got_children, children, "the parts give the children");
+
+    assert_eq!(
+        split_watch_list(list.clone(), Vec::new()).expect("the split must pass"),
+        split_sessions(HolderState::Running, list).expect("the split must pass"),
+        "without children the parts equal a list answer"
+    );
 }
 
 /// `child_removed` carries the end of a child in the form of the stop

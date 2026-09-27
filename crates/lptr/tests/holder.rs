@@ -178,6 +178,7 @@ fn racing_starts_give_one_holder() {
                 SessionMsg::Sessions {
                     holder: HolderState::Running,
                     list: Vec::new(),
+                    children: Vec::new(),
                     more: false,
                 }
             );
@@ -343,6 +344,7 @@ fn outlives_its_starter() {
         SessionMsg::Sessions {
             holder: HolderState::Running,
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         }
     );

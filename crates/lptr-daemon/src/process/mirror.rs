@@ -286,7 +286,7 @@ async fn read_list(connection: &mut HolderConnection) -> Result<Vec<HolderEntry>
     loop {
         let (list, more) = match (connection.recv().await?, first) {
             (SessionMsg::Sessions { list, more, .. }, true) => (list, more),
-            (SessionMsg::SessionsMore { list, more }, false) => (list, more),
+            (SessionMsg::SessionsMore { list, more, .. }, false) => (list, more),
             (other, _) => return Err(FeedError::OutOfOrder { got: other.kind() }),
         };
         first = false;
@@ -612,10 +612,12 @@ mod tests {
             SessionMsg::Sessions {
                 holder: HolderState::Running,
                 list: vec![summary("00000001"), summary("00000002")],
+                children: Vec::new(),
                 more: true,
             },
             SessionMsg::SessionsMore {
                 list: vec![summary("00000003")],
+                children: Vec::new(),
                 more: false,
             },
         ] {
@@ -636,6 +638,7 @@ mod tests {
         );
         let _ = script.send(Some(SessionMsg::SessionsMore {
             list: Vec::new(),
+            children: Vec::new(),
             more: false,
         }));
         assert!(
@@ -648,6 +651,7 @@ mod tests {
         let _ = script.send(Some(SessionMsg::Sessions {
             holder: HolderState::Running,
             list: vec![summary("00000005")],
+            children: Vec::new(),
             more: false,
         }));
         assert!(ensure.await.expect("the task must end"), "a new feed runs");
@@ -704,6 +708,7 @@ mod tests {
                     let list = SessionMsg::Sessions {
                         holder: HolderState::Running,
                         list: vec![summary("00000007")],
+                        children: Vec::new(),
                         more: false,
                     };
                     let _ = socket::write_msg(&mut connection, &list).await;
