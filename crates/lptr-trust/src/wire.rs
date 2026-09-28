@@ -2107,6 +2107,26 @@ const PURPOSE_LOG_LIMIT: usize = 32;
 /// arrives. The answer of the peer still needs a moment to travel.
 const ACK_WAIT_FLOOR_SECS: u64 = 5;
 
+/// Count a failed ceremony of the peer at the dialer of a grant flow.
+///
+/// The peer sent `verify_result { ok: false }`. This end validates the
+/// pick, so its counter rises, and the request ends. The result can
+/// arrive before the pick or with it. Both give the same end.
+///
+/// A result with the timeout reason gives the expired end, as the
+/// verification-timeout error. The client then reads the expiry. Every
+/// other result gives `Ok`, and the caller ends the flow as failed.
+fn count_peer_failure(guard: &mut RequestGuard<'_>, reason: Option<&str>) -> Result<(), FlowError> {
+    guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
+    if is_timeout(reason) {
+        return Err(FlowError::new(
+            FlowEnd::Expired,
+            TrustError::VerificationTimeout,
+        ));
+    }
+    Ok(())
+}
+
 /// Run the verification of an outbound offer of the grant kind.
 ///
 /// This end writes the grant, so this end validates the pick. The call
@@ -2240,16 +2260,9 @@ where
             }
             .into());
         }
-        // The ceremony ended at the peer. The counter of this end
-        // rises, because this end validates the pick.
+        // The ceremony ended at the peer.
         PickEnd::PeerFailed(reason) => {
-            guard.settle(|m, id| m.record_failure(id, Direction::Outbound));
-            if is_timeout(reason.as_deref()) {
-                return Err(FlowError::new(
-                    FlowEnd::Expired,
-                    TrustError::VerificationTimeout,
-                ));
-            }
+            count_peer_failure(&mut guard, reason.as_deref())?;
             return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed).with_triple(triple));
         }
         // The protocol gives the peer no cancel here, so the cancel
@@ -2391,6 +2404,17 @@ where
                 // cancel ends the flow as a failure.
                 Ok(LinkMsg::LinkCancel {}) => {
                     guard.cancel();
+                    return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
+                        .with_triple(triple)
+                        .with_pick(true));
+                }
+                // The window of the peer ran out as the person here
+                // picked. The pick won the poll, so the result of the
+                // peer comes now. The flow ends as before the pick.
+                Ok(LinkMsg::VerifyResult {
+                    ok: false, reason, ..
+                }) => {
+                    count_peer_failure(&mut guard, reason.as_deref())?;
                     return Ok(InitiatorResult::ended(request_id, FlowEnd::Failed)
                         .with_triple(triple)
                         .with_pick(true));

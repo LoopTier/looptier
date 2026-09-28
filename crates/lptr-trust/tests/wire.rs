@@ -14,7 +14,7 @@ use lptr_identity::DeviceId;
 use lptr_secure::SessionMode;
 use lptr_secure::mux::MuxEvent;
 use lptr_secure::session::{Session, read_frame, write_frame};
-use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS, RequestState};
+use lptr_trust::link::{LinkKind, PENDING_WINDOW_SECS, RequestState, VERIFICATION_WINDOW_SECS};
 use lptr_trust::wire::{
     self, FlowEnd, LINK_NONCE_LEN, LinkMsg, LinkNonce, READ_TIMEOUT_SECS, ResponderDecision,
 };
@@ -1999,6 +1999,152 @@ async fn a_frame_with_the_pick_names_its_end() {
     assert!(
         failures.is_empty(),
         "every frame with the pick must name its end:\n{}",
+        failures.join("\n")
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The expiry of the peer with the pick
+// ---------------------------------------------------------------------------
+
+/// The expiry of the target with the pick expires the grant dialer.
+///
+/// The target starts its verification window first. The person at the
+/// dialer picks the true card one second before the window of the
+/// dialer ends. The window of the target ends at that moment, and its
+/// result with the timeout reason arrives in the same poll as the pick.
+/// The pick wins the select, and the result of the peer comes next.
+///
+/// The dialer ends the flow as expired. The client reads the
+/// verification-timeout error, and one log line names the expired end.
+/// The counter of the dialer holds one failure, because that end
+/// validates the pick. The dialer writes no grant. The request ends,
+/// and the outbound slot takes a new one.
+///
+/// Falsification: in `run_grant_initiator` of `lptr-trust/src/wire.rs`,
+/// remove the arm of a failed result from the wait for `link_ack`. The
+/// result of the peer is then an unexpected message. The flow ends as
+/// failed with no count, and the case goes RED.
+#[tokio::test(start_paused = true)]
+async fn a_peer_expiry_with_the_pick_expires_the_dialer() {
+    /// How long the flow may run after the pick.
+    const CASE_BOUND: Duration = Duration::from_secs(5);
+
+    let (lines, _guard) = capture();
+    let local = make_point();
+    let peer = make_point();
+    let stores = make_stores(&local.id);
+    let counter = Arc::clone(
+        stores
+            .manager
+            .lock()
+            .expect("the manager lock must hold")
+            .failure_counter(),
+    );
+    let (mut io, peer_io) = duplex(DUPLEX_SIZE);
+    let dialer = local.id.clone();
+    let (hand_tx, hand_rx) = tokio::sync::oneshot::channel::<Script>();
+    let (back_tx, back_rx) = tokio::sync::oneshot::channel::<Script>();
+    let target = tokio::spawn(async move {
+        let mut script = Script::answer(peer_io, &dialer, LinkKind::Grant).await?;
+        script.send(&LinkMsg::VerifyStart {}).await?;
+        hand_tx.send(script).ok()?;
+        // The target holds its stream open until the dialer ends.
+        let mut script = back_rx.await.ok()?;
+        while script.read().await.is_some() {}
+        Some(())
+    });
+    let decide = move |_id: String, _cards: [[u8; 3]; 3], true_index: usize| async move {
+        tokio::time::sleep(Duration::from_secs(VERIFICATION_WINDOW_SECS - 1)).await;
+        let mut script = hand_rx.await.ok()?;
+        // The write ends inside this poll. The result of the target
+        // therefore waits in the stream when the pick leaves.
+        script
+            .send(&LinkMsg::VerifyResult {
+                ok: false,
+                reason: Some(wire::REASON_TIMEOUT.to_string()),
+                nonce: None,
+            })
+            .await?;
+        let _ = back_tx.send(script);
+        Some(true_index)
+    };
+    let created = id_holder();
+    let holder = Arc::clone(&created);
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let flow = tokio::time::timeout(
+        Duration::from_secs(VERIFICATION_WINDOW_SECS) + CASE_BOUND,
+        wire::run_initiator_with_pick(
+            &mut io,
+            outcome_with(&peer, Some(MATERIAL)),
+            &peer.id,
+            "Local",
+            LinkKind::Grant,
+            &stores.manager,
+            cancel_rx,
+            move |id: &str| {
+                if let Ok(mut held) = holder.lock() {
+                    *held = Some(id.to_string());
+                }
+            },
+            |_, _| {},
+            decide,
+        ),
+    )
+    .await;
+    drop(io);
+    let _ = tokio::time::timeout(CASE_BOUND, target).await;
+
+    let mut failures = Vec::new();
+    match flow {
+        Ok(Err(lptr_trust::TrustError::VerificationTimeout)) => {}
+        Ok(Err(other)) => failures.push(format!("the flow ends with another error: {other}")),
+        Ok(Ok(result)) => failures.push(format!("the flow ends with the result {}", result.end)),
+        Err(_) => failures.push("the flow still runs".to_string()),
+    }
+    let logged = lines_with(
+        &lines,
+        &["link flow ended", "role=\"initiator\"", "end=expired "],
+    );
+    let all = lines_with(&lines, &["link flow ended"]);
+    if logged.len() != 1 || all.len() != 1 {
+        failures.push(format!("one log line must name the expiry: {all:?}"));
+    }
+    let count = failures_of(&counter);
+    if count != 1 {
+        failures.push(format!("the counter holds {count} failures, not 1"));
+    }
+    if !stores
+        .trust
+        .lock()
+        .expect("the trust lock must hold")
+        .is_empty()
+    {
+        failures.push("the dialer wrote a grant".to_string());
+    }
+    match held_id(&created) {
+        None => failures.push("the flow never created its request".to_string()),
+        Some(id) => {
+            let state = stores
+                .manager
+                .lock()
+                .expect("the manager lock must hold")
+                .find(&id)
+                .map(|request| request.state);
+            if state.is_some_and(|state| state.is_open()) {
+                failures.push(format!("the request stays {state:?}"));
+            }
+        }
+    }
+    if open_requests(&stores) != 0 {
+        failures.push("a request stays open".to_string());
+    }
+    if !outbound_slot_free(&stores, &peer, LinkKind::Grant) {
+        failures.push("the outbound slot takes no new request".to_string());
+    }
+    assert!(
+        failures.is_empty(),
+        "the expiry of the peer with the pick must expire the dialer:\n{}",
         failures.join("\n")
     );
 }
