@@ -179,9 +179,8 @@ pub struct Mux {
     peer_high_water: u32,
     /// Outstanding PING probes keyed by token, with the send timestamp.
     pending_pings: HashMap<u64, Instant>,
-    /// Completed ping round-trip times.
-    completed_pings: Vec<PingResult>,
-    /// The last measured latency.
+    /// The last measured latency. The mux keeps no history of the
+    /// round-trip times: each PONG event carries its own result.
     last_latency: Option<std::time::Duration>,
 }
 
@@ -247,7 +246,6 @@ impl Mux {
             link_only,
             peer_high_water: 0,
             pending_pings: HashMap::new(),
-            completed_pings: Vec::new(),
             last_latency: None,
         }
     }
@@ -373,9 +371,10 @@ impl Mux {
         self.last_latency
     }
 
-    /// All completed ping results.
-    pub fn completed_pings(&self) -> &[PingResult] {
-        &self.completed_pings
+    /// The number of probes that wait for their PONG, for a test.
+    #[cfg(test)]
+    fn pending_ping_count(&self) -> usize {
+        self.pending_pings.len()
     }
 
     /// Build a PING frame (inner header + CBOR body) for sending.
@@ -804,12 +803,10 @@ impl Mux {
         if let Some(sent_at) = self.pending_pings.remove(&msg.token) {
             let rtt = sent_at.elapsed();
             self.last_latency = Some(rtt);
-            let result = PingResult {
+            Ok(Some(MuxEvent::Pong(PingResult {
                 token: msg.token,
                 rtt,
-            };
-            self.completed_pings.push(result.clone());
-            Ok(Some(MuxEvent::Pong(result)))
+            })))
         } else {
             // Unsolicited PONG: ignore (not a protocol violation).
             Ok(None)
@@ -863,6 +860,40 @@ mod tests {
             }
             other => panic!("expected Ping event, got {other:?}"),
         }
+    }
+
+    /// Many PING rounds leave the PING state of a mux at a fixed size.
+    ///
+    /// Mux A sends 10 000 PINGs, and mux B answers each one. Each PONG
+    /// gives its event with its token and sets the last latency. After
+    /// each round no probe of A waits. The mux keeps no history of the
+    /// round-trip times, so nothing else grows with the rounds.
+    ///
+    /// Falsification: let `handle_pong` keep the entry of an answered
+    /// probe. The count of waiting probes then grows with each round, and
+    /// the count assertion goes RED.
+    #[test]
+    fn many_ping_rounds_keep_a_fixed_state() {
+        let mut mux_a = Mux::new(true, false);
+        let mut mux_b = Mux::new(false, false);
+        for token in 0..10_000u64 {
+            let ping = mux_a.build_ping(token).expect("the PING must build");
+            let asked = match mux_b.process_frame(&ping) {
+                Ok(Some(MuxEvent::Ping { token })) => token,
+                other => panic!("B must read the PING: {other:?}"),
+            };
+            let pong = mux_b.build_pong(asked).expect("the PONG must build");
+            match mux_a.process_frame(&pong) {
+                Ok(Some(MuxEvent::Pong(result))) => assert_eq!(result.token, token),
+                other => panic!("A must read the PONG: {other:?}"),
+            }
+            assert_eq!(
+                mux_a.pending_ping_count(),
+                0,
+                "no probe waits after round {token}"
+            );
+        }
+        assert!(mux_a.last_latency().is_some(), "A keeps the last latency");
     }
 
     /// PING on a link-only session is a protocol violation.
