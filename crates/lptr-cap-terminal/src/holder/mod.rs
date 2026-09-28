@@ -4034,6 +4034,103 @@ mod tests {
         holder.close_all().await;
     }
 
+    /// A child of a stopped session stops by its ID, and it gives its real
+    /// end.
+    ///
+    /// Session `gone` runs an asynchronous child that traps SIGTERM. The
+    /// trap waits for gate `release`, then ends the child with 7. The stop
+    /// of `gone` sends SIGTERM to the child, and the trap starts. A feed
+    /// that starts now lists the child as running. A `child_stop` of the
+    /// child waits for its end. Its row stays in that time: the feed names
+    /// no end. The gate opens. The stop answers the own code 7, and
+    /// the feed names the same end. A hostile `child_stop` of the session
+    /// ID gives `process_not_found`, and so does a second stop of the
+    /// child.
+    ///
+    /// Falsification: let `SessionTable::running_child` skip the children
+    /// whose session ended. The stop then answers `process_not_found` at
+    /// once, and the assertion of its wait goes RED.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_child_of_a_stopped_session_stops_by_its_id() {
+        let holder = Holder::for_tests();
+        let dir = tempfile::tempdir().expect("the directory must open");
+        let session = start(&holder, "gone");
+        let armed = dir.path().join("armed");
+        let trapped = dir.path().join("trapped");
+        let release = dir.path().join("release");
+        let command = format!(
+            "trap ': > {trapped}; {wait}; exit 7' TERM; : > {armed}; while :; do sleep 0.1; done",
+            trapped = trapped.display(),
+            wait = wait_for_file(&release),
+            armed = armed.display(),
+        );
+        let child = started_id(&exec(&holder, "gone", true, &command).await);
+        assert!(
+            wait_until(Duration::from_secs(10), || armed.exists()).await,
+            "the trap is set"
+        );
+        holder
+            .stop_session("gone")
+            .await
+            .expect("the stop must pass");
+        assert!(
+            wait_until(Duration::from_secs(5), || trapped.exists()).await,
+            "the stop of the session sends SIGTERM to the child"
+        );
+
+        let (mut feed, sessions, children) = watch_list(&holder).await;
+        assert!(sessions.is_empty(), "the session left: {sessions:?}");
+        assert!(
+            children
+                .iter()
+                .any(|listed| listed.id == child && listed.end.is_none()),
+            "the child of the stopped session runs: {children:?}"
+        );
+        let stop = tokio::spawn({
+            let holder = Arc::clone(&holder);
+            let child = child.clone();
+            async move { child_stop(&holder, &child).await }
+        });
+        let early =
+            tokio::time::timeout(Duration::from_millis(300), socket::read_msg(&mut feed)).await;
+        assert!(
+            early.is_err(),
+            "the row stays while the child runs: {:?}",
+            early.map(|read| read.map(|message| message.kind()))
+        );
+        if stop.is_finished() {
+            let answer = stop.await.expect("the stop must end");
+            panic!("the stop must wait for the end of the child: {answer:?}");
+        }
+
+        std::fs::write(&release, b"").expect("the gate must open");
+        assert_eq!(
+            stop.await.expect("the stop must end"),
+            vec![SessionMsg::ChildStopped {
+                id: child.clone(),
+                end: ChildEnd::Code(7),
+            }],
+            "the stop names the real end of the child"
+        );
+        assert_eq!(
+            removal_of(&mut feed, &child).await,
+            Some(ChildEnd::Code(7)),
+            "the feed names the same end"
+        );
+        let process_not_found = vec![SessionMsg::Error {
+            code: ERR_PROCESS_NOT_FOUND.to_string(),
+            id: None,
+        }];
+        for id in [session.as_str(), child.as_str()] {
+            assert_eq!(
+                child_stop(&holder, id).await,
+                process_not_found,
+                "{id} names no running child"
+            );
+        }
+        holder.close_all().await;
+    }
+
     /// One end record without a child, for a test of the bound.
     fn synthetic_record(index: usize) -> ChildSummary {
         ChildSummary {
